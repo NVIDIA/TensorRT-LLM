@@ -425,6 +425,7 @@ class FinishReasonsHandler:
         new_tokens: torch.Tensor,
         stop_word_indices: torch.Tensor | None,
         first_finish_reasons: torch.Tensor | None,
+        pending_harvest: torch.Tensor | None = None,
     ) -> bool:
         """Return whether only end-ID and maximum-length checks are active.
 
@@ -432,7 +433,9 @@ class FinishReasonsHandler:
         so they are asserted rather than tested: a layout regression should be
         loud, not a silent fallback to the ten-kernel path.
         """
-        if stop_word_indices is not None or first_finish_reasons is not None:
+        if stop_word_indices is not None:
+            return False
+        if first_finish_reasons is not None and self._max_tokens != 1:
             return False
         assert seq_slots.dim() == 1 and seq_slots.is_contiguous()
         assert seq_lens.dim() == 1 and seq_lens.is_contiguous()
@@ -446,6 +449,12 @@ class FinishReasonsHandler:
             self._max_num_sequences + 1,
             self._max_beam_width,
         )
+        if first_finish_reasons is not None:
+            assert first_finish_reasons.is_contiguous()
+            assert first_finish_reasons.shape == (self._max_num_sequences, self._max_beam_width)
+        if pending_harvest is not None:
+            assert pending_harvest.is_contiguous()
+            assert pending_harvest.shape == (self._max_num_sequences, self._max_beam_width)
         return self._fused_tile_fits and seq_slots.numel() > 0
 
     @nvtx_range("_write_finish_reasons")
@@ -496,6 +505,7 @@ class FinishReasonsHandler:
             new_tokens=new_tokens,
             stop_word_indices=stop_word_indices,
             first_finish_reasons=first_finish_reasons,
+            pending_harvest=pending_harvest,
         ):
             fused_write_finish_reasons(
                 finish_reasons=store.finish_reasons_cuda,
@@ -509,6 +519,8 @@ class FinishReasonsHandler:
                 not_finished_value=FinishReason.NOT_FINISHED.value,
                 length_value=FinishReason.LENGTH.value,
                 end_id_value=FinishReason.END_ID.value,
+                first_finish_reasons=first_finish_reasons,
+                pending_harvest=pending_harvest,
             )
             return
 
@@ -583,8 +595,9 @@ class FinishReasonsHandler:
             A tensor where each element is True if the corresponding token is the end id, False otherwise
             Shape: [max_tokens, len(requests), max_beam_width]
         """
-        return tokens_cuda == end_ids_cuda.view(1, -1, 1).expand(
-            self._max_tokens, -1, self._max_beam_width
+        end_ids = end_ids_cuda.view(1, -1, 1)
+        return (end_ids >= 0) & (
+            tokens_cuda == end_ids.expand(self._max_tokens, -1, self._max_beam_width)
         )
 
     def _are_max_length(

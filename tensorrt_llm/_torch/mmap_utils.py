@@ -26,11 +26,17 @@ on tensors with known, reloadable file backing.
 
 import ctypes
 import errno as errno_codes
+import functools
 import glob
+import json
+import math
 import mmap
 import os
+import struct
+import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -49,6 +55,14 @@ __all__ = [
     "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
     "has_lustre_client",
     "lustre_lock_max_age_ms",
+    "populate_tensor_pages",
+    "READ_AHEAD_DIRS",
+    "register_read_ahead_dir",
+    "unregister_read_ahead_dir",
+    "SAFETENSORS_MAX_HEADER_BYTES",
+    "read_safetensors_header_bytes",
+    "safetensors_layout_is_valid",
+    "SafetensorsPreader",
 ]
 
 _MADV_DONTNEED = 4
@@ -58,9 +72,15 @@ _MADV_POPULATE_WRITE = 23  # Requires Linux >= 5.14.
 _MADV_ADVICE_BY_MODE = {
     "dontneed": _MADV_DONTNEED,
     "pageout": _MADV_PAGEOUT,
+    "populate_read": _MADV_POPULATE_READ,
     "populate_write": _MADV_POPULATE_WRITE,
 }
 _MMAP_FAILED = ctypes.c_void_p(-1).value
+
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
 def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
@@ -80,6 +100,7 @@ def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
     mode : str, optional
         "dontneed" -> MADV_DONTNEED (immediate discard, default)
         "pageout"  -> MADV_PAGEOUT  (asynchronous pageout, Linux 4.5+)
+        "populate_read" -> MADV_POPULATE_READ (fault every page in readable, Linux 5.14+)
         "populate_write" -> MADV_POPULATE_WRITE (fault every page in writable, Linux 5.14+)
 
     Raises
@@ -94,9 +115,8 @@ def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
     try:
         advice = _MADV_ADVICE_BY_MODE[mode]
     except KeyError:
-        raise ValueError("mode must be 'pageout', 'dontneed' or 'populate_write'.")
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    ret = libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(size), ctypes.c_int(advice))
+        raise ValueError(f"mode must be one of {sorted(_MADV_ADVICE_BY_MODE)}.")
+    ret = _libc().madvise(ctypes.c_void_p(addr), ctypes.c_size_t(size), ctypes.c_int(advice))
     if ret != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"madvise() failed with errno={err}")
@@ -285,6 +305,23 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
     madvise_range(start_aligned, end_aligned - start_aligned, mode)
 
 
+def populate_tensor_pages(tensor) -> None:
+    """Map a contiguous CPU tensor's pages (``MADV_POPULATE_READ``) on the CPU.
+
+    Best effort: a kernel without ``MADV_POPULATE_READ`` leaves the pages to
+    be faulted in by whatever reads them next.
+    """
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes == 0:
+        return
+    start = tensor.data_ptr() & ~(mmap.PAGESIZE - 1)
+    end = -(-(tensor.data_ptr() + nbytes) // mmap.PAGESIZE) * mmap.PAGESIZE
+    try:
+        madvise_range(start, end - start, "populate_read")
+    except OSError:
+        pass
+
+
 def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tensor"]) -> None:
     """Ask the OS to reclaim host pages after the last copy of each projection.
 
@@ -373,6 +410,33 @@ def _fd_fs_type(fd: int) -> int | None:
     return int(buf.f_type)
 
 
+# Checkpoint directories this process is reading ahead, each with the number of
+# its open read-ahead sessions. Their pages are the node's admitted share, which
+# the node's other ranks may still be reading.
+READ_AHEAD_DIRS: dict[str, int] = {}
+_READ_AHEAD_DIRS_LOCK = threading.Lock()
+
+
+def register_read_ahead_dir(directory: str) -> None:
+    """Keep the page cache of the files in `directory` for one read-ahead session.
+
+    `release_file_page_cache` skips these files until each session that registered
+    the directory has called `unregister_read_ahead_dir`.
+    """
+    with _READ_AHEAD_DIRS_LOCK:
+        READ_AHEAD_DIRS[directory] = READ_AHEAD_DIRS.get(directory, 0) + 1
+
+
+def unregister_read_ahead_dir(directory: str) -> None:
+    """Remove one registration of `directory` by `register_read_ahead_dir`."""
+    with _READ_AHEAD_DIRS_LOCK:
+        sessions = READ_AHEAD_DIRS.get(directory, 0) - 1
+        if sessions > 0:
+            READ_AHEAD_DIRS[directory] = sessions
+        else:
+            READ_AHEAD_DIRS.pop(directory, None)
+
+
 def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) -> int:
     """Advise the kernel to drop the page cache of ``paths`` (``POSIX_FADV_DONTNEED``).
 
@@ -382,11 +446,14 @@ def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) 
 
     Returns the total size in bytes of the files advised, not the bytes
     dropped: the kernel keeps pages that are dirty or mapped by a process.
-    Files that cannot be opened or advised are skipped.
+    Files that cannot be opened or advised, or that are being read ahead
+    (``READ_AHEAD_DIRS``), are skipped.
     """
     advised_bytes = 0
     seen_inodes: set[tuple[int, int]] = set()
     for path in paths:
+        if os.path.dirname(os.path.abspath(path)) in READ_AHEAD_DIRS:
+            continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         except OSError:
@@ -490,3 +557,230 @@ def lustre_lock_max_age_ms() -> int | None:
         except (OSError, ValueError):
             continue
     return min(ages) if ages else None
+
+
+_PREAD_CHUNK_BYTES = 16 << 20
+# The SafeTensors reference reader rejects larger headers.
+SAFETENSORS_MAX_HEADER_BYTES = 100_000_000
+
+
+@functools.cache
+def _pread_pool() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(8, thread_name_prefix="trtllm-pread")
+
+
+def _pread_into(fd: int, buf: memoryview, offset: int) -> None:
+    while buf:
+        got = os.preadv(fd, [buf], offset)
+        if got <= 0:
+            raise EOFError(f"pread at offset {offset} returned {got}")
+        buf, offset = buf[got:], offset + got
+
+
+def read_safetensors_header_bytes(fd: int, path: str) -> bytearray:
+    """The raw JSON header of the SafeTensors file open as ``fd``.
+
+    Raises ``ValueError`` for a header length over ``SAFETENSORS_MAX_HEADER_BYTES``,
+    before anything is allocated for it.
+    """
+    prefix = bytearray(8)
+    _pread_into(fd, memoryview(prefix), 0)
+    (header_bytes,) = struct.unpack("<Q", prefix)
+    if header_bytes > SAFETENSORS_MAX_HEADER_BYTES:
+        raise ValueError(
+            f"SafeTensors header of {path} exceeds {SAFETENSORS_MAX_HEADER_BYTES} bytes: "
+            f"{header_bytes}"
+        )
+    header = bytearray(header_bytes)
+    _pread_into(fd, memoryview(header), 8)
+    return header
+
+
+def safetensors_layout_is_valid(header: dict, payload_bytes: int) -> bool:
+    """Whether the tensor entries of `header` describe a payload of `payload_bytes` bytes.
+
+    Each dimension of each `shape` must be a nonnegative integer. The `data_offsets` must tile
+    `[0, payload_bytes)` with no overlap and no gap. SafeTensors requires the two conditions.
+    """
+    tensors = [info for name, info in header.items() if name != "__metadata__"]
+    for info in tensors:
+        # torch infers a dimension of -1. A dimension of 0 hides a negative dimension in a product.
+        if any(type(dim) is not int or dim < 0 for dim in info["shape"]):
+            return False
+    end = 0
+    for begin, stop in sorted(info["data_offsets"] for info in tensors):
+        if begin != end or stop < begin:
+            return False
+        end = stop
+    return end == payload_bytes
+
+
+class SafetensorsPreader:
+    """A ``safetensors.safe_open(path, framework="pt")`` handle that reads with ``pread``.
+
+    Copying a ``safe_open`` view to the GPU faults its pages in one at a time;
+    ``pread`` fills ordinary host tensors at page-cache speed, or in large reads
+    when uncached.
+    """
+
+    def __init__(self, path: str):
+        import safetensors.torch
+        import torch
+
+        self.path, self._mapped, self._mapped_lock = path, None, threading.Lock()
+        # One open per shard: a round trip on NFS.
+        self._fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            header = read_safetensors_header_bytes(self._fd, path)
+            self._header = json.loads(header)
+            self._header.pop("__metadata__", None)
+            self._data_start = 8 + len(header)
+            self._dtypes = dict(
+                getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu
+            )
+            # A read never allocates more than the file holds: the tensors tile the payload.
+            payload_bytes = os.fstat(self._fd).st_size - self._data_start
+            if not safetensors_layout_is_valid(self._header, payload_bytes):
+                raise ValueError(f"invalid SafeTensors tensor layout in {path}")
+            unmapped = None
+            for name, info in self._header.items():
+                begin, end = info["data_offsets"]
+                dtype = self._dtypes.get(info["dtype"])
+                if dtype is None:
+                    unmapped = name
+                    continue
+                if end - begin != math.prod(info["shape"]) * dtype.itemsize:
+                    raise ValueError(
+                        f"{name!r} in {path}: data_offsets span {end - begin} bytes, but "
+                        f"its {info['dtype']} shape {info['shape']} needs "
+                        f"{math.prod(info['shape']) * dtype.itemsize}"
+                    )
+            if unmapped is not None:
+                # torch has no type for this dtype, for example packed `F4`. `safe_open` reads
+                # such a tensor, and rejects a dtype that SafeTensors does not define.
+                try:
+                    self._mapping()
+                except safetensors.SafetensorError as error:
+                    raise ValueError(
+                        f"{unmapped!r} in {path}: unsupported dtype "
+                        f"{self._header[unmapped]['dtype']}"
+                    ) from error
+        except BaseException:
+            self.close()
+            raise
+
+    def _mapping(self):
+        """The `safe_open` handle of this file. The first call opens the handle."""
+        with self._mapped_lock:
+            if self._mapped is None:
+                import safetensors
+
+                self._mapped = safetensors.safe_open(self.path, framework="pt", device="cpu")
+            return self._mapped
+
+    def _is_mapped_only(self, name: str) -> bool:
+        """Whether only the `safe_open` handle can read the tensor `name`."""
+        return self._header[name]["dtype"] not in self._dtypes
+
+    def keys(self) -> list[str]:
+        return sorted(self._header)
+
+    def get_slice(self, name: str):
+        if self._is_mapped_only(name):
+            return self._mapping().get_slice(name)
+        return _PreadSlice(self, name)
+
+    def get_tensor(self, name: str):
+        if self._is_mapped_only(name):
+            return self._mapping().get_tensor(name)
+        return self.get_slice(name)[...]
+
+    def _read(self, offset: int, nbytes: int):
+        import torch
+
+        out = torch.empty(nbytes, dtype=torch.uint8)
+        buf, offset = memoryview(out.numpy()), offset + self._data_start
+        starts = range(0, nbytes, _PREAD_CHUNK_BYTES)
+        if len(starts) < 2:
+            _pread_into(self._fd, buf, offset)
+        else:  # one loader thread would read a large tensor at one thread's speed
+            chunk = _PREAD_CHUNK_BYTES
+            reads = [
+                _pread_pool().submit(_pread_into, self._fd, buf[s : s + chunk], offset + s)
+                for s in starts
+            ]
+            wait(reads)  # none still reads the fd when an error reaches the caller
+            for read in reads:
+                read.result()
+        return out
+
+    def close(self) -> None:
+        if getattr(self, "_fd", -1) >= 0:
+            os.close(self._fd)
+            self._fd = -1
+        self._mapped = None
+
+    __del__ = close
+
+    def __enter__(self) -> "SafetensorsPreader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class _PreadSlice:
+    """The ``PySafeSlice`` interface (``get_shape``, ``get_dtype``, indexing) over ``pread``."""
+
+    __slots__ = ("_reader", "_name", "_info")
+
+    def __init__(self, reader: SafetensorsPreader, name: str):
+        self._reader, self._name, self._info = reader, name, reader._header[name]
+
+    def get_shape(self) -> list[int]:
+        return list(self._info["shape"])
+
+    def get_dtype(self) -> str:
+        return self._info["dtype"]
+
+    def _rows(self, index) -> tuple[int, int] | None:
+        """``index`` as a range ``[start, stop)`` of whole rows, or None."""
+        shape = self.get_shape()
+        index = index if isinstance(index, tuple) else (index,)
+        index = index[:-1] if index and index[-1] is Ellipsis else index
+        if not index:
+            return 0, shape[0] if shape else 1
+        if len(index) > len(shape) or not all(isinstance(i, slice) for i in index):
+            return None
+        bounds = [i.indices(n) for i, n in zip(index, shape)]
+        if bounds[0][2] != 1 or any(b != (0, n, 1) for b, n in zip(bounds[1:], shape[1:])):
+            return None
+        return bounds[0][0], max(bounds[0][:2])
+
+    def __getitem__(self, index):
+        rows = self._rows(index)
+        if rows is None:
+            # A column shard: the mapping copies just the shard's bytes, so the
+            # rank never holds the whole tensor in host memory.
+            return self._reader._mapping().get_slice(self._name)[index]
+        shape = self.get_shape()
+        dtype = self._reader._dtypes[self._info["dtype"]]
+        row_bytes = math.prod(shape[1:]) * dtype.itemsize
+        begin = self._info["data_offsets"][0] + rows[0] * row_bytes
+        nbytes = (rows[1] - rows[0]) * row_bytes
+        out = self._reader._read(begin, nbytes).view(dtype)
+        # nbytes 0 would advise to the end of the file.
+        if shape and nbytes and 0 < rows[1] - rows[0] < shape[0]:
+            # Only this rank reads these rows (expert or row parallel): drop
+            # them, or under a page-cache cap they evict unread read-ahead pages.
+            # Only a hint: the rows are already read, so a failure is ignored.
+            try:
+                os.posix_fadvise(
+                    self._reader._fd,
+                    self._reader._data_start + begin,
+                    nbytes,
+                    os.POSIX_FADV_DONTNEED,
+                )
+            except OSError:
+                pass
+        return out.reshape(([rows[1] - rows[0]] + shape[1:]) if shape else shape)

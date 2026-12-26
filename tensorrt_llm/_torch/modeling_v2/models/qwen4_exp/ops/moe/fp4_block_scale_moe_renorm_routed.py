@@ -8,7 +8,8 @@ combine, in one trtllm-gen call.
 It runs over an expert window (`local_expert_offset`, `local_num_experts`; the whole routing
 space by default) at the intermediate width a rank holds: the window of a tep4 / dep4 / tep2 /
 dep2 / dep8 rank, every expert at a tp4 or tp2 rank's padded slice, every expert at tp1. A decode
-call over the whole 512-expert layer at I 640 runs its pinned tactic (`DECODE_TACTICS`), every
+call over a whole layer of a pinned geometry runs its pinned tactic (`DECODE_TACTICS` for the
+512-expert layer at I 640, `QWEN4_DECODE_TACTICS` for the 256-expert layer at I 512), every
 other call the AutoTuner's."""
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ ACT_SWIGLU = 0
 #: logged error with no exception and **no routing launch** -- the GEMMs then
 #: read stale routing buffers. So the guard admits what was measured, not what
 #: the tier list might also cover.
-CERTIFIED_PAIRS = frozenset({(512, 10)})
+CERTIFIED_PAIRS = frozenset({(512, 10), (256, 8)})
 
 #: The geometry `DECODE_TACTICS` was measured on: (num_experts, top_k, hidden, intermediate).
 DECODE_TACTICS_GEOMETRY = (512, 10, 2560, 640)
@@ -75,6 +76,27 @@ DECODE_TACTICS: dict[int, tuple[int, int]] = {
 }
 
 
+#: Qwen4-35B-A3B's whole layer (256 experts, top-8, H 2048, I 512, a tp1 rank): the buckets where
+#: the AutoTuner's warm-L2 pick is slower than the fastest valid tactic over a 40-layer HBM-cold
+#: chain in one CUDA graph on GB300 (us a layer, AutoTuner -> pinned): 64 rows 34.76 -> 33.55,
+#: 128 rows 43.37 -> 39.58, 256 rows 53.25 -> 47.90, 512 rows 57.91 -> 56.32. Every tactic of a
+#: bucket gave bitwise the same output. The other buckets keep the AutoTuner's pick, which was
+#: within 0.1 % of the fastest.
+QWEN4_DECODE_TACTICS_GEOMETRY = (256, 8, 2048, 512)
+QWEN4_DECODE_TACTICS: dict[int, tuple[int, int]] = {
+    64: (16, 32),
+    128: (32, 36),
+    256: (32, 48),
+    512: (64, 6),
+}
+
+#: Pinned tactics by geometry `(num_experts, top_k, hidden, intermediate)`.
+_TACTIC_TABLES: dict[tuple[int, int, int, int], dict[int, tuple[int, int]]] = {
+    DECODE_TACTICS_GEOMETRY: DECODE_TACTICS,
+    QWEN4_DECODE_TACTICS_GEOMETRY: QWEN4_DECODE_TACTICS,
+}
+
+
 @cache
 def _runner():
     """The SwiGlu trtllm-gen runner object the AutoTuner path also uses (one per act type;
@@ -96,17 +118,17 @@ def _runner():
 
 
 @cache
-def _checked_tactic(bucket: int) -> tuple[int, int] | None:
-    """`DECODE_TACTICS[bucket]` if it is a valid config for the bucket's row count, else None
-    (the AutoTuner path), warned once per bucket."""
-    tactic = DECODE_TACTICS[bucket]
-    num_experts, top_k, hidden, intermediate = DECODE_TACTICS_GEOMETRY
+def _checked_tactic(geometry: tuple[int, int, int, int], bucket: int) -> tuple[int, int] | None:
+    """The pinned tactic of `geometry`'s table at `bucket` if it is a valid config for the
+    bucket's row count, else None (the AutoTuner path), warned once per bucket."""
+    tactic = _TACTIC_TABLES[geometry][bucket]
+    num_experts, top_k, hidden, intermediate = geometry
     valid = _runner().get_valid_configs(top_k, hidden, intermediate, num_experts, bucket)
     if list(tactic) not in [list(t) for t in valid]:
         logger.warning(
-            f"pinned tactic {tactic} for {bucket} rows is not a valid config of this build's "
-            "trtllm-gen FP4 MoE runner; using the AutoTuner for this bucket. Re-measure "
-            "DECODE_TACTICS."
+            f"pinned tactic {tactic} for {bucket} rows at {geometry} is not a valid config of "
+            "this build's trtllm-gen FP4 MoE runner; using the AutoTuner for this bucket. "
+            "Re-measure the pinned tactics."
         )
         return None
     return tactic
@@ -116,12 +138,14 @@ def _pinned_tactic(
     num_tokens: int, num_experts: int, top_k: int, hidden: int, intermediate: int
 ) -> tuple[int, int] | None:
     """The pinned tactic for this call, or None for the AutoTuner path."""
-    if (num_experts, top_k, hidden, intermediate) != DECODE_TACTICS_GEOMETRY:
+    geometry = (num_experts, top_k, hidden, intermediate)
+    table = _TACTIC_TABLES.get(geometry)
+    if table is None:
         return None
     bucket = last_positive_power_of_2(num_tokens)
-    if bucket not in DECODE_TACTICS or AutoTuner.get().is_tuning_mode:
+    if bucket not in table or AutoTuner.get().is_tuning_mode:
         return None
-    return _checked_tactic(bucket)
+    return _checked_tactic(geometry, bucket)
 
 
 def run_renorm_moe(
@@ -281,6 +305,10 @@ class Fp4BlockScaleMoeRenormRouted(OpWrapper):
             why="16384 rows: max_num_tokens of the tuned config; past the 8192 tuning bucket",
             spec=_ckpt(16384),
         ),
+        Cell(
+            why="24576 rows: a CTX's max_num_tokens of 24576 stepped in one launch",
+            spec=_ckpt(24576),
+        ),
         # The windows: tep4 / dep4 a 128-expert window at I 640, tep2 / dep2 a 256-expert window,
         # dep8 a 64-expert window, tp4 all 512 experts at its 160-wide slice padded to 256, tp2 at
         # its 320-wide slice padded to 384. Rows: 1 (decode), 4 (an MTP-3 verify step), 5 (past
@@ -333,7 +361,7 @@ class Fp4BlockScaleMoeRenormRouted(OpWrapper):
     (`renorm_moe_routing_op` -> pre-routed runner): bitwise-equal finalized
     output at every cell (the test re-drives this), and at bring-up on randn /
     coarse / large-magnitude / all-equal logits, bf16 and fp32 logits,
-    1..16384 rows. Both kernels rank by a packed
+    1..24576 rows. Both kernels rank by a packed
     (twiddled value, 65535 - index) key (ties to the lower expert index), take
     an fp32 `expf` softmax over the k with the same 32-lane warp reduction, and
     round the weight to bf16 once.
@@ -369,8 +397,8 @@ class Fp4BlockScaleMoeRenormRouted(OpWrapper):
       window       the whole 512 at I 640 (tp1), 128 of 512 at I 640 (every offset), 256 of
                    512 at I 640 (both offsets), 64 of 512 at I 640 (offsets 0, 192 and 448),
                    512 at I 256 (tp4) and at I 384 (tp2)
-      T            the whole layer certified at 1, 128 and 16384 (max_num_tokens of the tuned
-                   config), the windows at their cells' rows, 1 to 8192.
+      T            the whole layer certified at 1, 128, 16384 (max_num_tokens of the tuned
+                   config) and 24576, the windows at their cells' rows, 1 to 8192.
                    Autotuner buckets stop at 8192, the op's
                    `tune_max_num_tokens` default, which this entry does not
                    pass: a call past 8192 rows runs the 8192 bucket's tactic

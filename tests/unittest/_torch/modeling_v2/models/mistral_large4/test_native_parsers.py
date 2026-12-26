@@ -19,10 +19,8 @@ import re
 import pytest
 from test_common.mistral_tekken import load_tekken
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    MistralLarge4ReasoningParser,
-    ReasoningParserFactory,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.mistral_large_4 import MistralLarge4ReasoningParser
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.chat_utils import make_tool_call_id
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam
@@ -30,13 +28,13 @@ from tensorrt_llm.serve.openai_server import (
     _build_tool_strict_guided_decoding_params,
     _configure_parser_special_token_decoding,
 )
+from tensorrt_llm.serve.parsers.tool.mistral_large_4_parser import MistralLarge4ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.postprocess_handlers import (
     ChatPostprocArgs,
     apply_reasoning_parser,
     apply_tool_parser,
 )
-from tensorrt_llm.serve.tool_parser.mistral_large_4_parser import MistralLarge4ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 

@@ -117,8 +117,8 @@ def test_attention_matches_original_shapes_masks_and_strides(packed):
     mask = torch.tensor([[1, 1, 0, 1, 1], [1, 0, 0, 1, 1], [1, 1, 1, 1, 1]]).bool()
     calls = []
 
-    def attention(q, k, v, *, timestep, key_padding_mask=None):
-        calls.append((q.shape, q.stride(1), key_padding_mask, timestep))
+    def attention(q, k, v, *, timestep, token_tags, key_padding_mask=None):
+        calls.append((q.shape, q.stride(1), key_padding_mask, timestep, token_tags))
         return F.scaled_dot_product_attention(
             q, k, v, attn_mask=None if key_padding_mask is None else key_padding_mask[:, None]
         )
@@ -138,6 +138,8 @@ def test_attention_matches_original_shapes_masks_and_strides(packed):
     assert torch.equal(calls[1][2], mask[1:])
     assert calls[0][3].tolist() == [7]
     assert calls[1][3].tolist() == [8, 9]
+    assert [c[4].tolist() for c in calls] == [[1, 1, 0, 0], [1, 1, 1, 0, 0]]
+    assert [c[4].dtype for c in calls] == [torch.int32] * 2
 
 
 def test_sensitive_projections_receive_original_shapes():

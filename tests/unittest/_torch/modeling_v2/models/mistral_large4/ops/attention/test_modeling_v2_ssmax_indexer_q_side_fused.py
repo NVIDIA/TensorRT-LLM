@@ -2,14 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the ssmax_indexer_q_side_fused entry.
 
-Every cell is gated bit for bit, codes and weights, against the entry's `reference` (the
-composed references of `ssmax_scaling` and `cute_dsl_indexer_q_side_fused`, each bit-exact
-for its own op), and against the three calls it replaces run on the same inputs:
-`ssmax_scaling`, the head weights' fp32 copy and `cute_dsl_indexer_q_side_fused`. Nothing is
-left to accumulation order, so the band is zero.
-
-The old-versus-new test states that equivalence on its own, with `torch.equal` on the codes' and
-weights' bit patterns over every cell's random inputs.
+Every cell is gated bit for bit, codes and weights, against the entry's `reference` (SSMax
+scaling followed by interleaved RoPE, UE8M0 FP8 quantization and head-weight folding). Nothing
+is left to accumulation order, so the band is zero.
 """
 
 import math
@@ -18,15 +13,8 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_q_side_fused import (  # noqa: E501
-    build,
-    cute_dsl_indexer_q_side_fused,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused as op,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
-    ssmax_scaling,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -41,14 +29,6 @@ POISON = 0x7F
 #: The NVFP4 checkpoint's `rope_parameters`: YaRN factor 2048 over an original 512 positions,
 #: theta 1e4, beta_fast 32, beta_slow 1, and LeRoPE's per-frequency exp(alpha).
 THETA, FACTOR, ORIGINAL_MAX, BETA_FAST, BETA_SLOW = 1.0e4, 2048.0, 512, 32.0, 1.0
-
-_COMPILED = {}
-
-
-def _compiled():
-    if "q_side" not in _COMPILED:
-        _COMPILED["q_side"] = build(torch.cuda.current_device(), is_neox=False)
-    return _COMPILED["q_side"]
 
 
 def _yarn_table(positions: int, gen: torch.Generator) -> torch.Tensor:
@@ -140,16 +120,6 @@ def _calls(spec, seed):
         yield args
 
 
-def _replaced(args):
-    """The three calls the entry replaces, into fresh buffers."""
-    q, pos, s, b, table, wq, scale, q_fp8, weights = args
-    out_fp8, out_w = torch.empty_like(q_fp8), torch.empty_like(weights)
-    return cute_dsl_indexer_q_side_fused(
-        ssmax_scaling(q, pos, s, b), pos, table, wq.float().contiguous(), scale, out_fp8, out_w,
-        is_neox=False, compiled=_compiled(),
-    )  # fmt: skip
-
-
 def _compare(out, want, what: str) -> None:
     (q_fp8, weights), (want_fp8, want_weights) = out, want
     bad = q_fp8.view(torch.uint8) != want_fp8.view(torch.uint8)
@@ -202,11 +172,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         )
         where = f"positions {int(args[1].min())}..{int(args[1].max())}"
         _compare(out, op.reference(*args), f"the reference at {where}")
-        _compare(
-            out,
-            _replaced(args),
-            f"ssmax_scaling + fp32 copy + cute_dsl_indexer_q_side_fused at {where}",
-        )
 
 
 def test_ssmax_and_rope_both_move_the_codes() -> None:
@@ -260,20 +225,3 @@ def test_guard_refuses(case, match) -> None:
     with validating(op):
         with pytest.raises(ValueError, match=match):
             op(*args)
-
-
-def _assert_old_equals_new(args, what: str) -> None:
-    """The fused call into poisoned buffers against the three calls it replaces."""
-    q, pos, s, b, table, wq, scale, q_fp8, weights = args
-    new_fp8 = torch.full_like(q_fp8.view(torch.uint8), POISON).view(torch.float8_e4m3fn)
-    new_w = torch.full_like(weights, float("nan"))
-    op(q, pos, s, b, table, wq, scale, new_fp8, new_w)
-    old_fp8, old_w = _replaced(args)
-    assert torch.equal(new_fp8.view(torch.uint8), old_fp8.view(torch.uint8)), f"{what}: codes"
-    assert torch.equal(new_w.view(torch.int32), old_w.view(torch.int32)), f"{what}: weights"
-
-
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_bit_equal_to_the_unfused_composition(cell) -> None:
-    for args in _calls(cell.spec, _seed(cell) + 7):
-        _assert_old_equals_new(args, cell.why)

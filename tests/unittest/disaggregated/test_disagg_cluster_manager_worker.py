@@ -64,7 +64,7 @@ async def test_a_server_that_fails_to_start_or_register_raises(
     """A server that could not start or register exits with an error."""
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
-    from tensorrt_llm.serve import openai_server
+    from tensorrt_llm.serve._base import app_builder
 
     class _Uvicorn:
         started = False
@@ -76,7 +76,7 @@ async def test_a_server_that_fails_to_start_or_register_raises(
             while starts and not self.should_exit:
                 await asyncio.sleep(0.01)
 
-    monkeypatch.setattr(openai_server, "create_uvicorn_server",
+    monkeypatch.setattr(app_builder, "create_uvicorn_server",
                         lambda config: _Uvicorn())
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(role=ServerRole.CONTEXT))

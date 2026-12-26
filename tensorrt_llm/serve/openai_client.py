@@ -65,14 +65,15 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (
     _PERF_METRICS_HEADER_BUDGET_BYTES,
     CTX_CHUNK_METRICS_HEADER,
+    ENGINE_CLOCK_SYNC_HEADER,
     RETURN_METRICS_HEADER,
     SERVER_TIMING_HEADER,
     SSE_METRICS_EVENT,
     START_END_TIME_HEADER,
     STEP_METRICS_HEADER,
     ClientMetricsCollector,
-    adjusted_clock_from_headers,
     build_metrics_record_from_headers,
+    clock_sync_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
@@ -89,8 +90,81 @@ _msgpack_encoder = msgspec.msgpack.Encoder()
 MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
+
+# A whole [DONE] event, one that starts a line.
+_SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
+
+
 # A Responses stream opens with these events before the model emits anything.
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
+
+
+# The Responses statuses of a completed turn: incomplete is a token-limit stop.
+_COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
+
+
+class _TurnEndScan:
+    """How a stream's turn ended, for a router that sizes turns.
+
+    `status` is "error" once an in-band error event starts, which a chat or completions worker sends
+    before [DONE]. For a Responses stream it is the status in the terminal event's payload, once the
+    whole event has passed; a cancelled response also ends in `response.completed`. Only frames that
+    start at a frame boundary count.
+    """
+
+    # JSON payloads escape newlines, so these match only at a frame boundary.
+    _ERROR_START = b'\n\ndata: {"error": '
+    _STARTS = (
+        _ERROR_START,
+        *(
+            f"\n\nevent: response.{kind}\n".encode()
+            for kind in ("completed", "incomplete", "failed")
+        ),
+    )
+    _END = b"\n\n"
+    _START_TAIL = max(len(start) for start in _STARTS) - 1
+
+    def __init__(self) -> None:
+        # The stream start counts as a frame boundary.
+        self._tail = b"\n\n"
+        # The terminal event once it has started, from its event line's newline on.
+        self._frame: Optional[bytes] = None
+        self.status: Optional[str] = None
+
+    def feed(self, chunk: bytes) -> None:
+        if self.status is not None:
+            return
+        if self._frame is None:
+            text = self._tail + chunk
+            found = [(at, start) for start in self._STARTS if (at := text.find(start)) >= 0]
+            if not found:
+                self._tail = text[-self._START_TAIL :]
+                return
+            at, start = min(found)
+            if start == self._ERROR_START:
+                self.status = "error"
+                return
+            # The event line's newline can open the closing blank line.
+            self._frame = text[at + len(start) - 1 :]
+        else:
+            self._frame += chunk
+        end = self._frame.find(self._END)
+        if end >= 0:
+            self.status = _terminal_status(self._frame[:end])
+
+
+def _terminal_status(frame: bytes) -> str:
+    """The response status in a Responses terminal event's data, or "" if it has none."""
+    data = b"".join(
+        line[len(b"data: ") :] for line in frame.split(b"\n") if line.startswith(b"data: ")
+    )
+    try:
+        event = json.loads(data)
+    except ValueError:
+        return ""
+    response = event.get("response") if isinstance(event, dict) else None
+    status = response.get("status") if isinstance(response, dict) else None
+    return status if isinstance(status, str) else ""
 
 
 def _has_responses_output_event(chunk: bytes) -> bool:
@@ -265,11 +339,13 @@ class OpenAIClient(ABC):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
     ) -> None:
         """Finish the request in the router.
 
         ``success`` lets the router distinguish completed vs failed requests
-        (e.g. for routed-block tracking).
+        (e.g. for routed-block tracking). `turn_completed`, given only to a
+        router that sizes turns, overrides it for sizing.
         """
         ...
 
@@ -639,9 +715,9 @@ class OpenAIHttpClient(OpenAIClient):
             await resp_generator.__anext__()
             return resp_generator
         success = False
+        response = None
         renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
         try:
-            response = None
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
@@ -656,12 +732,33 @@ class OpenAIHttpClient(OpenAIClient):
             success = True
             return response
         finally:
+            turn_completed = self._turn_completed(
+                request, response.status if isinstance(response, ResponsesResponse) else None
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
                 if not success:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                )
+
+    def _sizes_turns(self) -> bool:
+        """Whether the router sizes turns, and so takes turn_completed."""
+        return getattr(self._router, "sizes_turns", False) is True
+
+    def _turn_completed(self, request: UCompletionRequest, status: Optional[str]) -> Optional[bool]:
+        """Whether the turn completed, for a router that sizes turns; else None.
+
+        A Responses turn completes with status completed or incomplete (a token limit). Any other
+        turn does not complete after an in-band error; otherwise None leaves it to the success.
+        """
+        if not self._sizes_turns():
+            return None
+        if isinstance(request, ResponsesRequest):
+            return status in _COMPLETED_RESPONSES_STATUSES
+        return False if status == "error" else None
 
     def _reservation_renewal_interval_s(self) -> Optional[float]:
         interval = getattr(self._router, "reservation_renewal_interval_s", None)
@@ -796,6 +893,12 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
+        # The previous reads' last bytes, enough to find a [DONE] split across reads; the stream
+        # start counts as a line start.
+        tail = b"\n"
+        keep = len(_SSE_DONE_TAIL) - 1
+        # Only a router that sizes turns reads how the turn ended.
+        turn_scan = _TurnEndScan() if self._sizes_turns() else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -806,11 +909,18 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    if chunk == _SSE_DONE_EVENT:
-                        success = True
+                    # A stream that has carried a whole [DONE] succeeded, whatever follows it.
+                    if not success:
+                        success = _SSE_DONE_TAIL in chunk or _SSE_DONE_TAIL in tail + chunk[:keep]
+                        tail = chunk[-keep:] if len(chunk) >= keep else (tail + chunk)[-keep:]
+                    if turn_scan is not None:
+                        turn_scan.feed(chunk)
                     yield chunk
             success = True
         finally:
+            turn_completed = self._turn_completed(
+                request, None if turn_scan is None else turn_scan.status
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
@@ -818,7 +928,9 @@ class OpenAIHttpClient(OpenAIClient):
                 # and cancellation. Individual HTTP attempts must not release it.
                 if not success:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                )
 
     async def _post_with_retry(
         self,
@@ -910,9 +1022,10 @@ class OpenAIHttpClient(OpenAIClient):
                 ) as http_response:
                     response_started = True
                     response_clock = AdjustedSteadyClock()
+                    http_clock_error_bound_s: Optional[float] = None
                     if self._request_perf_metrics:
                         destination_time = get_steady_clock_now_in_seconds()
-                        response_clock = adjusted_clock_from_headers(
+                        response_clock, http_clock_error_bound_s = clock_sync_from_headers(
                             http_response.headers, start_time, destination_time
                         )
                     content_type = http_response.headers.get("Content-Type", "")
@@ -931,6 +1044,7 @@ class OpenAIHttpClient(OpenAIClient):
                             role,
                             request_id=request_id,
                             adjusted_clock=response_clock,
+                            http_error_bound_s=http_clock_error_bound_s,
                         )
                         if hooks and response_metrics:
                             hooks.on_perf_metrics(
@@ -976,6 +1090,7 @@ class OpenAIHttpClient(OpenAIClient):
                                 hooks,
                                 req_id,
                                 response_clock,
+                                http_clock_error_bound_s,
                             )
                         ) as response_generator:
                             async for line in response_generator:
@@ -1085,6 +1200,7 @@ class OpenAIHttpClient(OpenAIClient):
         hooks: Optional[ResponseHooks] = None,
         req_id: Optional[int] = None,
         response_clock: Optional[AdjustedSteadyClock] = None,
+        http_clock_error_bound_s: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
         assert request.stream, "Request is not streaming"
         assert "text/event-stream" in http_response.headers.get("Content-Type", ""), (
@@ -1166,6 +1282,7 @@ class OpenAIHttpClient(OpenAIClient):
                         START_END_TIME_HEADER,
                         STEP_METRICS_HEADER,
                         CTX_CHUNK_METRICS_HEADER,
+                        ENGINE_CLOCK_SYNC_HEADER,
                     ):
                         if header in headers and not isinstance(headers[header], str):
                             raise TypeError(f"perf metrics header {header} must be a string")
@@ -1173,6 +1290,7 @@ class OpenAIHttpClient(OpenAIClient):
                         headers,
                         _metrics_phase(self._role),
                         adjusted_clock=response_clock,
+                        http_error_bound_s=http_clock_error_bound_s,
                     )
                 except (TypeError, ValueError) as error:
                     logger.warning("Ignoring malformed perf metrics event: %s", error)
@@ -1196,13 +1314,16 @@ class OpenAIHttpClient(OpenAIClient):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        # Only a router that sizes turns takes turn_completed.
+        extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         if req_id is None:
-            await self._router.finish_request(request, self._session, success=success)
+            await self._router.finish_request(request, self._session, success=success, **extra)
         else:
             await self._router.finish_request(
-                request, self._session, success=success, req_id=req_id
+                request, self._session, success=success, req_id=req_id, **extra
             )
 
     async def shutdown(self) -> None:

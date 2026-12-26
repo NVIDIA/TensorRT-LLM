@@ -28,7 +28,7 @@ from .eagle3 import Eagle3OneModelWorker
 from .interface import _real_draft_rows
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import EagleDecodingConfig
+    from ...llmapi.llm_args import Eagle3DecodingConfig
 
 
 @torch.compile(options={"max-autotune": True})
@@ -181,7 +181,10 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
     verifies_on_target_shard = False
 
     def __init__(
-        self, spec_config: "EagleDecodingConfig", mapping, use_separate_draft_kv_cache: bool = False
+        self,
+        spec_config: "Eagle3DecodingConfig",
+        mapping,
+        use_separate_draft_kv_cache: bool = False,
     ):
         """Initialize dynamic-tree specific buffers and helper ops."""
         super().__init__(

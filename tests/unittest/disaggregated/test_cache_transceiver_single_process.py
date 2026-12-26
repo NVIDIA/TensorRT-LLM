@@ -216,6 +216,8 @@ class KvCacheConfigV2:
     # Stand-in for KvCacheConfig.enable_disagg_completion_reservation, which
     # KVCacheManagerV2.__init__() reads.
     enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    disagg_gen_prealloc_tokens: int = 0
 
 
 # ---------------------------------------------------------------------------

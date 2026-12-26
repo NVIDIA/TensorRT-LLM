@@ -16,7 +16,18 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
 import torch
@@ -1726,7 +1737,13 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
-class MiniMaxM3VLInputProcessor:
+if TYPE_CHECKING:
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor as _InputProcessorBase
+else:
+    _InputProcessorBase = object
+
+
+class MiniMaxM3VLInputProcessor(_InputProcessorBase):
     """LLM-API input processor for MiniMax-M3 VL multimodal requests.
 
     Designed to participate in TRT-LLM's multimodal input-processing

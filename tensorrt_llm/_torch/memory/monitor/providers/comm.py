@@ -41,12 +41,13 @@ from .native import optional_trtllm_op
 __all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", "SymmMemProvider"]
 
 
-class SymmMemProvider(ComponentProvider[torch.Tensor]):
+class SymmMemProvider(ComponentProvider[object]):
     """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address.
 
-    Covers both ``SymmetricMemoryAllReduce`` workspaces and MegaMoE symmetric
-    staging/profiling buffers registered at allocation time (and re-registered
-    on process-cache hits and when a subsequent monitored executor starts).
+    Covers ``SymmetricMemoryAllReduce`` buffers, ``SymmetricMemoryAllGather``
+    handles (via ``buffer_ptrs[rank]`` and ``buffer_size``), and MegaMoE
+    symmetric buffers. MegaMoE process-cached buffers re-register on cache hits
+    and when a subsequent monitored executor starts.
     """
 
     name = "comm.symm_mem"
@@ -54,9 +55,24 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
 
     def collect(self) -> list[Entry]:
         buffers: dict[int, int] = {}
-        for buffer in self.members():
-            ptr = buffer.data_ptr()
-            size = buffer.numel() * buffer.element_size()
+        for item in self.members():
+            if isinstance(item, torch.Tensor):
+                ptr = item.data_ptr()
+                size = item.numel() * item.element_size()
+            else:
+                # PyTorch _SymmetricMemory handle returned by get_symm_mem_workspace().
+                rank = getattr(item, "rank", 0)
+                ptrs = getattr(item, "buffer_ptrs", None)
+                size = getattr(item, "buffer_size", 0)
+                if (
+                    not ptrs
+                    or not isinstance(rank, int)
+                    or not (0 <= rank < len(ptrs))
+                    or not isinstance(size, int)
+                    or size <= 0
+                ):
+                    continue
+                ptr = int(ptrs[rank])
             buffers[ptr] = max(buffers.get(ptr, 0), size)
         if not buffers:
             return []
@@ -76,11 +92,10 @@ class SymmMemProvider(ComponentProvider[torch.Tensor]):
 class McastAllReduceProvider:
     """MNNVL/NVLS allreduce multicast workspaces (``McastGPUBuffer``).
 
-    Kept in class-level dicts on ``MNNVLAllReduce``: the active workspace per
-    mapping, and workspaces retired by a resize but kept alive for graphs
-    that still point at them. Sized from each workspace's unicast view, which
-    spans the whole allocation, rather than from a buffer count restated
-    here.
+    Reads class-level dicts on ``MNNVLAllReduce``: active per-mapping
+    workspaces, retired workspaces kept alive for graphs, and fused
+    residual-RMSNorm ``_SlotWorkspace`` buffers. Sized from each workspace's
+    unicast view, which spans the whole allocation.
     """
 
     name = "comm.mcast_allreduce"
@@ -100,12 +115,37 @@ class McastAllReduceProvider:
 
         total = 0
         counted = 0
+        seen_ptrs: set[int] = set()
         for workspace in workspaces:
             view = workspace.get("uc_buffer") if isinstance(workspace, dict) else None
             if view is None:
                 continue
+            ptr = view.data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
             total += view.numel() * view.element_size()
             counted += 1
+
+        # Include mnnvl_fused_allreduce._SlotWorkspace multicast buffers held in fused_norm_kernels.
+        fused_kernels = getattr(MNNVLAllReduce, "fused_norm_kernels", None)
+        if isinstance(fused_kernels, dict):
+            for pair in list(fused_kernels.values()):
+                if not isinstance(pair, tuple):
+                    continue
+                for kernel in pair:
+                    slot = getattr(kernel, "slot", None)
+                    slot_bufs = getattr(slot, "_buffers", None) if slot is not None else None
+                    uc = slot_bufs[0] if isinstance(slot_bufs, tuple) and slot_bufs else None
+                    if not isinstance(uc, torch.Tensor):
+                        continue
+                    ptr = uc.data_ptr()
+                    if ptr in seen_ptrs:
+                        continue
+                    seen_ptrs.add(ptr)
+                    total += uc.numel() * uc.element_size()
+                    counted += 1
+
         if not counted:
             return []
         return [

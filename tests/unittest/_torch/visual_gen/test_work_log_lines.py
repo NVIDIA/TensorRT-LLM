@@ -34,7 +34,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.serve import openai_video_routes
+from tensorrt_llm.serve.api.visual_gen import serving_videos
 from tensorrt_llm.visual_gen import (
     AttentionConfig,
     TeaCacheConfig,
@@ -319,6 +319,7 @@ def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeyp
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
     )
 
@@ -336,7 +337,10 @@ def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeyp
     executor.rank = 0
     executor.device_id = 0
     executor.memory_monitor = SimpleNamespace(
-        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+        startup=contextlib.nullcontext,
+        claim_weights=lambda pipeline: None,
+        arm=lambda: None,
+        release=lambda: None,
     )
     executor.visual_gen_args = VisualGenArgs()
     executor.response_queue = queue.Queue()
@@ -397,8 +401,8 @@ def test_denoise_line_of_a_request_whose_handoff_failed_gives_the_requested_valu
 
 def test_request_line_maps_the_job_to_its_engine_request():
     handle = SimpleNamespace(request_id=7)
-    with patch.object(openai_video_routes.logger, "info") as info:
-        openai_video_routes._log_engine_request("video_abc", handle)
+    with patch.object(serving_videos.logger, "info") as info:
+        serving_videos._log_engine_request("video_abc", handle)
     assert _lines(info, "visual_gen_request: ") == [
         {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
     ]

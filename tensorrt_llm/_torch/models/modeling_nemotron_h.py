@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from torch import nn
@@ -39,7 +39,8 @@ from ..distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
-from ..modules.linear import Linear, TensorParallelMode
+from ..modules.linear import (Linear, TensorParallelMode,
+                              is_static_nvfp4_input_eligible)
 from ..modules.mamba.mamba2_mixer import Mamba2Mixer
 from ..modules.mamba.replay_metadata import ReplayMamba2Metadata
 from ..modules.mlp import MLP
@@ -307,6 +308,8 @@ class NemotronHMOE(nn.Module):
                 quant_config=model_config.get_quant_config(),
                 skip_create_weights_in_init=model_config.
                 skip_create_weights_in_init,
+                force_dynamic_quantization=model_config.
+                force_dynamic_quantization,
                 lora=self.fc1_latent_lora,
                 use_custom_cublas_mm=use_custom_cublas_mm,
             )
@@ -322,6 +325,8 @@ class NemotronHMOE(nn.Module):
                 quant_config=model_config.get_quant_config(),
                 skip_create_weights_in_init=model_config.
                 skip_create_weights_in_init,
+                force_dynamic_quantization=model_config.
+                force_dynamic_quantization,
                 lora=self.fc2_latent_lora,
                 use_custom_cublas_mm=use_custom_cublas_mm,
             )
@@ -578,20 +583,17 @@ class NemotronHLayer(DecoderLayer):
         }.get(self.layer_type)
         if first_linear_attr:
             first_linear = getattr(self.mixer, first_linear_attr, None)
-            if first_linear and hasattr(first_linear, "input_scale"):
+            if is_static_nvfp4_input_eligible(first_linear):
                 self.norm.nvfp4_scale = first_linear.input_scale
                 return
 
         # Special handling for MoE layer: fetch shared_expert.up_proj.input_scale
         # as representation of the input scale.
         if self.is_moe_layer:
-            if (hasattr(self.mixer, "shared_experts")
-                    and self.mixer.shared_experts is not None
-                    and hasattr(self.mixer.shared_experts, "up_proj")
-                    and hasattr(self.mixer.shared_experts.up_proj,
-                                "input_scale") and
-                    self.mixer.shared_experts.up_proj.input_scale is not None):
-                self.norm.nvfp4_scale = self.mixer.shared_experts.up_proj.input_scale
+            shared_experts = getattr(self.mixer, "shared_experts", None)
+            shared_up_proj = getattr(shared_experts, "up_proj", None)
+            if is_static_nvfp4_input_eligible(shared_up_proj):
+                self.norm.nvfp4_scale = shared_up_proj.input_scale
                 # Enable high precision output for MoE layer.
                 self.norm.return_hp_output = True
                 return
@@ -811,7 +813,7 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
             rms_epsilon = model_config.pretrained_config.layer_norm_epsilon
         else:
             raise ValueError("layer_norm_epsilon or rms_norm_eps is not set")
-        model_config.pretrained_config.rms_norm_eps = rms_epsilon
+        setattr(model_config.pretrained_config, "rms_norm_eps", rms_epsilon)
 
         self._normalize_puzzle_config(model_config.pretrained_config)
 
@@ -861,7 +863,8 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                 "Set speculative_config.speculative_model to a separate MTP "
                 "head replacement checkpoint, or use a target checkpoint that "
                 "embeds MTP.")
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -1051,7 +1054,8 @@ class NemotronHMTPDecoderLayer(NemotronHLayer):
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -1101,6 +1105,8 @@ class NemotronHMTPDecoderLayer(NemotronHLayer):
                     quant_config=model_config.quant_config,
                     skip_create_weights_in_init=model_config.
                     skip_create_weights_in_init,
+                    force_dynamic_quantization=model_config.
+                    force_dynamic_quantization,
                     use_custom_cublas_mm=use_custom_cublas_mm,
                 )
             else:
@@ -1115,6 +1121,8 @@ class NemotronHMTPDecoderLayer(NemotronHLayer):
                     reduce_output=True,
                     skip_create_weights_in_init=model_config.
                     skip_create_weights_in_init,
+                    force_dynamic_quantization=model_config.
+                    force_dynamic_quantization,
                     use_custom_cublas_mm=use_custom_cublas_mm,
                 )
 

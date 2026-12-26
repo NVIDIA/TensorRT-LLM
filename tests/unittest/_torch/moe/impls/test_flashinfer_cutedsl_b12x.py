@@ -463,6 +463,8 @@ def _leaf_with_recorded_kernels(
     leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
     log: list,
     monkeypatch,
+    *,
+    cutlass_contexts: list[MoERunContext] | None = None,
 ) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
     """A leaf whose two kernels -- b12x and the inherited CUTLASS NVFP4
     ``run_moe`` -- only record that they ran.
@@ -473,6 +475,8 @@ def _leaf_with_recorded_kernels(
 
     def cutlass_run_moe(self, ctx: MoERunContext, *, workspace=None) -> torch.Tensor:
         log.append("cutlass")
+        if cutlass_contexts is not None:
+            cutlass_contexts.append(ctx)
         return torch.zeros(ctx.x.shape, dtype=ctx.output_dtype)
 
     monkeypatch.setattr(TrtllmCutlassNvfp4Impl, "run_moe", cutlass_run_moe)
@@ -631,12 +635,23 @@ def test_cutlass_route_writes_the_requested_output_dtype(monkeypatch):
     """The NVFP4 prefill route is the CUTLASS op, which writes any
     high-precision dtype; only the b12x route is bound to bfloat16."""
     log = []
-    leaf = _leaf_with_recorded_kernels(FlashinferCutedslNvfp4Impl, log, monkeypatch)
-
-    out = leaf.run_moe(_run_context(_PREFILL_TOKENS, output_dtype=torch.float16))
-
+    contexts: list[MoERunContext] = []
+    leaf = _leaf_with_recorded_kernels(
+        FlashinferCutedslNvfp4Impl, log, monkeypatch, cutlass_contexts=contexts
+    )
+    ctx = _run_context(_PREFILL_TOKENS, output_dtype=torch.float16)
+    out = leaf.run_moe(ctx)
     assert log == ["cutlass"]
+    assert contexts[0] is ctx
     assert out.dtype == torch.float16
+
+    packed = _run_context(
+        _PREFILL_TOKENS, x=torch.zeros((_PREFILL_TOKENS, 4), dtype=torch.uint8), output_dtype=None
+    )
+    out = leaf.run_moe(packed)
+    assert contexts[1] is not packed
+    assert contexts[1].output_dtype == out.dtype == torch.bfloat16
+    assert packed.output_dtype is None
 
 
 @pytest.mark.parametrize("leaf_cls,num_tokens,kernel", B12X_ROUTES)

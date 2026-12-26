@@ -20,7 +20,12 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import GroupedGemmInputsHelper
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_utils import PostInitCaller, remove_weights, skip_forward
+from tensorrt_llm._torch.models.modeling_utils import (
+    PostInitCaller,
+    declares_recurrent_state,
+    remove_weights,
+    skip_forward,
+)
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
@@ -35,7 +40,6 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
     get_qwen3_hybrid_layer_masks,
-    is_hybrid_linear,
     is_kimi_linear,
     is_mla,
     is_nemotron_hybrid,
@@ -1185,7 +1189,7 @@ class Runner:
 
         # Hybrids below also carry MLA fields, but only some of their layers
         # are MLA, so the pure-MLA route must exclude them.
-        if is_mla(config) and not is_hybrid_linear(config):
+        if is_mla(config) and not declares_recurrent_state(model_config):
             layer_mask = [i in layer_indices for i in range(config.num_hidden_layers)]
             num_layers = sum(layer_mask)
             kv_cache_manager = kv_cache_manager_cls(

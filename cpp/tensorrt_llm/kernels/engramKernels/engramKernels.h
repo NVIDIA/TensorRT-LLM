@@ -30,6 +30,9 @@ namespace kernels::engram
 
 constexpr int kEngramHiddenSize = 5120;
 constexpr int kEngramHcMult = 4;
+constexpr int kEngramFoldSlots = 6;
+constexpr int kEngramFoldBlockSize = 16;
+constexpr float kEngramE2m1Max = 6.F;
 constexpr int kEngramSfBlockSize = 32;
 constexpr int kEngramSfCols = kEngramHiddenSize / kEngramSfBlockSize;
 constexpr int kEp2MaxCtas = 128;
@@ -56,6 +59,7 @@ struct AdpHashExchangeParams
     int32_t capacity = 0;
     int32_t heads = 0;
     int32_t sleepNs = 128;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 high-MLP 256-bit Grace C2C UVA Engram owner push.
@@ -84,6 +88,7 @@ struct AdpOwnerPushParams
     int32_t dim = 256;
     int32_t rpt = 4;
     bool mxfp4 = false;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 single-CTA ADP receive flag wait.
@@ -95,11 +100,17 @@ struct AdpReceiveWaitParams
     int32_t rank = 0;
     int32_t nranks = 0;
     int32_t sleepNs = 64;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ MXFP8).
 struct FusedEngramGateCollapseNormParams
 {
+    // With packed rows, xPrev contains only the shared expert. Scales are BF16 block maxima.
+    uint8_t const* packed = nullptr;
+    __nv_bfloat16 const* scales = nullptr;
+    int64_t const* experts = nullptr;
+    int32_t numExperts = 0;
     __nv_bfloat16 const* xPrev = nullptr;
     __nv_bfloat16 const* hiddenIn = nullptr;
     float const* postMixPrev = nullptr;

@@ -973,6 +973,12 @@ class SpecMetadata:
     host_position_ids: Optional[torch.Tensor] = None
     # The gather ids for logits.
     gather_ids: Optional[torch.Tensor] = None
+    # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
+    # the context draft input, rows [K, hidden]). Row r of the context draft
+    # input reads the prompt token at r's position + 1. Set by each full input
+    # preparation (fast paths carry no context rows). The worker takes it off
+    # at the start of each forward and hands it to draft step 0.
+    prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0
     # The number of tokens for speculative model/layer of different rank
@@ -2116,11 +2122,15 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            step_inputs.copy_metadata_(
+            device_copy.copy(
+                CopySite.SPEC_BATCH_SLOT_IDS,
                 self.batch_slot_ids[:len(per_request_slot_ids)],
-                torch.tensor(per_request_slot_ids,
-                             dtype=torch.long,
-                             pin_memory=prefer_pinned()),
+                torch.tensor(
+                    per_request_slot_ids,
+                    dtype=torch.long,
+                    pin_memory=prefer_pinned() and
+                    not device_copy.merges_now(CopySite.SPEC_BATCH_SLOT_IDS),
+                ),
             )
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
@@ -2702,6 +2712,9 @@ class SpecWorkerBase(nn.Module, ABC):
 
     def snapshot_managed_draft_history(self) -> None:
         """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
+
+    def release_ctx_buffers(self) -> None:
+        """Release worker-owned context cache arenas on terminal executor teardown; a no-op by default."""
 
     def _commit_accepted_base_state(self,
                                     acceptance: SpeculativeAcceptance) -> None:
@@ -3588,6 +3601,20 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        # The samplers divide by the temperature before normalizing. Below 1, that
+        # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
+        # sampled below 1, greedy ones included, are shifted by their maximum. The shift
+        # changes no argmax and leaves every logit at or below zero. It changes no
+        # softmax either. A logit more than float32 max below the maximum becomes -inf,
+        # but its probability at such a temperature is already zero. Dividing a finite
+        # float32 by 1 or more cannot overflow, so those rows stay as they are. A row
+        # with no finite maximum (every token banned) is left as it is. Without the edit
+        # tables (no vocabulary size), every other row is shifted.
+        row_max = edited.amax(dim=-1, keepdim=True)
+        shift = torch.isfinite(row_max)
+        if edit_state is not None:
+            shift &= edit_state.shift_rows[row_slots]
+        edited -= torch.where(shift, row_max, 0.0)
         return edited
 
     def _accept_draft_tokens(self, logits, draft_tokens, num_contexts,

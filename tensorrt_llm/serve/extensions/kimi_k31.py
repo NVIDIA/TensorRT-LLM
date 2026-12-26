@@ -13,13 +13,13 @@ from xgrammar import structural_tag as st
 
 from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
-from tensorrt_llm.serve.serving_extensions import RequiredToolChoiceMode, register_serving_extension
-from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import (
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import (
     KimiK3ToolParser,
     _json_schema_compiles,
     _without_negative_lower_bounds,
 )
+from tensorrt_llm.serve.serving_extensions import RequiredToolChoiceMode, register_serving_extension
 
 
 def _escape_attr(value: str) -> str:
@@ -381,7 +381,7 @@ def _call_tag(tool: Tool) -> st.TagFormat:
     )
 
 
-@register_serving_extension(model_types=("kimi_k31",), reasoning_parsers=("kimi_k31",))
+@register_serving_extension(model_types=("kimi_k31",))
 class K31ServingExtension(KimiK3ServingExtension):
     """Kimi K3's serving semantics for kimi_k31 chat requests, with a grammar for required tool calls."""
 

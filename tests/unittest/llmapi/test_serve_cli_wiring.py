@@ -36,7 +36,7 @@ from tensorrt_llm.commands.serve import (
 )
 from tensorrt_llm.llmapi import SleepConfig
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
+from tensorrt_llm.serve.parsers.tool import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 
@@ -240,7 +240,6 @@ def test_serve_routes_visual_gen_to_its_launcher(
             "--port", "12345",
             "--enable_visual_gen",
             "--middleware", "m.mw_b",
-            "--metadata_server_config_file", cli.metadata_file,
         ],
         standalone_mode=False,
     )  # fmt: skip
@@ -254,8 +253,36 @@ def test_serve_routes_visual_gen_to_its_launcher(
     wiring.expect("port", 12345)
     wiring.expect("model", "org/model-x")
     wiring.expect("visual_gen_args", None, same_object=True)
-    wiring.expect("metadata_server_cfg", _METADATA_SERVER_CFG, same_object=True)
+    wiring.expect("metadata_server_cfg", None, same_object=True)
     wiring.expect("middleware", ("m.mw_b",))
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["enable_visual_gen", "diffusion_model"])
+def test_serve_refuses_metadata_server_config_with_visual_gen(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, explicit: bool
+) -> None:
+    module = _lookup_module("serve")
+    http_recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+    visual_recorder = _record(
+        monkeypatch, "serve", "launch_visual_gen_server", launch_visual_gen_server
+    )
+    parse_calls: list[object] = []
+    monkeypatch.setattr(
+        module,
+        "parse_metadata_server_config_file",
+        lambda path: parse_calls.append(path),
+    )
+    if not explicit:
+        monkeypatch.setattr(module, "get_is_diffusion_only_model", lambda model: True)
+    args = ["serve", "org/model-x", "--metadata_server_config_file", cli.metadata_file]
+    if explicit:
+        args.append("--enable_visual_gen")
+
+    with pytest.raises(click.UsageError, match="--metadata_server_config_file"):
+        main(args=args, standalone_mode=False)
+
+    assert http_recorder.calls == [] and visual_recorder.calls == []
+    assert parse_calls == []
 
 
 @pytest.mark.parametrize("explicit", [True, False], ids=["enable_visual_gen", "diffusion_model"])

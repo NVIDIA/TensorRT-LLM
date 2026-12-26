@@ -392,3 +392,52 @@ def test_fused_gather_finalize_matches_unfused(shape: DeepGemmShape) -> None:
     # Committed gate: tight tolerance (robust across FMA-contraction differences
     # between the Triton and nvcc backends).
     torch.testing.assert_close(out_fused, out_unfused, rtol=1e-2, atol=1e-2)
+
+
+@skip_unsupported
+def test_fused_gather_and_expand_large_dispatch_offsets() -> None:
+    """Exercise both sides of the signed int32 element limit in a padded dispatch."""
+    hidden = 7168
+    # The first live row straddles 2**31 at column 1024. The second starts
+    # rank 37's region in a dispatch with 8192 rows per rank.
+    live_rows = [2**31 // hidden, 37 * 8192]
+    num_rows = live_rows[-1] + 2
+    selected = torch.full((num_rows, 1), -1, dtype=torch.int32, device="cuda")
+    selected[live_rows] = 0
+    inverse = torch.full((num_rows,), -1, dtype=torch.int32, device="cuda")
+    inverse[live_rows] = torch.arange(2, dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
+    expert_map = torch.zeros(2, dtype=torch.int64, device="cuda")
+    # Magnitudes of 256 give a power-of-two FP8 scale of exactly one.
+    h3 = torch.full((1, 2, hidden), 256, dtype=torch.bfloat16, device="cuda")
+    h3[0, 1].neg_()
+    dispatch = triton_fused_gather_finalize(
+        h3=h3,
+        token_final_scales=torch.ones((num_rows, 1), dtype=torch.float32, device="cuda"),
+        unpermuted_row_to_permuted_row=inverse,
+        token_to_expert_map=expert_map,
+        expert_first_token_offset=offsets,
+        token_selected_experts=selected,
+        num_rows=num_rows,
+        hidden_size=hidden,
+        unpadded_hidden_size=hidden,
+        experts_per_token=1,
+        num_experts_per_node=1,
+        ep_rank=0,
+    )
+    torch.testing.assert_close(dispatch[live_rows], h3[0], rtol=0, atol=0)
+    assert torch.count_nonzero(dispatch[-1]) == 0
+
+    # Reuse the large output as the expand input to keep one dispatch buffer live.
+    out_q, out_s = _alloc_outputs(1, 4, hidden, device="cuda")
+    fused_expand_group_quant_fp8(
+        out_q,
+        out_s,
+        dispatch,
+        torch.tensor(live_rows, dtype=torch.int32, device="cuda"),
+        offsets,
+        expert_map,
+        experts_per_token=1,
+        group_size=GROUP_SIZE,
+    )
+    torch.testing.assert_close(out_q[0, :2].bfloat16(), h3[0], rtol=0, atol=0)

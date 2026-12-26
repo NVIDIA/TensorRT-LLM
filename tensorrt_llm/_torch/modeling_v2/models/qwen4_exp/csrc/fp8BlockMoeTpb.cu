@@ -113,6 +113,7 @@ struct alignas(16) Smem
     unsigned long long barTarget;
     int numDistinct;
     int numBlk;
+    int lamportSlot;
     int8_t slotOf[G::kMaxSlots][kRows];
     uint16_t blkJ[G::kMaxBlk];
     uint8_t blkD[G::kMaxBlk];
@@ -278,6 +279,56 @@ __device__ __forceinline__ unsigned long long ldAcquireGpu64(unsigned long long 
 __device__ __forceinline__ void redAddRelease64(unsigned long long* p, unsigned long long v)
 {
     asm volatile("red.release.gpu.global.add.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+}
+
+constexpr uint32_t kLamportSentinelWord = 0x80008000u;
+constexpr uint32_t kLamportSpinLimit = 1u << 26;
+
+__device__ __forceinline__ int32_t ldVolatileI32(int32_t const* p)
+{
+    int32_t v;
+    asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void stVolatileI32(int32_t* p, int32_t v)
+{
+    asm volatile("st.volatile.global.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint4 ldVolatileV4U32(void const* p)
+{
+    uint4 v;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void stVolatileV4U32(void* p, uint4 v)
+{
+    asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t sanitizeBf16x2(uint32_t w)
+{
+    if ((w & 0xFFFFu) == 0x8000u)
+    {
+        w &= 0xFFFF0000u;
+    }
+    if ((w & 0xFFFF0000u) == 0x80000000u)
+    {
+        w &= 0x0000FFFFu;
+    }
+    return w;
+}
+
+__device__ __forceinline__ bool hasLamportSentinelV4(uint4 v)
+{
+    return (v.x & 0xFFFF0000u) == 0x80000000u || (v.y & 0xFFFF0000u) == 0x80000000u
+        || (v.z & 0xFFFF0000u) == 0x80000000u || (v.w & 0xFFFF0000u) == 0x80000000u;
 }
 
 __device__ __forceinline__ uint4 lds128(uint8_t const* p)
@@ -508,6 +559,10 @@ __global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
         // Read past the wait, so the previous call's arrivals have all landed, and before arriving: the counter is a
         // multiple of kStride plus fewer than all of this call's arrivals.
         s.barTarget = (ldAcquireGpu64(counter) / kStride + 1) * kStride;
+        if (p.lamportCounters != nullptr)
+        {
+            s.lamportSlot = ldVolatileI32(p.lamportCounters);
+        }
     }
 
     for (int t = warp; t < T; t += kThreads / 32)
@@ -595,8 +650,13 @@ __global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
         }
     }
     __syncthreads();
-    // Every CTA is resident by now: the next kernel may start its prologue.
-    gridDepLaunchDependents();
+    // Unfused launches release `lamport_tp_sum` (0 HBM loads before wait) here; fused Lamport launches release the
+    // consumer grid after the weight-streaming MMA loop and excess clusters exit, so the consumer's weight prefetch
+    // never contends with FP8 expert streaming and lands on the freed SMs during the NVLink exchange.
+    if (p.lamportCounters == nullptr)
+    {
+        gridDepLaunchDependents();
+    }
     int const nB = s.numBlk;
     if (nB == 0)
     {
@@ -1119,23 +1179,23 @@ __global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
     }
 
     // ---- past the grid counter, each CTA sums its share of the NCa cluster partials: 16 threads a (token, 4 rows)
-    // unit, thread q summing partials q, q + 16, ... in order, then a fixed shuffle tree.
+    // unit, thread q summing partials q, q + 16, ... in order, then a fixed shuffle tree. With the fused Lamport
+    // epilogue, all G CTAs reduce `part` in one parallel pass and publish 16-byte coalesced vectors to the 3 peers
+    // (plus their own rank slice in L2); whole clusters past 16 CTAs then release dependents and exit immediately so
+    // 136 SMs are free for the consumer kernel's weight prefetch while 16 CTAs poll NVLink and store `p.out`.
     __syncthreads();
+    unsigned long long const target = s.barTarget;
     if (threadIdx.x == 0)
     {
         // Every CTA arrives, inactive ones too, so past the wait every CTA is past its prologue.
         fenceAcqRelGpu();
         redAddRelease64(counter, cta == 0 ? kStride - static_cast<unsigned long long>(G - 1) : 1ull);
-        unsigned long long const target = s.barTarget;
         while (ldAcquireGpu64(counter) < target)
         {
         }
     }
     __syncthreads();
     {
-        int const nUnits = T * (kH / 4);
-        int const u0 = static_cast<int>(static_cast<long long>(cta) * nUnits / G);
-        int const u1 = static_cast<int>(static_cast<long long>(cta + 1) * nUnits / G);
         int const grp = threadIdx.x >> 4;
         int const q = threadIdx.x & 15;
         constexpr int kGroups = kThreads / 16;
@@ -1143,59 +1203,219 @@ __global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
         // two units a pass, before any is summed; each unit's sum keeps the order of the cluster index.
         static_assert(kMaxClusters <= 48, "three partials a thread");
         __nv_bfloat16* o = static_cast<__nv_bfloat16*>(p.out);
-        for (int ub = u0; ub < u1; ub += 2 * kGroups)
+        if (p.lamportCounters == nullptr)
         {
-            float4 x[2][3];
-            int tt[2], rr[2];
-            bool live[2];
-#pragma unroll
-            for (int h = 0; h < 2; ++h)
+            int const nUnits = T * (kH / 4);
+            int const u0 = static_cast<int>(static_cast<long long>(cta) * nUnits / G);
+            int const u1 = static_cast<int>(static_cast<long long>(cta + 1) * nUnits / G);
+            for (int ub = u0; ub < u1; ub += 2 * kGroups)
             {
-                int const u = ub + h * kGroups + grp;
-                live[h] = u < u1;
-                tt[h] = live[h] ? u / (kH / 4) : 0;
-                rr[h] = live[h] ? (u % (kH / 4)) * 4 : 0;
-                float const* src = part + static_cast<size_t>(tt[h]) * kH + rr[h];
+                float4 x[2][3];
+                int tt[2], rr[2];
+                bool live[2];
 #pragma unroll
-                for (int i = 0; i < 3; ++i)
+                for (int h = 0; h < 2; ++h)
                 {
-                    int const k = q + 16 * i;
-                    x[h][i] = live[h] && k < NCa
-                        ? __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH))
-                        : make_float4(0.f, 0.f, 0.f, 0.f);
-                }
-            }
+                    int const u = ub + h * kGroups + grp;
+                    live[h] = u < u1;
+                    tt[h] = live[h] ? u / (kH / 4) : 0;
+                    rr[h] = live[h] ? (u % (kH / 4)) * 4 : 0;
+                    float const* src = part + static_cast<size_t>(tt[h]) * kH + rr[h];
 #pragma unroll
-            for (int h = 0; h < 2; ++h)
-            {
-                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-                for (int i = 0; i < 3; ++i)
-                {
-                    if (live[h] && q + 16 * i < NCa)
+                    for (int i = 0; i < 3; ++i)
                     {
-                        v.x += x[h][i].x;
-                        v.y += x[h][i].y;
-                        v.z += x[h][i].z;
-                        v.w += x[h][i].w;
+                        int const k = q + 16 * i;
+                        x[h][i] = live[h] && k < NCa
+                            ? __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH))
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
                     }
                 }
 #pragma unroll
-                for (int off = 8; off > 0; off >>= 1)
+                for (int h = 0; h < 2; ++h)
                 {
-                    v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
-                    v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
-                    v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
-                    v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
+                    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        if (live[h] && q + 16 * i < NCa)
+                        {
+                            v.x += x[h][i].x;
+                            v.y += x[h][i].y;
+                            v.z += x[h][i].z;
+                            v.w += x[h][i].w;
+                        }
+                    }
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1)
+                    {
+                        v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
+                        v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
+                        v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
+                        v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
+                    }
+                    if (live[h] && q == 0)
+                    {
+                        __nv_bfloat162 const lo = __floats2bfloat162_rn(v.x, v.y);
+                        __nv_bfloat162 const hi = __floats2bfloat162_rn(v.z, v.w);
+                        uint2 pk;
+                        pk.x = *reinterpret_cast<uint32_t const*>(&lo);
+                        pk.y = *reinterpret_cast<uint32_t const*>(&hi);
+                        *reinterpret_cast<uint2*>(o + static_cast<size_t>(tt[h]) * kH + rr[h]) = pk;
+                    }
                 }
-                if (live[h] && q == 0)
+            }
+        }
+        else
+        {
+            int const slot = s.lamportSlot;
+            int const nVecs = T * (kH / 8);
+            int const v0g = static_cast<int>(static_cast<long long>(cta) * nVecs / G);
+            int const v1g = static_cast<int>(static_cast<long long>(cta + 1) * nVecs / G);
+            int const u0g = 2 * v0g;
+            int const u1g = 2 * v1g;
+            uint2* const smemPairs = reinterpret_cast<uint2*>(ring);
+            for (int ub = u0g; ub < u1g; ub += 2 * kGroups)
+            {
+                float4 x[2][3];
+                int uu[2];
+                bool live[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
                 {
-                    __nv_bfloat162 const lo = __floats2bfloat162_rn(v.x, v.y);
-                    __nv_bfloat162 const hi = __floats2bfloat162_rn(v.z, v.w);
-                    uint2 pk;
-                    pk.x = *reinterpret_cast<uint32_t const*>(&lo);
-                    pk.y = *reinterpret_cast<uint32_t const*>(&hi);
-                    *reinterpret_cast<uint2*>(o + static_cast<size_t>(tt[h]) * kH + rr[h]) = pk;
+                    int const u = ub + h * kGroups + grp;
+                    live[h] = u < u1g;
+                    uu[h] = live[h] ? u : u0g;
+                    float const* src = part + static_cast<size_t>(uu[h]) * 4;
+#pragma unroll
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        int const k = q + 16 * i;
+                        x[h][i] = live[h] && k < NCa
+                            ? __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH))
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                {
+                    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        if (live[h] && q + 16 * i < NCa)
+                        {
+                            v.x += x[h][i].x;
+                            v.y += x[h][i].y;
+                            v.z += x[h][i].z;
+                            v.w += x[h][i].w;
+                        }
+                    }
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1)
+                    {
+                        v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
+                        v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
+                        v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
+                        v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
+                    }
+                    if (live[h] && q == 0)
+                    {
+                        __nv_bfloat162 const lo = __floats2bfloat162_rn(v.x, v.y);
+                        __nv_bfloat162 const hi = __floats2bfloat162_rn(v.z, v.w);
+                        uint2 pk;
+                        pk.x = sanitizeBf16x2(*reinterpret_cast<uint32_t const*>(&lo));
+                        pk.y = sanitizeBf16x2(*reinterpret_cast<uint32_t const*>(&hi));
+                        smemPairs[uu[h] - u0g] = pk;
+                    }
+                }
+            }
+            __syncthreads();
+
+            constexpr size_t kRankSliceBytes = static_cast<size_t>(kRows) * kH * 2;
+            uint8_t* const buf0 = static_cast<uint8_t*>(p.lamportPeers[0]);
+            uint8_t* const buf1 = static_cast<uint8_t*>(p.lamportPeers[1]);
+            uint8_t* const buf2 = static_cast<uint8_t*>(p.lamportPeers[2]);
+            uint8_t* const buf3 = static_cast<uint8_t*>(p.lamportPeers[3]);
+            size_t const myRankOff = static_cast<size_t>(slot * kTpbRanks + p.rank) * kRankSliceBytes;
+            uint4 const* const smemVecs = reinterpret_cast<uint4 const*>(ring);
+            for (int v = v0g + threadIdx.x; v < v1g; v += kThreads)
+            {
+                uint4 const myVec = smemVecs[v - v0g];
+                size_t const vBytes = static_cast<size_t>(v) * 16;
+                stVolatileV4U32(buf0 + myRankOff + vBytes, myVec);
+                stVolatileV4U32(buf1 + myRankOff + vBytes, myVec);
+                stVolatileV4U32(buf2 + myRankOff + vBytes, myVec);
+                stVolatileV4U32(buf3 + myRankOff + vBytes, myVec);
+            }
+            gridDepLaunchDependents();
+
+            int const pollCtas = min(G, (kCs == 8 ? 2 : 4) * kCs);
+            if (cta >= pollCtas)
+            {
+                return;
+            }
+            uint8_t* const selfSlice = (p.rank == 0 ? buf0 : (p.rank == 1 ? buf1 : (p.rank == 2 ? buf2 : buf3)))
+                + static_cast<size_t>(slot * kTpbRanks) * kRankSliceBytes;
+            int const vp0 = static_cast<int>(static_cast<long long>(cta) * nVecs / pollCtas);
+            int const vp1 = static_cast<int>(static_cast<long long>(cta + 1) * nVecs / pollCtas);
+            auto reduceWord = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) -> uint32_t
+            {
+                float lo = 0.0f, hi = 0.0f;
+                lo = __fadd_rn(lo, __uint_as_float(a << 16));
+                hi = __fadd_rn(hi, __uint_as_float(a & 0xFFFF0000u));
+                lo = __fadd_rn(lo, __uint_as_float(b << 16));
+                hi = __fadd_rn(hi, __uint_as_float(b & 0xFFFF0000u));
+                lo = __fadd_rn(lo, __uint_as_float(c << 16));
+                hi = __fadd_rn(hi, __uint_as_float(c & 0xFFFF0000u));
+                lo = __fadd_rn(lo, __uint_as_float(d << 16));
+                hi = __fadd_rn(hi, __uint_as_float(d & 0xFFFF0000u));
+                __nv_bfloat162 const res = __floats2bfloat162_rn(lo, hi);
+                return *reinterpret_cast<uint32_t const*>(&res);
+            };
+            uint4 const sentinel
+                = make_uint4(kLamportSentinelWord, kLamportSentinelWord, kLamportSentinelWord, kLamportSentinelWord);
+            for (int v = vp0 + threadIdx.x; v < vp1; v += kThreads)
+            {
+                size_t const vBytes = static_cast<size_t>(v) * 16;
+                uint8_t* const a0 = selfSlice + 0 * kRankSliceBytes + vBytes;
+                uint8_t* const a1 = selfSlice + 1 * kRankSliceBytes + vBytes;
+                uint8_t* const a2 = selfSlice + 2 * kRankSliceBytes + vBytes;
+                uint8_t* const a3 = selfSlice + 3 * kRankSliceBytes + vBytes;
+                uint4 w0, w1, w2, w3;
+                uint32_t spins = 0;
+                while (true)
+                {
+                    w0 = ldVolatileV4U32(a0);
+                    w1 = ldVolatileV4U32(a1);
+                    w2 = ldVolatileV4U32(a2);
+                    w3 = ldVolatileV4U32(a3);
+                    if (!hasLamportSentinelV4(w0) && !hasLamportSentinelV4(w1) && !hasLamportSentinelV4(w2)
+                        && !hasLamportSentinelV4(w3))
+                    {
+                        break;
+                    }
+                    if (++spins > kLamportSpinLimit)
+                    {
+                        __trap();
+                    }
+                }
+                uint4 outVec;
+                outVec.x = reduceWord(w0.x, w1.x, w2.x, w3.x);
+                outVec.y = reduceWord(w0.y, w1.y, w2.y, w3.y);
+                outVec.z = reduceWord(w0.z, w1.z, w2.z, w3.z);
+                outVec.w = reduceWord(w0.w, w1.w, w2.w, w3.w);
+                stVolatileV4U32(a0, sentinel);
+                stVolatileV4U32(a1, sentinel);
+                stVolatileV4U32(a2, sentinel);
+                stVolatileV4U32(a3, sentinel);
+                reinterpret_cast<uint4*>(o)[v] = outVec;
+            }
+            if (cta == 0)
+            {
+                __syncthreads();
+                if (threadIdx.x == 0)
+                {
+                    stVolatileI32(p.lamportCounters, slot + 1 == kLamportSlots ? 0 : slot + 1);
                 }
             }
         }
@@ -1350,6 +1570,14 @@ void launchTpb(TpbParams const& params, bool pdl, cudaStream_t stream)
     if (params.rank < 0 || params.rank >= kTpbRanks)
     {
         throw std::invalid_argument("fp8_block_moe_tpb: rank 0..3 of 4");
+    }
+    bool const hasLamport = params.lamportCounters != nullptr;
+    for (int r = 0; r < kTpbRanks; ++r)
+    {
+        if ((params.lamportPeers[r] != nullptr) != hasLamport)
+        {
+            throw std::invalid_argument("fp8_block_moe_tpb: lamportPeers[0..3] and lamportCounters come together");
+        }
     }
     TpbGeometry const* g = tpbGeometry(params.hidden, params.experts, params.topK);
     if (g == &kQwen38Flash)

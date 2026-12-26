@@ -27,6 +27,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     MiniMaxH3Attention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.cute_fmha import (
+    H3CuteFMHAAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
     H3FA4Attention,
 )
@@ -385,6 +388,8 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     reference.load_state_dict(weights, strict=True)
     candidate.load_state_dict(weights, strict=True)
     assert candidate._peer_push and reference._peer_push
+    assert isinstance(reference.attn, H3UlyssesPeerWriteAttention)
+    assert isinstance(candidate.attn, H3UlyssesPeerWriteAttention)
     unprepared = reference.attn.peer_write
     exchange = prepared_exchange(runtime, vgm.ulysses_group)
     with released_on_success(runtime.cleanup):
@@ -542,6 +547,37 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         # Every call at the two lengths derived from the SM count, and none of the references.
         assert by_copy_engine >= 12
         assert exchange.ce_outputs == by_copy_engine, exchange.facts()
+
+        # Dense CUTEDSL on the same wave-crossing sequence (boundary + 8): peer-write CE output
+        # with host valid_seq_len matches stock Ulysses bit for bit in eager and compiled modes,
+        # including below-threshold prefix fallback.
+        cute_inner = H3CuteFMHAAttention(
+            None, num_heads=local_heads, head_dim=HEAD_DIM, runtime=runtime
+        )
+        cute_stock = H3UlyssesAttention(cute_inner, group)
+        cute_candidate = H3UlyssesPeerWriteAttention(
+            cute_inner, group, exchange, peer_push=push, ce_output=True
+        )
+        cute_forward = cute_candidate.forward_push if push else cute_candidate.forward
+        cute_compiled = torch.compile(cute_forward)
+        cutedsl_ce_outputs = 0
+        for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}, {"valid_seq_len": 1024}):
+            valid_keys = cute_kwargs.get("valid_seq_len", sequence)
+            cute_declined = (
+                cute_inner.last_head_apart_decline(shape, shape[:, :valid_keys]) is not None
+            )
+            with torch.inference_mode():
+                expected = cute_stock.forward(q, k, v, **dict(cute_kwargs))
+                for forward in (cute_forward, cute_compiled, cute_compiled):
+                    poison(exchange)
+                    before = exchange.ce_outputs
+                    actual = call(forward, cute_kwargs)
+                    assert exchange.ce_outputs == before + (not cute_declined), exchange.facts()
+                    if not cute_declined:
+                        cutedsl_ce_outputs += 1
+                        assert exchange.last_ce_copies == world_size - 1, exchange.facts()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert cutedsl_ce_outputs >= 6, exchange.facts()
         del actual
         dist.barrier()
 

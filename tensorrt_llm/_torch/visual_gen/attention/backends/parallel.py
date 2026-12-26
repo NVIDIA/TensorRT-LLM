@@ -21,7 +21,7 @@ backend — compose around a real backend (VANILLA/TRTLLM/FA4/CUTEDSL).
 """
 
 from itertools import count
-from typing import TYPE_CHECKING, Callable, ClassVar, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Optional, Protocol
 from weakref import WeakValueDictionary
 
 import torch
@@ -36,7 +36,15 @@ from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
 from tensorrt_llm._torch.distributed import all_to_all_4d, all_to_all_5d
 
 from ....attention.backends.interface import PredefinedAttentionMask
+from ...cuda_graph_runner import in_cuda_graph_runner_scope
+from ...parallel.ulysses_ce_exchange import ulysses_ce_exchange
+from ...parallel.ulysses_head_plan import plan_head_groups, resolve_ulysses_head_plan
+from ...ulysses_ce_context import HeadChunkedUlysses, log_ulysses_ce_fallback
+from ...utils import Modality, modality_tags
+from .cudnn import CuDNNAttention
+from .cute_dsl import CuTeDSLAttention
 from .interface import AttentionBackend, AttentionTensorLayout
+from .vanilla import VanillaAttention
 
 _flash_attn_combine_import_error = None
 try:
@@ -53,6 +61,55 @@ _REPLICATED_KV_KWARGS = (
     "replicated_k_lengths",
     "global_generated_seq_len",
 )
+_CE_QUERY_TILE_ROWS = 256
+# On measured B300 H3 Q/K/V, BF16 SDPA groups below four change reduction kernels
+# and rounding. Apply the conservative floor to grouped Vanilla calls.
+_SDPA_MIN_GROUP_HEADS = 4
+
+
+class _UlyssesCEContext(Protocol):
+    def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses: ...
+
+
+def _gather_token_tags(
+    tags: torch.Tensor, group: dist.ProcessGroup, group_size: int, device: torch.device
+) -> torch.Tensor:
+    """All-gather 1-D rank-local modality tags along ``group``."""
+    tags = tags.to(device=device, dtype=torch.int32)
+    if group_size == 1:
+        return tags
+    recv = tags.new_empty(group_size, tags.shape[0])
+    dist.all_gather_into_tensor(recv.view(-1), tags.contiguous().view(-1), group=group)
+    return recv.reshape(-1)
+
+
+def _replicated_kv_tags(
+    base_tags: object,
+    fallback_q_tags: object,
+    gen_k_len: int,
+    context_len: int,
+    valid_gen_len: int,
+    device: torch.device,
+) -> Modality | torch.Tensor | None:
+    """Return kv_token_tags for ``[replicated text | generated K/V[:valid_gen_len]]``."""
+    src = base_tags if base_tags is not None else fallback_q_tags
+    if src is None:
+        return None
+    if isinstance(src, Modality):
+        if src is Modality.NONE:
+            return src
+        if context_len == 0:
+            return src
+        if valid_gen_len == 0 or src is Modality.TEXT:
+            return Modality.TEXT
+        return modality_tags((Modality.TEXT, context_len), (src, valid_gen_len), device=device)
+    if isinstance(src, torch.Tensor) and src.ndim == 1 and src.shape[0] == gen_k_len:
+        gen_tags = src[:valid_gen_len].to(device=device, dtype=torch.int32)
+        if context_len == 0:
+            return gen_tags.contiguous()
+        ctx_tags = torch.full((context_len,), int(Modality.TEXT), dtype=torch.int32, device=device)
+        return torch.cat([ctx_tags, gen_tags], dim=0)
+    return base_tags
 
 
 def _pop_replicated_kv(kwargs):
@@ -197,6 +254,16 @@ def _run_attention_with_replicated_kv(
             ],
             dim=1,
         )
+        kv_tags = _replicated_kv_tags(
+            base_kwargs.get("kv_token_tags"),
+            base_kwargs.get("token_tags"),
+            k.shape[1],
+            context_len,
+            valid_generated_seq_len,
+            k.device,
+        )
+        if kv_tags is not None:
+            base_kwargs["kv_token_tags"] = kv_tags
         return _call(q, k_all, v_all, base_kwargs)
 
     outputs: list[torch.Tensor] = []
@@ -225,10 +292,23 @@ def _run_attention_with_replicated_kv(
         )
         call_kwargs = {
             key: value[batch_idx : batch_idx + 1]
-            if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == batch_size
+            if key not in ("token_tags", "kv_token_tags")
+            and torch.is_tensor(value)
+            and value.ndim > 0
+            and value.shape[0] == batch_size
             else value
             for key, value in base_kwargs.items()
         }
+        kv_tags = _replicated_kv_tags(
+            call_kwargs.get("kv_token_tags"),
+            call_kwargs.get("token_tags"),
+            k.shape[1],
+            context_len,
+            valid_generated_seq_len,
+            k.device,
+        )
+        if kv_tags is not None:
+            call_kwargs["kv_token_tags"] = kv_tags
         result = _call(
             q[batch_idx : batch_idx + 1],
             k_all,
@@ -283,6 +363,9 @@ def _compiled_attention_with_replicated_kv(
     Tensor kwargs are explicit operator inputs so functionalization sees them.
     """
     kwargs = dict(scalar_kwargs)
+    for tag_key in ("token_tags", "kv_token_tags"):
+        if isinstance(kwargs.get(tag_key), int):
+            kwargs[tag_key] = Modality(kwargs[tag_key])
     kwargs.update(zip(tensor_kwarg_names, tensor_kwarg_values))
     output = _run_attention_with_replicated_kv(
         _replicated_kv_backends[backend_id],
@@ -364,6 +447,21 @@ def _all_to_all_5d_raw(
     return out_flat.view_as(inp)
 
 
+def release_async_ulysses_op(pg_boxed: Optional[torch.ScriptObject]) -> None:
+    """Release C++ AsyncUlyssesOp cached and retired slots for a boxed ProcessGroup.
+
+    Call this on every rank in the group only after resetting CUDA graphs and
+    draining streams that referenced the group's slots. The release clears the
+    process-wide op cache entry keyed by group name.
+
+    Args:
+        pg_boxed: Boxed ``c10d::ProcessGroup`` ``ScriptObject``, or ``None``.
+    """
+    if pg_boxed is None:
+        return
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
+
+
 class UlyssesAttention(AttentionBackend):
     """
     Ulysses Sequence Parallelism wrapper.
@@ -383,7 +481,12 @@ class UlyssesAttention(AttentionBackend):
         Step 3: All-to-All → [B, S/P, H, D] (restore sequence sharding)
         Output: [B, S/P, H, D] (sequence sharded)
 
-    Three modes:
+    Exchange modes:
+    - Head-chunked: on a supported single-node CUDA group, overlap the input and output
+      exchanges of neighboring head groups with dense attention. The copy engines exchange
+      BF16 Q/K/V. Eligible backends then run BF16 attention or CuTe per-tensor FP8 attention.
+      Both eager execution and warmed VisualGen-managed CUDA graphs are supported.
+      Layers share one scratch slot. Eager calls transfer slot ownership on stream changes.
     - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
     - Inner-backend fused QKV: selected via ``inner_backend.support_fused_qkv()``.
       Stacks Q/K/V into [B, S/P, 3, H, D], uses 1 fused 5D all-to-all, then
@@ -405,7 +508,10 @@ class UlyssesAttention(AttentionBackend):
         inner_backend: AttentionBackend,
         process_group: torch.distributed.ProcessGroup,
         async_ulysses: bool = False,
-    ):
+        ulysses_head_plan: Optional[str] = None,
+        ulysses_ce_context: Optional[_UlyssesCEContext] = None,
+        head_group_fullgraph: bool = False,
+    ) -> None:
         self.inner_backend = inner_backend
         self.process_group = process_group
         self._preferred_layout = AttentionTensorLayout.NHD
@@ -415,7 +521,56 @@ class UlyssesAttention(AttentionBackend):
         self.head_dim = inner_backend.head_dim
         self.sharded_num_heads = inner_backend.num_heads
         self.sharded_num_kv_heads = getattr(inner_backend, "num_kv_heads", self.sharded_num_heads)
-
+        self._head_group_backend_supported = self._supports_head_group_backend()
+        self._min_group_heads = (
+            _SDPA_MIN_GROUP_HEADS if type(inner_backend) is VanillaAttention else 1
+        )
+        if async_ulysses and ulysses_head_plan is not None:
+            raise ValueError("ulysses_head_plan requires async_ulysses=false")
+        self._ce_exchange: HeadChunkedUlysses | None = None
+        self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
+        if ulysses_head_plan is not None:
+            if self._head_group_backend_supported and ulysses_head_plan != "auto":
+                resolve_ulysses_head_plan(
+                    ulysses_head_plan,
+                    self.sharded_num_heads,
+                    min_group_heads=self._min_group_heads,
+                )
+            if not self._head_group_backend_supported:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    f"{type(inner_backend).__name__} has no CE head-group adapter",
+                )
+            elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan, process_group, "fewer than two legal head groups"
+                )
+            elif head_group_fullgraph:
+                if ulysses_head_plan != "auto":
+                    raise RuntimeError(
+                        f"Ulysses CE head plan {ulysses_head_plan!r} cannot run with "
+                        "torch.compile fullgraph"
+                    )
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "torch.compile fullgraph is enabled",
+                )
+            elif ulysses_ce_context is None:
+                if ulysses_head_plan != "auto":
+                    raise RuntimeError(
+                        "An explicit Ulysses CE head plan requires a pipeline CE context"
+                    )
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "the pipeline CE context is unavailable",
+                )
+            else:
+                self._ce_exchange = ulysses_ce_context.get_exchange(
+                    process_group, ulysses_head_plan
+                )
         self.world_size = torch.distributed.get_world_size(group=process_group)
         self._ulysses_rank = torch.distributed.get_rank(group=process_group)
 
@@ -492,6 +647,12 @@ class UlyssesAttention(AttentionBackend):
         # grouped-query models take the per-tensor path, and so does the K/V cache
         # path, whose backends take q, k, v separately.
         kv = kwargs.get("kv")
+        if self._ce_exchange is not None and (
+            self._ce_exchange.sm_count or self._ce_exchange.plan != "auto"
+        ):
+            output = self._try_head_groups(q, k, v, kwargs)
+            if output is not None:
+                return output
         if self.inner_backend.support_fused_qkv() and q.shape[2] == k.shape[2] and kv is None:
             out = self._forward_fused(q, k, v, **kwargs)
         elif kv is None and self._supports_packed_self_attention(q, k, v, kwargs):
@@ -499,6 +660,209 @@ class UlyssesAttention(AttentionBackend):
         else:
             out = self._forward_unfused(q, k, v, **kwargs)
         return out
+
+    def _ce_unavailable(self, reason: str) -> None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if exchange.plan != "auto":
+            raise RuntimeError(f"Ulysses CE head plan {exchange.plan!r} cannot run: {reason}")
+        log_ulysses_ce_fallback(exchange.plan, self.process_group, reason)
+
+    def _ce_input_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> str | None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if (
+            not q.is_cuda
+            or torch.is_grad_enabled()
+            or q.ndim != 4
+            or q.shape != k.shape
+            or q.shape != v.shape
+            or min(q.shape) < 1
+            or q.shape[2] % exchange.size
+            or any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v))
+        ):
+            return "this Q/K/V shape, dtype, or execution mode is ineligible"
+        mask = kwargs.get("key_padding_mask")
+        if mask is not None and (
+            mask.shape != (q.shape[0], q.shape[1] * exchange.size)
+            or mask.device != q.device
+            or mask.dtype != torch.bool
+        ):
+            return "the key-padding mask is ineligible"
+        return None
+
+    @torch.compiler.disable
+    def _try_head_groups(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> torch.Tensor | None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if reason := self._head_group_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if not exchange.sm_count:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE transport was not prepared or is unavailable"
+            )
+            return None
+        if reason := self._ce_input_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if q.device != exchange.device:
+            self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
+            return None
+        groups = plan_head_groups(
+            self.sharded_num_heads,
+            q.shape[1] * self.world_size,
+            q.shape[0],
+            exchange.sm_count,
+            exchange.plan,
+            query_tile_rows=_CE_QUERY_TILE_ROWS,
+            min_group_heads=self._min_group_heads,
+        )
+        if exchange.plan == "auto" and len(groups) == 1:
+            self._ce_unavailable("the planner selected one head group")
+            return None
+        if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
+            self._ce_unavailable(reason)
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        signature = (q.shape, kwargs.get("key_padding_mask") is not None)
+        # An unmanaged graph may replay concurrently with another user of the scratch pool.
+        if capturing and (
+            signature not in self._ce_warmed_shapes or not in_cuda_graph_runner_scope()
+        ):
+            self._ce_unavailable("CUDA graph capture requires a warmed VisualGen runner")
+            return None
+        transport = exchange.acquire(q, groups, capturing=capturing)
+        if transport is None:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE exchange declined before communication"
+            )
+            return None
+        # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
+        ce_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("token_tags", "kv_token_tags")
+        }
+        output = ulysses_ce_exchange(
+            transport,
+            q,
+            k,
+            v,
+            groups,
+            self.inner_backend.forward_head_group,
+            heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
+            **ce_kwargs,
+        )
+        exchange.finish(capturing=capturing)
+        if not capturing:
+            self._ce_warmed_shapes.add(signature)
+        return output
+
+    def _supports_head_group_backend(self) -> bool:
+        """Check constructor-time properties required by the CE head-group path."""
+        if self.sharded_num_heads != self.sharded_num_kv_heads:
+            return False
+        backend = self.inner_backend
+        if type(backend) is VanillaAttention:
+            return True
+        if type(backend) is CuDNNAttention:
+            return backend.quant_dtype is None and backend.dtype == torch.bfloat16
+        if type(backend) is not CuTeDSLAttention or backend.sparse_params is not None:
+            return False
+        if backend.skip_softmax_threshold_scale is not None:
+            return False
+        quant = backend.quant_attention_config
+        return quant is None or quant.qk_dtype == quant.v_dtype == "fp8"
+
+    def _head_group_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> str | None:
+        # forward_async sends each projection as it finishes, while head groups schedule both
+        # exchanges after Q, K and V are ready.
+        if self._async_side_stream is not None:
+            return "async Ulysses is enabled"
+        if not self._head_group_backend_supported:
+            return f"{type(self.inner_backend).__name__} has no CE head-group adapter"
+        if q.shape[2:] != (self.num_heads, self.head_dim):
+            return "the Q head shape does not match the configured Ulysses heads"
+        # Gates, cached/replicated KV and per-head metadata need their own redistribution.
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        allowed = (
+            "batch_size",
+            "seq_len",
+            "seq_len_kv",
+            "attention_mask",
+            "timestep",
+            "token_tags",
+            "kv_token_tags",
+            *scales,
+        )
+        backend = self.inner_backend
+        if type(backend) is VanillaAttention:
+            # Vanilla broadcasts the global [batch, sequence] key mask across head groups.
+            allowed += ("key_padding_mask", "valid_seq_len", "discard_padded_queries")
+        unsupported = next(
+            (key for key, value in kwargs.items() if key not in allowed and value is not None),
+            None,
+        )
+        if unsupported is not None:
+            return f"attention argument {unsupported!r} is unsupported by CE head groups"
+        attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+        if attention_mask != PredefinedAttentionMask.FULL and not (
+            type(backend) is VanillaAttention and attention_mask is None
+        ):
+            return f"attention mask {attention_mask!r} is not FULL"
+        if type(backend) is VanillaAttention:
+            return None
+        if type(backend) is CuDNNAttention:
+            return None
+        if type(backend) is not CuTeDSLAttention:
+            return f"{type(backend).__name__} has no CE head-group adapter"
+        return None
+
+    def _fp8_head_group_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        kwargs: dict[str, Any],
+        groups: tuple[int, ...],
+    ) -> str | None:
+        backend = self.inner_backend
+        if type(backend) is not CuTeDSLAttention:
+            return None
+        quant = backend.quant_attention_config
+        # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
+        # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        single_group = len(groups) == 1
+        if quant is None or all(
+            (single_group and scale is None)
+            or (
+                isinstance(scale, torch.Tensor)
+                and scale.numel() == 1
+                and scale.device == q.device
+                and scale.dtype == torch.float32
+            )
+            for scale in (kwargs.get(s) for s in scales)
+        ):
+            return None
+        return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"
 
     def _supports_packed_self_attention(
         self,
@@ -548,7 +912,10 @@ class UlyssesAttention(AttentionBackend):
 
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -612,7 +979,10 @@ class UlyssesAttention(AttentionBackend):
         v = all_to_all_4d(v, scatter_dim=2, gather_dim=1, process_group=self.process_group)
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -647,6 +1017,7 @@ class UlyssesAttention(AttentionBackend):
                         "global_generated_seq_len must be within the generated K/V "
                         f"sequence, got {global_generated_seq_len} for length {k.shape[1]}."
                     )
+                gen_k_len = k.shape[1]
                 k = torch.cat(
                     [replicated_k, k[:, :global_generated_seq_len]],
                     dim=1,
@@ -655,13 +1026,25 @@ class UlyssesAttention(AttentionBackend):
                     [replicated_v, v[:, :global_generated_seq_len]],
                     dim=1,
                 )
+                kv_tags = _replicated_kv_tags(
+                    kwargs.get("kv_token_tags"),
+                    kwargs.get("token_tags"),
+                    gen_k_len,
+                    replicated_k.shape[1],
+                    global_generated_seq_len,
+                    k.device,
+                )
+                if kv_tags is not None:
+                    kwargs["kv_token_tags"] = kv_tags
                 kv_seq_len_full = k.shape[1]
             elif torch.compiler.is_compiling():
                 tensor_kwargs = {
                     key: value for key, value in kwargs.items() if torch.is_tensor(value)
                 }
                 scalar_kwargs = {
-                    key: value.value if isinstance(value, PredefinedAttentionMask) else value
+                    key: value.value
+                    if isinstance(value, (PredefinedAttentionMask, Modality))
+                    else value
                     for key, value in kwargs.items()
                     if not torch.is_tensor(value)
                 }
@@ -680,7 +1063,10 @@ class UlyssesAttention(AttentionBackend):
                     scalar_kwargs,
                 )
                 return all_to_all_4d(
-                    output, scatter_dim=1, gather_dim=2, process_group=self.process_group
+                    output,
+                    scatter_dim=1,
+                    gather_dim=2,
+                    process_group=self.process_group,
                 )
             else:
                 output = _run_attention_with_replicated_kv(
@@ -948,7 +1334,10 @@ class UlyssesAttention(AttentionBackend):
         if out.dtype == torch.float8_e4m3fn:
             return self._fp8_all_to_all(out, scatter_dim=1, gather_dim=2)
         return all_to_all_4d(
-            out.contiguous(), scatter_dim=1, gather_dim=2, process_group=self.process_group
+            out.contiguous(),
+            scatter_dim=1,
+            gather_dim=2,
+            process_group=self.process_group,
         )
 
 
@@ -1057,6 +1446,7 @@ class Attention2DAttention(AttentionBackend):
         self.row_group_size = torch.distributed.get_world_size(group=row_process_group)
         self.col_group_size = torch.distributed.get_world_size(group=col_process_group)
         self._column_rank = torch.distributed.get_rank(group=row_process_group)
+        self._row_rank = torch.distributed.get_rank(group=col_process_group)
         # Always NHD: all-gather kernels operate on [B, S/P, H, D]. Any HND conversion
         # needed by the inner backend is handled internally in forward.
         self._preferred_layout = AttentionTensorLayout.NHD
@@ -1086,7 +1476,10 @@ class Attention2DAttention(AttentionBackend):
         self.num_heads = inner_backend.num_heads
         self.num_kv_heads = getattr(inner_backend, "num_kv_heads", self.num_heads)
         self._inner_layout = inner_backend.preferred_layout
-        if self._inner_layout not in (AttentionTensorLayout.NHD, AttentionTensorLayout.HND):
+        if self._inner_layout not in (
+            AttentionTensorLayout.NHD,
+            AttentionTensorLayout.HND,
+        ):
             raise NotImplementedError(
                 f"{type(inner_backend).__name__} uses unsupported layout: {self._inner_layout}"
             )
@@ -1102,6 +1495,7 @@ class Attention2DAttention(AttentionBackend):
         Forward pass with Attention2D sequence parallelism.
 
         q: [B, S_q/P, H_q, D].  k/v: [B, S_kv/P, H_kv, D].
+        Supports FULL attention mask only; key_padding_mask is not supported.
         """
         B, shard_seq_q, H_q, D = q.shape
         _, shard_seq_kv, H_kv, D_kv = k.shape
@@ -1133,6 +1527,8 @@ class Attention2DAttention(AttentionBackend):
             raise ValueError(
                 f"Attention2DAttention only supports FULL attention mask, got {attention_mask}."
             )
+        if kwargs.get("key_padding_mask") is not None:
+            raise ValueError("Attention2DAttention does not support key_padding_mask.")
 
         if self.row_group_size > 1:
             # All-gather q within row_process_group using a single flat buffer.
@@ -1166,6 +1562,54 @@ class Attention2DAttention(AttentionBackend):
                 .reshape(B, self.col_group_size * shard_seq_kv, H_kv, D)
             )
 
+        raw_q_tags = kwargs.get("token_tags")
+        raw_kv_tags = kwargs.get("kv_token_tags")
+        mesh_size = self.row_group_size * self.col_group_size
+        q_tags = raw_q_tags
+        kv_tags = raw_kv_tags
+        if isinstance(raw_q_tags, torch.Tensor) and raw_q_tags.ndim == 1:
+            if raw_q_tags.shape[0] == shard_seq_q:
+                q_tags = _gather_token_tags(
+                    raw_q_tags, self.row_process_group, self.row_group_size, q.device
+                )
+                if (
+                    raw_kv_tags is None
+                    and shard_seq_q == shard_seq_kv
+                    and (self.row_group_size > 1 or self.col_group_size > 1)
+                ):
+                    kv_tags = _gather_token_tags(
+                        raw_q_tags, self.col_process_group, self.col_group_size, k.device
+                    )
+            elif raw_q_tags.shape[0] == mesh_size * shard_seq_q:
+                tags_2d = raw_q_tags.to(device=q.device, dtype=torch.int32).reshape(
+                    self.col_group_size, self.row_group_size, shard_seq_q
+                )
+                q_tags = tags_2d[self._row_rank].reshape(-1).contiguous()
+                if (
+                    raw_kv_tags is None
+                    and shard_seq_q == shard_seq_kv
+                    and (self.row_group_size > 1 or self.col_group_size > 1)
+                ):
+                    kv_tags = tags_2d[:, self._column_rank].reshape(-1).contiguous()
+        if isinstance(raw_kv_tags, torch.Tensor) and raw_kv_tags.ndim == 1:
+            if raw_kv_tags.shape[0] == shard_seq_kv:
+                kv_tags = _gather_token_tags(
+                    raw_kv_tags, self.col_process_group, self.col_group_size, k.device
+                )
+            elif raw_kv_tags.shape[0] == mesh_size * shard_seq_kv:
+                kv_tags = (
+                    raw_kv_tags.to(device=k.device, dtype=torch.int32)
+                    .reshape(self.col_group_size, self.row_group_size, shard_seq_kv)[
+                        :, self._column_rank
+                    ]
+                    .reshape(-1)
+                    .contiguous()
+                )
+        if q_tags is not raw_q_tags:
+            kwargs["token_tags"] = q_tags
+        if kv_tags is not raw_kv_tags:
+            kwargs["kv_token_tags"] = kv_tags
+
         seq_len = q.shape[1]
         if replicated_k is not None:
             # Each Attention2D column owns one disjoint text slice. The row
@@ -1186,6 +1630,7 @@ class Attention2DAttention(AttentionBackend):
                 )
 
             if replicated_k_lengths is None:
+                gen_k_len = k.shape[1]
                 k = torch.cat(
                     [
                         replicated_k[:, context_start:context_end],
@@ -1200,6 +1645,16 @@ class Attention2DAttention(AttentionBackend):
                     ],
                     dim=1,
                 )
+                rep_kv_tags = _replicated_kv_tags(
+                    kwargs.get("kv_token_tags"),
+                    kwargs.get("token_tags"),
+                    gen_k_len,
+                    context_end - context_start,
+                    valid_generated_seq_len,
+                    k.device,
+                )
+                if rep_kv_tags is not None:
+                    kwargs["kv_token_tags"] = rep_kv_tags
                 kv_seq_len = k.shape[1]
                 if self._inner_layout == AttentionTensorLayout.HND:
                     q = q.transpose(1, 2)
@@ -1287,7 +1742,10 @@ class Attention2DAttention(AttentionBackend):
         FakeTensor tracing during torch.compile.
         """
         return _flash_attn_combine(
-            o_partial.float().contiguous(), lse_partial, out_dtype=out_dtype, return_lse=False
+            o_partial.float().contiguous(),
+            lse_partial,
+            out_dtype=out_dtype,
+            return_lse=False,
         )
 
     @property
@@ -1353,6 +1811,7 @@ class RingAttention(AttentionBackend):
 
         # P2P ring topology cached at construction time (avoids per-step lookups).
         ring_rank = dist.get_rank(group=process_group)
+        self._ring_rank = ring_rank
         self._send_rank = dist.get_global_rank(process_group, (ring_rank + 1) % self.world_size)
         self._recv_rank = dist.get_global_rank(process_group, (ring_rank - 1) % self.world_size)
         self._send_first = ring_rank % 2 == 0
@@ -1424,8 +1883,35 @@ class RingAttention(AttentionBackend):
             raise NotImplementedError(
                 f"RingAttention only supports FULL attention mask, got {attention_mask}."
             )
+        # Remote rotating K/V shards cannot share a rank-local key_padding_mask.
+        if kwargs.get("key_padding_mask") is not None:
+            raise NotImplementedError("RingAttention does not support key_padding_mask.")
 
         inner_kw = {kk: vv for kk, vv in kwargs.items() if kk != "attention_mask"}
+
+        def _all_ring_tags(tags: object, shard_len: int) -> torch.Tensor | None:
+            if not (isinstance(tags, torch.Tensor) and tags.ndim == 1):
+                return None
+            if tags.shape[0] == shard_len:
+                return _gather_token_tags(tags, self.pg, self.world_size, q.device).view(
+                    self.world_size, shard_len
+                )
+            if tags.shape[0] == self.world_size * shard_len:
+                return (
+                    tags.to(device=q.device, dtype=torch.int32)
+                    .reshape(self.world_size, shard_len)
+                    .contiguous()
+                )
+            return None
+
+        raw_q_tags = inner_kw.get("token_tags")
+        raw_kv_tags = inner_kw.get("kv_token_tags")
+        all_q_tags = _all_ring_tags(raw_q_tags, q.shape[1])
+        all_kv_tags = (
+            _all_ring_tags(raw_kv_tags, k.shape[1]) if raw_kv_tags is not None else all_q_tags
+        )
+        if all_q_tags is not None:
+            inner_kw["token_tags"] = all_q_tags[self._ring_rank]
 
         self._ensure_buffers(q, k)
         kv_bufs = self._kv_bufs
@@ -1439,12 +1925,20 @@ class RingAttention(AttentionBackend):
             cur, nxt = step % 2, 1 - step % 2
             if step < self.world_size - 1:
                 self._ring_send_recv(kv_bufs[cur], kv_bufs[nxt])
+            step_kw = inner_kw
+            if all_kv_tags is not None:
+                src_rank = (self._ring_rank - step) % self.world_size
+                step_kw = dict(inner_kw)
+                if step == 0 and raw_kv_tags is None:
+                    step_kw.pop("kv_token_tags", None)
+                else:
+                    step_kw["kv_token_tags"] = all_kv_tags[src_rank]
             block_out, block_lse_bh = self.inner.forward_with_lse(
                 q=q,
                 k=kv_bufs[cur, 0],
                 v=kv_bufs[cur, 1],
                 attention_mask=PredefinedAttentionMask.FULL,
-                **inner_kw,
+                **step_kw,
             )
             output_dtype = block_out.dtype
             # Inner backend returns LSE as [B, H, S]; merge uses [B, S, H] with out [B, S, H, D].
@@ -1485,6 +1979,9 @@ def wrap_parallel_attention(
     enable_sequence_parallel: bool = True,
     use_ulysses: bool = True,
     async_ulysses: bool = False,
+    ulysses_head_plan: Optional[str] = None,
+    ulysses_ce_context: Optional[_UlyssesCEContext] = None,
+    head_group_fullgraph: bool = False,
     ulysses_group: Optional[dist.ProcessGroup] = None,
 ) -> AttentionBackend:
     """Wrap a compute backend with the configured parallelism strategy.
@@ -1528,11 +2025,17 @@ def wrap_parallel_attention(
                 attn,
                 process_group=ulysses_group,
                 async_ulysses=async_ulysses,
+                ulysses_head_plan=ulysses_head_plan,
+                ulysses_ce_context=ulysses_ce_context,
+                head_group_fullgraph=head_group_fullgraph,
             )
     elif ulysses_size > 1 and use_ulysses:
         attn = UlyssesAttention(
             attn,
             process_group=vgm.ulysses_group,
             async_ulysses=async_ulysses,
+            ulysses_head_plan=ulysses_head_plan,
+            ulysses_ce_context=ulysses_ce_context,
+            head_group_fullgraph=head_group_fullgraph,
         )
     return attn

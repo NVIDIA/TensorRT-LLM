@@ -265,7 +265,7 @@ class DraftTargetOneModelWorker(SpecWorkerBase):
                     attn_metadata._seq_lens[:batch_size].fill_(1)
                     attn_metadata._seq_lens_cuda[:batch_size].fill_(1)
                     attn_metadata.on_update()
-                    if inputs["attn_metadata"].kv_cache_manager is not None:
+                    if attn_metadata.kv_cache_manager is not None:
                         attn_metadata.host_request_types[: attn_metadata.num_contexts].fill_(1)
                         attn_metadata.num_contexts = 0
                     self._update_kv_after_first_draft_step(

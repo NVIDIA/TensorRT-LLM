@@ -181,12 +181,13 @@ def _attn_decode_prologue_kernel(
     ROTARY_PAIRS: tl.constexpr,
     IN_LAUNCH_GROUPS: tl.constexpr,
     IQ_ROW_MAP: tl.constexpr,
+    WITH_INDEX: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     program = tl.program_id(1)
     if USE_PDL:
-        # The consumer (the index scores) reads nothing of this launch before its own wait.
+        # The consumer (the index scores or sparse GQA) reads nothing of this launch before its own wait.
         tl.extra.cuda.gdc_launch_dependents()
     row = proj + token * stride_proj
     out_row = out + token * stride_out
@@ -222,7 +223,7 @@ def _attn_decode_prologue_kernel(
                 rotated.to(k_cache.dtype.element_ty),
                 mask=is_k[:, None],
             )
-    elif program == MAIN_PROGRAMS:
+    elif WITH_INDEX and program == MAIN_PROGRAMS:
         index_heads = tl.arange(0, IH)
         c, s = _rope_factors(positions, num_tokens, token, cos_sin, stride_cs, ID, ROT, 0, 0)
         w2, wp2 = _norm_weights(index_heads, index_q_weight, index_q_weight, ID, ROT, 0)
@@ -236,9 +237,9 @@ def _attn_decode_prologue_kernel(
             row + IQ_COL, index_q + iq_token * stride_iq_token, index_heads, index_heads < IH,
             w2, wp2, c, s, eps, ID, ROT, stride_iq_head,
         )  # fmt: skip
-    elif program >= MAIN_PROGRAMS + 2:
+    elif program >= (MAIN_PROGRAMS + 2 if WITH_INDEX else MAIN_PROGRAMS):
         # One v head a program: the V pool, as the K/V append stores it, and the packed buffer.
-        h = program - MAIN_PROGRAMS - 2
+        h = program - (MAIN_PROGRAMS + 2 if WITH_INDEX else MAIN_PROGRAMS)
         d = tl.arange(0, D)
         if USE_PDL:
             gdc_wait_with_memory_clobber()
@@ -249,7 +250,7 @@ def _attn_decode_prologue_kernel(
                 v_cache + page * s_vc_page + h * s_vc_head + slot * s_vc_tok + d,
                 v.to(v_cache.dtype.element_ty),
             )
-    else:
+    elif WITH_INDEX:
         # Before the wait: the coordinates and, at a group's last token, the group's earlier raw
         # keys, the first token's coordinate 0, its rotation and the key norm weight.
         axes = tl.arange(0, 4)
@@ -433,16 +434,23 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             why="dep2 / tp1 rank, decode 32 requests over the core's bf16 pool",
             spec=dict(_DEP4, pos=tuple(2000 + 151 * r for r in range(32))),
         ),
+        Cell(
+            why="tp4 rank, MTP IndexShare reuse decode 2 rows (with_index=False): main Q/K norm + "
+            "mRoPE + K/V store in one PDL launch without touching index or position planes",
+            spec=dict(_TP4, pos=(8699, 1201), with_index=False),
+        ),
     )
 
     note = """
-    Source: the Triton kernel above, grid `(T, cdiv(Hq + Hk, HPB) + 2 + Hk)`; PDL when the
-    engine enables it. Pages, rows and request slots index in int64 (pools past 2^31 elements).
+    Source: the Triton kernel above, grid `(T, cdiv(Hq + Hk, HPB) + (2 if with_index else 0) + Hk)`;
+    PDL when the engine enables it. Pages, rows and request slots index in int64 (pools past 2^31
+    elements).
 
-    Preconditions: the index plane one KV head of `index_head_dim` (bf16); the position cache
-    int32 `[pages, tpb, >=3]`; `compress_ratio` divides `tokens_per_block`; one row per request,
-    or with `rows_per_request` > 1 each request's rows consecutive at consecutive positions. A
-    row whose page lookup fails writes no cache; its packed row and index query are still written.
+    Preconditions: the index plane one KV head of `index_head_dim` (bf16, when `with_index`); the
+    position cache int32 `[pages, tpb, >=3]` (when `with_index`); `compress_ratio` divides
+    `tokens_per_block`; one row per request, or with `rows_per_request` > 1 each request's rows
+    consecutive at consecutive positions. A row whose page lookup fails writes no cache; its packed
+    row and (when `with_index`) index query are still written.
 
     Numerics: fp32, one rounding at each store; v, raw keys and coordinates bitwise. The rotation
     reads the fp32 cos/sin table, not `fused_qk_norm_rope`'s `__sincosf`.
@@ -456,18 +464,18 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         self,
         proj: torch.Tensor,
         out: torch.Tensor,
-        index_q: torch.Tensor,
+        index_q: torch.Tensor | None,
         position_ids: torch.Tensor,
-        coords: torch.Tensor,
+        coords: torch.Tensor | None,
         cos_sin: torch.Tensor,
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
-        index_q_weight: torch.Tensor,
-        index_k_weight: torch.Tensor,
+        index_q_weight: torch.Tensor | None,
+        index_k_weight: torch.Tensor | None,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
-        index_cache: torch.Tensor,
-        position_cache: torch.Tensor,
+        index_cache: torch.Tensor | None,
+        position_cache: torch.Tensor | None,
         request_indices: torch.Tensor,
         logical_positions: torch.Tensor,
         block_table: torch.Tensor,
@@ -485,29 +493,46 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         mrope_section2: int,
         rows_per_request: int = 1,
         index_q_rows: torch.Tensor | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        with_index: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
         num_tokens = proj.shape[0]
         if num_tokens == 0:
             return out, index_q
         hpb, warps = _launch(num_tokens)
         main_programs = triton.cdiv(num_heads_q + num_heads_k, hpb)
+        index_programs = 2 if with_index else 0
         pdl = _PDL
-        _attn_decode_prologue_kernel[(num_tokens, main_programs + 2 + num_heads_k)](
+        iq_ptr = proj if index_q is None else index_q
+        iq_s0 = 0 if index_q is None else index_q.stride(0)
+        iq_s1 = 0 if index_q is None else index_q.stride(1)
+        ic_ptr = proj if index_cache is None else index_cache
+        ic_s0 = 0 if index_cache is None else index_cache.stride(0)
+        ic_s1 = 0 if index_cache is None else index_cache.stride(1)
+        pc_ptr = position_ids if position_cache is None else position_cache
+        pc_s0 = 0 if position_cache is None else position_cache.stride(0)
+        pc_s1 = 0 if position_cache is None else position_cache.stride(1)
+        pc_s2 = 0 if position_cache is None else position_cache.stride(2)
+        c_ptr = position_ids if coords is None else coords
+        c_s0 = 0 if coords is None else coords.stride(0)
+        c_s1 = 0 if coords is None else coords.stride(1)
+        iq_w = q_weight if index_q_weight is None else index_q_weight
+        ik_w = k_weight if index_k_weight is None else index_k_weight
+        _attn_decode_prologue_kernel[(num_tokens, main_programs + index_programs + num_heads_k)](
             proj,
             proj.stride(0),
             out,
             out.stride(0),
-            index_q,
-            index_q.stride(0),
-            index_q.stride(1),
+            iq_ptr,
+            iq_s0,
+            iq_s1,
             position_ids,
             num_tokens,
             cos_sin,
             cos_sin.stride(0),
             q_weight,
             k_weight,
-            index_q_weight,
-            index_k_weight,
+            iq_w,
+            ik_w,
             eps,
             k_cache,
             v_cache,
@@ -525,16 +550,16 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             block_table.shape[0],
             block_table.shape[1],
             k_cache.shape[0],
-            index_cache,
-            index_cache.stride(0),
-            index_cache.stride(1),
-            position_cache,
-            position_cache.stride(0),
-            position_cache.stride(1),
-            position_cache.stride(2),
-            coords,
-            coords.stride(0),
-            coords.stride(1),
+            ic_ptr,
+            ic_s0,
+            ic_s1,
+            pc_ptr,
+            pc_s0,
+            pc_s1,
+            pc_s2,
+            c_ptr,
+            c_s0,
+            c_s1,
             proj if index_q_rows is None else index_q_rows,
             HQ=num_heads_q,
             HK=num_heads_k,
@@ -552,6 +577,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             ROTARY_PAIRS=cos_sin.shape[1] // 2,
             IN_LAUNCH_GROUPS=rows_per_request > 1,
             IQ_ROW_MAP=index_q_rows is not None,
+            WITH_INDEX=with_index,
             USE_PDL=pdl,
             num_warps=warps,
             launch_pdl=pdl,
@@ -562,18 +588,18 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         self,
         proj: torch.Tensor,
         out: torch.Tensor,
-        index_q: torch.Tensor,
+        index_q: torch.Tensor | None,
         position_ids: torch.Tensor,
-        coords: torch.Tensor,
+        coords: torch.Tensor | None,
         cos_sin: torch.Tensor,
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
-        index_q_weight: torch.Tensor,
-        index_k_weight: torch.Tensor,
+        index_q_weight: torch.Tensor | None,
+        index_k_weight: torch.Tensor | None,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
-        index_cache: torch.Tensor,
-        position_cache: torch.Tensor,
+        index_cache: torch.Tensor | None,
+        position_cache: torch.Tensor | None,
         request_indices: torch.Tensor,
         logical_positions: torch.Tensor,
         block_table: torch.Tensor,
@@ -591,9 +617,10 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         mrope_section2: int,
         rows_per_request: int = 1,
         index_q_rows: torch.Tensor | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Plain torch, fp32, writing the given buffers: both planes' norm + rope, then every row's
-        stores, then the compression of every group a row ends (reading the plane those left)."""
+        with_index: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        """Plain torch, fp32, writing the given buffers: main (and optional index) norm + rope,
+        then every row's stores, then (when `with_index`) the compression of every group end."""
         rows, dev = proj.shape[0], proj.device
         half = rotary_dim // 2
         pos = position_ids.long()
@@ -629,15 +656,19 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         out[:, :width] = main.reshape(rows, width)
         v = proj[:, width : width + v_width]
         out[:, width : width + v_width] = v
-        iq = proj[:, index_q_col : index_q_col + index_heads * index_head_dim].float()
-        iq = plane(
-            iq.reshape(rows, index_heads, index_head_dim), index_q_weight.float(), *factors(0, 0)
-        )
-        iq = iq.to(index_q.dtype)
-        if index_q_rows is None:
-            index_q.copy_(iq)
-        else:
-            index_q[index_q_rows.long()] = iq
+        if with_index:
+            assert index_q is not None and index_q_weight is not None
+            iq = proj[:, index_q_col : index_q_col + index_heads * index_head_dim].float()
+            iq = plane(
+                iq.reshape(rows, index_heads, index_head_dim),
+                index_q_weight.float(),
+                *factors(0, 0),
+            )
+            iq = iq.to(index_q.dtype)
+            if index_q_rows is None:
+                index_q.copy_(iq)
+            else:
+                index_q[index_q_rows.long()] = iq
         key_col = index_q_col + index_heads * index_head_dim
         raw = proj[:, key_col : key_col + index_head_dim]
 
@@ -661,40 +692,62 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             slot = logical[t] % tokens_per_block
             k_cache[page, :, slot] = k_rows[t].to(k_cache.dtype)
             v_cache[page, :, slot] = v_rows[t].to(v_cache.dtype)
-            index_cache[page, slot, 0] = raw[t].to(index_cache.dtype)
-            position_cache[page, slot, :3] = coords[t].to(position_cache.dtype)
+            if with_index:
+                assert index_cache is not None and position_cache is not None and coords is not None
+                index_cache[page, slot, 0] = raw[t].to(index_cache.dtype)
+                position_cache[page, slot, :3] = coords[t].to(position_cache.dtype)
 
-        key_weight = 1.0 + index_k_weight.float()
-        rot = 2 * (cos_sin.shape[1] // 2)
-        for t, page in enumerate(slots):
-            if page is None or (logical[t] + 1) % compress_ratio:
-                continue
-            members = [logical[t] - compress_ratio + 1 + o for o in range(compress_ratio)]
-            keys = torch.stack(
-                [
-                    index_cache[page_of(requests[t], m), m % tokens_per_block, 0].float()
-                    for m in members
-                ]
+        if with_index:
+            assert (
+                index_cache is not None
+                and position_cache is not None
+                and index_k_weight is not None
             )
-            pooled = (keys.sum(0) / compress_ratio).to(torch.bfloat16).float()
-            first_page = page_of(requests[t], members[0])
-            first = int(position_cache[first_page, members[0] % tokens_per_block, 0])
-            x = pooled * torch.rsqrt(pooled.pow(2).mean() + eps) * key_weight
-            cos, sin = table[first, : rot // 2], table[first, rot // 2 : rot]
-            x1, x2 = x[: rot // 2], x[rot // 2 : rot]
-            key = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, x[rot:]])
-            index_cache[page, logical[t] % tokens_per_block, 0] = key.to(index_cache.dtype)
+            key_weight = 1.0 + index_k_weight.float()
+            rot = 2 * (cos_sin.shape[1] // 2)
+            for t, page in enumerate(slots):
+                if page is None or (logical[t] + 1) % compress_ratio:
+                    continue
+                members = [logical[t] - compress_ratio + 1 + o for o in range(compress_ratio)]
+                keys = torch.stack(
+                    [
+                        index_cache[page_of(requests[t], m), m % tokens_per_block, 0].float()
+                        for m in members
+                    ]
+                )
+                pooled = (keys.sum(0) / compress_ratio).to(torch.bfloat16).float()
+                first_page = page_of(requests[t], members[0])
+                first = int(position_cache[first_page, members[0] % tokens_per_block, 0])
+                x = pooled * torch.rsqrt(pooled.pow(2).mean() + eps) * key_weight
+                cos, sin = table[first, : rot // 2], table[first, rot // 2 : rot]
+                x1, x2 = x[: rot // 2], x[rot // 2 : rot]
+                key = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, x[rot:]])
+                index_cache[page, logical[t] % tokens_per_block, 0] = key.to(index_cache.dtype)
         return out, index_q
 
-    def is_valid(self, proj, out, index_q, position_ids, coords, cos_sin, *args, **kwargs) -> None:
+    def is_valid(
+        self,
+        proj,
+        out,
+        index_q,
+        position_ids,
+        coords,
+        cos_sin,
+        *args,
+        with_index: bool = True,
+        **kwargs,
+    ) -> None:
         assert proj.stride(1) == 1 and proj.dtype == torch.bfloat16, "bf16 proj, unit column stride"
         assert out.stride(1) == 1 and out.dtype == torch.bfloat16, "bf16 out, unit column stride"
-        assert index_q.stride(2) == 1, "index_q must have a unit dim stride"
+        if with_index:
+            assert index_q is not None and index_q.stride(2) == 1, (
+                "index_q must have a unit dim stride"
+            )
+            assert coords is not None and coords.shape == (proj.shape[0], 3), "coords [T, 3]"
         assert position_ids.is_contiguous() and position_ids.shape == (3, proj.shape[0]), (
             "contiguous [3, T] positions (the kernel reads coordinate a of row t at a * T + t)"
         )
         assert position_ids.dtype == torch.int32, "int32 positions"
-        assert coords.shape == (proj.shape[0], 3), "coords [T, 3]"
         assert cos_sin.dtype == torch.float32 and cos_sin.stride(1) == 1, (
             "an fp32 cos|sin table with a unit column stride"
         )

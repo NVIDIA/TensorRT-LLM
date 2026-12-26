@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <stack>
+#include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -177,6 +177,15 @@ public:
     //! to do in between.
     void resizeTo(size_t size);
 
+    //! Shrink directly to `size` (<= committedSize()) in one decommit pass without intermediate
+    //! commit-chunk boundaries, so a shrink targeting a registration boundary drops only whole
+    //! registrations without splitting/re-registering intermediate tail chunks.
+    void shrinkToDirectly(size_t size);
+
+    //! Abort an in-progress grow by resetting target and decommitting back to `size`
+    //! (<= committedSize()), leaving `committedSize() == targetSize() == size`.
+    void abortGrowTo(size_t size) noexcept;
+
     //! Releases everything, including the reservation. Idempotent.
     void destroy() noexcept;
 
@@ -212,12 +221,19 @@ public:
         return mRegUnit;
     }
 
+    //! Smallest registration boundary >= `target` (bounded by mRegisteredEnd) so shrinking to it
+    //! drops only whole registrations without splitting any surviving registration, or `target`
+    //! itself when no registration spans it.
+    [[nodiscard]] size_t nextRegistrationBoundary(size_t target) const noexcept;
+
 private:
     //! Populate up to `end`, which must be at or above mCommitted.
     void commitUpTo(size_t end, bool populated = false);
 
     //! Release from `end`, which must be at or below mCommitted.
-    void decommitFrom(size_t end) noexcept;
+    //! When `exactRegEnd` is provided (for rolling back a failed grow step), drops only
+    //! registrations above `exactRegEnd` without attempting to re-register any speculative subrange.
+    void decommitFrom(size_t end, std::optional<size_t> exactRegEnd = std::nullopt) noexcept;
 
     //! Extend registration towards the last whole register unit at or below `end`.
     //! Unless `allowPartialChunk`, stops at the last whole chunk boundary so the
@@ -266,7 +282,7 @@ private:
     //! fill resumed at a higher target begins where the previous target's partial
     //! tail ended -- and those are what this holds, one per resumed fill rather
     //! than one per chunk of the tier.
-    std::stack<size_t> mUnalignedRegStarts;
+    std::vector<size_t> mUnalignedRegStarts;
 
     //! End of the registered prefix, always a whole number of register units.
     size_t mRegisteredEnd = 0;
@@ -274,5 +290,26 @@ private:
     //! The context cuMemHostRegister runs under; the fill worker only sets the device.
     void* mContext = nullptr;
 };
+
+namespace detail
+{
+
+//! Outcome of applying a NUMA memory policy to a host mapping.
+enum class NumaPolicyOutcome
+{
+    kSkipped,
+    kBound,
+    kFallbackFirstTouch,
+};
+
+using MbindFn = long (*)(void*, unsigned long, int, unsigned long const*, unsigned long, unsigned);
+
+//! Apply MPOL_PREFERRED or MPOL_BIND to `[addr, addr + size)`.
+//! Passing nullptr for `mbindFn` invokes ::mbind directly.
+NumaPolicyOutcome bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode,
+    bool allowRemoteFallback, int gpuNode, bool hasMultipleNumaNodes, bool libnumaAvailable, int maxNode,
+    MbindFn mbindFn = nullptr);
+
+} // namespace detail
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

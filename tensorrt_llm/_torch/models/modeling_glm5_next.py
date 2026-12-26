@@ -74,6 +74,7 @@ from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import DecoderModel, register_auto_model
 
 if TYPE_CHECKING:
+    from ..attention.backends.sparse.glm_kpool.backend import GlmKpoolSparseAttention
     from ..modules.mamba.mamba2_metadata import Mamba2Metadata
     from ..modules.mhc.hyper_connection import mHC
     from .checkpoints.base_weight_mapper import BaseWeightMapper
@@ -640,6 +641,27 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
         return True
+
+    @staticmethod
+    def get_attention_backend_cls(
+        pretrained_config: Any,
+        attn_backend: str = "TRTLLM",
+    ) -> type | None:
+        """Resolve the glm_kpool backend that GLM-5.3-Flash sparse-MLA layers build.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class resolved from the sparse registry for ``TRTLLM``,
+            or ``None`` for other backends.
+        """
+        if (attn_backend or "").upper() != "TRTLLM":
+            return None
+        from ..attention.backends.utils import get_attention_backend
+
+        return get_attention_backend("TRTLLM", sparse_params=GlmKpoolSparseParams())
 
     # -- whole-model materialization --------------------------------------
 
@@ -1492,7 +1514,7 @@ class Glm5NextSparseAttention(nn.Module):
         # its head_dim is kv_lora_rank, and the latent cache is MQA-style
         # (one KV head). AttentionBackend is not an nn.Module: this is a
         # plain attribute, invisible to state_dict/loading.
-        self.attn_backend = create_attention(
+        self.attn_backend: "GlmKpoolSparseAttention" = create_attention(
             attn_backend,
             layer_idx,
             num_heads=self.num_heads,

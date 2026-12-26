@@ -133,7 +133,7 @@ class RequestMetrics:
                 self._outcome = RpcOutcome.CANCELLED
             elif "timeout" in reasons:
                 self._outcome = RpcOutcome.TIMEOUT
-            elif self._phase == "prefill" and not handoff_ready:
+            elif self._phase == "prefill" and not handoff_ready and reasons != {"stop"}:
                 self._outcome = RpcOutcome.ENGINE_ERROR
             else:
                 self._outcome = RpcOutcome.COMPLETED

@@ -13,10 +13,9 @@ from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
-from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
 from ...tensor_lru_cache import CacheAcquireResult, TensorLRUCache
@@ -471,10 +470,26 @@ class RequestScheduler(ABC):
         """Long-prefill demotion threshold in uncached tokens; 0 (the default) when off."""
         return 0
 
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        """Ids of the context requests that the last pass admitted with a 0-token charge.
+
+        Each one parks for an asynchronous KV connector load and leaves the batch
+        before the forward pass. Only the KV cache manager V2 scheduler admits
+        such requests; the default has none.
+        """
+        return frozenset()
+
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         """Return and reset the holds since the last call: gen-init cap, gen-init transfer budget,
         decoder-tail hold passes, and requests whose final window was held."""
         return (0, 0, 0, 0)
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold Phase 2 context admission for the current scheduling pass."""
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context token budget for the current scheduling pass."""
 
 
 @dataclass
@@ -630,6 +645,9 @@ class BindCapacityScheduler(CapacityScheduler):
 
 
 class MicroBatchScheduler(ABC):
+    no_schedule_until_state: LlmRequestState
+    no_schedule_after_state: LlmRequestState
+
     @abstractmethod
     def schedule(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -649,7 +667,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self,
         max_batch_size: int,
         max_num_tokens: int = None,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
     ) -> None:
@@ -857,8 +875,18 @@ class MultimodalScheduler(RequestScheduler):
     def ctx_demote_uncached_tokens(self) -> int:
         return self.scheduler.ctx_demote_uncached_tokens
 
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        return self.scheduler.uncharged_park_ids
+
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        self.scheduler.set_adp_prefill_hold(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        self.scheduler.set_adp_prefill_cap(max_tokens)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
@@ -2959,7 +2987,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         kv_cache_manager: object | None,
         peft_cache_manager: object | None,
         scheduler_policy: CapacitySchedulerPolicy,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         cross_kv_cache_manager: object | None = None,
         two_step_lookahead: bool = False,
         scheduler_capacity: Optional[int] = None,

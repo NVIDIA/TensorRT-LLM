@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the target's attention/k3_dspark_mla ops (sm_100).
 
-``k3_dspark_mla_paged_decode`` (flashinfer TRTLLM-Gen, the built-in TRTLLM backend) is checked at the end of the file.
+``k3_dspark_mla_paged_decode`` (native TRTLLM-Gen) is checked at the end of the file.
 The other three entries wrap the CuTe DSL kernels the built-in MLA DSpark drafter
 (``modeling_dspark.MLADSparkForCausalLM``) calls. The inputs are built as the built-in drafter builds them: the phases
 come from ``build_dspark_mla_yarn_freqs_cis`` with the Inferact-Kimi-K3-DSpark YaRN settings, gathered at the positions
@@ -31,7 +31,7 @@ if torch.cuda.get_device_capability() != (10, 0):
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE  # noqa: E402
 
-# The rope entries need the CuTe DSL build; the decode tests skip on their own probes, which include it.
+# The RoPE and CuTe DSL decode entries need the CuTe DSL build. Native paged decode does not.
 _needs_cute = pytest.mark.skipif(
     not IS_CUTLASS_DSL_AVAILABLE, reason="k3_dspark_mla needs the CuTe DSL build"
 )
@@ -522,13 +522,9 @@ def test_decode_rejects_out_of_contract(case_name) -> None:
 
 
 # --------------------------------------------------------------------------------------------------------------
-# k3_dspark_mla_paged_decode: flashinfer TRTLLM-Gen, the built-in TRTLLM backend.
+# k3_dspark_mla_paged_decode: native TrtllmGenFmha<MLA>, the built-in TRTLLM backend.
 # --------------------------------------------------------------------------------------------------------------
 
-_PAGED_REASON = _mla.mla_paged_decode_unavailability_reason()
-_needs_paged = pytest.mark.skipif(
-    _PAGED_REASON is not None, reason=f"k3_dspark_mla_paged_decode: {_PAGED_REASON}"
-)
 # max |err| / max |ref|: the kernel rounds P and the output to bf16 (~2^-9 each), as for the CuTe DSL decode.
 PAGED_TOL = 1e-2
 # The LSE (base 2) of fp32 scores: the kernel sums bf16-rounded P's exponents in fp32; 1e-2 absolute in log2 units.
@@ -558,13 +554,14 @@ def _paged_args(case: _DecodeCase, workspace: torch.Tensor):
 
 
 def _builtin_paged_decode(case: _DecodeCase, workspace: torch.Tensor):
-    """The built-in flashinfer call in ``MLADSparkForCausalLM._mla_paged_attention``, positionally as the built-in
-    drafter makes it."""
-    import flashinfer
+    """The native TRTLLM-Gen call in ``MLADSparkForCausalLM._mla_paged_attention``."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+        trtllm_gen_mla_decode,
+    )
 
     out = torch.empty(case.b, case.t, case.heads, LATENT, dtype=torch.bfloat16, device="cuda")
     lse = torch.empty(case.b * case.t, case.heads, dtype=torch.float32, device="cuda")
-    flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+    trtllm_gen_mla_decode(
         case.query,
         case.layer_cache[:, 0],
         workspace,
@@ -574,16 +571,8 @@ def _builtin_paged_decode(case: _DecodeCase, workspace: torch.Tensor):
         case.fixup.page_tables_i32,
         case.fixup.seq_lens_i32,
         case.page_table.shape[1] * PAGE,
-        0,
-        out,
-        SOFTMAX_SCALE,
-        1.0,
-        None,
-        None,
-        None,
-        backend="trtllm-gen",
-        is_var_seq=True,
-        uses_shared_paged_kv_idx=True,
+        out=out,
+        bmm1_scale=SOFTMAX_SCALE,
         lse=lse,
         return_lse=True,
     )
@@ -595,7 +584,6 @@ def _paged_workspace() -> torch.Tensor:
     return torch.zeros(_MLA_DECODE_WORKSPACE_BYTES, dtype=torch.uint8, device="cuda")
 
 
-@_needs_paged
 @pytest.mark.parametrize(
     "cell", k3_dspark_mla_paged_decode.CELLS, ids=[c.why for c in k3_dspark_mla_paged_decode.CELLS]
 )
@@ -615,7 +603,7 @@ def test_k3_dspark_mla_paged_decode(cell) -> None:
 
         builtin_out, builtin_lse = _builtin_paged_decode(case, _paged_workspace())
         assert torch.equal(_bits(got), _bits(builtin_out)), (
-            "the entry differs from the built-in flashinfer call"
+            "the entry differs from the built-in native TrtllmGenFmha<MLA> call"
         )
         assert torch.equal(got_lse, builtin_lse), "the entry's LSE differs from the built-in call's"
 
@@ -627,7 +615,6 @@ def test_k3_dspark_mla_paged_decode(cell) -> None:
         assert lse_err <= LSE_TOL, f"LSE err {lse_err:.3e} (base 2)"
 
 
-@_needs_paged
 def test_k3_dspark_mla_paged_decode_graph_replay() -> None:
     """Captured after an eager call, replayed on rewritten query / pool, lengths and page-table rows: every replay
     bit for bit an eager call on the same inputs."""

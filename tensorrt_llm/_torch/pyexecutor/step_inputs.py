@@ -63,6 +63,8 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
+from ..host_completion import host_completion_event
+
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's pack first holds a new number of copies, after the warm-up.
@@ -163,10 +165,6 @@ class StepInputPack:
     ALIGN = 16
     # The pinned window a graph's prologue copies (in_graph): the header, the descriptors and up to ~10 KB of data.
     GRAPH_WINDOW = 1 << 14
-    # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
-    # off. The engine then issues the pack right after the step's input preparation, before it records the
-    # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.
-    issue_after_prepare = False
 
     def __init__(
         self,
@@ -177,7 +175,15 @@ class StepInputPack:
         step_epoch: bool = False,
         prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None,
         cpp_scatter: bool = False,
+        *,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
+        """Create the pack for one engine.
+
+        Args:
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned host
+                ring and graph window. Defaults to False.
+        """
         self.parallel_scatter = parallel_scatter
         # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
         # the model's prologue_op (without one the pack is issued eagerly before the replay).
@@ -206,14 +212,20 @@ class StepInputPack:
             # would then leave the prologue's wait out of the graph. Create both now.
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
+        if numa_local_pinned_buffers:
+            from .numa_pinned import pinned_buffer_factories
+
+            host_empty, host_zeros = pinned_buffer_factories(device)
+        else:
+            host_empty, host_zeros = torch.empty, torch.zeros
         if self.in_graph:
-            self.ghost = torch.zeros(
+            self.ghost = host_zeros(
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = host_completion_event("fence", external=True)
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
@@ -401,7 +413,7 @@ class StepInputPack:
             torch.ops.trtllm.step_inputs_scatter(self.dev)
         event = self.events[self.parity]
         if event is None:
-            event = self.events[self.parity] = torch.cuda.Event()
+            event = self.events[self.parity] = host_completion_event("fence")
         event.record()
         self.parity = (self.parity + 1) % self.RING
         self._release_after_submission(self.staged)
@@ -483,14 +495,7 @@ def copy_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
 
 
 def copy_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
-    """Copy metadata, allowing an open early pack to defer the copy to the end of input preparation.
-
-    The same staging contract as ``copy_`` applies. Callers must allow the destination to be updated as
-    late as the end of preparation. With a replay pack or no open pack, this is a direct nonblocking copy.
-    """
-    pack = _active.get()
-    if pack is not None and pack.open and pack.issue_after_prepare:
-        return copy_(dst, src)
+    """Copy step metadata directly from host to device."""
     return dst.copy_(src, non_blocking=True)
 
 

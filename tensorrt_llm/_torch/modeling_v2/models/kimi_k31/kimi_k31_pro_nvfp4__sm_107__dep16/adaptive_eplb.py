@@ -6,11 +6,12 @@ adaptive route handed to MegaMoE's dispatch router.
 DeepSeek-V4 gets this from the generic MoE stack (``create_moe`` + MEGAMOE_CUTEDSL). This target launches MegaMoE
 itself (``kernels/moe/rubin_megamoe.py``) from its own weight table, so it supplies the same three pieces:
 
-* **Layer registration and the backend protocol.** :func:`register_layers` adds every MoE layer to the engine's
-  ``AdaptiveMoeLoadBalancer`` with ``num_slots / ep_size`` local slots (the 56 home experts, then the replica
-  slots) through ``catalog/moe/eplb.py``. :class:`K31Dep16AdaptiveBackend` is the layer's ``AdaptiveEplbBackend``:
-  it names the seven slot planes of the weight table (``core.w``; no copy), which the balancer moves into MNNVL
-  memory and installs replicas into, and times the decode kernels for the time model.
+* **Layer registration and the backend protocol.** :func:`register_layers` uses
+  ``eplb/adaptive_eplb.py`` to register each MoE layer with the engine's
+  ``AdaptiveMoeLoadBalancer``. Each rank has ``num_slots / ep_size`` slots: 56 home experts,
+  then the replicas. :class:`K31Dep16AdaptiveBackend` exposes the seven slot planes in
+  ``core.w`` without copying them. The balancer moves them to MNNVL memory and installs
+  replicas there. The backend also times the decode kernels for the time model.
 * **The route.** A pure-decode routing launch of 1 to 2048 rows (the cluster and multi-CTA top-16 kernels; except
   ``M = 32``, where ``_MOE_ROUTE_SKIP_M`` takes the staged dispatch-router path) maps the expert ids to slots and
   counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and the MegaMoE launch takes
@@ -38,7 +39,12 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import AdaptiveEplbBackendModule
+from tensorrt_llm._torch.modeling_v2.eplb.adaptive_eplb import (
+    AdaptiveEplbBackendModule,
+    adaptive_eplb_add_layer,
+    adaptive_eplb_balancer,
+    adaptive_route,
+)
 from tensorrt_llm.logger import logger
 
 from .kernels.moe.rubin_megamoe import (
@@ -69,20 +75,10 @@ SLOT_PLANES: Tuple[Tuple[str, int], ...] = (
 TOP_K = 16
 
 
-def adaptive_balancer(num_experts: int) -> Optional[Any]:
-    """The engine's adaptive EPLB balancer when it balances (mode ``adaptive``, ``balance`` on), else None.
-
-    The configuration's capacity for ``num_experts`` is checked first, under ``balance`` off too
-    (``adaptive_eplb_balancer``)."""
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import adaptive_eplb_balancer
-
-    return adaptive_eplb_balancer(num_experts)
-
-
 def local_slots(role: str, local_experts: int, num_experts: int) -> int:
     """Weight slots per rank: the balancer's ``num_local_slots`` on a generation server it balances, else the
     home experts (also under ``balance`` off, whose capacity is checked here)."""
-    balancer = adaptive_balancer(num_experts) if role == "generation" else None
+    balancer = adaptive_eplb_balancer(num_experts) if role == "generation" else None
     if balancer is None:
         return local_experts
     slots = int(balancer.num_local_slots)
@@ -268,12 +264,14 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
 
 
 def register_layers(core: Any) -> Tuple[Optional[nn.ModuleList], Dict[int, Any]]:
-    """Register every MoE layer of a generation server with the balancer :func:`adaptive_balancer` returns, in the
-    order the layers run: ``(backends, {layer: handle})``, or ``(None, {})`` without one."""
+    """Register each MoE layer on the generation server in execution order.
+
+    Return ``(backends, {layer: handle})``, or ``(None, {})`` without an active adaptive balancer.
+    """
     if getattr(core, "role", None) != "generation":
         return None, {}
     d = core.dims
-    balancer = adaptive_balancer(d.num_experts)
+    balancer = adaptive_eplb_balancer(d.num_experts)
     if balancer is None:
         return None, {}
     slots = d.local_slots or d.local_experts
@@ -282,8 +280,6 @@ def register_layers(core: Any) -> Tuple[Optional[nn.ModuleList], Dict[int, Any]]
             f"Kimi K3.1 dep16: {slots} weight slots per rank, "
             f"the balancer has {balancer.num_local_slots}"
         )
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import adaptive_eplb_add_layer
-
     backends = nn.ModuleList()
     handles: Dict[int, Any] = {}
     for layer in d.moe_layers:
@@ -312,8 +308,6 @@ def router_kwargs(
             key=("k31_dep16_no_adaptive_router", bucket.max_tokens),
         )
         return None
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import adaptive_route
-
     route = adaptive_route(handle, first)
     if route is None:
         return None
@@ -372,7 +366,6 @@ def route_slot_map(
     manager = getattr(handle, "manager", None)
     if manager is None or getattr(manager, "counted_rows", None) is not None:
         return None
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import adaptive_route
     from tensorrt_llm._torch.moe import live_rows
 
     route = adaptive_route(handle, first)

@@ -920,3 +920,21 @@ def test_fa4_import_with_2cta_off_leaves_environment(monkeypatch, operator):
         with cute_dsl_utils.fa4_import_with_2cta_off():  # a second importer changes nothing
             assert os.environ["FA_DISABLE_2CTA"] == (operator or "1")
     assert os.environ.get("FA_DISABLE_2CTA") == operator
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("q_dtype", "k_dtype", "v_dtype"),
+    [
+        (torch.float32, torch.float32, torch.float32),
+        (torch.bfloat16, torch.float16, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16, torch.float16),
+    ],
+    ids=["fp32", "mismatch-k", "mismatch-v"],
+)
+def test_split_key_forward_rejects_invalid_dtypes(q_dtype, k_dtype, v_dtype):
+    q = torch.empty((1, 8, 2, 16), dtype=q_dtype)
+    k = torch.empty((1, 8, 2, 16), dtype=k_dtype)
+    v = torch.empty((1, 8, 2, 16), dtype=v_dtype)
+    with pytest.raises(ValueError, match="matching FP16 or BF16"):
+        fa4.flash_attention_4.split_key_forward(q, k, v, softmax_scale=0.25)

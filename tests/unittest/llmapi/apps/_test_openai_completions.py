@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/aae6927be06dedbda39c6b0c30f6aa3242b84388/tests/entrypoints/openai/test_completion.py
 
@@ -11,24 +13,24 @@ from utils.util import similar
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-from .utils import (invalid_logit_bias_helper, logit_bias_effect_helper,
-                    make_server_with_custom_sampler_fixture)
+from .utils import (APP_TEST_CUDA_GRAPH_CONFIG, invalid_logit_bias_helper,
+                    logit_bias_effect_helper)
 
 
 @pytest.fixture(scope="module")
-def model_name():
+def model_name() -> str:
     return "Qwen3/Qwen3-0.6B"
 
 
 @pytest.fixture(scope="module", params=["pytorch"])
-def backend(request):
+def backend(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
 @pytest.fixture(scope="module",
                 params=[0, 2],
                 ids=["disable_processpool", "enable_processpool"])
-def num_postprocess_workers(request):
+def num_postprocess_workers(request: pytest.FixtureRequest) -> int:
     return request.param
 
 
@@ -38,18 +40,17 @@ def server(model_name: str, backend: str, num_postprocess_workers: int):
     args = ["--backend", f"{backend}"]
     args.extend(["--kv_cache_free_gpu_memory_fraction",
                  "0.2"])  # for co-existence with other servers
-    # Smaller batch size reduces chance of OOM, because test parametrization results
-    # in several concurrently live engines.
-    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
     args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
+    with RemoteOpenAIServer(model_path, args,
+                            extra_config=extra_config) as remote_server:
         yield remote_server
 
 
 @pytest.fixture(scope="module")
-def server_with_beam_search(model_name: str, backend: str,
-                            num_postprocess_workers: int):
+def server_with_beam_search(model_name: str, backend: str):
     model_path = get_model_path(model_name)
     args = ["--backend", f"{backend}"]
     args.extend(["--kv_cache_free_gpu_memory_fraction",
@@ -58,13 +59,13 @@ def server_with_beam_search(model_name: str, backend: str,
     # --max_beam_width's per-beam KV cache reservation exceeds the capacity
     # available on smaller GPUs (A10), crashing the server during startup.
     args.extend(["--max_seq_len", "2048"])
-    # Smaller batch size reduces chance of OOM, because test parametrization results
-    # in several concurrently live engines.
-    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
     args.extend(["--max_beam_width", "2"])
-    args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    args.extend(["--num_postprocess_workers", "0"])
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
+    with RemoteOpenAIServer(model_path, args,
+                            extra_config=extra_config) as remote_server:
         yield remote_server
 
 
@@ -428,18 +429,11 @@ async def test_completion_streaming(async_client: openai.AsyncOpenAI,
     assert tokens == single_output
 
 
-# Use the shared fixture from utils.py
-server_with_custom_sampler = make_server_with_custom_sampler_fixture(
-    'completions')
-
-
-@pytest.mark.asyncio(loop_scope='function')
+@pytest.mark.asyncio(loop_scope="module")
 async def test_completion_with_logit_bias_effect(
-        server_with_custom_sampler: RemoteOpenAIServer,
-        model_name: str) -> None:
+        async_client: openai.AsyncOpenAI, model_name: str) -> None:
     '''Test that logit bias affects output as expected (completions endpoint).'''
-    client = server_with_custom_sampler.get_async_client()
-    await logit_bias_effect_helper(client, model_name, 'completions')
+    await logit_bias_effect_helper(async_client, model_name, 'completions')
 
 
 @pytest.mark.asyncio(loop_scope="module")

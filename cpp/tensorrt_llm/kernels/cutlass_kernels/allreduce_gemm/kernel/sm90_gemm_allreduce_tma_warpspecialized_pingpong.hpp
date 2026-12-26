@@ -701,6 +701,10 @@ public:
             const uint32_t AR_barrier_id = warp_group_role == WarpGroupRole::Consumer0 ? 0 : 1;
             CollectiveAllReduce collective_allreduce(params.all_reduce, AR_barrier_id);
 
+            // Last tile of this WG that lies inside the problem; cluster padding tiles may follow it.
+            cute::tuple<int32_t, int32_t, cute::Underscore, int32_t> last_valid_blk_coord;
+            bool has_valid_tile = false;
+
             while (work_tile_info.is_valid())
             {
                 // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
@@ -770,17 +774,24 @@ public:
                 // Cue next WG's Allreduce
                 allreduce_order_barrier.arrive();
 
-                if (scheduler.is_last_tile(work_tile_info, NumMmaWarpGroups))
+                if (collective_allreduce.tile_valid(m_coord, n_coord))
                 {
-                    // Ensure broadcast from other ranks are visible to us.
-                    collective_allreduce.tile_global_sync(problem_shape_MNKL, blk_coord, warp_group_thread_idx);
+                    last_valid_blk_coord = blk_coord;
+                    has_valid_tile = true;
                 }
 
                 // Get next work tile
                 scheduler.advance_to_next_work(NumMmaWarpGroups);
                 work_tile_info = scheduler.get_current_work();
             } // Scheduler work fetch loop
-        }     // Consumer Warp Groups End
+
+            // Wait until the other ranks are done with this WG's tiles, so the next call can reuse them. Sync on the
+            // last valid tile: tile_global_sync skips padding tiles, and the WG's last tile may be one.
+            if (has_valid_tile)
+            {
+                collective_allreduce.tile_global_sync(problem_shape_MNKL, last_valid_blk_coord, warp_group_thread_idx);
+            }
+        } // Consumer Warp Groups End
     }
 };
 

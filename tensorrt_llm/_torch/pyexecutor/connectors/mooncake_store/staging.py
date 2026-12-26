@@ -40,10 +40,9 @@ try:
 except ImportError:
     from cuda import cudart
 
-from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
-__all__ = ["HostStagingPool", "plan_slot_geometry", "sync_stream"]
+__all__ = ["HostStagingPool", "plan_slot_geometry"]
 
 #: Stated explicitly rather than inferred from the pointers, which would be
 #: wrong for a host pointer outside the unified address space.
@@ -67,11 +66,6 @@ def _memcpy_async(dst: int, src: int, size: int, kind, stream: int) -> None:
         "happens when a thread issues the copy without inheriting the rank's "
         "device, since torch's current device is thread-local."
     )
-
-
-def sync_stream(stream: int) -> None:
-    """Wait for a stream's copies to finish, given its raw handle."""
-    CUASSERT(cudart.cudaStreamSynchronize(stream))
 
 
 def plan_slot_geometry(

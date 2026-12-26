@@ -15,7 +15,7 @@
 
 import contextlib
 import math
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -27,6 +27,12 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
 from tensorrt_llm._torch.pyexecutor.device_copy import (CopySite,
                                                         DeviceCopyBuffer)
 from tensorrt_llm._utils import prefer_pinned
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.legacy import \
+        CppMambaHybridCacheManager
+    from ...pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import \
+        MambaHybridCacheManagerV2
 
 
 # num_seqs and N follow the batch; specializing them (on == 1 or % 16) would
@@ -386,7 +392,8 @@ class Mamba2Metadata:
                         "are used; got a different address than the first "
                         "call.")
                 self.state_indices = indices
-                self._state_indices_buffer = kv_cache_manager._state_indices_buffer
+                cuda_manager: "CppMambaHybridCacheManager | MambaHybridCacheManagerV2" = kv_cache_manager
+                self._state_indices_buffer = cuda_manager._state_indices_buffer
             elif isinstance(indices, torch.Tensor):
                 # CPU tensor → bulk H2D
                 self.state_indices_cpu[:batch_size].copy_(indices[:batch_size])

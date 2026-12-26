@@ -90,6 +90,7 @@ _BINDINGS = "tensorrt_llm.bindings"
 # imports at module scope (see .gitignore / setup.py package_data).
 _STUB_ROOTS = (
     _BINDINGS,
+    "tensorrt_llm._postproc",
     "tensorrt_llm.deep_ep",
     "tensorrt_llm.deep_ep_cpp_tllm",
     "tensorrt_llm.deep_gemm",

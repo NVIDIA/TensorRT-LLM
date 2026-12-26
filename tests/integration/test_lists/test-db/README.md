@@ -10,6 +10,14 @@ Install `trt-test-db` using the following command (substitute `TRT_TEST_DB_VERSI
 pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==<TRT_TEST_DB_VERSION>
 ```
 
+`trt-test-db` is an NVIDIA-internal package. If its index asks for a sign-in, pip reads it from your netrc file (`~/.netrc`, or the file that `NETRC` names), which needs an entry for `artifactory.nvidia.com`:
+
+```text
+machine artifactory.nvidia.com login <user> password <token>
+```
+
+Make the file readable only by you: `chmod 600 ~/.netrc`.
+
 ## Test Definition
 
 Test definitions are stored in YAML files located in `${TRT_LLM_ROOT}/tests/integration/test_lists/test-db/`. These files define test conditions and the tests to be executed.

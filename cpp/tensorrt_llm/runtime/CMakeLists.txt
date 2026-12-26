@@ -104,7 +104,7 @@ add_library(tllm::runtime_worker_pool ALIAS tllm_runtime_worker_pool)
 target_link_libraries(
   tllm_runtime_worker_pool
   PUBLIC tllm::common_headers Threads::Threads
-  PRIVATE tllm::common_logging CUDA::cudart)
+  PRIVATE tllm::common_error tllm::common_logging CUDA::cudart)
 
 add_library(tllm_runtime_numpy STATIC utils/numpyUtils.cpp)
 add_library(tllm::runtime_numpy ALIAS tllm_runtime_numpy)

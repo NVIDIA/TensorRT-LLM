@@ -41,12 +41,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.fmha.registry import get_enabled_fmha_lib_classes
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -60,7 +55,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.common import index_head_range
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -126,7 +120,6 @@ from tensorrt_llm._torch.utils import (
     is_torch_compiling,
 )
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.bindings import DataType
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -3105,10 +3098,6 @@ class MiniMaxM3Attention(Attention):
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()]
 
         self.is_sparse_attention_layer = bool(is_sparse_attention_layer)
-        if not self.is_sparse_attention_layer and isinstance(
-            self.attn, MiniMaxM3SparseRuntimeBackend
-        ):
-            self._init_native_dense_attention(model_config)
         self.disable_index_value = bool(disable_index_value)
         sparse_runtime_cfg = getattr(model_config, "sparse_attention_config", None)
         self.enable_fused_qkv_index_projection = bool(
@@ -3193,39 +3182,6 @@ class MiniMaxM3Attention(Attention):
                 dtype=config.torch_dtype,
                 use_gemma=self.use_gemma_norm,
             )
-
-    def _init_native_dense_attention(self, model_config: ModelConfig) -> None:
-        """Use native attention for unquantized KV when TRTLLM-Gen is preferred."""
-        # FP8 native FMHA also quantizes Q; SDPA preserves the activation dtype.
-        # NVFP4 requires independent block-scale strides in its virtual pools.
-        if self.main_kv_is_fp8 or self.main_kv_is_nvfp4:
-            return
-        enabled_libs = get_enabled_fmha_lib_classes()
-        if FlashInferTrtllmGenFmha not in enabled_libs:
-            return
-        first_native = next(
-            (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
-        )
-        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
-            # A fallback-first policy cannot serve P128 cached prefill safely.
-            return
-        if not FlashInferTrtllmGenFmha.is_environment_available():
-            return
-        # Q/K norm and partial RoPE run in the model before backend dispatch.
-        native_attn = TrtllmAttention(
-            self.layer_idx,
-            self.num_heads,
-            self.head_dim,
-            num_kv_heads=self.num_key_value_heads,
-            quant_config=self.quant_config,
-            q_scaling=self.q_scaling,
-            pos_embd_params=None,
-            skip_create_weights_in_init=model_config.skip_create_weights_in_init,
-        )
-        if not FlashInferTrtllmGenFmha.is_available(native_attn):
-            return
-        self.attn = native_attn
-        self.support_fused_qkv = self.attn.support_fused_qkv()
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head Gemma RMSNorm on the main attention Q/K.
@@ -4115,13 +4071,7 @@ class MiniMaxM3Attention(Attention):
         """Route the attention core to the configured backend.
 
         MSA handles both dense and sparse layers. The Triton configuration
-        uses MiniMaxM3SparseRuntimeBackend for sparse layers and
-        TrtllmAttention for unquantized dense layers when TRTLLM-Gen is available.
-        FP8 and NVFP4 KV caches retain the SDPA dense path.
-
-        * MSA → :meth:`_msa_attention_core`
-        * Triton sparse → :meth:`_triton_sparse_attention_core`
-        * Dense → generic TRTLLM paged attention
+        uses MiniMaxM3SparseRuntimeBackend for sparse layers and SDPA for dense layers.
         """
         if isinstance(self.attn, MiniMaxM3MsaSparseAttention):
             return self._msa_attention_core(q, k, v, idx_q, idx_k, attn_metadata, output)
@@ -4130,24 +4080,8 @@ class MiniMaxM3Attention(Attention):
             assert idx_q is not None and idx_k is not None
             return self._triton_sparse_attention_core(q, k, v, idx_q, idx_k, attn_metadata, output)
         assert idx_q is None and idx_k is None
-        if isinstance(self.attn, MiniMaxM3SparseRuntimeBackend):
-            return self._sdpa_dense_attention_core(q, k, v, attn_metadata, output)
-        if attn_metadata.kv_cache_manager is not None and attn_metadata.kv_cache_manager.dtype in (
-            DataType.FP8,
-            DataType.NVFP4,
-        ):
-            raise ValueError(
-                "MiniMax-M3 native dense attention requires an unquantized KV cache; "
-                "the model quantization config and KV cache manager disagree."
-            )
-        # TRTLLM-Gen self-attention requires packed QKV when updating the cache.
-        # Pack only current tokens; separate K/V inputs are not supported.
-        # Historical K/V stays in the paged cache and is never gathered here.
-        qkv = torch.cat((q, k, v), dim=-1)
-        self.attn.forward(
-            qkv, None, None, attn_metadata, forward_args=AttentionForwardArgs(output=output)
-        )
-        return output
+        assert isinstance(self.attn, MiniMaxM3SparseRuntimeBackend)
+        return self._sdpa_dense_attention_core(q, k, v, attn_metadata, output)
 
     def _msa_attention_core(
         self,

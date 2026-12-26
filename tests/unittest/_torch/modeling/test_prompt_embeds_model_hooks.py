@@ -11,13 +11,15 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
+from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4ForCausalLM
+from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
 from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5_ForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4AssistantForCausalLM, Gemma4ForCausalLM
 from tensorrt_llm._torch.models.modeling_gpt_oss import Transformer
 from tensorrt_llm._torch.models.modeling_llama import Llama4ForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3VLForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLModelBase
-from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForCausalLM
 from tensorrt_llm._torch.models.modeling_speculative import (
     Eagle3ForCausalLM,
     MistralLarge3EagleForCausalLM,
@@ -129,6 +131,22 @@ def test_llama4_image_rows_over_prompt_embeds(
     assert out[[1, 2]].eq(5.0).all() and torch.equal(out[[0, 3]], text)
 
 
+@pytest.mark.parametrize("cls", [DeepseekV4ForCausalLM, Qwen4ExpForCausalLM])
+def test_id_routing_reads_placeholders(cls: type) -> None:
+    # Hash routing (DeepSeek-V4) and per-layer n-gram embeddings (Qwen4-Exp) read
+    # the scheduled ids, which carry the placeholder at embedding rows.
+    assert cls.prompt_embeds_model_inputs(object.__new__(cls), IDS, ROWS)["orig_input_ids"] is IDS
+
+
+@pytest.mark.parametrize("use_engram", [False, True])
+def test_deepseek_v4_refuses_engram(use_engram: bool) -> None:
+    model = object.__new__(DeepseekV4ForCausalLM)
+    object.__setattr__(model, "model", SimpleNamespace(use_engram=use_engram))
+    reason = model.prompt_embeds_config_unsupported_reason()
+    # Admission refuses on any non-None reason, so "accepted" must be exactly None.
+    assert reason if use_engram else reason is None
+
+
 def test_gpt_oss_takes_inputs_embeds() -> None:
     # A multi-element tensor has no truth value, so selection must test for None.
     embeds = torch.ones(3, 4)
@@ -146,7 +164,7 @@ def test_gpt_oss_takes_inputs_embeds() -> None:
         Gemma4AssistantForCausalLM,
         MiniMaxM3VLForConditionalGeneration,
         Exaone4_5_ForConditionalGeneration,
-        Qwen4ExpForConditionalGeneration,
+        DeepseekV41ForCausalLM,
         # Any modeling_v2 target (their libraries build only for their own SMs).
         type(
             "ModelingV2Target",
@@ -176,6 +194,7 @@ VERIFIED_ARCHITECTURES = {
     "DeciLMForCausalLM",
     "DeepseekV32ForCausalLM",
     "DeepseekV3ForCausalLM",
+    "DeepseekV4ForCausalLM",
     "Exaone4ForCausalLM",
     "ExaoneMoeForCausalLM",
     "Gemma3ForCausalLM",
@@ -212,6 +231,8 @@ VERIFIED_ARCHITECTURES = {
     "Qwen3NextForCausalLM",
     "Qwen3VLForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
     "SeedOssForCausalLM",
     "Starcoder2ForCausalLM",
     "Step3p5ForCausalLM",

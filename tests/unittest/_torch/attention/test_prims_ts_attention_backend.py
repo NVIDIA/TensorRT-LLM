@@ -768,6 +768,24 @@ def test_prims_ts_mla_preprocessing(
     assert context_calls == [0, 1]
 
 
+# Pre-merge cells cover every PrimTS MLA head/dtype/chunking/batch/seq-len
+# dimension while leaving the full Cartesian combinations for post-merge.
+PRE_MERGE_CELLS = {
+    "test_prims_ts_kimi_k3_full_attention": [
+        dict(num_heads=6, fp8_kv=False, chunked=False),
+        dict(num_heads=6, fp8_kv=True, chunked=True),
+        dict(num_heads=96, fp8_kv=False, chunked=True),
+        dict(num_heads=96, fp8_kv=True, chunked=False),
+    ],
+    "test_prims_ts_fp8_mla_scales_and_graph_replay": [
+        dict(num_heads=6, batch_size=2, max_seq_len=64),
+        dict(num_heads=12, batch_size=65, max_seq_len=64),
+        dict(num_heads=96, batch_size=2, max_seq_len=128),
+        dict(num_heads=96, batch_size=65, max_seq_len=128),
+    ],
+}
+
+
 @pytest.mark.parametrize("num_heads", [6, 96], ids=["tp16-local-heads", "dp-heads"])
 @pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
 @pytest.mark.parametrize("chunked", [False, True], ids=["cached", "chunked"])
@@ -1103,8 +1121,8 @@ def test_prims_ts_fp8_mla_scales_and_graph_replay(
         attention_window_size=max_seq_len,
         output=output,
         quant_q_buffer=query.view(torch.uint8),
-        mla_bmm1_scale=torch.tensor([bmm1_scale, bmm1_scale * math.log2(math.e)], device=device),
-        mla_bmm2_scale=torch.tensor([bmm2_scale], device=device),
+        bmm1_scale=torch.tensor([bmm1_scale, bmm1_scale * math.log2(math.e)], device=device),
+        bmm2_scale=torch.tensor([bmm2_scale], device=device),
     )
     metadata = SimpleNamespace(
         host_kv_cache_pool_pointers=None,

@@ -11,8 +11,12 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
+_PDL = bool(get_env_enable_pdl())
 
 BLOCK = 512
 
@@ -29,10 +33,13 @@ def _embed_rows_kernel(
     COPIES: tl.constexpr,
     CLAMP: tl.constexpr,
     BLOCK_: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK_ + tl.arange(0, BLOCK_)
     mask = cols < H
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     token = tl.load(ids + row).to(tl.int64)
     if CLAMP:
         token = tl.maximum(token, 0)
@@ -67,6 +74,7 @@ class EmbedRows(OpWrapper):
         hidden = table.shape[1]
         out = torch.empty([rows, copies * hidden], dtype=table.dtype, device=table.device)
         if rows:
+            pdl = _PDL
             _embed_rows_kernel[(rows, triton.cdiv(hidden, BLOCK))](
                 ids,
                 table,
@@ -77,7 +85,9 @@ class EmbedRows(OpWrapper):
                 COPIES=copies,
                 CLAMP=clamp,
                 BLOCK_=BLOCK,
+                USE_PDL=pdl,
                 num_warps=4,
+                launch_pdl=pdl,
             )
         return out
 

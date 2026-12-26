@@ -32,9 +32,9 @@
 # bit for bit the one-launch path; one launch cannot split the copy, since its CTAs would race the context-length store.
 #
 # Both layouts are CUDA C++ ops (kernels/minimaxM31/dsparkGlueSm107.cu, no Triton): minimax_m31_dspark_advance
-# (one launch) and minimax_m31_dspark_advance_par (ADV_PAR, PDL launches). Where an op is not taken (not an sm_107
-# device, the op not built, TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1, non-contiguous ctx_len / block_counts / base_pages),
-# the function returns None and the caller keeps the stock torch path.
+# (one launch) and minimax_m31_dspark_advance_par (ADV_PAR, PDL launches). Where an op is not taken (not an sm_103 or
+# sm_107 device, the op not built, TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1, non-contiguous ctx_len / block_counts /
+# base_pages), the function returns None and the caller keeps the stock torch path.
 
 import functools
 from typing import Optional
@@ -47,22 +47,27 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 _adv_par_logged = False
 _PAR_COLS = 512  # minimax_m31_dspark_advance_par: columns per copy CTA (128 threads x 4)
 
-# DSPARK_GLUE_CPP: the C++ ops (family_ops().minimax_m31_dspark_advance / _advance_par) on SM107 when they are
-# built; None (the caller's stock path) otherwise or with TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1 (read once, at import).
+# DSPARK_GLUE_CPP: the C++ ops (family_ops().minimax_m31_dspark_advance / _advance_par, and the q / k norm + RoPE of
+# dspark_qk_norm_rope) on SM103 and SM107 when they are built; None (the caller's stock path) otherwise or with
+# TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1 (read once, at import).
 _GLUE_CPP_OFF = m31_disabled("DSPARK_GLUE_CPP")
 
 
+# The devices the glue ops are checked on: SM103 (the family library's 100f code) and SM107.
+_GLUE_CAPABILITIES = ((10, 3), (10, 7))
+
+
 @functools.lru_cache(maxsize=None)
-def _is_sm107(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index) == (10, 7)
+def _glue_device(device_index: int) -> bool:
+    return tuple(torch.cuda.get_device_capability(device_index)) in _GLUE_CAPABILITIES
 
 
 def _glue_cpp_op(name: str, device: torch.device):
     """The C++ op, or None with the reason logged once (the caller's stock path runs)."""
     if _GLUE_CPP_OFF:
         return _glue_log(name, "killed (TRTLLM_M31_DISABLE_DSPARK_GLUE_CPP=1)")
-    if not _is_sm107(device.index if device.index is not None else torch.cuda.current_device()):
-        return _glue_log(name, "not an sm_107 device")
+    if not _glue_device(device.index if device.index is not None else torch.cuda.current_device()):
+        return _glue_log(name, "not an sm_103 or sm_107 device")
     op = getattr(family_ops(), name, None)
     return op if op is not None else _glue_log(name, "the op is not registered")
 

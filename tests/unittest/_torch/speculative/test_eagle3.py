@@ -93,8 +93,9 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
     class _StopAfterFirstDraftForward(Exception):
         pass
 
-    def run_draft_forward(*args, **kwargs):
+    def run_draft_forward(draft_model, inputs, spec_metadata, i):
         events.append("forward")
+        state["prompt_embeds_rows"] = inputs.get("prompt_embeds_rows")
         raise _StopAfterFirstDraftForward
 
     worker = SimpleNamespace(
@@ -107,10 +108,15 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
 
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 
+    rows = (torch.zeros(1, dtype=torch.int64), torch.zeros(1, 4))
+    inputs = {
+        "position_ids": torch.tensor([0], dtype=torch.int32),
+        "prompt_embeds_rows": rows,
+    }
     with pytest.raises(_StopAfterFirstDraftForward):
         Eagle3OneModelWorker._forward_linear_draft_loop(
             worker,
-            {"position_ids": torch.tensor([0], dtype=torch.int32)},
+            inputs,
             metadata,
             SimpleNamespace(runtime_draft_len=1),
             draft_model=object(),
@@ -128,7 +134,51 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         "in_mtp_draft_loop": False,
         "mtp_num_accepted": None,
         "skip_topk": False,
+        "prompt_embeds_rows": rows,
     }
+    # Step 0 took the prompt-embedding rows; the inputs do not keep them.
+    assert "prompt_embeds_rows" not in inputs
+
+    # The forward takes the rows off the metadata, which outlives the pass,
+    # and hands them to the draft loop. A pass that drafts nothing still takes
+    # them.
+    class _StopAtDraftLoop(Exception):
+        pass
+
+    def forward_draft_loop(inputs, *args):
+        state["loop_rows"] = inputs.get("prompt_embeds_rows")
+        raise _StopAtDraftLoop
+
+    worker = SimpleNamespace(
+        skip_drafting=lambda *args: "skipped",
+        _execute_guided_decoder_if_present=lambda logits: None,
+        sample_and_accept_draft_tokens=lambda *args: (None, None),
+        _promotion_stream=None,
+        _commit_accepted_base_state=lambda acceptance: None,
+        sa_enhancer=None,
+        _uses_external_shared_target_kv=False,
+        _prepare_attn_metadata_for_spec_dec=lambda attn_metadata: None,
+        prepare_1st_drafter_inputs=lambda **kwargs: {},
+        get_draft_kv_cache_manager=lambda resource_manager: None,
+        _forward_draft_loop=forward_draft_loop,
+    )
+    attn_metadata = SimpleNamespace(num_seqs=1,
+                                    num_contexts=1,
+                                    _seq_lens_cuda=None,
+                                    all_rank_num_tokens=None)
+    for runtime_draft_len in (1, 0):
+        spec_metadata = SimpleNamespace(runtime_draft_len=runtime_draft_len,
+                                        prompt_embeds_draft_rows=rows,
+                                        spec_resource_manager=None)
+        args = (worker, None, torch.zeros(1, 1), None, None, attn_metadata,
+                spec_metadata, None)
+        if runtime_draft_len:
+            with pytest.raises(_StopAtDraftLoop):
+                Eagle3OneModelWorker._forward_impl(*args)
+            assert state["loop_rows"] is rows
+        else:
+            assert Eagle3OneModelWorker._forward_impl(*args) == "skipped"
+        assert spec_metadata.prompt_embeds_draft_rows is None
 
 
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:

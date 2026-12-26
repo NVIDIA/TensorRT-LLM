@@ -692,6 +692,7 @@ class Cosmos3EdgeImagesKwargs(Siglip2ImageProcessor.valid_kwargs, total=False):
 
 
 class Cosmos3EdgeImageProcessor(Siglip2ImageProcessor):
+    size: dict[str, int]
     resample = PILImageResampling.BICUBIC
     valid_kwargs = Cosmos3EdgeImagesKwargs
 

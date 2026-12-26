@@ -16,7 +16,6 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
-from ...memory_buffer_utils import with_capture_pool
 from ...nccl_window_graph import (
     abandon_nccl_window_graph_owner,
     defer_capture_gc,
@@ -213,11 +212,10 @@ class _GraphedBreak:
             self._graph_fn()
             graph = torch.cuda.CUDAGraph()
             try:
-                with defer_capture_gc():
+                with nccl_window_graph_owner(capture_pool), defer_capture_gc():
                     graph.capture_begin(pool=capture_pool)
                     try:
-                        with with_capture_pool(capture_pool):
-                            self._graph_fn()
+                        self._graph_fn()
                     finally:
                         graph.capture_end()
             except BaseException:

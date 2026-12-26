@@ -94,6 +94,15 @@ def create_attention_metadata_state() -> Dict[str, Any]:
     return {"metadata_cache": {}}
 
 
+def clear_attention_metadata_state(state: Dict[str, Any]) -> None:
+    """Clear all backend cache containers (dicts and sets) in an attention metadata state."""
+    for key, val in state.items():
+        if key == "bf16_attention_metadata_state" and isinstance(val, dict):
+            clear_attention_metadata_state(val)
+        elif isinstance(val, (dict, set)):
+            val.clear()
+
+
 def _model_config_value(value: Any, *, deep_copy: bool = True) -> Any:
     """Return a value for a per-component DiffusionModelConfig."""
     if value is None:

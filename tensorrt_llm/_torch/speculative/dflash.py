@@ -1673,6 +1673,33 @@ class DFlashWorker(SpecWorkerBase):
         """
         return kv_factor == 1 and not draft_model._uses_lilicorr
 
+    def release_ctx_buffers(self) -> None:
+        """Drop context-cache arena and bound-pool tensor references before rebind or teardown.
+
+        Clears paged and dense private arenas so a manager rebind does not hold
+        two arenas simultaneously (2x peak). Calls ``torch.cuda.empty_cache()``
+        when releasing a private CUDA arena.
+        """
+        had_private_arena = (
+            isinstance(self._ctx_kv_buf, torch.Tensor)
+            or self._ctx_k_buf is not None
+            or self._ctx_v_buf is not None
+        )
+        self._ctx_buf_inited = False
+        self._ctx_kv_manager = None
+        self._ctx_kv_buf = None
+        self._ctx_k_buf = None
+        self._ctx_v_buf = None
+        self._ctx_kv_ptrs = None
+        self._ctx_page_table = None
+        self._ctx_kv_indptr = None
+        self._ctx_kv_last_page_len = None
+        self._ctx_block_tables = None
+        self._ctx_block_tables_read = None
+        self._ctx_block_counts = None
+        if had_private_arena and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def _lazy_init_ctx_buffers(
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
@@ -1707,7 +1734,7 @@ class DFlashWorker(SpecWorkerBase):
             # KV cache estimation swaps a probe manager for the real one.
             # Holding the old pool's tensors across that writes freed memory.
             logger.info("DFlash: draft KV cache manager replaced, rebinding the ctx cache.")
-            self._ctx_buf_inited = False
+            self.release_ctx_buffers()
 
         # checkpoint's trained block width
         self._resolved_block_size = getattr(draft_model, "block_size", None) or (
@@ -3131,12 +3158,15 @@ class DFlashWorker(SpecWorkerBase):
                     logits_refined = gen_logits is not None
                     if gen_logits is None:
                         gen_logits = draft_model.logits_processor(
-                            gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                            gen_hidden_states,
+                            getattr(draft_model, "draft_lm_head", draft_model.lm_head),
+                            attn_metadata,
+                            True,
                         )
-                        # The drafter shares the target's LM head but not its logits
-                        # processor, so apply the transform its config declares,
-                        # before any refinement: a DSpark Markov bias is added to
-                        # the transformed logits.
+                        # The drafter uses the target's LM head, or its folded copy,
+                        # but not the target's logits processor. So apply the
+                        # transform that its config declares, before any refinement:
+                        # DSpark adds its Markov bias to the transformed logits.
                         gen_logits = draft_model.apply_draft_logit_transform(gen_logits)
 
                         vocab_size = gen_logits.shape[-1]

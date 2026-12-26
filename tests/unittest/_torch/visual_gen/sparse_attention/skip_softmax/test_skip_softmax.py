@@ -80,9 +80,8 @@ def _prefill_threshold(
     timestep: Optional[float] = None,
 ) -> float:
     assert isinstance(sparse_params, SkipSoftmaxParams)
-    return sparse_params.scheduler.get_runtime_params(
-        timestep=timestep
-    ).threshold_scale_factor_prefill
+    prefill, _ = sparse_params.scheduler.resolve_thresholds(timestep=timestep)
+    return prefill
 
 
 class TestVisualGenSkipSoftmaxUserAPI:

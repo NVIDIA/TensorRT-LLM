@@ -36,7 +36,6 @@ from _torch.moe.megamoe_live_rows_test_utils import (
 )
 from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -44,6 +43,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
 from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -102,7 +102,7 @@ def _kill_pid_dir(pid_dir: str) -> None:
 
 def _run_pool(pid_dir: str, run: Callable[[], None]) -> None:
     _configure_mpi_pickle()
-    executor = MPIPoolExecutor(
+    executor = create_mpi_pool_executor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path, pid_dir)
     )
     _run_on_workers(executor, run, _WORLD_SIZE, pid_dir, _RUN_TIMEOUT_S)

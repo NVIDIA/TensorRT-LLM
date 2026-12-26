@@ -246,9 +246,13 @@ async def follow_clock_offset(
 class AttachedFrontendWatchdog:
     """Detect a lost launcher or engine from an attached frontend.
 
-    An attached frontend owns no workers: its only signals are the launcher
-    process exiting and the launcher's ``/health`` failing. ``mark_dead`` is
-    called once.
+    An attached frontend owns no workers: by default it exits when the launcher
+    process exits or the launcher's ``/health`` fails ``health_failures``
+    consecutive times. Setting ``health_failures=None`` disables the periodic
+    ``/health`` probe while keeping startup readiness (``wait_until_ready``)
+    and parent-PID exit detection, for external gRPC frontends that manage
+    their own engine session independently of launcher drain/reconnect.
+    ``mark_dead`` is called once.
     """
 
     def __init__(
@@ -259,7 +263,7 @@ class AttachedFrontendWatchdog:
         *,
         ppid_interval_s: float = 1.0,
         health_interval_s: float = 5.0,
-        health_failures: int = 3,
+        health_failures: Optional[int] = 3,
     ):
         self._forwarder = forwarder
         self._launcher_pid = launcher_pid
@@ -297,6 +301,8 @@ class AttachedFrontendWatchdog:
             if os.getppid() != self._launcher_pid:
                 self._die(f"launcher frontend (pid {self._launcher_pid}) exited")
                 return
+            if self._health_failures is None:
+                continue
             if loop.time() < next_health:
                 continue
             next_health = loop.time() + self._health_interval

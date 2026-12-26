@@ -163,7 +163,7 @@ class TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl(TRTLLMGenW4a8Mxfp4Mxfp8Base):
 
     def _try_kimi_k3_route_quant(
         self,
-        x: torch.Tensor | MxFp8QuantizedTensor,
+        x: torch.Tensor,
         router_logits: torch.Tensor,
     ) -> MoEFusedRouteQuant | None:
         """Fuse Kimi K3 no-aux routing and MXFP8 input quantization.

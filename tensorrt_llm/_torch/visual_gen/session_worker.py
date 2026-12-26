@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import AdvanceResult, SessionCapabilities
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
@@ -130,20 +131,31 @@ class SessionWorker:
         completion barrier. Returns the pipeline state and the open's outcome.
         Raises what the pipeline raised, or ``RuntimeError`` when only another
         rank failed; either way every rank refuses the open and nothing stays
-        open on this rank."""
+        open on this rank. An unrecoverable CE exchange exits this rank before
+        the completion barrier or close."""
         what = f"session {req.request_id} open"
         pipeline_state, outcome, error = None, None, None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         try:
             with torch.inference_mode():
-                pipeline = self.executor.pipeline
                 pipeline_state, outcome = pipeline.run_session_call(
                     pipeline.open_session, req, slot, capture=True
                 )
+        except CeTransportUnrecoverableError as e:
+            self._fail_rank(what, e)
+            raise
         except Exception as e:
+            self._fail_if_ce_used(what, e, ce_uses_before)
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
             logger.error(traceback.format_exc())
             error = e
-        error = self._finalize_advance(outcome, error, what)
+        error = self._finalize_advance(
+            outcome,
+            error,
+            what,
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if error is None:
             return pipeline_state, outcome
         # Every rank closes, with or without a state, so every rank takes part
@@ -161,11 +173,13 @@ class SessionWorker:
         """The pipeline's part of one step, on every rank: its advance call, then
         the completion barrier. Raises what the pipeline raised, or
         ``RuntimeError`` when only another rank failed; either way every rank
-        knows the step failed."""
+        knows the step failed. An unrecoverable CE exchange exits this rank
+        before the completion barrier."""
         outcome, error = None, None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         try:
             with torch.inference_mode():
-                pipeline = self.executor.pipeline
                 outcome = pipeline.run_session_call(
                     pipeline.advance,
                     pipeline_state,
@@ -174,11 +188,20 @@ class SessionWorker:
                     keep=pipeline_state,
                     capture=False,
                 )
+        except CeTransportUnrecoverableError as e:
+            self._fail_rank(what, e)
+            raise
         except Exception as e:
+            self._fail_if_ce_used(what, e, ce_uses_before)
             logger.error(f"Worker {self.executor.device_id}: {what} failed: {e}")
             logger.error(traceback.format_exc())
             error = e
-        error = self._finalize_advance(outcome, error, what)
+        error = self._finalize_advance(
+            outcome,
+            error,
+            what,
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if error is None:
             return outcome
         raise error
@@ -187,23 +210,39 @@ class SessionWorker:
         """The pipeline's close on every rank, then the completion barrier, so
         rank 0 confirms a close only once every rank has finished it. A rank
         with no state (its open failed) skips the call but not the barrier. A
-        failed close is logged; the model instance goes on serving."""
+        failed close is logged; the model instance goes on serving unless CE
+        communication became unrecoverable."""
         error = None
+        pipeline = self.executor.pipeline
+        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
         if pipeline_state is not None:
             try:
                 with torch.inference_mode():
-                    pipeline = self.executor.pipeline
                     pipeline.run_session_call(pipeline.close_session, pipeline_state, capture=False)
+            except CeTransportUnrecoverableError as e:
+                self._fail_rank(f"{what} close", e)
+                raise
             except Exception as e:
+                self._fail_if_ce_used(f"{what} close", e, ce_uses_before)
                 logger.error(f"Worker {self.executor.device_id}: {what}: close failed: {e}")
                 logger.error(traceback.format_exc())
                 error = e
-        agreed = self._finalize_advance(None, error, f"{what} close")
+        agreed = self._finalize_advance(
+            None,
+            error,
+            f"{what} close",
+            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+        )
         if agreed is not None and agreed is not error:
             logger.error(f"Worker {self.executor.device_id}: {agreed}")
 
     def _finalize_advance(
-        self, outcome: Optional[AdvanceResult], error: Optional[Exception], what: str
+        self,
+        outcome: Optional[AdvanceResult],
+        error: Optional[Exception],
+        what: str,
+        *,
+        ce_used: bool = False,
     ) -> Optional[Exception]:
         """Wait for this rank's writes, then agree with every rank whether the
         step succeeded. ``error`` is what this rank's pipeline call raised, if it
@@ -217,11 +256,18 @@ class SessionWorker:
         A rank that failed waits for its peers no longer than
         ``RANK_AGREEMENT_TIMEOUT``: peers that failed the same way are already
         there, peers blocked in a collective this rank left never come. Without
-        an agreement this rank ends (``_fail_rank``)."""
+        an agreement this rank ends (``_fail_rank``). An unrecoverable CE error
+        skips this method because even a device sync cannot be trusted."""
         if error is None and outcome is not None and outcome.event is not None:
             try:
                 outcome.event.synchronize()
             except Exception as e:
+                if ce_used:
+                    fatal = CeTransportUnrecoverableError(
+                        f"{what}: device work failed after Ulysses CE; restart the process group."
+                    )
+                    self._fail_rank(what, fatal)
+                    raise fatal from e
                 logger.error(f"Worker {self.executor.device_id}: {what}: device work failed: {e}")
                 logger.error(traceback.format_exc())
                 error = e
@@ -248,12 +294,21 @@ class SessionWorker:
             return RuntimeError(f"{what} failed on another rank")
         return error
 
+    def _fail_if_ce_used(self, what: str, exc: Exception, ce_uses_before: int) -> None:
+        if getattr(self.executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+            fatal = CeTransportUnrecoverableError(
+                f"{what} failed after Ulysses CE began; restart the process group."
+            )
+            self._fail_rank(what, fatal)
+            raise fatal from exc
+
     def _fail_rank(self, what: str, exc: BaseException) -> None:
         """This rank is out of step with its peers: they did not agree on a
         session step's outcome, a tag broadcast failed, or this rank cannot follow
-        what rank 0 is about to do. No further collective (status, CLOSE) can be
-        trusted to complete, so end this rank's process with status 1 without
-        touching the process group. A worker the client spawned is seen dead by the client,
+        what rank 0 is about to do, or CE communication became unrecoverable.
+        No further collective (status, CLOSE) can be trusted to complete, so end
+        this rank's process with status 1 without touching the process group.
+        A worker the client spawned is seen dead by the client,
         which kills the other workers and raises the failure to its callers.
         Under an external launcher every rank ends this way, rank 0 with the
         application it shares a process with: the client has no handle on the
@@ -345,6 +400,9 @@ class SessionWorker:
                 f"Worker {self.executor.device_id}: session {session_id} slot pool: "
                 f"{len(pool)} slots x {caps.max_result_bytes} bytes = {pool.nbytes} bytes"
             )
+        except CeTransportUnrecoverableError as e:
+            self._fail_rank(f"session {session_id} preparation", e)
+            raise
         except Exception as e:
             # Refused before any rank did pipeline work: the peers are told to
             # abort and the reply carries the failure class.
@@ -369,6 +427,8 @@ class SessionWorker:
         initial_index, initial_slot = pool.acquire() if caps.initial_result else (None, None)
         try:
             pipeline_state, outcome = self._open_pipeline(req, initial_slot)
+        except CeTransportUnrecoverableError:
+            raise
         except Exception as e:
             pool.release_handles()  # the client never gets them
             self.executor.response_queue.put(
@@ -482,6 +542,8 @@ class SessionWorker:
             outcome = self._advance_pipeline(
                 pipeline_state, inputs, slot, f"session {session.session_id} advance {index}"
             )
+        except CeTransportUnrecoverableError:
+            raise
         except Exception as e:
             pool.release(slot_id)
             self.executor.response_queue.put(session.terminal_result(error=str(e)))
@@ -577,6 +639,9 @@ class SessionWorker:
                 for name, value in values.items():
                     self.executor.pipeline.validate_input(pipeline_state, name, value)
                 reply.advance_index = session.admit(values)
+            except CeTransportUnrecoverableError as e:
+                self._fail_rank(f"session {session.session_id} input validation", e)
+                raise
             except SessionQueueFull as e:
                 reply.error, reply.failure = str(e), AdmissionFailure.QUEUE_FULL
             except SessionEnded as e:
@@ -636,6 +701,9 @@ class SessionWorker:
         try:
             self.executor._merge_defaults(req)
             self.executor.pipeline.prepare_request(req)  # as process_request does, on every rank
+        except CeTransportUnrecoverableError as e:
+            self._fail_rank("session request preparation", e)
+            raise
         except Exception as e:
             # A request rejected here is rejected on rank 0 too, which answers
             # the client and broadcasts OPEN_ABORT; this rank still takes that tag.
@@ -649,6 +717,8 @@ class SessionWorker:
             self._fail_rank("session request preparation", prepare_error)
         try:
             pipeline_state, _ = self._open_pipeline(req, None)
+        except CeTransportUnrecoverableError:
+            raise
         except Exception:
             return  # some rank's open failed: every rank refused it, rank 0 answers
         while True:
@@ -659,6 +729,8 @@ class SessionWorker:
                 raise RuntimeError(f"unexpected session tag {tag!r}")
             try:
                 self._advance_pipeline(pipeline_state, inputs, None, "session advance")
+            except CeTransportUnrecoverableError:
+                raise
             except Exception:
                 continue  # some rank's step failed; rank 0 reports it and sends CLOSE
         self._close_pipeline(pipeline_state, "session")

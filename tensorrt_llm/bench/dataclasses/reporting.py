@@ -629,7 +629,7 @@ class ReportUtility:
                 != SpeculativeDecodingMode.NONE):
             # cpp decoding
             spec_decoding = True
-            decoding_mode = self.rt_cfg.decoding_config.decoding_mode.values[1]
+            decoding_mode = self.rt_cfg.decoding_config.decoding_mode.name
         elif ("speculative_config" in self.kwargs
               and self.kwargs["speculative_config"] is not None):
             # pytorch speculative decoding

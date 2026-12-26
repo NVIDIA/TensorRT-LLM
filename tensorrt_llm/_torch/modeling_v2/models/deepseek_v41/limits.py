@@ -559,10 +559,36 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
     return refused
 
 
+def megamoe_combine_format(
+    model_config: ModelConfig, cfg, llm_args: Optional[TorchLlmArgs] = None
+) -> str:
+    from tensorrt_llm._torch.model_config import resolve_megamoe_combine_format
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS
+
+    combine = resolve_megamoe_combine_format(
+        model_config, low_precision=_low_precision_moe_combine(model_config, llm_args)
+    )
+    if combine not in SUPPORTED_COMBINE_FORMATS:
+        raise NoTarget(f"unsupported MEGAMOE_COMBINE_FORMAT={combine!r}")
+    if combine != "bf16":
+        # SharedExpertFp8 allocates one expert and one scale per full 128 x 128 tile.
+        shared = getattr(cfg, "n_shared_experts", 1)
+        if shared != 1:
+            raise NoTarget(f"n_shared_experts {shared} (MegaMoE needs one shared expert)")
+        for name in ("hidden_size", "moe_intermediate_size"):
+            width = getattr(cfg, name, 0) or 0
+            if width <= 0 or width % 128:
+                raise NoTarget(f"{name} {width} (expected a positive multiple of 128)")
+    return combine
+
+
 def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> List[str]:
     """The MegaMoE settings the dep target does not run: the online and dynamic balancers, a slot count the kernel
     cannot place, a MoE token cap below the engine's (stock runs such a step as several lockstep launches; the target
-    launches each step whole), a combine format other than bf16, and localized (uGPU) expert weights."""
+    launches each step whole), an unknown combine format, and localized (uGPU) expert weights."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
     refused = []
     balancer = _balancer(model_config, llm_args)
     if balancer is not None:
@@ -594,21 +620,21 @@ def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]
             f"moe_config.max_num_tokens {cap} below max_num_tokens {engine_cap} (dep's MegaMoE launches each step "
             "whole, without MoE chunking)"
         )
-    combine = os.environ.get("MEGAMOE_COMBINE_FORMAT")
-    if combine is not None and combine != "bf16":
-        refused.append(f"MEGAMOE_COMBINE_FORMAT={combine} (dep's MegaMoE combines in bf16)")
+    try:
+        combine = megamoe_combine_format(model_config, _text_config(model_config), llm_args)
+    except NoTarget as error:
+        refused.append(str(error))
+        combine = None
     layout = os.environ.get("MEGAMOE_UGPU_LAYOUT", "none")
     if layout != "none":
         refused.append(
             f"MEGAMOE_UGPU_LAYOUT={layout} (dep's MegaMoE keeps every expert's weights in the standard layout)"
         )
-    # The fused shared expert, when asked for, is packed into the MegaMoE launch: one shared expert whose H and 2 * I
-    # are multiples of 512 (stock's `fused_shared_expert_count` plus the packing); otherwise refused rather than run
-    # unfused.
+    # Quantized combine runs the shared expert separately, without fused weight packing.
     fuse = getattr(moe_config, "megamoe_fuse_shared_expert", None)
     if fuse is None:
         fuse = getattr(model_config, "megamoe_fuse_shared_expert", False)
-    if fuse:
+    if fuse and combine == "bf16":
         text = _text_config(model_config)
         hidden = int(getattr(text, "hidden_size", 0) or 0)
         inter = int(getattr(text, "moe_intermediate_size", 0) or 0)

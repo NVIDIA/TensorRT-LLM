@@ -3,6 +3,7 @@ import atexit
 import torch
 
 from ..bindings.internal import runtime as bindings
+from .host_completion import host_completion_event
 
 HOSTFUNC_USER_DATA_HANDLES = set()
 DeviceSleepCtl = getattr(bindings, "DeviceSleepCtl", None)
@@ -35,7 +36,8 @@ def launch_hostfunc(hostfunc, *args, **kwargs):
 def record_hostfunc_graph_replay() -> None:
     """Record an event after replaying a graph that contains host functions."""
     global _replay_event
-    _replay_event = torch.cuda.Event()
+    # A drain waits on it for the replayed graph's work: a result wait.
+    _replay_event = host_completion_event("result")
     _replay_event.record()
 
 

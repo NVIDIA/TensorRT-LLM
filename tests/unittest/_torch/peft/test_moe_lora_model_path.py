@@ -649,6 +649,7 @@ def test_scheduler_rejects_multichunk_with_moe_lora():
 
     moe = SimpleNamespace(
         backend=backend,
+        use_dp=False,
         calculate_num_chunks=lambda *_args, **_kw: 2,
     )
     scheduler = ExternalCommMoEScheduler.__new__(ExternalCommMoEScheduler)

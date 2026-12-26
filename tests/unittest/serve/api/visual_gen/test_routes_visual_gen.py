@@ -18,7 +18,10 @@ Lives under a ``visual_gen/`` path so that VisualGen-only pull requests, whose
 CI keeps only test entries containing ``visual_gen/``, still run it.
 """
 
+import inspect
+
 import pytest
+from test_common.serve.app_factory import isolated_serve_env
 from test_common.serve.routes import (
     VISUAL_GEN_CONFIGS,
     compare,
@@ -27,9 +30,24 @@ from test_common.serve.routes import (
     snapshot_config,
 )
 
+from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
+from tensorrt_llm.serve.api.visual_gen.serving_videos import VideoServing
+
 pytestmark = pytest.mark.cpu_only
 
 _DOC_ROUTES = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+_VISUAL_GEN_OPENAPI_HANDLERS = {
+    ("/v1/images/generations", "post"): ImageServing.openai_image_generation,
+    ("/v1/images/edits", "post"): ImageServing.openai_image_edit,
+    ("/v1/images/{image_id}/content", "get"): ImageServing.get_image_content,
+    ("/v1/videos", "post"): VideoServing.openai_video_generation_async,
+    ("/v1/videos/sync", "post"): VideoServing.openai_video_generation_sync,
+    ("/v1/videos/generations", "post"): VideoServing.openai_video_generation_sync,
+    ("/v1/videos", "get"): VideoServing.list_videos,
+    ("/v1/videos/{video_id}", "get"): VideoServing.get_video_metadata,
+    ("/v1/videos/{video_id}/content", "get"): VideoServing.get_video_content,
+    ("/v1/videos/{video_id}", "delete"): VideoServing.delete_video,
+}
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
@@ -43,14 +61,41 @@ def test_visual_gen_routes_match_reference(config, tmp_path):
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
-def test_visual_gen_routes_keep_msgpack_route_class(config, tmp_path):
+def test_visual_gen_routes_use_plain_api_route(config, tmp_path):
     live = snapshot_config(config, tmp_path)
     for record in live["routes"]:
         methods, path, cls = record.split(" ")[:3]
         if path in _DOC_ROUTES:
             assert cls == "Route", record
         else:
-            assert cls == "_MsgspecRoute", (
-                f"{record}: every VisualGen API route must keep the msgpack route class, "
-                "like every other aggregated-server route."
+            assert cls == "APIRoute", (
+                f"{record}: standalone VisualGenServer registers FastAPI's plain APIRoute "
+                "(no disaggregated msgpack or KV-hints route class)."
             )
+
+
+@pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
+def test_visual_gen_openapi_descriptions_match_handlers(config, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_visual_gen_server(config.build)
+        paths = server.app.openapi()["paths"]
+
+    observed = {
+        (path, method)
+        for path, operations in paths.items()
+        if path.startswith(("/v1/images", "/v1/videos"))
+        for method in operations
+    }
+    assert observed == set(_VISUAL_GEN_OPENAPI_HANDLERS)
+
+    for (path, method), handler in _VISUAL_GEN_OPENAPI_HANDLERS.items():
+        expected = inspect.cleandoc(handler.__doc__ or "")
+        assert expected, f"{handler.__qualname__} must define a docstring"
+        assert paths[path][method].get("description") == expected
+
+    assert paths["/v1/videos"]["post"]["description"].startswith(
+        "Asynchronous video generation endpoint"
+    )
+    assert paths["/v1/videos/sync"]["post"]["description"].startswith(
+        "Synchronous video generation endpoint"
+    )

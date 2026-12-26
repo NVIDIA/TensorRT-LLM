@@ -78,7 +78,10 @@ def _ho(
         kv.digest_version = 1
         kv.first_gen_tokens.append(42)
     else:
+        kv.ctx_endpoint = "10.0.0.1:9001"
         kv.rendezvous_ticket.ctx_instance_id = "ctx-0"
+        kv.rendezvous_ticket.transfer_backend = "nixl"
+        kv.rendezvous_ticket.endpoint = "10.0.0.1:9001"
         if ticket_mac:
             kv.rendezvous_ticket.key_id = "k1"
             kv.rendezvous_ticket.mac = b"\x02" * 32
@@ -173,13 +176,14 @@ def test_control_release_handoffs_and_disagg_load() -> None:
             assert await cli.get_disagg_load() == exp
             assert ctrl_m.parse_disagg_load_info(d_load.disagg) == exp
             dstat = ctrl_m.load_info_proto_to_iteration_stat(d_load)["disaggLoadStats"]
-            assert isinstance(dstat, dict) and dstat["active_handoffs"] == 2
+            assert isinstance(dstat, dict) and dstat["activeHandoffs"] == 2
+            assert dstat["acceptedContextOnly"] == 10 and dstat["releasedHandoffs"] == 4
             with pytest.raises(TypeError):
                 ctrl_m.parse_disagg_load_info(pb.control_pb2.GetLoadRequest())
 
             seen_before = list(seen)
             bad_items: list[object] = [[], [("", 1)], [("c", -1)], [("c", True)], [("c", 1 << 64)]]
-            bad_items.extend(([("c",)], "c", [pb.control_pb2.GetLoadRequest()]))
+            bad_items.extend(([("c",)], "c", memoryview(b"ab"), [pb.control_pb2.GetLoadRequest()]))
             for item in bad_items:
                 with pytest.raises((ValueError, TypeError)):
                     await cli.release_handoffs(cast("_HandoffItems", item))
@@ -272,11 +276,11 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     _bad(dc, _req(_GEN, _DP()), ho_err, "disagg.handoff")
     _bad(dc, _req(_GEN, _DP(handoff=pb.disagg_pb2.SignedHandoff())), ho_err)
     _bad(dc, _req(_GEN, _DP(request_id=101, handoff=_ho(es=b"\xbb" * 300))), da, "disagg.handoff")
-    _bad(dc, _req(_GEN, _DP(schedule_style=_CF, handoff=ho)), inv, "disagg.request_id")
+    _bad(dc, _req(_GEN, _DP(schedule_style=_CF, handoff=ho)), ho_err, "disagg.request_id")
     _bad(
         dc,
         _req(_GEN, _DP(request_id=999, schedule_style=_CF, handoff=ho)),
-        inv,
+        ho_err,
         "disagg.request_id",
     )
     _bad(
@@ -510,13 +514,41 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
     re_d_grow = _caps((_GEN,), keys=("k1", "k2", "k3"))
     cap_m.validate_reconnect_compatibility(_caps((_GEN,), keys=("k1", "k2")), re_d_grow)
+    # Planned key retirement (k1, k2) -> (k2) keeps overlap and succeeds for generation role too.
+    cap_m.validate_reconnect_compatibility(
+        _caps((_GEN,), keys=("k1", "k2")),
+        _caps((_GEN,), keys=("k2",)),
+        expected_role="generation",
+    )
+    # Disjoint key swap (k1) -> (k2) still fails overlap check.
     _startup_err(
         partial(
             cap_m.validate_reconnect_compatibility,
-            _caps((_GEN,), keys=("k1", "k2")),
+            _caps((_GEN,), keys=("k1",)),
             _caps((_GEN,), keys=("k2",)),
+            expected_role="generation",
         )
     )
+    # Role-less aggregated frontends keep pre-PR reconnect tolerance (lower max_seq_len allowed),
+    # while losing PHASE_AGGREGATED, enabling benchmark_gen_only, role-less phased frontends
+    # drifting to aggregated, or aggregated->disagg with bad integrity all still fail.
+    agg_base = _mut(
+        _caps((_AGG,), tb="", keys=()), "disagg.integrity.scheme", _CAP.INTEGRITY_SCHEME_NONE
+    )
+    cap_m.validate_reconnect_compatibility(agg_base, _mut(agg_base, "model.max_seq_len", 64))
+    _startup_err(partial(cap_m.validate_reconnect_compatibility, p, agg_base))
+    _startup_err(
+        partial(cap_m.validate_reconnect_compatibility, agg_base, _caps((_CTX,), keys=("k1",)))
+    )
+    _startup_err(
+        partial(
+            cap_m.validate_reconnect_compatibility,
+            agg_base,
+            _caps((_AGG, _GEN), keys=("k1",), bench=True),
+        )
+    )
+    bad_disagg = _mut(_caps((_AGG, _CTX), keys=("k1",)), "disagg.integrity.key_ids", [])
+    _startup_err(partial(cap_m.validate_reconnect_compatibility, agg_base, bad_disagg))
     cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
     cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
     cap_m.validate_pd_peer_pair(p, _mut(d, "disagg.max_handoff_bytes", 0))
@@ -685,3 +717,100 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     assert r_seq1.seq == 1 and r_seq1.handoff is None and r_seq1.raw_handoff_bytes is None
     with pytest.raises(err_m.EngineProtocolError):
         _dec(17, pb.output_pb2.RowExtra(handoff=pb.disagg_pb2.SignedHandoff()), 7, fl, row_seq=1)
+
+
+def test_gen_first_routing_role_prompt_tail_and_subagent_affinity() -> None:
+    # GENERATION_FIRST unsigned KvHandoff routing fields must match rendezvous_ticket & engine.
+    dc_gf = cap_m.CapabilityCache(_caps((_GEN,), styles=(_CF, _GF)))
+    base_gf = _ho(mac=False, style=_GF)
+    dc_gf.validate_request(_req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=base_gf)))
+
+    def _mut_gf(**changes: object) -> pb.disagg_pb2.SignedHandoff:
+        kv = pb.disagg_pb2.KvHandoff.FromString(base_gf.handoff_bytes)
+        for path, val in changes.items():
+            if path.startswith("t."):
+                attr = path[2:]
+                if val is None:
+                    kv.rendezvous_ticket.ClearField(attr)
+                else:
+                    setattr(kv.rendezvous_ticket, attr, val)
+            else:
+                if val is None:
+                    kv.ClearField(path)
+                else:
+                    setattr(kv, path, val)
+        return pb.disagg_pb2.SignedHandoff(handoff_bytes=kv.SerializeToString())
+
+    for bad_gf in (
+        _mut_gf(ctx_instance_id="other-ctx"),
+        _mut_gf(transfer_backend="ucx"),
+        _mut_gf(transfer_backend="ucx", **{"t.transfer_backend": "ucx"}),
+        _mut_gf(ctx_endpoint="10.0.0.2:9001"),
+        _mut_gf(ctx_endpoint="", **{"t.endpoint": ""}),
+        _mut_gf(ctx_dp_rank=0),
+        _mut_gf(**{"t.attention_dp_rank": 0}),
+        _mut_gf(ctx_dp_rank=1, **{"t.attention_dp_rank": 0}),
+    ):
+        _bad(
+            dc_gf,
+            _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=bad_gf)),
+            _C.ERROR_CODE_HANDOFF_INVALID,
+            "disagg.handoff",
+        )
+    # Matching dp_rank=0 on both kv and ticket passes.
+    dc_gf.validate_request(
+        _req(
+            _GEN,
+            _DP(
+                request_id=101,
+                schedule_style=_GF,
+                handoff=_mut_gf(ctx_dp_rank=0, **{"t.attention_dp_rank": 0}),
+            ),
+        )
+    )
+
+    # validate_server_role rejects empty/blank instance_id or empty schedule_styles.
+    for role_name, phase_val in (("context", _CTX), ("generation", _GEN)):
+        c_no_inst = _caps((phase_val,))
+        c_no_inst.disagg.instance_id = "   "
+        with pytest.raises(err_m.EngineStartupError):
+            cap_m.validate_server_role(c_no_inst, role_name)
+        c_no_styles = _caps((phase_val,), styles=())
+        with pytest.raises(err_m.EngineStartupError):
+            cap_m.validate_server_role(c_no_styles, role_name)
+
+    # Phased sched.subagent_affinity_id: accepted on both CONTEXT_ONLY and GENERATION_ONLY
+    # (supporting subagent_affinity_scope: both) with non-empty trimmed conversation_id.
+    pc_sub_caps = _caps((_CTX,))
+    pc_sub_caps.sched.subagent_affinity = True
+    pc_sub = cap_m.CapabilityCache(pc_sub_caps)
+    r_ctx_ok = _req(_CTX, _DP(schedule_style=_CF))
+    r_ctx_ok.sched.conversation_id = "conv-1"
+    r_ctx_ok.sched.subagent_affinity_id = "parent-1"
+    pc_sub.validate_request(r_ctx_ok)
+
+    r_ctx_no_conv = _req(_CTX, _DP(schedule_style=_CF))
+    r_ctx_no_conv.sched.subagent_affinity_id = "parent-1"
+    _bad(pc_sub, r_ctx_no_conv, _C.ERROR_CODE_INVALID_ARGUMENT, "sched.conversation_id")
+
+    r_ctx_blank_conv = _req(_CTX, _DP(schedule_style=_CF))
+    r_ctx_blank_conv.sched.conversation_id = "   "
+    r_ctx_blank_conv.sched.subagent_affinity_id = "parent-1"
+    _bad(pc_sub, r_ctx_blank_conv, _C.ERROR_CODE_INVALID_ARGUMENT, "sched.conversation_id")
+
+    r_ctx_blank_sub = _req(_CTX, _DP(schedule_style=_CF))
+    r_ctx_blank_sub.sched.conversation_id = "conv-1"
+    r_ctx_blank_sub.sched.subagent_affinity_id = "  "
+    _bad(pc_sub, r_ctx_blank_sub, _C.ERROR_CODE_INVALID_ARGUMENT, "sched.subagent_affinity_id")
+
+    dc_sub_caps = _caps((_GEN,))
+    dc_sub_caps.sched.subagent_affinity = True
+    dc_sub = cap_m.CapabilityCache(dc_sub_caps)
+    r_gen_sub = _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho()))
+    r_gen_sub.sched.conversation_id = "conv-1"
+    r_gen_sub.sched.subagent_affinity_id = "parent-1"
+    dc_sub.validate_request(r_gen_sub)
+
+    r_gen_no_conv = _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho()))
+    r_gen_no_conv.sched.subagent_affinity_id = "parent-1"
+    _bad(dc_sub, r_gen_no_conv, _C.ERROR_CODE_INVALID_ARGUMENT, "sched.conversation_id")

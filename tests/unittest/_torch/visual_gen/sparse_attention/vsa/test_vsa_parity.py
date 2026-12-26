@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import AttentionConfig, VideoSparseAttentionConfig
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="VSA needs CUDA")
@@ -130,7 +131,12 @@ def _run(attention: Attention, hidden_states: torch.Tensor, freqs, sparsity: flo
     """One VSA forward with the coarse gate closed, so the output is the fine branch only."""
 
     with torch.no_grad(), set_vsa_forward_context(_vsa_metadata(sparsity)):
-        return attention(hidden_states, freqs=freqs, gate_compress=torch.zeros_like(hidden_states))
+        return attention(
+            hidden_states,
+            freqs=freqs,
+            gate_compress=torch.zeros_like(hidden_states),
+            token_tags=Modality.VISUAL,
+        )
 
 
 def _inputs(seed: int, batch_size: int) -> torch.Tensor:

@@ -435,6 +435,10 @@ from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 
 from .. import ple_host_table as _ple_host
 from .._vision import QwenMultimodalModel, QwenTokenEmbedding
+from ..ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
+from ..ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
+from ..ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
+from ..ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -443,10 +447,6 @@ from .ops.comm.hc_allreduce_inject_norm__tp_sum import hc_allreduce_inject_norm
 from .ops.comm.moe_a2a__dp_dispatch_combine import build_strategy as _build_moe_a2a
 from .ops.comm.moe_a2a__dp_dispatch_combine import moe_a2a_combine, moe_a2a_dispatch
 from .ops.moe.fp8_block_scale_moe_front import fp8_block_scale_moe_front
-from .ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
-from .ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
-from .ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
-from .ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
 
 # `moe_config.backend` requests served by the trunk's routed experts (`fp8_block_scale_moe_runner`).
 _TRUNK_MOE_BACKENDS = ("AUTO", "TRTLLM")
@@ -612,7 +612,7 @@ _GDN_CONV_PDL_WAIT = get_env_enable_pdl()
 #: Whether a decode step's QSA index scoring (`_decode_index_selection`) launches with PDL: its
 #: kernels wait before their first read and the decode prologue triggers at its start.
 _INDEX_SCORES_PDL = get_env_enable_pdl()
-#: Request groups (this rank's share) from which verify index scoring takes this target's CuTe
+#: Request groups (this rank's share) from which verify index scoring takes the CuTe
 #: kernel (`qsa_index_scores_groups_cute__decode`) over the family's Triton one. It sums in another
 #: order (~7e-8 relative), so a row's top-k can differ only at a near-tie.
 _INDEX_SCORES_CUTE_MIN_GROUPS = 8
@@ -4295,7 +4295,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._step: _PrefillStep | None = None
-        # `_attn_dispatch` by (rows, score-table width).
+        # `_attn_dispatch` by (rows, score-table width, pool dtype).
         self._attn_dispatch_memo: dict = {}
         self._coords_buf: torch.Tensor | None = None
         # Keyed CUDA graphs on short buckets; a key without a graph runs the eager core.
@@ -4518,12 +4518,12 @@ class PrefillTarget:
             return self._reduce_overlapped(attn_out, L.o)
         return self._block_sum(cublas_mm(attn_out, L.o))
 
-    def _attn_dispatch(self, rows: int, width: int) -> tuple:
+    def _attn_dispatch(self, rows: int, width: int, kv_dtype: torch.dtype) -> tuple:
         """The sparse context path's launch choices that depend on its row count.
 
         A `T`-row graph is bitwise the eager break only where these match the `n` rows'."""
         memo = self._attn_dispatch_memo
-        hit = memo.get((rows, width))
+        hit = memo.get((rows, width, kv_dtype))
         if hit is not None:
             return hit
         core = self.core
@@ -4531,7 +4531,7 @@ class PrefillTarget:
         q = torch.empty((rows, core.index_heads, core.index_head_dim), device="meta")
         scores = torch.empty((rows, width), device="meta")
         heads_kv = core.heads_kv
-        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel)
+        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel, kv_dtype)
         topk = torch.empty((rows, core.block_topk), dtype=torch.int32, device="meta")
         hit = (
             _scores_take_visible_split(q, True, False),
@@ -4540,7 +4540,7 @@ class PrefillTarget:
             _topk_expand_supports(scores),
             gqa,
         )
-        memo[(rows, width)] = hit
+        memo[(rows, width, kv_dtype)] = hit
         return hit
 
     def _attn_graph_key(self, proj, proj_qkv, index_scratch, attn_out, i):
@@ -4565,8 +4565,8 @@ class PrefillTarget:
             return None
         block_table = step.qsa[6]
         width = block_table.shape[1] * step.qsa[7] // core.compress_ratio
-        dispatch = self._attn_dispatch(n, width)
-        if dispatch != self._attn_dispatch(rows, width):
+        dispatch = self._attn_dispatch(n, width, kv.k.dtype)
+        if dispatch != self._attn_dispatch(rows, width, kv.k.dtype):
             return None
         pools = core._bound.pools
         return (
@@ -5917,6 +5917,8 @@ class DecodeTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._index_split = _index_split_group(core)
+        # `rows_per_request` values whose draft-extend grouped geometry the draft step compiled.
+        self._draft_extend_warmed: set[int] = set()
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -6607,6 +6609,18 @@ class DecodeTarget:
                 ),
                 [n, core.q_width],
             )
+            if cont is not None and p not in self._draft_extend_warmed:
+                # A draft-extend step sends its generation rows to the grouped kernel ungated,
+                # `p` a request, over this pool and with this packed q's strides, while this step
+                # attends one row a request: compile that geometry here, where warm-up runs.
+                q_rows = _packed_q(core, qkv)
+                sel_rows = selected.new_empty([rows, selected.shape[1]])
+                if _grouped_takes(kv, q_rows, sel_rows, p):
+                    qsa_sparse_gqa_grouped_cute.warm(
+                        q_rows, kv.k, kv.v, block_table, sel_rows, req_idx, tokens_per_block,
+                        core.softmax_scale, p,
+                    )  # fmt: skip
+                    self._draft_extend_warmed.add(p)
         else:
             attn = thop_attention(
                 q=qkv,
@@ -7045,6 +7059,8 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
 
         `route` calls it once the GPU, `layout` (routing's `_LAYOUTS`) and draft path match,
         so `auto` falls back to the built-in implementation instead of failing later."""
+        if layout in ("tep8", "dep16", "dep32"):
+            raise NoTarget(f"{layout} is served by the NVFP4 target only")
         cfg = model_config.pretrained_config
         text = getattr(cfg, "text_config", None)
         vision = getattr(cfg, "vision_config", None)

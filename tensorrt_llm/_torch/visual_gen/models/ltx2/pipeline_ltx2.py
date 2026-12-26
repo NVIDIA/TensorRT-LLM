@@ -26,6 +26,7 @@ from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_t
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
+    ce_graph_runner_scope,
     resolved_extra_keys_scope,
 )
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -505,7 +506,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
         # host-resolved extra keys (skip-softmax / Sol-Attn dense-prefix phase)
         # from this scope instead of syncing the CUDA timestep, which capture
         # would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             for _ in range(self.WARMUP_STEPS):
                 with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
                     fn(*static_args, **static_kwargs)
@@ -514,8 +518,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
                 torch.cuda.empty_cache()
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -526,6 +532,7 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
             self._shared_pool.handle = self.memory_pool
 
     def replay(self, key, args, kwargs):
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
         for i, arg in enumerate(args):
             static_args[i] = self._copy_value(static_args[i], arg)
@@ -1244,14 +1251,14 @@ class LTX2Pipeline(BasePipeline):
 
     def _load_and_preprocess_image(
         self,
-        image: Union[str, torch.Tensor],
+        image: Union[bytes, torch.Tensor],
         height: int,
         width: int,
     ) -> torch.Tensor:
         """Load and preprocess an image for VAE encoding.
 
         Args:
-            image: File path (str) or tensor. Tensor should be ``(3, H, W)``
+            image: Encoded image bytes or tensor. Tensor should be ``(3, H, W)``
                 or ``(B, 3, H, W)`` in ``[0, 1]`` range.
             height: Target height in pixels.
             width: Target width in pixels.
@@ -1263,7 +1270,7 @@ class LTX2Pipeline(BasePipeline):
             from PIL import Image
 
             pil_img = Image.open(BytesIO(image)).convert("RGB")
-            pil_img = pil_img.resize((width, height), Image.LANCZOS)
+            pil_img = pil_img.resize((width, height), Image.Resampling.LANCZOS)
             import numpy as np
 
             img_np = np.array(pil_img).astype(np.float32) / 255.0
@@ -1495,7 +1502,7 @@ class LTX2Pipeline(BasePipeline):
         guidance_rescale: float = 0.0,
         output_type: str = "pt",
         max_sequence_length: int = 1024,
-        image: Optional[Union[str, torch.Tensor]] = None,
+        image: Optional[Union[bytes, torch.Tensor]] = None,
         image_cond_strength: float = 1.0,
         stg_scale: float = 0.0,
         stg_blocks: Optional[List[int]] = None,
@@ -1512,7 +1519,7 @@ class LTX2Pipeline(BasePipeline):
         denoised normally (LTX-2 image-to-video conditioning).
 
         Args:
-            image: Optional conditioning image. Either a file path (str) or a
+            image: Optional conditioning image. Either encoded image bytes or a
                 tensor ``(3, H, W)`` / ``(1, 3, H, W)`` in ``[0, 1]``.
             image_cond_strength: Conditioning strength for the image
                 (``1.0`` = fully conditioned first frame).

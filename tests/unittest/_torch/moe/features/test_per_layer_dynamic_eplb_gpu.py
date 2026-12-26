@@ -51,7 +51,6 @@ from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily, should_skip
 from _torch.moe.quantize_utils import get_test_quant_params
 from cuda.bindings import driver as cuda
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from transformers.configuration_utils import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -66,6 +65,7 @@ from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.manager import (
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_rank
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.llmapi.llm_args import (
     _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS,
     MoePerLayerDynamicLoadBalancerConfig,
@@ -395,7 +395,7 @@ def test_per_layer_dynamic_eplb_megamoe_cutedsl(
         pytest.skip(reason)
     if parent_graph and get_sm_version() not in (100, 103):
         pytest.skip("Parent MoE graph capture is supported on SM100 and SM103")
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         initializer=_init_worker, initargs=(sys.path,), max_workers=EP_SIZE
     ) as executor:
         results = list(
@@ -526,7 +526,7 @@ def test_per_layer_dynamic_eplb_live_planes(
     reason = _skip_reason()
     if reason:
         pytest.skip(reason)
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         initializer=_init_worker, initargs=(sys.path,), max_workers=EP_SIZE
     ) as executor:
         results = list(

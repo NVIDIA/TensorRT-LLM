@@ -212,15 +212,11 @@ def copy_h2d_pool_shared(dst: torch.Tensor, src: torch.Tensor, pack: bool = Fals
     Every graph key's metadata takes its buffers from one pool, which hands the same block to each key that asks
     for the same buffer name, and the captured graphs write some of those blocks on the device at every replay. The
     host shadow therefore does not describe the device contents, so such a copy is never skipped. With ``pack=True``,
-    the copy may join the open pack with an active cache. Without a cache, only an open pack that issues after input
-    preparation can take the copy.
+    the copy may join the open pack with an active cache. Without a cache, it copies directly.
     """
     cache = _active.get()
     if cache is None:
-        if pack:
-            step_inputs.copy_metadata_(dst, src)
-        else:
-            dst.copy_(src, non_blocking=True)
+        dst.copy_(src, non_blocking=True)
         return True
     if SKIP_POOL_SHARED_UPLOADS:
         return cache.copy(dst, src, pack)

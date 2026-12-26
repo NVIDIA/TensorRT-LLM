@@ -14,7 +14,8 @@
 # limitations under the License.
 """Host entry of the sm_120 FP8-PV attention: the launch plan of a call, its scratch and the compile cache.
 
-Launches of a call, on the current stream; each compiles once per process, device and presence of valid lengths:
+Launches of a call, on the current stream; each compiles once per process, device, presence of valid lengths, and
+presence of an LSE output:
     * The attention kernel (kernel.py) over the whole units (query tile, head, batch), then the key-range pieces of
       the split tail; its host function builds the TMA atoms of K', V, the K' scales and v_mean. It also compiles
       once per rescale threshold.
@@ -31,7 +32,7 @@ import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.typing import Int32, Int64
 
-from ...constants import Lens
+from ...constants import Lens, p_prescale_log2
 from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms
 from .epilogue import PART_N, merge_partial_kernel
 from .kernel import attn_kernel
@@ -65,6 +66,7 @@ def attn_launch(
     part_ptr: cute.Pointer,
     flags_ptr: cute.Pointer,
     lens_ptr,
+    lse_ptr,
     SQ: Int32,
     SK: Int32,
     H: Int32,
@@ -123,8 +125,8 @@ def attn_launch(
         ),
         (128, 8, 2),
     )
-    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernels read in place; rescale_threshold: that
-    # of the softmax
+    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernels read in place; lse_ptr: None, or the
+    # log2 LSE output; rescale_threshold: that of the softmax
     attn_kernel(
         q_ptr,
         qsf_ptr,
@@ -147,6 +149,7 @@ def attn_launch(
         n_full,
         parts,
         lens_ptr,
+        lse_ptr,
         rescale_threshold=rescale_threshold,
     ).launch(
         grid=[n_full + n_tail * parts, 1, 1],
@@ -163,16 +166,18 @@ def merge_launch(
     o_ptr: cute.Pointer,
     vs_ptr: cute.Pointer,
     lens_ptr,
+    lse_ptr,
     SQ: Int32,
     H: Int32,
     n_full: Int32,
     n_tail: Int32,
     parts: Int32,
     stream: cuda.CUstream,
+    pre: cutlass.Constexpr,
 ):
-    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr).launch(
-        grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream
-    )
+    merge_partial_kernel(
+        part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr, lse_ptr, pre
+    ).launch(grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream)
 
 
 def scratch(B: int, SQ: int, SK: int, H: int, nsm: int) -> Layout:
@@ -190,11 +195,13 @@ def run(
     SK: int,
     lens: Lens | None,
     rescale_threshold: float,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
     Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the valid
     lengths of the preparation, read in place by the kernel variants with lengths; the launch plan
-    follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
+    follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]. lse: None, or FP32
+    [B, SQ, H] for the log2 LSE of every query row."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
     dev = q4.device
@@ -211,19 +218,26 @@ def run(
         (cutlass.BFloat16, o),
     )
     lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
+    lse_ptr = None if lse is None else gmem_ptr(cutlass.Float32, lse, 4)
     ptrs = [gmem_ptr(dt, x, 16) for dt, x in ops]
 
     def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...], *consts: float) -> None:
-        key = (dev.index, fn, lens and lens.map(lambda t: True), *consts)
+        key = (dev.index, fn, lens and lens.map(lambda t: True), lse is not None, *consts)
 
         def make() -> tuple:
-            return fn, *ptrs, lens_ptr, *(Int32(n) for n in sizes), stream, *consts
+            return fn, *ptrs, lens_ptr, lse_ptr, *(Int32(n) for n in sizes), stream, *consts
 
-        compiled(_compiled, key, make)(*ptrs, lens_ptr, *sizes, stream)
+        compiled(_compiled, key, make)(*ptrs, lens_ptr, lse_ptr, *sizes, stream)
 
     plan = split_plan(B, SQ, SK, H, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
     launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold)
     if plan[1]:
-        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (SQ, H, *plan))
+        launch(
+            merge_launch,
+            [partial, ptrs[8], ptrs[6]],
+            (SQ, H, *plan),
+            # the log2 P of a score at its anchor, which only the LSE reads
+            p_prescale_log2(rescale_threshold) if lse is not None else 0,
+        )

@@ -6,7 +6,7 @@ from typing import Literal
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
 from ._cute_fmha_launcher import (
     _check_cute_runtime_available,
@@ -16,7 +16,7 @@ from ._cute_fmha_launcher import (
     cutlass,
     is_cute_fmha_supported,
 )
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper
 
 __all__ = ["cute_fmha", "is_cute_fmha_supported"]
 
@@ -30,7 +30,7 @@ def _smooth_qk(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     ) * scale.bfloat16()
 
 
-class CuteFMHA(OpWrapper):
+class CuteFMHA(AttentionOpWrapper):
     """Full self-attention on equal, unpadded BSHD queries, keys and values.
 
     Returns BSHD output in the query dtype and FP32 base-2 logsumexp in BHS order.
@@ -52,9 +52,6 @@ class CuteFMHA(OpWrapper):
             dict(qk_dtype="nvfp4", v_scale_granularity="per_channel"),
         ),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.NONE
 
     def __call__(
         self,

@@ -209,8 +209,8 @@ def request_ineligibility(
     num_rows = q.shape[0]
     if (
         forward_args.quant_q_buffer is None
-        or forward_args.mla_bmm1_scale is None
-        or forward_args.mla_bmm2_scale is None
+        or forward_args.bmm1_scale is None
+        or forward_args.bmm2_scale is None
     ):
         return "no FP8 query"
     if forward_args.quant_scale_qkv is not None:
@@ -315,8 +315,8 @@ class SparseMlaDecodeFmha(Fmha):
             forward_args.quant_q_buffer.view(num_rows, NUM_HEADS, HEAD_DIM_QK),
             pool_base_pointer(metadata, attn.local_layer_idx),
             forward_args.sparse_runtime_params.sparse_attn_indices,
-            forward_args.mla_bmm1_scale,
-            forward_args.mla_bmm2_scale,
+            forward_args.bmm1_scale,
+            forward_args.bmm2_scale,
             gen_lens,
             seq_len_q,
             forward_args.output,

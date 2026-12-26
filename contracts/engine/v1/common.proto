@@ -193,7 +193,8 @@ enum ErrorCode {
   // size exceeds the blob quota (field = output.tensors) (pre). Exceeding the quota at run time is
   // reported as a terminal ERROR(OVERLOADED) row (post) (503).
   ERROR_CODE_OVERLOADED = 5;
-  // The host is draining and accepts no new requests (pre) (503).
+  // The host is draining and accepts no new requests (pre; also emitted post-acceptance for
+  // newly drained ingress requests during the fatal-error drain window) (503).
   ERROR_CODE_DRAINING = 6;
   // A LoRA reference without a path names an adapter that is not preloaded (pre) (400).
   ERROR_CODE_LORA_NOT_LOADED = 7;

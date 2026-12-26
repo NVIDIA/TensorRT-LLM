@@ -3984,6 +3984,9 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
         constructors[name] = MagicMock(name=name)
         monkeypatch.setattr(communication_factory, name, constructors[name])
     monkeypatch.setattr(communication_factory, "get_wide_ep_ft_options", lambda _: (None, 60, 1))
+    factory = communication_factory.CommunicationFactory
+    forced_method = MagicMock(wraps=factory._create_forced_method)
+    monkeypatch.setattr(factory, "_create_forced_method", forced_method)
     backend = TrtllmCutlassUnquantizedImpl.__new__(TrtllmCutlassUnquantizedImpl)
     # __new__ skips __init__, which normally sets quant_config from model_config.
     backend.quant_config = config.quant_config
@@ -4005,6 +4008,9 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
             assert all(constructor.call_count == 0 for constructor in constructors.values())
         else:
             strategy = ConfigurableMoE._create_comm_strategy_auto(moe)
+            if is_oss and method is not None:
+                forced_method.assert_called_once()
+                assert forced_method.call_args.args[0] == method
             selected = (
                 "AllGatherReduceScatter"
                 if not is_oss or method == "ALLGATHER"

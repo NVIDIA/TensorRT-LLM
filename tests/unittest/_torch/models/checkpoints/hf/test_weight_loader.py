@@ -113,7 +113,7 @@ def test_load_weights_ignores_consolidated_ckpt_when_sharded_ckpt_exists(
     loader = HfWeightLoader()
     with (
         mock.patch.object(
-            loader, "_load_weights_in_parallel", side_effect=MyError
+            loader, "_map_safetensors_files", side_effect=MyError
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files") as prefetch_files,
         pytest.raises(MyError),
@@ -164,7 +164,7 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files") as prefetch_files,
@@ -205,7 +205,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files") as prefetch_files,
@@ -233,7 +233,7 @@ def test_weight_cache_reuses_raw_weights_with_fresh_consumable_wrapper(tmp_path,
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": raw_weight}),
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files"),
@@ -272,7 +272,7 @@ def test_weight_cache_evicts_before_load_on_miss(tmp_path, monkeypatch):
     with mock.patch.object(loader, "prefetch_files"):
         with mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ):
             loader.load_weights(str(dir_a), mapping=Mapping())
@@ -285,7 +285,7 @@ def test_weight_cache_evicts_before_load_on_miss(tmp_path, monkeypatch):
 
         with mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             side_effect=assert_room_freed_before_load,
         ):
             loader.load_weights(str(dir_b), mapping=Mapping())
@@ -314,7 +314,7 @@ def test_weight_cache_skips_checkpoint_larger_than_host_memory(tmp_path, monkeyp
     with mock.patch.object(loader, "prefetch_files"):
         with mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ):
             loader.load_weights(str(small_dir), mapping=Mapping())
@@ -327,7 +327,7 @@ def test_weight_cache_skips_checkpoint_larger_than_host_memory(tmp_path, monkeyp
         with (
             mock.patch.object(
                 loader,
-                "_load_weights_in_parallel",
+                "_map_safetensors_files",
                 side_effect=assert_room_freed_before_load,
             ) as load_weights_in_parallel,
             mock.patch.object(HfWeightLoader, "_fingerprint") as fingerprint,
@@ -352,7 +352,7 @@ def test_weight_cache_disabled_by_default(tmp_path, monkeypatch):
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             side_effect=[
                 ConsumableWeightsDict({"foo.weight": object()}),
                 ConsumableWeightsDict({"foo.weight": object()}),
@@ -386,7 +386,7 @@ def test_weight_cache_detects_inplace_mutation_and_reloads(tmp_path, monkeypatch
 
     with (
         mock.patch.object(
-            loader, "_load_weights_in_parallel", side_effect=fresh_weights
+            loader, "_map_safetensors_files", side_effect=fresh_weights
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files"),
     ):
@@ -426,7 +426,7 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ),
         mock.patch.object(loader, "prefetch_files"),
@@ -472,7 +472,7 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ),
         mock.patch.object(loader, "prefetch_files"),
@@ -676,8 +676,16 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
     assert len(progress_logs) >= 12
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k3", "glm5_next", "glm5_next_text", "inkling2"])
-def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
+@pytest.mark.parametrize(
+    ("model_type", "prefetches"),
+    [
+        pytest.param("kimi_k3", False, id="kimi_k3"),
+        pytest.param("glm5_next", True, id="glm5_next"),
+        pytest.param("glm5_next_text", True, id="glm5_next_text"),
+        pytest.param("inkling2", True, id="inkling2"),
+    ],
+)
+def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
     """A model that re-opens shards itself needs the directory back.
 
     Kimi K3 streams its rank-local experts per shard file to avoid holding
@@ -685,6 +693,9 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
     transformers 5.x no longer sets ``PretrainedConfig._name_or_path``, so
     without this the model silently fell back to the shared mapping and the
     step was OOM-killed.
+
+    The native load prefetches a lazy checkpoint as it does the other
+    checkpoints, but not for a model that drops the page cache itself.
     """
 
     import safetensors.torch
@@ -692,15 +703,21 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
 
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     stored = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    safetensors.torch.save_file({"w": stored}, tmp_path / "model-00001-of-00001.safetensors")
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    safetensors.torch.save_file({"w": stored}, shard)
 
     loader = HfWeightLoader()
     try:
-        weights = loader.load_weights(str(tmp_path), Mapping())
+        with mock.patch.object(loader, "prefetch_files") as prefetch_files:
+            weights = loader.load_weights(str(tmp_path), Mapping())
         assert isinstance(weights, ConsumableWeightsDict)
         assert weights.checkpoint_dir == str(tmp_path)
         assert not torch.is_tensor(weights["w"])
         torch.testing.assert_close(weights["w"][:], stored, rtol=0, atol=0)
+        if prefetches:
+            prefetch_files.assert_called_once_with([str(shard)])
+        else:
+            prefetch_files.assert_not_called()
     finally:
         loader.cleanup()
 

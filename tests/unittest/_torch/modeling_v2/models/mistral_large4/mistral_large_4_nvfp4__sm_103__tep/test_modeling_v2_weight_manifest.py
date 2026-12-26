@@ -796,7 +796,7 @@ def test_tiny_load_without_off_window_codes(world):
 
 
 def _load_raises(ck: dict, world: int, match: str, rank: int = 0) -> None:
-    with pytest.raises(AssertionError, match=match):
+    with pytest.raises(ValueError, match=match):
         W.MODEL_WEIGHTS.load(_Shell(_TINY[world], world, rank, "cpu"), ck)
 
 

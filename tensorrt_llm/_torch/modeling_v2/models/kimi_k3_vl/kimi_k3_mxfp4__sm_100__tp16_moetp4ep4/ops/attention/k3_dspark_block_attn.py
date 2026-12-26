@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The DSpark drafter's block attention on its paged context: store the block's K / V after each request's context,
-then every block row attends, non-causally, to the request's context and the whole block (flashinfer TRTLLM-Gen decode,
+then every block row attends, non-causally, to the request's context and the whole block (native TRTLLM-Gen decode,
 the block's rows folded into the query heads)."""
 
 from __future__ import annotations
@@ -21,11 +21,8 @@ from tensorrt_llm._utils import get_sm_version
 #: block's rows are folded into the query heads of the decode kernel, so the worker checks the fold's chunk plan.
 LOWERING = DFLASH_FOLDED_DECODE_LOWERING
 
-# The trtllm-gen kernels index the multi-CTA KV counters in groups of eight.
-_MULTI_CTAS_KV_COUNTER_ALIGNMENT = 8
-
-# Query heads per KV head the TRTLLM-Gen generation kernels serve (the attention backend's
-# ``FlashInferTrtllmGenFmha.MAX_HEADS_RATIO_GENERATION``).
+# Query heads per KV head the TRTLLM-Gen generation kernels serve (the DFlash runtime's
+# ``_TRTLLM_GEN_MAX_HEADS_RATIO``).
 MAX_HEADS_RATIO_GENERATION = 32
 
 # Folded query rows per KV head in one decode launch: matching Q / KV dtypes and one query per request select a Q tile
@@ -156,25 +153,9 @@ def workspace_size(
     return max(context_size, generation_size)
 
 
-def multi_ctas_kv_counter_size(
-    num_heads: int,
-    max_num_sequences: int,
-    multi_processor_count: int,
-) -> int:
-    """Bytes of the op's ``counters``: one int32 counter per head per sequence, at least one per SM, rounded up to
-    the kernels' group of eight."""
-    num_counters = max(num_heads * max_num_sequences, multi_processor_count)
-    aligned_num_counters = (
-        (num_counters + _MULTI_CTAS_KV_COUNTER_ALIGNMENT - 1)
-        // _MULTI_CTAS_KV_COUNTER_ALIGNMENT
-        * _MULTI_CTAS_KV_COUNTER_ALIGNMENT
-    )
-    return aligned_num_counters * torch.int32.itemsize
-
-
 @dataclass(frozen=True)
 class TrtllmGenOps:
-    """flashinfer's TRTLLM-Gen paged append and decode attention, and the sizes of their scratch buffers."""
+    """FlashInfer paged append, native TRTLLM-Gen decode attention and scratch buffer sizing."""
 
     append_paged_kv_cache: Callable[..., None]
     batch_decode_with_kv_cache: Callable[..., None]
@@ -190,10 +171,15 @@ def trtllm_gen_ops() -> TrtllmGenOps:
         raise RuntimeError(f"DFlash TRTLLM attention backend is unavailable: {reason}.")
     import flashinfer
 
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.utils import get_multi_ctas_kv_counter_size
+
     return TrtllmGenOps(
         append_paged_kv_cache=flashinfer.page.append_paged_kv_cache,
-        batch_decode_with_kv_cache=flashinfer.decode.trtllm_batch_decode_with_kv_cache,
-        get_multi_ctas_kv_counter_size=multi_ctas_kv_counter_size,
+        batch_decode_with_kv_cache=trtllm_gen_batch_decode_with_kv_cache,
+        get_multi_ctas_kv_counter_size=get_multi_ctas_kv_counter_size,
         get_workspace_size=workspace_size,
     )
 
@@ -208,7 +194,7 @@ class K3DSparkBlockAttn(OpWrapper):
        ``block_tables[b]``, ``max_kv_len`` the rows the table spans), every row to every key, scaled by ``D ** -0.5``.
 
     ``workspace`` and ``counters`` are the kernel's scratch, sized by `workspace_size` and
-    `multi_ctas_kv_counter_size` at the larger of B T tokens of H heads and B tokens of
+    `get_multi_ctas_kv_counter_size` at the larger of B T tokens of H heads and B tokens of
     H * `folded_decode_chunk_size` heads. Returns None."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -231,7 +217,7 @@ class K3DSparkBlockAttn(OpWrapper):
     (HND), then per chunk of folded_decode_chunk_size block rows
     trtllm_batch_decode_with_kv_cache with the chunk's rows folded into the
     query heads (one query per request, window_left -1, bmm1_scale D^-0.5,
-    shared paged KV index, no sinks, PDL off). The cells' blocks fit one
+    shared paged KV index, no sinks; PDL follows TRTLLM_ENABLE_PDL). The cells' blocks fit one
     chunk. Page size 64, head dim 64. seq_lens already counts the block
     (context + T).
 
@@ -304,7 +290,6 @@ class K3DSparkBlockAttn(OpWrapper):
                 window_left=-1,
                 out=out_folded,
                 sinks=None,
-                enable_pdl=False,
                 kv_layout="HND",
                 backend="trtllm-gen",
                 q_len_per_req=1,

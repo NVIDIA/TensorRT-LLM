@@ -24,16 +24,30 @@ def _exchange_and_recover(rank: int, world_size: int) -> None:
         ce_transport, "_peer_atomics_error", return_value="unavailable" if rank == 0 else ""
     ):
         assert CeTransport.create(dist.group.WORLD, device, min_channels=3) is None
-    # Exercise both ranks after a warmup failure on rank 0, then repeat with fused waits.
-    for fail_warmup, nflags in ((True, 4), (False, 34)):
+    with (
+        patch.object(_wait_many, "warm_wait_many", side_effect=RuntimeError("setup failed"))
+        if rank == 0
+        else nullcontext()
+    ):
+        transport = CeTransport.create(dist.group.WORLD, device, min_channels=3)
+    assert transport is not None
+    transport.pool.reserve(world_size * transport.pool.align, slots=1, min_channels=3)
+    assert not transport.fused_waits
+    transport.close()
+
+    for mismatch, nflags in ((True, 4), (False, 34)):
+        transport = CeTransport.create(dist.group.WORLD, device, min_channels=nflags + 1)
+        assert transport is not None
+        pool = transport.pool
+        # Only rank 0 looks in the wrong word. Native signaling still uses the real pad.
         with (
-            patch.object(_wait_many, "warm_wait_many", side_effect=RuntimeError("setup failed"))
-            if fail_warmup and rank == 0
+            patch.object(pool, "_signal_word", return_value=0)
+            if mismatch and rank == 0
             else nullcontext()
         ):
-            transport = CeTransport.create(dist.group.WORLD, device, min_channels=nflags + 1)
-        assert transport is not None
-        _exercise_transport(transport, nflags, expect_fused=not fail_warmup)
+            pool.reserve(world_size * pool.align, slots=1, min_channels=nflags + 1)
+        assert transport.fused_waits == (not mismatch)
+        _exercise_transport(transport, nflags, expect_fused=not mismatch)
 
 
 def _exercise_transport(transport: "CeTransport", nflags: int, *, expect_fused: bool) -> None:
@@ -43,7 +57,6 @@ def _exercise_transport(transport: "CeTransport", nflags: int, *, expect_fused: 
     rank, device = pool.rank, pool.device
     peer = 1 - rank
     graph = None
-    pool.reserve(pool.world_size * pool.align, slots=1, min_channels=nflags + 1)
     incoming = pool.region(0, peer, 0, nflags)
     outgoing = pool.peer_region(peer, 0, 0, nflags)
     values = torch.arange(nflags, device=device, dtype=torch.uint8) + rank * 10
@@ -70,8 +83,10 @@ def _exercise_transport(transport: "CeTransport", nflags: int, *, expect_fused: 
             result.copy_(incoming)
 
     if not expect_fused:
-        exchange(0, False)
-        assert result.tolist() == [peer * 10 + i for i in range(nflags)]
+        for epoch in range(2):
+            exchange(0, False)
+            assert result.tolist() == [peer * 10 + i + epoch for i in range(nflags)]
+            values.add_(1)
         signal = pool.signal
 
         def interrupt_after_signal(dst: int, channel: int) -> None:

@@ -61,7 +61,8 @@ class StreamBuffer:
         # before the storage it holds can be freed, and never at interpreter
         # exit, where the process reclaims it anyway. Device memory needs none.
         if device.type != "cuda" and _page_lock(self.storage):
-            weakref.finalize(self, _page_unlock, self.storage).atexit = False
+            finalizer = weakref.finalize(self, _page_unlock, self.storage)
+            setattr(finalizer, "atexit", False)
 
     def release_handle(self) -> None:
         """Consume the exported handle when no client will map it."""

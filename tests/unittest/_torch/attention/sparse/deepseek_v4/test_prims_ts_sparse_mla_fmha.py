@@ -64,7 +64,6 @@ def test_registry_entry_is_default_before_fallback(monkeypatch) -> None:
     assert registry.FMHA_LIBS[LIB_NAME] is PrimsTSSparseMlaFmha
     assert LIB_NAME in registry.DEFAULT_FMHA_LIBS
     names = registry.DEFAULT_FMHA_LIBS
-    assert names.index(LIB_NAME) < names.index("flashinfer_trtllm_gen")
     assert names.index(LIB_NAME) < names.index("trtllm_gen")
     assert PrimsTSSparseMlaFmha in registry.get_enabled_fmha_lib_classes()
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"-{LIB_NAME}")
@@ -243,7 +242,10 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     convention of the block-sparse and FlashInfer wrappers) keeps one per
     profile, and layers sharing a metadata object run serially.
     """
-    import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as mla_decode
+    import gc
+    import weakref
+
+    import tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode as mla_decode
 
     planned = []
 
@@ -252,7 +254,7 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
             self.workspace_buffer = workspace_buffer
 
         def plan(self, device, rows, heads, **kwargs):
-            planned.append((device, rows, heads, kwargs, self.workspace_buffer))
+            planned.append((device, rows, heads, kwargs, weakref.ref(self.workspace_buffer)))
 
     def fake_resolve(device, rows, heads, **kwargs):
         return 1024 * (1 + kwargs["max_extra_topk"] // 256)
@@ -290,15 +292,51 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     cache = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.PLAN_CACHE_KEY]
     assert list(cache.values()) == [plan_a]
     workspace = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
-    assert planned[0][4] is workspace and workspace.numel() == 2048
+    assert planned[0][4]() is workspace and workspace.numel() == 2048
 
-    # A smaller profile reuses the shared workspace; a larger one grows it.
+    # A smaller profile reuses the shared workspace; a larger one grows it and evicts
+    # uncaptured stale plans so old workspace storages are freed before allocating the replacement.
     smaller = layer_a._get_plan(**{**profile, "extra": 0})
-    assert smaller is not plan_a and planned[1][4] is workspace
+    assert smaller is not plan_a and planned[1][4]() is workspace
+    old_ws_ref = weakref.ref(workspace)
+    del plan_a, plan_b, smaller, workspace
+
+    orig_empty = torch.empty
+    old_alive_at_alloc = []
+
+    def _checked_empty(*args, **kwargs):
+        gc.collect()
+        old_alive_at_alloc.append(old_ws_ref() is not None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _checked_empty)
     larger = layer_b._get_plan(**{**profile, "extra": 512})
+    monkeypatch.setattr(torch, "empty", orig_empty)
     grown = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
-    assert larger is not plan_a and planned[2][4] is grown and grown.numel() == 3072
-    assert len(planned) == 3 and len(cache) == 3
+    assert old_alive_at_alloc == [False]
+    assert old_ws_ref() is None
+    assert planned[2][4]() is grown and grown.numel() == 3072
+    assert len(planned) == 3 and list(cache.values()) == [larger]
+    # Re-requesting the smaller profile now binds it to the grown workspace too.
+    plan_a_rebuilt = layer_a._get_plan(**profile)
+    assert plan_a_rebuilt in cache.values() and planned[3][4]() is grown and len(cache) == 2
+
+    # CUDA-graph metadata preserves prior plans when the workspace grows so captured
+    # graph addresses stay valid.
+    graph_meta = SimpleNamespace(fmha_plan_caches={}, is_cuda_graph=True)
+    graph_profile = {**profile, "metadata": graph_meta}
+    g_small = layer_a._get_plan(**graph_profile)
+    g_old_ref = weakref.ref(
+        graph_meta.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
+    )
+    g_large = layer_b._get_plan(**{**graph_profile, "extra": 512})
+    graph_cache = graph_meta.fmha_plan_caches[PrimsTSSparseMlaFmha.PLAN_CACHE_KEY]
+    assert g_old_ref() is not None
+    assert (
+        len(graph_cache) == 2
+        and g_small in graph_cache.values()
+        and g_large in graph_cache.values()
+    )
 
 
 @pytest.mark.parametrize(

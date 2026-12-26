@@ -119,14 +119,25 @@ def test_no_packed_geometry_without_packed_rows(monkeypatch):
     )  # 1536 rows > 1024
 
 
-@pytest.mark.parametrize("is_cuda_graph", [False, True])
-def test_ull_plan_uses_its_metadata_workspace(monkeypatch, is_cuda_graph):
+@pytest.mark.parametrize(
+    ("num_requests", "is_cuda_graph", "expected_capacity"),
+    [(1, True, 8), (1, False, 32), (4, True, 32)],
+)
+def test_ull_plan_uses_its_metadata_workspace(
+    monkeypatch, num_requests, is_cuda_graph, expected_capacity
+):
     decode = importlib.import_module(f"{_FAMILY}.ops.attention._fp4_mla_decode_ull")
     kernel = SimpleNamespace(
         SMEM_P4_PAGE_PLAN_PROFILE_KV=4096,
         _select_runtime_kv_profile=lambda kv: 1 << (kv - 1).bit_length(),
     )
-    reduce = SimpleNamespace(packed_plan_length=lambda requests, tasks: 3 + requests + 3 * tasks)
+    seen_capacity = []
+
+    def packed_plan_length(requests, tasks):
+        seen_capacity.append(tasks)
+        return 3 + requests + 3 * tasks
+
+    reduce = SimpleNamespace(packed_plan_length=packed_plan_length)
     monkeypatch.setattr(decode, "cutedsl_backend", lambda: True)
     monkeypatch.setattr(decode, "_kernel_module", lambda: kernel)
     monkeypatch.setattr(decode, "_reduce_module", lambda: reduce)
@@ -134,9 +145,10 @@ def test_ull_plan_uses_its_metadata_workspace(monkeypatch, is_cuda_graph):
     monkeypatch.setattr(decode, "_get_sm_count", lambda device: _SM_COUNT)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
-    metadata = _metadata(4, is_cuda_graph)
-    plan = _geometry(decode.packed_plan_geometry, metadata, 4, 96, 8)
+    metadata = _metadata(num_requests, is_cuda_graph)
+    plan = _geometry(decode.packed_plan_geometry, metadata, num_requests, 96, 8)
     assert plan is not None and plan.splits == 8
+    assert seen_capacity == [expected_capacity]
     assert plan.plan.data_ptr() == metadata.fp4_mla_state.workspaces[decode._PLAN_WS].data_ptr()
 
 

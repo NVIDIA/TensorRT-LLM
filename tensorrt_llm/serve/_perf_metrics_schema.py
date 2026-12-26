@@ -76,6 +76,15 @@ class SpeculativeDecodingMetrics(TypedDict):
     total_draft_tokens: int
 
 
+class ClockSyncMetrics(TypedDict):
+    calibrated: bool
+    error_bound_ms: Optional[float]
+    ordering_indeterminable: bool
+    indeterminable_pairs: List[str]
+    http_calibrated: NotRequired[bool]
+    http_error_bound_ms: NotRequired[Optional[float]]
+
+
 class PerfMetrics(TypedDict):
     timing_metrics: TimingMetrics
     input_processing_metrics: NotRequired[dict[str, float]]
@@ -83,6 +92,7 @@ class PerfMetrics(TypedDict):
     last_iter: NotRequired[int]
     kv_cache_metrics: NotRequired[KvCacheMetrics]
     speculative_decoding: NotRequired[SpeculativeDecodingMetrics]
+    clock_sync: NotRequired[ClockSyncMetrics]
 
 
 class WorkerPerfMetrics(TypedDict):

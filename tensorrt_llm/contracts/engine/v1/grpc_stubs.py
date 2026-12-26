@@ -78,6 +78,12 @@ CONTROL_SERVICE_METHODS: dict[str, RpcMethodSpec] = _build_service_methods(
         ("Health", "unary_unary", pb.control_pb2.HealthRequest, pb.control_pb2.HealthResponse),
         ("GetLoad", "unary_unary", pb.control_pb2.GetLoadRequest, pb.control_pb2.LoadInfo),
         (
+            "GetRuntimeMetadata",
+            "unary_unary",
+            pb.control_pb2.GetRuntimeMetadataRequest,
+            pb.control_pb2.GetRuntimeMetadataResponse,
+        ),
+        (
             "GetKvCapacity",
             "unary_unary",
             pb.control_pb2.GetKvCapacityRequest,
@@ -329,6 +335,9 @@ class ControlServiceStub:
         self.GetInfo = _make_stub_callable(channel, CONTROL_SERVICE_METHODS["GetInfo"])
         self.Health = _make_stub_callable(channel, CONTROL_SERVICE_METHODS["Health"])
         self.GetLoad = _make_stub_callable(channel, CONTROL_SERVICE_METHODS["GetLoad"])
+        self.GetRuntimeMetadata = _make_stub_callable(
+            channel, CONTROL_SERVICE_METHODS["GetRuntimeMetadata"]
+        )
         self.GetKvCapacity = _make_stub_callable(channel, CONTROL_SERVICE_METHODS["GetKvCapacity"])
         self.GetIterationStats = _make_stub_callable(
             channel, CONTROL_SERVICE_METHODS["GetIterationStats"]
@@ -367,6 +376,13 @@ class ControlServiceServicer:
         _unimplemented(context)
 
     def GetLoad(
+        self,
+        request: ProtoMessage,
+        context: grpc.ServicerContext | grpc.aio.ServicerContext,
+    ) -> ProtoMessage:
+        _unimplemented(context)
+
+    def GetRuntimeMetadata(
         self,
         request: ProtoMessage,
         context: grpc.ServicerContext | grpc.aio.ServicerContext,

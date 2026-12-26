@@ -150,7 +150,7 @@ class MistralTokenizer(TransformersTokenizer):
 
         self.is_tekken = isinstance(self.tokenizer, Tekkenizer)
         self.is_spm = isinstance(self.tokenizer, SentencePieceTokenizer)
-        if not (self.is_tekken or self.is_spm):
+        if not isinstance(self.tokenizer, (Tekkenizer, SentencePieceTokenizer)):
             raise TypeError(f"Unsupported tokenizer: {type(self.tokenizer)}")
 
         # Reverse order to ensure that the lowest token id is kept. The vocab keys each id

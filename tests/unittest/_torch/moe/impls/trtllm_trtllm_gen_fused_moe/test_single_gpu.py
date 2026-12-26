@@ -266,8 +266,12 @@ def test_reload_before_the_first_finalize_loads_in_the_creation_layout() -> None
     module = _make_module(False)
     begin_moe_refit(module)
     assert module.backend.w3_w1_weight.dim() == 3, "nothing to keep before the first finalize"
-    module.load_weights([dict(update)])
+    module.load_weights([dict(update)], allow_partial_loading=True)
+    assert module.backend.w3_w1_weight.dim() == 3
+    assert module.backend.w2_weight.dim() == 3
     finalize_moe_refit(module)
+    assert module.backend.w3_w1_weight.dim() == 4
+    assert module.backend.w2_weight.dim() == 4
     _assert_matches(module, _fresh_load(False, update), "reload before the first finalize")
 
 

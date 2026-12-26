@@ -408,15 +408,30 @@ The experimental `checkpoint_io_policy` option controls how the built-in HF
 loader reads SafeTensors files from storage into GPU memory. It provides
 options to speed up weight loading via efficient streaming from storage.
 
-- `native`: It reads the checkpoint files into the OS page cache if there is
-  enough CPU memory. It then opens each tensor via mmap and loads them to GPU.
-  There could be many read contentions.
+- `native`: It starts no background reader threads. It reads the checkpoint
+  files into the OS page cache if there is enough CPU memory. It then maps
+  each file one time, and loads each tensor to GPU through a view of that
+  mapping. There could be many read contentions. For the model families that
+  load their checkpoint lazily, each rank then reads only the tensors that it
+  loads. It does not read the files first for a model that drops the page
+  cache of its checkpoint files while it loads them.
 - `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
-  It runs only when the whole checkpoint fits in the available host memory,
-  minus some headroom. Otherwise it falls back to `native`. Inside a
-  memory-limited cgroup, file-backed page cache charged to it, such as
+  It runs only when the bytes that a node reads fit in the available host
+  memory, minus some headroom. Otherwise it falls back to `native`. The bytes
+  that a node reads are as follows:
+  - Whole files, when the whole checkpoint fits in that memory.
+  - Whole files, when a rank on the node loads the full model, with no
+    pipeline parallelism (PP) and no expert parallelism (EP).
+  - Only the byte ranges of the tensors that the ranks on the node load, when
+    the whole checkpoint does not fit and each rank loads a part of the model.
+    A rank loads the decoder layers of its PP stage and the experts of its EP
+    rank. With the MoE load balancer, a rank can load each expert, so EP does
+    not decrease the byte ranges. Each node reads the tensors that have no
+    decoder layer and no expert in their name.
+
+  Inside a memory-limited cgroup, file-backed page cache charged to it, such as
   checkpoints that earlier loads left cached, counts as available, as it does
   for host memory, because the kernel reclaims it before the cgroup runs out
   of memory.
@@ -453,8 +468,8 @@ is a refresh.
   seconds. A burst of faults queues one refresh, which starts when the wait
   ends.
 - Memory check: before each refresh, the reader checks again that the
-  available host memory can hold the full checkpoint plus the startup
-  headroom. If the check fails, or the reader cannot read the memory status,
+  available host memory can hold the bytes that the node reads plus the
+  startup headroom. If the check fails, or the reader cannot read the memory status,
   the refresh stays queued and the reader checks again at later polls. A
   warning is logged once each time a refresh starts to wait on memory. This
   check is conservative and does not reserve memory: memory charged to a

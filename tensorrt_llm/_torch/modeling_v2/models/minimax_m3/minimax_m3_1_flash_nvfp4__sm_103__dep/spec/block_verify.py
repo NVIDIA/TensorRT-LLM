@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Block verification of a decode step in three launches plus the stock residual sums and the stock emitted-token
+draw, bit for bit `speculative/block_verification.block_verify` (`verify`, after `bind`).
+
+The stock path runs about 200 small kernels per decode step (draft-row gather, uniform hashing, capped ratios,
+look-ahead residuals, distribution checks, emitted row and output assembly). Here:
+
+1. `minimax_m31_dep_block_residual` (grid: vocab chunks x K x B): each CTA recomputes its row's capped ratios from
+   the drafted tokens' probs (one warp, the stock float operations in the stock order) and writes the residual
+   `max(p_j w_{j-1} - q_j, 0)` of positions j = 1..K-1 into [K - 1, B, V], reading the draft rows in place by slot.
+   Per (row, position, chunk) it also records whether the residual of candidate emitted row j has an entry above 0 or
+   a NaN, and whether draft row j fails the distribution check (an entry outside [0, 1] or NaN).
+2. `torch.sum(-1)` of each [B, V] position slice: the stock reduction on a tensor of the stock shape and layout, so
+   the masses are the stock bits.
+3. `minimax_m31_dep_block_emit` (grid: vocab chunks x B): each CTA recomputes the row's ratios, uniforms (the stock
+   lowbias32 hash), thresholds and accepted length L, and writes the emitted row's weights (the residual of row L, or
+   the target row when L = K or the residual is not usable) into [B, V]: the tensor the stock path hands the sampler.
+4. The caller's emitted-token sampler on those weights (the stock call), then `minimax_m31_dep_block_assemble`
+   writes the accepted tokens [B, K + 1] (drafts, the emitted token, -1) and counts [B] (L + 1), int32.
+
+Contract (shapes, dtypes and layouts only, so a CUDA-graph capture and its replays decide alike): contiguous 16-byte
+aligned FP32 target probs [B, K + 1, V] with V % 4 == 0 and 1 <= K <= 16, FP32 draft rows with a unit last stride
+(the per-slot store [slots, >= K, >= V] with int64 slot ids, or [B, K, V]), contiguous int32 drafted tokens [B, K],
+contiguous int64 seeds and offsets [B]. Anything else declines and the stock verification runs.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, Optional, Tuple
+
+import torch
+
+#: The largest draft length and the vocabulary entries per CTA of the kernels (csrc/specBlockVerify.h).
+MAX_DRAFTS = 16
+CHUNK = 8192
+
+
+class _Ops:
+    """The ModelCore's block verification ops, fixed at load."""
+
+    residual = None
+    emit = None
+    assemble = None
+
+
+def bind(ops) -> None:
+    """Take the three ops from `ops` (a torch ops namespace)."""
+    _Ops.residual = ops.minimax_m31_dep_block_residual
+    _Ops.emit = ops.minimax_m31_dep_block_emit
+    _Ops.assemble = ops.minimax_m31_dep_block_assemble
+
+
+def _takes(
+    draft: torch.Tensor,
+    slot_ids: Optional[torch.Tensor],
+    draft_tokens: torch.Tensor,
+    target_probs: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+) -> bool:
+    if (
+        not isinstance(target_probs, torch.Tensor)
+        or not target_probs.is_cuda
+        or target_probs.dtype != torch.float32
+        or target_probs.dim() != 3
+        or not target_probs.is_contiguous()
+        or target_probs.data_ptr() % 16 != 0
+    ):
+        return False
+    batch, rows, vocab = (int(s) for s in target_probs.shape)
+    num_drafts = rows - 1
+    device = target_probs.device
+    if not (batch >= 1 and 1 <= num_drafts <= MAX_DRAFTS and vocab >= 4 and vocab % 4 == 0):
+        return False
+    if (
+        not isinstance(draft_tokens, torch.Tensor)
+        or draft_tokens.dtype != torch.int32
+        or tuple(draft_tokens.shape) != (batch, num_drafts)
+        or not draft_tokens.is_contiguous()
+        or draft_tokens.device != device
+    ):
+        return False
+    for t in (seed, offset):
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.int64
+            or tuple(t.shape) != (batch,)
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            return False
+    if (
+        not isinstance(draft, torch.Tensor)
+        or draft.device != device
+        or draft.dtype != torch.float32
+        or draft.dim() != 3
+        or draft.stride(2) != 1
+        or int(draft.shape[1]) < num_drafts
+        or int(draft.shape[2]) < vocab
+        or draft.data_ptr() % 16 != 0
+        or draft.stride(0) % 4 != 0
+        or draft.stride(1) % 4 != 0
+    ):
+        return False
+    if slot_ids is None:
+        return int(draft.shape[0]) == batch and int(draft.shape[2]) == vocab
+    return (
+        isinstance(slot_ids, torch.Tensor)
+        and slot_ids.dtype == torch.int64
+        and slot_ids.dim() == 1
+        and slot_ids.is_contiguous()
+        and int(slot_ids.shape[0]) == batch
+        and slot_ids.device == device
+    )
+
+
+def verify(
+    draft: torch.Tensor,
+    slot_ids: Optional[torch.Tensor],
+    draft_tokens: torch.Tensor,
+    target_probs: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+    sample_emitted: Callable[[torch.Tensor], torch.Tensor],
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The block verify override: `block_verify`'s (accepted tokens int32 [B, K + 1], counts int32 [B]) for the
+    step, or None (nothing written) outside the contract."""
+    if not _takes(draft, slot_ids, draft_tokens, target_probs, seed, offset):
+        return None
+    batch, rows, vocab = (int(s) for s in target_probs.shape)
+    num_drafts = rows - 1
+    device = target_probs.device
+    chunks = (vocab + CHUNK - 1) // CHUNK
+    residual = torch.empty((num_drafts - 1, batch, vocab), dtype=torch.float32, device=device)
+    flags = torch.empty((batch, num_drafts, chunks), dtype=torch.uint8, device=device)
+    _Ops.residual(target_probs, draft, slot_ids, draft_tokens, residual, flags)
+    # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position.
+    mass = torch.empty((num_drafts - 1, batch), dtype=torch.float32, device=device)
+    for j in range(num_drafts - 1):
+        torch.sum(residual[j], -1, out=mass[j])
+    weights = torch.empty((batch, vocab), dtype=torch.float32, device=device)
+    accepted_len = torch.empty((batch,), dtype=torch.int32, device=device)
+    _Ops.emit(
+        target_probs,
+        draft,
+        slot_ids,
+        draft_tokens,
+        mass,
+        flags,
+        seed,
+        offset,
+        weights,
+        accepted_len,
+    )
+    emitted = sample_emitted(weights).reshape(batch).contiguous()
+    out_tokens = torch.empty((batch, num_drafts + 1), dtype=torch.int32, device=device)
+    out_counts = torch.empty((batch,), dtype=torch.int32, device=device)
+    _Ops.assemble(draft_tokens, accepted_len, emitted, vocab, out_tokens, out_counts)
+    return out_tokens, out_counts

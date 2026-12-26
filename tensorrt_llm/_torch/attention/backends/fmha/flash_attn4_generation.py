@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "flash_attn4_generation"
 
@@ -369,7 +370,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
         records the derivation), and the later layers reuse it.
         """
         metadata = params.meta
-        manager = metadata.kv_cache_manager
+        manager: KVCacheManagerV2 = metadata.kv_cache_manager
         pool_index = int(
             manager.layer_to_pool_mapping_dict[manager.layer_offsets[self.attn.layer_idx]]
         )
@@ -419,7 +420,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
     def _check_page_table(self, params: FmhaParams, table: torch.Tensor) -> None:
         """Compare with the host table read the way the n-sample library reads it."""
         metadata = params.meta
-        manager = metadata.kv_cache_manager
+        manager: KVCacheManagerV2 = metadata.kv_cache_manager
         pool_index, scale, divisor = page_layout(metadata, self.attn.layer_idx)
         request_ids = metadata.request_ids
         beam_stride = int(manager.max_beam_width)

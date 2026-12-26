@@ -502,6 +502,16 @@ class SampleStateSpec(SampleState):
     draft_lens: Optional[list[int]] = None
 
 
+@dataclass(frozen=True)
+class OneModelSamplingCapabilities:
+    """Report the sampling features that the active speculative deployment accepts."""
+
+    min_p: bool
+    logit_edits: bool
+    penalties: bool
+    raw_logprobs: bool
+
+
 class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     """
     Sampler for all one-model speculative decoding modes.
@@ -892,6 +902,16 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         The check is called for each admitted request, so it should return a stored answer and hold no
         reference to the model."""
         self._model_logprobs_check = check
+
+    def sampling_capabilities(self) -> OneModelSamplingCapabilities:
+        """Use the same deployment checks as request validation."""
+        return OneModelSamplingCapabilities(
+            min_p=self._fused_sampling,
+            logit_edits=self._logit_edits_unsupported is None,
+            penalties=self._enable_penalty and self._penalty_unsupported_reason is None,
+            raw_logprobs=self._target_logprobs_unsupported is None
+            and self._model_logprobs_reason() is None,
+        )
 
     def _model_logprobs_reason(self) -> Optional[str]:
         return None if self._model_logprobs_check is None else self._model_logprobs_check()
@@ -1368,3 +1388,51 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             runtime_draft_len=runtime_draft_len,
             draft_lens=draft_lens,
         )
+
+    def multistep_samples(
+        self,
+        first: SampleStateSpec,
+        rows: torch.Tensor,
+        final_outputs: dict[str, torch.Tensor],
+        accepted_total: torch.Tensor,
+    ) -> list[SampleStateSpec]:
+        """Snapshot each follow-up and stage the complete group for the next forward."""
+        from ..pyexecutor.multistep_decode_graph import DecodeGraphOutputs
+
+        assert self.spec_step_fold is None
+        width = first.runtime_draft_len + 1
+        host_rows = self._copy_to_host(rows)
+        # Correct stale host offsets on the next forward without changing any
+        # of the per-step host snapshots used for KV and token commit.
+        counts = self.store.new_tokens_lens
+        final_count = final_outputs["new_tokens_lens"]
+        outputs = {**final_outputs, "new_tokens_lens": accepted_total.view_as(final_count)}
+        if self._store_copies_done is not None:
+            # Preserve the ordinary first step's host snapshot before replacing the stores.
+            current_cuda_stream().wait_event(self._store_copies_done)
+        # Multi-step admission requires both the sequence slot and batch index to be zero.
+        self._scatter_to_stores(outputs, 0, [0])
+        event = self._record_sampler_event()
+        device = SampleStateTensorsSpec(
+            new_tokens=self.store.next_new_tokens,
+            new_tokens_lens=counts,
+            next_draft_tokens=self.store.next_draft_tokens,
+        )
+        return [
+            SampleStateSpec(
+                requests=first.requests,
+                device=device,
+                host=SampleStateTensorsSpec(
+                    new_tokens=tokens,
+                    new_tokens_lens=counts_row,
+                    next_draft_tokens=drafts,
+                    nonfinite_request_flags=flags if self.fail_nonfinite_logits else None,
+                ),
+                sampler_event=event,
+                runtime_draft_len=first.runtime_draft_len,
+                draft_lens=[first.runtime_draft_len],
+            )
+            for tokens, counts_row, drafts, flags in (
+                DecodeGraphOutputs.unpack(row, width) for row in host_rows.unbind()
+            )
+        ]

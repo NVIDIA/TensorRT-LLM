@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 """Scaffolding utilities.
 
 :func:`system_prompt` wraps a system-prompt template with a stable
@@ -33,6 +33,7 @@ class _TaggedSystemPrompt(str):
     """
 
     __slots__ = ("system_prompt_id",)
+    system_prompt_id: str
 
     def __new__(cls, content: str, system_prompt_id: str) -> "_TaggedSystemPrompt":
         instance = super().__new__(cls, content)

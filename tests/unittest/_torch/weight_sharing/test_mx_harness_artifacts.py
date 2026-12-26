@@ -481,6 +481,89 @@ def test_receiver_transfer_must_stay_within_its_manifest(
             assert_transfer_within_manifests(_case(), receiver_log, manifests)
 
 
+class _TiedLmHeadModule(nn.Module):
+    """Minimal model matching the `model.embed_tokens.weight` / `lm_head.weight` FQN contract."""
+
+    def __init__(self, *, mode: str) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(4, 4, dtype=torch.bfloat16)
+        self.lm_head = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        if mode == "tied":
+            self.lm_head.weight = self.model.embed_tokens.weight
+        elif mode == "untied":
+            pass
+        elif mode == "disjoint-offset":
+            backing = torch.zeros(32, dtype=torch.bfloat16)
+            self.model.embed_tokens.weight = nn.Parameter(backing[:16].view(4, 4))
+            self.lm_head.weight = nn.Parameter(backing[16:].view(4, 4))
+        elif mode == "transposed-view":
+            backing = torch.zeros(16, dtype=torch.bfloat16)
+            self.model.embed_tokens.weight = nn.Parameter(backing.view(4, 4))
+            self.lm_head.weight = nn.Parameter(backing.view(4, 4).t())
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
+
+@pytest.mark.parametrize(
+    "model_env, rank_modes, should_pass",
+    [
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("tied", "tied"), True, id="tied-row-all-ranks-tied"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("untied", "untied"), False, id="tied-row-untied-input"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("tied", "untied"), False, id="tied-row-rank1-untied"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL",
+            ("disjoint-offset", "disjoint-offset"),
+            False,
+            id="tied-row-disjoint-offset",
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL",
+            ("transposed-view", "transposed-view"),
+            False,
+            id="tied-row-transposed-view",
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_MODEL", ("untied", "untied"), True, id="untied-row-untied-input"
+        ),
+    ],
+)
+def test_tied_row_requires_aliased_lm_head_and_embedding(
+    tmp_path: Path, model_env: str, rank_modes: tuple[str, str], should_pass: bool
+) -> None:
+    case = MxE2ECase(
+        model_env=model_env,
+        default_model_subdir="tiny",
+        repository_cache_prefix="models--trtllm-mx-unit--tp2",
+        tp_size=len(rank_modes),
+    )
+    manifests = {
+        ("transfer", "receiver", rank): build_weight_manifest(_TiedLmHeadModule(mode=mode))
+        for rank, mode in enumerate(rank_modes)
+    }
+    receiver_log = tmp_path / "receiver.log"
+    receiver_log.write_text(
+        "".join(
+            f"[Worker {rank}] INFO: [TIMING] RDMA transfer complete: "
+            f"{mx_transfer_upper_bound(manifests[('transfer', 'receiver', rank)])[0]} "
+            "tensors, 0.00 GB, 1.0s\n"
+            for rank in range(len(rank_modes))
+        )
+    )
+
+    if should_pass:
+        assert_transfer_within_manifests(case, receiver_log, manifests)
+    else:
+        with pytest.raises(pytest.fail.Exception, match="tied LM head"):
+            assert_transfer_within_manifests(case, receiver_log, manifests)
+
+
 def _image_probe_case() -> MxE2ECase:
     """Return a unit-test row that requests the image probe."""
     return MxE2ECase(

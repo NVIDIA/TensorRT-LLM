@@ -14,13 +14,12 @@
 # limitations under the License.
 """Serving extension for Qwen4 checkpoints rendered by ``Qwen4Tokenizer``."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from tensorrt_llm.inputs.qwen4_thinking import (
     is_qwen4_tokenizer,
     normalize_qwen4_chat_template_kwargs,
     normalize_qwen4_reasoning_effort,
-    resolve_qwen4_thinking_enabled,
 )
 from tensorrt_llm.serve.extensions.qwen3_8 import apply_qwen38_chat_extensions
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
@@ -58,31 +57,11 @@ def qwen4_chat_template_kwargs(request: ChatCompletionRequest) -> dict[str, Any]
 
 @register_serving_extension(
     model_types=("qwen4_exp", "qwen4_moe"),
-    reasoning_parsers=("qwen4",),
 )
 class Qwen4ServingExtension(ServingExtension):
     """Map OpenAI ``reasoning_effort`` and thinking kwargs for ``Qwen4Tokenizer``."""
 
     omit_chat_eos = True
-
-    def structured_output_format(
-        self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
-        """Place structured output after the prefilled ``<think>`` block when thinking is on."""
-        if not resolve_qwen4_thinking_enabled(chat_template_kwargs):
-            return None
-        return {
-            "type": "sequence",
-            "elements": [
-                {
-                    "type": "tag",
-                    "begin": "",
-                    "content": {"type": "any_text"},
-                    "end": "</think>",
-                },
-                content,
-            ],
-        }
 
     def apply_chat_extensions_with_resources(
         self, request: ChatCompletionRequest, res: Any

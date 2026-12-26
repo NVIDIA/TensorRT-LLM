@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
 from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
                     Tuple, Union)
 
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.responses_utils import ResponsesStreamingProcessor
 from tensorrt_llm.serve.responses_utils import \
@@ -35,9 +38,6 @@ from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_response_from_ctx)
 from ..llmapi.engine_client.result import (CompletionOutput, Logprob,
                                            TokenLogprobs)
-from ..llmapi.reasoning_parser import (BaseReasoningParser,
-                                       ReasoningParserFactory,
-                                       ReasoningParserResult)
 from ..llmapi.tokenizer import TransformersTokenizer
 # yapf: disable
 from .chat_utils import make_tool_call_id
@@ -62,10 +62,10 @@ from .openai_protocol import (ChatCompletionLogProbs,
                               ResponsesRequest, ResponsesResponse,
                               SpeculativeDecodingStats, StreamOptions, ToolCall,
                               UsageInfo, to_disaggregated_params)
-from .tool_parser.base_tool_parser import (BaseToolParser,
-                                           warn_if_tool_call_unparsed)
-from .tool_parser.core_types import StreamingParseResult, ToolCallItem
-from .tool_parser.tool_parser_factory import ToolParserFactory
+from .parsers.tool.base_tool_parser import (BaseToolParser,
+                                            warn_if_tool_call_unparsed)
+from .parsers.tool.core_types import StreamingParseResult, ToolCallItem
+from .parsers.tool.tool_parser_factory import ToolParserFactory
 
 # yapf: enable
 

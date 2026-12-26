@@ -446,6 +446,97 @@ void HostMem::destroy()
     mVmSize = 0;
 }
 
+size_t HostMem::safeShrinkSize(size_t minSize)
+{
+    joinFill();
+    if (mUsable.load(std::memory_order_acquire) == kFillFailed)
+    {
+        std::rethrow_exception(mFillFailure);
+    }
+    size_t const gran = mBacking.commitGranularity();
+    size_t const regUnit = mBacking.registerUnit();
+    size_t candidate = std::min(mSize, roundUp(minSize, gran));
+    while (candidate < mSize)
+    {
+        size_t const targetRegEnd = candidate / regUnit * regUnit;
+        size_t const boundary = mBacking.nextRegistrationBoundary(targetRegEnd);
+        if (boundary <= targetRegEnd)
+        {
+            return candidate;
+        }
+        size_t const nextCandidate = std::min(mSize, roundUp(boundary, gran));
+        if (nextCandidate <= candidate)
+        {
+            return mSize;
+        }
+        candidate = nextCandidate;
+    }
+    return mSize;
+}
+
+void HostMem::shrinkLive(size_t newSize)
+{
+    TLLM_CHECK_WITH_INFO(mVmSize != 0, "HostMem::shrinkLive called on a destroyed or empty allocation");
+    joinFill();
+    if (mUsable.load(std::memory_order_acquire) == kFillFailed)
+    {
+        std::rethrow_exception(mFillFailure);
+    }
+    if (newSize >= mSize)
+    {
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(newSize % mBacking.commitGranularity() == 0,
+        "HostMem size %zu is not a multiple of the commit granularity %zu", newSize, mBacking.commitGranularity());
+    mSize = newSize;
+    mUsable.store(newSize, std::memory_order_release);
+    mBacking.shrinkToDirectly(newSize);
+}
+
+void HostMem::tryGrowSync(size_t newSize)
+{
+    TLLM_CHECK_WITH_INFO(mVmSize != 0, "HostMem::tryGrowSync called on a destroyed or empty allocation");
+    joinFill();
+    if (mUsable.load(std::memory_order_acquire) == kFillFailed)
+    {
+        std::rethrow_exception(mFillFailure);
+    }
+    if (newSize <= mSize)
+    {
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(newSize % mBacking.commitGranularity() == 0,
+        "HostMem size %zu is not a multiple of the commit granularity %zu", newSize, mBacking.commitGranularity());
+    if (newSize > mVmSize)
+    {
+        throw OutOfPagesError("HostMem::tryGrowSync: resize to " + std::to_string(newSize)
+            + " exceeds the reserved maximum of " + std::to_string(mVmSize) + "; raise the tier's maxQuota");
+    }
+
+    size_t const oldSize = mSize;
+    try
+    {
+        mBacking.setTargetSize(newSize);
+        while (mBacking.committedSize() != mBacking.targetSize())
+        {
+            mBacking.resizeStep(/*populated=*/false);
+        }
+        TLLM_CHECK_WITH_INFO(mBacking.targetSize() - mBacking.registeredSize() < mBacking.registerUnit(),
+            "HostMem: %zu of %zu bytes unregistered at the target, which is a whole register unit of %zu or more",
+            mBacking.targetSize() - mBacking.registeredSize(), mBacking.targetSize(), mBacking.registerUnit());
+    }
+    catch (...)
+    {
+        // Roll back only the speculative tail so the existing prefix stays committed, registered,
+        // and usable without setting kFillFailed.
+        mBacking.abortGrowTo(oldSize);
+        throw;
+    }
+    mSize = newSize;
+    mUsable.store(newSize, std::memory_order_release);
+    mUsable.notify_all();
+}
+
 void HostMem::resize(size_t newSize)
 {
     TLLM_CHECK_WITH_INFO(mVmSize != 0, "HostMem::resize called on a destroyed or empty allocation");

@@ -4,6 +4,7 @@
 hostname: localhost
 model: DeepSeek-V3-Lite/fp8
 backend: pytorch
+enable_autotuner: false
 cuda_graph_config: null
 free_gpu_memory_fraction: 0.2
 max_batch_size: 1

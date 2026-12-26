@@ -22,7 +22,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 from typing import Mapping as TMapping
 
 import torch
@@ -30,7 +30,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import PretrainedConfig
 
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -41,9 +41,9 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
-from ..attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from ..attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from ..attention.backends.fmha.registry import get_enabled_fmha_lib_classes
+from ..attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from ..attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -89,6 +89,9 @@ from .modeling_utils import (
     layerwise_moe_quant_config,
     register_auto_model,
 )
+
+if TYPE_CHECKING:
+    from ..attention.backends.sparse.minimax_m3 import MiniMaxM3KVCacheManagerV2
 
 # Legacy dense fallback: cuDNN cannot consume this SDPA layout.
 _DENSE_SDPA_BACKENDS = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
@@ -1353,20 +1356,17 @@ class MiniMaxM3Attention(Attention):
         if self.main_kv_is_fp8 or self.main_kv_is_nvfp4:
             return
         enabled_libs = get_enabled_fmha_lib_classes()
-        if FlashInferTrtllmGenFmha not in enabled_libs:
+        if TrtllmGenFmha not in enabled_libs:
             return
         first_native = next(
             (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
         )
-        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
-            # A fallback-first policy cannot serve P128 cached prefill safely.
+        if first_native is not None and first_native < enabled_libs.index(TrtllmGenFmha):
+            # Only trtllm_gen among the native libraries serves P128 cached prefill.
             return
-        if not FlashInferTrtllmGenFmha.is_environment_available():
-            return
-        if get_sm_version() == 107:
-            # SM107 admits the library only for the KV manager's extra page sizes
-            # (the Eagle3 draft layers at 128-token pages). Dense layers keep SDPA
-            # there, as before SM107 was admitted.
+        if not is_blackwell_datacenter():
+            # SM107 runs only the Eagle3 draft layers (128-token pages) on trtllm-gen;
+            # the dense layers keep SDPA there.
             return
         # Q/K norm and partial RoPE run in the model before backend dispatch.
         native_attn = TrtllmAttention(
@@ -1379,7 +1379,7 @@ class MiniMaxM3Attention(Attention):
             pos_embd_params=None,
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
         )
-        if not FlashInferTrtllmGenFmha.is_available(native_attn):
+        if not TrtllmGenFmha.is_available(native_attn):
             return
         self.attn = native_attn
         self.support_fused_qkv = self.attn.support_fused_qkv()
@@ -1638,7 +1638,7 @@ class MiniMaxM3Attention(Attention):
             or position_ids is None
         ):
             return None
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: "MiniMaxM3KVCacheManagerV2 | None" = attn_metadata.kv_cache_manager
         offload = (
             offload_state is not None
             and kv_cache_manager is not None
@@ -2308,6 +2308,7 @@ class MiniMaxM3Attention(Attention):
         BF16 retains its live tensor with idx_k_prewritten=True. forward()
         receives k=v=None so neither FMHA phase writes them again.
         """
+        attn: MiniMaxM3MsaSparseAttention = self.attn
         assert (k is None) == (v is None)
         kv_scale_orig_quant = (
             getattr(self.qkv_proj, "inv_kv_scales", None) if self.main_kv_is_nvfp4 else None
@@ -2322,10 +2323,10 @@ class MiniMaxM3Attention(Attention):
             # Unfused PCG supplies live FP8 index-K; eager FP8 producers may
             # already have inserted it and supply None instead.
             if k is not None:
-                self.attn.write_layer_caches(
+                attn.write_layer_caches(
                     k, v, idx_k, attn_metadata, kv_scale_orig_quant=kv_scale_orig_quant
                 )
-                if self.attn.indexer_kv_dtype == "fp8":
+                if attn.indexer_kv_dtype == "fp8":
                     # The FP8 indexer accepts only an already-populated cache.
                     idx_k = None
             else:
@@ -2334,9 +2335,7 @@ class MiniMaxM3Attention(Attention):
             # Publish the selected blocks so the FMHA runs the sparse path.
             # idx_k_prewritten: index-K is already in the cache (written here
             # or by an FP8 producer), so run_indexer must not write it.
-            kv_block_indexes = self.attn.run_indexer(
-                idx_q, idx_k, attn_metadata, idx_k_prewritten=True
-            )
+            kv_block_indexes = attn.run_indexer(idx_q, idx_k, attn_metadata, idx_k_prewritten=True)
             forward_args = AttentionForwardArgs(
                 output=output,
                 sparse_backend_args=SparseBackendForwardArgs(topk_indices=kv_block_indexes),
@@ -2344,14 +2343,14 @@ class MiniMaxM3Attention(Attention):
         else:
             assert idx_q is None and idx_k is None
             if k is not None:
-                self.attn.write_layer_caches(
+                attn.write_layer_caches(
                     k, v, None, attn_metadata, kv_scale_orig_quant=kv_scale_orig_quant
                 )
             # No top-k selection means the FMHA attends the full page table.
             forward_args = AttentionForwardArgs(output=output)
         forward_args.kv_scale_orig_quant = kv_scale_orig_quant
         forward_args.kv_scale_quant_orig = kv_scale_quant_orig
-        self.attn.forward(q, None, None, attn_metadata, forward_args=forward_args)
+        attn.forward(q, None, None, attn_metadata, forward_args=forward_args)
         return output
 
     def _sparse_projection_norm_rope(

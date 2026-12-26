@@ -204,11 +204,11 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     _active_hooks = _ActiveHooks()
     hooks.active = _active_hooks
 
-    def _save_active() -> None:
+    def _save_active(*, only_if_dirty: bool = False) -> None:
         if _stop_event.is_set():
             return
         try:
-            _tracker.save()
+            _tracker.save(only_if_dirty=only_if_dirty)
         except Exception as e:
             safe_print(f"[cbts] periodic save failed in pid {os.getpid()}: {e!r}")
 
@@ -454,7 +454,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # pool workers in particular lose their atexit save when the pool is torn down at test end.
     def _periodic_save() -> None:
         while not _stop_event.wait(_PERIODIC_SAVE_SECONDS):
-            _save_active()
+            _save_active(only_if_dirty=True)
 
     threading.Thread(
         target=_periodic_save,

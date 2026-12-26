@@ -104,11 +104,18 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
   string(JSON DEP_GIT_SUBMODULES         ERROR_VARIABLE _git_submodules_error GET "${DEP_OBJECT}" "git_submodules")
   string(JSON DEP_GIT_SUBMODULES_RECURSE ERROR_VARIABLE _err GET "${DEP_OBJECT}" "git_submodules_recurse")
   string(JSON DEP_USE_URL                ERROR_VARIABLE _err GET "${DEP_OBJECT}" "use_url")
+  string(JSON DEP_URL_HASH               ERROR_VARIABLE _err GET "${DEP_OBJECT}" "url_hash")
   string(JSON DEP_PATCH_FILE            ERROR_VARIABLE _err GET "${DEP_OBJECT}" "patch_file")
   # cmake-format: on
 
   if(DEP_NAME STREQUAL "cutlass")
     set(TRTLLM_CUTLASS_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "abseil-cpp")
+    set(TRTLLM_ABSEIL_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "protobuf")
+    set(TRTLLM_PROTOBUF_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "grpc")
+    set(TRTLLM_GRPC_TAG "${DEP_GIT_TAG}")
   elseif(DEP_NAME STREQUAL "msa")
     # MSA JIT-compiles against the CUTLASS headers staged by TRT-LLM. Force
     # revalidation when TRT-LLM changes its CUTLASS pin.
@@ -138,7 +145,16 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
   # Handle URL vs GIT_REPOSITORY based on use_url flag
   if(DEP_USE_URL)
     list(APPEND FETCH_ARGS URL "${DEP_GIT_REPO}/archive/${DEP_GIT_TAG}.tar.gz")
+    if(DEP_URL_HASH AND NOT DEP_URL_HASH STREQUAL "")
+      list(APPEND FETCH_ARGS URL_HASH "${DEP_URL_HASH}")
+    endif()
   else()
+    if(DEP_URL_HASH AND NOT DEP_URL_HASH STREQUAL "")
+      message(
+        FATAL_ERROR
+          "Dependency '${DEP_NAME}' sets url_hash without use_url: true in fetch_content.json."
+      )
+    endif()
     list(APPEND FETCH_ARGS GIT_REPOSITORY "${DEP_GIT_REPO}" GIT_TAG
          "${DEP_GIT_TAG}")
     if(DEP_GIT_SHALLOW)
@@ -233,3 +249,21 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
     set_property(GLOBAL PROPERTY DEEP_EP_COMMIT "${DEP_GIT_TAG}")
   endif()
 endforeach()
+
+# gRPC links TRT-LLM's abseil-cpp and protobuf targets instead of its
+# submodules. Force revalidation when any of these pinned tags changes.
+set(GRPC_VALIDATED_TAG "v1.84.5")
+set(GRPC_VALIDATED_ABSEIL_TAG "20250512.1")
+set(GRPC_VALIDATED_PROTOBUF_TAG "v33.6")
+if(NOT TRTLLM_GRPC_TAG STREQUAL GRPC_VALIDATED_TAG
+   OR NOT TRTLLM_ABSEIL_TAG STREQUAL GRPC_VALIDATED_ABSEIL_TAG
+   OR NOT TRTLLM_PROTOBUF_TAG STREQUAL GRPC_VALIDATED_PROTOBUF_TAG)
+  message(
+    FATAL_ERROR
+      "gRPC ${GRPC_VALIDATED_TAG} was validated with abseil-cpp "
+      "${GRPC_VALIDATED_ABSEIL_TAG} and protobuf ${GRPC_VALIDATED_PROTOBUF_TAG}, "
+      "but fetch_content.json selects grpc=${TRTLLM_GRPC_TAG}, "
+      "abseil-cpp=${TRTLLM_ABSEIL_TAG}, protobuf=${TRTLLM_PROTOBUF_TAG}. "
+      "Revalidate gRPC compatibility and update GRPC_VALIDATED_*_TAG in "
+      "3rdparty/CMakeLists.txt.")
+endif()

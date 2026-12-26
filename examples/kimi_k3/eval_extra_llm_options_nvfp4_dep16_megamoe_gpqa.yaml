@@ -45,7 +45,6 @@ moe_config:
   # capacity (divided again by ep_size under attention-DP), not the per-call
   # chunking bound it is for CUTLASS. Carrying 131072 over would over-provision
   # the generation buffer ~32x and eat the KV cache.
-  use_low_precision_moe_combine: true
 kv_cache_config:
   enable_block_reuse: false
   free_gpu_memory_fraction: 0.35

@@ -198,15 +198,15 @@ class CuteDslMlaFmha(PhasedFmha):
         never need a host read: not on the first call and not under CUDA graph
         capture.
         """
-        softmax_scale = fwd.mla_bmm1_scale
-        output_scale = fwd.mla_bmm2_scale
+        softmax_scale = fwd.bmm1_scale
+        output_scale = fwd.bmm2_scale
         if softmax_scale is None or output_scale is None:
             raise RuntimeError(
-                "CuTe DSL FP8 MLA decode requires mla_bmm1_scale and mla_bmm2_scale device tensors."
+                "CuTe DSL FP8 MLA decode requires bmm1_scale and bmm2_scale device tensors."
             )
         for name, scale in (
-            ("mla_bmm1_scale", softmax_scale),
-            ("mla_bmm2_scale", output_scale),
+            ("bmm1_scale", softmax_scale),
+            ("bmm2_scale", output_scale),
         ):
             if scale.dtype != torch.float32 or scale.numel() < 1:
                 raise RuntimeError(f"{name} must contain at least one float32 value.")
@@ -273,11 +273,12 @@ class CuteDslMlaFmha(PhasedFmha):
         """Whether this layer's 128-token KV pages lack a later generation provider.
 
         Only ``FP4_MLA_TOKENS_PER_BLOCK`` can count as exclusive; every other
-        page size keeps the default routing. The fallback thop op has
-        TRTLLM-Gen MLA generation kernels for 32-token pages only. FlashInfer
-        TRTLLM-Gen reads 128-token pages only when the KV cache manager lists
-        them in ``trtllm_gen_extra_tokens_per_block``. Earlier providers have
-        already declined the request when default selection reaches this one.
+        page size keeps the default routing. The trtllm_gen library ships
+        TRTLLM-Gen MLA generation cubins for 32-token pages only; the kernels it
+        generates with NVRTC for other page sizes count only where the KV cache
+        manager lists the page size in ``trtllm_gen_extra_tokens_per_block``.
+        Earlier providers have already declined the request when default
+        selection reaches this one.
         """
         from ..fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 

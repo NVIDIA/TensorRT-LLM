@@ -38,7 +38,7 @@ from .spec_tree_manager import SpecTreeManager
 from .vocab_parallel import is_vocab_sharded_lm_head
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import EagleDecodingConfig
+    from ...llmapi.llm_args import EagleDecodingConfig, MTPDecodingConfig
 
 
 def _reset_mtp_index_share(attn_metadata: MTPIndexShareMetadata) -> None:
@@ -472,7 +472,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     _promotion_done: Optional[torch.cuda.Event] = None
 
     def __init__(self,
-                 spec_config: "EagleDecodingConfig",
+                 spec_config: "EagleDecodingConfig | MTPDecodingConfig",
                  mapping: Optional[Mapping] = None,
                  model_config: Optional[ModelConfig] = None,
                  use_separate_draft_kv_cache: bool = False,
@@ -498,8 +498,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         # SA enhancer (common to both modes)
         self.sa_enhancer: Optional[SADraftEnhancer] = None
-        if getattr(spec_config, 'sa_config', None) is not None:
-            self.sa_enhancer = SADraftEnhancer(spec_config.sa_config.threshold)
+        sa_config = getattr(spec_config, 'sa_config', None)
+        if sa_config is not None:
+            self.sa_enhancer = SADraftEnhancer(sa_config.threshold)
         self.use_dynamic_tree = getattr(spec_config, 'use_dynamic_tree', False)
         self._uses_external_shared_target_kv = (
             spec_config._use_shared_kv_cache)
@@ -658,6 +659,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                       draft_model,
                       resource_manager=None):
 
+        # The metadata outlives the pass, so this pass's step-0
+        # prompt-embedding rows come off it before any return. SpecMetadata
+        # defaults them to None; duck-typed metadata may not define them.
+        prompt_embeds_rows = getattr(spec_metadata, "prompt_embeds_draft_rows",
+                                     None)
+        if prompt_embeds_rows is not None:
+            spec_metadata.prompt_embeds_draft_rows = None
+
         runtime_draft_len = spec_metadata.runtime_draft_len
         # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
@@ -741,6 +750,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata=attn_metadata,
                     spec_metadata=spec_metadata,
                     draft_model=draft_model)
+                # Only a drafter with takes_prompt_embeds_rows gets any; the
+                # draft loop drops them after step 0.
+                if prompt_embeds_rows is not None:
+                    inputs["prompt_embeds_rows"] = prompt_embeds_rows
 
                 # Predict draft tokens. ``original_all_rank_num_tokens`` is saved here
                 # so the post-loop restore (below) can put attn_metadata back into a
@@ -1032,6 +1045,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         draft_model, inputs, spec_metadata, i)
                 finally:
                     inputs.pop("kept_rows", None)
+                    inputs.pop("prompt_embeds_rows", None)
                 compact = kept_rows is not None and kept_rows.compact
 
                 # Compute gather_ids: on the first draft step each generation
@@ -1432,13 +1446,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     @torch.compile(options={"max-autotune": True})
     def _topk_kernel(self, gen_logprobs, num_gens, mtp_num_modules,
                      spec_metadata):
-        topk_value, topk_indices = torch.topk(gen_logprobs,
-                                              k=self.spec_config.relaxed_topk,
-                                              dim=-1)
-        topk_indices = topk_indices.reshape(num_gens, mtp_num_modules + 1,
-                                            self.spec_config.relaxed_topk)
-        topk_value = topk_value.reshape(num_gens, mtp_num_modules + 1,
-                                        self.spec_config.relaxed_topk)
+        mtp_config: "MTPDecodingConfig" = self.spec_config
+        topk = mtp_config.relaxed_topk
+        topk_value, topk_indices = torch.topk(gen_logprobs, k=topk, dim=-1)
+        topk_indices = topk_indices.reshape(num_gens, mtp_num_modules + 1, topk)
+        topk_value = topk_value.reshape(num_gens, mtp_num_modules + 1, topk)
         draft_tokens = spec_metadata.draft_tokens.reshape(
             num_gens, mtp_num_modules)
         return topk_value, topk_indices, draft_tokens
@@ -1469,6 +1481,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         if getattr(self.spec_config, 'use_relaxed_acceptance_for_thinking',
                    False):
+            mtp_config: "MTPDecodingConfig" = self.spec_config
             # Relaxed acceptance — common path for Eagle3 and MTP Eagle.
             # Accepts draft tokens that fall within the top-K candidates of the
             # target distribution during the thinking phase.
@@ -1492,8 +1505,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             last_tokens_idx_for_thinking = torch.cumsum(
                 attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             ctx_input_ids = input_ids[:attn_metadata.num_ctx_tokens]
-            ctx_is_think = (ctx_input_ids ==
-                            self.spec_config.begin_thinking_phase_token).int()
+            ctx_is_think = (
+                ctx_input_ids == mtp_config.begin_thinking_phase_token).int()
             ctx_is_think_cumsum = torch.cumsum(ctx_is_think, dim=0)
             ctx_last_cumsum = ctx_is_think_cumsum[
                 last_tokens_idx_for_thinking[:num_contexts]]
@@ -1504,7 +1517,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                     dtype=torch.int,
                                     device=ctx_last_cumsum.device))
             ctx_delta = (ctx_think_tokens_num
-                         >= 1).int() * self.spec_config.relaxed_delta
+                         >= 1).int() * mtp_config.relaxed_delta
             ctx_slot_ids = spec_metadata.slot_ids[:num_contexts]
             relaxed_delta_pool.index_copy_(0, ctx_slot_ids, ctx_delta)
 
@@ -1517,9 +1530,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.slot_ids, topk_value, topk_indices, draft_tokens,
                 relaxed_delta_pool, num_accepted_tokens, accepted_tokens,
                 runtime_draft_len, batch_size, num_contexts,
-                self.spec_config.relaxed_topk, self.spec_config.relaxed_delta,
-                self.spec_config.begin_thinking_phase_token,
-                self.spec_config.end_thinking_phase_token)
+                mtp_config.relaxed_topk, mtp_config.relaxed_delta,
+                mtp_config.begin_thinking_phase_token,
+                mtp_config.end_thinking_phase_token)
 
             num_accepted_tokens = self._apply_force_accepted_tokens(
                 num_accepted_tokens,

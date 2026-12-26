@@ -62,6 +62,7 @@ def generate_sliding_window_mask(batch_size: int, target_length: int,
 
 
 class VanillaAttentionMetadata(AttentionMetadata):
+    max_seq_len: int | None
 
     def __post_init__(self) -> None:
         super().__post_init__()

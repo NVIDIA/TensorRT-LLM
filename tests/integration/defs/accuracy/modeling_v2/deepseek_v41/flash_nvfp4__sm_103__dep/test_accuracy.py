@@ -24,12 +24,11 @@ from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig, MoeWarmupPlaceme
 
 from .._common import _AttentionDpGenerationGate, skip_not_sm103
 
-# The deployed dep8 generation engine's MoE: MegaMoE (FP8 shared expert fused in, low-precision combine) over 384
+# The deployed dep8 generation engine's MoE: MegaMoE (FP8 shared expert fused in, BF16 combine) over 384
 # slots under static EPLB, re-placed by the engine's warmup placement. The placement re-plans every 150 steps from
 # 4096 routed rows on, so a GSM8K run moves experts several times and the gate also covers the moved layouts.
 _DEP8_MEGAMOE = MoeConfig(
     backend="MEGAMOE_CUTEDSL",
-    use_low_precision_moe_combine=True,
     megamoe_fuse_shared_expert=True,
     load_balancer=MoeLoadBalancerConfig(
         num_slots=384,

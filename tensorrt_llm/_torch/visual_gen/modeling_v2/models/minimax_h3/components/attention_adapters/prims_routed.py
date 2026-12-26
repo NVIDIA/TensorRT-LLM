@@ -149,7 +149,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         num_heads: int,
         head_dim: int,
         runtime: H3AttentionRuntime | None = None,
-        attention_metadata_state: dict | None = None,
         recipe: BaseQuantAttentionConfig | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
@@ -162,7 +161,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             runtime: Shared ``H3AttentionRuntime`` holding block-sparse plans.
-            attention_metadata_state: Optional compatibility metadata dict (unused).
             recipe: Optional per-tensor FP8 or Sage quantization configuration.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
@@ -173,7 +171,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_heads=num_heads,
             head_dim=head_dim,
             runtime=runtime,
-            attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )

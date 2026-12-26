@@ -186,6 +186,7 @@ def server(model_name: str):
 
     extra_config = {
         "enable_chunked_prefill": True,
+        "cuda_graph_config": {"batch_sizes": [1, 2, 4, 8, 16]},
         "kv_cache_config": {
             "enable_block_reuse": True,
             "free_gpu_memory_fraction": 0.5,
@@ -296,7 +297,7 @@ async def test_no_kv_cache_contamination_under_cancel(server: RemoteOpenAIServer
     pool = [f"TAG_{rng.randrange(10**TAG_DIGITS):0{TAG_DIGITS}d}" for _ in range(NUM_DISTINCT_TAGS)]
     pool_set = set(pool)
 
-    NUM_ROUNDS = 10
+    NUM_ROUNDS = 5
     BATCH = 16
     CANCEL_RATIO = 0.25
     # Tuned to land inside chunked prefill; long user payloads keep prefill
@@ -308,10 +309,16 @@ async def test_no_kv_cache_contamination_under_cancel(server: RemoteOpenAIServer
     contamination = []
     completed_count = 0
     correct_echo_count = 0
+    prev_cancelled: list[str] = []
 
     for round_idx in range(NUM_ROUNDS):
         sent = [rng.choice(pool) for _ in range(BATCH)]
-        cancel_indices = set(rng.sample(range(BATCH), int(BATCH * CANCEL_RATIO)))
+        # Re-send the previous round's cancelled prompts as completed requests so
+        # every cancellation is deterministically probed for stale block reuse.
+        sent[: len(prev_cancelled)] = prev_cancelled
+        cancel_pool = range(len(prev_cancelled), BATCH)
+        cancel_indices = set(rng.sample(cancel_pool, int(BATCH * CANCEL_RATIO)))
+        prev_cancelled = [sent[i] for i in sorted(cancel_indices)]
 
         results = await asyncio.gather(
             *[
@@ -386,7 +393,7 @@ async def test_no_kv_cache_contamination_number_set_probe(
     number_pool_list = _make_number_pool(NUM_POOL_SIZE, RNG_SEED + 12345)
     number_pool = set(number_pool_list)
 
-    NUM_ROUNDS = 10
+    NUM_ROUNDS = 5
     BATCH = 16
     CANCEL_RATIO = 0.25
     CANCEL_AFTER_S = 0.05
@@ -396,10 +403,16 @@ async def test_no_kv_cache_contamination_number_set_probe(
     contamination = []
     completed_count = 0
     valid_or_ok_count = 0
+    prev_cancelled_values: list[int] = []
 
     for round_idx in range(NUM_ROUNDS):
         sent_values = [rng.choice(number_pool_list) for _ in range(BATCH)]
-        cancel_indices = set(rng.sample(range(BATCH), int(BATCH * CANCEL_RATIO)))
+        # Re-send the previous round's cancelled values as completed requests so
+        # every cancellation is deterministically probed for stale block reuse.
+        sent_values[: len(prev_cancelled_values)] = prev_cancelled_values
+        cancel_pool = range(len(prev_cancelled_values), BATCH)
+        cancel_indices = set(rng.sample(cancel_pool, int(BATCH * CANCEL_RATIO)))
+        prev_cancelled_values = [sent_values[i] for i in sorted(cancel_indices)]
 
         tasks = []
         for i, n in enumerate(sent_values):

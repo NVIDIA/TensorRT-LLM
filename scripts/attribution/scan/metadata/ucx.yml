@@ -1,5 +1,7 @@
 name: ucx
 description: Unified Communication X - an optimized communication library
 source: container
+# The scan looks for the license files in the last directory of this list.
 directory_matches:
+- /usr/local/ucx
 - /opt/hpcx/ucx

@@ -740,23 +740,23 @@ configs:
     - GET /expire APIRoute
     - GET /get_prefix APIRoute
   visual_gen:
-    kind: openai_server
+    kind: visual_gen_server
     routes:
     - GET,HEAD /openapi.json Route
     - GET,HEAD /docs Route
     - GET,HEAD /docs/oauth2-redirect Route
     - GET,HEAD /redoc Route
-    - GET /health _MsgspecRoute
-    - GET /version _MsgspecRoute
-    - GET /v1/models _MsgspecRoute
-    - GET /metrics _MsgspecRoute
-    - POST /v1/images/generations _MsgspecRoute
-    - POST /v1/images/edits _MsgspecRoute
-    - GET /v1/images/{image_id}/content _MsgspecRoute
-    - POST /v1/videos _MsgspecRoute
-    - POST /v1/videos/sync _MsgspecRoute
-    - POST /v1/videos/generations _MsgspecRoute
-    - GET /v1/videos _MsgspecRoute
-    - GET /v1/videos/{video_id} _MsgspecRoute
-    - GET /v1/videos/{video_id}/content _MsgspecRoute
-    - DELETE /v1/videos/{video_id} _MsgspecRoute
+    - GET /health APIRoute
+    - GET /version APIRoute
+    - GET /v1/models APIRoute
+    - GET /metrics APIRoute
+    - POST /v1/images/generations APIRoute
+    - POST /v1/images/edits APIRoute
+    - GET /v1/images/{image_id}/content APIRoute
+    - POST /v1/videos APIRoute
+    - POST /v1/videos/sync APIRoute
+    - POST /v1/videos/generations APIRoute
+    - GET /v1/videos APIRoute
+    - GET /v1/videos/{video_id} APIRoute
+    - GET /v1/videos/{video_id}/content APIRoute
+    - DELETE /v1/videos/{video_id} APIRoute

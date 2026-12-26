@@ -27,8 +27,8 @@ import re
 import pytest
 from pydantic import ValidationError
 
-import tensorrt_llm.serve.anthropic_adapter as adapter
-from tensorrt_llm.serve.anthropic_adapter import (
+import tensorrt_llm.serve.api.anthropic.adapter as adapter
+from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError,
     AnthropicResponseError,
     AnthropicStreamReframer,
@@ -38,7 +38,7 @@ from tensorrt_llm.serve.anthropic_adapter import (
     map_stop_reason,
     reframe_openai_stream,
 )
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicMessagesRequest,
     AnthropicTextBlock,
     AnthropicThinkingBlock,
@@ -1781,7 +1781,7 @@ def test_every_known_block_type_selects_its_own_model():
     catch-all -- where it would be reported as unsupported even though the
     server models it. Nothing else would notice.
     """
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         _CONTENT_BLOCK_MODELS,
         AnthropicMessage,
         AnthropicUnknownBlock,
@@ -1881,7 +1881,7 @@ def test_cached_tokens_exceeding_prompt_tokens_is_logged(monkeypatch):
     tensorrt_llm.logger does not propagate to the stdlib root, so caplog sees
     nothing and the test would pass without the warning existing.
     """
-    import tensorrt_llm.serve.anthropic_adapter as adapter
+    import tensorrt_llm.serve.api.anthropic.adapter as adapter
 
     warnings = []
     monkeypatch.setattr(adapter.logger, "warning", warnings.append)

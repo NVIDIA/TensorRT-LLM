@@ -300,3 +300,49 @@ def test_fasth3_configure_checkpoint_accepts_quantized_trtllm_vsa(
     assert config.attention_metadata_state is None
     assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
     assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
+
+
+def test_fasth3_pipeline_owns_shared_attention_runtime() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=128,
+        hidden_size=256,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    fasth3_model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=AttentionConfig(
+            backend="CUTEDSL", sparse_attention_config=VideoSparseAttentionConfig()
+        ),
+        attention_metadata_state=None,
+        skip_create_weights_in_init=True,
+    )
+    fasth3_cfg = DiffusionPipelineConfig(
+        model_configs={"transformer": fasth3_model_cfg},
+        attention=fasth3_model_cfg.attention,
+        device="cpu",
+        skip_create_weights_in_init=True,
+    )
+    fasth3_pipeline = FastH3Pipeline(fasth3_cfg)
+    assert fasth3_model_cfg.attention_metadata_state is None
+    assert fasth3_pipeline.transformer is not None
+    assert fasth3_pipeline.transformer.attention_runtime is fasth3_pipeline.attention_runtime

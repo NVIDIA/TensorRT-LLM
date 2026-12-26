@@ -47,3 +47,62 @@ def craft_drafts(tokens: torch.Tensor, nreq: int, d: int) -> torch.Tensor:
         n = (b + 2) % (d + 1)
         t[b, n:] += 1
     return t.contiguous()
+
+
+def f32(x: float) -> float:
+    """``x`` rounded to FP32."""
+    return torch.tensor(x, dtype=torch.float32).item()
+
+
+def select_token_major_ref(
+    scores: torch.Tensor, row_n: torch.Tensor, rows_per_head: int, heads: int
+) -> torch.Tensor:
+    """MSA's forced-tail top-16 block select, token-major [rows_per_head, heads, 16], on the CPU. Row r is
+    (head r // R, row r % R). A row of n <= 16 columns selects 0..n-1 and pads with -1. A longer row always selects
+    column n - 1 and ranks the other n - 1: each score is quantized to 16 bits over the row's [min, max] (the FP32
+    FMA evaluated in float64 and rounded once), and a quantized tie goes to the lower column. The 16 ids are written
+    ascending."""
+    out = torch.full((rows_per_head, heads, 16), -1, dtype=torch.int32)
+    scores = scores.cpu()
+    for r, n in enumerate(row_n.tolist()):
+        dst = out[r % rows_per_head, r // rows_per_head]
+        if n <= 16:
+            dst[:n] = torch.arange(n, dtype=torch.int32)
+            continue
+        nvm = n - 1
+        v = scores[r, :nvm]
+        lo, hi = v.min().item(), v.max().item()
+        scale = f32(65534.0 / f32(hi - lo)) if hi > lo else 0.0
+        bias = f32(-lo * scale + 1.5)
+        q = (v.double() * scale + bias).float().clamp(max=65535.0).to(torch.int64)
+        ids = torch.arange(nvm, dtype=torch.int64)
+        keys = q * 65536 + (65535 - ids)
+        picked = 65535 - (torch.topk(keys, 15).values & 0xFFFF)
+        dst[:] = torch.sort(torch.cat([picked, torch.tensor([nvm])])).values.to(torch.int32)
+    return out
+
+
+def select_token_major_case(cols: int, outlier: str):
+    """Inputs of the token-major select on 4 heads of 4 rows: ``(scores, row_n, rows_per_head, heads)``.
+
+    The scores have exact ties, and scores a fraction of one quantization step apart, which tie once quantized. The
+    rows hold 1, 5, 16 and 17 columns, ``cols`` columns, and random lengths in between; each row's forced last column
+    has the row's lowest score. ``outlier`` "ranked" puts a score of 1e6 in a ranked column, and "last" puts it at
+    column ``cols - 1`` (forced on the full-width rows, past the end of the others): with the range that wide, the
+    16-bit key decides most of the ranking."""
+    rows_per_head, heads = 4, 4
+    rows = rows_per_head * heads
+    g = torch.Generator(device="cuda").manual_seed(cols)
+    scores = torch.randn(rows, cols, generator=g, device="cuda")
+    scores[:, ::7] = scores[:, :1]
+    scores[:, 3::11] = scores[:, 1:2] + 1e-7
+    scores[:, 5::11] = scores[:, 1:2]
+    row_n = torch.randint(18, cols + 1, (rows,), generator=g, device="cuda", dtype=torch.int32)
+    row_n[0], row_n[5], row_n[6], row_n[10], row_n[11], row_n[15] = 5, 16, 17, 1, cols, cols
+    for r, n in enumerate(row_n.tolist()):
+        scores[r, n - 1] = -1e4
+    if outlier == "ranked":
+        scores[:, 2] = 1e6
+    elif outlier == "last":
+        scores[:, cols - 1] = 1e6
+    return scores, row_n, rows_per_head, heads

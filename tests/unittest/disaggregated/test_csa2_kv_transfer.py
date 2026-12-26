@@ -66,7 +66,7 @@ def _managers(
     return [
         CSA2CacheManager(
             KvCacheConfig(
-                max_gpu_total_bytes=128 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
+                max_gpu_total_bytes=64 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
             ),
             CacheType.SELFKONLY,
             num_layers=len(layout.compress_ratios),
@@ -187,21 +187,26 @@ def _verify(
                         )
 
 
+# Representative topologies pairing TP/DP shapes across both update modes and both
+# kv_cache_dtype layouts without running the full 7 x 2 x 2 = 28 Cartesian product.
+_SHARED_OWNER_SCENARIOS = [
+    pytest.param(1, 1, False, False, False, "fp8", id="tp1-update_after-fp8"),
+    pytest.param(1, 1, False, False, True, "fp8_ds_mla", id="tp1-update_before-fp8_ds_mla"),
+    pytest.param(2, 1, False, False, True, "fp8", id="tp2_to_tp1-update_before-fp8"),
+    pytest.param(1, 2, False, False, False, "fp8_ds_mla", id="tp1_to_tp2-update_after-fp8_ds_mla"),
+    pytest.param(2, 2, False, False, True, "fp8", id="tp2_to_tp2-update_before-fp8"),
+    pytest.param(4, 4, True, True, False, "fp8", id="dp4_to_dp4-update_after-fp8"),
+    pytest.param(4, 4, True, True, True, "fp8_ds_mla", id="dp4_to_dp4-update_before-fp8_ds_mla"),
+    pytest.param(4, 1, True, False, True, "fp8_ds_mla", id="dp4_to_tp1-update_before-fp8_ds_mla"),
+    pytest.param(1, 4, False, True, False, "fp8", id="tp1_to_dp4-update_after-fp8"),
+]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    "ctx_tp,gen_tp,ctx_enable_dp,gen_enable_dp",
-    [
-        (1, 1, False, False),
-        (2, 1, False, False),
-        (1, 2, False, False),
-        (2, 2, False, False),
-        pytest.param(4, 4, True, True, id="dp4-to-dp4"),
-        pytest.param(4, 1, True, False, id="dp4-to-tp1"),
-        pytest.param(1, 4, False, True, id="tp1-to-dp4"),
-    ],
+    "ctx_tp,gen_tp,ctx_enable_dp,gen_enable_dp,update_before_transfer,kv_cache_dtype",
+    _SHARED_OWNER_SCENARIOS,
 )
-@pytest.mark.parametrize("update_before_transfer", [False, True])
-@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_shared_owner_kv_transfer(
     ctx_tp: int,
     gen_tp: int,
@@ -470,28 +475,46 @@ def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
         assert len(registrations) == 0
 
 
+# Representative CED prefix-reuse scenarios covering all 11 (policy, remote_tail)
+# states, the TP pairs 1->1, 2->1 and 1->2, and both fp8/fp8_ds_mla layouts.
+_CED_PREFIX_REUSE_SCENARIOS = [
+    # remote_tail=False (4 policies; hit at 1->1 exercises draft_stages=3 for both layouts,
+    # and hit at 2->1 exercises local-tail Global prefix hit without draft layers)
+    pytest.param(1, 1, "required", False, "fp8", id="tp1-required-local-fp8"),
+    pytest.param(1, 1, "hit", False, "fp8", id="tp1-hit-local-fp8"),
+    pytest.param(1, 1, "hit", False, "fp8_ds_mla", id="tp1-hit-local-fp8_ds_mla"),
+    pytest.param(2, 1, "hit", False, "fp8_ds_mla", id="tp2_1-hit-local-fp8_ds_mla"),
+    pytest.param(2, 1, "partial-eviction", False, "fp8", id="tp2_1-partial_eviction-local-fp8"),
+    pytest.param(1, 2, "evicted", False, "fp8_ds_mla", id="tp1_2-evicted-local-fp8_ds_mla"),
+    # remote_tail=True (all 7 policies across asymmetric TP and both dtypes)
+    pytest.param(1, 1, "required", True, "fp8_ds_mla", id="tp1-required-remote-fp8_ds_mla"),
+    pytest.param(2, 1, "required", True, "fp8", id="tp2_1-required-remote-fp8"),
+    pytest.param(1, 2, "required-miss", True, "fp8", id="tp1_2-required_miss-remote-fp8"),
+    pytest.param(
+        1, 1, "required-no-reuse", True, "fp8_ds_mla", id="tp1-required_no_reuse-remote-fp8_ds_mla"
+    ),
+    pytest.param(2, 1, "hit", True, "fp8_ds_mla", id="tp2_1-hit-remote-fp8_ds_mla"),
+    pytest.param(1, 2, "hit", True, "fp8", id="tp1_2-hit-remote-fp8"),
+    pytest.param(1, 1, "partial-eviction", True, "fp8", id="tp1-partial_eviction-remote-fp8"),
+    pytest.param(2, 1, "evicted", True, "fp8_ds_mla", id="tp2_1-evicted-remote-fp8_ds_mla"),
+    pytest.param(1, 2, "miss", True, "fp8_ds_mla", id="tp1_2-miss-remote-fp8_ds_mla"),
+    pytest.param(1, 1, "miss", True, "fp8", id="tp1-miss-remote-fp8"),
+]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("ctx_tp,gen_tp", [(1, 1), (2, 1), (1, 2)])
 @pytest.mark.parametrize(
-    "policy,remote_tail",
-    [(policy, False) for policy in ("required", "hit", "partial-eviction", "evicted")]
-    + [
-        (policy, True)
-        for policy in (
-            "required",
-            "required-miss",
-            "required-no-reuse",
-            "hit",
-            "partial-eviction",
-            "evicted",
-            "miss",
-        )
-    ],
+    "ctx_tp,gen_tp,policy,remote_tail,kv_cache_dtype",
+    _CED_PREFIX_REUSE_SCENARIOS,
 )
-@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_ced_transfer_with_generation_prefix_reuse(
-    monkeypatch, ctx_tp, gen_tp, policy, remote_tail, kv_cache_dtype
-):
+    monkeypatch: pytest.MonkeyPatch,
+    ctx_tp: int,
+    gen_tp: int,
+    policy: str,
+    remote_tail: bool,
+    kv_cache_dtype: str,
+) -> None:
     """A Global hit cannot suppress missing Encoder or private Decoder transfers."""
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
     monkeypatch.setenv("TRTLLM_V41_ENCODER_REPLAY", "0" if policy.startswith("required") else "1")

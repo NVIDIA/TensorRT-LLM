@@ -38,7 +38,7 @@ def test_h3_uneven_padded_prefix():
         torch.randn(2, seq, heads, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     v[:, valid:].fill_(100)
-    attn = H3TrtllmContextAttention(num_heads=heads, head_dim=128, attention_metadata_state={})
+    attn = H3TrtllmContextAttention(num_heads=heads, head_dim=128)
     actual = attn.forward(
         q, k, v, batch_size=2, seq_len=seq, discard_padded_queries=True, valid_seq_len=valid
     )
@@ -70,7 +70,6 @@ def test_h3_sage_key_smoothing():
     inputs = dict(batch_size=batch, seq_len=seq)
     candidate = H3TrtllmContextAttention(
         **args,
-        attention_metadata_state={},
         attention_config=AttentionConfig(backend="TRTLLM", quant_attention_config=cfg),
     )
     reference = TrtllmAttention(
@@ -96,7 +95,6 @@ def _attention_pair(config, num_heads=1, *, v1_sparse=None, v2_sparse=None):
             num_heads=num_heads,
             head_dim=128,
             recipe=config.quant_attention_config,
-            attention_metadata_state={},
             sparse_params=v2_sparse,
         )
     else:
@@ -174,9 +172,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
     recipe = QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8")
     v1, v2_dense = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
     assert isinstance(v2_dense, H3PrimsDenseAttention)
-    v2_routed = H3PrimsRoutedAttention(
-        num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
-    )
+    v2_routed = H3PrimsRoutedAttention(num_heads=1, head_dim=128, recipe=recipe)
     rng = torch.Generator(device="cuda").manual_seed(42)
     q, k, v = [
         torch.randn(1, 256, 1, 128, device="cuda", dtype=torch.bfloat16, generator=rng)
@@ -292,8 +288,8 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     ):
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
-    dense_ref = H3TrtllmContextAttention(num_heads=2, head_dim=128, attention_metadata_state={})
-    routed_ref = H3PrimsRoutedAttention(num_heads=2, head_dim=128, attention_metadata_state={})
+    dense_ref = H3TrtllmContextAttention(num_heads=2, head_dim=128)
+    routed_ref = H3PrimsRoutedAttention(num_heads=2, head_dim=128)
     dense_out = attention.forward(q, k, v, batch_size=1, seq_len=321, timestep=0.6)
     torch.testing.assert_close(
         dense_out, dense_ref.forward(q, k, v, batch_size=1, seq_len=321), atol=0, rtol=0
@@ -368,9 +364,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
         fp8_dense, fp8_sol.dense.forward(q, k, v, batch_size=1, seq_len=321), atol=0, rtol=0
     )
     fp8_sparse = fp8_sol.forward(q, k, v, batch_size=1, seq_len=321, timestep=0.5)
-    fp8_routed_ref = H3PrimsRoutedAttention(
-        num_heads=2, head_dim=128, recipe=fp8, attention_metadata_state={}
-    )
+    fp8_routed_ref = H3PrimsRoutedAttention(num_heads=2, head_dim=128, recipe=fp8)
     torch.testing.assert_close(
         fp8_sparse,
         fp8_routed_ref.forward(q, k, v, batch_size=1, seq_len=321, routes=routes),

@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import os
 from collections.abc import Mapping as AbcMapping
-from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
+from typing import (TYPE_CHECKING, Any, List, Optional, Protocol, Sequence,
+                    TypeGuard, Union)
 
 import torch
 import transformers
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import (
     NemotronShortcutConfig, NemotronShortcutTextConfig)
-from tensorrt_llm._utils import str_dtype_to_torch
+from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           SparseAttentionConfig,
@@ -20,7 +22,9 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                              MiniMaxM3SparseAttentionConfig,
+                                              TorchLlmArgs)
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -30,6 +34,20 @@ class _NamedLayerType(Protocol):
 
 
 _LayerType = Union[str, _NamedLayerType]
+
+
+def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:
+    """Resolve an explicit worker role from argument overrides before the environment."""
+    overrides = getattr(llm_args, "env_overrides", None)
+    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
+    if role is None:
+        role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    return normalize_disagg_role(role)
+
+
+def disagg_role(llm_args: "TorchLlmArgs | None") -> str:
+    """Default to generation when the worker has no recognized role."""
+    return configured_disagg_role(llm_args) or "generation"
 
 
 def resolve_cache_transceiver_config(
@@ -182,12 +200,6 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
             and not _is_sliding_attention_layer(layer_types[layer_idx])):
         return (-1, -1)
     return (swa_window - 1, swa_window - 1)
-
-
-def is_hybrid_linear(config):
-    return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
-        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config) or \
-        is_nemotron_shortcut(config)
 
 
 def is_nemotron_shortcut(config):
@@ -467,7 +479,9 @@ def uses_fp4_mla_attention(model_config: "ModelConfig") -> bool:
             and supports_fp4_mla_attention(model_config))
 
 
-def is_minimax_m3(sparse_attention_config):
+def is_minimax_m3(
+    sparse_attention_config: Optional[SparseAttentionConfig]
+) -> TypeGuard["MiniMaxM3SparseAttentionConfig"]:
     """True when the sparse attention config selects the MiniMax-M3 algorithm."""
     return sparse_attention_config is not None and sparse_attention_config.algorithm == "minimax_m3"
 

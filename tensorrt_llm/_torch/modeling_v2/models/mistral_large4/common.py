@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import os
 from types import SimpleNamespace
 
 import torch
@@ -20,8 +19,6 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 _LATENT_LAYOUT = "fp8_ds_mla"
 # The query heads FlashMLA's sm100 sparse kernels run; this rank's heads go first.
 _FLASH_MLA_HEADS = 64
-# Generation rows' sparse MLA. False: cute_dsl_ds_mla_sparse_decode at this rank's heads.
-_GEN_ATTN_FLASH_MLA = False
 # The pre-routed MoE call: the runner's routing method is inert once ids and weights are
 # given; 1 (renormalize) is the value its cells drive.
 _MOE_ROUTING_METHOD = 1
@@ -34,11 +31,8 @@ _NVFP4_SF_LINEAR = False
 _CTX_WORKSPACE_ROWS = 1 << 19
 # The most context rows one sparse-decode call takes on that path.
 _CTX_DECODE_ROWS = 8192
-# The decode indexer's top-k: True runs cute_dsl_radix_topk_decode over [4096, 65536] cols.
-_TOPK_DECODE_CUTE_DSL = True
+# Scorer column range served by cute_dsl_radix_topk_decode.
 _TOPK_DECODE_COLUMNS = (4096, 65536)
-# Optional unfused attention glue path for A/B verification; off by default.
-_UNFUSED_GLUE = os.environ.get("TRTLLM_MODELING_V2_UNFUSED_GLUE", "0") == "1"
 
 
 def _prefill_tiles(

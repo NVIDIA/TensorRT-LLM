@@ -14,18 +14,20 @@
 # limitations under the License.
 """Dense DWDP setup: phases P1-P6 over six collectives.
 
-Setup runs once per context worker, after the model is fully loaded and post-processed: from
-``DwdpManager.setup`` before the expert DWDP setup (with expert DWDP, so the commit returns the
-replicated dense weights to the driver before the expert prefetch ring is allocated), or from
-``manager.DenseDwdpManager.setup`` (standalone, over the attention-DP group).  Each phase's local
-work is wrapped so that a failure becomes ``ok=False`` in the next collective instead of an
-exception that would skip it; every rank makes the same collectives in the same order, reaches the
-same verdict from the same gathered payloads, and raises or returns together with the others.
+Setup runs once per context worker, after checkpoint weights are loaded: from ``DwdpManager.setup``
+before the expert DWDP setup (with expert DWDP, so the commit returns the replicated dense weights
+to the driver before the expert prefetch ring is allocated), or from
+``manager.DenseDwdpManager.setup`` (standalone, over the attention-DP or Ulysses CP group).  Each
+phase's local work is wrapped so that a failure becomes ``ok=False`` in the next collective instead
+of an exception that would skip it; every rank makes the same collectives in the same order,
+reaches the same verdict from the same gathered payloads, and raises or returns together with the
+others.
 """
 
 from __future__ import annotations
 
 import time
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import NamedTuple, NoReturn, Protocol
 
@@ -61,6 +63,14 @@ from .types import (
 
 #: Free device memory P1 requires on top of the store and the slots.
 SETUP_HEADROOM_BYTES = 2 << 30
+
+#: Seconds between warning logs while waiting for peers at an ``Ibarrier`` before a setup
+#: collective (mpi4py communicators).  Every rank keeps waiting so the group always enters the
+#: collective together.
+COLLECTIVE_WAIT_WARNING_S = 60.0
+
+#: Seconds between polls of that non-blocking barrier.
+_BARRIER_POLL_S = 0.01
 
 #: The phase each collective concludes, by collective number.
 _COLLECTIVES = {
@@ -174,6 +184,31 @@ LauncherFactory = Callable[
 MemGetInfo = Callable[[], tuple[int, int]]
 
 
+def _decoder_hook(decoder: nn.Module | None, name: str) -> Callable | None:
+    """Return callable hook ``name`` on ``decoder``, or None if absent."""
+    hook = getattr(decoder, name, None)
+    return hook if callable(hook) else None
+
+
+def dense_decoder(model: nn.Module) -> nn.Module:
+    """The decoder whose layers name the dense roots.
+
+    Returns the model or its ``model`` child when it provides ``dense_dwdp_layers()`` (a decoder
+    without per-layer modules, see ``types.DenseRootsProvider``), else the decoder expert DWDP
+    setup finds.
+    """
+    for candidate in (model, getattr(model, "model", None)):
+        if _decoder_hook(candidate, "dense_dwdp_layers") is not None:
+            return candidate
+    return _get_decoder_model(model)
+
+
+def decoder_layers(decoder: nn.Module) -> list:
+    """The decoder's layers in index order: ``dense_dwdp_layers()`` if provided, else ``layers``."""
+    provider = _decoder_hook(decoder, "dense_dwdp_layers")
+    return list(provider() if provider is not None else decoder.layers)
+
+
 def dense_roots_available(model: nn.Module) -> bool:
     """Whether the model's decoder layers provide ``dense_dwdp_roots``.
 
@@ -184,12 +219,16 @@ def dense_roots_available(model: nn.Module) -> bool:
     same on every rank: for a model without roots no rank makes a dense collective (standalone,
     no rank builds the group either), and a rank that asks for dense DWDP calls
     :func:`refuse_dense_dwdp_without_roots` instead.  The decoder is found as the expert DWDP
-    setup finds it; a model without one has no roots.
+    setup finds it; a model without one has no roots.  A decoder declaring ``dense_dwdp_layers()``
+    is accepted without invoking the hook here so it runs only inside P1 and any rank-local
+    failure stays inside collective #1 rather than stranding peers in ``Create_group()``.
     """
     try:
-        decoder = _get_decoder_model(model)
+        decoder = dense_decoder(model)
     except RuntimeError:
         return False
+    if _decoder_hook(decoder, "dense_dwdp_layers") is not None:
+        return True
     return any(callable(getattr(layer, "dense_dwdp_roots", None)) for layer in decoder.layers)
 
 
@@ -228,7 +267,7 @@ def dense_dwdp_active(model: nn.Module) -> bool:
     if getattr(model, "_dense_dwdp_active", False) is True:
         return True
     try:
-        decoder = _get_decoder_model(model)
+        decoder = dense_decoder(model)
     except RuntimeError:
         return False
     return getattr(decoder, "_dense_dwdp_active", False) is True
@@ -249,6 +288,7 @@ def setup_dense_dwdp(
     device: torch.device | None = None,
     launcher_factory: LauncherFactory | None = None,
     mem_get_info: MemGetInfo | None = None,
+    wait_warning_s: float = COLLECTIVE_WAIT_WARNING_S,
 ) -> DenseDWDP | None:
     """Shard, verify and repoint the dense weights of ``model``.
 
@@ -301,8 +341,8 @@ def setup_dense_dwdp(
         transfer: Copy stream and transfer mode: with expert DWDP, ``DwdpManager``'s attached
             transfer, whose copy stream the expert DWDP weight manager then runs on; a
             ``manager.StandaloneTransfer`` standalone.
-        comm: The dense group: the DWDP group, or the attention-DP group standalone.
-        dwdp_rank: This rank in the dense group (its DWDP rank, or its tp rank standalone).
+        comm: The dense group: the DWDP group, or ``manager.dense_group`` standalone.
+        dwdp_rank: This rank in the dense group (its DWDP rank, or its group rank standalone).
         dwdp_size: Dense group size ``N``.
         device_id: CUDA device of this rank.
         moe_layers: Expert DWDP MoE layers; the covered dense layers must equal them, and the
@@ -319,6 +359,8 @@ def setup_dense_dwdp(
             use_batched=transfer.use_batched_prefetch), device=device)``.
         mem_get_info: ``(free, total)`` device memory; ``torch.cuda.mem_get_info(device_id)`` if
             None.
+        wait_warning_s: Seconds between warning logs while polling ``Ibarrier`` for peers at each
+            collective (mpi4py communicators).  Non-positive disables periodic warnings.
 
     Returns:
         The committed runtime, or None when dense DWDP is off on every rank.
@@ -343,6 +385,7 @@ def setup_dense_dwdp(
         ops=TorchCudaOps(device_id) if ops is None else ops,
         launcher_factory=_copy_launcher if launcher_factory is None else launcher_factory,
         mem_get_info=_device_mem_get_info(device_id) if mem_get_info is None else mem_get_info,
+        wait_warning_s=wait_warning_s,
     )
     return run.run()
 
@@ -355,6 +398,9 @@ class _DenseSetup:
     setup ends.  Every rank calls :meth:`_exchange` exactly when every other rank does, because
     whether collective ``k + 1`` happens depends only on the reports collective ``k`` gathered.
     """
+
+    # Class-level default for tests constructing stand-ins via ``object.__new__(_DenseSetup)``.
+    _decoder: nn.Module | None = None
 
     def __init__(
         self,
@@ -372,6 +418,7 @@ class _DenseSetup:
         ops: DeviceOps,
         launcher_factory: LauncherFactory,
         mem_get_info: MemGetInfo,
+        wait_warning_s: float,
     ) -> None:
         self._model = model
         self._transfer = transfer
@@ -386,6 +433,7 @@ class _DenseSetup:
         self._ops = ops
         self._launcher_factory = launcher_factory
         self._mem_get_info = mem_get_info
+        self._wait_warning_s = wait_warning_s
         self._started = time.monotonic()
         self._device: torch.device | None = None
         self._decoder: nn.Module | None = None
@@ -410,7 +458,15 @@ class _DenseSetup:
 
     def _run(self) -> DenseDWDP | None:
         """The six collectives and their verdicts; see :func:`setup_dense_dwdp`."""
-        reports = self._exchange(1, self._collect())
+        collected = self._collect()
+        if self._config.enabled:
+            logger.info(
+                f"{LOG_PREFIX} rank {self._rank}: P1 layout and checksums "
+                f"{'done' if collected.ok else 'failed'} in "
+                f"{time.monotonic() - self._started:.1f}s; waiting for the {self._size}-rank "
+                f"group at collective #1"
+            )
+        reports = self._exchange(1, collected)
         data = [report.data for report in reports]
         if not any(item.requested for item in data):
             logger.debug(f"{LOG_PREFIX} dense DWDP is off on every rank")
@@ -448,12 +504,36 @@ class _DenseSetup:
 
     def _exchange(self, number: int, report: PhaseReport) -> list[PhaseReport]:
         """Collective ``number``: every rank's report in rank order; malformed ones count as failed."""
+        self._await_group(number)
         reports = [_checked_report(number, item) for item in self._comm.allgather(report)]
         logger.debug(
             f"{LOG_PREFIX} collective #{number} ({_COLLECTIVES[number]}): "
             f"{sum(report.ok for report in reports)}/{len(reports)} ranks ok"
         )
         return reports
+
+    def _await_group(self, number: int) -> None:
+        """Poll ``Ibarrier`` on mpi4py communicators, logging periodic warnings while waiting.
+
+        Every rank keeps waiting until all peers arrive, so the group enters ``allgather``
+        together and never leaves an active barrier request behind.
+        """
+        ibarrier = getattr(self._comm, "Ibarrier", None)
+        if not callable(ibarrier):
+            return
+        request = ibarrier()
+        started = time.monotonic()
+        interval = self._wait_warning_s
+        next_warn = started + interval if interval > 0 else float("inf")
+        while not request.Test():
+            now = time.monotonic()
+            if now >= next_warn:
+                logger.warning(
+                    f"{LOG_PREFIX} rank {self._rank}: waiting {now - started:.1f}s for the "
+                    f"{self._size}-rank group at collective #{number} ({_COLLECTIVES[number]})"
+                )
+                next_warn = now + interval
+            time.sleep(_BARRIER_POLL_S)
 
     def _abandon(self, number: int, reason: str) -> NoReturn:
         """Release this rank's dense state and raise, as every rank does after collective
@@ -542,8 +622,14 @@ class _DenseSetup:
             torch.cuda.empty_cache()
             free_bytes, _ = self._mem_get_info()
             self._allocated_before = _allocated_bytes(self._device)
-            self._decoder = _get_decoder_model(self._model)
-            layers = list(enumerate(self._decoder.layers))
+            self._decoder = dense_decoder(self._model)
+            if self._moe_layers is not None and not hasattr(self._decoder, "layers"):
+                raise DenseSetupError(
+                    f"attached dense DWDP requires a decoder with per-layer modules (.layers), "
+                    f"but {type(self._decoder).__name__} provides only dense_dwdp_layers(); "
+                    f"run standalone (enable_experts=False) instead"
+                )
+            layers = list(enumerate(decoder_layers(self._decoder)))
             attr_allow, exclude = _model_tables(layers)
             layout = collect_dense_layout(
                 layers,
@@ -552,6 +638,7 @@ class _DenseSetup:
                 device=self._device,
                 attr_allow=attr_allow,
                 exclude=exclude,
+                owner=self._model,
             )
             if self._moe_layers is not None:
                 _check_coverage(layout, self._moe_layers)
@@ -599,6 +686,15 @@ class _DenseSetup:
             self._ops.synchronize()
             # The first read of the copy stream, which the transfer may create here: a failure
             # is this rank's P2 report.
+            decoder_ref = weakref.ref(self._decoder) if self._decoder is not None else None
+
+            def on_detach() -> None:
+                hook = _decoder_hook(
+                    decoder_ref() if decoder_ref is not None else None, "dense_dwdp_detach"
+                )
+                if hook is not None:
+                    hook()
+
             self._runtime = DenseDWDP(
                 layout.layers,
                 layout.segment_kinds,
@@ -610,6 +706,7 @@ class _DenseSetup:
                 ops=self._ops,
                 strict=self._config.strict,
                 store=store,
+                on_detach=on_detach,
             )
             payload = store.export()
         except Exception as exc:  # a local failure must reach collective #2, never skip it
@@ -668,6 +765,7 @@ class _DenseSetup:
             bindings = DenseBindings(self._layout, self._slots)
             self._bindings = bindings
             bindings.repoint()
+            self._rebind()
             for layer in self._layout.layers:
                 self._runtime.fetch_blocking(layer)
                 mismatches.extend(bindings.verify_layer(layer))
@@ -714,6 +812,18 @@ class _DenseSetup:
                 f"rank {self._rank} of {self._size}"
             )
 
+    def _rebind(self) -> None:
+        """Let the decoder rebuild views derived from its parameters after repoint or rollback."""
+        hook = _decoder_hook(self._decoder, "dense_dwdp_rebind")
+        if hook is not None:
+            hook()
+
+    def _detach_decoder(self) -> None:
+        """Let the decoder drop views derived from slot storage after bindings are detached."""
+        hook = _decoder_hook(self._decoder, "dense_dwdp_detach")
+        if hook is not None:
+            hook()
+
     def _mark_active(self) -> None:
         """Flag the model and its decoder: their dense tensors are no longer their own weights.
 
@@ -735,6 +845,7 @@ class _DenseSetup:
             Whether the modules hold their original tensors.
         """
         intact = True
+        detached_decoder = False
         bindings, self._bindings = self._bindings, None
         if bindings is not None:
             committed = bindings.state in (BindingState.COMMITTED, BindingState.DETACHED)
@@ -744,14 +855,19 @@ class _DenseSetup:
             try:
                 if committed:
                     bindings.detach()
+                    self._detach_decoder()
+                    detached_decoder = True
                 else:
                     bindings.rollback()
+                    self._rebind()
             except Exception as exc:  # every release step runs; the failure is logged
                 intact = False
                 logger.error(f"{LOG_PREFIX} restoring the module tensors failed: {exc!r}")
         runtime, self._runtime = self._runtime, None
         store, self._store = self._store, None
         self._slots = None
+        if detached_decoder and runtime is not None:
+            runtime._on_detach = None
         try:
             if runtime is not None:
                 runtime.release()

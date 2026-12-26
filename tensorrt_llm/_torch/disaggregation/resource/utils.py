@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Set
+from typing import Dict, List, Set, TypeGuard
 
 from .page import (
     AttentionLayerGroup,
@@ -27,6 +27,23 @@ from .page import (
     PhysicalPool,
     PoolView,
 )
+
+
+def find_rank_overlap(
+    size: int, peer_size: int, rank: int, peer_dp_rank: int = 0
+) -> tuple[int, int, int]:
+    """Return the number and half-open range of peer ranks that overlap a contiguous shard."""
+    # Round the shard's lower boundary down and its upper boundary up in peer units.
+    start = rank * peer_size // size
+    end = ((rank + 1) * peer_size + size - 1) // size
+    offset = peer_dp_rank * peer_size
+    return end - start, offset + start, offset + end
+
+
+def is_standalone_draft_group(layer_group: object) -> TypeGuard[AttentionLayerGroup]:
+    """Whether the layer group transfers standalone drafter KV on its own rank grid."""
+    return isinstance(layer_group, AttentionLayerGroup) and layer_group.cp_as_tp is True
+
 
 # -------------------------------------------------------------------------
 # PhysicalPool helpers

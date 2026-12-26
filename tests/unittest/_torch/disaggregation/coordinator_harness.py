@@ -9,6 +9,8 @@ asked to do. Multi-rank tests build one harness per rank and share only
 ``dist``; everything else is rank-local.
 """
 
+__extra_import_path__ = ["."]
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 

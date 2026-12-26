@@ -21,7 +21,7 @@ import sys
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, List, Optional, Protocol
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol
 
 import pynvml
 import torch
@@ -37,6 +37,11 @@ from tensorrt_llm._dlpack_utils import pack_strided_memory
 from tensorrt_llm._utils import is_sm_120f, mpi_comm, mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+
+    class _CpuBackend(Protocol):
+        def barrier(self) -> torch.distributed.Work: ...
 
 
 class ProcessGroupComm:
@@ -80,7 +85,8 @@ class ProcessGroupComm:
         # Same MetaInitMode problem: the public ProcessGroup barrier is a c10d
         # operator and gets intercepted before it reaches Gloo. Call the CPU
         # backend directly, as ops.py::_mnnvl_workspace_all_succeeded does.
-        self._pg._get_backend(torch.device("cpu")).barrier().wait()
+        backend: "_CpuBackend" = self._pg._get_backend(torch.device("cpu"))
+        backend.barrier().wait()
 
 
 _MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S = 20.0
@@ -361,7 +367,8 @@ class MnnvlMemory:
         """Initialize NVML when it has not already been initialized."""
         try:
             pynvml.nvmlDeviceGetCount()
-        except pynvml.NVMLError_Uninitialized:
+        # pynvml generates its exception classes from NVML status codes.
+        except pynvml.NVMLError_Uninitialized:  # pyrefly: ignore[missing-attribute]
             pynvml.nvmlInit()
 
     @staticmethod
@@ -1037,7 +1044,10 @@ class MnnvlMemory:
                 # Only the state query rejects the indices past this GPU's own
                 # link count, so a link counts as available once its state reads.
                 is_active = pynvml.nvmlDeviceGetNvLinkState(handle, link_idx)
-            except (pynvml.NVMLError_NotSupported, pynvml.NVMLError_InvalidArgument):
+            except (
+                pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_NOT_SUPPORTED),
+                pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_INVALID_ARGUMENT),
+            ):
                 rejected_links += 1
                 continue
             available_links += 1

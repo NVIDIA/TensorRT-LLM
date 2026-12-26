@@ -435,3 +435,176 @@ def test_untransformed_weights_raise(strict: bool) -> None:
     model.layers[4].linear_attn.o_proj._weights_transformed = False
     with pytest.raises(DenseLayoutError, match="_weights_transformed=False"):
         collect(model, make_config(strict=strict))
+
+
+def test_named_root_triple_selects_only_named_parameters_and_buffers() -> None:
+    """A (path, module, names) root walks only that module's named parameters and buffers."""
+    table = nn.Module()
+    table.register_parameter("l0_attn", nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16)))
+    table.register_buffer("l0_scale", torch.randn(16, 256, dtype=torch.bfloat16))
+    table.register_parameter("l0_other", nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16)))
+    table.l0_attr = torch.randn(16, 256, dtype=torch.bfloat16)
+
+    class _FlatLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, ("l0_attn", "l0_scale"))] if segment == "attn" else []
+
+    layout = collect_dense_layout(
+        [(0, _FlatLayer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset({"l0_attr"}),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_attn"], ["table.l0_scale"]]
+
+    # A bare string or unknown tensor name must fail loudly instead of silently skipping weights.
+    class _BadStrLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, "l0_attn")] if segment == "attn" else []
+
+    with pytest.raises(DenseLayoutError, match="returned a string"):
+        collect_dense_layout(
+            [(0, _BadStrLayer())],
+            make_config(segments=("attn",)),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )
+
+    class _UnknownNameLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            return [("table", table, ("l0_attn", "l0_typo"))] if segment == "attn" else []
+
+    with pytest.raises(DenseLayoutError, match="unknown attn root tensor.*l0_typo"):
+        collect_dense_layout(
+            [(0, _UnknownNameLayer())],
+            make_config(segments=("attn",)),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )
+
+
+def test_named_root_triple_keeps_tied_registered_parameters_replicated() -> None:
+    """A tied registered param/buffer omitted from (path, module, names) keeps its storage replicated."""
+    table = nn.Module()
+    untied = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    tied = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    buf_backed = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    table.register_parameter("l0_untied", untied)
+    table.register_parameter("l0_tied", tied)
+    table.register_parameter("tied_omitted", tied)
+    table.register_parameter("l0_buf_backed", buf_backed)
+    table.register_buffer("buf_omitted", buf_backed.detach().view(-1))
+    # Plain-attribute derived views (rebuilt by dense_dwdp_rebind) must not block untied params.
+    table._derived_view = untied.detach().view(-1)
+
+    class _OmittedTiedLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [("table", table, ("l0_untied", "l0_tied", "l0_buf_backed"))]
+
+    layout = collect_dense_layout(
+        [(0, _OmittedTiedLayer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_untied"]]
+    assert len(layout.warnings) == 2
+    assert any("table.tied_omitted" in w for w in layout.warnings)
+    assert any("table.buf_omitted" in w for w in layout.warnings)
+
+    with pytest.raises(DenseLayoutError, match="table.tied_omitted"):
+        collect_dense_layout(
+            [(0, _OmittedTiedLayer())],
+            make_config(segments=("attn",), strict=True),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )
+
+    # When every registered name sharing the storage is included in the same segment, it moves.
+    class _AllTiedIncludedLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [
+                ("table", table, ("l0_untied", "l0_tied")),
+                ("table", table, ("tied_omitted",)),
+            ]
+
+    included = collect_dense_layout(
+        [(0, _AllTiedIncludedLayer())],
+        make_config(segments=("attn",), strict=True),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(included, 0, ATTN) == [
+        ["table.l0_untied"],
+        ["table.l0_tied", "table.tied_omitted"],
+    ]
+
+
+def test_cross_module_tied_parameter_stays_replicated() -> None:
+    """A tied Parameter registered on an unselected sibling or child module stays replicated."""
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.table = nn.Module()
+            self.table.register_parameter(
+                "l0_untied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.register_parameter(
+                "l0_sibling_tied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.register_parameter(
+                "l0_child_tied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.child = nn.Module()
+            self.table.child.register_parameter("weight", self.table.l0_child_tied)
+            self.head = nn.Module()
+            self.head.register_parameter("weight", self.table.l0_sibling_tied)
+
+    model = _Model()
+
+    class _Layer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [("table", model.table, ("l0_untied", "l0_sibling_tied", "l0_child_tied"))]
+
+    layout = collect_dense_layout(
+        [(0, _Layer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+        owner=model,
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_untied"]]
+    assert any("head.weight" in w for w in layout.warnings)
+    assert any("table.child.weight" in w for w in layout.warnings)
+
+    with pytest.raises(DenseLayoutError, match="head.weight"):
+        collect_dense_layout(
+            [(0, _Layer())],
+            make_config(segments=("attn",), strict=True),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+            owner=model,
+        )

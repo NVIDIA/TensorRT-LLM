@@ -23,9 +23,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
+from ...common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.mem import gptr, load_vector, sptr, store_vector
-from .basis import bf16_f32
 from .qk_pass import TILE_SCALES
 
 ENCODE_THREADS = 256

@@ -214,9 +214,6 @@ if [ "${useRunTests:-false}" = "true" ]; then
         --working-dir "$llmSrcNode/tests/integration/defs"
         --fail-signatures "${failSignaturesList:-}"
     )
-    if [ -n "${testDurationsPath:-}" ]; then
-        runTestsArgs+=(--durations-path "$testDurationsPath")
-    fi
     for target in ${pytestTargets:-}; do
         runTestsArgs+=(--pytest-target "$target")
     done

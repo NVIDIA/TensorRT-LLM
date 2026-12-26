@@ -54,6 +54,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias
 
+from ...host_completion import host_completion_event
 from ..llm_request import LlmRequest
 from .ops.triton import sparse_embedding_bias_add
 from .sampler_common import DEFAULT_BEAM_IDX
@@ -826,7 +827,7 @@ class _SideStreamCopier:
                 src.record_stream(self._side_stream)
                 dst.copy_(src, non_blocking=True)
         self._tasks.clear()
-        event = torch.cuda.Event()
+        event = host_completion_event("result")
         event.record(self._side_stream)
         self.event = event
         return event
@@ -912,7 +913,7 @@ class AsyncWorkerMixin:
 
             # Record an event on the main thread/stream that we will
             # synchronize with on the worker thread/stream
-            copy_ready = torch.cuda.Event()
+            copy_ready = host_completion_event("background")
             copy_ready.record()
 
             # Submit the copy to the async worker thread
@@ -948,7 +949,7 @@ class AsyncWorkerMixin:
         side_stream_event, if given, is forwarded so SamplerEvent.synchronize
         also awaits the side-stream copies host-side.
         """
-        cuda_event = torch.cuda.Event()
+        cuda_event = host_completion_event("result")
         cuda_event.record()
 
         # Transfer ownership to worker_futures and re-initialize

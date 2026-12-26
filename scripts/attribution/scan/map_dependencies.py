@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Dependency Mapper for TensorRT-LLM.
 
 Maps input files to their source dependencies using:
@@ -8,14 +22,18 @@ Maps input files to their source dependencies using:
 
 import argparse
 import json
-import re
 import shutil
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from _package_resolvers import DpkgResolver, PythonPackageResolver, Resolver, RpmResolver
-from _pattern_matcher import VENDOR_MARKERS, DependencyMapping, PatternMatcher
+from _pattern_matcher import (
+    VENDOR_MARKERS,
+    DependencyMapping,
+    PatternMatcher,
+    parse_fetchcontent_path,
+)
 
 # =============================================================================
 # Constants
@@ -152,8 +170,13 @@ def create_attribution_payloads(
     groups: Dict[Tuple[str, str], Dict] = {}
 
     def is_vendor(path: str) -> bool:
-        m = re.search(r"/_deps/[^/]+-src/(.+)$", path)
-        return m is not None and any(marker in m.group(1).lower() for marker in VENDOR_MARKERS)
+        parsed = parse_fetchcontent_path(path)
+        return bool(
+            parsed
+            and parsed[1] == "src"
+            and parsed[2]
+            and any(marker in parsed[2].lower() for marker in VENDOR_MARKERS)
+        )
 
     for m in mappings:
         key = (m.dependency, m.version)
@@ -250,7 +273,16 @@ def filter_ignored_deps(
     mapper = DependencyMapper(metadata_dir, use_system_resolver)
     mappings, unmapped = mapper.map_files(file_paths)
 
-    # Filter out files belonging to ignored deps, collect versions for others
+    # Filter out files belonging to ignored deps, collect versions for others.
+    # Only drop locally built FetchContent archives when non-archive inputs
+    # independently establish the same (dependency, version) pair.
+    evidenced_deps: Set[Tuple[str, str]] = {
+        (m.dependency, m.version)
+        for m in mappings
+        if m.dependency not in IGNORED_DEPS
+        and m.strategy != "fetchcontent_build_archive"
+        and m.version
+    }
     filtered_files: List[str] = []
     versions: Dict[str, Set[str]] = {}
     ignored_count = 0
@@ -259,11 +291,17 @@ def filter_ignored_deps(
         if m.dependency in IGNORED_DEPS:
             ignored_count += 1
             continue
-        filtered_files.append(m.file_path)
         if m.version:
             if m.dependency not in versions:
                 versions[m.dependency] = set()
             versions[m.dependency].add(m.version)
+        if (
+            m.strategy == "fetchcontent_build_archive"
+            and (m.dependency, m.version) in evidenced_deps
+        ):
+            ignored_count += 1
+            continue
+        filtered_files.append(m.file_path)
 
     # Include unmapped files (they still need to be processed)
     filtered_files.extend(unmapped)

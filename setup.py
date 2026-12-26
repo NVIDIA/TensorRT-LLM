@@ -201,7 +201,7 @@ if constraints_file.exists():
 if on_windows:
     package_data = [
         'libs/th_common.dll', 'libs/tensorrt_llm.dll', 'bindings.*.pyd',
-        "include/**/*", 'libs/libth_visual_gen_*.dll'
+        '_postproc.*.pyd', "include/**/*", 'libs/libth_visual_gen_*.dll'
     ]
 else:
     package_data = [
@@ -223,6 +223,7 @@ else:
         'libs/nvshmem/nvshmem_bootstrap_uid.so.3',
         'libs/nvshmem/nvshmem_transport_ibgda.so.103',
         'bindings.*.so',
+        '_postproc.*.so',
         'deep_ep/LICENSE',
         'deep_ep/*.py',
         'deep_ep_cpp_tllm.*.so',
@@ -244,6 +245,9 @@ package_data += [
     'schemas/*.json',
     'usage/schemas/*.json',
     '_torch/modeling_v2/models/minimax_m3/m31_tuning/**/*.json',
+    # Compiled at run time by the Qwen3.6-27B FP8 SM120 TP4 host mailbox allreduce.
+    '_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/csrc/*.h',
+    '_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/csrc/*.cu',
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
@@ -379,6 +383,9 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
         ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
          "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/")):
         return filename.endswith(".json")
+    if filename.startswith("tensorrt_llm/_torch/modeling_v2/models/qwen3_5/"
+                           "qwen3_5_27b_fp8__sm_120__tp4/csrc/"):
+        return filename.endswith((".h", ".cu"))
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",
         "tensorrt_llm/grpc/openengine/proto/",

@@ -101,7 +101,7 @@ def u32_view(ptr: cute.Pointer) -> cute.Tensor:
 
 def load_words(view: cute.Tensor, idx) -> list:
     """The packed pairs of vector ``idx`` of a :func:`u32_view`."""
-    w = view[(None, idx)].load()
+    w = cute.slice_(view, (None, idx)).load()
     return [w[i] for i in range(WORDS_PER_VECTOR)]
 
 
@@ -110,7 +110,7 @@ def store_words(view: cute.Tensor, idx, words: list) -> None:
     t = cute.make_rmem_tensor((WORDS_PER_VECTOR,), Int32)
     for i in range(WORDS_PER_VECTOR):
         t[i] = words[i]
-    view[(None, idx)].store(t.load())
+    cute.slice_(view, (None, idx)).store(t.load())
 
 
 def grid_1d(items) -> list:

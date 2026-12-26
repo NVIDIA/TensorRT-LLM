@@ -32,6 +32,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
+from ... import target
 from ...common.expmath import bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.hot_tile import perm_pitch
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
@@ -42,8 +43,10 @@ from ..valid_len import valid_len
 
 V_BLOCK = KEY_TILE  # keys per mean: one KV tile of the attention
 V_THREADS = 256
-# CTAs per SM that the launches request (min_blocks_per_mp) and that size their grid
+# CTAs per SM that size the grid of the scan and the encode, and that the encode requests (min_blocks_per_mp)
 V_CTAS_PER_SM = 4
+# CTAs per SM that the scan requests (min_blocks_per_mp)
+V_SCAN_CTAS_PER_SM = 3
 
 
 @cute.jit
@@ -141,6 +144,13 @@ def _scan_row(w, sums, minw, maxw):
         maxw[e] = max_bf16x2(maxw[e], w[e])
 
 
+def _row_offset(r, stride):
+    """Return the byte offset r * stride of a row of the V encode (r, stride >= 0)."""
+    if target.v_encode_i32_offsets():
+        return Int64(r * stride)
+    return Int64(Uint32(r)) * Int64(Uint32(stride))
+
+
 @cute.jit
 def _encode_row(w, mu, inv8, dst):
     """Store the E4M3 codes of (w - mu) * inv8 at dst."""
@@ -188,19 +198,18 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
         j = u - b * nblk
         s0 = j * Int32(V_BLOCK)
         nvalid = cutlass.min(Int32(V_BLOCK), SK - s0)
-        rcp_n = Float32(1.0) / Float32(nvalid)
         if cutlass.const_expr(lens is not None):
             nvalid = cutlass.max(cutlass.min(nvalid, valid_len(lens, b, SK) - s0), Int32(0))
-            rcp_n = Float32(1.0) / Float32(cutlass.max(nvalid, Int32(1)))
         q = tidx + (piece - u * pieces) * Int32(V_THREADS)
         if q < nchunk:
             hh = q >> 4
             cg = q & 15
-            base = (
-                (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
-                + Int64(hh // HEAD_GROUPS) * Int64(256)
-                + Int64(cg) * Int64(16)
-            )
+            # the address of the chunk of the block's first key; VP is a multiple of 16
+            vrow = vb + (
+                (Int64(b) * Int64(SK) + Int64(s0)) * Int64(VP >> 4)
+                + Int64(hh // HEAD_GROUPS) * Int64(16)
+                + Int64(cg)
+            ) * Int64(16)
             # the sums as FP32; the minima and maxima as BF16 pairs in the words of the keys, from +inf and -inf
             sums = cute.make_rmem_tensor((8,), Float32)
             minw = cute.make_rmem_tensor((4,), Uint32)
@@ -214,7 +223,7 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
             if cutlass.const_expr(hot is None):
                 for r in cutlass.range(nvalid, unroll=8):
                     _scan_row(
-                        load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4),
+                        load_invariant(Uint32, vrow + Int64(r * VP), 4),
                         sums,
                         minw,
                         maxw,
@@ -223,32 +232,47 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
                 if hot.moved == 0:
                     for r in cutlass.range(nvalid, unroll=8):
                         _scan_row(
-                            load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4),
+                            load_invariant(Uint32, vrow + Int64(r * VP), 4),
                             sums,
                             minw,
                             maxw,
                         )
                 elif nvalid == Int32(V_BLOCK):
                     # the perm entries of the next 8 rows load with these rows
+                    vkey = vrow - Int64(s0) * row_bytes
                     nxt = _perm8(hot, Int32(0))
                     for r0 in cutlass.range(0, V_BLOCK, 8, unroll=1):
                         cur = nxt
                         nxt = _perm8(hot, cutlass.min(r0 + Int32(8), Int32(V_BLOCK - 8)))
                         ws = [
-                            load_invariant(Uint32, vb + base + Int64(cur[i] - s0) * row_bytes, 4)
+                            load_invariant(Uint32, vkey + Int64(cur[i]) * row_bytes, 4)
                             for i in range(8)
                         ]
                         for i in cutlass.range_constexpr(8):
                             _scan_row(ws[i], sums, minw, maxw)
                 else:
+                    vkey = vrow - Int64(s0) * row_bytes
                     for r in cutlass.range(nvalid, unroll=1):
-                        src = load_invariant(Int32, hot.perm + Int64(r) * Int64(4)) - s0
+                        src = load_invariant(Int32, hot.perm + Int64(r) * Int64(4))
                         _scan_row(
-                            load_invariant(Uint32, vb + base + Int64(src) * row_bytes, 4),
+                            load_invariant(Uint32, vkey + Int64(src) * row_bytes, 4),
                             sums,
                             minw,
                             maxw,
                         )
+            # the block, chunk and key count again from piece: fewer values stay live across the key loops
+            u = piece // pieces
+            b = u // nblk
+            j = u - b * nblk
+            s0 = j * Int32(V_BLOCK)
+            q = tidx + (piece - u * pieces) * Int32(V_THREADS)
+            hh = q >> 4
+            cg = q & 15
+            nkeys = cutlass.min(Int32(V_BLOCK), SK - s0)
+            rcp_n = Float32(1.0) / Float32(nkeys)
+            if cutlass.const_expr(lens is not None):
+                nkeys = cutlass.max(cutlass.min(nkeys, valid_len(lens, b, SK) - s0), Int32(0))
+                rcp_n = Float32(1.0) / Float32(cutlass.max(nkeys, Int32(1)))
             words = []
             for e in cutlass.range_constexpr(4):
                 wbits = bf16x2(sums[2 * e] * rcp_n, sums[2 * e + 1] * rcp_n)
@@ -267,7 +291,7 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
                 acc = cute.arch.fmax(acc, cute.arch.fmax(mlo, -mlo) * Float32(V_MEAN_HEADROOM))
                 acc = cute.arch.fmax(acc, cute.arch.fmax(mhi, -mhi) * Float32(V_MEAN_HEADROOM))
             mrow = (Int64(b) * Int64(H) + Int64(hh)) * Int64(NBK) + Int64(j)
-            store_vector(gptr(Uint32, mb + mrow * Int64(256) + Int64(cg) * Int64(16), 16), words)
+            store_vector(gptr(Uint32, mb + (mrow * Int64(16) + Int64(cg)) * Int64(16), 16), words)
         taken = taken + 1
         piece = _take_piece(units, taken, gb, tidx, pieces, counted)
 
@@ -305,59 +329,62 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
         nvalid = nrows
         if cutlass.const_expr(lens is not None):
             nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, SK) - s0), Int32(0))
+        # pieces * V_THREADS >= nchunk: a thread has at most one chunk of a piece
         q = (piece - u * pieces) * Int32(V_THREADS) + tidx
-        while q < nchunk:
+        if q < nchunk:
             hh = q >> 4
             cg = q & 15
             mrow = (Int64(b) * Int64(H) + Int64(hh)) * Int64(NBK) + Int64(j)
-            maddr = mb + mrow * Int64(256) + Int64(cg) * Int64(16)
+            maddr = mb + (mrow * Int64(16) + Int64(cg)) * Int64(16)
             mw = load_vector(gptr(Uint32, maddr, 16), 4)
             mu = []
             for e in cutlass.range_constexpr(4):
                 mu += [u2f(mw[e] << Uint32(16)), u2f(mw[e] & Uint32(0xFFFF0000))]
             means = tuple(bf16x2(mu[2 * e] * inv8, mu[2 * e + 1] * inv8) for e in range(4))
             store_vector(gptr(Uint32, maddr, 16), means)
-            base = (
-                (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
-                + Int64(hh // HEAD_GROUPS) * Int64(256)
-                + Int64(cg) * Int64(16)
-            )
-            obase = ((Int64(b) * Int64(SK) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(
-                128
-            ) + Int64(cg) * Int64(8)
-            orow = Int64(H) * Int64(128)
+            # the addresses of the chunk of the block's first key in v and in v8; VP is a multiple of 16
+            vrow = vb + (
+                (Int64(b) * Int64(SK) + Int64(s0)) * Int64(VP >> 4)
+                + Int64(hh // HEAD_GROUPS) * Int64(16)
+                + Int64(cg)
+            ) * Int64(16)
+            orow0 = ob + (
+                ((Int64(b) * Int64(SK) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(16) + Int64(cg)
+            ) * Int64(8)
+            orow = H * Int32(128)
             hot = None if hot_tile is None else hot_tile.block(b, hh, j, s0)
             if cutlass.const_expr(hot is None):
-                for r in cutlass.range(nvalid, unroll=8):
-                    w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
-                    _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+                for r in cutlass.range(nvalid, unroll=target.v_encode_unroll()):
+                    w = load_invariant(Uint32, vrow + _row_offset(r, VP), 4)
+                    _encode_row(w, mu, inv8, orow0 + _row_offset(r, orow))
             else:
                 if hot.moved == 0:
-                    for r in cutlass.range(nvalid, unroll=8):
-                        w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
-                        _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+                    for r in cutlass.range(nvalid, unroll=target.v_encode_unroll()):
+                        w = load_invariant(Uint32, vrow + _row_offset(r, VP), 4)
+                        _encode_row(w, mu, inv8, orow0 + _row_offset(r, orow))
                 elif nvalid == Int32(V_BLOCK):
                     # as in the scan
+                    vkey = vrow - Int64(s0) * row_bytes
                     nxt = _perm8(hot, Int32(0))
                     for r0 in cutlass.range(0, V_BLOCK, 8, unroll=1):
                         cur = nxt
                         nxt = _perm8(hot, cutlass.min(r0 + Int32(8), Int32(V_BLOCK - 8)))
                         ws = [
-                            load_invariant(Uint32, vb + base + Int64(cur[i] - s0) * row_bytes, 4)
+                            load_invariant(Uint32, vkey + Int64(cur[i]) * row_bytes, 4)
                             for i in range(8)
                         ]
                         for i in cutlass.range_constexpr(8):
-                            _encode_row(ws[i], mu, inv8, ob + obase + Int64(r0 + Int32(i)) * orow)
+                            _encode_row(ws[i], mu, inv8, orow0 + _row_offset(r0 + Int32(i), orow))
                 else:
+                    vkey = vrow - Int64(s0) * row_bytes
                     for r in cutlass.range(nvalid, unroll=1):
-                        src = load_invariant(Int32, hot.perm + Int64(r) * Int64(4)) - s0
-                        w = load_invariant(Uint32, vb + base + Int64(src) * row_bytes, 4)
-                        _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+                        src = load_invariant(Int32, hot.perm + Int64(r) * Int64(4))
+                        w = load_invariant(Uint32, vkey + Int64(src) * row_bytes, 4)
+                        _encode_row(w, mu, inv8, orow0 + _row_offset(r, orow))
             if cutlass.const_expr(lens is not None):
                 for r in cutlass.range(nvalid, nrows, unroll=1):
-                    dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
+                    dst = orow0 + _row_offset(r, orow)
                     store_vector(gptr(Uint32, dst, 8), (Uint32(0), Uint32(0)))
-            q = q + Int32(V_THREADS) * pieces
         piece = piece + gdim
 
 

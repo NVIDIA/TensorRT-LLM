@@ -89,7 +89,7 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
     torch::Tensor& keys, torch::Tensor& indices, torch::Tensor& runMax, torch::Tensor& runSum, int64_t pos,
     int64_t numPos, int64_t offsetStep, int64_t paddingSlot, int64_t vocab, int64_t numChunks,
     std::optional<torch::Tensor> arrivals, std::optional<torch::Tensor> tokens, std::optional<torch::Tensor> w1,
-    std::optional<torch::Tensor> emb, bool pdl)
+    std::optional<torch::Tensor> emb, bool pdl, bool evictFirst)
 {
     checkChunks(vocab, numChunks, "minimax_m31_markov_draw");
     TORCH_CHECK(logits.scalar_type() == at::kBFloat16 || logits.scalar_type() == at::kFloat,
@@ -143,6 +143,7 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
         a.rank = w1->size(1);
     }
     a.pdl = pdl;
+    a.evictFirst = evictFirst;
     at::cuda::CUDAGuard const guard(logits.device());
     cudaError_t const e = mk::invokeMarkovDraw(a, at::cuda::getCurrentCUDAStream(logits.get_device()));
     TORCH_CHECK(e == cudaSuccess, "minimax_m31_markov_draw launch: ", cudaGetErrorString(e));
@@ -150,7 +151,7 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
 
 void minimaxM31MarkovProposal(torch::Tensor const& biased, torch::Tensor const& temps, torch::Tensor const& runMax,
     torch::Tensor const& runSum, torch::Tensor const& slots, torch::Tensor& probs, int64_t vocab, int64_t numChunks,
-    int64_t numPos, bool pdl)
+    int64_t numPos, bool pdl, bool evictFirst)
 {
     checkChunks(vocab, numChunks, "minimax_m31_markov_proposal");
     TORCH_CHECK(probs.scalar_type() == at::kFloat && probs.dim() == 3 && probs.stride(2) == 1 && probs.size(1) >= numPos
@@ -172,6 +173,7 @@ void minimaxM31MarkovProposal(torch::Tensor const& biased, torch::Tensor const& 
     a.numPos = numPos;
     a.numGens = biased.size(0);
     a.pdl = pdl;
+    a.evictFirst = evictFirst;
     at::cuda::CUDAGuard const guard(probs.device());
     cudaError_t const e = mk::invokeMarkovProposal(a, at::cuda::getCurrentCUDAStream(probs.get_device()));
     TORCH_CHECK(e == cudaSuccess, "minimax_m31_markov_proposal launch: ", cudaGetErrorString(e));
@@ -190,10 +192,11 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "minimax_m31_markov_draw(Tensor logits, Tensor(a!) biased, Tensor bias, Tensor temps, Tensor seeds, Tensor "
         "offsets, Tensor slots, Tensor(b!) keys, Tensor(c!) indices, Tensor(d!) run_max, Tensor(e!) run_sum, int pos, "
         "int num_pos, int offset_step, int padding_slot, int vocab, int num_chunks, Tensor(f!)? arrivals=None, "
-        "Tensor(g!)? tokens=None, Tensor? w1=None, Tensor(h!)? emb=None, bool pdl=False) -> ()");
+        "Tensor(g!)? tokens=None, Tensor? w1=None, Tensor(h!)? emb=None, bool pdl=False, bool evict_first=False) -> "
+        "()");
     m.def(
         "minimax_m31_markov_proposal(Tensor biased, Tensor temps, Tensor run_max, Tensor run_sum, Tensor slots, "
-        "Tensor(a!) probs, int vocab, int num_chunks, int num_pos, bool pdl=False) -> ()");
+        "Tensor(a!) probs, int vocab, int num_chunks, int num_pos, bool pdl=False, bool evict_first=False) -> ()");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)

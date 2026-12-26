@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
     from .trtllm import TrtllmAttentionMetadata
 
 
@@ -99,7 +101,7 @@ def store_mixed_precision_low_rows(metadata: "TrtllmAttentionMetadata", layer_id
 
     Called only for a layer that has a high layer (TrtllmAttentionMetadata.mixed_precision_kv_staging).
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     local_layer = manager.layer_offsets[layer_idx]
     num_seqs = metadata.num_seqs
     if num_seqs == 0:

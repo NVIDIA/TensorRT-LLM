@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
     _resolve_cosmos3_cross_attention_backend,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
@@ -197,8 +198,48 @@ def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
         assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
 
 
+@pytest.mark.cpu_only
+def test_cosmos3_cross_attention_keeps_nccl_with_ce_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
+    from tensorrt_llm._torch.visual_gen.attention.attention import Attention
+    from tensorrt_llm.visual_gen.args import ParallelConfig
+
+    plans: list[object] = []
+
+    def record_plan(inner: object, **kwargs: object) -> object:
+        plans.append(kwargs["ulysses_head_plan"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", record_plan)
+    # Equal Q/K/V head counts would otherwise attach a CE exchange.
+    pretrained = dict(_COSMOS3_TEST_CONFIG, num_key_value_heads=8)
+    config = _make_model_config(pretrained, ulysses_size=2)
+    config.parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="whole")
+    config.skip_create_weights_in_init = True
+    with torch.device("meta"):
+        cross = Cosmos3CrossAttention(
+            hidden_size=pretrained["hidden_size"],
+            num_attention_heads=pretrained["num_attention_heads"],
+            num_key_value_heads=pretrained["num_key_value_heads"],
+            head_dim=pretrained["head_dim"],
+            model_config=config,
+            recipe=QWEN3_RECIPE,
+        )
+        Attention(
+            hidden_size=pretrained["hidden_size"],
+            num_attention_heads=pretrained["num_attention_heads"],
+            num_key_value_heads=pretrained["num_key_value_heads"],
+            head_dim=pretrained["head_dim"],
+            config=config,
+        )
+    assert cross._is_cross_attention_layer
+    assert plans == [None, "whole"]
+
+
 def test_cosmos3_deco_cross_attention(require_deco_kernels):
-    """A fused generation projection still attends to a separate text prefix."""
+    """A fused generation projection still attends to a separate text prefix and tags each row."""
     device = require_deco_kernels()
 
     from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import DeCoAttention
@@ -222,14 +263,27 @@ def test_cosmos3_deco_cross_attention(require_deco_kernels):
     )
     kt[0].fill_(float("nan"))
     vt[0].fill_(float("nan"))
-    inputs = (q, k, v, kt, vt, [0, 16], None)
-    with patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as prepare:
+    # The generated rows hold 2000 video tokens and 48 audio tokens.
+    gen_runs = ((Modality.VISUAL, 2000), (Modality.AUDIO, 48))
+    inputs = (q, k, v, kt, vt, [0, 16], None, gen_runs)
+    with (
+        patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as prepare,
+        patch.object(
+            deco_attention, "smoothing_basis_inputs", wraps=deco_attention.smoothing_basis_inputs
+        ) as basis_inputs,
+    ):
         output = layer._forward_with_text_prefixes(*inputs)
         config.attention_metadata_state["attention_quant_ignored"] = True
         assert isinstance(layer.attn, VanillaAttention)
         ref = layer._forward_with_text_prefixes(*inputs).float()
     lengths = [(call.args[0].shape[1], call.args[1].shape[1]) for call in prepare.call_args_list]
     assert lengths == [(2048, 2048), (2048, 2064)]
+    generated = [0] * 2000 + [2] * 48
+    assert basis_inputs.call_count == 2
+    for call, text_len in zip(basis_inputs.call_args_list, (0, 16)):
+        query_tags, key_tags = call.args[5], call.kwargs["kv_token_tags"]
+        assert query_tags.tolist() == generated
+        assert key_tags.tolist() == [1] * text_len + generated
     assert (output.float() - ref).norm() < 0.5 * ref.norm()
 
 

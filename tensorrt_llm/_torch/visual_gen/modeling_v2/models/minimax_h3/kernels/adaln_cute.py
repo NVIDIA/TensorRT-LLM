@@ -11,6 +11,8 @@ Computes for ``D = 5376``, ``eps = 1e-5``, ``gate_col = 2``, ``shift_col = 3``, 
     m  = bf16(rmsnorm_bf16(x1, w, eps=1e-5) * (1 + mod[idx, 4]) + mod[idx, 3])
 """
 
+from typing import cast
+
 import torch
 
 from . import fused_adaln
@@ -439,12 +441,14 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
         off8 = Int64(tidx * 32)
         off4 = Int64(tidx * 16)
         row_off = Int64(row) * ROW_BYTES
-        x_p = mX.iterator.toint() + row_off
-        a_p = mA.iterator.toint() + row_off
-        x1_p = mX1.iterator.toint() + row_off
-        m_p = mM.iterator.toint() + row_off
-        w_p = mW.iterator.toint()
-        mod_p = mMod.iterator.toint() + Int64(k) * MOD_ROW_BYTES
+        x_ptr = cast(cute.Pointer, mX.iterator)
+        a_ptr = cast(cute.Pointer, mA.iterator)
+        x_p = x_ptr.toint() + row_off
+        a_p = a_ptr.toint() + row_off
+        x1_p = cast(cute.Pointer, mX1.iterator).toint() + row_off
+        m_p = cast(cute.Pointer, mM.iterator).toint() + row_off
+        w_p = cast(cute.Pointer, mW.iterator).toint()
+        mod_p = cast(cute.Pointer, mMod.iterator).toint() + Int64(k) * MOD_ROW_BYTES
 
         if tidx == 0:
             if row % PF_GRP == 0:
@@ -452,8 +456,8 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
                 nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
                 if nrow > 0:
                     pf_off = Int64(rp) * ROW_BYTES
-                    prefetch_l2(mX.iterator.toint() + pf_off, nrow * ROW_BYTES)
-                    prefetch_l2(mA.iterator.toint() + pf_off, nrow * ROW_BYTES)
+                    prefetch_l2(x_ptr.toint() + pf_off, nrow * ROW_BYTES)
+                    prefetch_l2(a_ptr.toint() + pf_off, nrow * ROW_BYTES)
         xv = _ld_row(x_p, off8, off4, STREAM)
         av = _ld_row(a_p, off8, off4, STREAM)
         gv = _ld_row(mod_p + GATE_OFF, off8, off4, KEEP)

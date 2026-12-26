@@ -18,7 +18,7 @@ The selection only steers prefetches, so outputs are unchanged by construction. 
 """
 
 from types import MappingProxyType
-from typing import Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import triton
@@ -176,8 +176,9 @@ class ExpertL2Prefetch:
     num_experts = 0
     num_ctas = 0
     stream: Optional[torch.cuda.Stream] = None
-    _backends: Mapping[int, torch.nn.Module] = MappingProxyType({})
-    _budget_ns: Mapping[int, int] = MappingProxyType({})
+    if not TYPE_CHECKING:
+        _backends = MappingProxyType({})
+        _budget_ns = MappingProxyType({})
 
     def __init__(
         self,
@@ -195,8 +196,8 @@ class ExpertL2Prefetch:
         self.num_experts = min(self.PICK_ROWS * top_k, NUM_LOCAL_MAX)
         self.num_ctas = -(-self.num_experts // 2)
         self.stream = stream
-        self._backends = {}
-        self._budget_ns = {}
+        self._backends: dict[int, torch.nn.Module] = {}
+        self._budget_ns: dict[int, int] = {}
 
     def register(self, layer_idx: int, backend: torch.nn.Module, issue_budget_ns: int = 0) -> None:
         if 0 <= layer_idx < self.num_layers:

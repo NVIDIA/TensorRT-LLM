@@ -9,6 +9,7 @@ current forward. `MultimodalInput` carries the executor boundary representation.
 Processor registration and encoder execution live outside this module.
 """
 
+import sys
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -1519,9 +1520,20 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
 @dataclass
 class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
+    embeds_max_bytes: int = 256 * 1024 * 1024
+    """The limit on the decoded image/video embedding bytes of one request.
+
+    At startup, OpenAIServer replaces it on its own copy with
+    TRTLLM_MM_EMBEDS_MAX_BYTES if that variable is set.
+    """
 
     def __post_init__(self) -> None:
         _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
+        limit = self.embeds_max_bytes
+        if type(limit) is not int or not 0 < limit <= sys.maxsize:
+            raise ValueError(
+                "MultimodalServerConfig.embeds_max_bytes must be a positive "
+                f"integer byte count of at most {sys.maxsize}, got {limit!r}.")
 
 
 def _update_hash(hasher, item: object) -> None:

@@ -325,11 +325,21 @@ class RuntimeHooks:
     # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
     # The factory owns its pack options. A subclass that skips the stock initializer
     # must implement begin, stage, flush(in_graph=...) and discard. The runner also
-    # reads open, issue_after_prepare, parallel_scatter, in_graph, early_copy, epoch
+    # reads open, parallel_scatter, in_graph, early_copy, epoch
     # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
+    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Custom packs and cross-attention tables keep
+    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
+    # own block tables.
+    # Placement requires managed worker affinity and a compatible launcher memory policy.
+    # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
+    # Larger buffers and VMM misses use registered host pages. If placement fails,
+    # the executor falls back to the usual PyTorch allocator.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
@@ -362,6 +372,9 @@ class RuntimeHooks:
     merge_tuned_tactics_across_ranks: bool = False
     # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
+    # None skips the multi-step protocol. Participating models report their
+    # local opt-in so TP ranks can agree before graph capture and scheduling.
+    multistep_decode_graph: Optional[bool] = None
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning
@@ -438,7 +451,7 @@ class RuntimeHooks:
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
-    # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
+    # With long-prefill demotion enabled by config or environment, the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the
     # radix tree (read-only probe), a request that already holds its cache is judged by its exact
@@ -558,7 +571,8 @@ class RuntimeHooks:
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
-    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # Read at executor loop entry, and once the model is loaded, where a pin keeps the executor's result host waits
+    # spinning (host_completion.py); TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0

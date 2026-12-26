@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
+from fastapi import Request
 from test_common.serve.app_factory import AggConfig
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -78,7 +79,14 @@ async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_e
         side_effect=lambda *args, **kwargs: ([], asyncio.sleep(0, result=(None, None)), {}, []),
     ):
         response = await server.openai_mm_encoder(
-            request, server._synthetic_request(request.model_dump(exclude_none=True))
+            request,
+            Request(
+                {
+                    "type": "http",
+                    "headers": [],
+                    "state": {"no_client_connection": True, "perf_metrics_records": []},
+                }
+            ),
         )
     gc.collect()
 

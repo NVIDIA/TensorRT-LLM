@@ -14,14 +14,10 @@
 # limitations under the License.
 """Identity, FutureWarning and old-path-import checks of the kept serve shims.
 
-``SHIM_ROWS`` starts empty: only the pull requests that keep an old import path
-as a shim (old paths that code outside the repository imports) add rows here.
-Each row then checks that the old name is the same object as the new one, that
-the shim warns with the expected ``FutureWarning``, and that nothing inside the
-repository imports the old path. The self-tests below prove the three checks
-can fail, so the empty table is not vacuous.
+Each row checks object identity, the warning and imports of the old path.
 """
 
+import ast
 import sys
 import textwrap
 from pathlib import Path
@@ -33,8 +29,127 @@ pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Rows are added only by the pull requests that create the kept shims.
-SHIM_ROWS: tuple = ()
+_TOOL_EXPORTS = {
+    "": ("ToolParserFactory",),
+    ".base_tool_parser": ("warn_if_tool_call_unparsed", "BaseToolParser"),
+    ".core_types": ("ToolCallItem", "StreamingParseResult", "StructureInfo"),
+    ".deepseekv31_parser": ("DeepSeekV31Parser",),
+    ".deepseekv32_parser": ("DeepSeekV32Parser",),
+    ".deepseekv3_parser": ("DeepSeekV3Parser",),
+    ".deepseekv41_parser": ("DeepSeekV41Parser",),
+    ".deepseekv4_parser": ("DeepSeekV4Parser",),
+    ".gemma4_parser": ("BOT_TOKEN", "EOT_TOKEN", "STRING_DELIM", "CALL_PREFIX", "Gemma4ToolParser"),
+    ".glm47_parser": ("Glm47ToolParser",),
+    ".glm4_parser": (
+        "parse_argument_text",
+        "get_argument_type",
+        "parse_arguments",
+        "parse_argument_pairs",
+        "Glm4ToolParser",
+    ),
+    ".inkling_tool_parser": ("InklingToolParser",),
+    ".kimi_k2_tool_parser": ("KimiK2ToolParser",),
+    ".kimi_k3_tool_parser": ("KimiK3ToolParser",),
+    ".minimax_m2_parser": ("MiniMaxM2ToolParser",),
+    ".minimax_m3_parser": ("MiniMaxM3ToolParser",),
+    ".mistral_large_4_parser": ("TOOL_CALLS", "ARGS", "EOS", "MistralLarge4ToolParser"),
+    ".musespark_parser": ("MuseSparkToolParser",),
+    ".poolside_v1_parser": (
+        "TOOL_CALL_START",
+        "TOOL_CALL_END",
+        "ARG_KEY_START",
+        "ARG_KEY_END",
+        "ARG_VALUE_START",
+        "ARG_VALUE_END",
+        "PoolsideV1ToolParser",
+    ),
+    ".qwen3_coder_parser": ("Qwen3CoderToolParser", "Qwen4ToolParser"),
+    ".qwen3_tool_parser": ("Qwen3ToolParser",),
+    ".tool_parser_factory": (
+        "MODEL_TYPE_TO_TOOL_PARSER",
+        "resolve_auto_tool_parser",
+        "ToolParserFactory",
+    ),
+    ".utils": (
+        "find_common_prefix",
+        "partial_json_loads",
+        "is_complete_json",
+        "infer_type_from_json_schema",
+    ),
+}
+SHIM_ROWS = tuple(
+    ShimRow(
+        f"tensorrt_llm.serve.tool_parser{suffix}",
+        name,
+        f"tensorrt_llm.serve.parsers.tool{suffix}",
+        "a future release",
+    )
+    for suffix, names in _TOOL_EXPORTS.items()
+    for name in names
+)
+
+
+_REASONING_EXPORTS = {
+    "base": ("ReasoningParserResult", "BaseReasoningParser", "IdentityReasoningParser"),
+    "deepseek_r1": ("DeepSeekR1Parser",),
+    "glm": ("GlmReasoningParser",),
+    "qwen4": ("Qwen4ReasoningParser",),
+    "qwen3_5": ("Qwen35ReasoningParser",),
+    "deepseek_v4": ("DeepSeekV4ReasoningParser",),
+    "deepseek_v41": ("DeepSeekV41ReasoningParser",),
+    "poolside_v1": ("PoolsideV1ReasoningParser",),
+    "minimax_m3": ("MiniMaxM3ReasoningParser",),
+    "nemotron_v3": ("NemotronV3ReasoningParser",),
+    "gemma4": ("Gemma4ReasoningParser",),
+    "kimi_k2": ("KimiK2ReasoningParser",),
+    "kimi_k3": ("KimiK3ReasoningParser",),
+    "beam_harmony_text": ("BeamHarmonyTextParser",),
+    "kimi_k31": ("KimiK31ReasoningParser",),
+    "mistral_large_4": ("MistralLarge4ReasoningParser",),
+    "musespark": ("MuseSparkReasoningParser",),
+    "inkling": ("InklingReasoningParser",),
+    "resolvers": ("DEEPSEEK_R1_ONLY_MODEL_TYPES", "AutoReasoningParserResult"),
+    "registry": (
+        "register_reasoning_parser",
+        "ReasoningParserFactory",
+        "MODEL_TYPE_TO_REASONING_PARSER",
+        "detect_auto_reasoning_parser",
+        "resolve_auto_reasoning_parser",
+    ),
+}
+SHIM_ROWS += tuple(
+    ShimRow(
+        "tensorrt_llm.llmapi.reasoning_parser",
+        name,
+        f"tensorrt_llm.llmapi.reasoning.{module}",
+        "a future release",
+    )
+    for module, names in _REASONING_EXPORTS.items()
+    for name in names
+)
+
+
+def test_pure_shims() -> None:
+    modules = {row.old_module for row in SHIM_ROWS}
+    root = REPO_ROOT / "tensorrt_llm/serve/tool_parser"
+    assert {p.stem for p in root.glob("*.py")} == {
+        suffix.lstrip(".") or "__init__" for suffix in _TOOL_EXPORTS
+    }
+    for module in modules:
+        path = REPO_ROOT.joinpath(*module.split("."))
+        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+        exports = {row.name for row in SHIM_ROWS if row.old_module == module}
+        for node in ast.parse(path.read_text()).body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "__all__":
+                assert set(ast.literal_eval(node.value)) == exports
+                continue
+            assert isinstance(node, ast.Expr) and (
+                isinstance(node.value, ast.Constant)
+                or isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func) == "warnings.warn"
+            ), f"{module} is a compatibility shim. Move implementations to the new package."
 
 
 def test_shim_identity():
@@ -82,7 +197,7 @@ def shim_package(tmp_path, monkeypatch):
             from {pkg}.new import TABLE, X
 
             warnings.warn(
-                "{pkg}.good has moved to {pkg}.new and will be removed in 1.6.0.",
+                "{pkg}.good has moved to {pkg}.new and will be removed in a future release.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -105,7 +220,7 @@ def shim_package(tmp_path, monkeypatch):
                 if name in _LAZY_NAMES:
                     warnings.warn(
                         f"{pkg}.lazy.{{name}} has moved to {pkg}.new "
-                        "and will be removed in 1.6.0.",
+                        "and will be removed in a future release.",
                         FutureWarning,
                         stacklevel=2,
                     )
@@ -140,7 +255,7 @@ def shim_package(tmp_path, monkeypatch):
             from {pkg}.new import X
 
             warnings.warn(
-                "{pkg}.sub has moved to {pkg}.new and will be removed in 1.6.0.",
+                "{pkg}.sub has moved to {pkg}.new and will be removed in a future release.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -156,7 +271,7 @@ def shim_package(tmp_path, monkeypatch):
             from {pkg}.new import X
 
             warnings.warn(
-                "{pkg}.sub.mod has moved to {pkg}.new and will be removed in 1.6.0.",
+                "{pkg}.sub.mod has moved to {pkg}.new and will be removed in a future release.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -179,7 +294,7 @@ def shim_package(tmp_path, monkeypatch):
 
 
 def _row(pkg, module, name, **kwargs):
-    retire_in = kwargs.pop("retire_in", "1.6.0")
+    retire_in = kwargs.pop("retire_in", "a future release")
     return ShimRow(f"{pkg}.{module}", name, f"{pkg}.new", retire_in=retire_in, **kwargs)
 
 

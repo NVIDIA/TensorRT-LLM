@@ -157,7 +157,7 @@ class ImageGenerationEval:
     )
     @click.pass_context
     def command(
-        ctx,
+        ctx: click.Context,
         visual_gen_args: str | None,
         evaluator: str,
         evaluator_options: str | None,

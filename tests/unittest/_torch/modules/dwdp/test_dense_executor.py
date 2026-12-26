@@ -151,8 +151,18 @@ def test_shutdown_exits_the_manager_it_holds_once_after_the_kv_caches(
             Mapping(world_size=8, rank=5, tp_size=4, pp_size=2, enable_attention_dp=True),
             [4, 5, 6, 7],
         ),
+        (
+            Mapping(
+                world_size=8,
+                rank=3,
+                tp_size=1,
+                cp_size=8,
+                cp_config={"cp_type": "ULYSSES"},
+            ),
+            list(range(8)),
+        ),
     ],
-    ids=["tp4", "second_pp_stage"],
+    ids=["tp4", "second_pp_stage", "ulysses_cp8"],
 )
 def test_standalone_group_is_a_sub_communicator_over_the_tp_group(
     monkeypatch: pytest.MonkeyPatch, mapping: Mapping, tp_group: list[int]
@@ -168,7 +178,7 @@ def test_standalone_group_is_a_sub_communicator_over_the_tp_group(
 
     group = standalone_group(mapping)
 
-    assert mapping.tp_group == tp_group
+    assert list(dense_manager.dense_group(mapping).ranks) == tp_group
     world.group.Incl.assert_called_once_with(tp_group)
     world.Create_group.assert_called_once_with(
         world.group.Incl.return_value, tag=STANDALONE_GROUP_TAG
@@ -296,3 +306,191 @@ def test_a_standalone_setup_refuses_a_model_without_dense_roots_before_its_group
             manager.setup(model)
         assert sm_reserve() == 30
         assert manager.dense is None
+
+
+def test_ulysses_cp_setup_rank_size_comm_ownership_and_deepcopy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ulysses CP setup passes CP rank/size, frees created comms on success/failure, and keeps caller comms."""
+    import copy
+
+    from tensorrt_llm.mapping import CpType
+
+    mapping = Mapping(
+        world_size=8, rank=3, tp_size=1, cp_size=8, cp_config={"cp_type": CpType.ULYSSES}
+    )
+    group = dense_manager.dense_group(mapping)
+    assert group is not None and group.name == "Ulysses CP"
+    assert (group.rank, group.size, group.ranks) == (3, 8, tuple(range(8)))
+
+    seen = []
+    created_comms = []
+
+    def fake_standalone_group(_m: Mapping) -> MagicMock:
+        c = MagicMock()
+        created_comms.append(c)
+        return c
+
+    def fake_setup(model, transfer, comm, *, dwdp_rank, dwdp_size, **_kwargs):
+        seen.append((dwdp_rank, dwdp_size, comm))
+        if len(seen) == 2:
+            raise DenseSetupError("injected setup failure")
+        return None
+
+    monkeypatch.setattr(dense_manager, "dense_roots_available", lambda _m: True)
+    monkeypatch.setattr(dense_manager, "standalone_group", fake_standalone_group)
+    monkeypatch.setattr(dense_manager, "setup_dense_dwdp", fake_setup)
+
+    manager = DenseDwdpManager(
+        DenseMode.STANDALONE, mapping=mapping, config=DenseConfig(enabled=True)
+    )
+    assert copy.deepcopy(manager) is manager
+
+    with manager:
+        # Created communicator: freed once on success and once on failure.
+        manager.setup(nn.Module(), device_id=0)
+        assert seen[-1][:2] == (3, 8)
+        created_comms[0].Free.assert_called_once()
+
+        with pytest.raises(DenseSetupError, match="injected setup failure"):
+            manager.setup(nn.Module(), device_id=0)
+        created_comms[1].Free.assert_called_once()
+
+        # Caller-supplied communicator: never freed by manager.setup().
+        caller_comm = MagicMock()
+        manager.setup(nn.Module(), comm=caller_comm, device_id=0)
+        assert seen[-1] == (3, 8, caller_comm)
+        caller_comm.Free.assert_not_called()
+
+
+def test_deferred_materialization_helpers_and_loader_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred meta tensors stay on meta until load_deferred_weights runs (and reject sleep)."""
+    import torch
+
+    from tensorrt_llm._torch.models.checkpoints import memory_init
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator
+
+    mod = nn.Module()
+    deferred = nn.Parameter(torch.empty((4, 4), device="meta"))
+    setattr(deferred, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+    mod.register_parameter("w", deferred)
+    assert memory_init.is_deferred_tensor(deferred)
+    assert memory_init.has_deferred_tensors(mod)
+
+    engine = SimpleNamespace(model=mod)
+    with pytest.raises(RuntimeError, match="no load_deferred_weights"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    mod.load_deferred_weights = lambda: None
+    with pytest.raises(RuntimeError, match="sleep mode does not support"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=True)
+
+    with pytest.raises(RuntimeError, match="left weights on the meta device"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    # Replacing with an unmarked meta tensor must still be rejected.
+    mod.load_deferred_weights = lambda: mod.register_parameter(
+        "w", nn.Parameter(torch.empty((4, 4), device="meta"))
+    )
+    with pytest.raises(RuntimeError, match="left weights on the meta device: w"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    # Re-mark and materialize onto a real device (CPU stand-in); mock CUDA-only logging/sync.
+    mod.register_parameter("w", deferred)
+    mod.load_deferred_weights = lambda: mod.register_parameter("w", nn.Parameter(torch.zeros(4, 4)))
+    sync_mock = MagicMock()
+    log_mock = MagicMock()
+    monkeypatch.setattr(torch.cuda, "synchronize", sync_mock)
+    monkeypatch.setattr(py_executor_creator, "log_memory_usage", log_mock)
+    py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+    sync_mock.assert_called_once()
+    log_mock.assert_called_once_with("after loading the deferred weights")
+    assert not memory_init.has_deferred_tensors(mod)
+    assert not mod.w.is_meta
+
+
+def test_init_meta_tensors_skip_deferred_is_opt_in_and_preserves_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default init_meta_tensors_on_cuda materializes deferred tensors (GMS/DUMMY), keeping aliases."""
+    import torch
+
+    from tensorrt_llm._torch.models.checkpoints import memory_init
+
+    monkeypatch.setattr(
+        memory_init.torch,
+        "empty_like",
+        lambda t, device=None: torch.empty(t.shape, dtype=t.dtype, device="cpu"),
+    )
+
+    def _make_aliased_model() -> nn.Module:
+        m = nn.Module()
+        shared = torch.empty((4, 4), device="meta")
+        setattr(shared, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+        m.register_buffer("a", shared)
+        m.register_buffer("b", shared)
+        return m
+
+    # skip_deferred=True leaves deferred buffers on meta.
+    deferred_mod = _make_aliased_model()
+    memory_init.init_meta_tensors_on_cuda(deferred_mod, skip_deferred=True)
+    assert deferred_mod.a.is_meta and deferred_mod.b.is_meta
+
+    # Default skip_deferred=False materializes both buffers to one shared storage.
+    eager_mod = _make_aliased_model()
+    memory_init.init_meta_tensors_on_cuda(eager_mod)
+    assert not eager_mod.a.is_meta and not eager_mod.b.is_meta
+    assert eager_mod.a.untyped_storage().data_ptr() == eager_mod.b.untyped_storage().data_ptr()
+
+
+def test_allocate_model_on_cuda_auto_vs_dummy_deferred(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUTO leaves marked tensors on meta while moving ordinary tensors; DUMMY materializes all."""
+    import torch
+
+    from tensorrt_llm._torch.models.checkpoints import memory_init
+    from tensorrt_llm.llmapi.llm_args import LoadFormat
+
+    monkeypatch.setattr(
+        memory_init.torch,
+        "empty_like",
+        lambda t, device=None: torch.empty(t.shape, dtype=t.dtype, device="cpu"),
+    )
+    monkeypatch.setattr(memory_init, "get_rank_model_storage", lambda _m: 0)
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
+
+    def _make_model() -> nn.Module:
+        m = nn.Module()
+        m.register_parameter("ordinary", nn.Parameter(torch.empty((2, 2), device="meta")))
+        p = nn.Parameter(torch.empty((2, 2), device="meta"))
+        setattr(p, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+        m.register_parameter("deferred_p", p)
+        b = torch.empty((2, 2), device="meta")
+        setattr(b, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+        m.register_buffer("deferred_b", b)
+        return m
+
+    auto_mod = _make_model()
+    memory_init.allocate_model_on_cuda(
+        auto_mod,
+        is_meta_init=True,
+        load_format=LoadFormat.AUTO,
+        model_weights_memory_tag=None,
+        model_weights_restore_mode=None,
+    )
+    assert not auto_mod.ordinary.is_meta
+    assert auto_mod.deferred_p.is_meta and auto_mod.deferred_b.is_meta
+
+    dummy_mod = _make_model()
+    memory_init.allocate_model_on_cuda(
+        dummy_mod,
+        is_meta_init=True,
+        load_format=LoadFormat.DUMMY,
+        model_weights_memory_tag=None,
+        model_weights_restore_mode=None,
+    )
+    assert not dummy_mod.ordinary.is_meta
+    assert not dummy_mod.deferred_p.is_meta and not dummy_mod.deferred_b.is_meta

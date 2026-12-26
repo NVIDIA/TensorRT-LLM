@@ -23,6 +23,7 @@ import os
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
 import gc
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -31,8 +32,10 @@ import torch.nn.functional as F
 from diffusers.models.transformers.transformer_wan import (
     WanTransformer3DModel as HFWanTransformer3DModel,
 )
+from transformers.modeling_utils import local_torch_dtype
 from utils.llm_data import get_checkpoint
 
+from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
@@ -40,6 +43,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     VisualGenArgs,
 )
 from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
+from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -104,7 +108,7 @@ def _load_models(checkpoint_dir: str):
 
     # Initialize our model with the exact same weights as the HF model.
     our_model.load_weights({k: v for k, v in hf_model.state_dict().items()})
-    # Cast non-Linear embedder submodules (time_embedder, text_embedder) to target dtype.
+    # Run post-load hooks: text projection takes the target dtype; timestep MLP stays FP32.
     our_model.post_load_weights()
 
     return hf_model, our_model
@@ -222,6 +226,109 @@ class TestWanUnit:
     """Fast unit tests — random weights, no checkpoint required."""
 
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _make_precision_models(
+        self,
+        num_layers: int,
+        expand_timesteps: bool = False,
+        construction_dtype: torch.dtype = torch.float32,
+    ) -> tuple[HFWanTransformer3DModel, WanTransformer3DModel]:
+        config = dict(
+            patch_size=(1, 1, 1),
+            num_attention_heads=1,
+            attention_head_dim=128,
+            in_channels=16,
+            out_channels=16,
+            text_dim=32,
+            freq_dim=32,
+            ffn_dim=256,
+            num_layers=num_layers,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+        )
+        with torch.random.fork_rng():
+            torch.manual_seed(123)
+            with local_torch_dtype(torch.float32):
+                reference = HFWanTransformer3DModel(**config).eval()
+            model_config = _make_model_config(
+                {
+                    **WAN_1_3B_CONFIG,
+                    **config,
+                    "hidden_size": 128,
+                    "expand_timesteps": expand_timesteps,
+                }
+            )
+            with local_torch_dtype(construction_dtype), MetaInitMode():
+                model = WanTransformer3DModel(model_config=model_config)
+            loader = PipelineLoader(VisualGenArgs(model="synthetic"), device=str(self.DEVICE))
+            loader._materialize_meta_tensors(model)
+            model.eval()
+        return reference, model
+
+    @torch.no_grad()
+    @pytest.mark.parametrize("construction_dtype", [torch.float32, torch.bfloat16])
+    def test_checkpoint_preserves_fp32_parameters(self, construction_dtype: torch.dtype) -> None:
+        """Loading BF16 projections preserves the checkpoint's FP32 conditioning parameters."""
+        reference, model = self._make_precision_models(
+            num_layers=1, construction_dtype=construction_dtype
+        )
+        weights = reference.state_dict()
+        model.load_weights(dict(weights))
+        model.post_load_weights()
+
+        parameters = dict(model.named_parameters())
+        for name, expected in weights.items():
+            if (
+                name.endswith("scale_shift_table")
+                or name.startswith("condition_embedder.time_embedder.")
+                or _is_fp32_layernorm_param(name)
+            ):
+                actual = parameters[name]
+                assert actual.dtype == torch.float32, f"{name} must remain FP32"
+                torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    @torch.no_grad()
+    @pytest.mark.parametrize("expand_timesteps", [False, True])
+    def test_output_modulation_preserves_fp32_normalization(
+        self, tmp_path: Path, expand_timesteps: bool
+    ) -> None:
+        """The output head rounds after FP32 normalization and modulation."""
+        checkpoint, model = self._make_precision_models(
+            num_layers=0, expand_timesteps=expand_timesteps
+        )
+        for parameter in checkpoint.parameters():
+            parameter.zero_()
+        for channel in range(16):
+            checkpoint.patch_embedding.weight[channel, channel, 0, 0, 0] = 1
+            checkpoint.proj_out.weight[channel, channel] = 1
+        checkpoint.scale_shift_table[:, 0].fill_(0.125)
+        checkpoint.scale_shift_table[:, 1].fill_(0.5)
+        checkpoint.save_pretrained(tmp_path)
+        reference = HFWanTransformer3DModel.from_pretrained(
+            tmp_path, torch_dtype=torch.bfloat16
+        ).to(self.DEVICE)
+        model.load_weights(dict(checkpoint.state_dict()))
+        model.post_load_weights()
+
+        hidden_states = torch.linspace(-3, 3, 64, device=self.DEVICE).to(torch.bfloat16)
+        hidden_states = hidden_states.reshape(1, 16, 1, 2, 2)
+        timestep = torch.tensor([500.0], device=self.DEVICE)
+        if expand_timesteps:
+            timestep = torch.tensor([[0.0, 500.0, 500.0, 500.0]], device=self.DEVICE)
+        encoder_hidden_states = torch.zeros(1, 1, 32, device=self.DEVICE, dtype=torch.bfloat16)
+        expected = reference(
+            hidden_states=hidden_states,
+            timestep=timestep,
+            encoder_hidden_states=encoder_hidden_states,
+            return_dict=False,
+        )[0]
+        actual = model(
+            hidden_states=hidden_states,
+            timestep=_normalize_wan_timestep(timestep),
+            encoder_hidden_states=encoder_hidden_states,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_model_structure(self):
         """FFN uses up_proj / down_proj naming (TRT-LLM convention)."""

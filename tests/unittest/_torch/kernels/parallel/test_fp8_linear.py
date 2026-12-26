@@ -22,7 +22,8 @@ import torch
 from _torch.helpers import calc_diff, isolate_autotuner_cache
 from utils.util import skip_pre_hopper
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import (IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+                                                gmem_ptr)
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -177,6 +178,154 @@ def test_cute_dsl_per_tensor_fp8(m: int, k: int, n: int, dtype: torch.dtype,
         dtype,
         f"m={m}, k={k}, n={n}, dtype={dtype}, use_tvm_ffi={use_tvm_ffi}",
     )
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
+@pytest.mark.parametrize("m,n,cluster_n", [(128, 256, 1), (256, 128, 2)])
+def test_rubin_fp8_direct_store_partial_cluster(m: int, n: int, cluster_n: int):
+    """CTAs outside the output must not store into the next row or past C."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from cutlass.cute.typing import Float8E4M3FN, Float32
+
+    from tensorrt_llm._torch.kernels.rubin.dense_gemm_persistent import \
+        SM107PersistentDenseGemmKernel
+
+    k = 512
+    cluster = (2, cluster_n)
+    gemm = SM107PersistentDenseGemmKernel(
+        acc_dtype=Float32,
+        use_2cta_instrs=True,
+        mma_tiler=(256, 128, 128),
+        mma_inst_shape=(256, 128, 64),
+        cluster_shape_mn=cluster,
+        use_tma_store=False,
+    )
+    a = torch.ones((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.ones((n, k), device="cuda", dtype=torch.float8_e4m3fn)
+    # Reserve the padded cluster so an incorrect store is safe to observe.
+    storage = torch.full((256, 256), -1., device="cuda", dtype=torch.bfloat16)
+    out = storage.flatten()[:m * n].view(m, n)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    c_view = out.view(1, m, n).permute(1, 2, 0)
+    c = from_dlpack(c_view).mark_layout_dynamic(leading_dim=1)
+    scale_ptr = gmem_ptr(scale, Float32, assumed_align=16)
+    args = (m, n, k, gmem_ptr(a, Float8E4M3FN, assumed_align=16),
+            gmem_ptr(b, Float8E4M3FN,
+                     assumed_align=16), scale_ptr, scale_ptr, c)
+    compiled = cute.compile(gemm.wrapper,
+                            *args,
+                            max_active_clusters=1,
+                            stream=stream)
+    compiled(*args, stream)
+    assert torch.all(out == k)
+    assert torch.all(storage.flatten()[m * n:] == -1)
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
+@pytest.mark.parametrize("two_cta,use_tvm_ffi", [(False, False), (True, True)])
+def test_rubin_fp8_direct_store_cache(two_cta: bool, use_tvm_ffi: bool,
+                                      monkeypatch: pytest.MonkeyPatch):
+    """Full and padded clusters share a kernel for each output alignment."""
+    from types import SimpleNamespace
+
+    import cutlass.cute as cute
+    from cutlass.cute.typing import BFloat16, Float8E4M3FN
+
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+    runner_cls = ops.CuteDSLFp8RubinPerTensorGemmRunner
+    monkeypatch.setattr(runner_cls, "kernel_cache", {})
+    runner = runner_cls(use_tvm_ffi=use_tvm_ffi)
+    tile_m, inst_m, full_m = (512, 256, 512) if two_cta else (128, 128, 256)
+    tactic = (two_cta, (tile_m, 128, 128), (inst_m, 128, 64), (2, 2), False,
+              "m")
+    k = 512
+    rows = torch.arange(2 * full_m, device="cuda") % 7 - 3
+    cols = torch.arange(256, device="cuda") % 5 - 2
+    a = rows[:, None].expand(-1, k).to(torch.float8_e4m3fn).contiguous()
+    b = cols[:, None].expand(-1, k).to(torch.float8_e4m3fn).contiguous()
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    # Reserve the entire padded cluster. Redirect only the runner's output allocation.
+    storage = torch.empty(2 * full_m * 256 + 32,
+                          device="cuda",
+                          dtype=torch.bfloat16)
+    offset = 0
+
+    def allocate_output(m, n, **kwargs):
+        return storage[offset:offset + m * n].view(m, n)
+
+    monkeypatch.setattr(ops, "torch",
+                        SimpleNamespace(empty=allocate_output, cuda=torch.cuda))
+    compile_kernel = cute.compile
+    builds = []
+
+    def record_compile(wrapper, *args, **kwargs):
+        kernel = getattr(wrapper, "__self__", None)
+        if isinstance(kernel, runner.kernel_class):
+            builds.append(kernel)
+        return compile_kernel(wrapper, *args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", record_compile)
+
+    def check(m, n):
+        storage.fill_(-1)
+        out = runner.forward([a[:m], b[:n], scale, scale], tactic)
+        assert out.data_ptr() == storage[offset:].data_ptr()
+        expected = rows[:m, None] * cols[None, :n] * k
+        assert torch.equal(out, expected.to(out.dtype))
+        assert torch.all(storage[:offset] == -1)
+        assert torch.all(storage[offset + m * n:] == -1)
+
+    cases = [(full_m, 256), (full_m // 2, 256), (full_m, 128),
+             (2 * full_m, 256)]
+    for order in (cases, cases[1:] + cases[:1]):
+        runner.kernel_cache.clear()
+        builds.clear()
+        for m, n in order:
+            check(m, n)
+        assert len(builds) == len(runner.kernel_cache) == 1
+        for m, n in cases:
+            assert builds[0].can_implement((m, n, k, 1), Float8E4M3FN,
+                                           Float8E4M3FN, BFloat16, "k", "k",
+                                           "n")
+
+    # An offset of one BF16 element invalidates the vector alignment guarantee.
+    offset = 1
+    check(full_m, 256)
+    offset = 0
+    check(full_m // 2, 256)
+    assert len(builds) == len(runner.kernel_cache) == 2
+
+    # Aligned pointers alone do not guarantee packed input rows.
+    for bad_a, bad_b in ((a[::2], b), (a[:full_m], b[::2]),
+                         (a[:1].expand(full_m, k), b)):
+        with pytest.raises(ValueError, match="contiguous"):
+            runner.forward([bad_a, bad_b, scale, scale], tactic)
+
+    # The default TMA tactic bypasses can_implement.
+    for bad_a, bad_b in ((a[:full_m], b[:129]),
+                         (a[:full_m, :k - 8].contiguous(),
+                          b[:, :k - 8].contiguous())):
+        with pytest.raises(ValueError, match="16-byte aligned rows"):
+            runner.forward([bad_a, bad_b, scale, scale], -1)
+    assert len(builds) == 2
+
+    # The cached TVM FFI path also requires aligned input pointers.
+    if use_tvm_ffi:
+        bad_a = a.flatten()[1:1 + full_m * k].view(full_m, k)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            runner.forward([bad_a, b, scale, scale], tactic)
 
 
 @pytest.mark.skipif(

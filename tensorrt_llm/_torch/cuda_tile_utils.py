@@ -18,6 +18,7 @@ import importlib.metadata
 import os
 import platform
 import shutil
+from pathlib import Path
 
 import torch
 
@@ -67,7 +68,7 @@ if platform.system() != "Windows" and torch.cuda.device_count() > 0:
         elif tileiras_files := importlib.metadata.files("nvidia-cuda-tileiras"):
             for pkg_file in tileiras_files:
                 if pkg_file.name == "tileiras":
-                    tileiras_dir = pkg_file.locate().parent
+                    tileiras_dir = Path(pkg_file.locate()).parent
                     os.environ["PATH"] = f"{os.environ['PATH']}:{tileiras_dir}"
                     break
             assert shutil.which("tileiras") is not None

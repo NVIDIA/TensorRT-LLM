@@ -317,7 +317,7 @@ class FrameDecoder:
 
     def decode(
         self,
-        frame: ProtoMessage | wire_codec.DecodedFrame,
+        frame: pb.output_pb2.Frame | wire_codec.DecodedFrame,
         *,
         active_handles: Collection[int] | None = None,
     ) -> list[DecodedRow]:
@@ -607,7 +607,7 @@ class FrameDecoder:
         return None
 
     def _apply_time_breakdown(
-        self, st: SequenceAssemblyState, tb: ProtoMessage
+        self, st: SequenceAssemblyState, tb: pb.output_pb2.TimeBreakdown
     ) -> DecodedTimeBreakdown | None:
         ref_kind = tb.WhichOneof("payload_ref")
         if ref_kind is not None:

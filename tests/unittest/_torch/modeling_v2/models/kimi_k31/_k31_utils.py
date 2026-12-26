@@ -341,3 +341,28 @@ def bf16_deviation(out: torch.Tensor, ref: torch.Tensor) -> tuple[float, float]:
     element = ((o - r).abs() / row).max().item() / ULP[torch.bfloat16]
     rms = ((o - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt().clamp_min(1e-9)).item()
     return element, rms / ULP[torch.bfloat16]
+
+
+def mxfp8_dequant_mismatches(
+    codes: torch.Tensor, scales: torch.Tensor, r_codes: torch.Tensor, r_scales: torch.Tensor
+) -> int:
+    """The elements of a dequantized MXFP8 tensor that differ from the reference's by more than one E4M3 step.
+
+    ``codes`` is (rows, width) E4M3 and ``scales`` holds one E8M0 byte per group of 32 elements. Both sides are
+    dequantized (element * 2^(scale - 127)). One step is 2^-3 of the reference value, and at least 2^-9 of the
+    reference group scale, doubled for a kernel scale one power of two above the reference's: a byte may differ
+    where the BF16 latent rounds the other way, and a group's scale may then differ by a power of two. The
+    tolerance comes from the reference alone, so a kernel scale that is far too large cannot hide zeroed or wrong
+    groups. A non-finite value on either side (an E4M3 NaN code or an E8M0 NaN scale) counts as a mismatch."""
+    rows, width = codes.shape
+    groups = width // 32
+
+    def dequant(c, sf):
+        scale = torch.exp2(sf.reshape(rows, groups).float() - 127).unsqueeze(-1)
+        return c.reshape(rows, groups, 32).float() * scale, scale
+
+    got, _ = dequant(codes, scales)
+    want, want_scale = dequant(r_codes, r_scales)
+    tolerance = want.abs() * 2**-3 + want_scale * 2**-8
+    bad = ((got - want).abs() > tolerance) | ~torch.isfinite(got) | ~torch.isfinite(want)
+    return int(bad.sum())

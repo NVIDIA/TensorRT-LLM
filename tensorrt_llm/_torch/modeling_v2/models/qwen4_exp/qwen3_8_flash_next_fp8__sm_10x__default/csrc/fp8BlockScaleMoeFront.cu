@@ -271,7 +271,8 @@ __global__ void __launch_bounds__(kNumThreads) moeFrontKernel(Data params, int32
     for (int e = 0; e < kScanItemsPerThread; e++)
     {
         int32_t const expert = threadIdx.x * kScanItemsPerThread + e;
-        smemExpertOffset[expert] = ctaOffset[e] * tileN;
+        int32_t const expertOffset = ctaOffset[e] * tileN;
+        smemExpertOffset[expert] = expertOffset;
         if (blockIdx.x == 0 && expert < params.numLocalExperts)
         {
             for (int32_t cta = 0; cta < numCta[e]; cta++)
@@ -281,6 +282,11 @@ __global__ void __launch_bounds__(kNumThreads) moeFrontKernel(Data params, int32
                 int32_t const mnLimit2 = ctaOffset[e] * tileN + count[e];
                 params.ptrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
             }
+        }
+        if (expert < params.numLocalExperts)
+        {
+            routing::fillPermutedIdxPadding(params.ptrPermutedIdxToTokenIdx, expertOffset + count[e],
+                expertOffset + numCta[e] * tileN, blockIdx.x, routeCtas);
         }
     }
     if (blockIdx.x == 0 && threadIdx.x == 0)

@@ -8,14 +8,14 @@ check, and ``H3UlyssesAttention`` otherwise. The wrapper uses the peer-write exc
 groups and calls that pass their own checks and runs the all-to-all exchange of its base class
 for the others:
 
-* layer (``wrap_peer_write_attention``, at construction): an FA4 adapter and a runtime that
-  owns the exchange;
+* layer (``wrap_peer_write_attention``, at construction): an FA4 or unquantized dense CUTEDSL
+  adapter and a runtime that owns the exchange;
 * group (``UlyssesPeerWrite.prepare``, collective, once the weights are loaded): the Ulysses
   group is the world group with 2, 4 or 8 ranks, SM100, SM103 or SM107 on every rank, on one
   node with peer access and native peer atomics or on nodes of one multi-node NVLink domain,
   and symmetric memory;
 * call (``_peer_write_decline``): BF16, batch 1, heads divisible by the ranks, a power-of-two
-  head dimension, no autograd, no adapter input besides the key-padding mask.
+  head dimension, no autograd, no adapter input besides the padding inputs.
 
 Every check reads facts that all ranks of the group share, so the ranks decide alike.
 
@@ -27,13 +27,13 @@ projects Q/K/V locally and hands them to the exchange. The kernel is compiled at
 ``prepare`` has accepted the layer's group (``H3UlyssesPeerWriteExchanges.prepare``): a group
 that ``prepare`` declines compiles nothing.
 
-On SM100, an FA4 layer of the wrapper with at least two heads a rank also returns the output
-of all its heads but the last to the peers that own its rows by copy engine, while the last
-head attends (``_peer_write_attend_ce_output``); the output store kernel carries what is left.
-``_select_ce_output`` decides this per layer at construction and
-``H3FA4Attention.last_head_apart_decline`` per sequence length; a layer or a length that does
-not qualify, and every call of a group that spans hosts, attends all heads in one call and
-returns the whole output with the store kernel.
+On SM100 for FA4 and SM100/SM103 for unquantized dense CUTEDSL, a layer of the wrapper with at
+least two heads a rank also returns the output of all its heads but the last to the peers that
+own its rows by copy engine, while the last head attends (``_peer_write_attend_ce_output``);
+the output store kernel carries what is left. ``_select_ce_output`` decides this per layer at
+construction and the adapter's ``last_head_apart_decline`` per sequence length; a layer or a
+length that does not qualify, and every call of a group that spans hosts, attends all heads in
+one call and returns the whole output with the store kernel.
 
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
@@ -54,6 +54,7 @@ from tensorrt_llm.logger import logger
 
 from ....catalog.comm.ulysses_peer_write import ulysses_peer_write_output, ulysses_peer_write_qkv
 from ..ops.qkv_qk_rope_push import h3_qkv_qk_norm_rope_push
+from .attention_adapters.cute_fmha import H3CuteFMHAAttention
 from .attention_adapters.fa4 import H3FA4Attention
 from .ulysses_attention import H3UlyssesAttention
 
@@ -62,9 +63,19 @@ if TYPE_CHECKING:
 
 # Adapters with a peer-write path: dense BF16 attention whose forward takes and returns
 # rows-first tensors and needs nothing but Q/K/V and the padding inputs below.
-_PEER_WRITE_ADAPTERS = (H3FA4Attention,)
+_PEER_WRITE_ADAPTERS = (H3FA4Attention, H3CuteFMHAAttention)
 # The padding inputs describe the full sequence and reach the inner adapter unchanged.
-_PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padding_mask"})
+_PEER_WRITE_KWARGS = frozenset(
+    {"batch_size", "seq_len", "seq_len_kv", "key_padding_mask", "valid_seq_len"}
+)
+
+
+def _supports_peer_write(inner: Any) -> bool:
+    if type(inner) is H3FA4Attention:
+        return True
+    return type(inner) is H3CuteFMHAAttention and inner.is_dense
+
+
 # What a declining layer or call keeps: the first half of its one log line.
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
 _KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
@@ -238,6 +249,11 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             or mask.dtype != torch.bool
         ):
             return "the key-padding mask is ineligible"
+        valid_seq_len = kwargs.get("valid_seq_len")
+        if valid_seq_len is not None and (
+            type(valid_seq_len) is not int or not 0 <= valid_seq_len <= rows * self.size
+        ):
+            return "valid_seq_len is ineligible"
         return None
 
     def _peer_write_decline(
@@ -326,11 +342,14 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
             reason = _CE_OUTPUT_SPANS_HOSTS
         else:
             # One answer per shape: the adapter asks the device for its architecture and SMs.
-            shape = (q.shape, k.shape[1], q.device)
+            valid_seq_len = kwargs.get("valid_seq_len")
+            eff_keys = k.shape[1] if valid_seq_len is None else valid_seq_len
+            shape = (q.shape, eff_keys, q.device)
             if shape not in self._ce_output_declines:
                 if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
                     self._ce_output_declines.clear()
-                self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
+                k_eff = k[:, :eff_keys] if eff_keys < k.shape[1] else k
+                self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k_eff)
             reason = self._ce_output_declines[shape]
         if reason is not None:
             _log_decline(self.group, _KEEPS_OUTPUT_STORE, reason)
@@ -465,17 +484,22 @@ def _select_peer_push(inner: Any, exchange: UlyssesPeerWrite, fused_qkv_epilogue
 def _select_ce_output(inner: Any) -> bool:
     """Whether a peer-write layer returns the output of its first heads by copy engine.
 
-    FA4 is the adapter that can attend its last head apart, and a rank with one head has no
-    head group to return ahead of it. SM100 only: FA4's key split is known there alone, so
-    ``last_head_apart_decline`` declines every call on another GPU. How the output travels is
-    the sending rank's business: the receive buffers and the barrier are the same either way.
+    FA4 (SM100) and unquantized dense CUTEDSL (SM100/SM103) can attend the last local head
+    apart, and a rank with one head has no head group to return ahead of it. How the output
+    travels is the sending rank's business: the receive buffers and the barrier are the same
+    either way.
 
     Args:
         inner: Local-head H3 attention adapter.
     """
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+    if not torch.cuda.is_available() or inner.num_heads < 2:
         return False
-    return type(inner) is H3FA4Attention and inner.num_heads >= 2
+    capability = torch.cuda.get_device_capability()
+    if type(inner) is H3FA4Attention:
+        return capability == (10, 0)
+    if type(inner) is H3CuteFMHAAttention:
+        return inner.is_dense and capability in ((10, 0), (10, 3))
+    return False
 
 
 def wrap_peer_write_attention(
@@ -489,7 +513,7 @@ def wrap_peer_write_attention(
         runtime: The ``H3AttentionRuntime`` that owns the group's exchange.
         fused_qkv_epilogue: Whether the layer runs the fused QKV projection kernel.
     """
-    if type(inner) not in _PEER_WRITE_ADAPTERS:
+    if not _supports_peer_write(inner):
         _log_decline(group, _KEEPS_ALL_TO_ALL, f"{type(inner).__name__} has no peer-write path")
         return None
     exchanges = runtime.get_resource(H3UlyssesPeerWriteExchanges)

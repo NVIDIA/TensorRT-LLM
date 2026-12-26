@@ -21,7 +21,8 @@ and answers the internal coordination API that the forked worker processes call:
       -> {"server": "host:port", "info": {...}, "req_id": <int|null>}
          ("server" is null, and nothing is reserved, when the router needs
          more routing input, e.g. info["routing_content_required"])
-    POST /finish   {"role", "req_id", "success"}  -> {}
+    POST /finish   {"role", "req_id", "success"[, "turn_completed"]}  -> {}
+                   (turn_completed only from a router that sizes turns)
                    {"role", "items": [[req_id, success], ...]}  -> {}
                    (at most COORDINATOR_FINISH_BATCH_MAX items, non-pooled roles only)
     POST /renew    {"role", "req_id"}  -> {}
@@ -280,7 +281,10 @@ class CoordinatorServer:
         success = body.get("success", True)
         if not isinstance(success, bool):
             return self._response({"error": "success must be a boolean"}, status_code=400)
-        await self._coordinator.finish(role, req_id, success)
+        turn_completed = body.get("turn_completed")
+        if turn_completed is not None and not isinstance(turn_completed, bool):
+            return self._response({"error": "turn_completed must be a boolean"}, status_code=400)
+        await self._coordinator.finish(role, req_id, success, turn_completed)
         return self._response({})
 
     @staticmethod

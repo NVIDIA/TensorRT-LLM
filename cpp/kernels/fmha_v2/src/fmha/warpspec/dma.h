@@ -758,6 +758,9 @@ struct DMA
                     lds(tile_id_, smem_tile_id);
                 }
                 tile_id_ = __shfl_sync(0xffffffff, tile_id_, 0);
+                // Ensure all 4 DMA warps finish reading smem_tile_id before any warp can
+                // loop back into get_next_tile_id() and overwrite shared->tile_id.
+                named_barrier_wait(SYNC_BARRIER, 128);
                 // only one warp involved when the dma group doesn't need to transpose the v tile.
             }
             else

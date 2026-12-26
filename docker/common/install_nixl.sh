@@ -97,7 +97,7 @@ build_and_install_nixl() {
     fi
 
     if [ -n "${GITHUB_MIRROR}" ]; then
-        export PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        export PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
     fi
     pip3 install meson ninja pybind11 setuptools
 

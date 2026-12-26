@@ -188,6 +188,49 @@ def test_adp_requires_scheduler_on_every_owner(rank: int) -> None:
             KvCacheConnectorManager(ADPAdapterMock(), None, enable_attention_dp=True)
 
 
+def test_admission_query_is_off_under_attention_dp() -> None:
+    """Owners schedule independently, so no owner is asked while it admits a request."""
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=1):
+        manager = KvCacheConnectorManager(
+            ADPAdapterMock(),
+            ADPAdapterMock(),
+            enable_attention_dp=True,
+            supports_admission_query=True,
+        )
+    assert manager.admission_query_capable is False
+
+
+def test_admission_query_capability_under_tp() -> None:
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        capable = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=True
+        )
+        default = KvCacheConnectorManager(ADPAdapterMock(), ADPAdapterMock())
+        # Only an explicit True counts, like the worker's declarations.
+        truthy = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=MagicMock()
+        )
+    assert capable.admission_query_capable is True
+    assert default.admission_query_capable is False
+    assert truthy.admission_query_capable is False
+
+
+@pytest.mark.parametrize(
+    "shares, capacity_only, expected",
+    [(True, False, True), (False, False, False), (True, True, False), (None, False, False)],
+    ids=["shared", "not_shared", "capacity_only", "unset"],
+)
+def test_prefix_sharing_is_read_from_the_worker(shares, capacity_only, expected) -> None:
+    """Gates the work-aware attention-DP router; only an explicit True counts."""
+    worker = ADPAdapterMock()
+    worker.capacity_only = capacity_only
+    if shares is not None:
+        worker.shares_prefixes_across_ranks = shares
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        manager = KvCacheConnectorManager(worker, ADPAdapterMock())
+    assert manager.shares_prefixes_across_ranks is expected
+
+
 @pytest.mark.parametrize("request_counts", [(2, 2), (3, 0), (0, 4)])
 def test_disjoint_owner_callbacks_and_metadata(
     forbid_connector_collectives: None, request_counts: tuple[int, int]

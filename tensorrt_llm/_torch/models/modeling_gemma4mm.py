@@ -79,6 +79,11 @@ from .modeling_multimodal_utils import (
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 if TYPE_CHECKING:
+    from transformers.models.gemma4.configuration_gemma4 import (
+        Gemma4AudioConfig,
+        Gemma4VisionConfig,
+    )
+
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 _MIN_TRANSFORMERS_FOR_GEMMA4 = "5.5.0"
@@ -1493,9 +1498,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
         if config.vision_config is not None:
             vision_model_config = self.get_sub_model_config(encoder_model_config, "vision_config")
             self.vision_tower = Gemma4VisionModel(vision_model_config).eval().to(self._device)
-            vision_hidden = config.vision_config.hidden_size
+            vision_config: Gemma4VisionConfig = config.vision_config
+            vision_hidden = vision_config.hidden_size
             text_hidden = config.text_config.hidden_size
-            vision_eps = config.vision_config.rms_norm_eps
+            vision_eps = vision_config.rms_norm_eps
             self.embed_vision = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=vision_hidden,
@@ -1515,11 +1521,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
         if config.audio_config is not None:
             audio_model_config = self.get_sub_model_config(encoder_model_config, "audio_config")
             self.audio_tower = Gemma4AudioModel(audio_model_config).eval().to(self._device)
-            audio_hidden = getattr(
-                config.audio_config, "output_proj_dims", config.audio_config.hidden_size
-            )
+            audio_config: Gemma4AudioConfig = config.audio_config
+            audio_hidden = getattr(audio_config, "output_proj_dims", audio_config.hidden_size)
             text_hidden = config.text_config.hidden_size
-            audio_eps = config.audio_config.rms_norm_eps
+            audio_eps = audio_config.rms_norm_eps
             self.embed_audio = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=audio_hidden,

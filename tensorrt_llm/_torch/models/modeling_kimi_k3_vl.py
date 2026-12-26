@@ -343,7 +343,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
         # wo projects qkv -> hidden_dim, so q/k/v live in the qkv space.
         qkv_hidden_size = vision_cfg.get("qkv_hidden_size", hidden_dim)
         head_dim = qkv_hidden_size // num_heads
-        self.model_config.pretrained_config.head_dim = head_dim
+        setattr(self.model_config.pretrained_config, "head_dim", head_dim)
         self.model_config._frozen = True
 
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4096))

@@ -14,6 +14,98 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from .cute_dsl_nvfp4_gather_grouped_gemm_act_fusion import _dequant, unswizzle
 
+_FC2_K2_RUNNER_CLS = None
+_FC2_K2_RUNNERS: dict = {}
+_FC2_STOCK_RUNNERS: dict = {}
+
+
+def _use_k2(device: torch.device) -> bool:
+    """Whether `device` selects the SM103 K2 FC2 kernel (`cd_fc2_k2`)."""
+    return torch.cuda.get_device_capability(device) == (10, 3)
+
+
+def _k2_runner(
+    num_experts: int,
+    top_k: int,
+    num_local_experts: int,
+    local_expert_offset: int,
+    tile_size: int,
+    output_dtype: torch.dtype,
+    scaling_vector_size: int = 16,
+):
+    """Cached SM103 CuTe DSL FC2 runner backed by `cd_fc2_k2` (`mma_inst_tile_k=2` +
+    pre-wait B/SFB TMA overlap)."""
+    global _FC2_K2_RUNNER_CLS
+    key = (
+        num_experts,
+        top_k,
+        num_local_experts,
+        local_expert_offset,
+        tile_size,
+        output_dtype,
+        scaling_vector_size,
+    )
+    runner = _FC2_K2_RUNNERS.get(key)
+    if runner is None:
+        if _FC2_K2_RUNNER_CLS is None:
+            import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
+
+            from . import cd_fc2_k2 as _cd_fc2_k2
+
+            class _Fc2K2Runner(_cdo.Sm100BlockScaledContiguousGroupedGemmRunner):
+                kernel_class = _cd_fc2_k2.Sm100BlockScaledContiguousGroupedGemmKernel
+                kernel_cache = dict()
+                tuning_config_cache = dict()
+
+            _FC2_K2_RUNNER_CLS = _Fc2K2Runner
+        runner = _FC2_K2_RUNNER_CLS(
+            num_experts,
+            top_k,
+            num_local_experts,
+            local_expert_offset,
+            tile_size,
+            output_dtype,
+            scaling_vector_size,
+        )
+        _FC2_K2_RUNNERS[key] = runner
+    return runner
+
+
+def _stock_runner(
+    num_experts: int,
+    top_k: int,
+    num_local_experts: int,
+    local_expert_offset: int,
+    tile_size: int,
+    output_dtype: torch.dtype,
+    scaling_vector_size: int = 16,
+):
+    """Cached stock Blackwell CuTe DSL FC2 runner for explicit-tactic calls on non-SM103 GPUs."""
+    key = (
+        num_experts,
+        top_k,
+        num_local_experts,
+        local_expert_offset,
+        tile_size,
+        output_dtype,
+        scaling_vector_size,
+    )
+    runner = _FC2_STOCK_RUNNERS.get(key)
+    if runner is None:
+        import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
+
+        runner = _cdo.Sm100BlockScaledContiguousGroupedGemmRunner(
+            num_experts,
+            top_k,
+            num_local_experts,
+            local_expert_offset,
+            tile_size,
+            output_dtype,
+            scaling_vector_size,
+        )
+        _FC2_STOCK_RUNNERS[key] = runner
+    return runner
+
 
 def _ckpt(
     tokens: int,
@@ -246,7 +338,60 @@ class CuteDslNvfp4GroupedGemm(OpWrapper):
         tile_size: int,
         output_dtype: torch.dtype,
         scaling_vector_size: int = 16,
+        tactic: tuple | None = None,
     ) -> torch.Tensor:
+        if _use_k2(input.device) and output_dtype == torch.bfloat16 and scaling_vector_size == 16:
+            from tensorrt_llm._torch.autotuner import AutoTuner
+
+            runner = _k2_runner(
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                output_dtype,
+                scaling_vector_size,
+            )
+            inputs = [
+                input,
+                weight,
+                input_scale,
+                weight_scale,
+                alpha,
+                tile_idx_to_group_idx,
+                num_non_exiting_tiles,
+            ]
+            chosen = tactic
+            if chosen is None:
+                _, chosen = AutoTuner.get().choose_one(
+                    "qwen4_exp::cute_dsl_nvfp4_grouped_gemm_k2_blackwell",
+                    [runner],
+                    runner.get_tuning_config(),
+                    inputs,
+                )
+            return runner(inputs, tactic=chosen)
+        if tactic is not None:
+            runner = _stock_runner(
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                output_dtype,
+                scaling_vector_size,
+            )
+            return runner(
+                [
+                    input,
+                    weight,
+                    input_scale,
+                    weight_scale,
+                    alpha,
+                    tile_idx_to_group_idx,
+                    num_non_exiting_tiles,
+                ],
+                tactic=tactic,
+            )
         return torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_blackwell(
             input=input,
             weight=weight,
@@ -280,6 +425,7 @@ class CuteDslNvfp4GroupedGemm(OpWrapper):
         tile_size: int,
         output_dtype: torch.dtype,
         scaling_vector_size: int = 16,
+        tactic: tuple | None = None,
     ) -> Fc2Expected:
         """Dequantize, GEMM in float64, scale by alpha in fp32, round once to bf16.
 
@@ -347,6 +493,7 @@ class CuteDslNvfp4GroupedGemm(OpWrapper):
         tile_size: int,
         output_dtype: torch.dtype,
         scaling_vector_size: int = 16,
+        tactic: tuple | None = None,
     ) -> None:
         # The runner hands data_ptr() to the kernel with dense row-major layouts
         # assumed; it checks dims, sizes and dtypes, never strides.

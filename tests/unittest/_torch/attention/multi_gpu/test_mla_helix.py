@@ -37,7 +37,6 @@ from _torch.attention.multi_gpu.helix_test_utils import (
     split_inputs_for_rank,
 )
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -52,6 +51,7 @@ from tensorrt_llm._torch.distributed.ops import cp_allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import model_extra_attrs
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import CpType, Mapping
 
@@ -704,7 +704,7 @@ def test_helix_alltoall_after_v_up_gemm_in_cuda_graph(world_size: int):
     """
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs to run this test")
-    with MPIPoolExecutor(max_workers=world_size) as executor:
+    with create_mpi_pool_executor(max_workers=world_size) as executor:
         results = executor.map(
             helix_utils.run_single_rank,
             *zip(*[(_alltoall_after_v_up_gemm, world_size, 20)] * world_size),

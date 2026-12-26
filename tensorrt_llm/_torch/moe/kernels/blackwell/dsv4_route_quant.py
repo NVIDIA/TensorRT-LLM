@@ -47,8 +47,7 @@ ROUTING_TABLE_TILES = (8, 16, 32)
 # Bucket rows past the tokens that one CTA clears when the launch writes into a launch bucket.
 TAIL_ROWS_PER_CTA = 32
 
-# A token's CTA scores its experts with every warp only for a bank of at least 256 experts and up to
-# 1280 tokens (b320 x 4), where it shortens the launch; otherwise one warp per token costs less.
+# Default limits for scoring a token with every warp in its CTA.
 CTA_SCORING_MIN_EXPERTS = 256
 CTA_SCORING_MAX_TOKENS = 1280
 
@@ -1002,12 +1001,13 @@ class DSv4RouteNvfp4QuantKernel:
                 experts[tidx] = first
                 for c in cutlass.range(owned[t]):
                     cta = first + c
-                    limit = (cta + 1) * tile
+                    cta_end = (cta + 1) * tile
                     end = first * tile + count
-                    if end < limit:
-                        limit = end
+                    limit = end if end < cta_end else cta_end
                     tables[t, 2, cta] = tidx
                     tables[t, 3, cta] = limit
+                    for p in cutlass.range(limit, cta_end):
+                        tables[t, 1, p] = Int32(-1)
             if tidx == 0:
                 tables[t, 4, 0] = total
                 tables[t, 4, 1] = total * tile
@@ -1096,9 +1096,7 @@ class DSv4RouteNvfp4QuantKernel:
 
 
 DSv4RouteNvfp4QuantKernel.kernel.set_name_prefix(
-    DSv4RouteNvfp4QuantKernel.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
+    DSv4RouteNvfp4QuantKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
@@ -1465,6 +1463,12 @@ def dsv4_route_nvfp4_quant(
         else None
     )
     routing_tiles = routing_tiles if with_routing_tables else ()
+    # Dense DeepSeek-V4.1 Flash RouteQuant on SM103 benefits from CTA scoring even at large M.
+    # Use the same specialization for eager fallback warmup and graph capture.
+    cta_scoring = _cta_scoring(num_tokens, num_experts) or (
+        (num_experts, hidden_size, top_k, splits) == (384, 5120, 6, 1)
+        and _cuda_sm_version(device) == 103
+    )
     if deferred_router is not None:
         from .dsv4_fused_router_quant import _is_stream_capturing, fused_router_gemm_quant_route
 
@@ -1517,7 +1521,7 @@ def dsv4_route_nvfp4_quant(
                     pdl=bool(TRTLLM_ENABLE_PDL)
                     and not with_routing_tables
                     and _cuda_sm_version(device) == 103,
-                    cta_scoring=_cta_scoring(num_tokens, num_experts),
+                    cta_scoring=cta_scoring,
                     splits=splits,
                     dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
                     drop_rows=live_row_word is not None,
@@ -1638,7 +1642,7 @@ def dsv4_route_nvfp4_quant(
             pdl=bool(TRTLLM_ENABLE_PDL)
             and not with_routing_tables
             and _cuda_sm_version(device) == 103,
-            cta_scoring=_cta_scoring(num_tokens, num_experts),
+            cta_scoring=cta_scoring,
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
             drop_rows=live_row_word is not None,

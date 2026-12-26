@@ -247,11 +247,21 @@ def test_chat_request_with_default_logprobs_fields_round_trips():
     assert ChatCompletionRequest.model_validate(request.model_dump()).top_logprobs == 0
 
 
-def test_chat_template_request_override_respects_runtime_policy():
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+        pytest.param({"chat_template_kwargs": {"chat_template": ""}}, id="empty-kwargs"),
+    ],
+)
+def test_chat_template_request_override_respects_runtime_policy(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     request = ChatCompletionRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     with pytest.raises(ValueError, match="chat_template cannot be supplied"):
@@ -260,11 +270,35 @@ def test_chat_template_request_override_respects_runtime_policy():
     ensure_request_chat_template_allowed(request, allow_request_chat_template=True)
 
 
-def test_kv_cache_truncate_chat_template_respects_runtime_policy():
+@pytest.mark.parametrize(
+    "chat_template_kwargs", [None, {"chat_template": None}, {"enable_thinking": False}]
+)
+def test_chat_template_kwargs_without_override_are_allowed(
+    chat_template_kwargs: dict[str, bool | None] | None,
+) -> None:
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        chat_template_kwargs=chat_template_kwargs,
+    )
+
+    ensure_request_chat_template_allowed(request, allow_request_chat_template=False)
+
+
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+    ],
+)
+def test_kv_cache_truncate_chat_template_respects_runtime_policy(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     request = KVCacheTruncateRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     with pytest.raises(ValueError, match="chat_template cannot be supplied"):
@@ -273,7 +307,16 @@ def test_kv_cache_truncate_chat_template_respects_runtime_policy():
     ensure_request_chat_template_allowed(request, allow_request_chat_template=True)
 
 
-def test_resource_governor_rejects_request_chat_template_by_default():
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+    ],
+)
+def test_resource_governor_rejects_request_chat_template_by_default(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     governor = ResourceGovernor(
         resource_governor_queue=None,
         tokenizer=None,
@@ -282,13 +325,14 @@ def test_resource_governor_rejects_request_chat_template_by_default():
     request = KVCacheTruncateRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     response = asyncio.run(governor._truncate_kv_cache(request))
 
     assert response.status_code == 400
     assert json.loads(response.body)["error"]
+    assert "chat_template cannot be supplied" in json.loads(response.body)["error"]
 
 
 def test_completion_logprobs_assignment_revalidates():
@@ -522,6 +566,20 @@ def test_thinking_budget_logits_processor_continues_end_sequence_on_stale_view()
 
     # Sequence complete: no further forcing even while the view is stale.
     assert torch.equal(_run(processor, stale), torch.zeros(1, 1, 8))
+
+
+def test_llm_prepare_sampling_params_attaches_thinking_budget() -> None:
+    class Tokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return {"<think>": [1], "</think>": [2]}[text]
+
+    llm = _TestLLM(reasoning_parser="qwen3")
+    llm._tokenizer = Tokenizer()
+    llm._hf_model_config = None
+    llm._generation_config = None
+    llm._generation_config_explicit_values = {}
+    params = llm._prepare_sampling_params(SamplingParams(thinking_token_budget=4, end_id=2))
+    assert isinstance(params.logits_processor, ThinkingBudgetLogitsProcessor)
 
 
 def test_add_thinking_budget_logits_processor_uses_reasoning_parser_tokens():

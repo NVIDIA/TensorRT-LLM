@@ -15,14 +15,17 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/exceptions.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/hostMemBacking.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/poison.h"
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
+#include <numaif.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -473,6 +476,126 @@ TEST_F(HostMemBackingTest, GpuRoundTrip)
         ASSERT_EQ(readBack[i], static_cast<uint8_t>((i + 3) & 0xFF)) << "byte " << i;
     }
     EXPECT_EQ(cudaFree(deviceBuffer), cudaSuccess);
+}
+
+struct FakeMbindState
+{
+    int calls = 0;
+    int lastMode = -1;
+    unsigned long lastMaskWord = 0;
+    int returnErrno = 0;
+};
+
+FakeMbindState& fakeMbindState()
+{
+    static FakeMbindState state;
+    return state;
+}
+
+long fakeMbind(void*, unsigned long, int mode, unsigned long const* nodemask, unsigned long, unsigned)
+{
+    auto& state = fakeMbindState();
+    ++state.calls;
+    state.lastMode = mode;
+    state.lastMaskWord = nodemask != nullptr ? nodemask[0] : 0UL;
+    if (state.returnErrno != 0)
+    {
+        errno = state.returnErrno;
+        return -1L;
+    }
+    return 0L;
+}
+
+TEST(HostMemNumaPolicyFallbackTest, PreferredFallsBackGracefullyOnEpermAndEnosys)
+{
+    for (int const err : {EPERM, ENOSYS})
+    {
+        fakeMbindState() = FakeMbindState{.returnErrno = err};
+        auto const outcome = detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+            /*allowRemoteFallback=*/true, /*gpuNode=*/1, /*hasMultipleNumaNodes=*/true, /*libnumaAvailable=*/true,
+            /*maxNode=*/1, &fakeMbind);
+        EXPECT_EQ(outcome, detail::NumaPolicyOutcome::kFallbackFirstTouch);
+        EXPECT_EQ(fakeMbindState().calls, 1);
+        EXPECT_EQ(fakeMbindState().lastMode, MPOL_PREFERRED);
+        EXPECT_EQ(fakeMbindState().lastMaskWord, 1UL << 1);
+    }
+}
+
+TEST(HostMemNumaPolicyFallbackTest, StrictThrowsOnEpermEnosysAndMissingLibnuma)
+{
+    for (int const err : {EPERM, ENOSYS})
+    {
+        fakeMbindState() = FakeMbindState{.returnErrno = err};
+        EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/1,
+                         /*allowRemoteFallback=*/false, /*gpuNode=*/1, /*hasMultipleNumaNodes=*/true,
+                         /*libnumaAvailable=*/true, /*maxNode=*/1, &fakeMbind),
+            LogicError);
+        EXPECT_EQ(fakeMbindState().lastMode, MPOL_BIND);
+    }
+    EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                     /*allowRemoteFallback=*/false, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                     /*libnumaAvailable=*/false, /*maxNode=*/-1, &fakeMbind),
+        LogicError);
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/false, /*maxNode=*/-1, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+}
+
+TEST(HostMemNumaPolicyFallbackTest, SelectsPreferredOrBindWithTargetNodeMask)
+{
+    fakeMbindState() = FakeMbindState{.returnErrno = 0};
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/2,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kBound);
+    EXPECT_EQ(fakeMbindState().lastMode, MPOL_PREFERRED);
+    EXPECT_EQ(fakeMbindState().lastMaskWord, 1UL << 2);
+
+    fakeMbindState() = FakeMbindState{.returnErrno = 0};
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/false, /*gpuNode=*/3, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kBound);
+    EXPECT_EQ(fakeMbindState().lastMode, MPOL_BIND);
+    EXPECT_EQ(fakeMbindState().lastMaskWord, 1UL << 3);
+}
+
+TEST(HostMemNumaPolicyFallbackTest, RejectsOutOfRangeNodeAndHandlesMissingTopology)
+{
+    // node > maxNode must never invoke mbind and must fall back in preferred mode / throw in strict mode.
+    fakeMbindState() = FakeMbindState{.returnErrno = 0};
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/999,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kFallbackFirstTouch);
+    EXPECT_EQ(fakeMbindState().calls, 0);
+
+    EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/999,
+                     /*allowRemoteFallback=*/false, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                     /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        LogicError);
+    EXPECT_EQ(fakeMbindState().calls, 0);
+
+    // gpuNode < 0 without explicit numaNode: strict throws, preferred skips.
+    EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                     /*allowRemoteFallback=*/false, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                     /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        LogicError);
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+
+    // Single-node host or maxNode < 1 skips regardless of strictness or libnuma availability.
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/false, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/false,
+                  /*libnumaAvailable=*/false, /*maxNode=*/-1, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/0,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/0, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
 }
 
 } // namespace

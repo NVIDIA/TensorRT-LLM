@@ -399,13 +399,10 @@ def test_buffer_sizes_match_the_dflash_runtime(heads, kv, batch, block) -> None:
 )
 def test_folded_chunk_plan_matches_the_dflash_runtime(block, heads, kv) -> None:
     """The op's folded chunk plan and its limits equal the DFlash speculative runtime's."""
-    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-        FlashInferTrtllmGenFmha,
-    )
     from tensorrt_llm._torch.speculative import dflash_attention
 
     assert _attn.LOWERING == dflash_attention.DFLASH_FOLDED_DECODE_LOWERING
-    assert _attn.MAX_HEADS_RATIO_GENERATION == FlashInferTrtllmGenFmha.MAX_HEADS_RATIO_GENERATION
+    assert _attn.MAX_HEADS_RATIO_GENERATION == dflash_attention._TRTLLM_GEN_MAX_HEADS_RATIO
     assert (
         _attn.FOLDED_DECODE_MAX_RATIO_PER_LAUNCH
         == dflash_attention.DFLASH_FOLDED_DECODE_MAX_RATIO_PER_LAUNCH

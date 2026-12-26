@@ -46,8 +46,9 @@ def _init_multi_frontend_mode(llm_args: dict, enabled: bool) -> MultiFrontendMod
 
     num_serve_frontends=K runs K serving frontend processes against ONE
     executor: the launcher (frontend 0) owns the engine and spawns K-1
-    attached frontends (classic IPC executor path only). enabled=False
-    entry points (e.g. disaggregated MPI workers) never honor the knob.
+    attached frontends (both local IPC and remote TLLM_ENGINE_ENDPOINT paths).
+    enabled=False entry points (e.g. disaggregated MPI workers) never honor
+    the knob.
 
     Never modifies ``llm_args``; a caller that disables multi-frontend mode
     drops ``num_serve_frontends`` itself.
@@ -60,11 +61,14 @@ def _init_multi_frontend_mode(llm_args: dict, enabled: bool) -> MultiFrontendMod
             )
         return MultiFrontendMode(1, False)
 
-    mode = MultiFrontendMode(llm_args.get("num_serve_frontends", 1), envs.TLLM_EXECUTOR_ATTACH_INFO)
+    is_attached = envs.TLLM_EXECUTOR_ATTACH_INFO or (
+        envs.TLLM_ENGINE_ENDPOINT is not None and envs.TLLM_REMOTE_FRONTEND_ATTACHED
+    )
+    mode = MultiFrontendMode(llm_args.get("num_serve_frontends", 1), is_attached)
     if mode.is_launcher and llm_args.get("orchestrator_type") is not None:
         raise ValueError(
-            "num_serve_frontends > 1 requires the default (classic IPC) "
-            "executor path, not orchestrator_type="
+            "num_serve_frontends > 1 requires the default (classic IPC or "
+            "external gRPC) executor path, not orchestrator_type="
             f"{llm_args.get('orchestrator_type')!r}"
         )
     return mode
@@ -112,17 +116,28 @@ def _spawn_attached_frontends(
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     executor = getattr(llm, "_executor", None)
-    if (
-        not isinstance(executor, GenerationExecutorProxy)
-        or (attach_info := executor.multi_frontend_attach_info()) is None
+    is_remote_grpc = getattr(executor, "is_external_grpc_engine", False) is True
+    attach_env: str | None = None
+    remote_endpoint: str | None = None
+    if is_remote_grpc:
+        endpoint = getattr(executor, "endpoint", None) or envs.TLLM_ENGINE_ENDPOINT
+        if not endpoint:
+            raise ValueError(
+                "num_serve_frontends > 1 on an external gRPC engine requires TLLM_ENGINE_ENDPOINT"
+            )
+        remote_endpoint = str(endpoint)
+    elif (
+        isinstance(executor, GenerationExecutorProxy)
+        and (attach_info := executor.multi_frontend_attach_info()) is not None
     ):
+        # Carries the executor HMAC keys; the child deletes it from its env
+        # once consumed (GenerationExecutor.create).
+        attach_env = json.dumps(attach_info)
+    else:
         raise ValueError(
-            "num_serve_frontends > 1 requires the classic IPC executor "
+            "num_serve_frontends > 1 requires the classic IPC or external gRPC executor "
             f"proxy in multi-frontend mode, got {type(executor).__name__}"
         )
-    # Carries the executor HMAC keys; the child deletes it from its env
-    # once consumed (GenerationExecutor.create).
-    attach_env = json.dumps(attach_info)
     hide_gpus = _input_processor_runs_without_gpu(llm)
     child_argv = [sys.executable, *sys.argv]
     if hide_gpus:
@@ -136,7 +151,14 @@ def _spawn_attached_frontends(
             # make the child's mpi4py try to (re-)join the launcher's job.
             env, _ = split_mpi_env()
             env.update(extra_env or {})
-            env["TLLM_EXECUTOR_ATTACH_INFO"] = attach_env
+            if is_remote_grpc:
+                assert remote_endpoint is not None
+                env.pop("TLLM_EXECUTOR_ATTACH_INFO", None)
+                env["TLLM_ENGINE_ENDPOINT"] = remote_endpoint
+                env["TLLM_REMOTE_FRONTEND_ATTACHED"] = "1"
+            else:
+                assert attach_env is not None
+                env["TLLM_EXECUTOR_ATTACH_INFO"] = attach_env
             env["TLLM_EXECUTOR_FRONTEND_ID"] = str(frontend_id)
             env["TLLM_DISABLE_MPI"] = "1"
             if hide_gpus:

@@ -24,6 +24,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 from .page import AttentionLayerGroup
+from .utils import is_standalone_draft_group
 
 
 class CacheReuseAdapter(ABC):
@@ -161,18 +162,25 @@ class _CacheReuseAdapterV2(CacheReuseAdapter):
             dtype=np.int64,
         )
 
-    def get_block_ordinals(self, req, group_idx, lg):  # noqa: ARG002
+    def get_block_ordinals(self, req, group_idx, lg):
         # valid_only=False yields one entry per block ordinal, with -1
         # (BAD_PAGE_INDEX) for out-of-window (SWA-evicted) and unbound blocks.
         # Position is the index; no length arithmetic needed.
         kv_cache = self._mgr.kv_cache_map[req.py_request_id]
         ordinals = block_ordinals_from_base_indices(kv_cache, group_idx)
-        if ordinals is not None:
-            return ordinals
-        return np.fromiter(
-            kv_cache.get_aggregated_page_indices(group_idx, valid_only=False),
-            dtype=np.int64,
-        )
+        if ordinals is None:
+            ordinals = np.fromiter(
+                kv_cache.get_aggregated_page_indices(group_idx, valid_only=False),
+                dtype=np.int64,
+            )
+        if is_standalone_draft_group(lg):
+            # Draft transfer views address physical pages within each coalesced slot.
+            layer = lg.local_layers[0].local_layer_id
+            page_indices = self._mgr.get_draft_page_indices
+            if page_indices is None:
+                raise ValueError("Standalone draft transfer requires a physical page mapping")
+            return np.asarray(page_indices(layer, ordinals.tolist()), dtype=np.int64)
+        return ordinals
 
     def commit_blocks_for_reuse(self, req: LlmRequest) -> None:
         self._mgr.try_commit_blocks(req)

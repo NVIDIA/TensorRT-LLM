@@ -102,6 +102,8 @@ _TABLE_RE = re.compile(r"^\s*(\[\[?)([\w.-]+)(\]\]?)\s*(?:#.*)?$")
 #   used at runtime, doesn't affect test selection.
 # - tests/integration/defs/.test_durations_* : per-cluster timing caches
 #   (e.g. .test_durations_aws_dfw); same rationale as above.
+# - tests/integration/defs/test_durations/ : per-cluster timing files;
+#   same rationale as above.
 # - tests/integration/defs/agg_unit_mem_df.csv : per-(gpu, case)
 #   pytest-xdist parallel_factor table consumed by test_unittests.py;
 #   tunes worker count only, no impact on which tests run or their
@@ -119,6 +121,7 @@ OUT_OF_SCOPE_PREFIXES: tuple[str, ...] = (
     "tests/integration/test_lists/qa/",
     "tests/integration/test_lists/dev/",
     "tests/integration/defs/.test_durations",
+    "tests/integration/defs/test_durations/",
     "tests/integration/defs/agg_unit_mem_df.csv",
     "tests/microbenchmarks/",
     "jenkins/scripts/cbts/",

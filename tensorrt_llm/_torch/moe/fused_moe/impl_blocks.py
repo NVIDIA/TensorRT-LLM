@@ -37,12 +37,23 @@ which is driven from the wrapper and stays on ``MoE``.
 """
 
 import inspect
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import torch
 
 from ...utils import Fp4QuantizedTensor
 from .impl_contract import MoEInputRequirement, MoEStaticCapability
+
+if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    from .interface import MoEWeightLoadingMode
+    from .moe_load_balancer import (
+        HostMoeTensorSharer,
+        MoeLayerLoadBalancer,
+        SingleLayerMoeLoadBalancer,
+    )
 
 
 class MoEExecutionContractMixin:
@@ -56,6 +67,7 @@ class MoEExecutionContractMixin:
     construction, only at the first call that asks.
     """
 
+    mapping: "Mapping"
     capabilities: MoEStaticCapability = MoEStaticCapability()
     input_requirement: MoEInputRequirement = MoEInputRequirement()
 
@@ -95,6 +107,9 @@ class MoEExecutionContractMixin:
         construction rather than fed a dense tensor at runtime.
         """
         return False
+
+    def validate_compiled_unfinalized_output(self) -> None:
+        """Reject unfinalized output if the compiler cannot represent its layout."""
 
     @property
     def supports_alltoall(self) -> bool:
@@ -142,7 +157,8 @@ class MoEExecutionContractMixin:
             all_rank_num_tokens[self.mapping.tp_rank] if all_rank_num_tokens else x.shape[0]
         )
         hidden_size = x.shape[1] * (2 if is_nvfp4_input else 1)
-        return x.new_empty((num_tokens, hidden_size), dtype=data_type)
+        storage = x.fp4_tensor if is_nvfp4_input else x
+        return storage.new_empty((num_tokens, hidden_size), dtype=data_type)
 
 
 class MoEWeightOwnerMixin:
@@ -157,6 +173,15 @@ class MoEWeightOwnerMixin:
     from anywhere but the owner, which is what makes ownership the criterion
     and the name.
     """
+
+    weight_loading_mode: "MoEWeightLoadingMode"
+    quant_config: "QuantConfig"
+    intermediate_size_per_partition: int
+    intermediate_size_expand_ratio: int
+
+    if TYPE_CHECKING:
+
+        def _using_load_balancer(self) -> bool: ...
 
     # Declared here so the mixin's own lifecycle methods never depend on a
     # subclass constructor having assigned it first.
@@ -325,9 +350,14 @@ class MoEEplbWeightLayoutMixin:
     orchestration driven from the wrapper and stays on ``MoE``.
     """
 
+    layer_load_balancer: Optional["MoeLayerLoadBalancer"]
+    initial_local_expert_ids: list[int]
+    num_experts: int
+
     def _add_raw_shared_weights_for_unmap(self, weight_tensors: List[torch.Tensor]):
         if self._using_dynamic_load_balancer():
-            self.layer_load_balancer._add_raw_host_weight_for_unmap(weight_tensors)
+            balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+            balancer._add_raw_host_weight_for_unmap(weight_tensors)
 
     def _supports_load_balancer(self) -> bool:
         """Check if this MoE implementation supports load balancer.
@@ -353,7 +383,8 @@ class MoEEplbWeightLayoutMixin:
 
         assert hasattr(self, weight_name), f"MoE doesn't have weight attr: {weight_name}"
         weight_tensor = getattr(self, weight_name).data[local_slot_id]
-        self.layer_load_balancer.register_weight_slot(local_slot_id, weight_name, weight_tensor)
+        balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+        balancer.register_weight_slot(local_slot_id, weight_name, weight_tensor)
 
     def register_to_fix_weight_fn(self, weight_name: str):
         """Register weight fixing function for load balancer."""
@@ -377,7 +408,8 @@ class MoEEplbWeightLayoutMixin:
             f"numel={weight_tensor.numel()}, eltsize={weight_tensor.element_size()}, "
             f"dtype={weight_tensor.dtype}"
         )
-        self.layer_load_balancer.make_tensor_host_accessible(weight_tensor)
+        balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
+        balancer.make_tensor_host_accessible(weight_tensor)
         param.data = weight_tensor
 
     def register_all_parameter_slot_and_to_fix_weight_fns(
@@ -387,29 +419,29 @@ class MoEEplbWeightLayoutMixin:
         if not self._using_dynamic_load_balancer():
             return
 
+        balancer: "SingleLayerMoeLoadBalancer" = self.layer_load_balancer
         # Register weight functions for each local slot
         for local_slot_id, expert_id in enumerate(self.initial_local_expert_ids):
             for weight_name in weight_and_tensor_dict:
-                self.layer_load_balancer.add_register_weight_fn(
+                balancer.add_register_weight_fn(
                     self.register_parameter_weight_slot_fn, (weight_name, local_slot_id)
                 )
 
         # Register weight migration functions
         for weight_name in weight_and_tensor_dict:
-            self.layer_load_balancer.add_to_migrate_weight_fn(
-                self.register_to_fix_weight_fn, (weight_name,)
-            )
+            balancer.add_to_migrate_weight_fn(self.register_to_fix_weight_fn, (weight_name,))
 
         # Setup host tensor sharing
-        local_shared_load_expert_ids = self.layer_load_balancer.get_load_expert_ids()
+        local_shared_load_expert_ids = balancer.get_load_expert_ids()
         for expert_id in range(self.num_experts):
             for weight_name, weight_tensor in weight_and_tensor_dict.items():
+                sharer: "HostMoeTensorSharer" = balancer.host_tensor_sharer
                 if expert_id in local_shared_load_expert_ids:
                     local_slot_id = local_shared_load_expert_ids.index(expert_id)
-                    self.layer_load_balancer.host_tensor_sharer.share_host_tensor_with_shape(
+                    sharer.share_host_tensor_with_shape(
                         expert_id, weight_name, weight_tensor[local_slot_id]
                     )
                 else:
-                    self.layer_load_balancer.host_tensor_sharer.pre_register_host_tensor_with_shape(
+                    sharer.pre_register_host_tensor_with_shape(
                         expert_id, weight_name, weight_tensor.dtype, weight_tensor[0].shape
                     )

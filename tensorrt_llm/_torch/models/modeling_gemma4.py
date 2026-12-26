@@ -522,7 +522,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # elsewhere. The TRTLLM backend selects phased FMHA directly and does
         # not expose this FlashInfer option.
         if hasattr(self.attn, "flashinfer_backend"):
-            self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
+            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
 
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.

@@ -1486,7 +1486,7 @@ def _wt_kernel(mW: cute.Tensor, mU: cute.Tensor):
         idx = tidx + FILTER_THREADS * it
         kk = idx // (FILTER_TILE * 9)
         q = idx % (FILTER_TILE * 9)
-        sW[kk, q] = mW[k0 + kk, c0 * 9 + q].to(cutlass.Float32)
+        sW[kk, q] = cutlass.Float32(mW[k0 + kk, c0 * 9 + q])
     cute.arch.barrier()
     kk = tidx % FILTER_TILE
     cc = tidx // FILTER_TILE

@@ -32,7 +32,7 @@ import torch
 from ...common.hot_tile import hot_buffers, hot_tile
 from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, Lens, key_tiles
 from ...inputs import Compensation
-from ...runtime import Layout
+from ...runtime import Layout, k_mean_buffer
 from . import launch, prep
 
 
@@ -62,6 +62,8 @@ def layout(
         **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
         **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
+        # last: the other buffers keep their offsets with and without it
+        **k_mean_buffer(b, h, qk_smoothing),
     }
 
 
@@ -86,8 +88,9 @@ def attention(
     sk: int,
     lens: Lens | None,
     rescale_threshold: float,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the sequence length sk
     of k and v, the lengths it took and the rescale threshold of the softmax, one of
-    constants.RESCALE_THRESHOLDS["fp8"]."""
-    launch.run(buffers, o, sk, lens, rescale_threshold)
+    constants.RESCALE_THRESHOLDS["fp8"]; with lse, also the log2 LSE of every query row into FP32 [B, SQ, H]."""
+    launch.run(buffers, o, sk, lens, rescale_threshold, lse)

@@ -21,14 +21,13 @@ import math
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, TypeGuard
 
 import numpy as np
 import torch
 from diffusers.modular_pipelines.minimax_h3.references import (
     MiniMaxH3AudioReference,
     MiniMaxH3ImageReference,
-    MiniMaxH3Reference,
     MiniMaxH3VideoReference,
 )
 from PIL import Image, ImageOps
@@ -46,11 +45,34 @@ from ..packing import (
 )
 
 if TYPE_CHECKING:
-    from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
+    from transformers import Qwen2TokenizerFast
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+    from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
 
     from tensorrt_llm.visual_gen.params import VisualGenParams
 
     from .pipeline import MiniMaxH3Pipeline
+
+    class _VisionProcessor(Protocol):
+        image_processor: Qwen2VLImageProcessor
+        video_processor: Qwen3VLVideoProcessor
+
+
+_Reference = MiniMaxH3ImageReference | MiniMaxH3VideoReference | MiniMaxH3AudioReference
+
+
+def _is_image(reference: _Reference) -> TypeGuard[MiniMaxH3ImageReference]:
+    return reference.kind == "image"
+
+
+def _is_video(reference: _Reference) -> TypeGuard[MiniMaxH3VideoReference]:
+    return reference.kind == "video"
+
+
+def _has_audio(
+    reference: _Reference,
+) -> TypeGuard[MiniMaxH3AudioReference | MiniMaxH3VideoReference]:
+    return reference.has_audio
 
 
 def validate_reference_order(value: object) -> list[str] | None:
@@ -70,7 +92,7 @@ def validate_reference_order(value: object) -> list[str] | None:
     return value
 
 
-def _decode_reference(kind: str, content: object) -> MiniMaxH3Reference:
+def _decode_reference(kind: str, content: object) -> _Reference:
     if kind == "image":
         if isinstance(content, Image.Image):
             return MiniMaxH3ImageReference(ImageOps.exif_transpose(content).convert("RGB"))
@@ -94,7 +116,7 @@ def _decode_reference(kind: str, content: object) -> MiniMaxH3Reference:
         return reference_cls.from_file(media.name)
 
 
-def load_references(params: "VisualGenParams") -> list[MiniMaxH3Reference]:
+def load_references(params: "VisualGenParams") -> list[_Reference]:
     """Decode existing VisualGen media slots in an explicitly reproducible order."""
     slots = {}
     for kind in ("image", "video", "audio"):
@@ -193,12 +215,12 @@ def _sample_video_condition_frames(
 
 
 def _gather_vision_features(
-    processor: "Qwen3VLProcessor", references: list[MiniMaxH3Reference], fps: float
+    processor: "_VisionProcessor", references: list[_Reference], fps: float
 ) -> tuple[dict, list[int], list[int], list[list[float]]]:
     merge_size = processor.image_processor.merge_size**2
     vision_inputs = {}
     image_token_counts = []
-    images = [reference.image for reference in references if reference.kind == "image"]
+    images = [reference.image for reference in references if _is_image(reference)]
     if images:
         image_features = processor.image_processor(images=images, return_tensors="pt")
         vision_inputs["pixel_values"] = image_features["pixel_values"]
@@ -207,7 +229,7 @@ def _gather_vision_features(
             int(grid.prod()) // merge_size for grid in image_features["image_grid_thw"]
         ]
     video_block_token_counts, video_block_timestamps = ([], [])
-    videos = [reference for reference in references if reference.kind == "video"]
+    videos = [reference for reference in references if _is_video(reference)]
     if videos:
         temporal_patch = processor.video_processor.temporal_patch_size
         sampled = [
@@ -236,7 +258,7 @@ def _gather_vision_features(
 def _build_presentation(
     tokenizer: "Qwen2TokenizerFast",
     prompt: str,
-    references: list[MiniMaxH3Reference],
+    references: list[_Reference],
     image_token_counts: list[int],
     video_block_token_counts: list[int],
     video_block_timestamps: list[list[float]],
@@ -263,14 +285,14 @@ def _build_presentation(
 
     counts = {"image": 0, "video": 0, "audio": 0}
     for reference in references:
-        if reference.has_audio:
+        if _has_audio(reference):
             counts["audio"] += 1
             emit(text(f"<Audio {counts['audio']}>: "))
-        if reference.kind == "image":
+        if _is_image(reference):
             counts["image"] += 1
             emit(text(f"<Picture {counts['image']}>: "))
             emit(vision("<|image_pad|>", image_token_counts[counts["image"] - 1]))
-        elif reference.kind == "video":
+        elif _is_video(reference):
             counts["video"] += 1
             emit(text(f"<Video {counts['video']}>: "))
             for timestamp in video_block_timestamps[counts["video"] - 1]:
@@ -281,8 +303,8 @@ def _build_presentation(
 
 
 def normalize_references(
-    references: list[MiniMaxH3Reference], num_frames: int, sample_rate: int
-) -> list[MiniMaxH3Reference]:
+    references: list[_Reference], num_frames: int, sample_rate: int
+) -> list[_Reference]:
     """Validate and normalize decoded media while preserving reference order."""
     kinds = [entry.kind for entry in references]
     if not kinds or set(kinds) == {"audio"}:
@@ -295,14 +317,14 @@ def normalize_references(
     result = []
     for entry in references:
         audio = None
-        if entry.has_audio:
+        if _has_audio(entry):
             audio = _normalize_audio_condition(
                 entry.audio,
                 entry.sample_rate or sample_rate,
                 sample_rate,
                 num_frames / MINIMAX_H3_FPS,
             )
-        if entry.kind == "image":
+        if _is_image(entry):
             image = entry.image
             width, height = image.size
             if min(width, height) <= 0 or max(width, height) > 4 * min(width, height):
@@ -315,7 +337,7 @@ def normalize_references(
             if image.size != size:
                 image = image.resize(size, Image.Resampling.LANCZOS)
             result.append(MiniMaxH3ImageReference(image))
-        elif entry.kind == "video":
+        elif _is_video(entry):
             frames = _normalize_video_condition(
                 entry.frames, float(entry.fps), num_frames, MINIMAX_H3_FPS
             )
@@ -336,7 +358,7 @@ def normalize_references(
 
 def prepare_references(
     pipeline: "MiniMaxH3Pipeline",
-    references: list[MiniMaxH3Reference],
+    references: list[_Reference],
     prompt: str,
     height: int,
     width: int,
@@ -358,32 +380,34 @@ def prepare_references(
     audio_mean = torch.tensor(pipeline.audio_vae.config.latents_mean).view(1, 1, -1)
     audio_std = torch.tensor(pipeline.audio_vae.config.latents_std).view(1, 1, -1)
     for reference in references:
-        if reference.kind == "image":
+        if _is_image(reference):
             pixels = (
                 torch.from_numpy(np.array(reference.image))
                 .to(pipeline.device)
                 .permute(2, 0, 1)[None, :, None]
             )
             visual_latents.append(pipeline._encode_visual_condition(pixels))
-        elif reference.kind == "video":
+        elif _is_video(reference):
+            normalized_frames: np.ndarray = reference.frames
             chunks = max(
                 1,
-                (reference.frames.shape[0] - MINIMAX_H3_LATENTS_PER_CHUNK)
+                (normalized_frames.shape[0] - MINIMAX_H3_LATENTS_PER_CHUNK)
                 // MINIMAX_H3_FRAMES_PER_CHUNK,
             )
             frames = chunks * MINIMAX_H3_FRAMES_PER_CHUNK + MINIMAX_H3_LATENTS_PER_CHUNK
             pixels = (
-                torch.from_numpy(reference.frames[:frames].copy())
+                torch.from_numpy(normalized_frames[:frames].copy())
                 .to(pipeline.device)
                 .permute(3, 0, 1, 2)[None]
             )
             visual_latents.append(pipeline._encode_visual_condition(pixels))
     # Keep each VAE on the GPU while encoding its references in presentation order.
     for reference in references:
-        if reference.has_audio:
+        if _has_audio(reference):
+            normalized_audio: torch.Tensor = reference.audio
             with pipeline.offloader.context_if_requested("audio_vae"):
                 posterior = pipeline.audio_vae.encode(
-                    reference.audio.to(pipeline.device)[:, None], return_dict=False
+                    normalized_audio.to(pipeline.device)[:, None], return_dict=False
                 )[0]
             latents = posterior.mode().float().cpu().transpose(1, 2)
             audio_latents.append(

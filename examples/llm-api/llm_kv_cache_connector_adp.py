@@ -25,6 +25,10 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 class PersistentKvCacheConnectorWorker(BaseConnectorWorker):
     supports_attention_dp = True
+    # Every owner loads from and publishes to one CONNECTOR_CACHE_FOLDER once a
+    # block is computed, and no file is ever removed, so a prefix one owner
+    # computed is restorable on every other owner (work-aware ADP routing).
+    shares_prefixes_across_ranks = True
 
     def __init__(self, llm_args: TorchLlmArgs) -> None:
         super().__init__(llm_args)

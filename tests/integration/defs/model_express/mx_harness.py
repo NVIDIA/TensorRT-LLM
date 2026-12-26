@@ -822,6 +822,29 @@ def mx_transfer_upper_bound(manifest: WeightManifest) -> tuple[int, int]:
     return len(views), sum(views.values())
 
 
+_TIED_EMBEDDING_MODEL_ENVS = frozenset({"TRTLLM_MX_QWEN3_TIED_MODEL"})
+_TIED_LM_HEAD_FQN = "lm_head.weight"
+_TIED_EMBED_TOKENS_FQN = "model.embed_tokens.weight"
+_TIED_EMBEDDING_WEIGHTS = frozenset({_TIED_LM_HEAD_FQN, _TIED_EMBED_TOKENS_FQN})
+
+
+def _has_tied_lm_head_and_embedding(manifest: WeightManifest) -> bool:
+    """Return whether `manifest` records identical parameter views for the LM head and embedding."""
+    if not any(_TIED_EMBEDDING_WEIGHTS.issubset(group) for group in manifest.alias_groups):
+        return False
+    params = manifest.entries_by_fqn(("param",))
+    lm_head = params.get(_TIED_LM_HEAD_FQN)
+    embed_tokens = params.get(_TIED_EMBED_TOKENS_FQN)
+    if lm_head is None or embed_tokens is None or lm_head.nbytes == 0:
+        return False
+    return (
+        lm_head.dtype == embed_tokens.dtype
+        and lm_head.shape == embed_tokens.shape
+        and lm_head.stride == embed_tokens.stride
+        and lm_head.storage_offset == embed_tokens.storage_offset
+    )
+
+
 def assert_transfer_within_manifests(
     case: MxE2ECase,
     receiver_log_path: Path,
@@ -831,7 +854,21 @@ def assert_transfer_within_manifests(
 
     Run after `assert_transfer_evidence`, which guarantees one record per rank.
     A storage that several parameters share must cross the wire once.
+    For tied-embedding rows, each receiver transfer manifest must record identical
+    parameter views of one storage for `lm_head.weight` and `model.embed_tokens.weight`
+    before the bound applies.
     """
+    if case.model_env in _TIED_EMBEDDING_MODEL_ENVS:
+        untied_ranks = [
+            rank
+            for rank in range(case.tp_size)
+            if not _has_tied_lm_head_and_embedding(manifests[("transfer", "receiver", rank)])
+        ]
+        if untied_ranks:
+            pytest.fail(
+                "MX tied-embedding case did not transfer a tied LM head and token embedding on "
+                f"receiver rank(s) {untied_ranks}"
+            )
     transfers = rdma_transfers_by_rank(
         receiver_log_path.read_text(encoding="utf-8", errors="replace")
     )

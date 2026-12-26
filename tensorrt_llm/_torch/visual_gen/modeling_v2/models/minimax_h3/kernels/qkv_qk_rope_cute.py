@@ -530,8 +530,8 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
             # Per-head norm weights staged once in SMEM as fp32: [wq | wk]
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = F32(mWq[tidx])
+                sW[tidx + HEAD_DIM] = F32(mWk[tidx])
 
             # TMEM allocation by warp 0; every thread of the CTA syncs at this same barrier
             # (also publishes sW).

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple, cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -18,6 +18,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+if TYPE_CHECKING:
+    from ..token_eviction.compaction import KVLayout
 
 
 @dsl_user_op
@@ -520,8 +523,9 @@ class _TriAttentionScoreKernel:
             utils.TensorMapUpdateMode.GMEM,
             128,
         )
+        descriptor_base = cast(cute.Pointer, raw_tma_descriptors.iterator)
         raw_tma_descriptor_ptr = raw_tensormap_manager.get_tensormap_ptr(
-            (raw_tma_descriptors.iterator + layer_id * TMA_DESCRIPTOR_QWORDS).align(128),
+            (descriptor_base + layer_id * TMA_DESCRIPTOR_QWORDS).align(128),
             cute.AddressSpace.generic,
         )
         # Trace-time invariants of every raw-band stage copy; bound once, unpacked in the helper.
@@ -1355,7 +1359,7 @@ def _get_or_compile(cache_key: tuple, build: Callable[[], object]) -> object:
 
 
 def build_score_pipeline(
-    layout: Dict[str, object],
+    layout: KVLayout,
     *,
     block_offsets: torch.Tensor,
     source_lengths: torch.Tensor,
@@ -1372,9 +1376,9 @@ def build_score_pipeline(
     resident_requests: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Callable[[int, Optional[torch.Tensor]], None]]:
     """Compile a capacity-specific score pipeline and return its scratch and launcher."""
-    layer_pools = tuple(layout["layer_pools"])
-    scored_layers = tuple(int(layer) for layer in layout["dense_layers"])
-    layer_pool_ids = tuple(int(slot) for slot in layout["layer_pool_ids"])
+    layer_pools = layout.layer_pools
+    scored_layers = layout.dense_layers
+    layer_pool_ids = layout.layer_pool_ids
     anchor_pool = layer_pools[scored_layers[0]]
     device = anchor_pool.device
     request_capacity = int(source_lengths.numel())

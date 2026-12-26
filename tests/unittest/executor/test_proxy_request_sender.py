@@ -84,6 +84,7 @@ def _pre_shutdown(proxy):
     proxy.doing_shutdown = False
     proxy._worker_process_monitor = SimpleNamespace(close=lambda: None)
     proxy._results = {}
+    proxy._thinking_lock = threading.Lock()
     proxy.mpi_futures = []
     shutdown = threading.Thread(target=proxy.pre_shutdown)
     shutdown.start()

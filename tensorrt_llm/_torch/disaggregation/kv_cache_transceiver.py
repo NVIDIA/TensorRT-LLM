@@ -19,7 +19,7 @@ from tensorrt_llm.mapping import Mapping
 from ..pyexecutor.config_utils import resolve_cache_transceiver_config
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..pyexecutor.kv_cache.mamba_cache_manager import (
-    BaseMambaCacheManager, CppMambaHybridCacheManager,
+    BaseMambaCacheManager, CppMambaHybridCacheManager, MambaCacheManager,
     MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
@@ -112,7 +112,6 @@ def _validate_disagg_inflight_cancel_config(
 
 
 def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
-
     return WorldConfig(tensor_parallelism=mapping.tp_size,
                        pipeline_parallelism=mapping.pp_size,
                        context_parallelism=mapping.cp_size,
@@ -123,14 +122,14 @@ def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
 
 
 def validate_transfer_mapping(mapping: Mapping) -> None:
-    """Check the cache layout before either transceiver registers its pools.
+    """Check the cache layout before the C++ transceiver registers its pools.
 
     Args:
         mapping: Parallel layout of the local cache.
     """
     if mapping.cp_size == 1:
         return
-    # Both runtimes distribute blocks across CP ranks. Ulysses splits heads.
+    # The C++ transceiver interprets CP ranks as Helix page owners. Ulysses splits heads.
     if not mapping.has_cp_helix():
         raise ValueError(
             f"Unsupported context parallelism for KV transfer "
@@ -257,7 +256,6 @@ def create_kv_cache_transceiver(
                                     cache_transceiver_config)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
-    validate_transfer_mapping(mapping)
     return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
                                   attention_type, cache_transceiver_config,
                                   mamba_cache_manager)
@@ -502,6 +500,10 @@ class KvCacheTransceiver(ABC):
         """Return True when no receive-side transfer remains in flight."""
         raise NotImplementedError
 
+    def has_pending_gen_receives(self) -> bool:
+        """Check for local generation work without running a collective."""
+        return not self.check_gen_transfer_complete()
+
     @abstractmethod
     def cancel_request(self, req: LlmRequest) -> bool:
         """Best-effort cancellation of ``req``'s in-flight transfers.
@@ -674,13 +676,15 @@ class KvCacheTransceiver(ABC):
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
 
-    def __init__(self,
-                 mapping: Mapping,
-                 dist: Distributed,
-                 kv_cache_manager: KVCacheManager,
-                 attention_type: AttentionTypeCpp,
-                 cache_transceiver_config: CacheTransceiverConfig,
-                 mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+    def __init__(
+        self,
+        mapping: Mapping,
+        dist: Distributed,
+        kv_cache_manager: KVCacheManager,
+        attention_type: AttentionTypeCpp,
+        cache_transceiver_config: CacheTransceiverConfig,
+        mamba_cache_manager: Optional[MambaCacheManager
+                                      | CppMambaHybridCacheManager] = None):
         logger.warning_once(
             "The C++ cache transceiver "
             "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
@@ -694,6 +698,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
+        validate_transfer_mapping(mapping)
         world_config = mapping_to_world_config(mapping)
         # Filter out mamba/recurrent state layers (kv_heads == 0) so that
         # CacheState::ModelConfig::mNbKvHeadsPerLayer only contains attention
@@ -745,7 +750,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     mamba_cache_manager.local_num_mamba_layers)
             else:
-                # MixedMambaHybridCacheManager with PythonMambaCacheManager.
+                # The standalone manager holds its layer offsets in the Python implementation.
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     len(mamba_cache_manager._impl.mamba_layer_offsets))
                 logger.info(

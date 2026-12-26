@@ -3,7 +3,8 @@
 
 import copy
 import dataclasses
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence,
+                    Tuple)
 
 import numpy as np
 import torch
@@ -59,6 +60,15 @@ from tensorrt_llm.inputs.multimodal import (
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
+    from transformers.models.pixtral.image_processing_pixtral import \
+        PixtralImageProcessor
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessor
+
+    class _PixtralProcessor(PixtralProcessor):
+        image_processor: PixtralImageProcessor
 
 
 class MistralAttention(Attention):
@@ -287,7 +297,8 @@ class MistralCommonImageProcessor:
 
     @property
     def image_processor(self) -> ImageEncoder:
-        image_encoder = self.tokenizer.instruct.mm_encoder
+        instruct: InstructTokenizerBase = self.tokenizer.instruct
+        image_encoder = instruct.mm_encoder
         assert isinstance(image_encoder, ImageEncoder)
         return image_encoder
 
@@ -451,6 +462,11 @@ class MistralPixtralEncoderContract:
     no vision encoder at all, so each entry point reports no encoder workload
     when the config carries no `vision_config`.
     """
+
+    if TYPE_CHECKING:
+        config: PretrainedConfig
+        processor: _PixtralProcessor | MistralCommonImageProcessor
+        dtype: torch.dtype
 
     def _has_vision_encoder(self) -> bool:
         """Whether this checkpoint carries a Pixtral vision encoder.
@@ -712,7 +728,7 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_PixtralProcessor":
         return self._processor
 
     @property
@@ -839,7 +855,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> MistralCommonImageProcessor:
         return self._processor
 
     @property

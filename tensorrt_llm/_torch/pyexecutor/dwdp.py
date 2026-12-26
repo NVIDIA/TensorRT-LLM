@@ -732,7 +732,7 @@ class DwdpManager:
                 f"slots: each expert copy runs ahead of its layer's dense copy on the shared copy "
                 f"stream"
             )
-        if self._store_rendezvous:
+        if isinstance(self.dwdp_group, StoreDwdpGroup):
             # Lets DWDP rank 0, which serves the store, release it once every group is set up.
             self.dwdp_group.mark_setup_done()
         return self._weight_manager

@@ -39,7 +39,7 @@ CUDA_GRAPHS = "CUDA_GRAPHS"
 #: Label for tensors cached inside ``memory_buffer_utils.Buffers`` pools.
 MEMORY_BUFFERS = "MEMORY_BUFFERS"
 #: Label for attention-backend workspace tensors (eager, CUDA-graph, locality-domain,
-#: and FlashInfer ``workspace_buffer``).
+#: FlashInfer ``workspace_buffer``, CSA2 workspaces, and QSA PrimTS workspace/routes).
 ATTENTION_WORKSPACE = "ATTENTION_WORKSPACE"
 #: Label for live memory that no frozen tag claims. Always reported.
 UNTAGGED = "untagged"

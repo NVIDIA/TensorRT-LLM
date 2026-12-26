@@ -153,3 +153,88 @@ def test_balanced_routing_routes_logits_routed_backends_on_the_host():
     with Runner.replace_routing_method_ctx(runner, BalanceMethod.Balanced, 1.0):
         assert backend._requires_separated_routing() is True
     assert backend._requires_separated_routing() is False
+
+
+def test_create_kv_cache_manager_excludes_declared_recurrent_mla_from_pure_mla(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-MLA selection excludes any recurrent MLA model via declares_recurrent_state."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    created: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _PureMlaManager:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            created.append((args, kwargs))
+
+        def add_dummy_requests(self, *args: object, **kwargs: object) -> bool:
+            return True
+
+    def _run_with_model_config(model_config: SimpleNamespace) -> object:
+        created.clear()
+        monkeypatch.setattr(
+            runner_module.ModelConfig,
+            "from_pretrained",
+            classmethod(lambda cls, path: model_config),
+        )
+        monkeypatch.setattr(runner_module, "validate_and_set_kv_cache_quant", lambda *a, **k: None)
+        monkeypatch.setattr(
+            runner_module, "validate_and_set_mamba_ssm_cache_dtype", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            runner_module, "get_kv_cache_manager_cls", lambda *a, **k: _PureMlaManager
+        )
+        return runner_module.Runner.create_kv_cache_manager(
+            "/nonexistent/checkpoint",
+            Mapping(),
+            tokens_per_block=64,
+            max_batch_size=1,
+            max_seq_len=64,
+            kv_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+            layer_indices=[0],
+            vision_config="keep",
+        )
+
+    def _mla_model_config(
+        architecture: str, *, modeling_v2_target: type | None = None
+    ) -> SimpleNamespace:
+        pretrained = SimpleNamespace(
+            architectures=[architecture],
+            kv_lora_rank=32,
+            qk_rope_head_dim=8,
+            num_hidden_layers=2,
+            vocab_size=128,
+            torch_dtype=torch.bfloat16,
+        )
+        return SimpleNamespace(
+            pretrained_config=pretrained,
+            quant_config=SimpleNamespace(kv_cache_quant_algo=None),
+            enable_flash_mla=False,
+            sparse_attention_config=None,
+            modeling_v2_target=modeling_v2_target,
+        )
+
+    # Pure MLA model enters the pure-MLA manager construction branch.
+    _run_with_model_config(_mla_model_config("DeepseekV3ForCausalLM"))
+    assert len(created) == 1
+
+    # A recurrent MLA model declared only through modeling_v2_target (not in config_utils)
+    # bypasses the pure-MLA branch instead of constructing a pure-MLA cache.
+    spec = RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+    recurrent_target = type(
+        "_RecurrentMlaTarget",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+    )
+    with pytest.raises(NotImplementedError, match="Unsupported config"):
+        _run_with_model_config(
+            _mla_model_config("UnknownRecurrentMlaForCausalLM", modeling_v2_target=recurrent_target)
+        )
+    assert created == []

@@ -48,6 +48,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
         (False, "kv_connector_config", False),
         (True, "kv_connector_config", False),
         (False, "enable_kv_cache_events", False),
+        (False, "enable_kv_cache_events", True),
         (True, "enable_kv_cache_events", False),
         (True, "enable_kv_cache_events", True),
     ],
@@ -88,6 +89,127 @@ def test_remote_frontend_rejects_local_kv_config_before_launch(
     assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
     assert option in result.output
     launch.assert_not_called()
+
+
+def test_remote_http_frontend_allows_disagg_cli_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Allow HTTP remote disagg CLI options (--server_role, auth key, cluster) and gate gen role."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    captured: dict[str, object] = {}
+
+    def _fake_launch(**kwargs: object) -> None:
+        captured.clear()
+        captured.update(kwargs)
+
+    monkeypatch.setattr(serve_mod, "launch_server", _fake_launch)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    runner = CliRunner()
+
+    # --server_role CONTEXT + --disagg_cluster_uri + internal_request_auth_key succeeds.
+    auth_cfg = tmp_path / "auth.yaml"
+    auth_cfg.write_text("internal_request_auth_key: test-shared-secret\n", encoding="utf-8")
+    res_ctx = runner.invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--server_role",
+            "context",
+            "--disagg_cluster_uri",
+            "http://127.0.0.1:9000",
+            "--config",
+            str(auth_cfg),
+        ],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ctx.exit_code == 0, res_ctx.exception or res_ctx.output
+    assert captured["server_role"] == ServerRole.CONTEXT
+    assert captured["internal_disagg_auth_key"] == "test-shared-secret"
+    assert captured["disagg_cluster_config"] is not None
+
+    # --server_role GENERATION with internal_request_auth_key succeeds.
+    res_gen_ok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "generation", "--config", str(auth_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_gen_ok.exit_code == 0, res_gen_ok.exception or res_gen_ok.output
+    assert captured["server_role"] == ServerRole.GENERATION
+    assert captured["internal_disagg_auth_key"] == "test-shared-secret"
+
+    # --server_role GENERATION without internal_request_auth_key fails fast at startup.
+    res_gen_no_key = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "generation"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_gen_no_key.exit_code == 2
+    assert "internal_request_auth_key" in res_gen_no_key.output
+    assert "--server_role" in res_gen_no_key.output
+
+    # Environment or YAML env_overrides generation role without key fails fast too;
+    # YAML env_overrides TRTLLM_DISAGG_BENCHMARK_GEN_ONLY=1 exempts it.
+    res_env_gen = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051", "TRTLLM_DISAGG_ROLE": "gen0"},
+    )
+    assert res_env_gen.exit_code == 2
+    assert "internal_request_auth_key" in res_env_gen.output
+    assert "TRTLLM_DISAGG_ROLE" in res_env_gen.output
+
+    ov_gen_cfg = tmp_path / "ov_gen.yaml"
+    ov_gen_cfg.write_text("env_overrides:\n  TRTLLM_DISAGG_ROLE: generation\n", encoding="utf-8")
+    res_ov_gen = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(ov_gen_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ov_gen.exit_code == 2
+    assert "env_overrides.TRTLLM_DISAGG_ROLE" in res_ov_gen.output
+
+    ov_bench_cfg = tmp_path / "ov_bench.yaml"
+    ov_bench_cfg.write_text(
+        "env_overrides:\n  TRTLLM_DISAGG_ROLE: generation\n"
+        "  TRTLLM_DISAGG_BENCHMARK_GEN_ONLY: '1'\n",
+        encoding="utf-8",
+    )
+    res_ov_bench = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(ov_bench_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ov_bench.exit_code == 0, res_ov_bench.exception or res_ov_bench.output
+
+    # --disagg_cluster_uri without --server_role fails fast.
+    res_no_role = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--disagg_cluster_uri", "http://127.0.0.1:9000"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_no_role.exit_code == 2
+    assert "--server_role" in res_no_role.output
+
+    # Unsupported role (mm_encoder) and local cache_transceiver_config are still rejected.
+    res_mm = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "mm_encoder"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_mm.exit_code == 2
+    assert "--server_role" in res_mm.output
+
+    xt_cfg = tmp_path / "cache_transceiver.yaml"
+    xt_cfg.write_text("cache_transceiver_config:\n  backend: DEFAULT\n", encoding="utf-8")
+    res_xt = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "context", "--config", str(xt_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_xt.exit_code == 2
+    assert "cache_transceiver_config" in res_xt.output
 
 
 def test_serve_env_endpoint_validation_and_dispatch(
@@ -169,20 +291,6 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_grpc.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT cannot be combined with --grpc" in res_grpc.output
 
-    res_oe_load = runner.invoke(
-        serve_mod.serve,
-        [
-            str(tmp_path),
-            "--grpc",
-            "--grpc-protocol",
-            "openengine",
-            "--openengine-enable-load-metrics",
-        ],
-        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
-    )
-    assert res_oe_load.exit_code != 0
-    assert "--openengine-enable-load-metrics" in res_oe_load.output
-
     res_hook = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--post_processor_hook", "my.mod:hook"],
@@ -201,7 +309,7 @@ def test_serve_env_endpoint_validation_and_dispatch(
 
     res_role = runner.invoke(
         serve_mod.serve,
-        [str(tmp_path), "--server_role", "context"],
+        [str(tmp_path), "--server_role", "mm_encoder"],
         env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
     )
     assert res_role.exit_code != 0
@@ -242,6 +350,45 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert llm_args_quoted["num_serve_frontends"] == 1
     assert llm_args_quoted["num_postprocess_workers"] == 0
     assert llm_args_quoted["max_beam_width"] == 1
+
+    # Multi-frontend (>1) and postprocess workers (>0) are accepted for TLLM_ENGINE_ENDPOINT,
+    # while non-positive frontend counts or negative postproc counts are rejected cleanly.
+    multi_yaml = tmp_path / "multi_ok.yaml"
+    multi_yaml.write_text(
+        "num_serve_frontends: 4\nnum_postprocess_workers: 2\n",
+        encoding="utf-8",
+    )
+    captured.clear()
+    res_multi_ok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(multi_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_multi_ok.exit_code == 0, res_multi_ok.output
+    llm_args_multi = captured["llm_args"]
+    assert isinstance(llm_args_multi, dict)
+    assert llm_args_multi["num_serve_frontends"] == 4
+    assert llm_args_multi["num_postprocess_workers"] == 2
+
+    bad_fe_yaml = tmp_path / "bad_fe.yaml"
+    bad_fe_yaml.write_text("num_serve_frontends: 0\n", encoding="utf-8")
+    res_bad_fe = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_fe_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_fe.exit_code != 0
+    assert "num_serve_frontends >= 1" in res_bad_fe.output
+
+    bad_pp_neg_yaml = tmp_path / "bad_pp_neg.yaml"
+    bad_pp_neg_yaml.write_text("num_postprocess_workers: -1\n", encoding="utf-8")
+    res_bad_pp_neg = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_pp_neg_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_pp_neg.exit_code != 0
+    assert "non-negative num_postprocess_workers" in res_bad_pp_neg.output
 
     bad_yaml = tmp_path / "malformed_int.yaml"
     bad_yaml.write_text('num_postprocess_workers: "abc"\n', encoding="utf-8")
@@ -1377,21 +1524,24 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
         GenerationExecutorGrpcProxy, "_compute_local_tokenizer_fingerprint", _check_thread
     )
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
-        # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
-        # postproc workers.
+        # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and supports
+        # FrontendPostprocPool when num_postprocess_workers > 0.
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
-        with pytest.raises(ValueError, match="num_postprocess_workers"):
-            GenerationExecutor.create(
-                tokenizer=tok,
-                postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
-            )
+        created_pp = GenerationExecutor.create(
+            tokenizer=tok,
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+            is_llm_executor=True,
+        )
+        assert isinstance(created_pp, GenerationExecutorGrpcProxy)
+        assert created_pp.enable_postprocess_parallel is True
+        created_pp.shutdown()
 
         created = GenerationExecutor.create(
             tokenizer=tok,
             is_llm_executor=True,
         )
         assert isinstance(created, GenerationExecutorGrpcProxy)
-        assert checked_threads == [True]
+        assert checked_threads == [True, True]
         created.shutdown()
         monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
@@ -2399,7 +2549,9 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
 def test_remote_engine_rejects_disagg_cluster_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Reject a YAML cluster before the CLI starts a remote engine frontend."""
+    """Require --server_role when a YAML disagg_cluster is given for a remote engine frontend."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", Mock(return_value=False))
     launch = Mock()
     monkeypatch.setattr(serve_mod, "launch_server", launch)
@@ -2411,19 +2563,34 @@ def test_remote_engine_rejects_disagg_cluster_config(
         env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
     )
     assert result.exit_code == 2, result.output
-    assert "TLLM_ENGINE_ENDPOINT serves aggregated requests only" in result.output
+    assert "TLLM_ENGINE_ENDPOINT requires --server_role" in result.output
     launch.assert_not_called()
+
+    result_ok = CliRunner().invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "context", "--config", str(config)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert result_ok.exit_code == 0, result_ok.exception or result_ok.output
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["server_role"] == ServerRole.CONTEXT
+    assert launch.call_args.kwargs["disagg_cluster_config"] is not None
 
 
 @pytest.mark.parametrize(
-    "mm_encoder_only,post_processor_hook,option",
-    [(True, None, "mm_encoder_only=True"), (False, "my.mod:hook", "post_processor_hook")],
+    "mm_encoder_only,post_processor_hook,gen_prompt_tail_tokens,option",
+    [
+        (True, None, None, "mm_encoder_only=True"),
+        (False, "my.mod:hook", None, "post_processor_hook"),
+        (False, None, 4, "gen_prompt_tail_tokens"),
+    ],
 )
 def test_llm_rejects_remote_options_before_downloads_or_proxy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     mm_encoder_only: bool,
     post_processor_hook: str | None,
+    gen_prompt_tail_tokens: int | None,
     option: str,
 ) -> None:
     """Reject local-only options before fetching a tokenizer or opening a gRPC channel."""
@@ -2443,4 +2610,5 @@ def test_llm_rejects_remote_options_before_downloads_or_proxy(
             tokenizer="org/remote-tokenizer",
             mm_encoder_only=mm_encoder_only,
             post_processor_hook=post_processor_hook,
+            gen_prompt_tail_tokens=gen_prompt_tail_tokens,
         )

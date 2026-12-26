@@ -177,6 +177,32 @@ def _make_decoder(backend, num_sequences, num_draft, missing="", native_threads=
     return decoder
 
 
+# --- the bitmask event's host wait ---------------------------------------------------------------------------------
+
+
+@needs_gpu
+@pytest.mark.usefixtures("host_completion_mode")
+def test_the_bitmask_event_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The host waits on ``bitmask_event`` until the host functions the callers enqueued have run,
+    so the decoder creates it through the host-completion factory, which makes it blocking under
+    ``auto``. ``token_event`` only orders streams on the device and stays a default event."""
+    real_event = torch.cuda.Event
+    created = []
+
+    def event(*args: bool, **kwargs: bool) -> torch.cuda.Event:
+        made = real_event(*args, **kwargs)
+        created.append((kwargs, made))
+        return made
+
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    decoder = _make_decoder("xgrammar", 1, 0)
+    kwargs_of = {id(made): kwargs for kwargs, made in created}
+    assert kwargs_of[id(decoder.bitmask_event)] == {"blocking": True}
+    assert kwargs_of[id(decoder.token_event)] == {}
+
+
 # --- dead-end check of a bitmask row ------------------------------------------------------------------------------
 
 
@@ -770,12 +796,11 @@ def test_disagg_init_failure_fails_only_that_request():
 # thread and the leak check would report.
 @needs_gpu
 @pytest.mark.threadleak(enabled=False)
-def test_capturable_decoder_reports_failures_per_batch_and_masks_the_logits(monkeypatch):
+@pytest.mark.usefixtures("isolate_guided_decoder")
+def test_capturable_decoder_reports_failures_per_batch_and_masks_the_logits():
     """Through the host functions, as the executor runs them: the build of a batch reports its failure through
     take_failed_requests only once the executor reports that batch complete; the guided requests' logits are masked
     by their grammar, the failed one's are not, and tokens come from the new-tokens buffer."""
-    # The constructor forces the eager torch.compile stance process-wide; keep the test process unchanged.
-    monkeypatch.setattr(torch.compiler, "set_stance", lambda *args, **kwargs: None)
     decoder = CapturableGuidedDecoder(
         _byte_vocab_config("xgrammar"),
         max_num_sequences=4,
@@ -823,9 +848,9 @@ def test_capturable_decoder_reports_failures_per_batch_and_masks_the_logits(monk
 
 
 @needs_gpu
-def test_new_tokens_buffer_is_not_read_for_a_context_request(monkeypatch):
+@pytest.mark.usefixtures("isolate_guided_decoder")
+def test_new_tokens_buffer_is_not_read_for_a_context_request():
     """Stale buffer contents must not become the draft tokens of a request still in its context phase."""
-    monkeypatch.setattr(torch.compiler, "set_stance", lambda *args, **kwargs: None)
     decoder = CapturableGuidedDecoder(
         _byte_vocab_config("xgrammar"),
         max_num_sequences=4,

@@ -35,7 +35,12 @@ from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_at
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
 
-from ._utils import _assert_fp8_close
+from ._utils import (
+    _assert_fp8_close,
+    _precompile_csa2_plans,
+    _prims_ts_precompile_worker_budget,
+    _selected_module_params,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -56,6 +61,168 @@ skip_no_fused_context = pytest.mark.skipif(
     not torch.cuda.is_available() or not _fused_context_supported(torch.cuda.current_device()),
     reason="The fused CSA2 context kernel requires an SM100-family GPU",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_module_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
+    if _prims_ts_precompile_worker_budget() < 2:
+        return
+    selected = _selected_module_params(request)
+    plans: list[tuple[int, int, dict[str, object], bool]] = []
+    if any(
+        params.get("implementation") == "prims_ts"
+        for params in selected.get("test_module_composed_flash_helper", ())
+    ):
+        for main_fmt in ("main", "main_fp8"):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=2,
+                        swa_cache_format="swa",
+                        main_cache_format=main_fmt,
+                        valid_prefix=True,
+                        raw_selections=False,
+                    ),
+                    False,
+                )
+            )
+        plans.append(
+            (
+                8,
+                8,
+                dict(
+                    max_extra_topk=2,
+                    swa_cache_format="swa",
+                    valid_prefix=False,
+                    raw_selections=True,
+                ),
+                False,
+            )
+        )
+    if (
+        any(
+            params.get("implementation") == "prims_ts"
+            for params in selected.get("test_module_ordinary_fp8_publication_and_attention", ())
+        )
+        or "test_prims_ts_decode_unit_scale_query_matches_bf16" in selected
+    ):
+        for main_fmt in ("main", "main_fp8"):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=2,
+                        swa_cache_format="swa_fp8",
+                        main_cache_format=main_fmt,
+                        valid_prefix=True,
+                        raw_selections=False,
+                    ),
+                    False,
+                )
+            )
+        plans.append(
+            (
+                8,
+                8,
+                dict(
+                    max_extra_topk=2,
+                    swa_cache_format="swa_fp8",
+                    valid_prefix=False,
+                    raw_selections=True,
+                ),
+                False,
+            )
+        )
+    if "test_prims_ts_early_selection_resolves_swa_slots_first" in selected:
+        for raw in (False, True):
+            plans.append(
+                (
+                    8,
+                    8,
+                    dict(
+                        max_extra_topk=0,
+                        swa_cache_format="swa_fp8",
+                        valid_prefix=not raw,
+                        raw_selections=raw,
+                    ),
+                    False,
+                )
+            )
+    if "test_prims_ts_context_reads_projected_unit_scale_query" in selected:
+        plans.append(
+            (
+                8192,
+                64,
+                dict(max_extra_topk=0, swa_cache_format="swa", valid_prefix=True, output_groups=8),
+                False,
+            )
+        )
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+    if "test_prims_ts_context_offers_mxfp8_output_only_to_plans_that_write_it" in selected:
+        plans.append(
+            (8192, 16, dict(max_extra_topk=0, swa_cache_format="swa", valid_prefix=True), False)
+        )
+        plans.append(
+            (
+                8192,
+                16,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                ),
+                False,
+            )
+        )
+    if (
+        "test_prims_ts_context_runs_fused_kernel" in selected
+        or "test_prims_ts_reuse_layer_reads_its_owners_main_bank" in selected
+    ):
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=0,
+                    swa_cache_format="swa_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+        plans.append(
+            (
+                8192,
+                64,
+                dict(
+                    max_extra_topk=512,
+                    swa_cache_format="swa_fp8",
+                    main_cache_format="main_fp8",
+                    valid_prefix=True,
+                    output_groups=8,
+                ),
+                False,
+            )
+        )
+    _precompile_csa2_plans(plans)
 
 
 def _rotate(x, positions, cos_sin, inverse=False):

@@ -180,7 +180,7 @@ def _seq_of_rows(qsl_ptr, t, num_seqs, LOG_S: tl.constexpr):
     return s
 
 
-@triton.jit(do_not_specialize=["row_lo", "row_hi", "row_base"])
+@triton.jit(do_not_specialize=["num_rows", "num_seqs", "row_lo", "row_hi", "row_base"])
 def _ple_ngram_embed_rows_kernel(
     ids_ptr,
     pool_ptr,

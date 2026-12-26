@@ -31,11 +31,11 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+from tensorrt_llm.serve.parsers.tool.deepseekv41_parser import DeepSeekV41Parser
 from tensorrt_llm.serve.responses_utils import (
     _create_input_tokens,
     _get_chat_completion_function_tools,
 )
-from tensorrt_llm.serve.tool_parser.deepseekv41_parser import DeepSeekV41Parser
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
 from ..test_deepseek_v41_tokenizer import _load_vendor_encoding

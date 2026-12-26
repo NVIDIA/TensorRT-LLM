@@ -24,6 +24,8 @@ import pytest
 import torch
 
 from tensorrt_llm import SamplingParams
+from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.speculative import logit_edits
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     LOGIT_EDITS_DISABLED_MSG,
@@ -51,6 +53,7 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     penalty_unsupported_reason,
     verifies_through_edit_pass,
 )
+from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.executor.utils import RequestError, RequestRejectedError
 from tensorrt_llm.llmapi import LLM
 from tensorrt_llm.llmapi.llm_args import (
@@ -470,16 +473,36 @@ def test_sa_config_does_not_serve_logit_edits_even_when_enabled():
 
 
 @pytest.mark.cpu_only
-def test_enabled_deploy_admits_embedding_bias_and_bad_words():
-    bias = torch.zeros(16)
-    bias[3] = -5.0
+@pytest.mark.parametrize(
+    "bias",
+    [torch.tensor([0.0] * 3 + [-5.0]), [0.0] * 3 + [-5.0], ((3, -5.0),)],
+    ids=["tensor", "list", "sparse"],
+)
+def test_enabled_deploy_admits_embedding_bias_and_bad_words(bias):
+    """Every SamplingParams form; the executor always holds the sparse one."""
     params = SamplingParams(embedding_bias=bias, bad_token_ids=[7])
     assert one_model_sampling_rejection_reason(params, logit_edits_unsupported=None) is None
 
-    request = _executor_request()
+    # Handed over as the worker hands it over: a tuple as is, any other form as a dense
+    # tensor, which the executor turns into the sparse form.
+    sparse = bias if isinstance(bias, tuple) else None
+    dense = None if sparse else torch.as_tensor(bias, dtype=torch.float32)
+    native = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=8, embedding_bias=dense)
+    request = executor_request_to_llm_request(
+        0,
+        ExecutorRequest(native, PythonRequestInputs(sparse_embedding_bias=sparse)),
+        child_req_ids=[],
+        exclude_last_generation_logits=False,
+    )
+    assert request.py_embedding_bias == ((3, -5.0),)
     request.py_bad_words = [[7], [1, 2, 3]]
-    request.py_embedding_bias = bias
     SpecSampler._validate_unsupported_logits_processors(request, logit_edits_unsupported=None)
+    request.py_seq_slot = 0
+    state = logit_edits.LogitEditState.create(slot_capacity=1, vocab_size=4, device="cpu")
+    state.observe([request])
+    logits = torch.zeros((1, 4))
+    logit_edits.apply_embedding_bias(logits, state, torch.tensor([0]))
+    assert logits[0].tolist() == [0.0, 0.0, 0.0, -5.0]
 
 
 @pytest.mark.cpu_only
@@ -496,10 +519,17 @@ def test_enabled_deploy_still_reports_its_own_limit():
 def test_enabled_deploy_rejects_edits_past_the_slot_tables():
     """Both sides return the capacity reason, so they cannot drift apart."""
     dense_bias = torch.ones(logit_edits.MAX_BIAS_TOKENS + 1)
+    sparse_bias = tuple((token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS + 1))
     too_many_words = [[token] for token in range(logit_edits.MAX_BAD_WORDS + 1)]
     too_long_word = [list(range(logit_edits.MAX_BAD_WORD_LEN + 1))]
     cases = [
         (dict(embedding_bias=dense_bias), dict(py_embedding_bias=dense_bias), "biased tokens"),
+        (dict(embedding_bias=sparse_bias), dict(py_embedding_bias=sparse_bias), "biased tokens"),
+        (
+            dict(embedding_bias=dense_bias.tolist()),
+            dict(py_embedding_bias=sparse_bias),
+            "biased tokens",
+        ),
         (
             dict(bad_token_ids=[word[0] for word in too_many_words]),
             dict(py_bad_words=too_many_words),
@@ -540,9 +570,39 @@ def test_enabled_deploy_rejects_edits_past_the_slot_tables():
 @pytest.mark.cpu_only
 def test_slot_tables_admit_edits_at_their_capacity():
     bias = torch.ones(logit_edits.MAX_BIAS_TOKENS)
+    sparse_bias = tuple((token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS))
     words = [list(range(logit_edits.MAX_BAD_WORD_LEN))] * logit_edits.MAX_BAD_WORDS
     assert logit_edits.rejection_reason(bias, words) is None
+    assert logit_edits.rejection_reason(sparse_bias, words) is None
+    assert logit_edits.rejection_reason(bias.tolist(), words) is None
     assert logit_edits.rejection_reason(None, None) is None
+    # Zero entries and repeats of a token are not counted, so more raw entries than the table
+    # holds still fit when they collapse to its capacity.
+    extra = tuple((token, 0.0) for token in range(logit_edits.MAX_BIAS_TOKENS, 2048))
+    assert logit_edits.rejection_reason(sparse_bias + ((0, 2.0),) * 8 + extra, None) is None
+    assert logit_edits.rejection_reason(torch.zeros(2048), None) is None
+    # A token whose last entry is zero is not biased.
+    overwritten = tuple((token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS, 2048))
+    assert logit_edits.rejection_reason(sparse_bias + overwritten + extra, None) is None
+    # The tables load exactly the entries admission counted.
+    state = logit_edits.LogitEditState.create(slot_capacity=1, vocab_size=2048, device="cpu")
+    request = types.SimpleNamespace(
+        py_seq_slot=0,
+        py_embedding_bias=sparse_bias + ((0, 2.0),) + overwritten + extra,
+        py_bad_words=None,
+        is_context_init_state=True,
+        is_last_context_chunk=True,
+        get_tokens=lambda beam: [1],
+    )
+    state.observe([request])
+    assert state.bias_ids[0].tolist() == list(range(logit_edits.MAX_BIAS_TOKENS))
+    assert state.bias_values[0].tolist() == [2.0] + [1.0] * (logit_edits.MAX_BIAS_TOKENS - 1)
+    # Past admission, the table loader still refuses more entries than a row holds.
+    request.py_embedding_bias = tuple(
+        (token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS + 1)
+    )
+    with pytest.raises(AssertionError, match="exceeds the per-slot bias table"):
+        state._bias_entries(request)
 
 
 # Target logprobs: the LLM API refuses before the stream opens and the executor refuses what bypasses it, both

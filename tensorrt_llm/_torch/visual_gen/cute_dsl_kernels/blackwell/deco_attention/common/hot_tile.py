@@ -23,7 +23,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ..constants import HEAD_DIM, KEY_TILE
-from .expmath import u2f
+from .expmath import bf16_f32, u2f
 from .mem import gptr, load_invariant, load_vector, sptr, store_vector
 
 HOT_KEYS = KEY_TILE
@@ -31,6 +31,8 @@ HOT_KEYS = KEY_TILE
 SCORE_PARTS = 64
 # most Q heads per K/V head whose mean rows the score launch keeps in registers, and in all
 REG_GROUPS = 8
+# unroll of the head-outer loop of the score launch when HEAD_GROUPS > REG_GROUPS and _transposed_max is false
+HEAD_UNROLL = 2
 MAX_GROUPS = 64
 # largest batch: the batch is a grid coordinate of the hot launches
 MAX_BATCH = 65535
@@ -216,11 +218,16 @@ def q_sum_kernel(
     cute.arch.store(gptr(Float32, out), total)
 
 
+def _transposed_max(G: int) -> bool:
+    """Return True when _group_max sums the G heads by the lane transpose: G a power of two up to 16."""
+    return (G & (G - 1)) == 0 and G <= 16
+
+
 @cute.jit
 def _group_max(parts: list, c: Int32) -> Float32:
     """Return the maximum over the Q heads of the 16-lane sums of the partial products parts."""
     G = len(parts)
-    if cutlass.const_expr((G & (G - 1)) != 0 or G > 16):
+    if cutlass.const_expr(not _transposed_max(G)):
         best = Float32(-3.0e38)
         for i in cutlass.range_constexpr(G):
             part = parts[i]
@@ -320,34 +327,67 @@ def k_score_kernel(
         sbase = Int64(scores.iterator.toint()) + (Int64(bg) * Int64(SK) + Int64(s0)) * Int64(4)
         # load BATCH key rows before the products; a key past nvalid reads the last valid row
         BATCH = 4 if HEAD_GROUPS > 4 and HEAD_GROUPS <= REG_GROUPS else 8
-        for half in cutlass.range_constexpr(KEY_TILE // 8 // BATCH):
-            kws = []
-            for p in cutlass.range_constexpr(BATCH):
-                key = (tidx >> 4) + (half * BATCH + p) * 8
-                kws.append(
-                    load_invariant(
+        if cutlass.const_expr(HEAD_GROUPS > REG_GROUPS and not _transposed_max(HEAD_GROUPS)):
+            # a loop over the heads outside the keys: the means of one head are live, and each key keeps its max
+            for half in cutlass.range_constexpr(KEY_TILE // 8 // BATCH):
+                kv = []
+                for p in cutlass.range_constexpr(BATCH):
+                    key = (tidx >> 4) + (half * BATCH + p) * 8
+                    w = load_invariant(
                         Uint32, kaddr + Int64(cutlass.min(key, nvalid - 1)) * Int64(KP), 4
                     )
-                )
-            for p in cutlass.range_constexpr(BATCH):
-                key = (tidx >> 4) + (half * BATCH + p) * 8
-                kv = []
-                for e in cutlass.range_constexpr(4):
-                    kv += [u2f(kws[p][e] << Uint32(16)), u2f(kws[p][e] & Uint32(0xFFFF0000))]
-                dots = []
-                for i in cutlass.range_constexpr(HEAD_GROUPS):
-                    if cutlass.const_expr(HEAD_GROUPS <= REG_GROUPS):
-                        m = mreg[i]
-                    else:
-                        m = load_vector(sptr(Float32, mq + (i * HEAD_DIM + c * 8) * 4, 16), 4)
-                        m += load_vector(sptr(Float32, mq + (i * HEAD_DIM + c * 8 + 4) * 4, 16), 4)
-                    part = Float32(0.0)
-                    for e in cutlass.range_constexpr(8):
-                        part = part + kv[e] * m[e]
-                    dots.append(part)
-                best = _group_max(dots, c)
-                if (c == 0) & (key < nvalid):
-                    cute.arch.store(gptr(Float32, sbase + Int64(key) * Int64(4)), best)
+                    row = []
+                    for e in cutlass.range_constexpr(4):
+                        row += [bf16_f32(w[e], 0), bf16_f32(w[e], 1)]
+                    kv.append(row)
+                best = [Float32(-3.0e38) for _ in range(BATCH)]
+                for i in cutlass.range(HEAD_GROUPS, unroll=HEAD_UNROLL):
+                    m = load_vector(sptr(Float32, mq + (i * HEAD_DIM + c * 8) * 4, 16), 4)
+                    m += load_vector(sptr(Float32, mq + (i * HEAD_DIM + c * 8 + 4) * 4, 16), 4)
+                    nxt = []
+                    for p in cutlass.range_constexpr(BATCH):
+                        part = Float32(0.0)
+                        for e in cutlass.range_constexpr(8):
+                            part = part + kv[p][e] * m[e]
+                        for o in (8, 4, 2, 1):
+                            part = part + cute.arch.shuffle_sync_bfly(part, offset=Int32(o))
+                        nxt.append(cute.arch.fmax(best[p], part))
+                    best = nxt
+                for p in cutlass.range_constexpr(BATCH):
+                    key = (tidx >> 4) + (half * BATCH + p) * 8
+                    if (c == 0) & (key < nvalid):
+                        cute.arch.store(gptr(Float32, sbase + Int64(key) * Int64(4)), best[p])
+        else:
+            for half in cutlass.range_constexpr(KEY_TILE // 8 // BATCH):
+                kws = []
+                for p in cutlass.range_constexpr(BATCH):
+                    key = (tidx >> 4) + (half * BATCH + p) * 8
+                    kws.append(
+                        load_invariant(
+                            Uint32, kaddr + Int64(cutlass.min(key, nvalid - 1)) * Int64(KP), 4
+                        )
+                    )
+                for p in cutlass.range_constexpr(BATCH):
+                    key = (tidx >> 4) + (half * BATCH + p) * 8
+                    kv = []
+                    for e in cutlass.range_constexpr(4):
+                        kv += [u2f(kws[p][e] << Uint32(16)), u2f(kws[p][e] & Uint32(0xFFFF0000))]
+                    dots = []
+                    for i in cutlass.range_constexpr(HEAD_GROUPS):
+                        if cutlass.const_expr(HEAD_GROUPS <= REG_GROUPS):
+                            m = mreg[i]
+                        else:
+                            m = load_vector(sptr(Float32, mq + (i * HEAD_DIM + c * 8) * 4, 16), 4)
+                            m += load_vector(
+                                sptr(Float32, mq + (i * HEAD_DIM + c * 8 + 4) * 4, 16), 4
+                            )
+                        part = Float32(0.0)
+                        for e in cutlass.range_constexpr(8):
+                            part = part + kv[e] * m[e]
+                        dots.append(part)
+                    best = _group_max(dots, c)
+                    if (c == 0) & (key < nvalid):
+                        cute.arch.store(gptr(Float32, sbase + Int64(key) * Int64(4)), best)
         j = j + chunks
 
 

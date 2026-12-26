@@ -233,8 +233,10 @@ def _prepare_pytester(pytester: pytest.Pytester) -> None:
     pytester.makeconftest(
         f"import sys\nsys.path.insert(0, {str(_ROOT / 'tests')!r})\n"
         f"sys.path.insert(0, {str(_ROOT / 'tests/integration/defs/utils')!r})\n"
+        "import periodic_junit\n"
         "from test_common.disagg_timeout import register\n"
         "from periodic_junit import register_pytest_timeout_evidence, report_test_timeout, PeriodicJUnitXML\n"
+        "periodic_junit._gil_watchdog_grace = lambda _timeout: 5.0\n"
         "def pytest_configure(config):\n"
         "    register_pytest_timeout_evidence(config)\n"
         "    register(config, report_timeout=report_test_timeout)\n"
@@ -445,7 +447,7 @@ def test_hard_timeout_in_each_phase(
             "timeout": 0.5 if phase == "weight_loading" else 1.0,
         }
     ]
-    assert "test_hangs" in (pytester.path / "reports/hang_traceback.txt").read_text()
+    assert "test_hangs" in (pytester.path / "reports/results.hang_traceback.txt").read_text()
 
 
 @pytest.mark.parametrize("loaded", [False, True], ids=["loading", "readiness"])

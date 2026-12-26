@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Code contracts of the catalog entries and their cells.
+"""Code contracts of Modeling V2 ops and their cells.
 
 An entry computes a pure function of its arguments, so its ``CELLS`` cover its
 whole input space. These checks keep that true. They read the source and import
@@ -23,8 +23,9 @@ _UNIT_ROOT = Path(__file__).resolve().parent
 
 
 def _entry_files() -> list[Path]:
-    """Entry modules in the shared catalogs, model families and targets."""
+    """Find op modules in the catalogs, EPLB, families and targets."""
     shared = (_ROOT / "catalog").glob("*/*.py")
+    eplb = (_ROOT / "eplb").glob("*.py")
     vg = _ROOT.parent / "visual_gen" / "modeling_v2"
     vg_catalog = (vg / "catalog").glob("*/*.py")
     vg_family = (vg / "models").glob("*/ops/**/*.py")
@@ -33,7 +34,7 @@ def _entry_files() -> list[Path]:
     owned = (_ROOT / "models").glob("*/*/ops/*/*.py")
     return sorted(
         p
-        for p in (*shared, *vg_catalog, *vg_family, *vg_target, *family, *owned)
+        for p in (*shared, *eplb, *vg_catalog, *vg_family, *vg_target, *family, *owned)
         if p.name != "__init__.py"
     )
 
@@ -42,6 +43,7 @@ def test_entry_discovery_covers_shared_and_owned_ops(tmp_path, monkeypatch):
     root = tmp_path / "modeling_v2"
     entries = {
         root / "catalog/attention/shared.py",
+        root / "eplb/eplb_route.py",
         root / "models/family/ops/attention/family.py",
         root / "models/family/target/ops/attention/target.py",
         tmp_path / "visual_gen/modeling_v2/catalog/attention/shared.py",
@@ -59,13 +61,31 @@ def test_entry_discovery_covers_shared_and_owned_ops(tmp_path, monkeypatch):
     assert set(_entry_files()) == entries
 
 
-def _catalog_entries() -> list[tuple[Path, ast.ClassDef]]:
+def _op_entries() -> list[tuple[Path, ast.ClassDef]]:
     """Every OpWrapper subclass, shared or owned, as (path, class node)."""
+    op_wrapper_bases = {"OpWrapper"}
+    parsed = [(path, ast.parse(path.read_text())) for path in _entry_files()]
+    changed = True
+    while changed:
+        changed = False
+        for _, tree in parsed:
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.ClassDef)
+                    and node.name not in op_wrapper_bases
+                    and any(
+                        isinstance(b, ast.Name) and b.id in op_wrapper_bases for b in node.bases
+                    )
+                ):
+                    op_wrapper_bases.add(node.name)
+                    changed = True
     found = []
-    for path in _entry_files():
-        for node in ast.walk(ast.parse(path.read_text())):
+    for path, tree in parsed:
+        if path.name.startswith("_"):
+            continue
+        for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and any(
-                isinstance(b, ast.Name) and b.id == "OpWrapper" for b in node.bases
+                isinstance(b, ast.Name) and b.id in op_wrapper_bases for b in node.bases
             ):
                 found.append((path, node))
     return found
@@ -78,7 +98,7 @@ def test_call_reads_no_instance_state():
     no longer its whole input, and `CELLS` covers only what that instance holds.
     """
     offenders = []
-    for path, cls in _catalog_entries():
+    for path, cls in _op_entries():
         for node in cls.body:
             if not isinstance(node, ast.FunctionDef) or node.name != "__call__":
                 continue
@@ -108,7 +128,7 @@ def test_is_valid_accepts_everything_call_accepts():
     the comparison does not drop a real argument.
     """
     problems = []
-    for path, cls in _catalog_entries():
+    for path, cls in _op_entries():
         funcs = {
             n.name: n
             for n in cls.body
@@ -140,7 +160,7 @@ def test_is_valid_accepts_everything_call_accepts():
 
 # `CELLS = certified_cells(op, TARGET_CELLS)`; the test function's own name
 # `test_certified_cells(` does not count as driving the cells.
-_DRIVES_TARGET_CELLS = re.compile(r"^CELLS\s*=\s*certified_cells\(\w+,\s*TARGET_CELLS\)", re.M)
+_DRIVES_TARGET_CELLS = re.compile(r"^CELLS\s*=\s*certified_cells\((\w+),\s*TARGET_CELLS\)", re.M)
 # A test of several entries passes each one's cells through `certified_cells(entry,
 # <ENTRY>_TARGET_CELLS)` in its table of (entry, cells, check).
 _DRIVES_ENTRY_TARGET_CELLS = re.compile(
@@ -243,39 +263,83 @@ def _target_code(target_dir: Path) -> list[Path]:
     return code
 
 
+def _eplb_imports(tree: ast.Module) -> dict[str, tuple[str, str]]:
+    """Map local names to their V2 EPLB module and original name."""
+    prefix = "tensorrt_llm._torch.modeling_v2.eplb."
+    return {
+        alias.asname or alias.name: (node.module.removeprefix(prefix), alias.name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(prefix)
+        for alias in node.names
+    }
+
+
+def _calls_eplb(source: str, module: str, name: str) -> bool:
+    tree = ast.parse(source)
+    imports = _eplb_imports(tree)
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and imports.get(node.func.id) == (module, name)
+        for node in ast.walk(tree)
+    )
+
+
+def test_eplb_call_requires_the_imported_helper():
+    source = "from tensorrt_llm._torch.modeling_v2.eplb.eplb import eplb_call as call, eplb_slots\n"
+    assert _calls_eplb(source + "call(layer, ids)", "eplb", "eplb_call")
+    assert not _calls_eplb(source + "eplb_slots(config, idx, n)", "eplb", "eplb_call")
+    assert not _calls_eplb(source + "call(layer, ids)", "adaptive_eplb", "eplb_call")
+
+
 @pytest.mark.parametrize(
     "test", _target_cells_tests(), ids=lambda p: str(p.relative_to(_UNIT_ROOT))
 )
 def test_target_cells_feed_entries_the_target_calls(test):
     """An entry test's `TARGET_CELLS` hold the shapes each target calls the entry with.
 
-    The test sits under `<area>/`, including component subdirectories such as
-    `moe/ops/`, and mirrors `catalog/<area>/<entry>.py`. Each key is a target
-    directory under `models/`, and that target's code (its directory and the
-    family modules it imports) imports the entry: a cell for an entry the target
-    never calls certifies nothing it runs.
+    An entry test mirrors `catalog/<area>/<entry>.py`. For EPLB, the target
+    calls `eplb_call` and the layer calls `eplb_route`. Check both calls:
+    using `eplb_slots` during weight loading alone does not exercise routing.
     """
     area = test.relative_to(_UNIT_ROOT).parts[0]
     entry = test.stem.removeprefix("test_modeling_v2_")
-    assert (_ROOT / "catalog" / area / f"{entry}.py").is_file(), (
-        f"{test.name}: declares TARGET_CELLS but mirrors no catalog/{area}/{entry}.py"
-    )
     text = test.read_text()
-    assert _DRIVES_TARGET_CELLS.search(text), (
-        f"{test.name}: declares TARGET_CELLS but never passes them to certified_cells"
-    )
+    cells = _DRIVES_TARGET_CELLS.search(text)
+    assert cells, f"{test.name}: declares TARGET_CELLS but never passes them to certified_cells"
     assert re.search(r'parametrize\(\s*"cell",\s*CELLS\b', text), (
         f"{test.name}: test_certified_cells does not parametrize over CELLS"
     )
+    tree = ast.parse(text)
+    is_eplb = (area, entry) == ("moe", "eplb")
+    if is_eplb:
+        assert _eplb_imports(tree).get(cells[1]) == ("eplb_route", "eplb_route"), (
+            f"{test.name}: certified_cells must use eplb_route from eplb/eplb_route.py"
+        )
+        assert (_ROOT / "eplb" / "eplb_route.py").is_file()
+        source = _ROOT / "eplb" / "eplb.py"
+        assert _calls_eplb(source.read_text(), "eplb_route", "eplb_route"), (
+            f"{source} never calls eplb_route"
+        )
+    else:
+        assert (_ROOT / "catalog" / area / f"{entry}.py").is_file(), (
+            f"{test.name}: declares TARGET_CELLS but mirrors no catalog/{area}/{entry}.py"
+        )
     targets = None
-    for node in ast.parse(text).body:
+    for node in tree.body:
         if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "TARGET_CELLS":
             targets = [ast.literal_eval(k) for k in node.value.keys]
     assert targets, f"{test.name}: TARGET_CELLS is not a dict literal keyed by target directory"
     for target in targets:
         target_dir = _ROOT / "models" / target
         assert target_dir.is_dir(), f"{test.name}: {target!r} is not a directory under models/"
-        used = "".join(p.read_text() for p in _target_code(target_dir))
+        sources = _target_code(target_dir)
+        if is_eplb:
+            assert any(_calls_eplb(p.read_text(), "eplb", "eplb_call") for p in sources), (
+                f"{test.name}: {target} never calls eplb_call"
+            )
+            continue
+        used = "".join(p.read_text() for p in sources)
         assert re.search(rf"catalog\.{area}\.{entry} import", used), (
             f"{test.name}: declares cells for {target}, which never imports {area}/{entry}"
         )

@@ -56,6 +56,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from ..utils import wait_for_tmem_alloc
+
 """
 High-performance persistent blockwise dense GEMM (C = (SFA * A) * (SFB * B)) example for the NVIDIA Blackwell
 architecture using CUTE DSL.
@@ -1330,7 +1332,9 @@ class Sm100BlockwiseGemmKernel:
 
                     # load scaleA/scaleB
                     cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
+                    # SFB broadcasts one scale across the tile, so all lanes share a destination.
+                    with cute.arch.elect_one():
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
 
                     scale_pipeline.producer_commit(scale_producer_state)
 
@@ -1369,7 +1373,7 @@ class Sm100BlockwiseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1518,7 +1522,7 @@ class Sm100BlockwiseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1744,7 +1748,7 @@ class Sm100BlockwiseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2783,3 +2787,10 @@ class Sm100BlockwiseGemmKernel:
             max_active_clusters,
             stream,
         )
+
+
+Sm100BlockwiseGemmKernel.kernel.set_name_prefix(
+    Sm100BlockwiseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

@@ -14,7 +14,7 @@ import tracemalloc
 import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 import torch
@@ -22,7 +22,12 @@ import torch
 from tensorrt_llm import inputs
 from tensorrt_llm.inputs import tensor_payload, utils
 from tensorrt_llm.inputs.media_io import BaseMediaIO
-from tensorrt_llm.inputs.tensor_payload import async_load_base64_tensor, load_base64_tensor
+from tensorrt_llm.inputs.tensor_payload import (
+    async_load_base64_tensor,
+    async_load_base64_tensor_sized,
+    base64_char_limit,
+    load_base64_tensor,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -259,20 +264,27 @@ def test_hand_built_pickle_accepted() -> None:
             assert getattr(inputs, name) is getattr(tensor_payload, name)
 
 
-def test_async_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The async wrapper decodes on the media executor, else on the loop's default one."""
+@pytest.mark.parametrize("sized", [False, True], ids=["tensor", "sized"])
+def test_async_round_trip(monkeypatch: pytest.MonkeyPatch, sized: bool) -> None:
+    """The async wrappers decode on the media executor, else on the loop's default one."""
     threads = []
-    load = tensor_payload.load_base64_tensor
+    name = "load_base64_tensor_sized" if sized else "load_base64_tensor"
+    load = getattr(tensor_payload, name)
 
-    def spy(data: str, *, max_bytes: int) -> torch.Tensor:
+    def spy(data: str, *, max_bytes: int) -> Any:
         threads.append(threading.current_thread().name)
         return load(data, max_bytes=max_bytes)
 
     async def run(pool: Optional[ThreadPoolExecutor]) -> torch.Tensor:
+        data = _encode(tensor)
         with BaseMediaIO.use_executor(pool):
-            return await async_load_base64_tensor(_encode(tensor), max_bytes=_LIMIT)
+            if not sized:
+                return await async_load_base64_tensor(data, max_bytes=_LIMIT)
+            loaded, size = await async_load_base64_tensor_sized(data, max_bytes=_LIMIT)
+        assert size == len(base64.b64decode(data))
+        return loaded
 
-    monkeypatch.setattr(tensor_payload, "load_base64_tensor", spy)
+    monkeypatch.setattr(tensor_payload, name, spy)
     tensor = torch.arange(12.0).reshape(3, 4)
     with ThreadPoolExecutor(1, thread_name_prefix="media_test") as pool:
         assert torch.equal(asyncio.run(run(pool)), tensor)
@@ -289,6 +301,9 @@ def test_line_wrapped_base64_near_limit_accepted() -> None:
     limit = len(base64.b64decode(payload))
     assert len(wrapped) > 4 * ((limit + 2) // 3)
     assert torch.equal(load_base64_tensor(wrapped, max_bytes=limit), tensor)
+    # No payloads allow no characters, whatever the limit.
+    assert base64_char_limit(1, 0) == base64_char_limit(limit, 0) == 0
+    assert base64_char_limit(limit, -1) == 0
 
 
 _BASE64_REJECTED = {

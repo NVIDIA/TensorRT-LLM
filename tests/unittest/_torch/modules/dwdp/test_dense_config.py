@@ -29,15 +29,21 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.mark.parametrize(
     "dwdp_config,enabled",
-    [(None, False), (DwdpConfig(dwdp_size=2), False), (DwdpConfig(enable_dense=True), True)],
-    ids=["no-dwdp-config", "expert-only", "dense"],
+    [
+        (None, False),
+        (DwdpConfig(dwdp_size=2), False),
+        (DwdpConfig(enable_dense=True), True),
+        (DwdpConfig(enable_experts=False, enable_dense=True), True),
+    ],
+    ids=["no-dwdp-config", "expert-only", "dense", "standalone"],
 )
 def test_a_launch_sets_only_whether_dense_dwdp_is_on(
     dwdp_config: DwdpConfig | None, enabled: bool
 ) -> None:
     """``from_dwdp_config`` takes ``enable_dense``; every other field keeps its default."""
-    assert DenseConfig.from_dwdp_config(dwdp_config) == DenseConfig(enabled=enabled)
     config = DenseConfig.from_dwdp_config(dwdp_config)
+    assert config == DenseConfig(enabled=enabled)
+    assert config.copy is None and config.standalone_copy_mode() is CopyMode.BATCHED
     assert config.segments == (SegmentKind.ATTN, SegmentKind.MOE)
     assert (config.min_bytes, config.store_chunk_mb, config.strict) == (DEFAULT_MIN_BYTES, 0, False)
 

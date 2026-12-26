@@ -67,6 +67,7 @@ def wait_signal_words(pad: torch.Tensor, indices: torch.Tensor, timeout_ms: int)
 
 def warm_wait_many(device: torch.device, timeout_ms: int) -> None:
     """Compile and execute the wait on private words on device before peer traffic."""
+    # The peer signal-word layout is validated on the real pool when it is reserved.
     # Trigger JIT before a peer can send or wait on real flags. All batch lengths use
     # this binary: indices select the words and grid size selects the number of one-warp programs.
     pad = torch.ones(32, dtype=torch.int32, device=device)

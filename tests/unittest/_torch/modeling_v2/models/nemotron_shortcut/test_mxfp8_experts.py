@@ -14,8 +14,8 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__def
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"native MXFP8 projections require {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"native MXFP8 projections require {archs.sm10x_names()}",
 )
 # MV2-EXCEPTION(unit-test): PR #22978 regression for an expert that becomes active
 # across the 128-row tile boundary after capture; full-model decode uses fewer rows.

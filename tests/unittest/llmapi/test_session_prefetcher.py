@@ -669,8 +669,12 @@ def test_patch_targets_cover_all_library_construction_sites():
 
     root = Path(tensorrt_llm.__file__).parent
     # mpi_session.py defines the class (and the MGMN server path, which
-    # legitimately builds its own pool outside the bare-LLM() seams).
-    exempt = {"tensorrt_llm.executor.mpi_session"}
+    # legitimately builds its own pool outside the bare-LLM() seams);
+    # engine_controller.py manages its own wait_shutdown=False supervised pool.
+    exempt = {
+        "tensorrt_llm.executor.mpi_session",
+        "tensorrt_llm.llmapi.engine_client.engine_controller",
+    }
     offenders = []
     for py in root.rglob("*.py"):
         if re.search(r"(?<![\w.])MpiPoolSession\(", py.read_text(errors="ignore")):

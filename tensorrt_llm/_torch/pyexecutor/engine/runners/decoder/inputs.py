@@ -23,6 +23,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     get_mrope_dummy_seq_slot,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
@@ -320,6 +322,21 @@ _NO_EXTRA_INPUTS = ExtraInputsCollector()
 
 
 @dataclass(frozen=True, slots=True)
+class DraftChunkRows:
+    """The step-0 draft input's prompt-embedding rows in one context chunk.
+
+    The draft row at position p reads the prompt token at p + 1.
+    """
+
+    # Draft input rows the target also reads, and their indices into the
+    # target's uploaded rows.
+    shared: tuple[torch.Tensor, torch.Tensor] | None
+    # The chunk's tail position, which the target does not read: its draft
+    # input row, and the snapshot with the row it reads.
+    tail: tuple[int, tuple[PromptEmbeds, int]] | None
+
+
+@dataclass(frozen=True, slots=True)
 class HostLists:
     """Per-sequence and per-request lists of one full prepare pass.
 
@@ -351,6 +368,8 @@ class HostLists:
     # snapshot with its [lo, hi) row range.
     prompt_embeds_dst_rows: list[torch.Tensor] = field(default_factory=list)
     prompt_embeds_src_rows: list[tuple[PromptEmbeds, int, int]] = field(default_factory=list)
+    # Per context chunk with step-0 draft rows.
+    prompt_embeds_draft_chunks: list[DraftChunkRows] = field(default_factory=list)
     # (start_idx, end_idx, (3,1,L) mrope_pos_ids) per multimodal request
     mrope_position_ids: list[tuple[int, int, torch.Tensor]] = field(default_factory=list)
     mrope_delta_write_seq_slots: list[int] = field(default_factory=list)
@@ -372,6 +391,13 @@ class HostLists:
     helix_is_inactive_rank: list[bool] = field(default_factory=list)
     helix_position_offsets: list[int] = field(default_factory=list)
     helix_owned_new_tokens: list[int] = field(default_factory=list)
+
+    def has_prompt_embeds_rows(self) -> bool:
+        """Whether this pass overlays prompt-embedding rows on the target or draft input."""
+        # A chunk's shared draft rows are target rows, so only a tail row adds one.
+        return bool(self.prompt_embeds_src_rows) or any(
+            chunk.tail is not None for chunk in self.prompt_embeds_draft_chunks
+        )
 
 
 @dataclass(slots=True)
@@ -397,6 +423,10 @@ class HostInputs:
 
     num_ctx_requests: int = 0
     num_ctx_tokens: int = 0
+    # Rows in lists.prompt_embeds_src_rows.
+    prompt_embeds_num_rows: int = 0
+    # Whether context chunks also record the step-0 draft input's rows.
+    pack_draft_rows: bool = False
     text_token_indices_ctx: Any = None
     mm_token_indices: Any = None
 
@@ -444,6 +474,9 @@ class DecoderInputPreparer:
 
     # Step-loop behaviour the model opted into (RuntimeHooks); all off unless it declares otherwise.
     runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
+    # Whether the drafter reads prompt-embedding rows at draft step 0
+    # (MTPForCausalLM.takes_prompt_embeds_rows).
+    _drafter_takes_prompt_embeds: bool = False
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
     _spec_overlap_staging = False
@@ -471,6 +504,7 @@ class DecoderInputPreparer:
         host_uploader: HostUploader | None = None,
         attention_runtime_features: AttentionRuntimeFeatures | None = None,
         dspark_context_worker: bool = False,
+        drafter_takes_prompt_embeds: bool = False,
     ) -> None:
         self._buffers = buffers
         self._attention_runtime_features = attention_runtime_features or AttentionRuntimeFeatures()
@@ -554,6 +588,7 @@ class DecoderInputPreparer:
         )
 
         spec_config = self._config.spec_config if self._config is not None else None
+        self._drafter_takes_prompt_embeds = drafter_takes_prompt_embeds
         self._dspark_context_worker = dspark_context_worker
         self._dspark_confidence_enabled = bool(
             not self._dspark_context_worker
@@ -575,11 +610,12 @@ class DecoderInputPreparer:
             )
             from tensorrt_llm.version import __version__ as trtllm_version
 
+            dspark_config: DSparkDecodingConfig = spec_config
             self._dspark_sps_cost_table = load_runtime_sps_cost_table(
                 table_path,
                 graph_batch_sizes=self._config.cuda_graph_batch_sizes,
-                max_draft_len=int(spec_config.max_draft_len),
-                minimum_predicted_gain=float(spec_config.confidence_min_predicted_gain),
+                max_draft_len=int(dspark_config.max_draft_len),
+                minimum_predicted_gain=float(dspark_config.confidence_min_predicted_gain),
                 live_setup=CostTableSetup(
                     gpu=torch.cuda.get_device_name(self._buffers.input_ids_cuda.device),
                     world_size=int(self.mapping.world_size),
@@ -1109,6 +1145,9 @@ class DecoderInputPreparer:
             stage_rng = False
             if self.runtime_hooks.pack_spec_rng_uploads:
                 stage_rng = True
+            numa_local_pinned_buffers = False
+            if self.runtime_hooks.numa_local_pinned_buffers:
+                numa_local_pinned_buffers = True
             graph_widths = ()
             if self._config.steady_decode_prepare and spec_config.draft_len_schedule:
                 mapping = cuda_graph_runner.dynamic_draft_len_mapping or {}
@@ -1133,6 +1172,7 @@ class DecoderInputPreparer:
                 ),
                 steady_decode_prepare=self._config.steady_decode_prepare,
                 stage_rng=stage_rng,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
             )
 
     @property
@@ -1302,7 +1342,10 @@ class DecoderInputPreparer:
                 sampling_populated=rng_rows is not None,
             )
             return PreparedInputs(
-                inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
+                inputs,
+                runtime_draft_len=runtime_draft_len,
+                static_inputs_staged=static_inputs_staged,
+                pre_replay_staged=glue,
             )
 
         step = record.step_inputs
@@ -1360,7 +1403,10 @@ class DecoderInputPreparer:
         )
         self._dspark_prev_covers_batch = not admit and (dynamic is None or not dynamic.num_new)
         return PreparedInputs(
-            inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
+            inputs,
+            runtime_draft_len=runtime_draft_len,
+            static_inputs_staged=static_inputs_staged,
+            pre_replay_staged=glue,
         )
 
     def _build_unchanged_mtp_inputs(
@@ -1534,23 +1580,18 @@ class DecoderInputPreparer:
             is_dummy,
         )
         if steady_mode is not None:
-            return self._finish_prepared(
-                self._apply_steady_mtp_fast_prepare(
-                    steady_mtp,
-                    scheduled_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    resource_manager,
-                    runtime_draft_len,
-                    gather_context_logits,
-                    admit=steady_mode == "admit",
-                    dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
-                ),
+            return self._apply_steady_mtp_fast_prepare(
+                steady_mtp,
                 scheduled_requests,
                 kv_cache_manager,
+                attn_metadata,
+                spec_metadata,
+                new_tensors_device,
+                resource_manager,
                 runtime_draft_len,
+                gather_context_logits,
+                admit=steady_mode == "admit",
+                dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
             )
         if stores_ready is not None:
             # A full pass gathers from the stores, which the sampler's side stream updates.
@@ -1573,6 +1614,7 @@ class DecoderInputPreparer:
                 and spec_metadata.context_prompt_lookahead_tokens is not None
                 else None
             ),
+            pack_draft_rows=self._drafter_takes_prompt_embeds and spec_metadata is not None,
         )
         host.locality_domain_reorder = locality_domain_forkjoin_enabled(kv_cache_manager)
         self._pack_context_requests(host, scheduled_requests)
@@ -1710,7 +1752,7 @@ class DecoderInputPreparer:
                 )
 
         return self._finish_prepared(
-            PreparedInputs(inputs),
+            PreparedInputs(inputs, runtime_draft_len=runtime_draft_len),
             scheduled_requests,
             kv_cache_manager,
             runtime_draft_len,
@@ -1739,6 +1781,8 @@ class DecoderInputPreparer:
             or any(encoder_replay_tokens(req) for req in scheduled_requests.context_requests)
         ):
             prepared.kwargs["context_requests"] = scheduled_requests.context_requests
+        if prepared.runtime_draft_len == runtime_draft_len:
+            return prepared
         return replace(prepared, runtime_draft_len=runtime_draft_len)
 
     def _register_suffix_automaton_requests(
@@ -1883,15 +1927,46 @@ class DecoderInputPreparer:
 
         Staged per chunk from the request's CPU copy, so recomputed or replayed
         prefills (including CED replay rows) read them again. Only TP rank 0
-        holds the rows; every rank records the same ranges.
+        holds the rows; every rank records the same ranges. With
+        ``host.pack_draft_rows``, also record the step-0 draft input's rows:
+        positions ``begin + 1`` to the chunk end inclusive, each one row
+        earlier. The last is the prompt position after the chunk, read on every
+        chunk but the last.
         """
+        lists = host.lists
         prompt_embeds = request.py_prompt_embeds
+        offset = context_start_idx - begin
         lo, hi = prompt_embeds.chunk_rows(begin, begin + num_tokens)
-        if hi == lo:
+        first_target_row = host.prompt_embeds_num_rows
+        if hi > lo:
+            lists.prompt_embeds_dst_rows.append(prompt_embeds.positions[lo:hi] + offset)
+            lists.prompt_embeds_src_rows.append((prompt_embeds, lo, hi))
+            host.prompt_embeds_num_rows += hi - lo
+        if not host.pack_draft_rows:
             return
-        positions = prompt_embeds.positions[lo:hi]
-        host.lists.prompt_embeds_dst_rows.append(positions + (context_start_idx - begin))
-        host.lists.prompt_embeds_src_rows.append((prompt_embeds, lo, hi))
+        # The draft rows are this chunk's rows without the one at ``begin``,
+        # plus the tail row: [draft_lo, hi) is shipped for the target already.
+        draft_lo, draft_hi = prompt_embeds.chunk_rows(begin + 1, begin + num_tokens + 1)
+        shared = hi > draft_lo
+        tail = draft_hi > hi
+        if shared or tail:
+            lists.prompt_embeds_draft_chunks.append(
+                DraftChunkRows(
+                    shared=(
+                        (
+                            prompt_embeds.positions[draft_lo:hi] + (offset - 1),
+                            torch.arange(
+                                first_target_row + draft_lo - lo, first_target_row + hi - lo
+                            ),
+                        )
+                        if shared
+                        else None
+                    ),
+                    tail=(context_start_idx + num_tokens - 1, (prompt_embeds, hi))
+                    if tail
+                    else None,
+                )
+            )
 
     def _pack_context_multimodal(
         self,
@@ -2884,6 +2959,7 @@ class DecoderInputPreparer:
             # Graph padding normally reuses an existing input buffer. An idle
             # rank has no real row to initialize that buffer on its first step.
             input_ids = [1] * len(position_ids)
+            host.lists.unwritten_input_id_rows.clear()
         num_tokens = len(input_ids)
         num_draft_tokens = len(draft_tokens)
         total_num_tokens = len(position_ids)
@@ -2910,13 +2986,26 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            input_ids_t = torch.tensor(
+                input_ids,
+                dtype=torch.int,
+                pin_memory=prefer_pinned() and not device_copy.merges_now(CopySite.INPUT_IDS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_IDS, self._buffers.input_ids_cuda[:num_tokens], input_ids_t
+            )
 
         if num_draft_tokens > 0 and not staged:
-            draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(
-                self._buffers.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
+            draft_tokens_t = torch.tensor(
+                draft_tokens,
+                dtype=torch.int,
+                pin_memory=prefer_pinned()
+                and not device_copy.merges_now(CopySite.INPUT_DRAFT_TOKENS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_DRAFT_TOKENS,
+                self._buffers.draft_tokens_cuda[: len(draft_tokens_t)],
+                draft_tokens_t,
             )
         step_fold = (
             self.runtime_hooks.spec_step_fold
@@ -3530,7 +3619,8 @@ class DecoderInputPreparer:
             total_num_tokens,
             host.num_ctx_requests,
             attn_all_rank_num_tokens,
-            # Prefill graphs replay the embedding lookup from input ids.
+            # Prefill graphs replay the embedding lookup from input ids. The
+            # drafter runs outside them, so draft rows alone keep them.
             allow_prefill_cuda_graph=not host.lists.prompt_embeds_src_rows
             and (
                 breakable_prefill
@@ -3655,9 +3745,7 @@ class DecoderInputPreparer:
             if self._config.enable_attention_dp:
                 set_spec_metadata_all_rank_num_tokens(spec_metadata, *host.spec_all_rank_counts)
 
-        # Only the first pipeline stage applies the overlay.
-        if host.lists.prompt_embeds_src_rows and self.mapping.is_first_pp_rank():
-            inputs["prompt_embeds_overlay"] = self._ship_prompt_embeds(host)
+        self._attach_prompt_embeds(host, inputs, spec_metadata)
 
         if host.mm_token_indices is not None:
             ship_multimodal_indices(
@@ -3669,28 +3757,78 @@ class DecoderInputPreparer:
             )
         return inputs
 
-    def _ship_prompt_embeds(self, host: HostInputs) -> tuple[torch.Tensor, torch.Tensor]:
+    def _attach_prompt_embeds(
+        self, host: HostInputs, inputs: dict[str, Any], spec_metadata: SpecMetadata | None
+    ) -> None:
+        """Ship this pass's prompt-embedding rows.
+
+        The target's rows go to ``inputs["prompt_embeds_overlay"]``, the step-0 drafter's to
+        ``spec_metadata.prompt_embeds_draft_rows``. The latter is None when the pass has none,
+        so rows of an earlier pass are never reused.
+        """
+        if self._drafter_takes_prompt_embeds and spec_metadata is not None:
+            spec_metadata.prompt_embeds_draft_rows = None
+        # Only the first pipeline stage applies the overlay; prompt_embeds with
+        # a drafter is admitted only without pipeline parallelism.
+        if host.lists.has_prompt_embeds_rows() and self.mapping.is_first_pp_rank():
+            overlay, draft_rows = self._ship_prompt_embeds(host)
+            if overlay is not None:
+                inputs["prompt_embeds_overlay"] = overlay
+            if draft_rows is not None and spec_metadata is not None:
+                spec_metadata.prompt_embeds_draft_rows = draft_rows
+
+    def _ship_prompt_embeds(
+        self, host: HostInputs
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor] | None, tuple[torch.Tensor, torch.Tensor] | None]:
         """Copy this pass's prompt-embedding rows and their input rows to the GPU.
 
+        Returns the target overlay and the step-0 draft rows, each
+        ``(dst [K] int64, rows [K, hidden])`` or None when it has no rows.
         TP rank 0 uploads the rows and broadcasts them to the other TP ranks,
         which schedule the same chunks but receive requests without rows
-        (``RequestBroadcaster``). Rows are staged in the model dtype; their
+        (``RequestBroadcaster``). The rows the draft reads beyond the target's
+        are uploaded after them. Rows are staged in the model dtype; their
         identity stays that of the caller's rows.
         """
-        src_rows = host.lists.prompt_embeds_src_rows
-        num_rows = sum(hi - lo for _, lo, hi in src_rows)
-        hidden_size = src_rows[0][0].hidden_size
+        lists = host.lists
+        src_rows = lists.prompt_embeds_src_rows
+        num_target = host.prompt_embeds_num_rows
+        # Draft input rows the target also reads, then every chunk's tail row;
+        # tail rows are uploaded after the target's rows, in chunk order.
+        draft_dst: list[torch.Tensor] = []
+        draft_src: list[torch.Tensor] = []
+        tail_dst: list[int] = []
+        tail_rows: list[tuple[PromptEmbeds, int]] = []
+        for chunk in lists.prompt_embeds_draft_chunks:
+            if chunk.shared is not None:
+                draft_dst.append(chunk.shared[0])
+                draft_src.append(chunk.shared[1])
+            if chunk.tail is not None:
+                tail_dst.append(chunk.tail[0])
+                tail_rows.append(chunk.tail[1])
+        num_rows = num_target + len(tail_rows)
+        draft_dst.append(torch.tensor(tail_dst, dtype=torch.long))
+        draft_src.append(torch.arange(num_target, num_rows))
+        hidden_size = (src_rows[0][0] if src_rows else tail_rows[0][0]).hidden_size
         # ModelConfig.torch_dtype's fallback when the checkpoint names no dtype.
         dtype = self._config.dtype or torch.bfloat16
         pin = prefer_pinned()
-        dst_host = torch.empty((num_rows,), dtype=torch.long, pin_memory=pin)
-        torch.cat(host.lists.prompt_embeds_dst_rows, out=dst_host)
-        dst_cuda = torch.empty_like(dst_host, device="cuda")
-        device_copy.copy(CopySite.PROMPT_EMBEDS_DST_ROWS, dst_cuda, dst_host)
+        # One upload of every index: target input rows, draft input rows, then
+        # the shipped rows each draft input row reads.
+        index_parts = [*lists.prompt_embeds_dst_rows, *draft_dst, *draft_src]
+        num_draft = sum(len(rows) for rows in draft_src)
+        index_host = torch.empty((num_target + 2 * num_draft,), dtype=torch.long, pin_memory=pin)
+        torch.cat(index_parts, out=index_host)
+        index_cuda = torch.empty_like(index_host, device="cuda")
+        device_copy.copy(CopySite.PROMPT_EMBEDS_INDICES, index_cuda, index_host)
         tp_size, tp_rank = self.mapping.tp_size, self.mapping.tp_rank
         if tp_rank == 0:
             rows_host = torch.empty((num_rows, hidden_size), dtype=dtype, pin_memory=pin)
-            torch.cat([pe.embeds[lo:hi] for pe, lo, hi in src_rows], out=rows_host)
+            torch.cat(
+                [pe.embeds[lo:hi] for pe, lo, hi in src_rows]
+                + [pe.embeds[row : row + 1] for pe, row in tail_rows],
+                out=rows_host,
+            )
             rows_cuda = torch.empty_like(rows_host, device="cuda")
             device_copy.copy(CopySite.PROMPT_EMBEDS_ROWS, rows_cuda, rows_host)
         else:
@@ -3700,7 +3838,12 @@ class DecoderInputPreparer:
             rows_cuda = allgather(
                 rows_cuda, self.mapping, dim=0, sizes=[num_rows] + [0] * (tp_size - 1)
             )
-        return dst_cuda, rows_cuda
+            assert isinstance(rows_cuda, torch.Tensor)
+        overlay = (index_cuda[:num_target], rows_cuda[:num_target]) if num_target else None
+        if not num_draft:
+            return overlay, None
+        draft_dst_cuda, draft_src_cuda = index_cuda[num_target:].split(num_draft)
+        return overlay, (draft_dst_cuda, rows_cuda.index_select(0, draft_src_cuda))
 
     def _record_iter_states(self, host: HostInputs, scheduled_requests: ScheduledRequests) -> None:
         num_generation_tokens = (
@@ -3738,7 +3881,7 @@ class DecoderInputPreparer:
         the latest record.
         """
         if self._prepare_inputs_event is None:
-            self._prepare_inputs_event = torch.cuda.Event()
+            self._prepare_inputs_event = host_completion_event("fence")
         self._prepare_inputs_event.record(current_cuda_stream())
 
     def wait_for_input_copy(self) -> None:
@@ -4192,7 +4335,7 @@ class DecoderInputPreparer:
         the remaining low/high rows without publishing output or KV ownership
         for a real request.
         """
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         # Cleared on entry so every early return leaves no stale value: a
         # bucket carried over from a previous step would key into the wrong
         # graph. The padded row count follows the same rule.
@@ -4404,7 +4547,7 @@ class DecoderInputPreparer:
             select_windows_device,
         )
 
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         budget = self._dspark_device_budget
         self._dspark_device_budget = None
         if budget is None or runner.agreed_ragged_bucket is None:

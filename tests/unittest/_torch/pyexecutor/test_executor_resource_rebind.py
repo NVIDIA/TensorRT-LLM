@@ -22,6 +22,7 @@ from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.sampler import AsyncWorkerMixin
 from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
+from tensorrt_llm.llmapi.llm_args import ExecutorRuntimeConfig
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 
 pytestmark = pytest.mark.cpu_only
@@ -248,7 +249,8 @@ def test_failed_executor_cannot_resume_with_new_resources(executor, error_field)
     ex._initialize_execution.assert_not_called()
 
 
-def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch, enabled):
     ex, _ = executor
     create_waiting_queue = Mock(wraps=executor_module.create_waiting_queue)
     monkeypatch.setattr(executor_module, "create_waiting_queue", create_waiting_queue)
@@ -284,7 +286,7 @@ def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch):
     ex.drafter = None
     ex.guided_decoder = None
     ex._execution_config = _ExecutorExecutionConfig(
-        disable_overlap_scheduler=True,
+        disable_overlap_scheduler=not enabled,
         enable_early_first_token_response=False,
         max_input_len=128,
         max_batch_size=2,
@@ -323,6 +325,11 @@ def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch):
         batch_wait_timeout_ms=0,
         batch_wait_timeout_iters=0,
         batch_wait_max_tokens_ratio=0,
+        executor_runtime_config=ExecutorRuntimeConfig(
+            stage_responses=True, stagger_stream_interval=True, rank0_io_gate_ms=1
+        )
+        if enabled
+        else None,
         enable_client_io_during_gpu_wait=False,
     )
     cache = Mock(
@@ -387,6 +394,9 @@ def test_rebind_resets_phase_state_and_profile_windows(executor, monkeypatch):
     ex._scheduler_stall_rounds = 2
     try:
         ex.rebind_resources(resources)
+        assert ex._stage_responses_enabled is enabled
+        assert ex._stagger_stream_interval is enabled
+        assert (ex._r0_io_gate is not None) is enabled
         assert ex._pending_scheduler_failures == set()
         assert ex._scheduler_failure_sync_tick == 0
         assert not ex._scheduler_progress_since_vote

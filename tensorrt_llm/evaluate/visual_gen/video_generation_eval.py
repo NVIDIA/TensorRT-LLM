@@ -191,6 +191,7 @@ class VideoGenerationEval:
                 _validate_rmse_dimensions(generator_config, "--config")
         suffix = artifact.suffix
         reference_model = None
+        reference_options: dict[str, Any] | None = None
         reference_params = None
         reference_paths = None
         artifacts = None
@@ -257,7 +258,7 @@ class VideoGenerationEval:
             output.mkdir(parents=True, exist_ok=True)
             for report in ("results.json", "results.jsonl"):
                 (output / report).unlink(missing_ok=True)
-            if reference_config:
+            if reference_options is not None:
                 reference_params = _generate_references(
                     reference_model, reference_options, evaluator, ids, texts, reference_paths
                 )

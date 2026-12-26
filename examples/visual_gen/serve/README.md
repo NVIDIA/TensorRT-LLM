@@ -587,6 +587,14 @@ You can customize these by:
 - `format`: Generation content encoding. Image encoders: `"png"`, `"webp"`, `"jpeg"`. Tensor formats: `"safetensors"`, `"pt"`.
 - Accept-and-warn OpenAI-shape fields (no engine semantic): `model`, `quality`, `style`, `user`. Sending `quality`/`style` logs a server-side WARNING; sending `model` warns on mismatch. None of these change generation behavior.
 
+### Image Editing
+- Send input images in one of two mutually exclusive fields (PNG or JPEG only; at most 16 images, 50 MiB per image, and 256 MiB total):
+  - `image`: OpenAI's field. Accepts base64 strings in JSON or uploaded files in a multipart request.
+  - `image_reference`: JSON `{content, format, role}` object or a list of them, where `format` is `"path"` (a server-side file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`) or `"base64"`. `format: "url"` is rejected with HTTP 400.
+    ```json
+    {"prompt": "make it a watercolor", "image_reference": {"content": "/data/inputs/photo.png", "format": "path"}}
+    ```
+
 ### Video Generation
 - `prompt`: Text description (required)
 - `size` / `width` / `height`: same convention as image

@@ -21,7 +21,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
 pytestmark = pytest.mark.cpu_only
 
 GIB = 2**30
-# The per-pool fields this feature adds; the KV pool-group diagnostics are always printed.
+# Match only per-pool utilization and capacity, independent of the optional KV diagnostics.
 _POOL_FIELD = re.compile(r"kv_cache_\w+_pool_(?:util|gib) = ")
 
 

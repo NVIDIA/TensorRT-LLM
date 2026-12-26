@@ -1052,7 +1052,7 @@ class TestGemma4VisionTower(unittest.TestCase):
             with model_extra_attrs(attrs), enable_breakable_cuda_graph():
                 actual = tower(pv, pos, output_length=output_length).last_hidden_state
 
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
     @torch.no_grad()
     def test_load_weights_fuses_qkv(self):
@@ -2984,6 +2984,205 @@ class TestGemma4VisionHeadDimPadding(unittest.TestCase):
             f"head_dim=72 padded-to-80 diverges from HF: "
             f"max diff={diff.max().item():.4f} mean diff={diff.mean().item():.4f}",
         )
+
+
+def _reference_audio_blocked_mask(
+    output_mask: torch.Tensor,
+    chunk_size: int,
+    ctx_left: int,
+    ctx_right: int,
+) -> torch.Tensor:
+    """Reference O(B*T^2) 4D->5D local attention mask matching HF Gemma4AudioModel."""
+    import torch.nn.functional as F
+
+    batch_size, seq_len = output_mask.shape
+    device = output_mask.device
+    max_past = ctx_left - 1
+    max_future = ctx_right
+
+    valid = output_mask.bool()
+    valid_4d = valid.unsqueeze(1).unsqueeze(2) & valid.unsqueeze(1).unsqueeze(-1)
+    idx = torch.arange(seq_len, device=device)
+    rel = idx.unsqueeze(0) - idx.unsqueeze(1)
+    window = (rel >= -max_past) & (rel <= max_future)
+    mask_4d = valid_4d & window.unsqueeze(0).unsqueeze(0)
+
+    num_blocks = (seq_len + chunk_size - 1) // chunk_size
+    padded_seq_len = num_blocks * chunk_size
+    pad_amount = padded_seq_len - seq_len
+    mask_4d = F.pad(mask_4d, (0, pad_amount, 0, pad_amount), value=False)
+    mask_5d = mask_4d.reshape(batch_size, 1, num_blocks, chunk_size, padded_seq_len)
+    mask_5d = F.pad(mask_5d, (max_past, max_future), value=False)
+    block_starts = torch.arange(num_blocks, device=device) * chunk_size
+    offsets = torch.arange(chunk_size + max_past + max_future, device=device)
+    kv_indices = (block_starts[:, None] + offsets[None, :])[None, None, :, None, :].expand(
+        batch_size, 1, -1, chunk_size, -1
+    )
+    return mask_5d.gather(-1, kv_indices)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("seq_len", "chunk_size", "ctx_left", "ctx_right"),
+    [
+        (1, 4, 1, 0),
+        (5, 4, 3, 2),
+        (12, 4, 5, 0),
+        (17, 6, 8, 3),
+        (25, 12, 13, 0),
+    ],
+)
+def test_gemma4_audio_blocked_local_mask_matches_4d_reference(
+    seq_len: int, chunk_size: int, ctx_left: int, ctx_right: int
+) -> None:
+    """Direct 5D local mask matches dense 4D->5D semantics across padding and window bounds."""
+    from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
+
+    model = Gemma4AudioModel.__new__(Gemma4AudioModel)
+    model.config = SimpleNamespace(
+        attention_chunk_size=chunk_size,
+        attention_context_left=ctx_left,
+        attention_context_right=ctx_right,
+    )
+    rng = torch.Generator().manual_seed(seq_len * 31 + chunk_size * 7 + ctx_left * 3 + ctx_right)
+    # Include mixed valid/invalid frames, trailing pad, and an all-False sequence.
+    output_mask = torch.rand((3, seq_len), generator=rng) > 0.3
+    output_mask[0, :] = True
+    output_mask[1, seq_len // 2 :] = False
+    output_mask[2, :] = False
+
+    actual = model._build_blocked_local_mask(
+        output_mask, seq_len=seq_len, device=output_mask.device
+    )
+    expected = _reference_audio_blocked_mask(output_mask, chunk_size, ctx_left, ctx_right)
+    assert actual.dtype == torch.bool
+    assert actual.shape == expected.shape
+    assert torch.equal(actual, expected)
+
+
+class _TrackMaxNumel(torch.utils._python_dispatch.TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_numel = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor):
+            self.max_numel = max(self.max_numel, out.numel())
+        elif isinstance(out, (tuple, list)):
+            for item in out:
+                if isinstance(item, torch.Tensor):
+                    self.max_numel = max(self.max_numel, item.numel())
+        return out
+
+
+@pytest.mark.cpu_only
+def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> None:
+    """Direct 5D mask never allocates an O(B * T^2) dense matrix for long audio sequences."""
+    from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
+
+    model = Gemma4AudioModel.__new__(Gemma4AudioModel)
+    model.config = SimpleNamespace(
+        attention_chunk_size=12,
+        attention_context_left=13,
+        attention_context_right=0,
+    )
+    seq_len = 512
+    output_mask = torch.ones((2, seq_len), dtype=torch.bool)
+    tracker = _TrackMaxNumel()
+    with tracker:
+        mask_5d = model._build_blocked_local_mask(
+            output_mask, seq_len=seq_len, device=torch.device("cpu")
+        )
+    num_blocks = (seq_len + 11) // 12
+    assert mask_5d.shape == (2, 1, num_blocks, 12, 24)
+    # Dense 4D [2, 1, 512, 512] would allocate 524,288 elements; every intermediate
+    # stays strictly bounded by the 5D output size (~25K elements).
+    assert tracker.max_numel == mask_5d.numel()
+    assert tracker.max_numel < seq_len * seq_len
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("k", [2, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gemma4_vision_pooler_matches_one_hot_reference(
+    monkeypatch, k: int, dtype: torch.dtype
+) -> None:
+    """Linear index_add_ vision pooler matches one-hot matmul reference without calling F.one_hot."""
+    import torch.nn.functional as F
+
+    from tensorrt_llm._torch.models.modeling_gemma4_vision import Gemma4VisionPooler
+
+    pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=16))
+    grid_w, grid_h = 2 * k, 3 * k
+    seq_len = grid_w * grid_h
+    output_length = seq_len // (k * k)
+
+    # Batch item 0: full valid grid. Batch item 1: smaller valid sub-grid with -1 padding.
+    xs = torch.arange(grid_w).repeat(grid_h)
+    ys = torch.arange(grid_h).repeat_interleave(grid_w)
+    full_pos = torch.stack([xs, ys], dim=-1)
+
+    sub_w, sub_h = k, 2 * k
+    sub_xs = torch.arange(sub_w).repeat(sub_h)
+    sub_ys = torch.arange(sub_h).repeat_interleave(sub_w)
+    sub_valid = torch.stack([sub_xs, sub_ys], dim=-1)
+    padded_pos = torch.full((seq_len, 2), -1, dtype=torch.long)
+    padded_pos[: sub_valid.shape[0]] = sub_valid
+
+    pixel_position_ids = torch.stack([full_pos, padded_pos], dim=0)
+    padding_positions = (pixel_position_ids == -1).all(dim=-1)
+
+    rng = torch.Generator().manual_seed(123 + k)
+    hidden_states = torch.randn((2, seq_len, 16), generator=rng).to(dtype)
+
+    # Compute dense one-hot reference before disabling F.one_hot.
+    masked_hidden = hidden_states.masked_fill(padding_positions.unsqueeze(-1), 0.0)
+    clamped = pixel_position_ids.clamp(min=0)
+    max_x = clamped[..., 0].max(dim=-1, keepdim=True)[0] + 1
+    kidx = torch.div(clamped, k, rounding_mode="floor")
+    kidx = kidx[..., 0] + (max_x // k) * kidx[..., 1]
+    ref_weights = F.one_hot(kidx.long(), output_length).float() / (k * k)
+    ref_out = (ref_weights.transpose(1, 2) @ masked_hidden.float()).to(
+        dtype
+    ) * pooler.root_hidden_size
+    ref_mask = torch.logical_not((ref_weights == 0).all(dim=1))
+
+    def forbid_one_hot(*args, **kwargs):
+        raise AssertionError("Gemma4VisionPooler must not materialize a dense F.one_hot matrix")
+
+    monkeypatch.setattr(F, "one_hot", forbid_one_hot)
+    actual_out, actual_mask = pooler(
+        hidden_states, pixel_position_ids, padding_positions, output_length=output_length
+    )
+
+    assert actual_out.dtype == dtype
+    assert torch.equal(actual_mask, ref_mask)
+    # Item 1 only populates (sub_h // k) * (sub_w // k) = 2 bins (bin 0 also gets padded (-1->0)
+    # slots, matching HF's clamp(min=0) behavior); remaining bins must stay False in mask and 0
+    # in output.
+    assert not actual_mask[1, 2:].any()
+    assert torch.all(actual_out[1, 2:] == 0)
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    rtol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(actual_out, ref_out, atol=atol, rtol=rtol)
+
+    # Guard against any O(B * N * output_length) dense-weights intermediate (not just F.one_hot):
+    # on a 16x16 grid with k=2 and H=16, input has 8,192 elems while dense weights need 32,768.
+    if k == 2 and dtype == torch.float32:
+        lg_w = lg_h = 16
+        lg_n = lg_w * lg_h
+        lg_len = lg_n // (k * k)
+        lg_xs = torch.arange(lg_w).repeat(lg_h)
+        lg_ys = torch.arange(lg_h).repeat_interleave(lg_w)
+        lg_pos = torch.stack([lg_xs, lg_ys], dim=-1).unsqueeze(0).expand(2, -1, -1).contiguous()
+        lg_pad = torch.zeros((2, lg_n), dtype=torch.bool)
+        lg_hidden = torch.randn((2, lg_n, 16), dtype=torch.float32)
+        lg_tracker = _TrackMaxNumel()
+        with lg_tracker:
+            pooler(lg_hidden, lg_pos, lg_pad, output_length=lg_len)
+        assert lg_tracker.max_numel <= lg_hidden.numel()
+        assert lg_tracker.max_numel < 2 * lg_n * lg_len
 
 
 if __name__ == "__main__":

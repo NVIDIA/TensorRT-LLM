@@ -57,8 +57,7 @@ def test_prims_ts_precedes_trtllm_gen_in_default_order() -> None:
     names = registry.DEFAULT_FMHA_LIBS
     assert names.index("triton_custom_mask") < names.index(PRIMS_TS)
     assert names.index(PRIMS_TS) < names.index("cute_dsl_mla")
-    assert names.index(PRIMS_TS) < names.index("flashinfer_trtllm_gen")
-    assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("flashinfer_trtllm_gen")
+    assert names.index(PRIMS_TS) < names.index("trtllm_gen")
     assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("trtllm_gen")
 
 
@@ -149,6 +148,18 @@ def test_unknown_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"{PRIMS_TS},{unknown_name}")
 
     with pytest.raises(ValueError, match=f"Unknown FMHA library '{unknown_name}'"):
+        registry.get_enabled_fmha_lib_classes()
+
+
+@pytest.mark.parametrize(
+    "value", ["flashinfer_trtllm_gen", "-flashinfer_trtllm_gen", "+flashinfer_trtllm_gen"]
+)
+def test_removed_flashinfer_trtllm_gen_env_names_trtllm_gen(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("TLLM_FMHA_LIBS", value)
+
+    with pytest.raises(ValueError, match="was removed.*run on 'trtllm_gen'"):
         registry.get_enabled_fmha_lib_classes()
 
 

@@ -44,6 +44,7 @@ installed FlashInfer package to run selective prefill.
 
 | Model | Heads | TopK | Compression ratio |
 | --- | ---: | ---: | ---: |
+| CSA2 | 32 | 512 | 2 |
 | DS-V3.2 | 64 | 2048 | 1 |
 | Qwen3.8-Flash-Next | 4 | 512 | 4 |
 | GLM-5.3-Flash | 32 | 512 | 4 |
@@ -54,6 +55,8 @@ installed FlashInfer package to run selective prefill.
 Policy selection uses heads, head dimension, TopK and compression ratio. An
 optional `model_config` must agree with those values. The fixed-weight Qwen
 contract is selected only by an explicit `model_config="Qwen3.8-Flash-Next"`.
+The CSA2 policy requires explicit `model_config="CSA2"`, SM103, MXFP4,
+FP32 logits, the interleaved filter and capacity for at least 32,768 keys.
 Inputs support token-scaled FP8, MXFP8 and packed MXFP4; logits support
 FP16/BF16/FP32 and weights support FP32/BF16. `relu_strict` and `relu_fast`
 accumulate heads in FP32. With `math_mode=None`,
@@ -88,7 +91,10 @@ QK dots accumulate in FP32. `relu_strict` and `relu_fast` also use FP32 head
 accumulation. Native modes round ReLU results and weights to FP16/BF16, use four
 native FMA chains, and reduce as `(c0+c2)+(c1+c3)`. They require matching logits
 dtype; input or logits storage dtype alone does not select native arithmetic.
-K1, K2 and K4 use the same score rule.
+K1, K2 and K4 normally use the same score rule. With the CSA2 policy, K1
+estimates the threshold with its usual accumulation order. K2 and K4 rank
+keys with DeepGEMM's FP32 reduction order `(c0+c2)+(c1+c3)` to preserve the
+selection at the cutoff, up to ties.
 
 For token-scaled FP8 with `native_fp16`, QK is divided by 512 and weights are
 multiplied by 512. This input-independent rebalance bounds the E4M3FN/D128 dot

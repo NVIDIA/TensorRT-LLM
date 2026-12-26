@@ -5,7 +5,7 @@
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -21,6 +21,9 @@ from .kernels import (
     triton_qsa_unscale_block_table,
 )
 from .params import QSASparseMetadataParams
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
 #: On by default (opt-out with =0): copy only rows whose block-table key changed between steps.
 _QSA_COPY_INCR = os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1").strip().lower() not in (
@@ -99,6 +102,9 @@ class _ChangedRowRing:
 @dataclass(init=False)
 class QSAAttentionMetadata(TrtllmAttentionMetadata):
     """Extend TRTLLM metadata with graph-stable QSA page and row mappings."""
+
+    if TYPE_CHECKING:
+        kv_cache_manager: Qwen4ExpHybridCacheManager
 
     sparse_metadata_params: Optional[QSASparseMetadataParams] = None
     qsa_needs_speculative_snapshot: bool = field(
@@ -258,7 +264,8 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             # separate draft manager.
             num_slots = len(self.kv_cache_manager.qsa_shared_topk_slots)
             if self.qsa_draft_block_table is not None:
-                num_slots = max(num_slots, len(self.draft_kv_cache_manager.qsa_shared_topk_slots))
+                draft_manager: "Qwen4ExpHybridCacheManager" = self.draft_kv_cache_manager
+                num_slots = max(num_slots, len(draft_manager.qsa_shared_topk_slots))
             self.qsa_shared_topk_indices = self.get_empty(
                 buffers,
                 (

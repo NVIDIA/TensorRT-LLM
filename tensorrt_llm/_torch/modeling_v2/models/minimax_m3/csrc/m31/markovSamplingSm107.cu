@@ -46,6 +46,7 @@
 
 #include <cuda_bf16.h>
 #include <math.h>
+#include <type_traits>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -320,11 +321,52 @@ __device__ __forceinline__ void proposalChunk(int64_t row, int64_t posIdx, int64
     int64_t probsSlotStride, int64_t probsPosStride, int64_t vocab, int64_t numChunks, bool vecPath, float* maxS,
     float* sumS);
 
+// The vector accesses with an evict-first L1 hint (kEvict) or the plain access (the same values either way).
+template <bool kEvict, typename T>
+__device__ __forceinline__ void load4Hint(T const* p, float out[4])
+{
+    if constexpr (!kEvict)
+    {
+        load4(p, out);
+    }
+    else if constexpr (std::is_same_v<T, float>)
+    {
+        asm volatile("ld.global.L1::evict_first.v4.f32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3])
+                     : "l"(p));
+    }
+    else
+    {
+        uint32_t lo, hi;
+        asm volatile("ld.global.L1::evict_first.v2.u32 {%0, %1}, [%2];" : "=r"(lo), "=r"(hi) : "l"(p));
+        __nv_bfloat162 const l = *reinterpret_cast<__nv_bfloat162 const*>(&lo);
+        __nv_bfloat162 const h = *reinterpret_cast<__nv_bfloat162 const*>(&hi);
+        out[0] = __low2float(l);
+        out[1] = __high2float(l);
+        out[2] = __low2float(h);
+        out[3] = __high2float(h);
+    }
+}
+
+template <bool kEvict>
+__device__ __forceinline__ void store4Hint(float* p, float a, float b, float c, float d)
+{
+    if constexpr (!kEvict)
+    {
+        *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d);
+    }
+    else
+    {
+        asm volatile("st.global.L1::evict_first.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(p), "f"(a), "f"(b), "f"(c), "f"(d)
+                     : "memory");
+    }
+}
+
 //! The draw of position `pos`: grid (numGens, numChunks), 128 threads. Mirrors _draw_kernel. v2: the four quarters'
 //! block reductions are batched (one shared-memory round for the argmaxes and maxes, one for the sums; each value
 //! keeps its v1 / Triton reduction order), and with vecPath the 4 lanes of a thread move as one 16-byte (fp32) or
 //! 8-byte (bf16) access.
-template <typename TLogit, typename TBias>
+template <typename TLogit, typename TBias, bool kEvict>
 __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict__ logits, float* __restrict__ biased,
     TBias const* __restrict__ bias, float const* __restrict__ temps, int64_t const* __restrict__ seeds,
     int64_t const* __restrict__ offsets, int64_t const* __restrict__ slots, float* __restrict__ keyOut,
@@ -371,12 +413,12 @@ __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict_
         float base[4], bv[4], lg[4];
         if (vecPath && c0 + 3 < vocab)
         {
-            load4(logits + rowStart + c0, base);
-            load4(biasRow + c0, bv);
+            load4Hint<kEvict>(logits + rowStart + c0, base);
+            load4Hint<kEvict>(biasRow + c0, bv);
 #pragma unroll
             for (int e = 0; e < 4; ++e)
                 lg[e] = __fadd_rn(isPadding ? 0.0f : base[e], bv[e]);
-            *reinterpret_cast<float4*>(biased + rowStart + c0) = make_float4(lg[0], lg[1], lg[2], lg[3]);
+            store4Hint<kEvict>(biased + rowStart + c0, lg[0], lg[1], lg[2], lg[3]);
         }
         else
         {
@@ -649,7 +691,7 @@ __device__ __forceinline__ void proposalChunk(int64_t row, int64_t posIdx, int64
 //! kCpc chunks are loaded first, then one statistics reduction (proposalChunk's order), then kCpc chunk writes.
 //! kVec: 16-byte loads / stores only (the launcher guarantees vocab % 4 == 0 and aligned rows; the tail is masked per
 //! 4-lane group, which vocab % 4 == 0 keeps whole).
-template <bool kVec, int kCpc>
+template <bool kVec, int kCpc, bool kEvict>
 __global__ void __launch_bounds__(kThreads)
     proposalKernelV5(float const* __restrict__ biased, float const* __restrict__ temps, float const* __restrict__ maxIn,
         float const* __restrict__ sumIn, int64_t const* __restrict__ slots, float* __restrict__ probs,
@@ -679,7 +721,7 @@ __global__ void __launch_bounds__(kThreads)
             if (kVec)
             {
                 if (c0 < vocab)
-                    load4(src + c0, lg);
+                    load4Hint<kEvict>(src + c0, lg);
             }
             else
 #pragma unroll
@@ -743,7 +785,7 @@ __global__ void __launch_bounds__(kThreads)
             if (kVec)
             {
                 if (c0 < vocab)
-                    *reinterpret_cast<float4*>(dst + c0) = make_float4(q[0], q[1], q[2], q[3]);
+                    store4Hint<kEvict>(dst + c0, q[0], q[1], q[2], q[3]);
             }
             else
 #pragma unroll
@@ -782,15 +824,31 @@ cudaError_t pick(MarkovPickArgs const& a, cudaStream_t stream)
         static_cast<TW*>(a.emb), a.rank, a.vocab, a.numChunks, a.fromDraw, a.pdl);
 }
 
+template <typename TLogit, typename TBias, bool kEvict>
+cudaError_t drawAs(MarkovDrawArgs const& a, bool vec, cudaStream_t stream)
+{
+    dim3 const grid(static_cast<unsigned>(a.numGens), static_cast<unsigned>(a.numChunks));
+    return launch(drawKernel<TLogit, TBias, kEvict>, grid, stream, a.pdl, static_cast<TLogit const*>(a.logits),
+        a.biased, static_cast<TBias const*>(a.bias), a.temps, a.seeds, a.offsets, a.slots, a.keys, a.indices, a.runMax,
+        a.runSum, a.pos, a.numPos, a.offsetStep, a.paddingSlot, a.vocab, a.numChunks, vec, a.arrivals, a.tokens,
+        static_cast<TBias const*>(a.w1), a.w1Stride, static_cast<TBias*>(a.emb), a.rank, a.pdl,
+        static_cast<float*>(nullptr), int64_t{0}, int64_t{0}, false);
+}
+
 template <typename TLogit, typename TBias>
 cudaError_t draw(MarkovDrawArgs const& a, bool vec, cudaStream_t stream)
 {
-    dim3 const grid(static_cast<unsigned>(a.numGens), static_cast<unsigned>(a.numChunks));
-    return launch(drawKernel<TLogit, TBias>, grid, stream, a.pdl, static_cast<TLogit const*>(a.logits), a.biased,
-        static_cast<TBias const*>(a.bias), a.temps, a.seeds, a.offsets, a.slots, a.keys, a.indices, a.runMax, a.runSum,
-        a.pos, a.numPos, a.offsetStep, a.paddingSlot, a.vocab, a.numChunks, vec, a.arrivals, a.tokens,
-        static_cast<TBias const*>(a.w1), a.w1Stride, static_cast<TBias*>(a.emb), a.rank, a.pdl,
-        static_cast<float*>(nullptr), int64_t{0}, int64_t{0}, false);
+    // The hints apply to the vector accesses only.
+    return a.evictFirst && vec ? drawAs<TLogit, TBias, true>(a, vec, stream)
+                               : drawAs<TLogit, TBias, false>(a, vec, stream);
+}
+
+template <bool kVec, bool kEvict>
+cudaError_t proposalAs(MarkovProposalArgs const& a, dim3 grid, cudaStream_t stream)
+{
+    return launch(proposalKernelV5<kVec, 1, kEvict>, grid, stream, a.pdl, a.biased, a.temps, a.runMax, a.runSum,
+        a.slots, a.probs, a.probsSlotStride, a.probsPosStride, static_cast<int>(a.vocab), static_cast<int>(a.numChunks),
+        static_cast<int>(a.numPos), -1, a.pdl);
 }
 
 } // namespace
@@ -844,14 +902,11 @@ cudaError_t invokeMarkovProposal(MarkovProposalArgs const& a, cudaStream_t strea
     bool const vec = a.vocab % 4 == 0 && aligned(a.biased, 16) && aligned(a.probs, 16) && a.probsSlotStride % 4 == 0
         && a.probsPosStride % 4 == 0;
     dim3 const grid(static_cast<unsigned>(a.numGens * a.numPos), static_cast<unsigned>(a.numChunks));
-    int const v = static_cast<int>(a.vocab), nc = static_cast<int>(a.numChunks), np = static_cast<int>(a.numPos);
     if (vec)
     {
-        return launch(proposalKernelV5<true, 1>, grid, stream, a.pdl, a.biased, a.temps, a.runMax, a.runSum, a.slots,
-            a.probs, a.probsSlotStride, a.probsPosStride, v, nc, np, -1, a.pdl);
+        return a.evictFirst ? proposalAs<true, true>(a, grid, stream) : proposalAs<true, false>(a, grid, stream);
     }
-    return launch(proposalKernelV5<false, 1>, grid, stream, a.pdl, a.biased, a.temps, a.runMax, a.runSum, a.slots,
-        a.probs, a.probsSlotStride, a.probsPosStride, v, nc, np, -1, a.pdl);
+    return proposalAs<false, false>(a, grid, stream);
 }
 
 } // namespace minimaxM31

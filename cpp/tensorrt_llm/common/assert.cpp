@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,20 +15,3 @@
  */
 
 #include "tensorrt_llm/common/assert.h"
-
-namespace
-{
-
-bool initCheckDebug()
-{
-    auto constexpr kDebugEnabled = "TLLM_DEBUG_MODE";
-    auto const debugEnabled = std::getenv(kDebugEnabled);
-    return debugEnabled && debugEnabled[0] == '1';
-}
-} // namespace
-
-bool tensorrt_llm::DebugConfig::isCheckDebugEnabled()
-{
-    static bool const debugEnabled = initCheckDebug();
-    return debugEnabled;
-}

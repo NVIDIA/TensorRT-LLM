@@ -509,9 +509,17 @@ def test_context_first_inactive_peer_never_submits_source(peer_context_first: bo
         context_first=peer_context_first,
     )
 
-    with pytest.raises(ValueError, match="ownership-enabled peers"):
+    if peer_context_first:
+        with pytest.raises(ValueError, match="ownership-enabled peers"):
+            sender._dispatch_task_to_peer(task, info)
+    else:
+        # The schedule-style refusal comes before admission.
         sender._dispatch_task_to_peer(task, info)
-
+        assert tx.has_failed()
+        _, kv_message = sender._send_task_queues[0].get_nowait()
+        _, aux_message = sender._send_task_queues[0].get_nowait()
+        assert kv_message[0] == transfer_mod.MessageType.KV_AGENT_RESULT
+        assert aux_message[0] == transfer_mod.MessageType.AUX_AGENT_RESULT
     sender._build_kv_write_meta.assert_not_called()
     sender._enqueue.assert_not_called()
     assert task.resources_drained

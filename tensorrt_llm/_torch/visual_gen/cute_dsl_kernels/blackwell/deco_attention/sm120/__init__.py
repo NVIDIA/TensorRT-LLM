@@ -156,10 +156,11 @@ def attention(
     lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream.
-    sk: the sequence length of k and v."""
-    _KERNELS[pv].attention(buffers, o, sk, lens, rescale_threshold)
+    sk: the sequence length of k and v; lse: None, or FP32 [B, SQ, H] for the log2 LSE of every query row."""
+    _KERNELS[pv].attention(buffers, o, sk, lens, rescale_threshold, lse)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

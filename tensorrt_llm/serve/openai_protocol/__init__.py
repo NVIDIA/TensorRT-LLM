@@ -232,14 +232,14 @@ _NAME_TO_MODULE = {
     "to_llm_conversation_params": "tensorrt_llm.serve.openai_protocol.disagg",
     "to_llm_disaggregated_params": "tensorrt_llm.serve.openai_protocol.disagg",
     # Keep VisualGen references in this table only, including for static import checks.
-    "ImageEditRequest": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "ImageGenerationRequest": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "ImageGenerationResponse": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "ImageObject": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "MediaReferenceItem": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "VideoGenerationRequest": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "VideoJob": "tensorrt_llm.serve.openai_protocol.visual_gen",
-    "VideoJobList": "tensorrt_llm.serve.openai_protocol.visual_gen",
+    "ImageEditRequest": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "ImageGenerationRequest": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "ImageGenerationResponse": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "ImageObject": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "MediaReferenceItem": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "VideoGenerationRequest": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "VideoJob": "tensorrt_llm.serve.api.visual_gen.protocol",
+    "VideoJobList": "tensorrt_llm.serve.api.visual_gen.protocol",
     # Imported by the former module and imported from it by code in the repository.
     "DisaggScheduleStyle": "tensorrt_llm.serve.openai_protocol.common",
 }
