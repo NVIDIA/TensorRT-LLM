@@ -20,6 +20,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     layer_groups,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType, KVCacheManager
+from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole, KVCacheManagerConfig, ReusePolicy
@@ -58,7 +59,7 @@ def is_fp4_mla_context_only_cache(is_disagg: bool) -> bool:
     generation-only V scales and packed V; the generation worker rebuilds
     them from the transferred K and K scales.
     """
-    return bool(is_disagg) and os.getenv(_DISAGG_ROLE_ENV) == "context"
+    return bool(is_disagg) and normalize_disagg_role(os.getenv(_DISAGG_ROLE_ENV)) == "context"
 
 
 def _require_fp4_mla_layout_hooks(manager_type: type) -> None:

@@ -86,6 +86,7 @@ export UCX_TLS=tcp,self,sm,cuda_copy,cuda_ipc   # on clusters where verbs cannot
    ```bash
    trtllm-llmapi-launch trtllm-serve $MODEL_PATH \
        --host <ctx_head_node> --port 8001 \
+       --server_role context \
        --config examples/kimi_k3/disagg/ctx_config.yaml
    ```
 
@@ -94,6 +95,7 @@ export UCX_TLS=tcp,self,sm,cuda_copy,cuda_ipc   # on clusters where verbs cannot
    ```bash
    trtllm-llmapi-launch trtllm-serve $MODEL_PATH \
        --host <gen_head_node> --port 8002 \
+       --server_role generation \
        --config examples/kimi_k3/disagg/gen_config_no_sa.yaml
    ```
 

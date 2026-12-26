@@ -59,7 +59,7 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allgather_module import (
     allgather_module,
 )
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import normalize_disagg_role, nvtx_range
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ def disagg_role() -> Optional[str]:
     ``generation``) to every rank, and the workers apply it before the model is built. The family's one reader of
     that variable: the targets and routing take the role from here.
     """
-    return os.environ.get(_DISAGG_ROLE_ENV)
+    return normalize_disagg_role(os.environ.get(_DISAGG_ROLE_ENV))
 
 
 _ALIGN = 256

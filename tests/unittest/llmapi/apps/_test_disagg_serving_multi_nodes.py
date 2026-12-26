@@ -21,6 +21,7 @@ from test_common.http_utils import (wait_for_endpoint_down,
 from test_common.socket_utils import recv_exact
 
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
@@ -293,7 +294,8 @@ def worker(model_name: str, ctx_tp_pp_size: tuple, gen_tp_pp_size: tuple):
                 # Poll /health; the default Slurm rank on node 1
                 # would sleep for the full startup budget.
                 rank=0,
-                extra_config=extra_config) as server:
+                extra_config=extra_config,
+                role=ServerRole.CONTEXT) as server:
             yield server
     elif is_gen_node():
         print(f"starting gen_server for rank {RANK} node rank {NODE_RANK}")
@@ -310,7 +312,8 @@ def worker(model_name: str, ctx_tp_pp_size: tuple, gen_tp_pp_size: tuple):
                 # Poll /health; the default Slurm rank on node 1
                 # would sleep for the full startup budget.
                 rank=0,
-                extra_config=extra_config) as server:
+                extra_config=extra_config,
+                role=ServerRole.GENERATION) as server:
             yield server
     else:
         raise AssertionError(f"Unexpected Slurm node rank: {NODE_RANK}")

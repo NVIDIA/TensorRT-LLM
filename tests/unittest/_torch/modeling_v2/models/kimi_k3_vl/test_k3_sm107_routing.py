@@ -516,6 +516,17 @@ def test_ull_declines_the_implicit_moe_split() -> None:
         _route_name(_model_config(mapping), _ull_args())
 
 
+def _clear_ull_ambient_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "TRTLLM_ENABLE_PDL",
+        "TLLM_OVERRIDE_LAYER_NUM",
+        "TRTLLM_FP4_MLA_CUTEDSL_FUSED_V_TRANSPOSE",
+        "TLLM_KIMI_K3_FP8_KV_LAYERS",
+        "TLLM_KIMI_K3_BF16_KV_LAYERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.mark.parametrize(
     "llm_args, match",
     [
@@ -537,6 +548,18 @@ def test_ull_declines_the_implicit_moe_split() -> None:
         ),
         (
             _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "context"}),
+            "disaggregated generation server",
+        ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "CONTEXT"}),
+            "disaggregated generation server",
+        ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "ctx0"}),
+            "disaggregated generation server",
+        ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "coordinator"}),
             "disaggregated generation server",
         ),
         (_ull_args(disable_overlap_scheduler=True), "disable_overlap_scheduler=False"),
@@ -563,7 +586,8 @@ def test_ull_declines_the_implicit_moe_split() -> None:
         ),
     ],
 )
-def test_ull_declines_other_generation_steps(llm_args, match):
+def test_ull_declines_other_generation_steps(monkeypatch, llm_args, match):
+    _clear_ull_ambient_env(monkeypatch)
     with pytest.raises(NoTarget, match=match):
         _route_name(_model_config(_helix16_moetp16()), llm_args)
 
@@ -571,6 +595,15 @@ def test_ull_declines_other_generation_steps(llm_args, match):
 def test_ull_accepts_a_transceiver_when_the_launcher_does_not_forward_the_role(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     args = _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+    assert _route_name(_model_config(_helix16_moetp16()), args).endswith("__helix16_moetp16ep1")
+
+
+@pytest.mark.parametrize("role", ["generation", "GENERATION", "gen0"])
+def test_ull_accepts_normalized_generation_roles(monkeypatch, role: str):
+    _clear_ull_ambient_env(monkeypatch)
+    args = _ull_args(
+        env_overrides={"TRTLLM_DISAGG_ROLE": role, "TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"}
+    )
     assert _route_name(_model_config(_helix16_moetp16()), args).endswith("__helix16_moetp16ep1")
 
 

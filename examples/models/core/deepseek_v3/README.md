@@ -386,6 +386,7 @@ trtllm-serve \
   --ep_size 8 \
   --pp_size 1 \
   --kv_cache_free_gpu_memory_fraction 0.95 \
+  --server_role context \
   --config ./ctx_config.yml &> output_ctx &
 ```
 
@@ -424,6 +425,7 @@ trtllm-serve \
   --ep_size 8 \
   --pp_size 1 \
   --kv_cache_free_gpu_memory_fraction 0.95 \
+  --server_role generation \
   --config ./gen_config.yml \
   &> output_gen_${port} & \
 done
