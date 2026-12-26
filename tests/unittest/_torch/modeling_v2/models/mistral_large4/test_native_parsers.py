@@ -89,6 +89,13 @@ COMBINED_CASES = [
         "",
         [("echo", '{"text":"print [TOOL_CALLS] please"}')],
     ),
+    # A literal </s> inside a quoted JSON string value stays part of the arguments.
+    (
+        '[TOOL_CALLS]echo[ARGS]{"text":"print </s> please"}</s>',
+        "",
+        "",
+        [("echo", '{"text":"print </s> please"}')],
+    ),
     # Escaped quotes keep [TOOL_CALLS] inside the string; a real call right after still splits.
     (
         '[TOOL_CALLS]echo[ARGS]{"text":"say \\"[TOOL_CALLS]\\""}'
