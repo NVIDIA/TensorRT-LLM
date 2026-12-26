@@ -14,9 +14,10 @@
 # limitations under the License.
 """Helper for the KV cache transceiver harness.
 
-Three modes, all driven by `launch.slurm`:
+Four modes, all driven by `launch.slurm`:
   --emit-launch-vars CONFIG          print shell KEY=VAL used by launch.slurm
   --emit-ucx-env CONFIG --sweep K    print `export UCX_*=...` for sweep K
+  --resolve-ctx-addr HOST CONFIG     print verified local IPv4 for ctx, else HOST
   --aggregate CONFIG --out FILE       parse per-rank CSVs + logs into results.json
 
 RequestID encoding (shared with run_cache_transceiver_test.py) lets us attribute
@@ -29,6 +30,7 @@ import argparse
 import csv
 import datetime
 import glob
+import ipaddress
 import json
 import logging
 import math
@@ -189,6 +191,33 @@ def emit_ucx_env(cfg, sweep_idx):
     print(f"export CTT_SWEEP_NAME={shlex.quote(sweep.get('name', str(sweep_idx)))}")
     for k, v in (sweep.get("env") or {}).items():
         print(f"export {k}={shlex.quote(str(v))}")
+
+
+# --------------------------------------------------------------------------- #
+# Mode: resolve-ctx-addr
+# --------------------------------------------------------------------------- #
+def _is_ipv4_literal(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def resolve_ctx_addr(fallback_host):
+    """Return a verified local routable IPv4 address for ctx rendezvous, else fallback_host."""
+    if _is_ipv4_literal(fallback_host):
+        return fallback_host
+    from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
+    from tensorrt_llm._torch.distributed.initialization import _resolve_verified_local_unicast_addr
+
+    ip = get_local_ip()
+    if _is_ipv4_literal(ip):
+        verified = _resolve_verified_local_unicast_addr(ip)
+        if _is_ipv4_literal(verified):
+            return verified
+    return fallback_host
 
 
 # --------------------------------------------------------------------------- #
@@ -747,6 +776,7 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--emit-launch-vars", action="store_true")
     g.add_argument("--emit-ucx-env", action="store_true")
+    g.add_argument("--resolve-ctx-addr", metavar="FALLBACK_HOST", type=str)
     g.add_argument("--aggregate", action="store_true")
     ap.add_argument("--sweep", type=int, default=0)
     ap.add_argument("--out", type=str, default=None)
@@ -756,6 +786,15 @@ def main():
         help="accept transport only from CUDA KV-data protocol tables",
     )
     args = ap.parse_args()
+
+    if args.resolve_ctx_addr is not None:
+        addr = resolve_ctx_addr(args.resolve_ctx_addr)
+        if args.out:
+            with open(args.out, "w") as f:
+                f.write(f"{addr}\n")
+        else:
+            print(addr)
+        return
 
     cfg = load_config(args.config)
     if args.emit_launch_vars:

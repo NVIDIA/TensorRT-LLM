@@ -20,11 +20,15 @@ CPU-only — no GPU, MPI, or tensorrt_llm dependency.
 import csv
 import json
 import os
+import subprocess
+import sys
+import types
 
 import pytest
 
 __extra_import_path__ = ["~/examples/disaggregated/slurm/cache_transceiver_test"]
 
+import report
 from report import (
     RID_COMBINATION_STRIDE,
     RID_REQLEN_STRIDE,
@@ -604,3 +608,207 @@ class TestAggregate:
 
         sweep = results["by_combination"][0]["sweeps"][0]
         assert sweep["selected_transport"] == ""
+
+
+# ---------------------------------------------------------------------------
+# resolve_ctx_addr & launch.slurm CTX_NODE routing
+# ---------------------------------------------------------------------------
+def _patch_ctx_addr_resolvers(monkeypatch, *, get_local_ip_fn, verify_fn):
+    """Stub the two TensorRT-LLM helper modules imported lazily by resolve_ctx_addr."""
+    pkg = types.ModuleType("tensorrt_llm")
+    pkg.__path__ = []
+    for name in (
+        "tensorrt_llm._torch",
+        "tensorrt_llm._torch.disaggregation",
+        "tensorrt_llm._torch.disaggregation.native",
+        "tensorrt_llm._torch.distributed",
+    ):
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm", pkg)
+    utils_mod = types.ModuleType("tensorrt_llm._torch.disaggregation.native.utils")
+    utils_mod.get_local_ip = get_local_ip_fn
+    init_mod = types.ModuleType("tensorrt_llm._torch.distributed.initialization")
+    init_mod._resolve_verified_local_unicast_addr = verify_fn
+    monkeypatch.setitem(sys.modules, utils_mod.__name__, utils_mod)
+    monkeypatch.setitem(sys.modules, init_mod.__name__, init_mod)
+
+
+class TestResolveCtxAddr:
+    def test_main_writes_verified_routable_ip(self, tmp_path, monkeypatch):
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: "10.20.30.40",
+            verify_fn=lambda ip: ip if ip == "10.20.30.40" else None,
+        )
+        out_path = tmp_path / "ctx_addr.txt"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "report.py",
+                str(tmp_path / "config.json"),
+                "--resolve-ctx-addr",
+                "compute-node-stale",
+                "--out",
+                str(out_path),
+            ],
+        )
+        report.main()
+        assert out_path.read_text() == "10.20.30.40\n"
+
+    def test_falls_back_when_unverified(self, monkeypatch):
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: "255.255.255.255",
+            verify_fn=lambda ip: None,
+        )
+        assert report.resolve_ctx_addr("compute-node-01") == "compute-node-01"
+
+    def test_preserves_explicit_ipv4_host(self, monkeypatch):
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail("discovery must not run for an IPv4 literal"),
+            verify_fn=lambda ip: pytest.fail("verifier must not run for an IPv4 literal"),
+        )
+        assert report.resolve_ctx_addr("192.0.2.9") == "192.0.2.9"
+
+    def test_propagates_unexpected_resolver_error(self, monkeypatch):
+        def _boom():
+            raise RuntimeError("boom")
+
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=_boom,
+            verify_fn=lambda ip: ip,
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            report.resolve_ctx_addr("compute-node-stale")
+
+
+class TestLaunchSlurmCtxAddr:
+    @staticmethod
+    def _run_launcher(tmp_path, sample_cfg, *, fail_resolve=False, empty_resolve=False):
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        record_file = tmp_path / "srun_records.jsonl"
+
+        cfg = dict(sample_cfg)
+        cfg["environment"] = dict(sample_cfg["environment"], work_dir=str(work_dir))
+        cfg["ucx_env_sweep"] = sample_cfg["ucx_env_sweep"][:1]
+        cfg_path = tmp_path / "config.json"
+        cfg_path.write_text(json.dumps(cfg))
+
+        scontrol = bin_dir / "scontrol"
+        scontrol.write_text("#!/bin/bash\nprintf 'ctx-sched-node\\ngen-sched-node\\n'\n")
+        scontrol.chmod(0o755)
+
+        # Model Slurm 25.11.8 --export=ALL,K=V precedence: an already-exported
+        # variable in os.environ takes precedence over K=V in --export=ALL,...
+        srun = bin_dir / "srun"
+        srun.write_text(
+            f"""#!{sys.executable}
+import json, os, sys
+
+args = sys.argv[1:]
+nodelist, export_str, cmd = None, "", []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a.startswith("--nodelist="):
+        nodelist = a.split("=", 1)[1]; i += 1
+    elif a == "--nodelist":
+        nodelist = args[i + 1]; i += 2
+    elif a.startswith("--export="):
+        export_str = a.split("=", 1)[1]; i += 1
+    elif a == "--export":
+        export_str = args[i + 1]; i += 2
+    elif a.startswith("--") or a.startswith("-N"):
+        i += 1 if ("=" in a or a.startswith("-N")) else 2
+    else:
+        cmd = args[i:]; break
+
+parts = [p for p in export_str.split(",") if p]
+has_all = "ALL" in parts
+eff_env = os.environ.copy() if has_all else {{}}
+for item in parts:
+    if "=" in item:
+        k, v = item.split("=", 1)
+        if not (has_all and k in eff_env):
+            eff_env[k] = v
+
+if "--resolve-ctx-addr" in cmd:
+    if {fail_resolve!r}:
+        sys.exit(1)
+    out_path = cmd[cmd.index("--out") + 1]
+    with open(out_path, "w") as f:
+        f.write("" if {empty_resolve!r} else "10.20.30.40\\n")
+    with open({str(record_file)!r}, "a") as f:
+        f.write(json.dumps({{
+            "step": "resolve",
+            "nodelist": nodelist,
+            "fallback_host": cmd[cmd.index("--resolve-ctx-addr") + 1],
+        }}) + "\\n")
+    sys.exit(0)
+
+if cmd and cmd[0] == "bash" and len(cmd) >= 3 and "--role" in cmd[2]:
+    role = "ctx" if "--role ctx" in cmd[2] else "gen"
+    with open({str(record_file)!r}, "a") as f:
+        f.write(json.dumps({{"step": role, "nodelist": nodelist, "ctx_node": eff_env.get("CTX_NODE")}}) + "\\n")
+    sys.exit(0)
+
+sys.exit(0)
+"""
+        )
+        srun.chmod(0o755)
+
+        ctt_dir = os.path.dirname(os.path.abspath(report.__file__))
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                "CTT_SCRIPT_DIR": ctt_dir,
+                "CTT_CONFIG": str(cfg_path),
+                "SLURM_JOB_ID": "9876",
+                "SLURM_JOB_NODELIST": "ctx-sched-node,gen-sched-node",
+                # Simulate a submitter shell that already exported CTX_NODE.
+                "CTX_NODE": "stale-inherited-host",
+            }
+        )
+        res = subprocess.run(
+            ["bash", os.path.join(ctt_dir, "launch.slurm")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        records = (
+            [json.loads(line) for line in record_file.read_text().splitlines() if line.strip()]
+            if record_file.exists()
+            else []
+        )
+        return res, records
+
+    def test_routes_gen_to_resolved_ip_with_inherited_ctx_node(self, tmp_path, sample_cfg):
+        res, records = self._run_launcher(tmp_path, sample_cfg)
+        assert res.returncode == 0, f"launch.slurm failed:\n{res.stdout}\n{res.stderr}"
+        by_step = {r["step"]: r for r in records}
+        assert by_step["resolve"]["nodelist"] == "ctx-sched-node"
+        assert by_step["resolve"]["fallback_host"] == "ctx-sched-node"
+        assert by_step["ctx"]["nodelist"] == "ctx-sched-node"
+        assert by_step["gen"]["nodelist"] == "gen-sched-node"
+        assert by_step["gen"]["ctx_node"] == "10.20.30.40"
+
+    @pytest.mark.parametrize("mode", ["nonzero_exit", "empty_output"])
+    def test_fails_fast_when_ctx_addr_resolution_fails(self, tmp_path, sample_cfg, mode):
+        res, records = self._run_launcher(
+            tmp_path,
+            sample_cfg,
+            fail_resolve=(mode == "nonzero_exit"),
+            empty_resolve=(mode == "empty_output"),
+        )
+        assert res.returncode != 0
+        assert [r for r in records if r["step"] in ("ctx", "gen")] == []

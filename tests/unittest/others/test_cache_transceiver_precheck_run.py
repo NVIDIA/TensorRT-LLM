@@ -32,6 +32,8 @@ Two halves:
 """
 
 import base64
+import errno
+import ipaddress
 import json
 import os
 import sys
@@ -1618,6 +1620,12 @@ class TestInternalApiContract:
         )
         assert hasattr(api.Distributed, "get")
 
+    def test_local_address_helpers_contract(self, api):
+        ip = api.get_local_ip()
+        assert isinstance(ip, str)
+        assert isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
+        assert api.resolve_verified_local_unicast_addr("255.255.255.255") is None
+
     def test_params_wire_roundtrip_through_real_bindings(self, api):
         # opaque_state must DESERIALIZE in the ContextPhaseParams ctor
         # (arbitrary bytes -> std::bad_alloc), so use the serialized empty
@@ -1866,3 +1874,173 @@ def test_setup_rejects_invalid_manager_runtime_before_construction(
         runner.setup(dict(rp.pcfg.FALLBACK_KV_SHAPE), 32)
     assert len(errors) == 1
     assert error in errors[0]
+
+
+def _make_ctx_leader_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, num_peers: int = 1
+) -> rp.PrecheckRunner:
+    """Construct an initialized rank-0 ctx PrecheckRunner with a stub MPI communicator."""
+    monkeypatch.setitem(sys.modules, "mpi4py", types.SimpleNamespace(MPI=None))
+    args = rp.parse_args(
+        [
+            "--role",
+            "ctx",
+            "--server-idx",
+            "0",
+            "--config",
+            str(tmp_path / "precheck.yaml"),
+            "--work-dir",
+            str(tmp_path),
+        ]
+    )
+    return rp.PrecheckRunner(
+        args,
+        {},
+        {"role": "ctx", "num_peers": num_peers},
+        types.SimpleNamespace(Get_rank=lambda: 0),
+    )
+
+
+def _run_serve_gen_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, num_peers: int = 1
+) -> dict:
+    """Run _serve_gen_peers through ZMQ bind/publish and return the written addr JSON."""
+    pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    runner = _make_ctx_leader_runner(tmp_path, monkeypatch, num_peers=num_peers)
+    bound_socks = []
+    monkeypatch.setattr(
+        rp, "ctx_serve_peer", lambda r, sock, peer_idx, arm, disarm, key: bound_socks.append(sock)
+    )
+    try:
+        rp._serve_gen_peers(
+            runner,
+            {},
+            lambda *a, **k: None,
+            lambda: None,
+            lambda peer, exc: pytest.fail(f"unexpected peer failure: {peer} {exc}"),
+        )
+    finally:
+        for sock in bound_socks:
+            if sock is not None:
+                sock.close(linger=0)
+    return json.loads(Path(rp.addr_path(str(tmp_path), 0, 0)).read_text())
+
+
+def test_serve_gen_peers_publishes_verified_routable_ip_over_slurm_nodename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publish the verified local IPv4 address instead of SLURMD_NODENAME."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=lambda: "10.20.30.40",
+            resolve_verified_local_unicast_addr=lambda ip: ip if ip == "10.20.30.40" else None,
+        ),
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "10.20.30.40"
+    assert isinstance(addr["port"], int) and addr["port"] > 0
+
+
+def test_serve_gen_peers_falls_back_when_local_ip_is_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep SLURMD_NODENAME when the verifier rejects the candidate IP."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=lambda: "255.255.255.255",
+            resolve_verified_local_unicast_addr=lambda ip: None,
+        ),
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "compute-node-01"
+    assert isinstance(addr["port"], int) and addr["port"] > 0
+
+
+def test_serve_gen_peers_honors_explicit_ipv4_slurm_nodename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Honor an IPv4 literal in SLURMD_NODENAME without calling load_internal_apis."""
+    monkeypatch.setenv("SLURMD_NODENAME", "127.0.0.1")
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: pytest.fail("load_internal_apis must not be called for an IPv4 literal"),
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "127.0.0.1"
+
+
+def test_serve_gen_peers_propagates_unexpected_resolver_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Let unexpected discovery errors propagate instead of falling back to hostname."""
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
+
+    def _boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=_boom,
+            resolve_verified_local_unicast_addr=lambda ip: ip,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        _run_serve_gen_peers(tmp_path, monkeypatch)
+
+
+def test_serve_gen_peers_propagates_zmq_bind_error_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bind wildcard once and propagate ZMQ bind errors without hostname fallback."""
+    zmq = pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4243")
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=lambda: "10.20.30.40",
+            resolve_verified_local_unicast_addr=lambda ip: ip,
+        ),
+    )
+    runner = _make_ctx_leader_runner(tmp_path, monkeypatch, num_peers=2)
+    bind_calls = []
+
+    class _FailingSocket:
+        def setsockopt(self, *args, **kwargs):
+            pass
+
+        def bind_to_random_port(self, addr):
+            bind_calls.append(addr)
+            raise zmq.ZMQError(errno.EADDRINUSE)
+
+    monkeypatch.setattr(
+        zmq.Context,
+        "instance",
+        classmethod(lambda cls: types.SimpleNamespace(socket=lambda kind: _FailingSocket())),
+    )
+    with pytest.raises(zmq.ZMQError) as exc_info:
+        rp._serve_gen_peers(
+            runner,
+            {},
+            lambda *a, **k: None,
+            lambda: None,
+            lambda peer, exc: pytest.fail(f"unexpected peer failure: {peer} {exc}"),
+        )
+    assert exc_info.value.errno == errno.EADDRINUSE
+    assert bind_calls == ["tcp://*"]

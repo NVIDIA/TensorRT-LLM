@@ -64,6 +64,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -239,7 +240,9 @@ def load_internal_apis():
     import tensorrt_llm.bindings.executor as trtllm_executor
     from tensorrt_llm import DisaggregatedParams
     from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import create_kv_cache_transceiver
+    from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
     from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.distributed.initialization import _resolve_verified_local_unicast_addr
     from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_cache_transceiver_config
     from tensorrt_llm._torch.pyexecutor.hang_detector import HangDetector
@@ -272,6 +275,8 @@ def load_internal_apis():
         KvCacheConfigCpp=trtllm_executor.KvCacheConfig,
         DisaggregatedParams=DisaggregatedParams,
         Distributed=Distributed,
+        get_local_ip=get_local_ip,
+        resolve_verified_local_unicast_addr=_resolve_verified_local_unicast_addr,
         get_registered_model_class=get_registered_model_class,
         HangDetector=HangDetector,
         KVCacheManager=KVCacheManager,
@@ -2086,6 +2091,33 @@ def _consensus_abort_reason(runner):
     return runner.comm.bcast(reason, root=0)
 
 
+def _is_ipv4_literal(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def _rendezvous_host():
+    """Return a verified local routable IPv4 literal for peer rendezvous, else node name.
+
+    On clusters where compute-node /etc/hosts lags behind Slurm BcastAddr,
+    publishing SLURMD_NODENAME lets remote gen leaders connect to a stale IP.
+    """
+    nodename = os.environ.get("SLURMD_NODENAME") or ""
+    if _is_ipv4_literal(nodename):
+        return nodename
+    api = load_internal_apis()
+    ip = api.get_local_ip()
+    if _is_ipv4_literal(ip):
+        verified = api.resolve_verified_local_unicast_addr(ip)
+        if _is_ipv4_literal(verified):
+            return verified
+    return nodename or socket.gethostname()
+
+
 def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     """Ctx role: bind per-peer REP sockets, publish addrs, serve each schedule.
 
@@ -2097,7 +2129,7 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     socks, keys = {}, {}
     if runner.is_leader:
         zmq, zctx = runner._zmq()
-        host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+        host = _rendezvous_host()
         for gj in range(num_peers):
             s = zctx.socket(zmq.REP)
             s.setsockopt(zmq.LINGER, 0)
