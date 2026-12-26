@@ -199,7 +199,8 @@ from .scheduler import (MultimodalScheduler, RequestScheduler,
                         WaitingQueue, create_waiting_queue)
 from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
-from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
+from .scheduler.adp_router import (ADPRouter, KVCacheAwareADPRouter,
+                                   RankIterStatsPayload, RankState,
                                    count_retiring_requests, is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
                                           install_ctx_decoder_batch)
@@ -1821,6 +1822,17 @@ class PyExecutor:
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
+        if (model_hooks.prefer_cached_prefix and self.enable_attention_dp
+                and self.dist.rank == 0
+                and not isinstance(router, KVCacheAwareADPRouter)
+                and not getattr(self.kv_cache_manager, "is_estimating_kv_cache",
+                                False)):
+            logger.warning_once(
+                f"{type(router).__name__} ignores prefer_cached_prefix. "
+                "Prefix priority requires KV block reuse and "
+                "attention_dp_config.enable_kv_cache_aware_routing. "
+                "Conversation affinity takes precedence.",
+                key="adp_router.prefer_cached_prefix")
         demote = bool(getattr(self.scheduler, "ctx_demote_uncached_tokens", 0))
         publish = getattr(router, "set_publish_uncached_estimate", None)
         if publish is not None:
@@ -2336,6 +2348,8 @@ class PyExecutor:
         """
         router_hooks = runtime_hooks_of(model_engine.model)
         router_hook_kwargs = {}
+        if router_hooks.prefer_cached_prefix:
+            router_hook_kwargs["prefer_cached_prefix"] = True
         if router_hooks.kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner

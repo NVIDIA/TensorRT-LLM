@@ -69,9 +69,11 @@ from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
     steady_glue_enabled,
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
+from tensorrt_llm._torch.speculative.dflash import ContextDraft, DFlashSpecMetadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    SpecWorkerBase,
     get_force_num_accepted_tokens_float,
 )
 from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_lists
@@ -486,6 +488,7 @@ class DecoderInputPreparer:
     step_contexts: list[int] | None = None
     # The final one-token context requests the step prepared last runs as decode-graph rows.
     promoted_contexts = 0
+    _context_draft: ContextDraft | None = None
 
     def __init__(
         self,
@@ -3659,6 +3662,47 @@ class DecoderInputPreparer:
         host.virtual_num_tokens = virtual_num_tokens
         self._publish_moe_graph_padding(total_num_tokens, virtual_num_tokens)
 
+    def _prepare_context_draft(
+        self,
+        host: HostInputs,
+        scheduled: ScheduledRequests,
+        metadata: DFlashSpecMetadata,
+        width: int,
+    ) -> None:
+        """Publish the final context row and consume its proposal once on the same slot."""
+        pending, self._context_draft = self._context_draft, None
+        metadata.context_draft = None
+        if len(host.lists.request_ids) != 1 or self._config.disable_overlap_scheduler:
+            return
+        if scheduled.num_context_requests:
+            request = scheduled.context_requests[0]
+            if (
+                request.is_dummy
+                or not request.is_last_context_chunk
+                or request.py_seq_slot is None
+                or request.py_request_id != host.lists.request_ids[0]
+                or not metadata.use_rejection_sampling
+                or not width
+            ):
+                return
+            worker = self._get_spec_worker()
+            if isinstance(worker, SpecWorkerBase) and worker.supports_context_draft:
+                self._context_draft = ContextDraft(request.py_request_id, request.py_seq_slot)
+                metadata.context_draft = self._context_draft
+        elif (
+            pending is not None
+            and pending.width == width > 0
+            and host.lists.request_ids[0] == pending.request_id
+            and host.lists.previous_batch_indices == [pending.slot]
+            and len(scheduled.generation_requests) == 1
+            and scheduled.generation_requests[0].py_seq_slot == pending.slot
+        ):
+            # The first verification uses its saved proposal and keeps its natural acceptance.
+            if self._mark_real_drafts:
+                host.lists.draft_prob_lens[0] = width
+            elif pending.slot in host.lists.padding_gen_slots:
+                host.lists.padding_gen_slots.remove(pending.slot)
+
     def _build_inputs(
         self,
         host: HostInputs,
@@ -3708,6 +3752,12 @@ class DecoderInputPreparer:
             total_draft_lens = sum(host.lists.draft_lens)
             spec_metadata.draft_tokens = self._buffers.draft_tokens_cuda[:total_draft_lens]
             spec_metadata.request_ids = host.lists.request_ids
+            if isinstance(spec_metadata, DFlashSpecMetadata) and (
+                scheduled_requests.num_context_requests or self._context_draft is not None
+            ):
+                self._prepare_context_draft(
+                    host, scheduled_requests, spec_metadata, runtime_draft_len
+                )
             spec_metadata.paused_in_place_ids = getattr(
                 scheduled_requests, "paused_in_place_ids", frozenset()
             )

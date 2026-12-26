@@ -67,7 +67,8 @@
         "patches/deepgemm_paged_mqa_logits_page_mask.patch",
         "patches/deepgemm_mqa_logits_relu24.patch",
         "patches/deepgemm_mega_mhc_tiled_sf.patch",
-        "patches/deepgemm_sparse_mqa_tail.patch"
+        "patches/deepgemm_sparse_mqa_tail.patch",
+        "patches/deepgemm_mxfp4_relu2_post_norm.patch"
       ]
     },
     {

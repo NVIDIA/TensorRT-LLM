@@ -32,81 +32,321 @@ about 55B are active per token (hidden 8192, 256 routed experts, top 8, one shar
 
 ```text
 ergo/
-├── routing.py              # route(): the layouts below, or NoTarget with the reason
-├── ops/
-│   ├── residual/           # the pre-norm, and the gated residual join with the next pre-norm
-│   ├── attention/          # the per-head q and k norm, in place on the qkv projection
-│   ├── activation/         # relu(x)^2, squared in fp32, in place
-│   ├── gemm/               # FlashInfer's small-batch bf16 GEMM, for a captured decode step
-│   ├── comm/               # the plain sum over multi-node NVLink
-│   └── moe/                # router (logits of a few rows; scores -> ids, weights); MXFP4
-│                           # experts on FlashInfer's trtllm-gen fused MoE, with the
-│                           # per-expert output norm and the sum over a token's routes
-└── ergo_mxfp4__sm_103__default/
-    ├── weights.py          # weight table: TP heads, EP experts, kernel layouts
-    └── modeling.py         # the 64-layer forward, and the shell that builds DSpark
+├── routing.py                 # selects a ModelCore before loading weights
+├── core.py                    # shared layer computations and DSpark integration
+├── weights.py                 # TP heads, EP experts and kernel layouts
+├── cache_layout.py            # mixed-precision KV layers
+├── cache_manager.py           # global E4M3 and sliding-window KV storage
+├── context_plan.py            # prefill batches and global attention head distribution
+├── paged_attention.py         # E4M3 global pages and BF16 attention
+├── prefill_attention.py       # attention bindings for breakable prefill
+├── placement.py               # static expert assignments
+├── comm_timeout.py            # communication timeouts for warmup and serving
+├── speculative/               # ErgoDSparkWorker, draft projections, sampling and verification
+├── kernels/                   # kernels and launch plans
+├── ops/                       # attention, projections, MoE, residuals and collectives
+├── ergo_mxfp4__sm_103__default/
+│   └── modeling.py            # single-node deployments and the TP4 context worker
+├── ergo_mxfp4__sm_103__tep8/  # two-tray attention TP8 with EP8
+├── ergo_mxfp4__sm_103__tep16/ # four-tray attention TP16 with EP16
+├── ergo_mxfp4__sm_103__dep8/  # two-tray attention DP8 with EP8
+└── ergo_mxfp4__sm_103__dep16/ # four-tray attention DP16 with EP16
 ```
 
 `ErgoConfig` (`tensorrt_llm/_torch/configs/ergo.py`) derives `layer_types` and
 `sliding_window` from the checkpoint's config, which is what the KV cache manager reads to
 keep 512 tokens on the local layers.
 
-## ModelCore `ergo_mxfp4__sm_103__default`
+## ModelCores and deployments
 
-The MXFP4 checkpoint with the experts split over an EP group of every rank, a BF16 or FP8 KV
-cache, and either no speculative decoding or DSpark with the `Ergo-dspark` drafter. The
-sharding is derived from the engine's `Mapping`. On four-GPU GB300 trays:
+The router selects a ModelCore from the GPU layout and KV policy.
+Each directory contains its own `modeling.py`. All five ModelCores use
+the MXFP4 checkpoint and expert parallelism across every rank.
+Each GB300 tray contains four GPUs. Attention TP across trays requires one NVLink domain.
 
-* attention TP, one tray: 16 query and 2 KV heads, and 64 experts, per rank;
-* attention TP, two trays of one NVLink domain: 8 query heads, 1 KV head and 32 experts per
-  rank;
-* attention DP, one, two or four trays: every rank holds whole attention weights and its own
-  requests, and 64, 32 or 16 experts.
+| ModelCore suffix | Deployment | Attention | Query / KV heads per rank | Experts owned per rank |
+| --- | --- | --- | --- | --- |
+| `default` | One GB300 tray or four GPUs on one B300 node | TP4 or DP4 | 16 / 2 or 64 / 8 | 64 |
+| `default` | One eight-GPU B300 node | TP8 or DP8 | 8 / 1 or 64 / 8 | 32 |
+| `tep8` | Two GB300 trays | TP8 | 8 / 1 | 32 |
+| `tep16` | Four GB300 trays, aggregate DSpark with mixed KV | TP16 | 4 / 1 replicated per rank pair | 16 |
+| `dep8` | Two GB300 trays | DP8 | 64 / 8 | 32 |
+| `dep16` | Four GB300 trays | DP16 | 64 / 8 | 16 |
 
-On an eight-GPU B300 node, attention TP or attention DP over four or eight of its GPUs: the
-shares of one tray and of two, with every collective inside the node.
+The `tep8` ModelCore serves aggregate deployments and the mixed-KV TP8 generation worker.
+The `dep8` and `dep16` ModelCores serve aggregate deployments and the mixed-KV
+context and generation workers, respectively. The TP4 context worker uses `default`.
 
 Set the expert parallelism to the rank count: `trtllm-serve --tp_size N --ep_size N`, or
 `tensor_parallel_size` and `moe_expert_parallel_size` in the LLM API. Add
 `--enable_attention_dp` for attention DP. With `--tp_size N` alone the engine splits the
 experts over an MoE TP group, which `route()` declines.
 
-Attention TP over two trays admits `max_num_tokens` up to 65408. The feed-forward message of
-`2 T` rows travels through the multi-node NVLink workspace, whose size is a 32-bit count. A
-longer prompt needs `enable_chunked_prefill`.
+On two GB300 trays with attention TP8 or four trays with attention TP16, set
+`max_num_tokens` to at most 65,408. The multi-node NVLink workspace uses a
+32-bit byte count for two rows per token. Enable `enable_chunked_prefill`
+for longer prompts. This workspace limit does not apply to single-node TP8.
 
-No CI stage runs the sum over two trays on its own. Its test matrix,
-`_ergo_mnnvl_sum_op_matrix.py` under `tests/unittest/_torch/modeling_v2/models/ergo/ops/comm/`,
-runs by hand with one `srun` task per rank. CI covers that path through `test_gsm8k[tep8]`.
+The TEP8 `test_gsm8k` accuracy case covers sums across two trays.
+For standalone checks, run `_ergo_mnnvl_sum_op_matrix.py` with one `srun`
+task per rank. The script is in `tests/unittest/_torch/modeling_v2/models/ergo/ops/comm/`.
+
+The collective residual join and distributed Markov sampler use the engine's
+communication timeout guard. `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` sets the
+warmup timeout in seconds. `TRTLLM_MOE_COMM_TIMEOUT_SEC` sets the serving timeout.
+The engine sets the warmup state automatically. In standalone tests, call
+`set_moe_comm_warmup(True)` before the first compilation and warmup.
+Call `set_moe_comm_warmup(False)` before graph capture and timed execution.
 
 Under attention TP the dense block and the shared expert are split over the TP group along
-their intermediate dimension and every rank holds every token. Under attention DP they are
-whole on every rank, and the routed experts run as an all-gather of the ranks' tokens, the
-experts, and a reduce-scatter.
+their intermediate dimension and every rank holds every token. Attention DP keeps the
+dense block on each rank. On DEP16 generation workers with CUDA graphs and NVLink,
+adjacent ranks can split the shared expert's intermediate channels. Each pair gathers its
+input rows. The shared expert and the four-way draft MLP send BF16 partial results
+to the request owner, which sums them in FP32 before rounding to BF16.
+The same weights serve graph replay, eager execution and mixed batches. Other layouts
+retain a full shared expert on each attention-DP rank. Routed experts normally gather
+tokens across ranks and compute local contributions. Aggregate DEP4, DEP8 and DEP16
+return the sums with the catalog BF16 reduce-scatter. For mixed-KV DEP8 context and
+DEP16 generation workers, the gathered path sums in FP32 before rounding to BF16.
+MPI workers exchange BF16 rows with the request owners, who sum them locally.
+Workers using a c10d process group widen the input to FP32 before reduce-scatter.
 
-* The routed experts run FlashInfer's `trtllm_fp4_block_scale_routed_moe` with MXFP8
-  activations and the ReLU2 activation, without the kernel's finalize step: the op
-  normalizes each route's output and sums the routes itself. A step's rows go to the kernel
-  in one call, up to 16384: the expert GEMM pads each expert's rows to a 128-row tile, so a
-  call of 2048 rows, about 64 an expert on an EP4 rank, spends half of every tile on padding.
-* Each chain of elementwise and reduction steps is one Triton kernel of `ops/`, in fp32 and
-  rounded where the plain composition rounds. A residual join writes the stream and the
-  pre-norm the next sublayer reads, so a layer makes two passes over the fp32 stream.
-* A step of at most 16 rows that runs from a CUDA graph projects them with FlashInfer's
-  small-batch GEMM; an eager step and a larger one use cuBLAS. A step of at most 15 rows
-  computes its router logits as dot products, from a CUDA graph or not; a larger one uses
-  cuBLAS.
-* Under attention TP a layer has two collectives, both plain sums over the TP group: after
-  the attention output projection, and after the feed-forward, where the routed experts'
-  partial sums and the shared expert's partial output travel as one message of `2 T` rows.
+* Routed experts use MXFP8 activations and squared ReLU. Each expert normalizes its
+  output before the weighted sum over routes. Gathered batches run in chunks of
+  up to 16,384 rows. Small steps can use a dedicated expert plan.
+* A residual join writes the FP32 stream and the pre-norm the next sublayer reads.
+  Each layer makes two passes over the stream.
+* By default, captured steps of at most 16 rows use FlashInfer's small-batch GEMM.
+  Eager steps and larger steps use cuBLAS. The router uses dot products through
+  15 rows and cuBLAS above that. See [single-request TP16](#single-request-tp16)
+  for the prefill and verification paths.
+* Under attention TP a layer sums across ranks after the attention output projection
+  and after the feed-forward. The routed and shared partial outputs travel together.
+  Small decode steps can fuse the sums with the residual joins.
 * The LM head writes fp32 logits by default (`get_model_defaults`). In bf16 the logits of
   distinct tokens tie exactly.
 * With `kv_cache_config.dtype: fp8` the pool holds K and V as E4M3 at scale 1.0. A decode
   step attends over the pool, and so does a prefill under chunked prefill or block reuse;
   a prefill without them attends over its own bf16 rows and only writes the pool.
-* A prefill CUDA graph is not supported. The forward reads the step's batch arguments on
-  the host, so a `prefill_cuda_graph_backend` other than `disabled` is declined before any
-  weights load.
+* The default BF16 pool uses BF16 queries for both global and sliding-window attention.
+* BF16 standalone DSpark supports `breakable` prefill on two four-GPU trays with
+  attention TP8. Other ordinary BF16 deployments require `prefill_cuda_graph_backend: disabled`.
+
+### Load-time cache policy for disaggregated workers
+
+By default, workers use the engine's uniform BF16 or FP8 KV cache.
+The loader reads these controls at model selection. Use the same settings on all ranks of a worker.
+
+* `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` stores only the target's global layers in
+  unit-scale E4M3. Queries, sliding-window KV and draft KV remain BF16.
+  Keep `kv_cache_config.dtype: auto` with a BF16 checkpoint default. Unset or
+  `auto` selects uniform storage. [Aggregate DSpark](#global-target-kv-storage-for-aggregate-dspark)
+  also supports mixed storage, with different layout requirements.
+
+Disaggregated mixed storage requires SM103, TRTLLM attention, Python NIXL
+and fixed native V2 pools with 32-token pages. Use standalone DSpark with
+`block_size: 8` and `max_draft_len: 8`. Under `speculative_config`, set
+`use_rejection_sampling: true`, `rejection_sample_method: block` and
+`use_ancestral_draft_sampling: true`. Use a single beam. Omit
+`draft_len_schedule` and keep the sequence length within the checkpoint limit.
+
+| Worker | Attention | Expert parallel size | GB300 trays | Prefill graph | Maximum local batch |
+| --- | --- | --- | --- | --- | --- |
+| Context | TP4 | 4 | 1 | Breakable | 64 |
+| Generation | TP8 | 8 | 2 | Disabled | 128 |
+| Context | DP8 | 8 | 2 | Disabled | 32 |
+| Generation | DP16 | 16 | 4 | Disabled | 16 |
+
+**Separate TP4 and TP8 workers.** Start one MPI job per worker, with
+four ranks per GB300 tray. The combined `trtllm-serve disaggregated_mpi_worker`
+launcher requires equal attention TP sizes for explicit draft sharing.
+The TP4 context worker stores two KV heads per rank. The TP8 generation
+worker receives one per rank. Both managers must support resharding the draft KV layers.
+
+In both `context.yaml` and `generation.yaml`, set `gpus_per_node: 4`
+and choose a `max_batch_size` within the worker's limit above.
+Under `cache_transceiver_config`, set `backend: NIXL` and
+`transceiver_runtime: PYTHON`. Keep `kv_transfer_timeout_ms` positive.
+Set `prefill_cuda_graph_backend` to `breakable` for TP4 context and `disabled`
+for TP8 generation. Pass `--server_role` so the server forwards the role
+to MPI workers during model selection.
+
+Set `MODEL` to the local checkpoint directory. Run the following commands in
+separate Slurm allocations with access to the checkpoint and drafter.
+
+```bash
+# Context, one tray
+TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
+  srun -N1 -n4 --ntasks-per-node=4 --mpi=pmix trtllm-llmapi-launch trtllm-serve "$MODEL" \
+  --server_role CONTEXT --tp_size 4 --ep_size 4 --host 0.0.0.0 --port 8001 --config context.yaml
+
+# Generation, two trays
+TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
+  srun -N2 -n8 --ntasks-per-node=4 --mpi=pmix trtllm-llmapi-launch trtllm-serve "$MODEL" \
+  --server_role GENERATION --tp_size 8 --ep_size 8 --host 0.0.0.0 --port 8002 --config generation.yaml
+```
+
+Point the [disaggregated frontend](../../../../../docs/source/features/disagg-serving.md#trtllm-serve)
+at the two server URLs. Start it with `trtllm-serve disaggregated --config disagg.yaml`.
+For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
+`generation` and apply the same KV settings to all ranks of each worker.
+
+**Attention DP.** Set `enable_attention_dp: true` and
+`prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
+workers. Each rank holds all eight KV heads for its requests.
+Size the host cache per rank.
+
+For KV-aware routing on the DP8 context worker, use these settings in `context.yaml`.
+
+```yaml
+kv_cache_config:
+  enable_block_reuse: true
+attention_dp_config:
+  enable_kv_cache_aware_routing: true
+```
+
+Leave `attention_dp_config.kv_cache_routing_conversation_affinity` disabled.
+Conversation affinity takes precedence over KV-aware routing.
+
+With a 512-token sliding window, DP8 can round a partial prefill chunk's
+length down to a multiple of 32 tokens. The minimum budget stays at 256 tokens.
+After a partial prefix hit, the chunk can start and end inside a page.
+Prompt ends and explicit snapshot points retain their own boundaries.
+
+For transfers from DP8 to DP16, the workers use the fabric batch writer
+when the receiving pools can be mapped and the transfer is eligible.
+NIXL handles setup, notifications and ineligible copies. Large, fragmented
+histories benefit most. Small contiguous writes can take longer and the
+first peer mapping adds startup work. Set `TRTLLM_KV_FABRIC_WRITE=0` on
+both workers to disable this path.
+
+With `all_reusable`
+block reuse and a positive `swa_endpoint_rewind_tokens`, the DP8 context worker
+retains the last two windows of a continuing prefix. Cache pressure can still
+evict these windows.
+
+The DP8 KV-aware router tries explicit ranks and optional cold-start warmup
+first. For remaining requests without children, a rank needs a free slot.
+Its prefix match must be at least 1,024 tokens long and within 4,096 tokens
+of the longest match. Its match rate must exceed
+`kv_cache_routing_match_rate_threshold`. The router minimizes
+`active_tokens - matched_tokens`. A burst sharing one prefix can fill a rank
+to `max_num_active_requests`. Only the subsequent pass uses
+`kv_cache_routing_fair_share_multiplier` and `kv_cache_routing_load_balance_weight`.
+
+On a two-tray DP8 context worker with MPI and multi-node NVLink,
+`max_num_tokens` up to 8,192 permits shared global attention.
+When the estimated savings justify the transfer, each rank processes one
+KV head for the selected requests. The scheduler first considers individual
+requests on the busiest ranks. It accounts for the number of causal
+query-key pairs, the pages to transfer and the available staging space.
+When every rank has at most one request, a long history can justify sharing
+a query as short as 256 tokens. With multiple requests on a rank, the
+batch needs at least 32,768 new tokens. The scheduler starts with queries
+of at least 2,048 tokens. It can then include queries of 1,024–2,047 tokens
+with at least 131,072 visible keys if the combined plan lowers the estimated
+cost by more than another 6.25%. If no individual request qualifies, the
+scheduler can share a whole staging group or leave all requests local.
+
+The owner finishes local attention before reusing its BF16 staging space
+to send E4M3 pages by head. Each rank receives one head at a time, so it
+can reuse one receive buffer for all senders. With a 1,048,576-token limit,
+each rank can send up to 61,440 pages across requests and receive up to
+32,768 pages per request. Queries and returned outputs stay BF16. The
+owner reassembles the heads before the output projection.
+
+DP8 context workers reserve exchange buffers before sizing the KV cache,
+even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
+alignment, shared attention adds about 608 MiB per rank over local staging
+at `max_seq_len: 131072` or 1,056 MiB at `max_seq_len: 1048576`.
+
+With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
+workers can send MXFP8 rows directly to expert owners. This requires
+`cuda_graph_config: null` and at least one row on each rank.
+
+* With `max_num_tokens: 8192`, the SM103 DEP8 native library can fuse routing
+  communication, both expert projections, squared ReLU and per-expert
+  normalization. Each rank requests an additional 4.32 GiB of symmetric
+  memory (4.5 GiB with 512 MiB multicast alignment).
+  The kernel reads the existing MXFP4 expert weights. When all ranks accept
+  the layout, it runs for 1 to 8,192 rows per rank, including idle ranks
+  padded with a single row. KV sizing and serving use the same exchange.
+* When the native exchange is unavailable and `max_num_tokens` is between
+  4,096 and 8,192, FlashInfer can process up to 4,096 rows per source rank
+  in each communication round. This requires at least 32,768 total rows
+  and at least five times as many total rows as the busiest rank holds.
+  Each rank participates even after sending all its rows. The exchange
+  requests about 1,026 MiB per rank, including when the native kernel is available.
+
+On DP8 context workers, `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` skips both
+expert workspaces and still allows head sharing. Setting `max_num_tokens`
+above 8,192 disables both direct expert exchange and head sharing.
+
+If neither direct exchange applies, the ranks gather the rows and use
+reduce-scatter to return the expert sums. Workers without the native exchange
+also run FlashInfer during KV sizing to account for its temporary buffers.
+
+**Generation.** TP8 and DP16 share a transposed attention kernel for
+nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
+accumulates in FP32. The order of the reductions can affect rounding.
+
+With `attention_dp_config.enable_kv_balanced_admission: true`, paged DP16
+generation workers can account for each request's maximum output length.
+This requires a fixed GPU-only pool with block reuse disabled. The planner
+reserves space for speculative steps and padding in its placement budget.
+It leaves requests queued when no rank can fit them. Set realistic output
+limits because large limits can reduce concurrency. If any request in the
+admission window specifies a rank or has multiple return sequences, the
+whole window uses the default routing path.
+
+DP16 generation workers reserve BF16 staging for global K/V before sizing
+the KV cache. With `enable_chunked_prefill: true`, a short chunk can attend
+to the entire cached prefix. Each rank reserves 4 KiB per token up to
+`max_seq_len` (512 MiB at 131,072 tokens or 4 GiB at 1,048,576 tokens).
+Without chunking, the reservation is capped at `max_num_tokens`.
+Both limits round up to whole 32-token pages.
+
+With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
+verification. Batch sizes count requests per rank after graph padding.
+
+* **TP8.** For 5–10 requests, one kernel can compute the router logits
+  and the shared expert's up projection. Static replicas can balance
+  expert tiles in the same range.
+* **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
+  each rank can send MXFP8 rows directly to the expert owners.
+  Paired shared experts support up to 16 requests when the exchange
+  has space for all nine rows per request on each rank. In these uniform
+  verification batches, the target normalizes four rows per thread block
+  and applies rotary positions on local layers.
+  The owners return BF16 partial sums for an FP32 reduction.
+  Local routing can change the order of nearly tied experts.
+  Other batches use the gathered path. The residual kernel can prepare the
+  MXFP8 inputs from seven requests, or six with paired shared experts.
+  For 6–10 requests with paired shared experts, the kernel can use a
+  four-CTA cluster per row. The cluster adds the attention output to the
+  residual and prepares the MXFP8 expert inputs. Other layouts use the
+  Triton kernel.
+  With paired shared experts, the residual join sums both BF16 contributions
+  in FP32 for all batches on this path. It then rounds the sum to
+  BF16 before normalization.
+
+On DP16, uniform verification with 14 or 16 requests per rank can run a
+single cooperative kernel for routed experts. It reads MXFP4 weights and
+MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert.
+The residual join sums the two BF16 contributions in FP32.
+
+This path requires the SM103a native library and the native PyTorch allocator.
+Each GPU must have 152 SMs and support 76 resident two-block clusters.
+All ranks check support before they reserve the workspace. It uses about
+320 MiB per GPU before multicast alignment.
+With 512 MiB alignment the allocation and pointer tables use about 514 MiB.
+The exchange for other graph sizes remains available. A rank group that
+cannot use the cooperative kernel keeps the standard exchange.
+
+The two layouts share a kernel for 512-token sliding attention. TP8 uses
+it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
+regular attention path.
 
 ### DSpark
 
@@ -118,23 +358,43 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * The target hands the worker the residual stream after layers 1, 16, 31, 46 and 61 (the
   drafter config's `target_layer_ids`), before any norm. The worker's capture buffer holds
   it in bf16.
-* The drafter is the engine's GQA DSpark drafter, with causal attention inside the draft
-  block. The drafter config declares no `is_causal`; the engine reads that as non-causal,
-  the serving stack the drafter was trained against as causal. On six prompts (246 tokens)
-  a verify step yields 2.32 tokens non-causal. Causal, it yields 3.84 to 4.39 over repeated
-  runs, 3.90 in most of them, against 3.62 for the reference serving stack.
-* The shell sets `is_causal` on the drafter's config where the checkpoint leaves it
-  undeclared, then builds the drafter and the worker itself (`_build_dspark`): the steps
-  `SpecDecOneEngineForCausalLM` takes for a standalone drafter, through the engine's
-  `get_draft_model` and `get_spec_worker`. The drafter's embedding and LM head are the
-  target's.
-* The drafter's KV pool is its own and holds bf16, also when the target's holds FP8.
+* If the GQA drafter omits `is_causal`, the shell enables causal attention
+  inside each draft block.
+  `_build_dspark` builds the drafter with `get_draft_model` and asks
+  `get_spec_worker` to use `ErgoDSparkWorker`. The drafter shares the target's embedding and LM head.
+* The drafter uses BF16 KV, including with FP8 target KV. A unified cache keeps
+  separate BF16 draft layers.
+* On paged TP8 generation workers, ranks exchange sampled draft blocks in
+  full sampling mode. Single-token steps after the acceptance-rate gate and
+  the DFlash block-sampler fallback still sample independently on each rank.
+* On TP16, each rank samples its own draft block. The ranks do not exchange
+  these samples.
+* On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
+  and `enable_penalty: true` under `speculative_config` for batched verification.
+  The verifier can read proposal slots directly for up to 12 requests per
+  rank on TP8 and 16 on DP16.
+  During logit editing, a low-temperature request can compute its row maximum
+  from the edited tiles. The worker subtracts only finite maxima.
+  In full sampling mode, TP8 can batch Markov draws for up to 10 requests
+  and DP16 for up to 16 requests per rank. TP8 also splits the input
+  projection of the drafter and can fuse its reductions with normalization.
+* DP16 can shard projections for uniform captured batches with direct
+  expert exchange. It splits the draft MLP within each tray for 1–10,
+  14 or 16 requests per rank. For these batches with multiple requests,
+  one batched matrix multiplication computes the gate and up projections
+  from views of the same weights.
+  For up to 16 requests, the five draft layers can share one expanded page
+  table per step when their block layouts match.
+  With penalties enabled and `acceptance_rate_window_size` unset or zero,
+  the target and drafter can also split the vocabulary projection.
+  Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
+  Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.
 * Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
   its first step.
-* Set `max_batch_size` below the default of 2048. The KV cache manager sizes the scratch
-  memory of the drafter's sliding-window layers by it, and at 2048 that scratch needs 69 GiB.
-  The tested setting is `max_batch_size` 32 with attention TP 4 on one GB300 tray, an FP8 KV
-  cache and `free_gpu_memory_fraction` 0.7. Other layouts are not measured.
+* Set `max_batch_size` below the default of 2,048 to limit the drafter's
+  sliding-window scratch memory.
+  Use the following example for aggregate TP4. For disaggregated workers,
+  follow the [local batch limits](#load-time-cache-policy-for-disaggregated-workers).
 
 ```yaml
 max_batch_size: 32
@@ -144,11 +404,9 @@ speculative_config:
   speculative_model: /path/to/Ergo-dspark
 ```
 
-Validation, on the checkpoint's 246 reference positions (teacher forcing on six prompts),
-as the mean absolute difference of the token logprob from a plain-PyTorch forward of the
-dequantized checkpoint: 0.016 for this ModelCore, the same as the reference serving stack. The
-remaining differences flip greedy decoding only between tokens whose logprobs are within
-about 0.1 of each other.
+On mixed-KV generation workers, `FORCE_DETERMINISTIC=1` or deterministic
+PyTorch algorithms disable direct slot verification, batched DP16 Markov
+sampling and DP16 projection sharding.
 
 ### Chat serving
 
@@ -173,3 +431,92 @@ about 0.1 of each other.
 * The words guard the first token of a reply with thinking on. With thinking off the prompt
   ends in `<ctrl1><ctrl2>`, so they do not guard that reply. `<ctrl1>` itself is banned in
   the whole reply.
+
+### Static expert replicas on two or four GB300 trays
+
+By default, each EP rank loads only its own experts. On TP8/EP8,
+replicas require about 67 GiB of additional weights per rank.
+Use the following configuration with TP8/EP8 or TP16/EP16.
+
+```yaml
+moe_config:
+  load_balancer:
+    mode: standard
+    num_slots: 512
+    layer_updates_per_iter: 0
+```
+
+The loader derives the placement for each of the 63 MoE layers.
+Each rank loads its own contiguous expert window, then the window of its
+left neighbor in the ring. Each window contains 32 experts at EP8 or 16
+at EP16. If you specify `initial_global_assignments`, all 63 layers must
+match this order.
+
+Aggregate decode selects a copy of each expert for steps of up to 36 rows.
+On paged TP8 generation workers with CUDA graphs and PDL enabled, decode
+steps of up to 36 rows select a copy by counting eight-row tiles. Captured
+verification batches of five to ten requests use 16-row tiles. For these
+batches, the router moves experts only if it decreases the maximum tile count.
+Each rank uses the same route counts to choose between the owner and its
+neighbor's copy. Other steps, including prefill, use the original owners.
+The TP8 generation worker requests whole-row joins only when its eight ranks
+form the full MPI session. On 152-SM GPUs with PDL and CUDA graphs enabled,
+each verification row can use one block for the projection sum and residual update.
+This reserves about 11.6 MiB per rank for the two exchange buffers.
+
+With `FORCE_DETERMINISTIC=1`, repeat the same batch for
+reproducibility. Changing the batch can change kernel selection, replica
+routing and BF16 rounding. Greedy output can therefore change with the other
+requests in the batch.
+
+### Global target KV storage for aggregate DSpark
+
+The default cache uses BF16. Set `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` at
+load time to store global target K/V in unit-scale E4M3. Queries, sliding-window
+K/V, draft K/V and draft weights stay BF16. Local prefill stages cached K/V as BF16.
+The shared-head path can transfer global pages in E4M3 and expand them inside attention.
+Decode reduces split outputs and log-normalizers in FP32.
+
+Use standalone eight-token DSpark with breakable prefill, the TRTLLM attention
+backend for target and draft, and a fixed V2 cache with 32-token pages and
+`kv_cache_config.dtype: auto`. Aggregate workers have no cache transceiver or
+disaggregated role.
+
+On four-GPU trays, the 64 query heads and eight KV heads map as follows.
+
+| TP and EP size | Trays | Query heads per rank | KV heads per rank |
+| --- | --- | --- | --- |
+| 4 | 1 | 16 | 2 |
+| 8 | 2 | 8 | 1 |
+| 16 | 4 | 4 | 1 shared by each pair of adjacent ranks |
+
+At TP16, each rank loads its own copy of the complete KV head. Ranks `2r` and
+`2r + 1` serve the first and second four queries for KV head `r`, respectively.
+
+### Single-request TP16
+
+These paths use the four-tray aggregate DSpark layout above with attention TP16,
+EP16 and `max_batch_size: 1`. A single active request in a larger batch does
+not select them.
+
+* **Prefill.** The router uses dot products for one or two rows and cuBLAS from
+  three rows up. One kernel selects the eight experts, normalizes their weights
+  and applies squared ReLU to the shared projection in place. The residual join
+  also writes MXFP8 inputs for the routed experts.
+* **Experts.** Prefill calls through 144 rows reuse the decode expert plan.
+  Larger calls use FlashInfer. At 256 rows and above, the expected rows per
+  expert determine the token tile. With `TRTLLM_ENABLE_PDL` enabled, eligible
+  prefill joins, routing and FlashInfer calls use programmatic dependent launch
+  (PDL) through 512 rows. Larger steps use stream ordering for these calls.
+* **Decode.** For a captured nine-row verification block, a separate stream
+  prefetches the router and shared expert weights, then the next layer's QKV
+  and output weights. The QKV projection fuses Q/K normalization with local
+  RoPE or a global E4M3 KV append. Sliding attention writes BF16 KV for the
+  512-token window. Eager steps and other row counts use the regular projections
+  and attention. Unsupported projection layouts fall back independently.
+* **DSpark.** The worker binds draft projections and KV updates for the eight-token
+  drafter. With penalties enabled, it can fuse logit edits and gather FP32 logits
+  through peer memory. The gather falls back to NCCL without peer access.
+  Fused verification requires a fixed linear block, block rejection sampling and
+  `advanced_sampling_mode: full`. Other sampling modes use the regular verifier.
+  Fused ancestral drafting also requires a Markov head.

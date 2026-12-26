@@ -1,0 +1,272 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Certify the decode joins across two or four GB300 trays.
+
+Run from this directory with MASTER_ADDR and MASTER_PORT set for rank zero.
+Use NODES=2 for TEP8 or NODES=4 for TEP16. On 152-SM GPUs, the TP8 child
+checks the whole-row projection and balanced experts with PDL enabled.
+
+    TLLM_DISABLE_MPI=1 TRTLLM_ENABLE_PDL=1 srun --nodes=$NODES --ntasks-per-node=4 --kill-on-bad-exit=1 \\
+        python _ergo_collective_join_op_matrix.py
+
+CI sets RANK, WORLD_SIZE and LOCAL_RANK directly for each child.
+"""
+
+import os
+import sys
+from datetime import timedelta
+from itertools import product
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.collective_residual_plan import (
+    CollectiveResidualPlan,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join import (
+    ExpertShard,
+    ergo_collective_experts,
+    ergo_collective_join,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_pair_exchange import (
+    ergo_pair_exchange,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
+    kernel_scales,
+    kernel_weights,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots import (
+    replica_slots_reference,
+)
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
+from tensorrt_llm.mapping import Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from _validating import ULP, assert_within_ulp  # noqa: E402
+
+HIDDEN = 8192
+EPS = 1.0e-12
+# Each CTA cycles through three regions. The fourth call must reuse the first.
+TRIALS = range(4)
+
+
+def _weights_and_stream(t: int, seed: int) -> tuple[torch.Tensor, ...]:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    h = torch.randn((t, HIDDEN), device="cuda", generator=gen)
+    vectors = [torch.rand((HIDDEN,), device="cuda", generator=gen) + 0.5 for _ in range(4)]
+    return (h, *vectors)
+
+
+def _compare(
+    join: tuple[torch.Tensor, ...], ref: tuple[torch.Tensor, ...], *, moe: bool = False
+) -> None:
+    # The MoE branch rounds to BF16 before it enters the FP32 residual.
+    h, x = join[:2]
+    assert_within_ulp(
+        h,
+        ref[0],
+        2.0 if moe else 32.0,
+        0.5 if moe else 8.0,
+        ulp=ULP[torch.bfloat16] if moe else None,
+    )
+    assert_within_ulp(x, ref[1], 2.0, 0.5)
+
+
+def check_projection(plan: CollectiveResidualPlan) -> None:
+    import flashinfer
+
+    for cell, trial in product(ergo_collective_join.CELLS, TRIALS):
+        t = cell.spec["tokens"]
+        if t > plan.max_tokens:
+            continue
+        seed = cell.seed_base() + 2 * trial
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        parts = [
+            torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16()
+            for _ in range(plan.ranks)
+        ]
+        args = _weights_and_stream(t, seed + 1)
+        quant = cell.spec["quant"]
+        ergo_collective_join.is_valid(plan, parts[plan.rank], *args, quant=quant)
+        out = ergo_collective_join(plan, parts[plan.rank], *args, quant=quant)
+        ref = ergo_collective_join.reference(plan, parts, *args, quant=quant)
+        _compare(out, ref)
+        if quant:
+            # The quantizer reads this op's rounded BF16, not the higher precision reference.
+            data, sf = flashinfer.mxfp8_quantize(out[1], False)
+            torch.testing.assert_close(
+                out[2].view(torch.uint8), data.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(out[3], sf.flatten(), rtol=0, atol=0)
+
+
+def _expert_shards(count: int, rank: int) -> tuple[ExpertShard, ExpertShard]:
+    # A sparse, exactly representable product isolates route, scale and join errors from GEMM rounding.
+    up = torch.zeros((count, 4096, HIDDEN // 2), dtype=torch.uint8, device="cuda")
+    down = torch.zeros((count, HIDDEN, 2048), dtype=torch.uint8, device="cuda")
+    up[:, :, 0] = 0x02
+    down[:, :, 0] = 0x02
+    down[:, 1::2, 0] = 0x0A
+    s1 = torch.full((count, 4096, HIDDEN // 32), 127, dtype=torch.uint8, device="cuda")
+    s2 = torch.full((count, HIDDEN, 128), 127, dtype=torch.uint8, device="cuda")
+    e = torch.arange(count, device="cuda", dtype=torch.float32).unsqueeze(1)
+    channel = torch.arange(HIDDEN, device="cuda") % 7
+    norm = (0.5 + (rank + e * 0.25 + channel) / 32).contiguous()
+    return ExpertShard(
+        kernel_weights(up), kernel_scales(s1), kernel_weights(down), kernel_scales(s2), norm
+    ), ExpertShard(up, s1, down, s2, norm)
+
+
+def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool) -> None:
+    import flashinfer
+
+    n = plan.local_experts
+    packed, checkpoint = _expert_shards(n, plan.rank)
+    balanced = replicas and plan.whole_rows is not None
+    expert_plan = DecodeExpertPlan.build(
+        plan.device, n, enable_pdl=enable_pdl, balanced_rows=plan.max_tokens if balanced else None
+    )
+    for cell, trial in product(ergo_collective_experts.CELLS, TRIALS):
+        if cell.spec["replicas"] != replicas:
+            continue
+        t = cell.spec["tokens"]
+        if t > plan.max_tokens or (balanced and t <= 36):
+            continue
+        x = torch.ones(t, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        x[1::2, 0] = 2
+        data, sf = flashinfer.mxfp8_quantize(x, False)
+        xq = (data, sf.reshape(-1))
+        ids = (
+            torch.arange(8, device="cuda")[None, :] * 32
+            + torch.arange(t, device="cuda")[:, None] % 2
+        ).int()
+        ids[trial % 3 :: 3] = torch.arange(8, device="cuda", dtype=torch.int32)
+        if replicas:
+            ids = replica_slots_reference(ids, plan.rank, plan.ranks, first_fit=balanced)
+        weights = (
+            ((torch.arange(8, device="cuda", dtype=torch.float32) + 1) / 32)
+            .expand(t, -1)
+            .contiguous()
+        )
+        seed = cell.seed_base() + trial * (plan.ranks + 1)
+        stream = _weights_and_stream(t, seed)
+        gen = torch.Generator(device="cuda").manual_seed(seed + 1 + plan.rank)
+        shared = torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16()
+        shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
+        args = (plan, expert_plan, xq, ids, weights)
+        kw = {}
+        if (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36):
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                shared.neg_()
+            kw["shared_stream"] = side
+        tail = (shared, shared_norm, *stream)
+        ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
+        out = ergo_collective_experts(*args, packed, *tail, **kw)
+        assert not expert_plan.counters.any(), (cell.why, trial, plan.rank)
+        ref = ergo_collective_experts.reference(*args, checkpoint, *tail, **kw)
+        _compare(out, ref, moe=True)
+
+
+@torch.no_grad()
+def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
+    """Reuse the inactive join arena for two neighboring ranks' BF16 messages."""
+    _, local, _, peers, _ = plan.storage
+    rank = plan.rank % 2
+    peer = peers[plan.rank ^ 1]
+    for cell in ergo_pair_exchange.CELLS:
+        rows = cell.spec["rows"]
+        size = max(rows) * HIDDEN * 2
+        assert plan.data_bytes >= 2 * size + 512
+        local.zero_()
+        state = local.view(torch.int32)[(2 * size + 256) // 4 :][:2]
+        channel = (local.data_ptr(), peer.data_ptr(), state)
+        torch.cuda.synchronize()
+        dist.barrier()
+        gen = torch.Generator(device="cuda").manual_seed(cell.seed_base() + plan.rank // 2)
+        for n, scatter in product(rows, (False, True)):
+            inputs = torch.randn(
+                2, n * (1 + scatter), HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen
+            )
+            args = (rank, channel, size)
+            ergo_pair_exchange.is_valid(inputs[rank], *args, scatter=scatter)
+            actual = ergo_pair_exchange(inputs[rank], *args, scatter=scatter)
+            expected = ergo_pair_exchange.reference(inputs.unbind(), *args, scatter=scatter)
+            assert torch.equal(actual, expected)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+
+@torch.no_grad()
+def check_rank(rank: int) -> None:
+    """Run every cell on the current NVLink group."""
+    ranks = dist.get_world_size()
+    local = 256 // ranks
+    mapping = Mapping(
+        world_size=ranks,
+        rank=rank,
+        tp_size=ranks,
+        moe_ep_size=ranks,
+        moe_tp_size=1,
+        gpus_per_node=4,
+    )
+    enable_pdl = get_env_enable_pdl()
+    for replicas in (False, True):
+        plan = CollectiveResidualPlan.build(
+            mapping,
+            EPS,
+            0 if replicas else rank * local,
+            2 * local if replicas else local,
+            enable_pdl=enable_pdl,
+            whole_rows=not replicas and ranks == 8,
+        )
+        if not replicas:
+            sms = torch.cuda.get_device_properties(plan.device).multi_processor_count
+            if ranks == 8 and enable_pdl and sms == 152:
+                assert plan.whole_rows is not None, (
+                    f"Missing TP8 whole-row plan with PDL={enable_pdl} and {sms} SMs"
+                )
+            if plan.whole_rows is not None:
+                wide = plan.for_balanced_slots()
+                check_projection(wide)
+                check_experts(wide, True, enable_pdl)
+            else:
+                check_projection(plan)
+        check_experts(plan, replicas, enable_pdl)
+        torch.cuda.synchronize()
+        dist.barrier()
+        if ranks == 16 and replicas and enable_pdl:
+            check_pair_exchange(plan)
+
+
+def main() -> None:
+    if "RANK" in os.environ:
+        rank, local, ranks = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+    else:
+        rank, local, ranks = (
+            int(os.environ[k]) for k in ("SLURM_PROCID", "SLURM_LOCALID", "SLURM_NTASKS")
+        )
+    assert ranks in (8, 16)
+    torch.cuda.set_device(local)
+    dist.init_process_group(
+        "cuda:nccl,cpu:gloo",
+        rank=rank,
+        world_size=ranks,
+        device_id=torch.device("cuda", local),
+        timeout=timedelta(minutes=10),
+    )
+    try:
+        set_moe_comm_warmup(True)
+        check_rank(rank)
+    finally:
+        set_moe_comm_warmup(False)
+        dist.destroy_process_group()
+    print(f"rank {rank}: collective projection and expert cells passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

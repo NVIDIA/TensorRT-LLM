@@ -804,6 +804,9 @@ struct KVCacheManagerConfig
 
     HostMemBackingConfig hostMemBacking;
 
+    //! Reuse released host slots between batches when locking a large prefix.
+    bool batchHostRestores = false;
+
     bool enableSwaScratchReuse() const noexcept
     {
         return swaScratchReuse.has_value();

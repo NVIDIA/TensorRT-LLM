@@ -165,7 +165,7 @@ def dflash_trtllm_windowed_block_attention(
         max_q_len=None,
         cum_seq_lens_q=None,
         kv_cache_sf=None,
-        uses_shared_paged_kv_idx=True,
+        uses_shared_paged_kv_idx=block_tables.ndim == 2,
         bmm1_scale_log2=None,
         return_lse=merge_future,
         multi_ctas_kv_counter_buffer=counters,
@@ -690,6 +690,11 @@ class DFlashForCausalLM(nn.Module):
     _dflash_fused_indices = None
     _dflash_fused_qk_norm_rope = None
     _dflash_fused_qk_norm_rope_append = None
+    # A worker can bind projections after loading weights and handle strided block rows.
+    _dflash_projection_binder: Optional[Callable] = None
+    _dflash_ctx_kv_linear: Optional[Callable] = None
+    _dflash_block_store: Optional[Callable] = None
+    _dflash_decode_table: Optional[Callable] = None
     # Launch the TRTLLM-backend block attention with programmatic dependent launch.
     _dflash_attn_pdl = False
     # Fused AR + norm (see DFlashWorker.enable_fused_ar_norm): each row-parallel o_proj / down_proj skips its own
@@ -1696,7 +1701,8 @@ class DFlashForCausalLM(nn.Module):
         elif projected_hidden.dtype != weight_dtype:
             projected_hidden = projected_hidden.to(weight_dtype)
 
-        kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
+        project = self._dflash_ctx_kv_linear or F.linear
+        kv_flat = project(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
         # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
         # after the select() splits — no extra copy required.
         kv = kv_flat.view(N, L, 2, nkv, hd)
@@ -2158,6 +2164,7 @@ class DFlashForCausalLM(nn.Module):
         ctx_kv_cache: Optional[torch.Tensor] = None,
         ctx_page_table: Optional[torch.Tensor] = None,
         block_placement: Optional[DraftBlockPlacement] = None,
+        block_mlp: Optional[Callable] = None,
     ) -> torch.Tensor:
         """DFlash draft forward with cross-attention over a pooled K/V buffer.
 
@@ -2170,6 +2177,7 @@ class DFlashForCausalLM(nn.Module):
             ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
+            block_mlp: optional projection for a layer's MLP and its [B * block_size, H] input.
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
@@ -2229,9 +2237,11 @@ class DFlashForCausalLM(nn.Module):
         # Precompute RoPE cos/sin for the pure-PyTorch fallback path only.
         # The fused flashinfer path reads self._get_cos_sin_cache() inline.
         rope_dtype = hidden_states.dtype
-        q_rope = (
-            None if use_fused_rope else self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
-        )
+        q_rope = None
+        if not use_fused_rope and not (
+            self._dflash_projection_binder is not None and use_fused_qk_norm_rope
+        ):
+            q_rope = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
         # cache_seqlens BEFORE the block's K/V are stored.
@@ -2321,6 +2331,7 @@ class DFlashForCausalLM(nn.Module):
                 (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
             )
 
+        decode_table = None
         residual = None
         has_block_conv = self.has_block_conv
         fuse_ar_norm = self._dflash_fused_ar_norm and not has_block_conv
@@ -2485,25 +2496,41 @@ class DFlashForCausalLM(nn.Module):
                 )
                 layer_cache = ctx_kv_cache[layer_idx]
                 if not kv_appended:
+                    k_rows = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
-                    trtllm_gen_ops.append_paged_kv_cache(
-                        append_key=k_noise_bshd.reshape(
-                            -1, num_kv_heads_per_rank, head_dim
-                        ).contiguous(),
-                        append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
-                        batch_indices=append_batch_indices,
-                        positions=append_positions,
-                        paged_kv_cache=layer_cache,
-                        kv_indices=kv_indices,
-                        kv_indptr=kv_indptr,
-                        kv_last_page_len=kv_last_page_len,
-                        kv_layout="HND",
-                    )
+                    if self._dflash_block_store is None or not self._dflash_block_store(
+                        k_rows,
+                        v_rows,
+                        append_batch_indices,
+                        append_positions,
+                        kv_indices,
+                        kv_indptr,
+                        layer_cache,
+                        page_size,
+                    ):
+                        trtllm_gen_ops.append_paged_kv_cache(
+                            append_key=k_rows.contiguous(),
+                            append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
+                            batch_indices=append_batch_indices,
+                            positions=append_positions,
+                            paged_kv_cache=layer_cache,
+                            kv_indices=kv_indices,
+                            kv_indptr=kv_indptr,
+                            kv_last_page_len=kv_last_page_len,
+                            kv_layout="HND",
+                        )
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
                 if causal or window_left >= 0:
+                    if self._dflash_decode_table is not None and causal and window_left >= 0:
+                        if decode_table is None:
+                            # Keep the original shared indices for block appends on this stream.
+                            decode_table = self._dflash_decode_table(
+                                trtllm_gen_ops, q_flat, ctx_kv_cache, block_tables, seq_lens_after
+                            )
+                        block_tables = decode_table
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
                         q_flat.view_as(Q_bshd),
@@ -2663,6 +2690,8 @@ class DFlashForCausalLM(nn.Module):
                 # down_proj's partial sum is reduced into the next norm (next layer or the final norm).
                 hidden_out = layer.mlp(hidden_out, final_all_reduce_params=_NO_ALLREDUCE)
                 pending_ar = layer.mlp.down_proj
+            elif block_mlp is not None:
+                hidden_out = block_mlp(layer.mlp, hidden_out)
             else:
                 hidden_out = layer.mlp(hidden_out)
             if has_block_conv:

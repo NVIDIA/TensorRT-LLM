@@ -4715,6 +4715,12 @@ class OpenAIServer:
                 and self._multi_frontend.is_launcher
                 and self._frontend_affinity_ready_path is not None):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
+        keep_alive_timeout = envs.TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT
+        if keep_alive_timeout is None:
+            keep_alive_timeout = TIMEOUT_KEEP_ALIVE
+        elif keep_alive_timeout < 1:
+            raise ValueError(
+                "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT must be positive")
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
         shutdown_timeout = self.graceful_shutdown_timeout
@@ -4729,7 +4735,7 @@ class OpenAIServer:
                 port=port,
                 sockets=sockets,
                 log_level="info",
-                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                timeout_keep_alive=keep_alive_timeout,
                 timeout_graceful_shutdown=shutdown_timeout,
                 before_start=self._wait_for_launcher,
                 after_start=self._register_after_serving,

@@ -36,6 +36,7 @@ moe_model_arch_list = [
     "DeepseekV4ForCausalLM",
     "DeepseekV41ForCausalLM",
     "DeepseekV41ForConditionalGeneration",
+    "ErgoForCausalLM",
     "GlmMoeDsaForCausalLM",
     "GptOssForCausalLM",
     "KimiK25ForConditionalGeneration",

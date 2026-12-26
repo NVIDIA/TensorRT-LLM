@@ -60,15 +60,21 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     qkv, qk_weight = _inputs(spec, _seed(cell.why))
     args = (qk_weight, EPS, spec["heads_q"], spec["heads_k"], spec["head_dim"])
-    ref = op.reference(qkv, *args)
+    positions = (
+        torch.arange(len(qkv), device=qkv.device, dtype=torch.int32) if spec.get("rotate") else None
+    )
+    group_rows = spec.get("group_rows", False)
+    ref = op.reference(qkv, *args, position_ids=positions, group_rows=group_rows)
     before = qkv.clone()
-    out = op(qkv, *args)
+    out = op(qkv, *args, position_ids=positions, group_rows=group_rows)
     assert out is qkv, "the entry works in place and returns its argument"
     k_end = (spec["heads_q"] + spec["heads_k"]) * spec["head_dim"]
     assert torch.equal(out[:, k_end:], before[:, k_end:]), "the v heads are not written"
     assert_within_ulp(
         _heads(out, spec), _heads(ref, spec), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP
     )
+    if positions is not None:
+        return  # RoPE mixes channels after weighting, so division cannot recover the normalized head.
     # Dividing a normalized head by its weight leaves `head / sqrt(mean_square + eps)`, whose
     # mean square is `mean_square / (mean_square + eps)`: 1 for all but the smallest heads.
     hq, hd = spec["heads_q"], spec["head_dim"]

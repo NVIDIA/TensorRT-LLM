@@ -1,0 +1,411 @@
+From 2e3af9491ddabcf48991dfca3d3be087d05f3c1f Mon Sep 17 00:00:00 2001
+From: ziyixiong-nv <219238287+ziyixiong-nv@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:22:39 +0000
+Subject: [PATCH] Support MXFP4 ReLU-squared experts with output normalization
+
+Keep the default gated layout. The optional non-gated variant uses
+one FC1 tile per FC2 K tile. It preserves FP32 accumulation before
+requantization and applies routing weights after normalization.
+Four-dimensional tensor maps read shuffled MXFP4 weights and scales.
+
+The 16-rank variant balances combine signals in each invocation.
+It uses spare shared-expert descriptors for partial activation tiles.
+
+Apply after the TensorRT-LLM DeepGEMM barrier timeout patch on
+b64107f2b9599ca76445b7f62eedf66bae1d095b.
+
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+Signed-off-by: ziyixiong-nv <219238287+ziyixiong-nv@users.noreply.github.com>
+---
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 254 ++++++++++++++----
+ .../include/deep_gemm/scheduler/mega_moe.cuh  |   6 +-
+ 2 files changed, 205 insertions(+), 55 deletions(-)
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 9abdfd8..1fdffa6 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -20,2 +20,10 @@ namespace deep_gemm {
+ 
++// The normalized ReLU-squared path takes these parameters in the optional
++// receive-statistics slot. Gamma is a local, row-major FP32 [experts, hidden] matrix.
++struct ExpertNormParams {
++    const float* gamma;
++    float epsilon;
++};
++static_assert(sizeof(ExpertNormParams) == 16 and alignof(ExpertNormParams) == 8);
++
+ template <
+@@ -41,4 +49,6 @@ template <
+     typename weight_dtype_t,
++    bool kRelu2 = false,
++    bool kTrtllmWeights = false,
+     bool kHasShared = (kNumSharedExperts > 0),
+-    uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
++    uint32_t L1_SHAPE_N = kIntermediateHidden * (kRelu2 ? 1 : 2),
+     uint32_t L1_SHAPE_K = kHidden,
+@@ -60,3 +70,3 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
+ sm100_fp8_fp4_mega_moe_impl(void* y,
+-                            int* cumulative_local_expert_recv_stats,
++                            cute::conditional_t<kRelu2, ExpertNormParams, int*> stats_or_norm,
+                             const uint32_t num_tokens,
+@@ -92,2 +102,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
++    DG_STATIC_ASSERT(not kRelu2 or (not kHasShared and BLOCK_N == 128 and kHidden % BLOCK_N == 0),
++                     "Expert RMS requires full 128-column tiles and no shared routes");
++
++    constexpr bool kCountReady = kRelu2 and kTrtllmWeights and kNumRanks == 16;
++
+     // Thread indices
+@@ -133,3 +148,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+-    using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
++    // An ungated projection feeds a whole K tile per producer. Gate/up consumes two.
++    constexpr uint32_t L1_OUT_BLOCK_N = kRelu2 ? BLOCK_N : BLOCK_N / 2;
++    using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N>;
++    DG_STATIC_ASSERT(not kRelu2 or (not kUseSiTU and not kHasShared and L1_SHAPE_N == L2_SHAPE_K),
++                     "ReLU squared needs a single, unshared FC1 projection");
+ 
+@@ -191,4 +210,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     // Shared memory sizes
+-    // NOTES: FP8 CD output for L1 (2 TMA stages, BLOCK_N/2 post-activation), BF16 output for L2 (no TMA, a single stage)
+-    constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
++    // Two full-width FP8 stages fit in the same union as one BF16 output stage.
+     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
+@@ -218,2 +236,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     };
++    static_assert(not kCountReady or sizeof(SharedStorage) == 226 * 1024);
+     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
+@@ -401,3 +420,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
+-            if (thread_idx < kNumRanks)
++            if (not kCountReady and thread_idx < kNumRanks)
+                 *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
+@@ -578,3 +597,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             // Load the weight first, so that its remote latency overlaps with the SF copy below
+-            const auto weight = *sym_buffer.map(
++            const auto weight = kRelu2 ? 1.0f : *sym_buffer.map(
+                 buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
+@@ -603,3 +622,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             if (cute::elect_one_sync()) {
+-                *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
++                if constexpr (not kRelu2)
++                    *buffer.l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
+ 
+@@ -659,4 +679,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 } else if (warp_idx == 1) {
+-                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
+-                        ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
++                    if constexpr (not kRelu2) {
++                        if (cute::elect_one_sync() and stats_or_norm != nullptr)
++                            ptx::red_add(stats_or_norm + i, static_cast<int>(num_recv_tokens));
++                    }
+                     __syncwarp();
+@@ -695,3 +717,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         while (scheduler.get_next_task(task_info)) {
+-            const auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
++            auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
+                                           task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts :
+@@ -699,2 +721,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                         /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts;
++            uint32_t load_rows = LOAD_BLOCK_M;
++            if constexpr (kCountReady) {
++                static_assert(BLOCK_M == 128 and not kHasShared);
++                // Each spare descriptor maps a shorter transfer for an expert tail.
++                const auto half = task_info.get_umma_aligned_valid_m() / 2;
++                const bool first = task_info.block_phase == sched::BlockPhase::Linear1;
++                load_rows = half <= 8 ? 8u : ((half + 15u) & ~15u);
++                if (half <= 16) {
++                    const auto* small = first ? &tensor_map_shared_l1_acts : &tensor_map_shared_l2_acts;
++                    const auto* medium = first ? &tensor_map_shared_l1_acts_sf : &tensor_map_shared_l2_acts_sf;
++                    tensor_map_a_ptr = half <= 8 ? small : medium;
++                } else if (half <= 48) {
++                    const auto* large = first ? &tensor_map_shared_l1_weights : &tensor_map_shared_l2_weights;
++                    const auto* larger = first ? &tensor_map_shared_l1_weights_sf : &tensor_map_shared_l2_weights_sf;
++                    tensor_map_a_ptr = half <= 32 ? large : larger;
++                }
++            }
+             const auto tensor_map_sfa_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts_sf :
+@@ -715,2 +754,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 while (ptx::ld_acq(ptr) != num_expected_tokens);
++                if constexpr (kCountReady)
++                    asm volatile("fence.proxy.async.global;" ::: "memory");
+             } else if (task_info.block_phase == sched::BlockPhase::SharedLinear2) {
+@@ -723,4 +764,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+-                if (task_info.block_phase == sched::BlockPhase::Linear2)
++                if (task_info.block_phase == sched::BlockPhase::Linear2) {
+                     l2_k_block_dependency.wait(k_block_idx);
++                    // L1 emits each scale with generic stores. The consumer uses TMA.
++                    if constexpr (kCountReady)
++                        asm volatile("fence.proxy.async.global;" ::: "memory");
++                }
+ 
+@@ -746,3 +791,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     if (is_leader_cta) {
+-                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(SharedStorage::smem_a[0]) * 2 + sizeof(SharedStorage::smem_sfa[0]) * 2);
++                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
++                            2 * (load_rows * BLOCK_K * sizeof(a_dtype_t) + sizeof(SharedStorage::smem_sfa[0])));
+                     } else {
+@@ -799,6 +845,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     } else {
+-                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
+-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+-                        tma::copy<BLOCK_N, 1, 0>(
+-                            tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
++                        if constexpr (kTrtllmWeights) {
++                            DG_STATIC_ASSERT(kRelu2 and BLOCK_N == 128 and BLOCK_K == 128 and not kIsWeightFP8,
++                                             "Expected MXFP4 128x128 weight tiles");
++                            // The tensor maps expose TRTLLM-Gen rows in logical output order.
++                            constexpr auto hint = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL);
++                            auto* mbar = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
++                            cute::SM100_TMA_2SM_LOAD_4D::copy(
++                                tensor_map_b_ptr, mbar, hint, shared_storage.smem_b[stage_idx],
++                                k_idx, 0, 0, n_idx / 32);
++                            cute::SM100_TMA_2SM_LOAD_4D::copy(
++                                tensor_map_sfb_ptr, mbar, hint, shared_storage.smem_sfb[stage_idx],
++                                0, 0, 0, (n_idx / 128) * shape_sfb_k + k_block_idx);
++                        } else {
++                            tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, weight_dtype_t>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
++                            tma::copy<BLOCK_N, 1, 0>(
++                                tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
++                        }
+                         if (is_leader_cta) {
+@@ -972,2 +1032,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         DG_STATIC_ASSERT(STORE_BLOCK_M % ATOM_M == 0, "Invalid store block M");
++
++        // Charge one signal from each rank before the local epilogue grid can complete.
++        // Both updates are system-scope atomics, so either peer may arrive first.
++        if constexpr (kCountReady) {
++            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks) {
++                auto* local = workspace.get_combine_ready_grid_idx_ptr(epilogue_thread_idx);
++                asm volatile("red.release.sys.global.add.u64 [%0], %1;" ::
++                             "l"(local), "l"(~uint64_t{0}) : "memory");
++            }
++        }
+         DG_STATIC_ASSERT(BLOCK_N == 128, "Invalid block N");
+@@ -1010,4 +1080,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+-                // Unified L1 epilogue: SwiGLU or SiTU using granularity 8 interleaved weights
+-                // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
++                // Each lane receives two tokens at four channel offsets separated by eight rows.
++                constexpr uint32_t values_per_lane = kRelu2 ? 4 : 2;
+                 float stored_cached_weight = 1.0f;
+@@ -1024,3 +1094,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     // Iterate all atoms in the store block
+-                    float2 activation_values[kNumAtomsPerStore][2];
++                    float2 activation_values[kNumAtomsPerStore][values_per_lane];
+                     float2 amax_values[kNumAtomsPerStore];
+@@ -1032,3 +1102,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
+-                        if (not task_info.is_shared() and (j * ATOM_M) % 32 == 0 and
++                        if (not kRelu2 and not task_info.is_shared() and (j * ATOM_M) % 32 == 0 and
+                             (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
+@@ -1060,3 +1130,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+-                        // Apply SwiGLU or SiTU gated activation
++                        // Ungated rows keep the FP32 accumulator through the square. Combine applies the routing weight.
+                         auto fp32_values = reinterpret_cast<float2*>(raw_values);
+@@ -1064,2 +1134,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         for (uint32_t k = 0; k < 2; ++ k) {
++                            if constexpr (kRelu2) {
++                                #pragma unroll
++                                for (uint32_t v = 2 * k; v < 2 * k + 2; ++ v) {
++                                    const auto x = fp32_values[v];
++                                    const float2 positive = {fmaxf(x.x, 0.f), fmaxf(x.y, 0.f)};
++                                    activation_values[i][v] = __fmul2_rn(positive, positive);
++                                }
++                                continue;
++                            }
+                             auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + 0]);
+@@ -1115,3 +1194,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         #pragma unroll
+-                        for (uint32_t k = 0; k < 2; ++ k) {
++                        for (uint32_t k = 0; k < values_per_lane; ++ k) {
+                             thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(activation_values[i][k].x));
+@@ -1127,3 +1206,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         // Reduce amax (warp-pair-level)
+-                        if (lane_idx < 4)
++                        if (not kRelu2 and lane_idx < 4)
+                             shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
+@@ -1141,7 +1220,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+-                        // Reduce amax (warp-pair-level)
+-                        const float2 wp_amax =
+-                            shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
+-                        amax_values[i].x = fmaxf(amax_values[i].x, wp_amax.x);
+-                        amax_values[i].y = fmaxf(amax_values[i].y, wp_amax.y);
++                        // A ReLU warp covers a full group of 32 channels. Gated warps cover 16 each.
++                        if constexpr (not kRelu2) {
++                            const float2 wp_amax =
++                                shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
++                            amax_values[i].x = fmaxf(amax_values[i].x, wp_amax.x);
++                            amax_values[i].y = fmaxf(amax_values[i].y, wp_amax.y);
++                        }
+ 
+@@ -1158,17 +1239,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+-                        // STSM
+-                        uint32_t row = lane_idx;
+-                        uint32_t col = warp_idx_in_wg;
+-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
+-                            + i * ATOM_M * L1_OUT_BLOCK_N
+-                            + row * L1_OUT_BLOCK_N
+-                            // Use 64B swizzle for the gated activation, so divided by 2
+-                            + (col ^ (row / 2)) * kNumBankGroupBytes;
+-                        ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
+-
+-                        // Store SF to `buffer.l2_sf_buffer` as UE8M0 (MN-major layout)
+-                        // Only one warp per pair writes (both hold the same SF after cross-warp reduce)
+-                        // Each lane < 4 holds SF for 2 rows (sf.x and sf.y)
+-                        if (warp_idx_in_wg % 2 == 0 and lane_idx < 4) {
+-                            const uint32_t k_idx = n_block_idx * 2 + warp_idx_in_wg / 2;
++                        // Consecutive groups of eight lanes name the 16-byte rows of each stmatrix tile.
++                        const uint32_t row = kRelu2 ? lane_idx % ATOM_M : lane_idx;
++                        const uint32_t col = kRelu2 ? 2 * warp_idx_in_wg + (lane_idx / 8) % 2 : warp_idx_in_wg;
++                        const uint32_t swizzled = col ^ (kRelu2 ? row : row / 2);
++                        auto* tile = shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx];
++                        auto* dst = tile + (i * ATOM_M + row) * L1_OUT_BLOCK_N + swizzled * kNumBankGroupBytes;
++                        if constexpr (kRelu2) {
++                            const auto a = __fmul2_rn(activation_values[i][2], sf_inv);
++                            const auto b = __fmul2_rn(activation_values[i][3], sf_inv);
++                            const auto second = __nv_fp8x4_e4m3(make_float4(a.x, a.y, b.x, b.y));
++                            ptx::SM100_U8x8_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, second, dst);
++                        } else {
++                            ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, dst);
++                        }
++
++                        // Each writing warp supplies one UE8M0 scale per token in this 32-column group.
++                        if ((kRelu2 or warp_idx_in_wg % 2 == 0) and lane_idx < 4) {
++                            const uint32_t k_idx = n_block_idx * (L1_OUT_BLOCK_N / kGranK)
++                                                   + (kRelu2 ? warp_idx_in_wg : warp_idx_in_wg / 2);
+                             const uint32_t k_uint_idx = k_idx / 4, byte_idx = k_idx % 4;
+@@ -1330,3 +1415,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                             (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
+-                        const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
++                        auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
++                        if constexpr (kRelu2) {
++                            // One half-warp owns 128 columns of one unweighted BF16 FC2 row.
++                            // Send the scaled payload but compute the norm before applying gamma.
++                            const auto col = n_idx + (lane_idx % 16) * 8;
++                            const auto gamma = reinterpret_cast<const float2*>(
++                                stats_or_norm.gamma + task_info.local_expert_idx * kHidden + col);
++                            auto pairs = reinterpret_cast<nv_bfloat162*>(&packed);
++                            float2 sum = {};
++                            #pragma unroll
++                            for (uint32_t z = 0; z < 4; ++ z) {
++                                ptx::accumulate_square(sum, pairs[z]);
++                                const auto y2 = __bfloat1622float2(pairs[z]);
++                                pairs[z] = __float22bfloat162_rn(__fmul2_rn(y2, gamma[z]));
++                            }
++
++                            // At a partial store boundary the other half-warp can be inactive.
++                            float partial = sum.x + sum.y;
++                            const uint32_t mask = 0xffffu << (lane_idx & 16u);
++                            #pragma unroll
++                            for (int delta = 8; delta > 0; delta >>= 1)
++                                partial += __shfl_xor_sync(mask, partial, delta, 16);
++                            if (lane_idx % 16 == 0) {
++                                // The symmetric allocation includes [topk, max tokens, hidden / 128]
++                                // FP32 partials immediately after the BF16 combine payload.
++                                auto sums = static_cast<float*>(buffer.combine_token_buffer.get_end_ptr());
++                                const auto row = static_cast<uint64_t>(dst_topk_idx) * kNumMaxTokensPerRank + dst_token_idx;
++                                *sym_buffer.map(sums + row * (kHidden / BLOCK_N) + n_block_idx, dst_rank_idx) = partial;
++                            }
++                        }
+ 
+@@ -1395,3 +1509,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         uint64_t peer_grid_idx = 0;
+-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++        if (not kCountReady and sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+             peer_grid_idx = *workspace.get_peer_grid_idx_ptr(epilogue_thread_idx);
+@@ -1405,4 +1519,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
+-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+-            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
++        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks) {
++            auto* remote = sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx);
++            if constexpr (kCountReady) {
++                asm volatile("red.release.sys.global.add.u64 [%0], %1;" ::
++                             "l"(remote), "l"(uint64_t{1}) : "memory");
++            } else {
++                ptx::st_rel_sys(remote, peer_grid_idx);
++            }
++        }
+ 
+@@ -1412,3 +1533,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
+-        const auto grid_idx = ptx::get_grid_idx() + 1;
++        const auto grid_idx = kCountReady ? uint64_t{0} : ptx::get_grid_idx() + 1;
+         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
+@@ -1432,2 +1553,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
++            if constexpr (kCountReady)
++                asm volatile("fence.proxy.async.global;" ::: "memory");
+             const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
+@@ -1436,2 +1559,3 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             uint32_t mask = total_mask;
++            uint32_t loaded_slot = 0;
+             const auto move_mask_and_load = [&](const uint32_t& i) {
+@@ -1441,2 +1565,4 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     mask ^= 1 << slot_idx;
++                    if constexpr (kRelu2)
++                        loaded_slot = slot_idx;
+ 
+@@ -1464,5 +1590,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             while (do_reduce) {
+-                // Prefetch next top-k into the buffer while current is being accumulated
++                // Save the active slot before prefetch advances the mask past skipped routes.
++                const auto slot = loaded_slot;
+                 do_reduce = move_mask_and_load(load_stage_idx ^ 1);
+ 
++                float scale = 1.0f;
++                if constexpr (kRelu2) {
++                    // Both output chunks use the same full-row RMS. The peer-ready acquire
++                    // covers the sums and the BF16 data from the corresponding expert.
++                    const auto sums = static_cast<const float*>(buffer.combine_token_buffer.get_end_ptr());
++                    const auto row = static_cast<uint64_t>(slot) * kNumMaxTokensPerRank + token_idx;
++                    float ss = 0.0f;
++                    #pragma unroll
++                    for (uint32_t col = lane_idx; col < kHidden / BLOCK_N; col += 32)
++                        ss += sums[row * (kHidden / BLOCK_N) + col];
++                    ss = math::warp_reduce_sum(ss);
++                    const auto weights = buffer.input_topk_weights_buffer.get_base_ptr<float>();
++                    scale = weights[token_idx * kNumTopk + slot] * rsqrtf(ss / kHidden + stats_or_norm.epsilon);
++                }
++
+                 // Accumulate
+@@ -1474,4 +1616,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     #pragma unroll
+-                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
+-                        ptx::accumulate(reduced[j * kNumElemsPerUint4 + l], bf16_values[l]);
++                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
++                        auto& acc = reduced[j * kNumElemsPerUint4 + l];
++                        if constexpr (kRelu2) {
++                            const auto value = __bfloat1622float2(bf16_values[l]);
++                            acc.x = fmaf(value.x, scale, acc.x);
++                            acc.y = fmaf(value.y, scale, acc.y);
++                        } else {
++                            ptx::accumulate(acc, bf16_values[l]);
++                        }
++                    }
+                 }
+diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+index ccc17e7..265ae57 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+@@ -141,9 +141,9 @@ DG_STATIC_ASSERT(sizeof(sched::TaskInfo<true>) == sizeof(sched::TaskInfo<false>)
+ // NOTES: the mask parity per ring generation relies on the ring capacity, see `get_num_max_live_pool_blocks`
+-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
++template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_N = BLOCK_N / 2>
+ struct L2KBlockDependency {
+     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+-    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
++    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / L1_OUT_N;
+     static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
+     DG_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
+-    DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
++    DG_STATIC_ASSERT(BLOCK_K % L1_OUT_N == 0, "Invalid L1/L2 shape relationship");
+ 

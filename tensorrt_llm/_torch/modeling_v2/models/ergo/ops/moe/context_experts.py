@@ -1,0 +1,283 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Model-owned symmetric storage for native routed expert exchanges."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import nn
+from typing_extensions import Self
+
+from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.mapping import Mapping
+
+from ...comm_timeout import CommTimeout
+
+if TYPE_CHECKING:
+    from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
+
+    from ...core import LayerWeights
+
+
+class _Workspace:
+    """The executor finds this resource as the plan module's comm attribute."""
+
+    def __init__(self, handle: McastGPUBuffer, group_comm: Any, local: torch.Tensor) -> None:
+        self.handle = handle
+        self._group_comm = group_comm
+        self.local = local
+        self._reset()
+
+    def _reset(self) -> None:
+        # A restore worker can run outside the mode that created the workspace.
+        with torch.inference_mode():
+            self.local.zero_()
+        torch.cuda.current_stream(self.local.device).synchronize()
+
+    def checkpoint_resource_key(self) -> int:
+        return id(self.handle)
+
+    def checkpoint_prepare(self) -> None:
+        self.handle.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        # Fabric restore preserves virtual addresses but loses the protocol words.
+        if not self.handle.checkpoint_restore(self._group_comm.py2f()):
+            return
+        ready = False
+        try:
+            self._reset()
+            ready = True
+        finally:
+            self.handle.checkpoint_restore_complete(ready)
+
+
+class ContextExperts(nn.Module):
+    """One allocation per device shared by all routed layers and both step targets."""
+
+    num_sms = 152
+    ep_size = 8
+    max_num_tokens_per_rank = 8192
+    fallback_rows = 4096
+    _alignment = 128
+    _timeout_name = "ErgoContextExperts"
+    _mapping_floor = 0
+
+    @classmethod
+    def _valid_layout(cls, layout: list[int]) -> bool:
+        if len(layout) != 5:
+            return False
+        size, data, scales, ids, weights = layout
+        rows = cls.max_num_tokens_per_rank
+        return (
+            data > 0
+            and data % 128 == 0
+            and scales - data == rows * 8192
+            and ids - scales == rows * 256
+            and weights - ids == rows * 8 * 8
+            and weights + rows * 8 * 4 <= size
+        )
+
+    @classmethod
+    def _workspace_bytes(cls, size: int) -> int:
+        return size
+
+    @classmethod
+    def eligible(
+        cls,
+        mapping: Mapping,
+        device: torch.device,
+        layers: list[LayerWeights],
+        eps: float,
+        layout: list[int],
+    ) -> bool:
+        """Check the rank, expert matrices and free memory before the collective allocation."""
+        ranks = cls.ep_size
+        if (
+            not cls._valid_layout(layout)
+            or (mapping.world_size, mapping.tp_size, mapping.moe_ep_size, mapping.moe_tp_size)
+            != (ranks, ranks, ranks, 1)
+            or mapping.gpus_per_node != 4
+            or mapping.moe_ep_rank != mapping.tp_rank
+            or mapping.rank != mapping.tp_rank
+            or device.type != "cuda"
+            or device.index != torch.cuda.current_device()
+            or not 0 < eps < float("inf")
+        ):
+            return False
+        local = 256 // ranks
+        shapes = (
+            (local, 4096, 4096),
+            (local, 4096, 256),
+            (local, 8192, 2048),
+            (local, 8192, 128),
+            (local, 8192),
+        )
+        for layer in layers:
+            if layer.router is None:
+                continue
+            if layer.owner is None:
+                return False
+            for i, (tensor, shape) in enumerate(zip(layer.owner, shapes, strict=True)):
+                if (
+                    tensor.device != device
+                    or tensor.shape != shape
+                    or tensor.dtype != (torch.float32 if i == 4 else torch.uint8)
+                    or not tensor.is_contiguous()
+                    or tensor.data_ptr() % 128
+                ):
+                    return False
+        # Keep one full BF16 fallback tile in addition to the multicast allocation.
+        scratch = cls.fallback_rows * ranks * 8 * 8192 * 2
+        return (
+            torch.cuda.mem_get_info(device)[0]
+            >= max(cls._workspace_bytes(layout[0]), cls._mapping_floor) + scratch
+        )
+
+    @classmethod
+    def prepare(
+        cls,
+        mapping: Mapping,
+        probe: Callable[[], tuple[list[int], Callable] | None],
+    ) -> Self | None:
+        """Agree on native support and capacity before entering the collective allocation."""
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+        from tensorrt_llm._torch.distributed.ops import _make_mnnvl_mcast_buffer
+
+        comm = MnnvlMemory.get_comm(mapping)
+        vote = None
+        try:
+            candidate = None
+            if (
+                not mpi_disabled()
+                and comm.Get_size() == cls.ep_size
+                and comm.Get_rank() == mapping.tp_rank
+                and mapping.local_rank == torch.cuda.current_device()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                candidate = probe()
+            vote = [] if candidate is None else candidate[0]
+        finally:
+            layouts = comm.allgather(vote)
+        if None in layouts:
+            raise RuntimeError("A peer failed to probe the native expert exchange")
+        if not vote or any(layout != vote for layout in layouts):
+            return None
+        assert candidate is not None
+        layout, launch = candidate
+        # The native allocation converges errors at each fabric handle exchange. Publish the
+        # plan only after every device has also cleared its counters on the setup stream.
+        ready = False
+        try:
+            size = cls._workspace_bytes(layout[0])
+            handle = _make_mnnvl_mcast_buffer(comm, size, mapping, True)
+            plan = cls(handle, comm, mapping.tp_rank, layout, launch)
+            ready = True
+        finally:
+            complete = all(comm.allgather(ready))
+        if not complete:
+            raise RuntimeError("A peer failed to initialize the native expert exchange")
+        return plan
+
+    def __init__(
+        self,
+        handle: McastGPUBuffer,
+        group_comm: Any,
+        rank: int,
+        layout: list[int],
+        launch: Callable,
+    ) -> None:
+        super().__init__()
+        if not self._valid_layout(layout):
+            raise RuntimeError("Invalid native expert input offsets")
+        size, x, sf, ids, weights = layout
+        size = self._workspace_bytes(size)
+        rows = self.max_num_tokens_per_rank
+        self.ep_rank = rank
+        self.launch = launch
+        self.peer_buffers = [
+            handle.get_uc_buffer(i, (size,), torch.uint8, 0) for i in range(self.ep_size)
+        ]
+        addresses = sorted(b.data_ptr() for b in self.peer_buffers)
+        if any(p % self._alignment for p in addresses) or any(
+            b - a < size for a, b in zip(addresses, addresses[1:])
+        ):
+            raise RuntimeError("Native expert workspace needs disjoint aligned peer mappings")
+        local = self.peer_buffers[rank]
+        self.comm = _Workspace(handle, group_comm, local)
+        self.data = local[x:sf].view(torch.float8_e4m3fn).view(rows, 8192)
+        self.scales = local[sf:ids].view(rows * 256)
+        self.ids = local[ids:weights].view(torch.int64).view(rows, 8)
+        self.weights = local[weights : weights + rows * 8 * 4].view(torch.float32).view(rows, 8)
+        self.timeout = CommTimeout(self._timeout_name, 60)
+        self.timeout.register()
+
+    def inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the local token and scale destinations for the residual op."""
+        if not self.comm.handle.is_mapped():
+            raise RuntimeError("Native expert workspace is detached")
+        return self.data[:rows], self.scales[: rows * 256]
+
+
+class DecodeExperts(ContextExperts):
+    """Share the DEP16 expert workspace and two independent paired BF16 channels."""
+
+    ep_size = 16
+    max_num_tokens_per_rank = 256
+    verify_rows = (126, 144)
+    fallback_rows = verify_rows[-1]
+    _alignment = 256
+    _timeout_name = "ErgoDecodeExperts"
+    # Reserve the rounded fabric mapping and the device pointer tables.
+    _mapping_floor = 514 << 20
+    shared_slot_bytes = fallback_rows * 8192 * 2
+    # Two slots, a control region and local producer counters per channel.
+    _channel_bytes = 2 * shared_slot_bytes + 2 * _alignment
+
+    @classmethod
+    def _workspace_bytes(cls, size: int) -> int:
+        start = (size + cls._alignment - 1) // cls._alignment * cls._alignment
+        return start + 2 * cls._channel_bytes
+
+    def inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if rows not in self.verify_rows:
+            raise ValueError("Unsupported DEP16 verification row count")
+        return super().inputs(rows)
+
+    def shared_channel(self, index: int) -> tuple[int, int, torch.Tensor]:
+        """Return local and peer channel addresses and two local int32 counters."""
+        if index not in (0, 1):
+            raise ValueError("Expected an input or output channel")
+        if not self.comm.handle.is_mapped():
+            raise RuntimeError("Native expert workspace is detached")
+        local = self.comm.local
+        start = local.numel() - (2 - index) * self._channel_bytes
+        state = start + self._channel_bytes - self._alignment
+        return (
+            local.data_ptr() + start,
+            self.peer_buffers[self.ep_rank ^ 1].data_ptr() + start,
+            local[state : state + 8].view(torch.int32),
+        )
+
+    def owns_inputs(
+        self, data: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
+    ) -> bool:
+        """The kernel reads these four operands from the local workspace."""
+        if data.ndim != 2:
+            return False
+        rows = data.shape[0]
+        return rows in self.verify_rows and all(
+            value.data_ptr() == slot.data_ptr()
+            and value.shape == slot.shape
+            and value.dtype == slot.dtype
+            and value.device == slot.device
+            and value.is_contiguous()
+            for value, slot in zip(
+                (data, scales, ids, weights),
+                (*self.inputs(rows), self.ids[:rows], self.weights[:rows]),
+                strict=True,
+            )
+        )
