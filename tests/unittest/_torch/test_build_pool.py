@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import build_pool_targets as targets
 import pytest
-from test_common.fd_utils import open_fd_inodes
+from utils.fd_utils import open_fd_inodes
 
 from tensorrt_llm import _jit_share
 from tensorrt_llm._torch import build_pool

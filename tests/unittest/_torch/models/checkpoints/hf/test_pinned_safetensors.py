@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
-from test_common.fd_utils import open_fd_inodes
+from utils.fd_utils import open_fd_inodes
 
 from tensorrt_llm._torch.models.checkpoints.hf import pinned_safetensors
 from tensorrt_llm._torch.models.checkpoints.hf.pinned_safetensors import PinnedSafetensorsFile
