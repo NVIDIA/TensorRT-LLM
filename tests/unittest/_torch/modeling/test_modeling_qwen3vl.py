@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import Any, List, Optional
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -23,10 +23,10 @@ from _torch.modeling.test_modeling_multimodal import (
     tiny_text_config,
 )
 from PIL import Image
-from transformers import PretrainedConfig, Qwen3VLConfig
+from transformers import PretrainedConfig, PreTrainedTokenizerFast, Qwen2Tokenizer, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
-from utils.llm_data import llm_models_root
+from utils.llm_data import get_checkpoint, llm_models_root
 
 from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.model_config import (
@@ -68,6 +68,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
@@ -129,7 +130,7 @@ QWEN3_VL_8B_CONFIG = {
     "vision_end_token_id": 151653,
     "vision_start_token_id": 151652,
     "_attn_implementation": "flash_attention_2",
-    "_name_or_path": str(os.path.join(llm_models_root(), "Qwen3", "Qwen3-VL-8B-Instruct")),
+    "_name_or_path": str((llm_models_root() or Path()) / "Qwen3" / "Qwen3-VL-8B-Instruct"),
 }
 
 
@@ -1587,26 +1588,33 @@ def _make_qwen_vl_embedding_processor(model: str, prompt_ids: List[int]):
     return processor, width
 
 
-def _make_qwen_media_processor(model):
+def _make_qwen_media_processor(
+    model: str, tokenizer: PreTrainedTokenizerFast | None = None
+) -> modeling_qwen2vl.Qwen2VLInputProcessorBase:
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import (
-        PreTrainedTokenizerFast,
         Qwen2_5_VLProcessor,
         Qwen2VLImageProcessor,
+        Qwen2VLProcessor,
         Qwen3VLProcessor,
         Qwen3VLVideoProcessor,
     )
     from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
-    image_token, video_token = "<|image_pad|>", "<|video_pad|>"
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
-        unk_token="[UNK]",
-        pad_token="[UNK]",
-        additional_special_tokens=[image_token, video_token, "<|vision_start|>", "<|vision_end|>"],
-    )
-    cls = Qwen3VLProcessor if model == "qwen3" else Qwen2_5_VLProcessor
+    if tokenizer is None:
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+            pad_token="[UNK]",
+            additional_special_tokens=[
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+            ],
+        )
+    cls = {"qwen2": Qwen2VLProcessor, "qwen3": Qwen3VLProcessor}.get(model, Qwen2_5_VLProcessor)
     video_cls = Qwen3VLVideoProcessor if model == "qwen3" else Qwen2VLVideoProcessor
     hf = cls(
         image_processor=Qwen2VLImageProcessor(patch_size=16),
@@ -1620,6 +1628,437 @@ def _make_qwen_media_processor(model):
     processor.config.vision_start_token_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
     processor.config.vision_end_token_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
     return processor
+
+
+def _qwen_media_tokenizer(**kwargs: Any) -> Qwen2Tokenizer:
+    from tokenizers import processors
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    tokenizer = Qwen2Tokenizer(
+        vocab={char: i for i, char in enumerate(sorted(ByteLevel.alphabet()))},
+        merges=[],
+        additional_special_tokens=[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ],
+        **kwargs,
+    )
+    tokenizer.backend_tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
+    return tokenizer
+
+
+@pytest.mark.cpu_only
+def test_media_cache_preserves_streaming_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm._torch.models.modeling_minimaxm3_vl import (
+        MINIMAX_M3_VL_VISION_END_TOKEN,
+        MINIMAX_M3_VL_VISION_START_TOKEN,
+        get_minimax_m3_vl_input_processor_cls,
+    )
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
+        NemotronHMultimodalInputProcessor,
+    )
+    from tensorrt_llm._torch.models.modeling_step3p7vl import Step3p7VLInputProcessor
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    raw = _qwen_media_tokenizer()
+    raw.add_tokens([MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN])
+    original = TransformersTokenizer(raw)
+    ids = raw.encode("hello" * 40, add_special_tokens=False)
+    assert len(ids) == 200
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=SimpleNamespace(dtype=torch.float32, vocab_size=len(raw)),
+        vision_config=SimpleNamespace(spatial_merge_size=2, patch_size=16),
+        image_token_index=1,
+        video_token_index=2,
+        force_image_size=64,
+        patch_size=16,
+        downsample_ratio=0.5,
+        img_context_token_id=1,
+        img_context_token="<image>",
+        video_context_token="<video>",
+        norm_mean=(0.0,) * 3,
+        norm_std=(1.0,) * 3,
+    )
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
+    for cls in (
+        Qwen3VLInputProcessorBase,
+        Glm5NextInputProcessor,
+        Cosmos3EdgeInputProcessor,
+        Gemma4InputProcessor,
+        Exaone4_5InputProcessor,
+        NemotronHMultimodalInputProcessor,
+        get_minimax_m3_vl_input_processor_cls(),
+        Step3p7VLInputProcessor,
+    ):
+        # Each family tests admission separately. Exercise successful installation without weights.
+        adapter = cls.media_tokenizer
+        assert adapter is not None
+
+        def install(owner: SimpleNamespace) -> None:
+            owner.tokenizer = adapter(owner.tokenizer)
+
+        hf = SimpleNamespace(tokenizer=raw, image_processor=object())
+        with (
+            patch("transformers.AutoProcessor.from_pretrained", return_value=hf),
+            patch("transformers.AutoImageProcessor.from_pretrained", return_value=hf),
+            patch(
+                "tensorrt_llm._torch.models.modeling_step3p7vl.get_class_from_dynamic_module",
+                return_value=SimpleNamespace,
+            ),
+            patch.object(adapter, "install", side_effect=install) as installed,
+        ):
+            for enabled in (False, True):
+                proc = cls("unused", config, original, enable_tokenization_cache=enabled)
+                assert proc.processor is not None  # Load lazy processors.
+                assert installed.call_count == int(enabled), cls
+                assert proc.tokenizer is original, cls
+                assert isinstance(proc.tokenizer.tokenizer, PreTrainedTokenizerFast), cls
+                text, _ = proc.tokenizer.decode_incrementally(ids, stream_interval=1)
+                assert text == raw.decode(ids), cls
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3", "qwen4"])
+def test_qwen_media_prefix_cache(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    # Transformers merges the checkpoint's padding side into the processor's text options.
+    options = {"padding_side": "left"} if model == "qwen2" else {}
+    tokenizer = _qwen_media_tokenizer(**options)
+    base = _make_qwen_media_processor("qwen3" if model == "qwen4" else model, tokenizer)
+    cls = Qwen4ExpInputProcessor if model == "qwen4" else type(base)
+    outer = copy.deepcopy(tokenizer)
+    outer.add_tokens(["caller_only"])
+
+    def make(enabled: bool) -> modeling_qwen2vl.Qwen2VLInputProcessorBase:
+        hf = copy.deepcopy(base.processor)
+        with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=hf):
+            return cls("unused", base.config, outer, enable_tokenization_cache=enabled)
+
+    off, on = make(False), make(True)
+    original = getattr(off.processor, "tokenizer")
+    adapter = getattr(on.processor, "tokenizer")
+    assert type(original) is type(outer)
+    assert repr(adapter) == repr(original)
+    assert off.get_prefix_token_cache() is None
+    cache = adapter._cache
+    text_cache = on.get_prefix_token_cache()
+    assert text_cache is not None and cache is not text_cache[0]
+    media = {"image": [Image.new("RGB", (64, 64))]}
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    system = "caller_only " * 24
+    history = "<|im_start|>user\nOld<|im_start|>assistant\nOK<|im_start|>user\nPicture 1: "
+    prompt = system + history + frame + " tail"
+
+    def check(text: str, **options: Any) -> list[int]:
+        expected = off._preprocess(text, media, options)
+        actual = on._preprocess(text, media, options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    plain = {"prompt": prompt}
+    assert on(plain, SamplingParams()) == off(plain, SamplingParams())
+    check(frame)
+    assert cache.requests == 0
+    ids = check(prompt)
+    assert outer.convert_tokens_to_ids("caller_only") not in ids
+    check(prompt.replace("Old", "Edited"))
+    pads = ids.count(off.config.image_token_id)
+    assert pads > 1
+    assert check(prompt.replace("<|image_pad|>", "<|placeholder|>" * pads)) == ids
+    assert (cache.hits, cache.misses) == (2, 1)
+    assert check(prompt, truncation=True, max_length=len(ids) - 2) == ids[:-2]
+    assert cache.requests == 3
+    for processor in (off, on):
+        with pytest.raises(IndexError):
+            processor._preprocess(prompt + "<|image_pad|>", media, {})
+    request = {"prompt_token_ids": outer.encode(prompt), "multi_modal_data": media}
+    expected = off(request, SamplingParams())
+    actual = on(request, SamplingParams())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual[0] == ids and cache.hits == 3
+    # Editing the first segment leaves the others intact.
+    check(prompt[:36] + "edit" + prompt[40:])
+    check(prompt)
+    assert (cache.hits, cache.misses) == (5, 1)
+    # NFC can compose a letter across more than a token overlap of combining marks.
+    tail = prompt + "A" + "\u0334" * 200
+    check(tail)
+    check(tail + "\u0301")
+    check(system + history + history + frame)
+    assert cache.hits == 8
+
+
+def _install_qwen_media_tokenizer(
+    processor: modeling_qwen2vl.Qwen2VLInputProcessorBase,
+) -> MediaTokenizer:
+    assert processor.media_tokenizer is not None
+    assert processor.media_tokenizer.install(processor.processor) is None
+    return getattr(processor.processor, "tokenizer")
+
+
+@pytest.mark.cpu_only
+def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import AutoTokenizer
+
+    path = get_checkpoint("Qwen3/Qwen3-VL-8B-Instruct")
+    # Exercise the left padding option that Qwen2-VL passes to the tokenizer.
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, padding_side="left")
+    assert isinstance(tokenizer, PreTrainedTokenizerFast)
+    assert tokenizer.init_kwargs["padding_side"] == "left"
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    processor = _make_qwen_media_processor("qwen2", tokenizer)
+    media = {"image": [Image.new("RGB", (64, 64))]}
+    first = "<|im_start|>user\nDescribe <|vision_start|><|image_pad|><|vision_end|>"
+    turns = [first, first + "<|im_end|><|im_start|>assistant\nAn image."]
+    expected = [processor._preprocess(text, media, {}) for text in turns]
+    adapter = _install_qwen_media_tokenizer(processor)
+    assert isinstance(adapter, MediaTokenizer)
+    for text, plain in zip(turns, expected, strict=True):
+        actual = processor._preprocess(text, media, {})
+        torch.testing.assert_close(dict(actual), dict(plain), rtol=0, atol=0)
+    assert (adapter._cache.hits, adapter._cache.misses) == (1, 1)
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    adapter = _install_qwen_media_tokenizer(on)
+    cache = adapter._cache
+    image = Image.new("RGB", (64, 64))
+    large = Image.new("RGB", (128, 64))
+    user = "<|im_start|>user\n"
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    shared = "system " * 12 + user
+    first = shared + "A" + frame + "<|im_start|>assistant\n"
+    two = first + "한글 e\u0301" + user + frame
+    three = two + user + frame
+
+    def check(text: str, *images: Image.Image) -> list[int]:
+        media = {"image": list(images)}
+        expected = off._preprocess(text, media, {})
+        actual = on._preprocess(text, media, {})
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    check(first, image)
+    pads = check(two, image, image).count(off.config.image_token_id) // 2
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        ids = check(three, image, image, image)
+        # Repeated images reuse the expanded pads, even at a new position.
+        encode.assert_not_called()
+        encode.reset_mock()
+        check(shared + "B" + frame, image)
+        assert encode.call_args.args[0] == ["user\nB<|vision_start|>"]
+        encode.reset_mock()
+        resized = check(three, image, large, image)
+        assert len(encode.call_args.args[0]) == 1
+        check(three.replace("한글", "edited"), image, large, image)
+    assert resized.count(off.config.image_token_id) > 3 * pads
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        check(three.replace(user + frame, user + "removed", 1), image, image)
+        # Reuse the later message and image after the deletion.
+        assert encode.call_args.args[0] == ["user\nremoved<|im_start|>"]
+    check(three, image, image, image)
+    check(three.replace("한글", "edited"), image, image, image)
+    literal = three.replace(
+        user + frame, user + frame.replace("<|image_pad|>", "<|placeholder|>" * pads), 1
+    )
+    assert check(literal, image, image, image) == ids
+    early = frame + "reply " * 12 + user + frame
+    check(early, image, image)
+    hits = cache.hits
+    check(early, image, large)
+    assert cache.hits == hits + 1 and not cache.disabled
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    hf = processor.processor
+    tokenizer = getattr(hf, "tokenizer")
+    custom = MagicMock(spec=type(hf), tokenizer=tokenizer)
+    assert processor.media_tokenizer is not None
+    processor.media_tokenizer.install(custom)
+    assert custom.tokenizer is tokenizer
+
+    adapter = _install_qwen_media_tokenizer(processor)
+    reference = copy.deepcopy(tokenizer)
+    parts = ["system " * 4 + "<|im_start|>", "user<|vision_start|>", "<|image_pad|><|vision_end|>"]
+    parts.append("tail")
+    prompt = ["".join(parts)]
+    result = adapter(prompt, padding=True, padding_side="right")
+    expected = reference(prompt, padding=True, padding_side="right")
+    assert type(result) is type(expected) and result == expected
+    assert "0/4 segments reused" in adapter._cache.summary()
+    for side in ("center", UserString("left")):
+        with pytest.raises((TypeError, ValueError)) as error:
+            reference(prompt, padding=True, padding_side=side)
+        with pytest.raises(type(error.value)) as actual:
+            adapter(prompt, padding=True, padding_side=side)
+        assert str(actual.value) == str(error.value)
+    # HF skips direction validation when the backend already pads on the left.
+    for side in ("left", UserString("left")):
+        expected = reference(prompt, padding=True, padding_side=side)
+        assert adapter(prompt, padding=True, padding_side=side) == expected
+    # A later uncached call changes the direction back to the right.
+    for call in (reference, adapter):
+        call(["short"], padding=True, padding_side="right")
+        with pytest.raises(TypeError):
+            call(prompt, padding=True, padding_side=UserString("left"))
+    assert adapter._cache.requests == 2
+    with patch.object(adapter, "_tokenizer") as original:
+        for args in (
+            (prompt, prompt),
+            (tuple(prompt),),
+            (prompt * 2,),
+            ([1],),
+            (["user<|vision_start|>"],),
+            (["system " * 4 + "<|im_start|>"],),
+        ):
+            assert adapter(*args, padding=True) is original.return_value
+            original.assert_called_with(*args, padding=True)
+        for options in (
+            {"padding": False},
+            {"padding": True, "padding_side": "center"},
+            {"padding": True, "padding_side": UserString("left")},
+            {"padding": True, "return_token_type_ids": True},
+            {"padding": True, "return_tensors": "pt"},
+            {"padding": True, "truncation": True},
+        ):
+            assert adapter(prompt, **options) is original.return_value
+            original.assert_called_with(prompt, **options)
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_decline_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "48")
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    prompt = ["system " * 8 + frame]
+    with patch.object(modeling_qwen2vl.logger, "warning") as warn:
+        for count in (1, 2):
+            processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+            adapter = _install_qwen_media_tokenizer(processor)
+            adapter(["system " * 8 + "<|im_start|>"], padding=False)
+            adapter([frame], padding=True)
+            adapter([frame + " Describe this image."], padding=True)
+            adapter([frame + "<|im_start|>assistant"], padding=True)
+            assert adapter._cache.requests == 0
+            adapter(prompt, padding=True)
+            assert warn.call_count == count - 1
+            for _ in range(2):
+                adapter(prompt, padding=False)
+            assert warn.call_count == count
+            assert "Media token cache declined" in warn.call_args.args[0]
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_fast_backend() -> None:
+    from transformers import BatchEncoding
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args: Any, **kwargs: Any) -> BatchEncoding:
+            return super().__call__(*args, return_length=True, **kwargs)
+
+    outer = _qwen_media_tokenizer()
+
+    def make(cls: type, enabled: bool) -> object:
+        tokenizer = cls(tokenizer_object=outer.backend_tokenizer, pad_token=outer.pad_token)
+        base = _make_qwen_media_processor("qwen3", tokenizer)
+        with patch.object(
+            modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
+        ):
+            processor = type(base)("unused", base.config, outer, enable_tokenization_cache=enabled)
+            return getattr(processor.processor, "tokenizer")
+
+    logger = modeling_qwen2vl.logger
+    with patch.object(logger, "_appeared_keys", set()), patch.object(logger, "log") as log:
+
+        def warnings() -> list[str]:
+            return [
+                call.args[1]
+                for call in log.call_args_list
+                if call.args[0] == logger.WARNING and "media tokenization" in call.args[1]
+            ]
+
+        assert isinstance(make(PreTrainedTokenizerFast, True), MediaTokenizer)
+        assert type(make(CustomTokenizer, False)) is CustomTokenizer
+        with patch.object(Qwen3VLInputProcessorBase, "media_tokenizer", None):
+            assert type(make(PreTrainedTokenizerFast, True)) is PreTrainedTokenizerFast
+        assert not warnings()
+        for _ in range(2):
+            assert type(make(CustomTokenizer, True)) is CustomTokenizer
+        assert len(warnings()) == 1
+        assert "unsupported processor or tokenizer class" in warnings()[0]
+
+
+@pytest.mark.cpu_only
+def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
+        Cosmos3EdgeImageProcessor,
+        Cosmos3EdgeProcessor,
+        Cosmos3EdgeVideoProcessor,
+    )
+
+    class CustomProcessor(Cosmos3EdgeProcessor):
+        pass
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    source = _qwen_media_tokenizer()
+
+    def make(processor_cls: type, tokenizer_cls: type) -> Cosmos3EdgeProcessor:
+        tokenizer = tokenizer_cls(
+            tokenizer_object=source.backend_tokenizer, pad_token=source.pad_token
+        )
+        return processor_cls(
+            image_processor=Cosmos3EdgeImageProcessor(patch_size=16),
+            video_processor=Cosmos3EdgeVideoProcessor(),
+            tokenizer=tokenizer,
+        )
+
+    adapter = Cosmos3EdgeInputProcessor.media_tokenizer
+    assert adapter is not None
+    processor = make(Cosmos3EdgeProcessor, PreTrainedTokenizerFast)
+    prompt = "history " * 4 + "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+    image = Image.new("RGB", (64, 64))
+    options = dict(images=[image], padding=True, do_resize=False, return_tensors="pt")
+    expected = processor(text=[prompt], **options)
+    config = _make_qwen_media_processor("qwen3").config
+    original = getattr(processor, "tokenizer")
+    with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=processor):
+        off = Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=False)
+        assert getattr(off.processor, "tokenizer") is original
+        Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=True)
+    for _ in range(2):
+        actual = processor(text=[prompt], **options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+    installed = getattr(processor, "tokenizer")
+    assert isinstance(installed, MediaTokenizer) and installed._cache.hits == 1
+    for custom in (
+        make(CustomProcessor, PreTrainedTokenizerFast),
+        make(Cosmos3EdgeProcessor, CustomTokenizer),
+    ):
+        original = getattr(custom, "tokenizer")
+        adapter.install(custom)
+        assert getattr(custom, "tokenizer") is original
 
 
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):

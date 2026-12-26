@@ -2200,6 +2200,99 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertIsNone(metadata.encoder_token_lengths)
 
 
+@pytest.mark.cpu_only
+def test_gemma4_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    from tokenizers import normalizers, pre_tokenizers, processors
+    from transformers import BatchEncoding, Gemma4Processor, GemmaTokenizer
+
+    markers = [
+        "<|turn>",
+        "<|tool_call>",
+        "<|tool_response>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+    ]
+    tokenizer = GemmaTokenizer(additional_special_tokens=markers)
+    hf = Gemma4Processor.__new__(Gemma4Processor)
+    monkeypatch.setattr(hf, "tokenizer", tokenizer, raising=False)
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    assert Gemma4InputProcessor.supports_tokenization_cache
+    with mock.patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
+        plain = Gemma4InputProcessor(
+            "unused", Gemma4Config(), tokenizer, enable_tokenization_cache=False
+        )
+        assert plain.processor.tokenizer is tokenizer
+        proc = Gemma4InputProcessor(
+            "unused", Gemma4Config(), tokenizer, enable_tokenization_cache=True
+        )
+    assert Gemma4UnifiedInputProcessor.media_tokenizer is None
+    assert not Gemma4UnifiedInputProcessor.supports_tokenization_cache
+
+    cached = proc.processor.tokenizer
+    for image, side in (("<|image>foo<image|>", "left"), ("omitted", "right")):
+        options = dict(padding=True, padding_side=side)
+        prompt = [f"<bos><|turn>user\n{image}  hello<|turn>model\n<|audio>bar<audio|>"]
+        result = cached(text=prompt, **options)
+        assert isinstance(result, BatchEncoding)
+        assert result == tokenizer(prompt, **options)
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    cached(
+        text=["<|turn><|tool_call><|tool_response><|image><image|><|audio><audio|>tail"],
+        padding=True,
+    )
+    assert set(markers) <= cached._cache._segments.keys()
+    with mock.patch.object(cached, "_tokenizer") as original:
+        assert cached(text=["short"], **options) is original.return_value
+        assert cached(prompt, text=prompt, **options) is original.return_value
+        original.assert_called_with(prompt, text=prompt, **options)
+        assert cached(prompt, prompt, text=prompt, **options) is original.return_value
+        for override in (
+            {"padding": False},
+            {"padding_side": "unknown"},
+            {"padding_side": UserString("left")},
+            {"truncation": True},
+        ):
+            kwargs = {**options, **override}
+            assert cached(text=prompt, **kwargs) is original.return_value
+            original.assert_called_with(text=prompt, **kwargs)
+
+    class CustomTokenizer(GemmaTokenizer):
+        pass
+
+    adapter = proc.media_tokenizer
+    assert adapter is not None
+
+    def reject(other: GemmaTokenizer) -> None:
+        monkeypatch.setattr(hf, "tokenizer", other)
+        adapter.install(hf)
+        assert proc.processor.tokenizer is other
+
+    other = mock.Mock(spec=Gemma4Processor, tokenizer=tokenizer)
+    adapter.install(other)
+    assert other.tokenizer is tokenizer
+    reject(CustomTokenizer(additional_special_tokens=markers))
+    unpadded = deepcopy(tokenizer)
+    unpadded.pad_token = None
+    reject(unpadded)
+    for attribute, component in (
+        ("pre_tokenizer", pre_tokenizers.Metaspace(prepend_scheme="first")),
+        ("normalizer", normalizers.Lowercase()),
+        ("post_processor", processors.TemplateProcessing(single="$A $A")),
+    ):
+        unsafe = deepcopy(tokenizer)
+        setattr(unsafe.backend_tokenizer, attribute, component)
+        reject(unsafe)
+
+    tokenizer.backend_tokenizer.post_processor = None
+    monkeypatch.setattr(hf, "tokenizer", tokenizer)
+    adapter.install(hf)
+    assert isinstance(proc.processor.tokenizer, adapter)
+
+
 # ---------------------------------------------------------------------------
 # Input processor (real tokenizer/processor — gated on LLM_MODELS_ROOT)
 # ---------------------------------------------------------------------------
