@@ -27,7 +27,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
 from test_common.serve import cpu_tests
-from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 from test_common.serve.cpu_tests import select_entries
 from test_common.serve.fakes import (
     FakeLLM,
@@ -221,6 +221,19 @@ def test_isolated_serve_env_rejects_use_without_with(tmp_path):
     with pytest.raises(AttributeError):
         # pyrefly: ignore [missing-attribute]
         isolated_serve_env(tmp_path).build_openai_server(AggConfig())
+
+
+def test_encode_only_factory_rejects_dimensions_without_model_metadata(
+    serve_env: ServeTestEnv,
+) -> None:
+    server = serve_env.build_openai_server(AggConfig(role=ServerRole.EMBEDDING))
+    client = serve_env.client(server.app)
+    response = client.post(
+        "/v1/embeddings",
+        json={"model": "fake-model", "input": [[1]], "dimensions": 256},
+    )
+    assert response.status_code == 400
+    assert "Matryoshka" in response.json()["message"]
 
 
 def test_isolated_serve_env_joins_worker_pools(tmp_path: Path) -> None:
