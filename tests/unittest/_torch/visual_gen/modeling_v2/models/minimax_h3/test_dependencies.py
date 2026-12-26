@@ -62,6 +62,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm._utils.mpi_disabled",
     "tensorrt_llm.bindings.internal.thop.BufferKind",
     "tensorrt_llm.functional.AllReduceStrategy",
+    "tensorrt_llm.inputs.utils.convert_image_mode",
     "tensorrt_llm.inputs.utils.load_image",
     "tensorrt_llm.logger.logger",
     "tensorrt_llm.mapping.Mapping",
