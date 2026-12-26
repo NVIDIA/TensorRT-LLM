@@ -78,6 +78,34 @@ _REFERENCE_FIELDS = ("image_reference", "video_reference", "audio_reference")
 # validation as it would in JSON.
 _MULTIPART_STRICT_INT_FIELDS = ("x264_crf",)
 
+# Job statuses that do not change again.
+_ENDED_VIDEO_STATUSES = ("completed", "failed")
+
+# The longest time, in milliseconds, that GET /v1/videos/{id} holds a request
+# with the ``wait_ms`` query parameter.
+_MAX_STATUS_WAIT_MS = 25_000
+
+
+def _status_wait_seconds(raw_request: Request) -> float:
+    """Return the hold that the ``wait_ms`` query parameter asks for, in seconds.
+
+    The hold is zero when the parameter is absent. A value above
+    ``_MAX_STATUS_WAIT_MS`` gets ``_MAX_STATUS_WAIT_MS``.
+
+    Raises:
+        ValueError: The value is not a non-negative integer.
+    """
+    value = raw_request.query_params.get("wait_ms")
+    if value is None:
+        return 0.0
+    try:
+        wait_ms = int(value)
+    except ValueError:
+        wait_ms = -1
+    if wait_ms < 0:
+        raise ValueError(f"wait_ms must be a non-negative integer, got {value!r}")
+    return min(wait_ms, _MAX_STATUS_WAIT_MS) / 1000.0
+
 
 def _resolve_tensor_only_format(fmt, extra_params, extra_param_specs):
     """Resolve ``format`` for a request whose result an encoder cannot carry.
@@ -422,6 +450,9 @@ class VideoServing(VisualGenBaseServing):
     def __init__(self, **kwargs: Unpack[VisualGenServingArgs]) -> None:
         super().__init__(**kwargs)
         self.video_gen_tasks: dict[str, asyncio.Task] = {}
+        # One event for each async job that has not ended. The event is set
+        # when the job ends, which releases the held status requests.
+        self._video_job_ended: dict[str, asyncio.Event] = {}
 
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
@@ -717,6 +748,7 @@ class VideoServing(VisualGenBaseServing):
                 request_started=request_received,
             )
             await VIDEO_STORE.upsert(video_id, video_job)
+            self._video_job_ended[video_id] = asyncio.Event()
 
             # Start background task to await generation and save the result.
             task = asyncio.create_task(
@@ -828,11 +860,6 @@ class VideoServing(VisualGenBaseServing):
             metrics = output.metrics
             generation = metrics.generation if metrics is not None else 0.0
             denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(
-                f"Video {video_id} async-generated and encoded: "
-                f"latency={latency:.3f}s generation={generation:.3f}s "
-                f"denoise={denoise:.3f}s"
-            )
             job = await VIDEO_STORE.get(video_id)
             if job:
                 job.status = "completed"
@@ -851,6 +878,13 @@ class VideoServing(VisualGenBaseServing):
                 )
                 job.timing_metrics = build_visual_gen_server_timings(metrics, total=total)
                 await VIDEO_STORE.upsert(video_id, job)
+            # Release the held status requests before the log line is written.
+            self._end_video_job(video_id)
+            logger.info(
+                f"Video {video_id} async-generated and encoded: "
+                f"latency={latency:.3f}s generation={generation:.3f}s "
+                f"denoise={denoise:.3f}s"
+            )
 
         except Exception as e:
             logger.error(traceback.format_exc())
@@ -892,11 +926,31 @@ class VideoServing(VisualGenBaseServing):
 
         GET /v1/videos/{video_id}
         Retrieves the metadata (job status and details) for a specific generated video.
+        With ``wait_ms=<milliseconds>``, the response waits until the job ends or
+        the time passes.
         """
         try:
             logger.info(f"Getting video metadata: {video_id}")
+            try:
+                wait_s = _status_wait_seconds(raw_request)
+            except ValueError as e:
+                return self.create_error_response(
+                    str(e),
+                    err_type="BadRequestError",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
             # Get metadata from storage
             job = await VIDEO_STORE.get(video_id)
+            ended = self._video_job_ended.get(video_id)
+            if (
+                wait_s > 0
+                and ended is not None
+                and job is not None
+                and job.status not in _ENDED_VIDEO_STATUSES
+            ):
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(ended.wait(), timeout=wait_s)
+                job = await VIDEO_STORE.get(video_id)
             if not job:
                 return self.create_error_response(
                     f"Video {video_id} not found",
@@ -1067,12 +1121,20 @@ class VideoServing(VisualGenBaseServing):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
+    def _end_video_job(self, video_id: str) -> None:
+        """Release the status requests that wait for ``video_id`` to end."""
+        ended = self._video_job_ended.pop(video_id, None)
+        if ended is not None:
+            ended.set()
+
     def _on_video_task_done(self, video_id: str, task: "asyncio.Task") -> None:
         """Drop a finished background task and surface its outcome.
 
         Pops ``video_id`` from ``video_gen_tasks`` to bound memory growth
         and logs any unexpected exception the task raised.
         """
+        # A failed or cancelled job ends here.
+        self._end_video_job(video_id)
         # Pop only if the slot still points at this task — delete_video may
         # have replaced or removed it already.
         if self.video_gen_tasks.get(video_id) is task:

@@ -3323,6 +3323,73 @@ class TestGetVideoMetadata:
         resp = video_client.get("/v1/videos/video_nonexistent")
         assert resp.status_code == 404
 
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", [False, True], ids=["completed", "failed"])
+    async def test_wait_ms_holds_the_status_until_the_job_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+    ) -> None:
+        """``wait_ms`` returns at its deadline, or at once when the job ends first."""
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        gen = MockVisualGen(video_output=_make_dummy_video_tensor(), should_fail=fails)
+        release = asyncio.Event()
+        original = gen.generate_async
+
+        class _GatedResult:
+            """Result handle that resolves after the test sets ``release``."""
+
+            def __init__(self, inner: MockVisualGenResult) -> None:
+                self.request_id = inner.request_id
+                self._inner = inner
+
+            def __await__(self) -> Generator[object, None, VisualGenOutput]:
+                return self.aresult().__await__()
+
+            async def aresult(self, timeout: float | None = None) -> VisualGenOutput:
+                await release.wait()
+                return await self._inner.aresult()
+
+        def _gated_generate_async(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> _GatedResult:
+            return _GatedResult(original(inputs=inputs, params=params))
+
+        monkeypatch.setattr(gen, "generate_async", _gated_generate_async)
+        client = _create_async_client(gen)
+        try:
+            create_resp = await client.post(
+                "/v1/videos",
+                json={"prompt": "Space walk", "size": "64x64", "seconds": 1.0, "fps": 8},
+            )
+            assert create_resp.status_code == 202
+            video_id = create_resp.json()["id"]
+
+            short = await asyncio.wait_for(
+                client.get(f"/v1/videos/{video_id}?wait_ms=50"), timeout=10
+            )
+            assert short.status_code == 200
+            assert short.json()["status"] in ("queued", "generating")
+
+            held = asyncio.ensure_future(client.get(f"/v1/videos/{video_id}?wait_ms=20000"))
+            done, _ = await asyncio.wait({held}, timeout=0.3)
+            assert not done, "GET with wait_ms returned before the job ended"
+
+            release.set()
+            resp = await asyncio.wait_for(held, timeout=10)
+            assert resp.status_code == 200
+            assert resp.json()["status"] == ("failed" if fails else "completed")
+        finally:
+            release.set()
+            await client.aclose()
+
+    @pytest.mark.parametrize("wait_ms", ["-1", "1.5", "soon"])
+    def test_wait_ms_rejects_a_value_that_is_not_a_non_negative_integer(
+        self, video_client, wait_ms: str
+    ) -> None:
+        resp = video_client.get(f"/v1/videos/video_nonexistent?wait_ms={wait_ms}")
+        assert resp.status_code == 400
+        assert "wait_ms" in resp.json()["message"]
+
 
 # =========================================================================
 # GET /v1/videos/{video_id}/content  (download)

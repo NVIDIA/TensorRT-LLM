@@ -72,6 +72,10 @@ THREAD_TIMEOUT = 5.0
 WORKER_TIMEOUT = 2.0
 EXT_WORKER_TEARDOWN_TIMEOUT = 30.0
 WORKER_SPAWN_SHUTDOWN_TIMEOUT = 5.0
+# TLLM_VISUAL_GEN_CLIENT_WAKE=1: the background loop of DiffusionRemoteClient waits for traffic (a
+# readable response or an enqueued request) instead of polling the request queue and the
+# response socket with POLL_TIMEOUT each.
+_CLIENT_WAKE_ENV = "TLLM_VISUAL_GEN_CLIENT_WAKE"
 # A dedicated CPU group keeps request completion signals separate from model collectives.
 # A healthy rank may wait through a long video decode on a peer, so use the
 # same timeout as the executor's other distributed rendezvous.
@@ -551,6 +555,15 @@ def _cuda_memory_logging_enabled() -> bool:
         "true",
         "yes",
     )
+
+
+def _client_wakes_on_traffic() -> bool:
+    """Whether ``TLLM_VISUAL_GEN_CLIENT_WAKE`` makes the client loop wait for traffic.
+
+    The streaming client always waits for traffic. A development knob, as
+    ``TLLM_VISUAL_GEN_LOG_CUDA_MEMORY`` is.
+    """
+    return os.environ.get(_CLIENT_WAKE_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
 @dataclass
@@ -1423,6 +1436,14 @@ class DiffusionRemoteClient:
         ``KillOnBadExit`` or ``--kill-on-bad-exit`` to provide that guarantee.
     """
 
+    # None until ``_init_ipc`` sets up the wait for traffic. Then the event is set when a
+    # response may be readable or a request was enqueued, and the loop waits on it between passes.
+    _traffic: Optional[asyncio.Event] = None
+
+    def _waits_for_traffic(self) -> bool:
+        """Whether the background loop waits for traffic instead of polling with ``POLL_TIMEOUT``."""
+        return _client_wakes_on_traffic()
+
     def __init__(
         self,
         args: VisualGenArgs,
@@ -1681,7 +1702,33 @@ class DiffusionRemoteClient:
         # before the next poll.
         if req_ids:
             self._iter_stats.record_enqueue(self._queued_request_count())
+            self._wake_loop()
         return req_ids
+
+    def _wake_loop(self) -> None:
+        """Any thread: the background loop has something new to send."""
+        traffic = self._traffic
+        if traffic is None:
+            return  # the loop polls, or it is not waiting yet: its next pass sends what is queued
+        try:
+            self._event_loop.call_soon_threadsafe(traffic.set)
+        except RuntimeError:
+            pass  # the loop has closed: nothing is left to wake
+
+    async def _wait_for_traffic(self) -> None:
+        """Let the event loop run until a response may be readable, something was
+        enqueued for this loop, or ``POLL_TIMEOUT`` passed. The timeout bounds
+        how late a dead worker or the shutdown signal is noticed and a send the
+        socket refused is retried."""
+        traffic = self._traffic
+        if traffic is None:
+            await asyncio.sleep(0.001)
+            return
+        try:
+            await asyncio.wait_for(traffic.wait(), timeout=POLL_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass
+        traffic.clear()
 
     def _get_active_response_waiters(self) -> Dict[int, Set[asyncio.Task]]:
         return self.__dict__.setdefault("_active_response_waiters", {})
@@ -1889,6 +1936,10 @@ class DiffusionRemoteClient:
                 socket_type=zmq.PULL,
                 use_hmac_encryption=True,
             )
+            if self._waits_for_traffic():
+                self._traffic = asyncio.Event()
+                self._responses_fd = self.responses_ipc.socket.getsockopt(zmq.FD)
+                asyncio.get_running_loop().add_reader(self._responses_fd, self._traffic.set)
             logger.info("DiffusionClient: IPC ready")
             return True
         except Exception as e:
@@ -1942,7 +1993,8 @@ class DiffusionRemoteClient:
                         if not ready:
                             return
                     else:
-                        req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
+                        first_wait = POLL_TIMEOUT if self._traffic is None else 0
+                        req = self.pending_requests.get(timeout=first_wait if index == 0 else 0)
                     if req is None:
                         try:
                             self._send_shutdown()
@@ -2014,12 +2066,18 @@ class DiffusionRemoteClient:
             self._ce_pending_response_ids.clear()
             self._abort_worker_group(f"DiffusionClient: CE output handoff failed: {error}")
 
-    def _process_responses(self, max_responses: int = 1):
-        """Poll once, then drain a bounded burst of already-ready responses."""
+    def _process_responses(self, max_responses: int = 1) -> bool:
+        """Poll once, then drain a bounded burst of already-ready responses.
+
+        The poll waits up to ``POLL_TIMEOUT`` unless the loop waits for traffic.
+        Returns whether the burst ended at its bound, with more responses
+        possibly ready.
+        """
+        first_wait = POLL_TIMEOUT if self._traffic is None else 0
         try:
             for index in range(max_responses):
-                if not self.responses_ipc.poll(timeout=POLL_TIMEOUT if index == 0 else 0):
-                    break
+                if not self.responses_ipc.poll(timeout=first_wait if index == 0 else 0):
+                    return False
                 response = self.responses_ipc.get()
                 if isinstance(response, DiffusionResponse):
                     if response.request_id == -1:
@@ -2033,6 +2091,8 @@ class DiffusionRemoteClient:
                     )
         except Exception as e:
             self._response_processing_failed(e)
+            return False
+        return True
 
     async def _store_response(self, response: DiffusionResponse):
         """Store response in the completed_responses dict (async helper).
@@ -2121,6 +2181,9 @@ class DiffusionRemoteClient:
     def _cleanup_ipc(self):
         """Cleanup IPC."""
         logger.info("DiffusionClient: Cleaning up IPC")
+        if self._traffic is not None:
+            self._event_loop.remove_reader(self._responses_fd)
+            self._traffic = None
         self._discard_ce_batch_candidates()
         self._close_socket(self.requests_ipc)
         self._close_socket(self.responses_ipc)
@@ -2157,11 +2220,31 @@ class DiffusionRemoteClient:
             worker_failure = self._check_worker_liveness()
             if worker_failure is not None:
                 self._abort_worker_group(worker_failure)
+            more = False
             if self._worker_failure is None:
                 self._process_requests(max_requests=self.args.batching_config.max_batch_size)
-                self._process_responses(max_responses=self.args.batching_config.max_batch_size)
-            await asyncio.sleep(0.001)  # Yield control to allow other coroutines to run
+                more = self._process_responses(
+                    max_responses=self.args.batching_config.max_batch_size
+                )
+                if self._traffic is not None:
+                    # A request still queued behind this pass's burst goes out in the
+                    # next one; one the socket refused waits for the retry instead.
+                    more = more or (
+                        not getattr(self, "_ce_pending_response_ids", None)
+                        and self._request_to_send is None
+                        and not self.pending_requests.empty()
+                    )
+            if self._traffic is None:
+                await asyncio.sleep(0.001)  # Yield control to allow other coroutines to run
+            elif more:
+                await asyncio.sleep(0)  # let other coroutines run, then go on
+            else:
+                await self._wait_for_traffic()
 
+        if self._traffic is not None:
+            # The responses read in the last pass are stored by coroutines
+            # scheduled on this loop; they run before the loop is left.
+            await asyncio.sleep(0.001)
         self._cleanup_ipc()
 
         # Keep the event loop available long enough for outstanding result
@@ -2309,6 +2392,7 @@ class DiffusionRemoteClient:
                     )
 
             self.pending_requests.put(None)
+            self._wake_loop()
 
             if not self.background_thread.is_alive():
                 self.event_loop_ready.wait(timeout=THREAD_TIMEOUT)
