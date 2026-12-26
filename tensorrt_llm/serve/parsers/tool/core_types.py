@@ -13,6 +13,10 @@ class ToolCallItem(BaseModel):
     tool_index: int
     name: Optional[str] = None
     parameters: str  # JSON string
+    id_index: Optional[int] = None
+    """The index in the call id that the model wrote, for formats with one
+    (Kimi K2's ``functions.{name}:{idx}``). When set, the streamed tool call id
+    uses it in place of ``tool_index``."""
 
 
 class StreamingParseResult(BaseModel):

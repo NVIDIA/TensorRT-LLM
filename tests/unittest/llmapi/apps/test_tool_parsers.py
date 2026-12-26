@@ -8935,6 +8935,90 @@ class TestForcedToolChoicePostprocessing:
         assert finish_reasons[-1] == "stop"
 
 
+class TestKimiK2ToolCallIds:
+    """Kimi K2 tool call ids keep the index the model wrote.
+
+    Kimi K2 numbers its calls ``functions.{name}:{idx}`` with one counter over
+    the whole conversation, and its chat template sends the ids back to the
+    model. A streamed reply must carry the same ids as the non-streamed one,
+    while each delta's ``index`` stays the call's position in this response.
+    """
+
+    @staticmethod
+    def _output(first_index):
+        """Two calls; the conversation already has ``first_index`` calls."""
+        return (
+            "<|tool_calls_section_begin|>"
+            f"<|tool_call_begin|>functions.get_weather:{first_index}"
+            '<|tool_call_argument_begin|>{"location": "Paris"}<|tool_call_end|>'
+            f"<|tool_call_begin|>functions.search_web:{first_index + 1}"
+            '<|tool_call_argument_begin|>{"query": "Paris events"}'
+            "<|tool_call_end|><|tool_calls_section_end|>")
+
+    @staticmethod
+    def _ids(first_index):
+        return [
+            f"functions.get_weather:{first_index}",
+            f"functions.search_web:{first_index + 1}",
+        ]
+
+    @staticmethod
+    def _make_args(sample_tools, stream):
+        args = TestForcedToolChoicePostprocessing._make_args(
+            sample_tools, tool_parser="kimi_k2", stream=stream)
+        args.tool_call_id_type = "kimi_k2"
+        return args
+
+    @pytest.mark.parametrize("first_index", [0, 3])
+    def test_non_streaming_ids(self, sample_tools, first_index):
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(sample_tools, stream=False)
+        rsp = TestForcedToolChoicePostprocessing._fake_response(
+            self._output(first_index))
+        choice = chat_response_post_processor(rsp, args).choices[0]
+        assert [call.id
+                for call in choice.message.tool_calls] == self._ids(first_index)
+
+    @staticmethod
+    def _streamed_ids(args, text, chunk_size, finish_reason="stop"):
+        payloads = TestForcedToolChoicePostprocessing._stream_deltas(
+            args,
+            [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)],
+            finish_reason=finish_reason)
+        ids, indices = [], []
+        for payload in payloads:
+            for choice in payload["choices"]:
+                for call in choice["delta"].get("tool_calls", []):
+                    if call.get("id"):
+                        ids.append(call["id"])
+                        indices.append(call["index"])
+        return ids, indices
+
+    @pytest.mark.parametrize("first_index", [0, 3])
+    @pytest.mark.parametrize("chunk_size", [1, 1000])
+    def test_streaming_ids(self, sample_tools, first_index, chunk_size):
+        args = self._make_args(sample_tools, stream=True)
+        ids, indices = self._streamed_ids(args, self._output(first_index),
+                                          chunk_size)
+        assert ids == self._ids(first_index)
+        assert indices == [0, 1]
+
+    @pytest.mark.parametrize("chunk_size", [1, 1000])
+    def test_truncated_stream_ids(self, sample_tools, chunk_size):
+        """A stream cut inside the second call's arguments."""
+        args = self._make_args(sample_tools, stream=True)
+        text = self._output(3)
+        text = text[:text.index('"Paris events"') + len('"Par')]
+        ids, indices = self._streamed_ids(args,
+                                          text,
+                                          chunk_size,
+                                          finish_reason="length")
+        assert ids == self._ids(3)
+        assert indices == [0, 1]
+
+
 class TestChatStreamFinishChunk:
     """A streamed choice ends with a chunk of its own carrying the finish.
 
