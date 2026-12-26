@@ -5448,6 +5448,10 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
 
     // Mark the allocator for shrink.
     allocator.prepareForShrink(newNumSlots);
+    // Eviction and free-slot preparation below throw OutOfPagesError when the held pages have nowhere to
+    // go, and the executor only logs that. Roll the allocator back on any throw so the group keeps its
+    // full size and a later shrink to another target can finish (https://nvbugs/6962922).
+    auto rollbackShrink = FuncGuard([&allocator]() { allocator.abortShrink(); });
 
     // Calculate minimum number of lowest-priority pages to evict.
     // Need numEvictedOverflowSlots because evicted overflow pages won't become free,
@@ -5497,6 +5501,7 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
 
     // Finalize shrink and resize pools.
     allocator.finishShrink();
+    rollbackShrink.cancel();
     pg.resizePools(newNumSlots, localityDomainId);
 }
 
@@ -6753,6 +6758,19 @@ HostMemBackingOptions StorageManager::tierBackingOptions(
 // minQuotaForLevel
 // ---------------------------------------------------------------------------
 
+TypedVec<PoolGroupIndex, SlotCount> StorageManager::raiseHotMinSlots(
+    BatchDesc const& batch, int tokensPerBlock, float maxUtilForResume)
+{
+    auto const needed
+        = computePoolGroupMinSlotsFromConstraints({batch}, tokensPerBlock, mSwaScratchReuse, maxUtilForResume);
+    for (PoolGroupIndex pgIdx{0}; pgIdx < mHotMinSlots.size() && pgIdx < needed.size(); ++pgIdx)
+    {
+        SlotCount const capped = std::min(needed[pgIdx], numSlots(pgIdx, kHotLevel));
+        mHotMinSlots[pgIdx] = std::max(mHotMinSlots[pgIdx], capped);
+    }
+    return mHotMinSlots;
+}
+
 TypedVec<PoolGroupIndex, SlotCount> StorageManager::_minSlotsFor(CacheLevel level) const
 {
     return level == kHotLevel ? mHotMinSlots : TypedVec<PoolGroupIndex, SlotCount>(numPoolGroups(level), SlotCount{1});
@@ -6805,8 +6823,8 @@ TypedVec<PoolGroupIndex, float> StorageManager::constrainPoolGroupRatio(
     auto slotCountList = slotCountsForLevel(kHotLevel, gpuStorage.roundedNumBytes(gpuStorage.cacheTier()), ratio);
     // All-bytes, each medium in its own grain -- the same measure ratioList() reports, so
     // the target this derives and the layout a rebalance then achieves are comparable. They
-    // have to be: _needAdjustment treats this as a prediction of the allocator's own output
-    // and re-fires until the two agree.
+    // have to be: _needAdjustment treats this as a prediction of the allocator's own output.
+    // A target the allocator cannot reach is attempted once per recompute (KvCacheManager::needAdjustment).
     return normalizeToRatio(gpuStorage.allMediaBytes(slotCountList));
 }
 

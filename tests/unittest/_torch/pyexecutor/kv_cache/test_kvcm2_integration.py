@@ -9914,6 +9914,112 @@ class TestVetoedContextChunk:
             manager.free_resources(request)
 
 
+def _rebalance_floor_manager(*, rebalance: bool, beam_width: int) -> KVCacheManagerV2:
+    """A VSWA manager (full attention and a 32-token window) for the rebalancing floor tests."""
+    return KVCacheManagerV2(
+        KvCacheConfig(
+            max_gpu_total_bytes=64 << 20,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            enable_kv_pool_rebalance=rebalance,
+            max_attention_window=[1024, 32],
+        ),
+        CacheType.SELF,
+        num_layers=4,
+        num_kv_heads=2,
+        head_dim=64,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=1024,
+        max_batch_size=4,
+        max_beam_width=beam_width,
+        max_num_tokens=256,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=16,
+    )
+
+
+def _hot_floors(manager: KVCacheManagerV2) -> list[int]:
+    # Floors never drop, so raising them to an empty request reads them back.
+    return list(
+        manager.impl.raise_hot_min_slots(BatchDesc([KVCacheDesc(capacity=0, history_length=0)]))
+    )
+
+
+def _raise(manager: KVCacheManagerV2, *descs: KVCacheDesc) -> list[int]:
+    floors: list[int] = []
+    for desc in descs:
+        floors = list(manager.impl.raise_hot_min_slots(BatchDesc([desc])))
+    return floors
+
+
+@pytest.mark.parametrize("beam_width", [1, 2])
+def test_rebalance_floors_cover_one_max_seq_len_request(beam_width: int) -> None:
+    """With pool rebalancing, construction floors every pool group at the larger of two points of
+    one max_seq_len request, each with one block of margin:
+    - its last prefill chunk, at one beam, with the extra KV tokens;
+    - its last decode step, at the configured beam width, with the generation headroom.
+    The floors are compared for equality, so a lost margin or a wrong beam width in either point
+    fails, and they must also cover a last chunk that starts inside a block."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    manager = _rebalance_floor_manager(rebalance=True, beam_width=beam_width)
+    plain = _rebalance_floor_manager(rebalance=False, beam_width=beam_width)
+    unaligned = _rebalance_floor_manager(rebalance=False, beam_width=beam_width)
+    try:
+        floors = _hot_floors(manager)
+        before = _hot_floors(plain)
+        assert floors != before, "rebalancing must raise the construction floors"
+        max_seq_len, tpb, chunk = (
+            manager.max_seq_len,
+            manager.tokens_per_block,
+            manager.max_num_tokens,
+        )
+        prefill_capacity = max_seq_len + manager._kv_alloc_extra_tokens
+        decode_capacity = max_seq_len + manager._generation_kv_capacity_headroom
+        # Raised on a manager without rebalancing, from the construction floors, capped like the
+        # floors under test.
+        expected = _raise(
+            plain,
+            KVCacheDesc(capacity=prefill_capacity, history_length=max_seq_len - chunk - tpb),
+            KVCacheDesc(
+                capacity=decode_capacity,
+                history_length=max_seq_len - 1 - tpb,
+                beam_width=beam_width,
+            ),
+        )
+        assert floors == expected, (floors, expected)
+        # A last chunk that starts inside a block, after a partial prefix reuse, needs one more
+        # window block than an aligned one; the margin must cover every such start.
+        need = _raise(
+            unaligned,
+            *(
+                KVCacheDesc(capacity=prefill_capacity, history_length=max_seq_len - chunk - offset)
+                for offset in range(1, tpb)
+            ),
+        )
+        assert all(f >= n for f, n in zip(floors, need)), (floors, need)
+    finally:
+        manager.shutdown()
+        plain.shutdown()
+        unaligned.shutdown()
+
+
+def test_rebalance_floors_follow_the_beam_width() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    single = _rebalance_floor_manager(rebalance=True, beam_width=1)
+    beams = _rebalance_floor_manager(rebalance=True, beam_width=2)
+    try:
+        one, two = _hot_floors(single), _hot_floors(beams)
+        assert all(b >= a for a, b in zip(one, two)) and two != one, (one, two)
+    finally:
+        single.shutdown()
+        beams.shutdown()
+
+
 # Ranks 1 through 5 have the same history and active state for these lengths.
 @pytest.mark.parametrize("rank", [0, 1, 6, 7])
 def test_helix_generation_dummy_cache_covers_speculative_positions(
