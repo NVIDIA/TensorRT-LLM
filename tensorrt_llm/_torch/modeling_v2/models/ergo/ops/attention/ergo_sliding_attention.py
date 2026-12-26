@@ -153,6 +153,10 @@ class ErgoSlidingAttention(OpWrapper):
             why="a TP8 request beside a padded lane at two requests",
             spec=dict(length=548, batch=2, kv_heads=1, splits=7),
         ),
+        Cell(
+            why="sixteen TP8 requests with a cross-page append",
+            spec=dict(length=545, batch=16, kv_heads=1, splits=7),
+        ),
     )
 
     def bind_verify(
@@ -221,7 +225,7 @@ class ErgoSlidingAttention(OpWrapper):
         if plan.heads == 4:
             assert b == 1
         elif plan.heads == 8:
-            assert 1 <= b <= 10
+            assert 1 <= b <= 16
         else:
             assert 2 <= b <= 9
         for tensor, heads in ((qkv, plan.heads + 2 * plan.kv_heads), (out, plan.heads)):

@@ -377,12 +377,13 @@ With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
 verification. Batch sizes count requests per rank after graph padding.
 
 * **TP8.** One kernel can compute the router logits and the shared
-  expert's up projection. It serves 1–10 requests without replicas or with
-  online replicas, and 5–10 requests with static replicas.
+  expert's up projection. It serves 1–16 requests without replicas or with
+  online replicas, and 5–16 requests with static replicas. `max_batch_size`
+  sets the upper limit, from ten to sixteen requests.
   One launch then projects the shared expert down and routes the tokens.
   Static replicas can balance expert tiles for 5–16 requests, and online
   replicas for 1–16 requests. SM103 kernels project QKV for 2–4 requests
-  and the attention output for 2–10 requests.
+  and the attention output for 2–16 requests.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
   Paired shared experts support up to 16 requests when the exchange
@@ -433,7 +434,7 @@ because each owner rank sums the BF16 partial results of other routes.
 Routing declines DP16 deployments that set `moe_config.load_balancer`.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
-it for 1–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
+it for 1–16 requests per rank and DP16 for 2–9. Other batch sizes keep the
 regular attention path.
 
 ### DSpark

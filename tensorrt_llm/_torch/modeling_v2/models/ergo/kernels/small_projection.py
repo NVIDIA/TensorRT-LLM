@@ -264,7 +264,7 @@ class SharedProjectionPlan:
         return shared, ids, weights
 
     def down(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
-        """Use one CTA per 128 output channels for up to ten verification blocks."""
+        """Use one CTA per 128 output channels for up to sixteen verification blocks."""
         launch = self._down.get(x.shape[0])
         if (
             launch is None

@@ -147,6 +147,7 @@ class DecodeTarget(PagedTarget):
             if d.online_replicas and self._replica_plan is None:
                 raise ValueError("Online expert replicas require the TEP8 replica router")
             capacity = config.max_batch_size
+            verify = _verify_requests(capacity)
             graph_pdl = self._enable_pdl and config.use_cuda_graph
             if (
                 graph_pdl
@@ -154,9 +155,9 @@ class DecodeTarget(PagedTarget):
                 and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (8, 1, 128)
             ):
                 plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
-                self._sliding = dict.fromkeys(range(1, 11), plan)
-            # Compile verification steps up to ten requests and the worker's batch capacity.
-            last = QUERY_ROWS * (10 if capacity is None else min(10, capacity))
+                self._sliding = dict.fromkeys(range(1, verify + 1), plan)
+            # Compile verification steps up to the worker's batch capacity.
+            last = QUERY_ROWS * (verify if capacity is None else min(verify, capacity))
             if self._replica_plan is not None and not d.online_replicas:
                 # Static replicas keep the replica router below five requests.
                 first = self._balance_rows[0]
@@ -169,8 +170,8 @@ class DecodeTarget(PagedTarget):
 
                 self._short_balance = BalancedSlotPlan.build(device, dynamic=True)
             route_rows = range(first, last + 1, QUERY_ROWS)
-            # Steps of two to four requests also project QKV, and steps of two to ten requests
-            # the attention output.
+            # Steps of two to four requests also project QKV, and steps from two requests up the
+            # attention output.
             qkv_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
             output_rows = range(2 * QUERY_ROWS, last + 1, QUERY_ROWS)
             if graph_pdl and (route_rows or output_rows):

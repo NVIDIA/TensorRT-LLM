@@ -127,6 +127,18 @@ class ErgoDecodeProjection(OpWrapper):
             spec=dict(projection="o", k=1024, n=8192, tokens=90, tep8=True),
         ),
         Cell(
+            why="TEP8 attention output for twelve verification blocks: 112-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=108, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for fourteen verification blocks: 128-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=126, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for sixteen verification blocks: 144-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=144, tep8=True),
+        ),
+        Cell(
             why="TEP8 QKV with eleven K partitions for two verification blocks",
             spec=dict(projection="qkv", k=8192, n=1280, tokens=18, tep8=True),
         ),

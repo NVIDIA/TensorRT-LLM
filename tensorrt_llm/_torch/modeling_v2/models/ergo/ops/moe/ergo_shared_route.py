@@ -42,6 +42,12 @@ class ErgoSharedRoute(OpWrapper):
         Cell(why="seven verification blocks: 64-token tiles in nine stages", spec=dict(tokens=63)),
         Cell(why="eight verification blocks: 80-token tiles", spec=dict(tokens=72)),
         Cell(why="ten verification blocks at capacity", spec=dict(tokens=90)),
+        Cell(why="twelve verification blocks: 112-token tiles", spec=dict(tokens=108)),
+        Cell(why="fourteen verification blocks: 128-token tiles", spec=dict(tokens=126)),
+        Cell(
+            why="sixteen verification blocks: 144-token tiles in six stages",
+            spec=dict(tokens=144),
+        ),
     )
 
     def __call__(
