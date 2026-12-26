@@ -207,10 +207,26 @@ class ErgoSlidingAttentionKernel:
                         rv,
                         bar,
                     )
+        # This CTA's new keys [newlo, length) are 16 staging elements each, at most QUERY_ROWS of
+        # them. Thread t owns the ones congruent to t modulo THREADS, NEW_SLOTS at most, from the
+        # smallest one >= lo. Their pages do not depend on the preceding kernel either.
+        NEW_SLOTS = -(-(16 * QUERY_ROWS) // THREADS)
+        lo = cutlass.max(Int32(0), (newlo - a) * 16)
+        hi = cutlass.min(Int32(CHUNK * 16), (length - a) * 16)
+        d_new = tid - lo % THREADS
+        e_first = lo + P.sel_i32(P.lt_i32(d_new, Int32(0)), d_new + THREADS, d_new)
+        new_slots = []
+        for j in cutlass.range_constexpr(NEW_SLOTS):
+            ok = P.lt_i32(e_first + j * THREADS, hi)
+            e_j = P.sel_i32(ok, e_first + j * THREADS, Int32(0))
+            kp_j = P.sel_i32(ok, a + e_j // 16, cutlass.max(newlo, Int32(0)))
+            bv_j = P.ld_g_s32(tab + Int64(4) * (Int64(tab_s_kv) + Int64(kp_j // PAGE)))
+            bk_j = P.ld_g_s32(tab + Int64(4) * Int64(kp_j // PAGE))
+            new_slots.append([ok, e_j % 16, kp_j, bv_j, bk_j])
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
 
-        # Issue all query loads before storing the padded warp tiles to shared memory.
+        # Issue all query loads and this thread's new K/V row loads before any shared store.
         query_loads = -(-(16 * WARPS * 16) // THREADS)
         qv = []
         for it in cutlass.range_constexpr(query_loads):
@@ -223,6 +239,14 @@ class ErgoSlidingAttentionKernel:
             hh = rq % HEADS
             src = qkv + Int64(2) * (Int64(t) * Int64(qkv_s) + Int64((first_head + hh) * D + ch * 8))
             qv.append(P.ld_g_v4b32(src))
+        for j in cutlass.range_constexpr(NEW_SLOTS):
+            _, fch_j, kp_j, _, _ = new_slots[j]
+            tr_j = cutlass.min(cutlass.max(kp_j - newlo, Int32(0)), Int32(QUERY_ROWS - 1))
+            row_j = qkv + Int64(2) * (Int64(tr_j) * Int64(qkv_s))
+            new_slots[j].append(
+                P.ld_g_v4b32(row_j + Int64(2) * Int64((key_head + KV) * D + fch_j * 8))
+            )
+            new_slots[j].append(P.ld_g_v4b32(row_j + Int64(2) * Int64(key_head * D + fch_j * 8)))
         for it in cutlass.range_constexpr(query_loads):
             e = tid + THREADS * it
             r = e // 16
@@ -254,29 +278,27 @@ class ErgoSlidingAttentionKernel:
                 soff = (fch // 8) * (TILE_ROWS * 128) + sr * 128 + (((fch % 8) ^ (sr % 8)) * 16)
                 if kp >= length:
                     P.st_s_v4b32(vs_ + soff, z, z, z, z)
-                elif kp >= newlo:
-                    tr = kp - newlo
-                    rowp = qkv + Int64(2) * (Int64(tr) * Int64(qkv_s))
-                    pg = kp // PAGE
-                    slot = kp % PAGE
-                    v0w, v1w, v2w, v3w = P.ld_g_v4b32(
-                        rowp + Int64(2) * Int64((key_head + KV) * D + fch * 8)
-                    )
-                    P.st_s_v4b32(vs_ + soff, v0w, v1w, v2w, v3w)
-                    bv2 = P.ld_g_s32(tab + Int64(4) * (Int64(tab_s_kv) + Int64(pg)))
-                    dv = pool + Int64(2) * (
-                        (Int64(bv2 * KV + kv) * PAGE + Int64(slot)) * D + Int64(fch * 8)
-                    )
-                    P.st_g_v4b32(dv, v0w, v1w, v2w, v3w)
-                    k0w, k1w, k2w, k3w = P.ld_g_v4b32(
-                        rowp + Int64(2) * Int64(key_head * D + fch * 8)
-                    )
-                    P.st_s_v4b32(ks_ + soff, k0w, k1w, k2w, k3w)
-                    bk2 = P.ld_g_s32(tab + Int64(4) * Int64(pg))
-                    dk = pool + Int64(2) * (
-                        (Int64(bk2 * KV + kv) * PAGE + Int64(slot)) * D + Int64(fch * 8)
-                    )
-                    P.st_g_v4b32(dk, k0w, k1w, k2w, k3w)
+        for j in cutlass.range_constexpr(NEW_SLOTS):
+            ok_j, fch_j, kp_j, bv_j, bk_j, v_j, k_j = new_slots[j]
+            if ok_j != 0:
+                # Overlay the new key and value on the staged page and append them to the pool.
+                sr_j = kp_j - pg0 * PAGE
+                so_j = (
+                    (fch_j // 8) * (TILE_ROWS * 128)
+                    + sr_j * 128
+                    + (((fch_j % 8) ^ (sr_j % 8)) * 16)
+                )
+                slot_j = kp_j % PAGE
+                P.st_s_v4b32(vs_ + so_j, v_j[0], v_j[1], v_j[2], v_j[3])
+                dv_j = pool + Int64(2) * (
+                    (Int64(bv_j * KV + kv) * PAGE + Int64(slot_j)) * D + Int64(fch_j * 8)
+                )
+                P.st_g_v4b32(dv_j, v_j[0], v_j[1], v_j[2], v_j[3])
+                P.st_s_v4b32(ks_ + so_j, k_j[0], k_j[1], k_j[2], k_j[3])
+                dk_j = pool + Int64(2) * (
+                    (Int64(bk_j * KV + kv) * PAGE + Int64(slot_j)) * D + Int64(fch_j * 8)
+                )
+                P.st_g_v4b32(dk_j, k_j[0], k_j[1], k_j[2], k_j[3])
         P.cta_sync()
 
         # Each warp owns an m16 tile. The QK and PV accumulators stay in FP32.
