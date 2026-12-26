@@ -1355,9 +1355,10 @@ def kda_chunked_mma_reference(
 #     to the packed grain and consume at offset (start % g).  Verified H12
 #     bitwise incl. odd-bos varlen; requires heads <= 14 when heads % 8 != 0
 #     (SMEM stage cap + Int8 box dims), which covers every TP split of
-#     production head counts.  When T % g != 0 the last T % g tokens do not
-#     fill a packed row; the view stops before them (a partial row would make
-#     TMA read past the end of beta) and the TMA warp loads them with LSU.
+#     production head counts.  When T % g != 0, the last T % g tokens do not
+#     fill a packed row.  The view stops before them, because a partial row
+#     makes TMA read past the end of beta.  The TMA warp loads these tokens
+#     with LSU.
 # The descriptor needs beta.data_ptr() 16B-aligned: guaranteed for allocator-
 # fresh tensors (512B granule) and checked loudly in the wrapper; only an
 # odd-token-offset *view* at g > 1 can violate it (see test_beta_alignment).
@@ -6942,8 +6943,8 @@ def host(
     # memory, runtime-shaped by g = 8/gcd(heads, 8) (see the constants block).
     # g == 1: view (heads, T) box (8, BT) -- per-head-group 16B rows.
     # g > 1 : packed view (g*heads, floor(T/g)) box (g*heads, BT/g + 1).
-    #         Only whole packed rows: with T % g != 0 a partial last row would
-    #         run up to (g - T % g) * heads elements past the end of beta.
+    #         Only whole packed rows.  With T % g != 0, a partial last row
+    #         would read up to (g - T % g) * heads elements past beta.
     #         The kernel reads the T % g tail tokens with LSU instead.
     beta_heads = cutlass.Int32(beta.shape[2])
     beta_lsb = beta_heads & (-beta_heads)

@@ -291,16 +291,15 @@ def page_end_tensor():
         check(driver.cuMemAddressFree(address, 2 * granularity))
 
 
-@pytest.mark.parametrize("total", [25, 3])
-@pytest.mark.parametrize("heads", [6, 9, 12])
+@pytest.mark.parametrize("heads, total", [(6, 25), (9, 25), (12, 25), (6, 2), (9, 3), (12, 3)])
 @torch.inference_mode()
 def test_engine_beta_ending_at_unmapped_page(heads: int, total: int, page_end_tensor) -> None:
     """With heads % 8 != 0 and T % g != 0 the engine reads no beta past its end."""
     from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import kda_prefill
 
     torch.manual_seed(1901)
-    # g = 4, 8, 2 for heads 6, 9, 12. 25 tokens leave a partial packed row; 3 tokens are
-    # fewer than one packed row (T < g) for heads 6 and 9.
+    # g = 4, 8, 2 for heads 6, 9, 12. Every case leaves a partial packed row.
+    # The 2- and 3-token cases with heads 6 and 9 have T < g, so no whole row.
     q, k, v, g = [
         torch.randn(1, total, heads, 128, device="cuda", dtype=torch.bfloat16) * 0.2
         for _ in range(4)
@@ -309,14 +308,14 @@ def test_engine_beta_ending_at_unmapped_page(heads: int, total: int, page_end_te
     page_end_beta = page_end_tensor(beta.numel() * beta.element_size(), beta.dtype)
     page_end_beta.copy_(beta.flatten())
     page_end_beta = page_end_beta.view(beta.shape)
-    slots = torch.tensor([2, 1, 0], device="cuda", dtype=torch.int32)
-    starts = [0, 16, 20] if total == 25 else [0, 1, 2]
+    starts = {25: [0, 16, 20], 3: [0, 1, 2], 2: [0, 1]}[total]
+    slots = torch.tensor([2, 1, 0][: len(starts)], device="cuda", dtype=torch.int32)
     offsets = torch.tensor([*starts, total], device="cuda", dtype=torch.int64)
     a_log = torch.linspace(-2, 1, heads, device="cuda")
     bias = torch.linspace(-1, 1, heads * 128, device="cuda").reshape(heads, 128)
     initial = torch.randn(3, heads, 128, 128, device="cuda", dtype=torch.bfloat16) * 0.1
 
-    def run(beta_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def run(q, k, v, g, beta_input) -> tuple[torch.Tensor, torch.Tensor]:
         state = initial.clone()
         output = kda_prefill(
             q, k, v, g, beta_input, state, slots, offsets, a_log, bias, 128**-0.5, -5.0, "engine"
@@ -324,10 +323,18 @@ def test_engine_beta_ending_at_unmapped_page(heads: int, total: int, page_end_te
         torch.cuda.synchronize()
         return output, state
 
-    expected_output, expected_state = run(beta)
-    output, state = run(page_end_beta)
+    expected_output, expected_state = run(q, k, v, g, beta)
+    output, state = run(q, k, v, g, page_end_beta)
     torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+    # Pad the batch to whole packed rows, so TMA loads the tail tokens' beta too.
+    # The offsets are unchanged, so the padding tokens are never processed.
+    pad = -total % 8
+    padded = [torch.cat([x, x.new_zeros(1, pad, *x.shape[2:])], 1) for x in (q, k, v, g, beta)]
+    padded_output, padded_state = run(*padded)
+    torch.testing.assert_close(padded_output[:, :total], expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(padded_state, expected_state, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("conv_mode", ["separate", "fused_all"])
