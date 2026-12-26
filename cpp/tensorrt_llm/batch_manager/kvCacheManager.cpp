@@ -1241,10 +1241,11 @@ BlockPtr WindowBlockManager::getFreeBlock(GenerationRequest& sequence, executor:
     }
     ++mAllocTotalBlocks;
     // Offloading is an option only when these conditions are met:
-    // 1. Block contains state (evidenced by presence of tokens)
-    // 2. Eviction policy indicated block can be offloaded
-    // 3. At least one free block in secondary memory
-    if (!wantPlaceholder && !block->getUniqueTokens().empty() && canOffload
+    // 1. Block is in the reuse lookup tree (detached blocks cannot be onboarded)
+    // 2. Block contains state (evidenced by presence of tokens)
+    // 3. Eviction policy indicated block can be offloaded
+    // 4. At least one free block in secondary memory
+    if (!wantPlaceholder && !block->isDetached() && !block->getUniqueTokens().empty() && canOffload
         && mEvictionPolicy->getNumFreeBlocks(kSecondaryLevel) > 0)
     {
         // Offload block in primary memory before repurposing
