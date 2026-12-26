@@ -412,6 +412,7 @@ class BeamSearchMetadata:
 
 def _reorder_cache_indirection(
     previous_cache_indirection: torch.Tensor,
+    slots: torch.Tensor,
     predecessor_beams: torch.Tensor,
     seq_lens: torch.Tensor,
     beam_idx_arange: torch.Tensor,
@@ -419,19 +420,16 @@ def _reorder_cache_indirection(
     """Gather each beam's parent history and record its newly emitted token.
 
     Args:
-        previous_cache_indirection: [batch, input_beams, positions] int history.
+        previous_cache_indirection: [capacity, input_beams, positions] int history.
+        slots: [batch] request slots in the history table.
         predecessor_beams: [batch, output_beams] int parent beam indices.
         seq_lens: [batch] int positions of the newly emitted tokens.
         beam_idx_arange: [max_beam_width] int beam indices.
     """
     batch_size, num_beams = predecessor_beams.shape
-    cache_indirection = torch.gather(
-        previous_cache_indirection,
-        dim=1,
-        index=predecessor_beams.long()
-        .unsqueeze(2)
-        .expand(-1, -1, previous_cache_indirection.size(2)),
-    )
+    # Advanced indexing copies the selected paths before writeback, even
+    # when beams swap parents or share a parent.
+    cache_indirection = previous_cache_indirection[slots[:, None], predecessor_beams]
     index = seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
     src = beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
     cache_indirection.scatter_(2, index, src)
@@ -1185,7 +1183,8 @@ def beam_search_sampling_batch_cba(
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
     args.cache_indirection[slots, :num_beams] = _reorder_cache_indirection(
-        args.cache_indirection[slots, :beam_width_in],
+        args.cache_indirection[:, :beam_width_in],
+        slots,
         slot_pred,
         args.seq_lens,
         args.beam_idx_arange,
@@ -1812,7 +1811,8 @@ class BeamSearchHandler:
                 predecessors = predecessor_beams_cuda[rows_cuda, :beam_width]
             store.cache_indirection[slots, :beam_width, :num_positions] = (
                 _reorder_cache_indirection(
-                    store.cache_indirection[slots, :, :num_positions],
+                    store.cache_indirection[:, :, :num_positions],
+                    slots,
                     predecessors,
                     lengths,
                     store.beam_idx_arange,
