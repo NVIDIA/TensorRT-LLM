@@ -33,6 +33,7 @@ from tensorrt_llm.serve.openai_protocol import ResponsesRequest, ResponsesRespon
 from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _get_chat_completion_function_tools,
+    _parse_response_input,
     _response_output_item_to_chat_completion_message,
     _tool_resolution,
     chat_messages_from_responses_input,
@@ -71,6 +72,12 @@ def test_item_role_is_preserved(role):
     msg = _response_output_item_to_chat_completion_message(_message_item(role, "what is 17*23?"))
     assert msg["role"] == role
     assert msg["content"] == "what is 17*23?"
+
+
+def test_harmony_system_message_prefixes_only_first_part():
+    msg = _parse_response_input(_message_item("system", "first ", "second", "third"), [])
+    assert msg.author.role == "developer"
+    assert [part.text for part in msg.content] == ["Instructions:\nfirst ", "second", "third"]
 
 
 def test_all_content_parts_are_kept():
