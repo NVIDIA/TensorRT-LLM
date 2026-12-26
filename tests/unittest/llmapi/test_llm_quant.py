@@ -601,7 +601,7 @@ def test_load_hf_quant_config_compressed_tensors(weights_strategy,
                                                  inputs_strategy,
                                                  expected_algo):
     """LLM-compressor ``compressed-tensors``: strategy combinations map to TRT-LLM algos."""
-    inputs_cfg = {"num_bits": 8, "strategy": inputs_strategy}
+    inputs_cfg = {"num_bits": 8, "type": "float", "strategy": inputs_strategy}
     if inputs_strategy == "group":
         inputs_cfg["group_size"] = 128
     quant_config, _ = ModelConfig.load_hf_quant_config(
@@ -611,6 +611,7 @@ def test_load_hf_quant_config_compressed_tensors(weights_strategy,
                 "group_0": {
                     "weights": {
                         "num_bits": 8,
+                        "type": "float",
                         "strategy": weights_strategy
                     },
                     "input_activations": inputs_cfg,

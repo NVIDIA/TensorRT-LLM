@@ -73,10 +73,12 @@ def test_update_quant_config_from_compressed_tensors_parses_fp8_block_scales():
         _compressed_tensors_config(
             weights={
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "block",
             },
             input_activations={
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "group",
                 "group_size": 128,
             },
@@ -94,12 +96,15 @@ def test_update_quant_config_from_compressed_tensors_parses_fp8_channel():
     update_quant_config_from_compressed_tensors(
         quant_config,
         _compressed_tensors_config(
+            format="float-quantized",
             weights={
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "channel",
             },
             input_activations={
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "token",
             },
             ignore=["lm_head"],
@@ -117,10 +122,12 @@ def test_update_quant_config_from_compressed_tensors_parses_scheme_named_group()
     config = _compressed_tensors_config(
         weights={
             "num_bits": 8,
+            "type": "float",
             "strategy": "channel",
         },
         input_activations={
             "num_bits": 8,
+            "type": "float",
             "strategy": "token",
         },
         ignore=["lm_head"],
@@ -140,10 +147,12 @@ def test_update_quant_config_from_compressed_tensors_rejects_ambiguous_groups():
     config = _compressed_tensors_config(
         weights={
             "num_bits": 8,
+            "type": "float",
             "strategy": "channel",
         },
         input_activations={
             "num_bits": 8,
+            "type": "float",
             "strategy": "token",
         },
     )
@@ -161,10 +170,12 @@ def test_update_quant_config_from_compressed_tensors_rejects_ambiguous_groups():
         (
             {
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "block",
             },
             {
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "group",
                 "group_size": 64,
             },
@@ -200,10 +211,12 @@ def test_update_quant_config_from_compressed_tensors_rejects_group_sizes(
         (
             {
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "tensor",
             },
             {
                 "num_bits": 8,
+                "type": "float",
                 "strategy": "token",
             },
             "Unsupported weights_quant_strategy",
@@ -311,3 +324,72 @@ def test_update_quant_config_from_compressed_tensors_mxfp4_with_fp8_kv_cache():
     # The MXFP4 branch returns early; kv_cache_scheme must still be honored.
     assert quant_config.kv_cache_quant_algo == QuantAlgo.FP8
     assert set(quant_config.exclude_modules) == {"lm_head"}
+
+
+@pytest.mark.parametrize(
+    "weights,input_activations,overrides",
+    [
+        pytest.param(
+            {"num_bits": 8, "type": "int", "strategy": "channel"},
+            {"num_bits": 8, "type": "int", "strategy": "token"},
+            {"format": "int-quantized"},
+            id="int8-w8a8-channel-token",
+        ),
+        pytest.param(
+            {"num_bits": 8, "type": "int", "strategy": "block"},
+            {"num_bits": 8, "type": "int", "strategy": "group", "group_size": 128},
+            {"format": "int-quantized"},
+            id="int8-w8a8-block-group",
+        ),
+        pytest.param(
+            {"num_bits": 8, "type": "float", "strategy": "channel"},
+            {"num_bits": 8, "type": "int", "strategy": "token"},
+            {},
+            id="fp8-weights-int8-activations",
+        ),
+        pytest.param(
+            {"num_bits": 8, "type": "int", "strategy": "channel"},
+            {"num_bits": 8, "type": "float", "strategy": "token"},
+            {},
+            id="int8-weights-fp8-activations",
+        ),
+        pytest.param(
+            {"num_bits": 8, "strategy": "channel"},
+            {"num_bits": 8, "strategy": "token"},
+            {},
+            id="missing-type-defaults-to-int-in-compressed-tensors",
+        ),
+        pytest.param(
+            {"num_bits": 8, "type": "float", "strategy": "channel"},
+            {"num_bits": 8, "type": "float", "strategy": "token"},
+            {"format": "int-quantized"},
+            id="int-quantized-format-mismatch",
+        ),
+        pytest.param(
+            {"num_bits": 8, "type": "float", "strategy": "channel"},
+            {"num_bits": 4, "type": "float", "strategy": "token"},
+            {"format": "float-quantized"},
+            id="mismatched-input-activation-num-bits",
+        ),
+        pytest.param(
+            {"num_bits": 4, "type": "float", "strategy": "tensor_group", "group_size": 16},
+            {"num_bits": 4, "type": "int", "strategy": "tensor_group"},
+            {},
+            id="nvfp4-weights-int-activations",
+        ),
+    ],
+)
+def test_update_quant_config_from_compressed_tensors_rejects_non_fp8_8bit(
+    weights, input_activations, overrides
+):
+    quant_config = QuantConfig()
+    with pytest.raises(ValueError, match="Unsupported quant_bits"):
+        update_quant_config_from_compressed_tensors(
+            quant_config,
+            _compressed_tensors_config(
+                weights=weights,
+                input_activations=input_activations,
+                **overrides,
+            ),
+        )
+    assert quant_config.quant_algo is None

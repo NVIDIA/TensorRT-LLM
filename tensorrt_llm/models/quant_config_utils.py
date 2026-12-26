@@ -80,8 +80,16 @@ def update_quant_config_from_compressed_tensors(
 
     inputs_quant_config = group_config["input_activations"]
     inputs_quant_strategy = inputs_quant_config["strategy"]
+    weights_quant_type = weights_quant_config.get("type")
+    inputs_quant_type = inputs_quant_config.get("type")
 
-    if weights_quant_config["num_bits"] == 8:
+    if (
+        weights_quant_config["num_bits"] == 8
+        and weights_quant_type == "float"
+        and inputs_quant_type == "float"
+        and inputs_quant_config.get("num_bits", 8) == 8
+        and hf_quant_config.get("format") != "int-quantized"
+    ):
         if weights_quant_strategy == "channel":
             if inputs_quant_strategy != "token":
                 raise ValueError(f"Unsupported inputs_quant_strategy: {inputs_quant_strategy}.")
@@ -104,7 +112,8 @@ def update_quant_config_from_compressed_tensors(
             )
     elif (
         weights_quant_config["num_bits"] == 4
-        and weights_quant_config.get("type") == "float"
+        and weights_quant_type == "float"
+        and inputs_quant_type in (None, "float")
         and weights_quant_strategy == "tensor_group"
     ):
         # llm-compressor NVFP4: weights FP4 with FP8 per-group scales
@@ -120,8 +129,11 @@ def update_quant_config_from_compressed_tensors(
         quant_config.group_size = group_size
     else:
         raise ValueError(
-            f"Unsupported quant_bits: {weights_quant_config['num_bits']}. "
-            "Supported: 8 (FP8) or 4 (NVFP4)."
+            f"Unsupported quant_bits: {weights_quant_config['num_bits']} "
+            f"(weights type={weights_quant_type!r}, "
+            f"input_activations type={inputs_quant_type!r}, "
+            f"format={hf_quant_config.get('format')!r}). "
+            "Supported: 8 (FP8, type='float') or 4 (NVFP4, type='float')."
         )
 
     hf_exclude_modules = hf_quant_config.get("modules_to_not_convert", None)
