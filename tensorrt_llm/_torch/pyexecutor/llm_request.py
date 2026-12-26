@@ -1291,8 +1291,14 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.
         self.py_uncached_prefill_tokens: int | None = None
-        # Set once the V2 scheduler has checked that estimate against the prefix cache.
+        # Probe provenance survives temporary filtering and recompute. The validity
+        # flag is cleared when replay or a prefix wait requires a fresh probe.
+        self.py_uncached_prefill_from_probe = False
         self.py_uncached_prefill_probed = False
+        # Only schedulers that retain state allocate an identity token. It
+        # survives recompute, while a new request can reuse the numeric ID.
+        self.py_scheduler_lifetime: object | None = None
+        self.py_demote_epoch: object | None = None
         # Held batch-wait iterations; set past limit on release.
         self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id

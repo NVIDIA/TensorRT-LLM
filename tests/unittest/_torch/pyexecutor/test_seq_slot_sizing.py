@@ -1293,17 +1293,26 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "is_disagg, role, enable_adp, expected_probe, native_admission",
+    ("is_disagg", "role", "parallelism", "expected_probe", "expected_no_walk"),
     [
-        (True, "context", False, True, False),
-        (True, "generation", False, False, True),
-        (True, "context", True, False, False),
-        (False, "context", False, False, True),
+        (True, "context", {}, True, True),
+        (True, "generation", {}, False, True),
+        (
+            True,
+            "context",
+            {"world_size": 2, "tp_size": 2, "enable_attention_dp": True},
+            False,
+            True,
+        ),
+        (False, "context", {}, False, True),
+        (False, "context", {"world_size": 2, "pp_size": 2}, False, False),
+        (False, "context", {"world_size": 2, "tp_size": 2}, False, False),
+        (False, "context", {"world_size": 2, "cp_size": 2}, False, False),
     ],
 )
 @pytest.mark.parametrize("threshold, limit", [(None, None), (0, 0), (24_576, 24)])
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission, threshold, limit
+    monkeypatch, is_disagg, role, parallelism, expected_probe, expected_no_walk, threshold, limit
 ) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -1316,7 +1325,7 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
             captured.update(kwargs)
 
     kv_mgr = object.__new__(KVCacheManagerV2)
-    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_block_reuse = True
     kv_mgr.enable_joint_kv_cache_reuse = False
     resources = {ResourceManagerType.KV_CACHE_MANAGER: kv_mgr}
 
@@ -1335,6 +1344,7 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
             )
         ),
     )
+    native_admission = not is_disagg or role == "generation"
     if native_admission:
         engine.model.runtime_hooks = RuntimeHooks(native_generation_admission=True)
     cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
@@ -1344,12 +1354,13 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
         waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
         context_chunk_cap=cap,
+        context_demote_no_walk=True,
         context_demote_uncached_tokens=threshold,
         context_demote_max_iters=limit,
     )
     monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "4096")
     monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "3")
-    mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
+    mapping = Mapping(**parallelism)
     llm_args = SimpleNamespace(
         extra_resource_managers={},
         env_overrides={"TRTLLM_DISAGG_ROLE": role},
@@ -1372,6 +1383,7 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     assert captured["context_demote_uncached_tokens"] == threshold
     assert captured["context_demote_max_iters"] == limit
     assert captured["context_demotion_probe"] is expected_probe
+    assert captured["context_demote_no_walk"] is expected_no_walk
     assert captured["native_generation_admission"] is native_admission
 
 

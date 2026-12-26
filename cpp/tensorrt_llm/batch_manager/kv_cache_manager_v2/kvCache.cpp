@@ -81,6 +81,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     , mNumReusableTokensBeforePruning(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforePruning : 0)
     , mNumReusableTokensBeforeAlignment(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeAlignment : 0)
     , mEnableRequestStats(enableRequestStats)
+    , mStatsExclusionOverride(isPrefetch ? std::optional<bool>{true} : std::nullopt)
     , mNumCommittedBlocks(0)
     , mTokensPerBlock(manager.tokensPerBlock())
 {
@@ -140,7 +141,10 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     mAvgHistoryLength.update(static_cast<double>(mHistoryLength));
 
     mManager->registerKvCache(this);
-    mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
+    if (!isPrefetch)
+    {
+        mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
+    }
     TLLM_CHECK_DEBUG(_checkSanity());
 }
 
@@ -1112,7 +1116,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     return true;
 }
 
-bool KvCache::prefetch(CacheLevel target)
+bool KvCache::prefetch(CacheLevel target, BackgroundPrefetch* background)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
@@ -1128,6 +1132,7 @@ bool KvCache::prefetch(CacheLevel target)
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
     std::set<Page*> seen;
+    bool hasColdPages = false;
     for (auto const& activePage : _activePages())
     {
         auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId);
@@ -1139,7 +1144,19 @@ bool KvCache::prefetch(CacheLevel target)
         {
             continue;
         }
+        hasColdPages = hasColdPages || page->cacheLevel > target;
         pagesByDestination.at(target).push_back(std::move(page));
+    }
+
+    if (!hasColdPages && (background != nullptr || (target == kHotLevel && mManager->numLocalityDomains() > 1)))
+    {
+        return true;
+    }
+    if (hasColdPages && target == kHotLevel && mManager->numLocalityDomains() > 1)
+    {
+        TLLM_CHECK_WITH_INFO(
+            mLocalityDomainId && *mLocalityDomainId >= 0 && *mLocalityDomainId < mManager->numLocalityDomains(),
+            "GPU prefetch requires a valid locality_domain_id for a localized tier");
     }
 
     try
@@ -1155,9 +1172,13 @@ bool KvCache::prefetch(CacheLevel target)
             for (auto const& page : pagesByDestination[destination])
                 allPages.at(page->lifeCycle).at(page->cacheLevel).push_back(page);
 
-            int64_t const diskBlocksMigrated = storageMgr.prefetch(destination, allPages, localityDomainId());
-            if (diskBlocksMigrated > 0 && _shouldRecordManagerStats())
+            int64_t const diskBlocksMigrated
+                = storageMgr.prefetch(destination, allPages, localityDomainId(), background);
+            // Count actual I/O even when a prefetch contributes no demand samples.
+            if (diskBlocksMigrated > 0 && mManager->config().enableStats && !mManager->isStatsExcluded(id))
+            {
                 mManager->recordDiskPrefetchBlocks(diskBlocksMigrated);
+            }
         }
     }
     catch (OutOfPagesError const&)
@@ -1355,11 +1376,9 @@ void KvCache::close()
     stopCommitting();
     TLLM_CHECK_DEBUG(_checkSanity());
 
-    // Dummy/warmup caches are reserved at the model's full declared context, not at a realistic
-    // sequence length, and mAvgSqrCapacity is an RMS -- so a handful of them dominates the
-    // statistic outright and the tuner sizes pools for sequences that never arrive. They are
-    // already tracked as stats-excluded at creation; honour that here too.
-    if (mCapacity > 0 && !mManager->isStatsExcluded(id))
+    // Prefetch caches have no real prompt. Dummy and warmup caches can reserve
+    // the full context and dominate the RMS. Neither represents demand.
+    if (mCapacity > 0 && !_statsExcluded())
     {
         mAvgCapacity.update(static_cast<double>(mCapacity));
         mManager->updateAvgSqrCapacity(mAvgCapacity.value() * mAvgCapacity.value());
@@ -1425,7 +1444,22 @@ void KvCache::discardPendingStats()
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = mManager->lockExclusive();
     mPendingStats.clear();
-    mManager->clearStatsDirty(id);
+    if (!mStatsExclusionOverride)
+    {
+        mManager->clearStatsDirty(id);
+    }
+}
+
+void KvCache::detachRequestStats()
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = mManager->lockExclusive();
+    if (!mStatsExclusionOverride)
+    {
+        // close() also discards stats. It must preserve a successor's dirty flag.
+        discardPendingStats();
+        mStatsExclusionOverride = mManager->isStatsExcluded(id);
+    }
 }
 
 void KvCache::recordConnectorReuse(int tokenBegin, int tokenEnd)
@@ -1449,6 +1483,11 @@ void KvCache::recordConnectorReuse(int tokenBegin, int tokenEnd)
     }
 }
 
+bool KvCache::_statsExcluded() const
+{
+    return mStatsExclusionOverride ? *mStatsExclusionOverride : mManager->isStatsExcluded(id);
+}
+
 bool KvCache::_shouldRecordStats() const
 {
     return _shouldRecordManagerStats() || _shouldRecordRequestStats();
@@ -1456,7 +1495,7 @@ bool KvCache::_shouldRecordStats() const
 
 bool KvCache::_shouldRecordManagerStats() const
 {
-    return mManager->config().enableStats && !mManager->isStatsExcluded(id);
+    return mManager->config().enableStats && !_statsExcluded();
 }
 
 bool KvCache::_shouldRecordRequestStats() const
@@ -1464,7 +1503,7 @@ bool KvCache::_shouldRecordRequestStats() const
     // Manager stats historically also produced the request delta returned by
     // commitPendingStats().  Preserve that contract while allowing callers to
     // opt in to request-only accounting through mEnableRequestStats.
-    return (mManager->config().enableStats || mEnableRequestStats) && !mManager->isStatsExcluded(id);
+    return (mManager->config().enableStats || mEnableRequestStats) && !_statsExcluded();
 }
 
 void KvCache::_refreshStatsDirtyState()
@@ -3422,6 +3461,38 @@ std::optional<BlockKey> KvCache::committedPrefixKey(int numTokens) const
     auto const& block = mBlocks[BlockOrdinal{numTokens / mTokensPerBlock - 1}].treeBlock;
     return block && block->tokens.size() == static_cast<size_t>(mTokensPerBlock) ? std::optional<BlockKey>{block->key}
                                                                                  : std::nullopt;
+}
+
+BlockKey KvCache::retainedPrefixKey(int numTokens) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = mManager->lockShared();
+    if (mStatus == Status::CLOSED || numTokens <= 0 || numTokens > numCommittedTokens())
+    {
+        throw LogicError("Expected a nonempty prefix of an open committed cache");
+    }
+
+    // The last complete block already covers every preceding token. Rebuild
+    // from the committed sequence if the cache no longer holds that node.
+    int const full = numTokens / mTokensPerBlock;
+    if (full > 0)
+    {
+        auto const& block = mBlocks[BlockOrdinal{full - 1}].treeBlock;
+        if (block && block->tokens.size() == static_cast<size_t>(mTokensPerBlock))
+        {
+            int const end = full * mTokensPerBlock;
+            return end == numTokens
+                ? block->key
+                : Block::makeKey(block->key, mCommittedTokens.data() + end, numTokens - end, mTextOnly);
+        }
+    }
+    auto next = sequenceToBlockchainKeys(mTokensPerBlock, mReuseScope, mCommittedTokens.data(), numTokens, mTextOnly);
+    auto key = next()->key;
+    while (auto const step = next())
+    {
+        key = step->key;
+    }
+    return key;
 }
 
 std::unique_ptr<PlannedDropHandle> KvCache::planCommittedBlockDrop()

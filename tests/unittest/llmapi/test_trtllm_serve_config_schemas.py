@@ -4006,3 +4006,70 @@ def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
         else:
             with pytest.raises(ValidationError):
                 EngramRuntimeConfig.model_validate(settings)
+
+
+def test_host_helper_schema_covers_all_runtime_gates() -> None:
+    from tensorrt_llm.llmapi.llm_args import _KV_CACHE_HOST_HELPER_FIELDS
+
+    assert set(generator._HOST_HELPER_FIELDS_ON) == set(_KV_CACHE_HOST_HELPER_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_config", "loop", "valid"),
+    [
+        *(
+            (kv, loop, valid)
+            for kv in (
+                {"defer_context_only_release": True},
+                {"defer_generation_only_release": True, "deferred_release_thread": True},
+                {"context_prefetch_blocks": 24000},
+            )
+            for loop, valid in (
+                ({}, True),
+                ({"disable_overlap_scheduler": True}, False),
+                ({"pipeline_parallel_size": 2}, False),
+            )
+        ),
+        ({"context_prefetch_blocks": 0}, {"disable_overlap_scheduler": True}, True),
+        ({"context_prefetch_blocks": 0}, {"pipeline_parallel_size": 2}, True),
+        ({"context_prefetch_blocks": 8}, {"pipeline_parallel_size": 1}, True),
+        ({"deferred_release_thread": True}, {}, False),
+        ({"context_prefetch_blocks": 8, "enable_block_reuse": False}, {}, False),
+        ({"defer_context_only_release": True, "use_kv_cache_manager_v2": False}, {}, False),
+    ],
+)
+def test_host_helper_rules_match_runtime(
+    schemas: dict[str, dict], kv_cache_config: dict, loop: dict, valid: bool
+) -> None:
+    """Both schemas accept the KV cache host helper fields exactly when KvCacheConfig and TorchLlmArgs do."""
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+
+    def runtime_accepts() -> bool:
+        try:
+            args = SimpleNamespace(
+                kv_cache_config=KvCacheConfig(**kv_cache_config),
+                disable_overlap_scheduler=loop.get("disable_overlap_scheduler", False),
+                pipeline_parallel_size=loop.get("pipeline_parallel_size", 1),
+            )
+            TorchLlmArgs.validate_defer_generation_only_release(args)
+        except (ValidationError, ValueError):
+            return False
+        return True
+
+    assert runtime_accepts() == valid
+    config = {"kv_cache_config": kv_cache_config, **loop}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            # The worker sections carry the same rules as the root.
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == valid, section
+                if loop:
+                    helper = {"kv_cache_config": kv_cache_config}
+                    assert validator.is_valid({**loop, section: helper}) == valid, section
+                    assert validator.is_valid({**helper, section: loop}) == valid, section

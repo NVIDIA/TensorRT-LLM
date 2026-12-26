@@ -1403,12 +1403,11 @@ class TestCrossCacheV2Lifecycle:
     @pytest.mark.parametrize("with_draft", [False, True])
     def test_executor_updates_cross_context(self, with_cross: bool, with_draft: bool) -> None:
         cross_manager = Mock(spec=KVCacheManagerV2) if with_cross else None
-        executor = SimpleNamespace(
-            kv_cache_manager=Mock(spec=KVCacheManagerV2),
-            draft_kv_cache_manager=Mock(spec=KVCacheManagerV2),
-            enable_joint_kv_cache_reuse=with_draft,
-            resource_manager=Mock(),
-        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_manager = Mock(spec=KVCacheManagerV2)
+        executor.draft_kv_cache_manager = Mock(spec=KVCacheManagerV2)
+        executor.enable_joint_kv_cache_reuse = with_draft
+        executor.resource_manager = Mock()
         executor.resource_manager.get_resource_manager.return_value = cross_manager
         batch = SimpleNamespace(context_requests=[], generation_requests=[])
         PyExecutor._update_v2_context_resources(executor, batch)

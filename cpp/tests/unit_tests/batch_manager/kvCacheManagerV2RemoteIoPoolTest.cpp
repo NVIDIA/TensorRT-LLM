@@ -1413,6 +1413,13 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteToRemoteReadNeverSubmits
     src->commit(span);
     src->close();
 
+    auto const samples = KvCacheIntrospection::poolRebalanceSamples(*manager);
+    ASSERT_GT(samples.first, 0);
+    BackgroundPrefetch hit;
+    ASSERT_TRUE(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &hit));
+    EXPECT_EQ(hit.submittedPages, 0U);
+    EXPECT_EQ(KvCacheIntrospection::poolRebalanceSamples(*manager), samples);
+
     // Evict GPU (level 0) -> Remote1 (level 1).
     TypedVec<PoolGroupIndex, SlotCount> goals0(storage.numPoolGroups(kHotLevel), SlotCount{0});
     for (PoolGroupIndex pg{0}; pg < goals0.size(); ++pg)
@@ -1423,16 +1430,35 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteToRemoteReadNeverSubmits
     storage.waitRemoteIoIdle();
     ASSERT_EQ(dstWriteSubmits.load(std::memory_order_relaxed), 0);
 
-    // Fail Remote1 READ and pressure Remote1 -> Remote2: dstClient MUST NOT receive any WRITE.
-    // On failure, prepareFreeSlots retires Remote1 (dropping its 2 pages and zeroing its capacity) and retries
-    // the goal on Remote1, which then throws OutOfPagesError because Remote1 has 0 remaining slots.
-    failSrcRead.store(true, std::memory_order_release);
     CacheLevel const remoteLevel1{1};
     TypedVec<PoolGroupIndex, SlotCount> goals1(storage.numPoolGroups(remoteLevel1), SlotCount{0});
     for (PoolGroupIndex pg{0}; pg < goals1.size(); ++pg)
     {
         goals1[pg] = storage.getStatistics(remoteLevel1, pg).total;
     }
+    // Remote1 can migrate to Remote2. Background reads must leave it
+    // untouched, including the cancellation hook after a staged read.
+    BackgroundPrefetch read;
+    bool checked = false;
+    read.cancelled = [&]()
+    {
+        checked = true;
+        return true;
+    };
+    auto const reads = srcReadSubmits.load(std::memory_order_relaxed);
+    ASSERT_TRUE(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &read));
+    storage.waitRemoteIoIdle();
+    EXPECT_FALSE(checked);
+    EXPECT_EQ(srcReadSubmits.load(std::memory_order_relaxed), reads);
+    EXPECT_EQ(read.submittedPages, 0U);
+    EXPECT_EQ(KvCacheIntrospection::poolRebalanceSamples(*manager), samples);
+    EXPECT_EQ(dstWriteSubmits.load(std::memory_order_relaxed), 0);
+    srcReadSubmits.store(0, std::memory_order_relaxed);
+
+    // Fail Remote1 READ and pressure Remote1 -> Remote2: dstClient MUST NOT receive any WRITE.
+    // On failure, prepareFreeSlots retires Remote1 (dropping its 2 pages and zeroing its capacity) and retries
+    // the goal on Remote1, which then throws OutOfPagesError because Remote1 has 0 remaining slots.
+    failSrcRead.store(true, std::memory_order_release);
     EXPECT_THROW(storage.prepareFreeSlots(remoteLevel1, goals1), OutOfPagesError);
     storage.waitRemoteIoIdle();
 
@@ -2818,9 +2844,11 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, SyncRunRemoteTransferQuarantinesStagingOn
         WaitBehavior waitBehavior;
         bool throwOnQuiesced;
         char const* label;
+        bool background = false;
     };
 
     Case const cases[] = {
+        {WaitBehavior::kPoisonAndThrow, false, "poison_during_background_read", true},
         {WaitBehavior::kThrow, false, "wait_throws_while_unquiesced"},
         {WaitBehavior::kPoisonAndThrow, false, "wait_poisons_and_throws_while_unquiesced"},
         {WaitBehavior::kTimeoutUnderOom, false, "wait_timeout_unquiesced_under_oom"},
@@ -2902,6 +2930,22 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, SyncRunRemoteTransferQuarantinesStagingOn
             gpuGoals[pg] = storage.getStatistics(kHotLevel, pg).total;
         }
         storage.prepareFreeSlots(kHotLevel, gpuGoals);
+
+        if (tc.background)
+        {
+            BackgroundPrefetch progress;
+            EXPECT_THROW(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &progress), RemoteMemError);
+            EXPECT_FALSE(progress.read.expired());
+            // Progress can outlive the allocator but must not retain its pages or staging lease.
+            EXPECT_TRUE(Poison::poisoned());
+            EXPECT_EQ(storage.reapQuiescedRemoteTransfers(), 0U);
+            manager.reset();
+            EXPECT_TRUE(progress.read.expired());
+            EXPECT_EQ(PoisonHold::count(), 0U);
+            EXPECT_FALSE(readAttemptDestroyed->load(std::memory_order_acquire));
+            EXPECT_TRUE(takePoison().has_value());
+            continue;
+        }
 
         // Restore REMOTE -> GPU synchronously: runRemoteTransfer() MUST throw RemoteMemError (or std::bad_alloc under
         // persistent OOM, never returning normally with a moved-from staging unique_ptr), mark the remote level failed

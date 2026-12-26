@@ -18,6 +18,7 @@ from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequest, LlmRequestState
 from .gen_admission_queue import STATS_LOG_PERIOD_S, GenAdmissionConfig, GenAdmissionWaitingQueue
+from .scheduler import request_lifetime
 
 
 def paused_cap(max_num_active_requests: int) -> int:
@@ -89,6 +90,7 @@ class _Req:  # per-request state; times are rank 0's clock
     resumed_at_iter: Optional[int] = None
     sacrificed: bool = False
     laxity_resume_t: Optional[float] = None
+    lifetime: object | None = None
 
 
 class GenPreemption:
@@ -110,8 +112,17 @@ class GenPreemption:
     laxity_min_frac, laxity_resume_frac = 0.02, 0.01  # x D
     laxity_max_pauses, below_target_max_pauses = 8, 3
 
-    def __init__(self, settings: GenPreemptionConfig, max_num_active_requests: int) -> None:
+    def __init__(
+        self,
+        settings: GenPreemptionConfig,
+        max_num_active_requests: int,
+        *,
+        forward_capacity: Optional[int] = None,
+    ) -> None:
         self.settings = settings
+        self._forward_capacity = (
+            max_num_active_requests if forward_capacity is None else forward_capacity
+        )
         self.slo = settings.target_output_tps is not None
         self.max_paused = paused_cap(max_num_active_requests)
         self._reqs: dict[int, _Req] = {}
@@ -162,7 +173,16 @@ class GenPreemption:
         open_pause = 0.0 if r.paused_t is None else max(0.0, self._now - r.paused_t)
         return r.paused_total + open_pause
 
-    def step(self, active_requests, now, capacity: int, num_active: int, waiting_queue) -> int:
+    def step(
+        self,
+        active_requests,
+        now,
+        capacity: int,
+        num_active: int,
+        waiting_queue,
+        *,
+        retry_paused: bool = False,
+    ) -> int:
         """Track, resume, then pause; returns the admission count (paused
         requests hold no slot)."""
         self._resumed_ids.clear()
@@ -170,8 +190,26 @@ class GenPreemption:
         gen_queue = isinstance(waiting_queue, GenAdmissionWaitingQueue)
         self.observe(active_requests, now, gen_queue and waiting_queue.target_s is not None)
         num_active -= len(self._paused)
-        num_active += self._resume(capacity - num_active)
-        if num_active >= capacity and gen_queue:
+        # Handoff and prefetch slots can admit transfers but cannot run a decode.
+        free_slots = capacity - num_active
+        if self._paused and free_slots > 0 and capacity > self._forward_capacity:
+            receiving = sum(
+                req.state
+                in (
+                    LlmRequestState.DISAGG_GENERATION_INIT,
+                    LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+                )
+                for req in active_requests
+            )
+            free_slots = min(free_slots, self._forward_capacity - (num_active - receiving))
+        if retry_paused and self._paused:
+            # An empty KV-blocked pass left a forward slot unused. A resident
+            # holder can try it even if a pending INIT fills admission.
+            free_slots = max(1, free_slots)
+        num_active += self._resume(free_slots)
+        # A forced resume can put us over capacity. Pausing one decode then
+        # would consume its pause budget without admitting a waiting request.
+        if num_active == capacity and gen_queue and not retry_paused:
             victim = self._victim(active_requests, waiting_queue.num_at_risk(self.slack_s))
             if victim is not None:
                 self._pause(victim)
@@ -179,8 +217,10 @@ class GenPreemption:
         return num_active
 
     def record_displaced(self, req) -> None:
-        """Charge an unscheduled live decode interval as a bounded pause."""
-        if req.py_request_id not in self._paused:
+        """A missed forward is a policy pause only if this decode can yield."""
+        if len(self._paused) >= self.max_paused or not self._eligible(req):
+            return
+        if not self.slo or self._slo_victim([req], allow_sacrifice=False) is not None:
             self._pause(req)
 
     def observe(self, active_requests, now: Optional[float], target_ready: bool = False) -> None:
@@ -192,8 +232,15 @@ class GenPreemption:
             rid = req.py_request_id
             seen.add(rid)
             r = self._reqs.get(rid)
+            lifetime = request_lifetime(req)
+            if r is not None and r.lifetime is not lifetime:
+                self._on_left(r, target_ready)
+                self._paused.pop(rid, None)
+                self._resumed_ids.discard(rid)
+                self._forced_resumed_ids.discard(rid)
+                r = None
             if r is None:
-                r = self._reqs[rid] = _Req(order=self._order, first_seen=now)
+                r = self._reqs[rid] = _Req(order=self._order, first_seen=now, lifetime=lifetime)
                 self._order += 1
             if r.first_seen is None:
                 r.first_seen = now
@@ -323,7 +370,7 @@ class GenPreemption:
             else min(candidates, key=self._key, default=None)
         )
 
-    def _slo_victim(self, candidates: list):
+    def _slo_victim(self, candidates: list, *, allow_sacrifice: bool = True):
         """The largest laxity (>= 0.02 D), else the longest resident request
         already below the target, else a new sacrifice if the credit allows."""
         min_laxity = self.laxity_min_frac * (self.mean_decode_s or 0.0)
@@ -342,7 +389,7 @@ class GenPreemption:
             return min(lax, key=lambda e: e[0])[1]
         if below:
             return min(below, key=self._key)
-        if fresh and self.credit >= 1.0:
+        if allow_sacrifice and fresh and self.credit >= 1.0:
             victim = min(fresh, key=self._key)
             self._reqs[victim.py_request_id].sacrificed = True
             self.credit -= 1.0
@@ -417,4 +464,10 @@ def create_gen_preemption(executor, settings: Optional[GenPreemptionConfig]):
             logger.info(f"[gen_preempt] GEN slot preemption (pause in place) enabled: {settings}")
         else:
             logger.warning(f"[gen_preempt] GEN slot preemption disabled: {reason}")
-    return None if reason else GenPreemption(settings, executor.max_num_active_requests)
+    if reason:
+        return None
+    return GenPreemption(
+        settings,
+        executor.max_num_active_requests,
+        forward_capacity=executor.scheduler.max_num_requests,
+    )

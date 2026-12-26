@@ -9914,6 +9914,110 @@ class TestVetoedContextChunk:
             manager.free_resources(request)
 
 
+@pytest.fixture
+def per_request_reuse_manager() -> KVCacheManagerV2:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            enable_block_reuse=True, max_gpu_total_bytes=16 << 20, host_cache_size=16 << 20
+        ),
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=128,
+        head_dim=1024,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=4096,
+        enable_stats=True,
+    )
+    try:
+        yield manager
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.timeout(60)
+def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_manager) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.host_helper import PREFETCH, RELEASE
+
+    manager = per_request_reuse_manager
+    prompt = list(range(1, 14))
+    first = _make_context_request(1, prompt, "c1")
+    batch = _prepare_context_resources(manager, first)
+    assert manager.prepare_context(first)
+    assert manager.resize_context(first, num_tokens=first.context_remaining_length)
+    buffer = manager.get_buffers(0)
+    assert buffer is not None
+    count = (len(prompt) - 1) // TOKENS_PER_BLOCK
+    initial = manager.get_batch_cache_indices([first.py_request_id], layer_idx=0)[0]
+    assert len(initial) >= count
+    for value, page in enumerate(initial[:count], 1):
+        buffer[page].fill_(value)
+    first.context_current_position = first.prompt_len
+    _update_context_resources(manager, batch)
+    manager.free_resources(first)
+
+    # Private pages evict the entire prefix without introducing another reusable key.
+    core = manager.impl
+    request = _make_context_request(2, prompt, "c2")
+    helper = manager.enable_host_helper(
+        torch.cuda.current_device(), releases=True, prefetch_blocks=8
+    )
+    assert helper is not None
+    filler = core.create_kv_cache()
+    try:
+        assert filler.resume(CudaStream(torch.cuda.current_stream().cuda_stream))
+        assert filler.resize(core.get_storage_statistics(GPU_LEVEL)[0].total * TOKENS_PER_BLOCK)
+        assert core.probe_reuse(ReuseScope(), prompt[:-1]) == len(prompt) - 1
+        # The filler owns the hot pool. Erase the old bytes so returning
+        # the same slots without restoring them cannot satisfy the check.
+        buffer.zero_()
+        torch.cuda.current_stream().synchronize()
+        before = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
+        # Only the worker can free the GPU pages needed by the queued restore.
+        helper.submit(RELEASE, filler.close)
+        assert manager.offer_context_prefetch([request]) == 1
+        helper.begin_forward(may_capture=False)
+        try:
+            deadline = time.monotonic() + 10
+            while not helper.num_run[PREFETCH] and time.monotonic() < deadline:
+                time.sleep(0.001)
+            helper.raise_pending_error()
+            assert helper.num_run[RELEASE] == helper.num_run[PREFETCH] == 1
+        finally:
+            helper.end_forward()
+        # Inline admission could otherwise hide a skipped or failed prefetch.
+        restored = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
+        assert restored > before
+        batch = _prepare_context_resources(manager, request)
+        assert manager.prepare_context(request)
+        assert request.context_current_position == len(prompt) - 1
+        assert manager.resize_context(request, num_tokens=request.context_remaining_length)
+        request.context_current_position = request.prompt_len
+        _update_context_resources(manager, batch)
+        assert core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks == restored
+        index = manager.index_mapper.get_index(request.py_request_id)
+        pages = manager.host_kv_cache_block_offsets[0, index * manager.max_beam_width, 0]
+        torch.cuda.synchronize()
+        reused_pages = pages[: (len(prompt) - 1) // TOKENS_PER_BLOCK].tolist()
+        assert BAD_PAGE_INDEX not in reused_pages
+        assert len(set(reused_pages)) == len(reused_pages)
+        restored_pages = manager.get_batch_cache_indices([request.py_request_id], layer_idx=0)[0]
+        assert len(restored_pages) >= count
+        for value, page in enumerate(restored_pages[:count], 1):
+            assert torch.all(buffer[page] == value).item()
+    finally:
+        manager.stop_host_helper()
+        if not helper.num_run[RELEASE]:
+            filler.close()
+        manager.free_resources(request)
+
+
 # Ranks 1 through 5 have the same history and active state for these lengths.
 @pytest.mark.parametrize("rank", [0, 1, 6, 7])
 def test_helix_generation_dummy_cache_covers_speculative_positions(

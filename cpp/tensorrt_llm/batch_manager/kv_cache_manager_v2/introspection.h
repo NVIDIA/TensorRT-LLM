@@ -204,6 +204,8 @@ public:
 
     // White-box test hooks: mutate auto-tuner state so accuracy tests can force a
     // pool rebalance. Reach KvCacheManager's private members via friendship.
+    //! Sample count and moving average reused length.
+    static std::pair<int, double> poolRebalanceSamples(KvCacheManager const& manager);
     static void setNumSampledKvCaches(KvCacheManager& manager, int value);
     static void setLastAdjustmentTime(KvCacheManager& manager, double value);
     static void setTargetRatioListGpu(KvCacheManager& manager, TypedVec<PoolGroupIndex, float> value);

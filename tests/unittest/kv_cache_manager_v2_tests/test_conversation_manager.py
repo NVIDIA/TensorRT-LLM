@@ -87,9 +87,12 @@ def native_cache() -> Iterator[SimpleNamespace]:
 def test_cached_block_keys_match_native_hash_chain(native_cache: SimpleNamespace) -> None:
     tokens = list(range(16))
     cache = native_cache.create(tokens, "scope")
-    for length in (4, 8, 16):
+    for length in (1, 4, 6, 8, 15, 16):
         keys = native.sequence_to_blockchain_keys(4, cache.reuse_scope, tokens[:length])
-        assert cache._get_committed_prefix_key(length) == deque(keys, maxlen=1)[0][1]
+        expected = deque(keys, maxlen=1)[0][1]
+        assert cache._retained_prefix_key(length) == expected
+        if length % 4 == 0:
+            assert cache._get_committed_prefix_key(length) == expected
     assert cache._get_committed_prefix_key(0) is None
     assert cache._get_committed_prefix_key(20) is None
     cache.close()
@@ -153,3 +156,31 @@ def test_cached_forks_keep_older_plans_within_the_limit(native_cache: SimpleName
     assert native_cache.manager.probe_reuse(scope, a_tokens) == 0
     assert native_cache.manager.probe_reuse(scope, b_tokens) == len(b_tokens)
     assert native_cache.manager.probe_reuse(scope, c_tokens) == len(c_tokens)
+
+
+def test_drop_extended_turns_native_text_then_media_and_tail_replace(
+    native_cache: SimpleNamespace,
+) -> None:
+    """Appending media extends a text turn. Replacing part of its tail forks it."""
+    suffix = native.gen_multimodal_cache_key_tokens(0, b"\xab" * 32, 2)
+    replacement = native.gen_multimodal_cache_key_tokens(0, b"\xcd" * 32, 1)
+    for replace in (False, True):
+        conv = ConversationManager(max_num_turns=2, drop_extended_turns=True)
+        salt = "fork" if replace else "extend"
+        scope = native.ReuseScope(salt=salt)
+        other = list(range(100, 108))
+        text = list(range(10))
+        prefix = [*text[:-1], *replacement] if replace else text
+        last = [*prefix, *suffix]
+        for rid, tokens in enumerate((other, text, last), start=1):
+            req = _request(rid, salt)
+            cache = native_cache.create(tokens, salt)
+            conv.prepare_request(req)
+            conv.save_drop_plan(req, cache)
+            cache.close()
+
+        assert native_cache.manager.probe_reuse(scope, other) == (0 if replace else len(other))
+        assert native_cache.manager.probe_reuse(scope, last) == len(last)
+        if replace:
+            assert native_cache.manager.probe_reuse(scope, text) >= 8
+        conv.clear()

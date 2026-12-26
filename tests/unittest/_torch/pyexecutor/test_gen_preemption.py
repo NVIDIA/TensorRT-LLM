@@ -3,6 +3,7 @@
 """GEN preemption policy, startup prerequisites, and resident-state regressions."""
 
 import math
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -24,6 +25,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
     _Req,
     create_gen_preemption,
 )
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import GenPreemptionConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -41,6 +43,7 @@ def request(rid, **overrides):
         prompt_len=1000,
         py_max_new_tokens=4096,
         is_dummy_request=False,
+        py_request_termination_requested=False,
         generated=100,
         py_batch_idx=rid,
     )
@@ -178,6 +181,8 @@ def test_admission_pause_and_resume(settings):
     reqs = running(p, 4)
     at_risk = queue([(1.0, 9.2)])
     assert p.step(reqs, 100.0, 5, 4, at_risk) == 4  # a free slot
+    # Over capacity after a resume, a single pause would not open a seat.
+    assert p.step(reqs, 100.0, 3, 4, at_risk) == 4 and not p.paused_ids
     assert p.step(reqs, 100.0, 4, 4, queue([(1.0, 1.0)])) == 4
     assert p.step(reqs, 100.0, 4, 4, at_risk) == 3 and p.paused_ids == {3}
     assert p.step(reqs[1:], 100.1, 4, 3, queue()) == 3 and not p.paused_ids
@@ -186,6 +191,36 @@ def test_admission_pause_and_resume(settings):
     assert p.step(reqs, 107.5, 4, 5, queue()) == 4 and p.paused_ids
     assert p.step(reqs, 108.5, 4, 5, queue()) == 5 and not p.paused_ids
     assert p.stats["forced"] == 1
+
+
+@pytest.mark.parametrize("receiving", [False, True])
+def test_resume_uses_forward_capacity_with_a_handoff_seat(receiving):
+    executor = SimpleNamespace(
+        scheduler=SimpleNamespace(set_gen_paused_ids=Mock(), max_num_requests=1),
+        max_num_active_requests=2,
+        _gen_admission=AUTO,
+        dist=SimpleNamespace(rank=0),
+        resource_manager=SimpleNamespace(resource_managers={}),
+        kv_cache_manager=None,
+        draft_kv_cache_manager=None,
+    )
+    p = create_gen_preemption(executor, ON)
+    paused, decoding = request(0), request(1)
+    transfer = request(2, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+    p.observe([paused, decoding, transfer], 100.0)
+    p._pause(paused)
+    # Cancelling the decode leaves room to resume alongside the transfer.
+    if receiving:
+        assert p.step([paused, transfer], 100.1, 2, 2, queue()) == 2
+        assert p.resumed_ids == {0} and not p.forced_resumed_ids
+        return
+
+    # Cancelling the transfer frees only the handoff seat.
+    assert p.step([paused, decoding], 100.1, 2, 2, queue()) == 1
+    assert p.paused_ids == {0}
+    # At the deadline the resume must count as forced so the executor tracks displacement.
+    assert p.step([paused, decoding], 100.0 + p.max_pause_s, 2, 2, queue()) == 2
+    assert p.forced_resumed_ids == {0}
 
 
 @pytest.mark.parametrize(
@@ -339,7 +374,12 @@ def test_decisions_are_rank_identical(settings):
             p.step(reqs, 100.0, 4, 4, queue([(1, 9.2)]))
             p.step(reqs[1:], 103.0, 4, 3, queue())
             complete(p, tokens=50)
-        results.append((p.credit, p.theta, p.paused_ids, repr(p._reqs)))
+        # A lifetime identifies the local request object, not a cross-rank value.
+        assert p._reqs.keys() == {req.py_request_id for req in reqs[1:]}
+        for req in reqs[1:]:
+            assert p._reqs[req.py_request_id].lifetime is req.py_scheduler_lifetime
+        states = [(rid, replace(state, lifetime=None)) for rid, state in p._reqs.items()]
+        results.append((p.credit, p.theta, p.paused_ids, states))
     assert results[0] == results[1] == results[2]
 
 
@@ -352,7 +392,7 @@ def test_startup(failure):
     target = object.__new__(KVCacheManagerV2)
     target.max_admissible_sequences = 352
     ex = SimpleNamespace(
-        scheduler=Mock(spec=["set_gen_paused_ids"]),
+        scheduler=Mock(spec=["set_gen_paused_ids"], max_num_requests=128),
         _gen_admission=AUTO,
         enable_attention_dp=False,
         dist=SimpleNamespace(has_pp=False, rank=0),
@@ -469,6 +509,10 @@ def executor_for_preemption(p, reqs, scheduler):
         _cap_context_by_total_kv_len=lambda requests: requests,
         _maybe_record_hang_diagnostic_phase=Mock(),
     )
+    executor.model_engine = SimpleNamespace(spec_config=None)
+    executor.disagg_gen_prefetch_requests = 0
+    PyExecutor._configure_decode_drafts(executor, None)
+    executor._retained_decode_ids = MethodType(PyExecutor._retained_decode_ids, executor)
     executor._cancelled_disagg_model_request_ids = MethodType(
         PyExecutor._cancelled_disagg_model_request_ids, executor
     )
@@ -479,6 +523,181 @@ def executor_for_preemption(p, reqs, scheduler):
         PyExecutor._fit_encoder_requests_to_encoder_step, executor
     )
     return executor
+
+
+@pytest.mark.parametrize("preemption", [False, True])
+def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy() if preemption else None
+    reqs = [request(1), request(2)]
+    if p is not None:
+        p.observe(reqs, 100.0)
+        p._pause(reqs[1])
+        p.step(reqs, 108.0, 1, 2, queue())
+        assert p.forced_resumed_ids == {2}
+    scheduler = Mock()
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], reqs[1:], [], [], 1, kv_blocked_ids=frozenset({1})
+    )
+    ex = executor_for_preemption(p, reqs, scheduler)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {1}
+    assert reqs[0].py_batch_idx == 1
+    assert p is None or not p.paused_ids
+
+    # The receiver now fills the only forward seat before the blocked
+    # request is examined. There is no new KV_BLOCKED result this pass.
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {1}
+    assert p is None or not p.paused_ids
+
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[:1], [], [], 1)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert 1 not in scheduled.paused_in_place_ids
+
+    # An ADP veto skips the forward. Only an executed retry ends protection.
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    assert PyExecutor._schedule(ex)[0].paused_in_place_ids == {1}
+    ex._kv_host_helper = None
+    ex._forward_step_impl = Mock()
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[:1], [], [], 1)
+    PyExecutor._forward_step(ex, PyExecutor._schedule(ex)[0])
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], [], [], [], 0)
+    assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
+
+
+@pytest.mark.parametrize("preemption, handoff", [(False, True), (True, True), (False, False)])
+def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, handoff):
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy() if preemption else None
+    reqs = [request(i) for i in range(1, 7)]
+    scheduler = Mock()
+    ex = executor_for_preemption(p, reqs, scheduler)
+    ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.DFLASH)
+    ex.disagg_gen_prefetch_requests = 0 if handoff else 1
+    v2 = SimpleNamespace(reserves_handoff_seat=handoff, max_num_requests=1)
+    PyExecutor._configure_decode_drafts(ex, v2)
+    ex.inflight_req_ids = {3}
+    ex.canceled_req_ids = [4]
+    reqs[4].py_request_termination_requested = True
+    if p is not None:
+        p.observe(reqs, 100.0)
+        p._pause(reqs[0])
+        p.step(reqs, 108.0, 1, len(reqs), queue())
+        assert p.forced_resumed_ids == {1}
+
+    # Decode 2 has never been KV blocked. Decode 1 has just taken its seat.
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], reqs[:1], [], [], 1, failed_requests=[reqs[5]]
+    )
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {2}
+    assert not ex._kv_blocked_drafts
+    if p is not None:
+        assert p.paused_ids == {2}
+        assert reqs[1].py_batch_idx is None
+    else:
+        # Without either source of extra admissions, don't retain stale slots.
+        ex.disagg_gen_prefetch_requests = 0
+        v2.reserves_handoff_seat = False
+        PyExecutor._configure_decode_drafts(ex, v2)
+        assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
+
+
+def test_nonforced_resume_protects_only_live_parallel_drafts() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy()
+    reqs = [request(1), request(2)]
+    p.observe(reqs, 100.0)
+    p._pause(reqs[0])
+    p.step(reqs, 100.01, 1, 2, None, retry_paused=True)
+    assert p.resumed_ids == {1} and not p.forced_resumed_ids
+    p.step(reqs, 100.02, 1, 2, None)
+    assert not p.resumed_ids
+    ex = executor_for_preemption(p, reqs, Mock())
+    v2 = SimpleNamespace(reserves_handoff_seat=False, max_num_requests=1)
+    out = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    for mode in (SpeculativeDecodingMode.DFLASH, SpeculativeDecodingMode.DSPARK):
+        ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=mode)
+        PyExecutor._configure_decode_drafts(ex, v2)
+        assert ex._retained_decode_ids(out, set()) == {1}
+        assert not p.paused_ids
+        # A stale pause cannot stand in for the displaced resident.
+        stale = request(3)
+        p.observe([*reqs, stale], 100.03)
+        p._pause(stale)
+        assert 1 in ex._retained_decode_ids(out, set())
+        p.observe(reqs, 100.03)
+        assert not p.paused_ids
+    ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.MTP)
+    ex.disagg_gen_prefetch_requests = 1
+    PyExecutor._configure_decode_drafts(ex, v2)
+    assert not ex._retained_decode_ids(out, set())
+
+
+def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():
+    p = policy()
+    req = request(1)
+    p.observe([req], 100.0)
+    p._pause(req)
+    assert p.paused_ids == {1}
+    p.observe([request(1)], 101.0)
+    assert not p.paused_ids
+    assert p._reqs[1].pauses == 0
+
+
+def test_displaced_decode_respects_pause_limits():
+    p = policy(max_per_request=1, max_paused=1)
+    a, b = running(p)
+    p.record_displaced(a)
+    p.record_displaced(b)
+    assert p.paused_ids == {0}
+    for now, displaced in [(108.0, b), (116.0, a)]:
+        p.step([a, b], now, 1, 2, None)
+        displaced.py_decoding_iter += p.hysteresis_iters
+        p.record_displaced(displaced)
+    assert not p.paused_ids
+    assert p.stats["paused"] == p.stats["resumed"] == 2
+
+
+def test_displacement_cannot_spend_slo_credit():
+    p = policy(SLO)
+    reqs = running(p)
+    p.credit = 1.0
+    p.observe(reqs, 102.5)
+    assert p.laxity(reqs[0]) == 0.0
+    p.record_displaced(reqs[0])
+    assert not p.paused_ids and p.credit == 1.0 and not p._reqs[0].sacrificed
+
+
+def test_kv_block_drops_draft_protection_when_ownership_ends():
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    reqs = [request(i) for i in range(1, 9)]
+    scheduler = Mock()
+    ex = executor_for_preemption(None, reqs, scheduler)
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], [], [], [], 0, kv_blocked_ids=frozenset(range(1, 9))
+    )
+    PyExecutor._schedule(ex)
+    ex.active_requests = reqs[:-1]  # 8 completed and left the active list.
+    ex.canceled_req_ids = [7]
+    reqs[5].py_request_termination_requested = True
+    reqs[4].state = LlmRequestState.GENERATION_COMPLETE
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], [], [reqs[3]], [], 0, recompute_paused_requests=[reqs[2]], failed_requests=[reqs[1]]
+    )
+    assert PyExecutor._schedule(ex)[0].paused_in_place_ids == {1}
+    ex.active_requests = [request(1)]
+    assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
 @pytest.mark.parametrize("kind", ["dflash", "dspark"])
@@ -510,6 +729,8 @@ def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
     worker._ctx_len[slots[2]] = 77
     for now, expected, paused in [(108.0, [1], {2}), (110.0, [1], {2}), (116.0, [2], {1})]:
         if now == 116.0:
+            # Eight seconds of decoding make the first request eligible again.
+            reqs[0].py_decoding_iter += p.hysteresis_iters
             assert p.step(reqs, now, 1, 2, queue()) == 2
             assert p.stats["forced"] == 2 and p._reqs[2].paused_total == 8.0
         else:

@@ -335,6 +335,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         expected_donors: int = 0,
         gpu_quota: int = 32 << 20,
         value_size: int | None = None,
+        keep_copy_after_restore: bool = False,
     ):
         layers = []
         for lid in range(2):
@@ -364,6 +365,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
                 transfer_timeout_ms,
                 wait_timeout_ms=wait_timeout_ms,
                 expected_donors=expected_donors,
+                keep_copy_after_restore=keep_copy_after_restore,
             )
         )
         return KVCacheManagerConfig(
@@ -453,6 +455,176 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         # The pages were promoted on reuse: the prompt is cached on the GPU now.
         after = self._residency(prompt)
         self.assertGreater(after[0], 0, after)
+
+    def test_nixl_prefetch_revalidates_before_publishing(self) -> None:
+        if self.transport != "nixl":
+            self.skipTest("Mapped transfers need no host wait")
+        self.cfg = self._config(with_host=False)
+        self.manager = KVCacheManager(self.cfg)
+        self.engine = FakeEngine(self.cfg)
+        stream_holder = base.CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        prompt = self._prompt(4 * self.tokens_per_block)
+        self._prefill(prompt, stream)
+        cold = self._push_to_last_level(prompt, stream)
+        self.assertTrue(self.manager.resize(cast(CacheLevel, CacheLevel(0)), 64 << 20))
+        scope = base.ReuseScope()
+        prefetch = self.manager._prefetch_reuse_to_gpu
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=lambda: True), (0, False))
+        self.assertEqual(self._residency(prompt), cold)
+
+        # The cancellation check runs after the remote read and before
+        # publication. Replace GPU backing in that gap without cancelling.
+        version = self.manager.get_reuse_state_version()
+
+        def sleep_and_wake() -> bool:
+            self.manager.release_gpu_memory(discard=False)
+            self.manager.materialize_gpu_memory()
+            return False
+
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=sleep_and_wake), (0, False))
+        self.assertGreater(self.manager.get_reuse_state_version(), version)
+        self.assertEqual(self._residency(prompt), cold)
+
+        # A staged read publishes one migration group. Attention and SSM
+        # need not move together, so check the hot slots before demand reuse.
+        def hot_pages() -> int:
+            return sum(s.evictable for s in self.manager.get_storage_statistics(CacheLevel(0)))
+
+        before = hot_pages()
+        moved, insufficient_slots = prefetch(scope, prompt)
+        self.assertGreater(moved, 0)
+        self.assertFalse(insufficient_slots)
+        self.assertEqual(hot_pages() - before, moved)
+        self._reuse_and_check(prompt, stream)
+
+    def test_staged_prefetch_does_not_own_partial_demand_retention(self) -> None:
+        if self.transport != "nixl":
+            self.skipTest("Mapped transfers need no host wait")
+        cfg = self._config(with_host=False)
+        self.cfg = replace(cfg, layers=cfg.layers[:1], enable_partial_reuse=True)
+        self.manager = KVCacheManager(self.cfg)
+        self.engine = FakeEngine(self.cfg)
+        stream_holder = base.CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        retention = base.KvCacheRetentionConfig(
+            [base.KvCacheRetentionConfig.TokenRangeRetentionConfig(0, None, 90, None)]
+        )
+        for partial in (False, True):
+            prompt = self._prompt(self.tokens_per_block)
+            self._prefill(prompt, stream)
+            # Uncommitted pressure evicts the prompt and frees the hot slots
+            # on close. Committed pressure would leave only evictable slots.
+            hot = CacheLevel(0)
+            pressure = self.manager.create_kv_cache()
+            try:
+                self.assertTrue(pressure.resume(stream))
+                slots = self.manager.get_storage_statistics(hot)[0].total
+                pressure.capacity = slots * self.tokens_per_block
+            finally:
+                pressure.close()
+            _sync_device()
+            self.assertEqual(self._residency(prompt), [0, len(prompt)])
+            self.assertGreaterEqual(self.manager.get_storage_statistics(hot)[0].free, 2)
+            prefix = prompt[:-1]
+            priorities = []
+
+            def claim_partial() -> bool:
+                kv = self.manager.create_kv_cache(
+                    input_tokens=prefix,
+                    expected_prompt_length=len(prefix),
+                    kv_cache_retention_config=retention,
+                )
+                try:
+                    self.assertEqual(sum(kv.cached_tokens_by_level), len(prefix))
+                    self.assertTrue(kv.resume(stream))
+                    priorities.extend(kv.get_page_priorities(0))
+                finally:
+                    kv.close()
+                return True
+
+            result = self.manager._prefetch_reuse_to_gpu(
+                base.ReuseScope(), prefix if partial else prompt, is_cancelled=claim_partial
+            )
+            self.assertEqual(priorities, [90])
+            self.assertEqual(result, (0, False))
+
+    def _prepare_nixl_prefetch(self, *, keep_copy: bool) -> tuple[base.CachedCudaStream, list]:
+        if self.transport != "nixl":
+            self.skipTest("Mapped transfers need no host wait")
+        cfg = self._config(with_host=False, keep_copy_after_restore=keep_copy)
+        self.cfg = replace(cfg, layers=cfg.layers[:1])
+        self.manager = KVCacheManager(self.cfg)
+        self.engine = FakeEngine(self.cfg)
+        stream_holder = base.CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        prompt = self._prompt(4 * self.tokens_per_block)
+        self._prefill(prompt, stream)
+        self._push_to_last_level(prompt, stream)
+        self.assertTrue(self.manager.resize(cast(CacheLevel, CacheLevel(0)), 64 << 20))
+        return stream_holder, prompt
+
+    def test_keep_copy_remote_demand_reuses_the_cold_slot(self) -> None:
+        stream_holder, prompt = self._prepare_nixl_prefetch(keep_copy=True)
+        stream = cast(CudaStream, stream_holder.handle)
+        cold = CacheLevel(1)
+        before = self.manager.get_storage_statistics(cold)[0]
+        moved = self.manager._prefetch_reuse_to_gpu(
+            base.ReuseScope(), prompt, is_cancelled=lambda: self.fail("Unexpected staged read")
+        )
+        self.assertEqual(moved, (0, False))
+        self._reuse_and_check(prompt, stream)
+        self.assertEqual(
+            self.manager.get_storage_statistics(cold)[0].retained_copies,
+            before.retained_copies + len(prompt) // self.tokens_per_block,
+        )
+        restored = _introspection.disk_copy_counters(self.manager)
+        self._push_to_last_level(prompt, stream)
+        reused = _introspection.disk_copy_counters(self.manager)["reused"] - restored["reused"]
+        self.assertGreaterEqual(reused, len(prompt) // self.tokens_per_block)
+
+    def test_partial_nixl_prefetch_releases_unread_pages(self) -> None:
+        stream_holder, prompt = self._prepare_nixl_prefetch(keep_copy=False)
+        stream = cast(CudaStream, stream_holder.handle)
+        hot, cold = CacheLevel(0), CacheLevel(1)
+        filler = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(filler.resume(stream))
+            free = self.manager.get_storage_statistics(hot)[0].free
+            self.assertGreater(free, 1)
+            filler.capacity = (free - 1) * self.tokens_per_block
+            self.assertEqual(self.manager.get_storage_statistics(hot)[0].free, 1)
+            before = self.manager.get_storage_statistics(cold)[0]
+
+            def restore_before_publication() -> bool:
+                self.assertEqual(
+                    self.manager.get_storage_statistics(cold)[0].evictable, before.evictable - 1
+                )
+                filler.close()
+                self.assertFalse(self.manager.resize(cold, 256 << 20))
+                self.assertEqual(self.manager.get_storage_statistics(cold)[0].total, before.total)
+                hot_slots = self.manager.get_storage_statistics(hot)[0].total
+                self.assertFalse(self.manager.resize(hot, 32 << 20))
+                self.assertEqual(self.manager.get_storage_statistics(hot)[0].total, hot_slots)
+                self._reuse_and_check(prompt, stream)
+                version = self.manager.get_reuse_state_version()
+                with self.assertRaises(base.ResourceBusyError):
+                    self.manager.release_gpu_memory(discard=False)
+                self.assertTrue(self.manager.is_memory_ready())
+                self.assertEqual(self.manager.get_reuse_state_version(), version)
+                return True
+
+            moved = self.manager._prefetch_reuse_to_gpu(
+                base.ReuseScope(), prompt, is_cancelled=restore_before_publication
+            )
+            self.assertEqual(moved, (0, False))
+            self.assertTrue(self.manager.resize(cold, 256 << 20))
+            self.assertLess(self.manager.get_storage_statistics(cold)[0].total, before.total)
+            self.manager.release_gpu_memory(discard=False)
+            self.manager.materialize_gpu_memory()
+            self.assertTrue(self.manager.is_memory_ready())
+        finally:
+            filler.close()
 
     def test_round_trip_through_host_and_remote(self) -> None:
         """GPU -> host -> remote on eviction (codec encode, host-to-remote WRITE), remote -> GPU on reuse."""

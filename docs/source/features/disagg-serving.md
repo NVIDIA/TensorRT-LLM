@@ -746,6 +746,47 @@ configurations are rejected at startup. It affects only generation-only
 requests, so it has no effect on context servers or aggregated serving (startup
 logs a warning when the server has no cache transceiver).
 
+### Overlapping context cache work with inference
+
+On a context server, `kv_cache_config.defer_context_only_release: true`
+defers the close of a finished context request until the next forward.
+Its KV transfer must have finished first. The same V2, overlap and pipeline
+requirements as for generation releases apply.
+
+With either release option, set `kv_cache_config.deferred_release_thread: true`
+to move closes into GPU wait periods and eager context forwards. A KV cache
+lender keeps closes on the executor. Workers that schedule in lockstep
+(context parallelism or tensor parallelism without attention DP) keep both
+releases and prefetch on the executor's normal path.
+
+For repeated prefixes with a host or disk tier, `kv_cache_config.context_prefetch_blocks`
+bounds the number of unclaimed blocks the worker can restore ahead of time.
+It needs V2, block reuse, overlap and eager context forwards. A prefix whose
+whole charge exceeds the remaining budget is skipped. Each waiting request
+gets at most one speculative lookup before admission. If the GPU tier is
+full and no pages move, the budget returns to other requests. The original
+request can still restore its prefix on demand. Check how many restored
+blocks are used before increasing the budget.
+
+For remote tiers that need host staging, background GPU prefetch reads only
+from a final tier with `keep_copy_after_restore` disabled. Intermediate pages
+can migrate during a read, and a retained copy must be immediately available
+to demand. The worker warns once and restores these pages on demand.
+Copy retention and directly mapped transfers are unaffected. Retry a strict
+pool shrink after an active read finishes if the group can spill into the
+pinned remote pool.
+
+Both scheduler options below require FCFS order, chunked prefill, and
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` greater than zero.
+
+* `scheduler_config.context_prefetch_hold` selects waiting prompts likely to run
+  on the next pass. It requires an active `context_prefetch_blocks` budget.
+  The periodic candidate log distinguishes token and slot limits from block budget misses.
+* `scheduler_config.context_demote_no_walk` lets a context worker estimate a short
+  continuation from earlier prompts in the same conversation. Set TP, CP, and PP
+  sizes to 1 and disable attention DP. Prompt buffers retain at most 256 MiB per rank.
+  The estimate affects the scheduling order. Admission still checks the reusable prefix.
+
 ### Bounding the graceful stop of a server
 
 A server can still have request handlers running when it is told to stop, for
@@ -766,7 +807,7 @@ serve_graceful_shutdown_timeout_s: 30
 
 ### Generation server options
 
-Two prototype options of a generation server's configuration:
+Generation servers support these prototype options.
 
 * `scheduler_config.max_gen_init_admissions_per_pass` bounds how many
   disaggregated generation requests a rank admits, allocating their KV cache, per
@@ -774,6 +815,19 @@ Two prototype options of a generation server's configuration:
   in later passes, in order. A bound trades the start latency of a burst of
   requests for shorter passes, which every attention-DP rank waits for. Unset,
   the default, admits all that fit; KV cache manager V1 ignores it with a warning.
+* With `scheduler_config.gen_handoff_seat: true`, the V2 scheduler reserves one slot for the next KV transfer.
+  It schedules decoding before newly received requests. Set `--server_role GENERATION`
+  on the generation server or set `TRTLLM_DISAGG_ROLE=generation` on its workers.
+  A missing or unrecognized role leaves all forward slots available, even when
+  the launcher defaults to generation for other settings.
+  When migrating a launcher with `max_batch_size=5` and CUDA graphs captured
+  through batch size 4, specify the role to keep the forward limit at 4.
+  Otherwise a fifth request can run outside the captured range.
+  The option requires `max_batch_size >= 2`, no pipeline parallelism, no attention DP
+  and `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN` unset or set to `0`.
+* With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
+  Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
+  Consecutive releases skip at most one admission pass in a row. The admission limit does not cap releases.
 * `gen_prompt_tail_tokens: N` (at least 256) sends a context-first
   generation-only request to the generation workers with only its last `N`
   prompt ids and the number of ids left out, since its KV cache comes from the

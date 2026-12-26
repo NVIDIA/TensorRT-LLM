@@ -113,7 +113,7 @@ pytestmark = pytest.mark.cpu_only
 def _forward_step_executor(
     engine: Mock, *, enable_spec_decode: bool = False, runtime_draft_len: int = 0
 ) -> types.SimpleNamespace:
-    return types.SimpleNamespace(
+    executor = types.SimpleNamespace(
         model_engine=engine,
         enable_attention_dp=False,
         kv_connector_manager=None,
@@ -137,8 +137,12 @@ def _forward_step_executor(
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
         _on_context_chunk_end=None,
+        _kv_host_helper=None,
         kv_cache_manager=Mock(),
     )
+    # _forward_step() runs the step through _forward_step_impl(), around the KV cache host helper.
+    executor._forward_step_impl = types.MethodType(PyExecutor._forward_step_impl, executor)
+    return executor
 
 
 def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
@@ -1161,6 +1165,7 @@ def _make_admission_executor(model, requests):
         waiting_queue=object(),
         active_requests=[],
         _mm_encoder_item_scheduling_enabled=False,
+        _kv_host_helper=None,
         _fetch_new_requests=Mock(return_value=requests),
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
@@ -6678,7 +6683,7 @@ def test_reset_prefix_cache_clears_target_and_draft_reuse_trees():
     stub.draft_kv_cache_manager.reset_reuse_state.assert_called_once_with()
 
 
-@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear", "flush"])
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear", "flush", "helper"])
 def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_stage):
     from tensorrt_llm._torch.pyexecutor.kv_cache_events import StreamingKVCacheEventManager
     from tensorrt_llm._torch.route_capture import RouteCapture
@@ -6692,6 +6697,12 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
         failing_step = manager.impl.clear_reusable_blocks
     elif failure_stage == "conversation_clear":
         failing_step = manager.conversation_manager.clear
+    elif failure_stage == "helper":
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KvHostHelper"
+        ) as helper:
+            manager.enable_host_helper(None, releases=True, start_thread=False)
+        failing_step = helper.return_value.raise_pending_error
     else:
         manager.event_manager = Mock(spec=StreamingKVCacheEventManager)
         manager.flush_iteration_events = Mock()
@@ -6703,13 +6714,24 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     stub.kv_connector_manager = None
     stub.dense_dwdp_manager = None
     stub.kv_cache_manager = manager
-    stub.enable_joint_kv_cache_reuse = False
+    stub.enable_joint_kv_cache_reuse = True
+    stub.draft_kv_cache_manager = Mock()
     stub.model_engine = types.SimpleNamespace(route_capture=route_capture)
+    scheduler = Mock(caches_prefill_estimates=True)
+    stub._inner_v2_scheduler = Mock(return_value=scheduler)
+    if failure_stage == "helper":
+        stub.draft_kv_cache_manager.reset_reuse_state.side_effect = ValueError("draft failed")
 
-    with pytest.raises(RuntimeError, match="reset failed"):
+    with pytest.raises(RuntimeError, match="reset failed") as failure:
         PyExecutor.reset_prefix_cache(stub)
 
     manager.impl.clear_reusable_blocks.assert_called_once()
+    assert stub.draft_kv_cache_manager.reset_reuse_state.call_count == int(
+        failure_stage != "native_clear"
+    )
+    if failure_stage == "helper":
+        assert isinstance(failure.value.__cause__, ValueError)
+    assert scheduler.clear_demote_prompt_records.call_count == int(failure_stage != "native_clear")
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
 
 
@@ -7416,6 +7438,77 @@ class TestPendingTransferResponseFlush:
 
         # Once for the retry pass and once for the following clean exit.
         assert executor._flush_pending_transfer_responses.call_count == 2
+
+    def test_overlap_idle_drains_single_deferred_close_for_waiting_gen_init(self, monkeypatch):
+        """With one queued deferred close (below helper_release_backlog) and one
+        remaining DISAGG_GENERATION_INIT request that returned SKIP, the idle
+        overlap path must still drain that close even though active_requests is
+        non-empty and no forward or previous-batch wait runs."""
+        executor = self._make_executor_loop_stub()
+        executor._defer_generation_only_release = True
+        executor._can_pause_for_rebalance = Mock(return_value=False)
+        executor._wait_for_model_engine_input_copy = Mock()
+        executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+        executor._can_queue = Mock(return_value=(False, False))
+        executor._release_unused_connector_reservations = Mock()
+        executor._revert_unexecuted_alloc = Mock()
+        executor._finalize_adp_dummy_allocation = Mock()
+        executor._terminate_requests = Mock()
+        executor._pause_requests = Mock()
+        executor._flush_staged_responses = Mock()
+        executor._run_postlaunch_admission = Mock()
+        executor._enqueue_responses = Mock()
+        executor._flush_iter_stats_synced = Mock()
+        executor._adp_clear_packed_sync_state = Mock()
+        executor._process_close_out_iter_stats = Mock()
+        executor._report_unprocessed_context = Mock()
+        executor._maybe_emit_quiescent_stats = Mock()
+        executor._start_response_staging_iteration = Mock()
+        executor._stage_begin = Mock()
+        executor._stage_mark = Mock()
+        executor._stage_end = Mock()
+        executor.enable_early_first_token_response = False
+        executor.gather_all_responses = False
+        executor.iter_counter = 0
+        executor._disagg_coordinator = Mock()
+        executor._disagg_coordinator.handle_errors_synced.return_value = False
+        executor.active_requests = [
+            types.SimpleNamespace(py_request_id=7, state=LlmRequestState.DISAGG_GENERATION_INIT)
+        ]
+
+        pending_closes = [1]
+        helper = Mock()
+        helper.num_pending = Mock(side_effect=lambda kind: pending_closes[0])
+        executor._start_kv_host_helper = Mock(return_value=helper)
+
+        def _terminate_late_request() -> None:
+            # The previous close must have drained before any late terminations.
+            assert pending_closes[0] == 0
+            pending_closes[0] = 1
+
+        executor._kv_connector_terminate_requests = Mock(side_effect=_terminate_late_request)
+        kv_mgr = Mock()
+        kv_mgr._helper_releases = True
+
+        def _flush():
+            if pending_closes[0] > 0:
+                pending_closes[0] = 0
+                return True
+            return False
+
+        kv_mgr.flush_deferred_closes = Mock(side_effect=_flush)
+        executor.kv_cache_manager = kv_mgr
+
+        empty_batch = types.SimpleNamespace(
+            encoder_requests=[], paused_requests=[], generation_requests=[]
+        )
+        executor._prepare_and_schedule_batch = Mock(side_effect=[(empty_batch, None), (None, None)])
+        self._patch_executor_loop_cuda(monkeypatch)
+
+        PyExecutor._executor_loop_overlap(executor)
+
+        assert pending_closes[0] == 0
+        executor._kv_connector_terminate_requests.assert_called_once_with()
 
 
 class TestOneModelMTPDraftTokenScheduling:

@@ -2564,6 +2564,15 @@ class TestKvCacheManagerV2AutoResolution:
                            match="disagg_gen_prealloc_tokens requires"):
             _resolve_kv_cache_manager_v2_auto(v1_args)
 
+        helper_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto",
+                                          defer_context_only_release=True),
+        )
+        with pytest.raises(ValueError,
+                           match="defer_context_only_release requires"):
+            _resolve_kv_cache_manager_v2_auto(helper_args)
+
         v2_args = TorchLlmArgs(
             model="/tmp/dummy_model",
             kv_cache_config=KvCacheConfig(
@@ -2600,6 +2609,8 @@ class TestKvCacheManagerV2AutoResolution:
                 kv_cache_config=KvCacheConfig(
                     use_kv_cache_manager_v2="auto",
                     disagg_gen_prealloc_tokens=96,
+                    enable_disagg_completion_reservation=True,
+                    host_cache_size=0,
                 ),
                 cache_transceiver_config=CacheTransceiverConfig(
                     backend=backend, transceiver_runtime=runtime),
@@ -2607,6 +2618,10 @@ class TestKvCacheManagerV2AutoResolution:
             with pytest.raises(ValueError,
                                match="disagg_gen_prealloc_tokens requires"):
                 _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
+            assert demoted.kv_cache_config.use_kv_cache_manager_v2 == "auto"
+            demoted.cache_transceiver_config.transceiver_runtime = "PYTHON"
+            assert _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
+            assert demoted.kv_cache_config.enable_disagg_completion_reservation is True
 
     def test_auto_v2_keeps_python_nixl_preference(self):
         llm_args = TorchLlmArgs(
@@ -2945,6 +2960,40 @@ def test_KvCacheConfig_defer_generation_only_release():
                        match="defer_generation_only_release requires"):
         KvCacheConfig(defer_generation_only_release=True,
                       use_kv_cache_manager_v2=False)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("field,on", [
+    ("defer_context_only_release", True),
+    ("context_prefetch_blocks", 24000),
+])
+def test_KvCacheConfig_host_helper_fields_need_v2(field, on):
+    assert getattr(KvCacheConfig(), field) in (False, 0)
+    assert getattr(KvCacheConfig(**{field: on}), field) == on
+    with pytest.raises(ValidationError, match=f"{field} requires"):
+        KvCacheConfig(**{field: on, "use_kv_cache_manager_v2": False})
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_deferred_release_thread_needs_a_deferral():
+    assert KvCacheConfig().deferred_release_thread is False
+    for defer in ("defer_generation_only_release",
+                  "defer_context_only_release"):
+        assert KvCacheConfig(deferred_release_thread=True, **{
+            defer: True
+        }).deferred_release_thread
+    with pytest.raises(ValidationError, match="needs defer_generation_only"):
+        KvCacheConfig(deferred_release_thread=True)
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_context_prefetch_limits():
+    with pytest.raises(ValidationError, match="requires enable_block_reuse"):
+        KvCacheConfig(context_prefetch_blocks=8, enable_block_reuse=False)
+    KvCacheConfig(context_prefetch_blocks=0, enable_block_reuse=False)
+    KvCacheConfig(context_prefetch_blocks=(1 << 31) - 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(context_prefetch_blocks=1 << 31)
 
 
 @pytest.mark.cpu_only

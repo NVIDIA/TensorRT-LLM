@@ -67,14 +67,18 @@ class PrefixWaitPlanner:
         # Passes each candidate of the last pass has waited.
         self._wait_passes: Dict[int, int] = {}
 
-    def plan(self, requests: Sequence[LlmRequest]) -> Dict[int, Optional[int]]:
+    def plan(
+        self, requests: Sequence[LlmRequest], *, deferred: Sequence[LlmRequest] = ()
+    ) -> Dict[int, Optional[int]]:
         """Context requests to keep queued in this pass.
 
         ``requests`` are the pass's pending context requests in scheduling
         order. Returns the waiting request ids, each mapped to the id of the
         request new in this pass it waits for, or None when it waits for an
         owner. A request that waits for a new request only waits if the
-        scheduler admits that request ahead of it.
+        scheduler admits that request ahead of it. Requests deferred to a
+        different replay phase keep their accrued waits without acquiring
+        a new wait or becoming a producer for this phase.
         """
         self._drop_finished_owners()
         waiting: Dict[int, Optional[int]] = {}
@@ -100,6 +104,10 @@ class PrefixWaitPlanner:
             wait_passes[request_id] = waited + 1
             owner_id = owner.py_request_id
             waiting[request_id] = None if owner_id in self._owners else owner_id
+        for req in deferred:
+            request_id = req.py_request_id
+            if request_id in self._wait_passes:
+                wait_passes[request_id] = self._wait_passes[request_id]
         self._wait_passes = wait_passes
         for request_id in [
             request_id

@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -930,6 +931,13 @@ StorageManager::~StorageManager()
     KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
     if (Poison::poisoned())
     {
+        // A poisoned API guard skips normal completion. Retire the read while
+        // the staging allocator and source levels are still alive, and include
+        // any outstanding RDMA in the teardown checks below.
+        if (mRemotePrefetch)
+        {
+            retireRemotePrefetch();
+        }
         bool unsafeToFreeRemote = mLeakPageStaging;
         if (mRemoteIoPool != nullptr)
         {
@@ -989,6 +997,7 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    TLLM_CHECK(!mRemotePrefetch);
     if (mRemoteIoPool != nullptr)
     {
         mRemoteIoPool->drainAndStop();
@@ -1273,7 +1282,8 @@ void StorageManager::waitRemoteIoIdle()
 }
 
 void StorageManager::runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios,
-    size_t bytes, CUstream stream, std::unique_ptr<StagingBuffer>& staging)
+    size_t bytes, CUstream stream, std::unique_ptr<StagingBuffer>& staging,
+    std::list<UnquiescedRemoteTransfer>& quarantine)
 {
     // Preallocate the unquiesced tracking list node BEFORE submit() so an OOM or exception after submit() can never
     // drop the attempt or release its live staging lease.
@@ -1305,7 +1315,7 @@ void StorageManager::runRemoteTransfer(RemoteMemClient& client, bool write, std:
             {
                 *syncUnquiescedNode.begin()
                     = UnquiescedRemoteTransfer{std::move(attempt), std::move(staging), nullptr, &client};
-                mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), syncUnquiescedNode);
+                quarantine.splice(quarantine.end(), syncUnquiescedNode);
             }
         });
     int64_t const timeoutMs = client.transferConfig().timeoutMs;
@@ -2565,7 +2575,7 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
             {
                 cuCheck(cuStreamSynchronize(stream));
             }
-            runRemoteTransfer(client, /*write=*/true, ios, coldPageBytes, stream, staging);
+            runRemoteTransfer(client, /*write=*/true, ios, coldPageBytes, stream, staging, *mUnquiescedRemoteTransfers);
             offset += batchSize;
             remaining -= batchSize;
         }
@@ -2583,7 +2593,8 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                 auto const [donor, remoteAddr] = range.locate(toSlotId(pageIndices[offset + index].src));
                 ios.push_back(RemoteIo{base + index * coldPageBytes, donor, remoteAddr});
             }
-            runRemoteTransfer(client, /*write=*/false, ios, coldPageBytes, stream, staging);
+            runRemoteTransfer(
+                client, /*write=*/false, ios, coldPageBytes, stream, staging, *mUnquiescedRemoteTransfers);
             if (!streamOrdered)
             {
                 staging->setStream(stream);
@@ -2982,7 +2993,8 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     auto const [donor, remoteAddr] = srcRange->locate(toSlotId(pageIndices[offset + index].src));
                     ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
                 }
-                runRemoteTransfer(srcRange->client(), /*write=*/false, ios, pageBytes, stream, staging);
+                runRemoteTransfer(
+                    srcRange->client(), /*write=*/false, ios, pageBytes, stream, staging, *mUnquiescedRemoteTransfers);
             }
             else
             {
@@ -3012,7 +3024,8 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
                 }
                 // Stream-ordered, starts when the stream has the source bytes in staging; on the host, they are there.
-                runRemoteTransfer(dstRange->client(), /*write=*/true, ios, pageBytes, stream, staging);
+                runRemoteTransfer(
+                    dstRange->client(), /*write=*/true, ios, pageBytes, stream, staging, *mUnquiescedRemoteTransfers);
             }
             else
             {
@@ -4351,9 +4364,206 @@ LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
     return batchingLayerGroupId;
 }
 
+// At most one opportunistic host-concluded read per manager. Only the
+// helper touches the staging slice and the transfer result while unlocked.
+// The executor can restore the same immutable pages in the meantime.
+struct RemotePrefetchRead
+{
+    CacheLevel level;
+    PoolGroupIndex group;
+    std::optional<LocalityDomainId> domain;
+    SharedPtr<RemoteMemClient> client;
+    std::unique_ptr<StagingBuffer> staging;
+    size_t pageBytes;
+    std::vector<RemoteIo> ios;
+    std::list<UnquiescedRemoteTransfer> quarantine;
+
+    struct Source
+    {
+        SharedPtr<Block> block;
+        SharedPtr<PageHolder> holder;
+        std::optional<FuncGuard<std::function<void()>>> retentionBorrow;
+        Slot displacedSlot;
+    };
+
+    std::map<SlotId, Source> sources;
+    std::vector<SharedPtr<Page>> pages;
+    bool displaced = false;
+
+    bool retire(CacheLevel src, PoolGroupIndex pg, Slot& slot)
+    {
+        if (src != level || pg != group)
+        {
+            return false;
+        }
+        auto const it = sources.find(slot.slotId());
+        if (it == sources.end())
+        {
+            return false;
+        }
+        it->second.displacedSlot = std::move(slot);
+        displaced = true;
+        return true;
+    }
+};
+
+void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level,
+    std::vector<SharedPtr<Page>> const& pages, std::optional<LocalityDomainId> domain)
+{
+    if (mRemotePrefetch || !mPageStagingManager)
+    {
+        return;
+    }
+    // Immediate migrations have already claimed their slots. Size this one
+    // merged read to the remaining room and leave other slices for demand.
+    auto const lifeCycle = pages.front()->lifeCycle;
+    auto const srcGroup = getPoolGroupIndex(level, lifeCycle);
+    auto const dstGroup = getPoolGroupIndex(kHotLevel, lifeCycle);
+    auto const freeSlots = poolGroup(kHotLevel, dstGroup).numFreeSlots(resolveLocalityDomain(kHotLevel, domain));
+    size_t const bytes = slotSize(level, srcGroup).at(PoolIndex{0});
+    size_t const limit
+        = std::min({pages.size(), slotCountToSizeT(freeSlots), pageStagingBytes() / kPageStagingDepth / bytes});
+    if (!limit)
+    {
+        return;
+    }
+    auto read = std::make_shared<RemotePrefetchRead>();
+    read->level = level;
+    read->domain = domain;
+    read->group = srcGroup;
+    auto& range = remoteLevel(level)->remoteRange(read->group, PoolIndex{0});
+    for (auto const& client : *mRemoteClients)
+    {
+        if (client.get() == &range.client())
+        {
+            read->client = client;
+            break;
+        }
+    }
+    TLLM_CHECK(read->client != nullptr);
+    read->client->checkUsable();
+    if (!progress.completion)
+    {
+        progress.completion.emplace();
+    }
+    read->staging = mPageStagingManager->tryAcquire(bytes, limit * bytes, bytes, 16, progress.completion->handle());
+    if (!read->staging)
+    {
+        return;
+    }
+
+    read->pageBytes = bytes;
+    size_t const count = read->staging->size() / bytes;
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto const& page = pages[i];
+        auto const [donor, address] = range.locate(page->slotId());
+        read->ios.push_back(RemoteIo{read->staging->address() + i * bytes, donor, address});
+        read->pages.push_back(page);
+        TLLM_CHECK(page->isCommitted());
+        auto* block = static_cast<CommittedPage const&>(*page).block;
+        TLLM_CHECK(block);
+        auto& source = read->sources.try_emplace(page->slotId()).first->second;
+        source.block = block->sharedFromThis();
+        source.holder = page->hold();
+        source.retentionBorrow.emplace(page->borrowRetentionForCopy());
+        progress.completion->waitEvent(page->readyEvent);
+    }
+    progress.read = mRemotePrefetch = std::move(read);
+}
+
+void StorageManager::readRemotePrefetch(BackgroundPrefetch& progress)
+{
+    auto const read = progress.read.lock();
+    TLLM_CHECK(read);
+    // No page or allocator state is accessed outside the manager lock.
+    // Finish the stream waits and detach the staging lease. A timed-out
+    // transfer can stay quarantined longer than the helper owns this stream.
+    read->staging->setStream(std::nullopt);
+    read->client->prepareHelperThread(common::Logger::captureCurrentThreadConfig());
+    runRemoteTransfer(*read->client, false, read->ios, read->pageBytes, progress.completion->handle(), read->staging,
+        read->quarantine);
+}
+
+void StorageManager::retireRemotePrefetch() noexcept
+{
+    mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), mRemotePrefetch->quarantine);
+    mRemotePrefetch.reset();
+}
+
+void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool publish)
+{
+    auto read = progress.read.lock();
+    TLLM_CHECK(read && read == mRemotePrefetch);
+    progress.read.reset();
+    retireRemotePrefetch();
+    if (read->displaced)
+    {
+        for (auto& [id, source] : read->sources)
+        {
+            if (source.displacedSlot.hasValidSlot())
+            {
+                poolGroup(read->level, read->group).release(std::move(source.displacedSlot));
+            }
+        }
+        return;
+    }
+    if (!publish || read->client->failed())
+    {
+        return;
+    }
+    // Demand allocations always win. Claim GPU slots only once the data
+    // is ready and every page is still at the original source.
+    auto const domain = resolveLocalityDomain(kHotLevel, read->domain);
+    auto const pg = getPoolGroupIndex(kHotLevel, read->pages.front()->lifeCycle);
+    if (poolGroup(kHotLevel, pg).numFreeSlots(domain) < slotCountValueFromSize(read->pages.size()))
+    {
+        progress.insufficientSlots = true;
+        return;
+    }
+    for (auto const& page : read->pages)
+    {
+        auto const& committed = static_cast<CommittedPage const&>(*page);
+        if (page->cacheLevel != read->level || !page->hasValidSlot() || !read->sources.count(page->slotId())
+            || page->status() == PageStatus::LOCKED || !committed.block || committed.block->isOrphan()
+            || !committed.block->holdsPage(committed))
+        {
+            return;
+        }
+    }
+    // Exclude only during publication. While waiting for RDMA, demand
+    // requests remain free to claim the pages and invalidate this batch.
+    std::vector<SharedPtr<Page>> scheduled;
+    scheduled.reserve(read->pages.size());
+    auto restore = FuncGuard(
+        [&]()
+        {
+            for (auto const& page : scheduled)
+            {
+                scheduleForEviction(*page);
+            }
+        });
+    for (auto const& page : read->pages)
+    {
+        if (page->scheduledForEviction())
+        {
+            excludeFromEviction(*page);
+            scheduled.push_back(page);
+        }
+        else if (isEvictable(*page, kHotLevel))
+        {
+            scheduled.push_back(page);
+        }
+    }
+    _batchedMigrate(kHotLevel, read->level, read->pages, /*updateSrc=*/true, /*migrationRecorder=*/{},
+        /*defrag=*/false, read->domain, read->staging.get());
+    progress.completion->waitEvent(read->pages.front()->readyEvent);
+    progress.submittedPages += read->pages.size();
+}
+
 std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
     std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder,
-    bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId)
+    bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId, StagingBuffer* prefetched)
 {
     TLLM_CHECK_DEBUG(defrag || dstLevel != srcLevel);
     if (srcPages.empty())
@@ -4505,8 +4715,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             {
                 continue;
             }
-            pageIndices.push_back(PageIndexPair{
-                slotIdToPageIndexValue(dstSlots.at(i).slotId()), slotIdToPageIndexValue(srcPages.at(i)->slotId())});
+            pageIndices.push_back(PageIndexPair{slotIdToPageIndexValue(dstSlots.at(i).slotId()),
+                prefetched ? static_cast<int32_t>(i) : slotIdToPageIndexValue(srcPages.at(i)->slotId())});
         }
 
         std::vector<CUevent> priorEvents;
@@ -4523,6 +4733,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             {
                 auto const finishEvent = tempStream.takeFinishEvent();
                 copyFinishEvent = finishEvent;
+                if (prefetched)
+                {
+                    // The lease outlives tempStream. Retire it on the same
+                    // completion event as the decoded pages, even on unwind.
+                    prefetched->setCompletionEvent(finishEvent);
+                }
                 for (std::size_t i = 0; i < srcPages.size(); ++i)
                 {
                     dstSlots.at(i).readyEvent = finishEvent;
@@ -4537,7 +4753,14 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         {
             auto scope = tempStream.enter();
             CUstream const stream = tempStream.get();
-            if (!pageIndices.empty())
+            if (prefetched)
+            {
+                TLLM_CHECK_WITH_INFO(
+                    decodeColdPages(batchingLayerGroupId, reinterpret_cast<void const*>(prefetched->address()),
+                        pageIndices.data(), pageIndices.size(), stream),
+                    "Cold-page codec rejected a prefetched batch");
+            }
+            else if (!pageIndices.empty())
             {
                 submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(),
                     stream, requireRemoteWriteConfirm);
@@ -4589,14 +4812,19 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 {
                     srcSlot.readyEvent = std::move(*srcSlotReady);
                 }
-                if (retainSrcCopy && hasFinalContent(*srcPages.at(i)))
+                // A demand restore can displace a background read. Keep its
+                // source slot alive until the read finishes.
+                bool const retain = retainSrcCopy && hasFinalContent(*srcPages.at(i));
+                if (!mRemotePrefetch || !mRemotePrefetch->retire(srcLevel, srcPgIdx, srcSlot))
                 {
-                    // The page's bytes are final, so the disk data stays valid while the page lives above.
-                    addRetainedCopy(*srcPages.at(i), srcLevel, srcPgIdx, std::move(srcSlot));
-                }
-                else
-                {
-                    srcPoolGroup.release(std::move(srcSlot));
+                    if (retain)
+                    {
+                        addRetainedCopy(*srcPages.at(i), srcLevel, srcPgIdx, std::move(srcSlot));
+                    }
+                    else
+                    {
+                        srcPoolGroup.release(std::move(srcSlot));
+                    }
                 }
                 if (emitCacheLevelUpdates && srcPages.at(i)->isCommitted())
                 {
@@ -4691,9 +4919,49 @@ void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<P
 
 int64_t StorageManager::prefetch(CacheLevel dstLevel,
     TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
-    std::optional<LocalityDomainId> dstLocalityDomainId)
+    std::optional<LocalityDomainId> dstLocalityDomainId, BackgroundPrefetch* background)
 {
+    auto const needsHostStaging = [this](CacheLevel level)
+    { return cacheTier(level) == CacheTier::REMOTE && !remoteLevel(level)->client().streamOrdered(); };
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(numPoolGroups(dstLevel), 0);
+    if (background)
+    {
+        // Check all groups before changing even one eviction queue.
+        auto const domain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
+        auto const& storage = *mLevels.at(dstLevel).storage;
+        for (LifeCycleId lc{0}; lc < pages.size(); ++lc)
+        {
+            auto const pg = getPoolGroupIndex(dstLevel, lc);
+            for (CacheLevel src = dstLevel + 1; src < numCacheLevels(); ++src)
+            {
+                auto const& batch = pages.at(lc).at(src);
+                if (batch.empty())
+                {
+                    continue;
+                }
+                // Host-concluded remote reads claim GPU slots only at publication.
+                if (needsHostStaging(src))
+                {
+                    continue;
+                }
+                SlotCount const count = slotCountValueFromSize(batch.size());
+                if (count > storage.numFreeSlots(pg, domain) - numSlotsToMigrate.at(pg))
+                {
+                    background->insufficientSlots = true;
+                    return 0;
+                }
+                // A restore may have to wait for the source write. Never do
+                // that on behalf of a speculative read under the API lock.
+                if (cacheTier(src) == CacheTier::DISK
+                    && std::any_of(
+                        batch.begin(), batch.end(), [](auto const& page) { return !page->readyEvent.queryComplete(); }))
+                {
+                    return 0;
+                }
+                numSlotsToMigrate.at(pg) += count;
+            }
+        }
+    }
     int64_t diskBlocksMigrated = 0;
     std::vector<SharedPtr<Page>> scheduled;
 
@@ -4716,6 +4984,12 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             TLLM_CHECK_DEBUG(level >= dstLevel || levelPages.empty());
             TLLM_CHECK_DEBUG(std::all_of(levelPages.begin(), levelPages.end(),
                 [lifeCycle](auto const& page) { return page->lifeCycle == lifeCycle; }));
+            // Staged reads do not migrate pages until publication. Leave the
+            // entire batch in its current eviction order until then.
+            if (background && level > dstLevel && !levelPages.empty() && needsHostStaging(level))
+            {
+                continue;
+            }
             for (auto const& page : levelPages)
             {
                 if (page->scheduledForEviction())
@@ -4727,7 +5001,7 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
                 {
                     scheduled.push_back(page);
                 }
-                if (level != dstLevel)
+                if (!background && level != dstLevel)
                 {
                     auto const dstPgIdx = getPoolGroupIndex(dstLevel, lifeCycle);
                     ++numSlotsToMigrate.at(dstPgIdx);
@@ -4736,8 +5010,12 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         }
     }
 
-    prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
+    if (!background)
+    {
+        prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
+    }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> migrationGroups;
+    decltype(migrationGroups) stagedReads;
     for (LifeCycleId lifeCycle{0}; lifeCycle < pages.size(); ++lifeCycle)
     {
         auto const& lifeCyclePages = pages.at(lifeCycle);
@@ -4748,7 +5026,32 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             {
                 continue;
             }
-            auto& group = migrationGroups[{level, getMigrationBatchingLayerGroupId(dstLevel, level, lifeCycle)}];
+            bool const staged = background && needsHostStaging(level);
+            if (staged)
+            {
+                // Intermediate pages can migrate. Retained copies must be
+                // immediately reusable, including while demand displaces a read.
+                if (!isLastLevel(level) || mKeepCopyAfterRestoreAt.at(level))
+                {
+                    TLLM_LOG_WARNING_ONCE("kv-prefetch-host-staged",
+                        "Background GPU prefetch skips host-staged remote tiers that are intermediate or keep "
+                        "copies after restore. Demand restores and copy retention remain enabled.");
+                    continue;
+                }
+                auto const pg = getPoolGroupIndex(dstLevel, lifeCycle);
+                auto const domain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
+                if (mRemotePrefetch)
+                {
+                    continue;
+                }
+                if (poolGroup(dstLevel, pg).numFreeSlots(domain) <= numSlotsToMigrate.at(pg))
+                {
+                    background->insufficientSlots = true;
+                    continue;
+                }
+            }
+            auto& groups = staged ? stagedReads : migrationGroups;
+            auto& group = groups[{level, getMigrationBatchingLayerGroupId(dstLevel, level, lifeCycle)}];
             group.insert(group.end(), levelPages.begin(), levelPages.end());
         }
     }
@@ -4757,12 +5060,32 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         CacheLevel const srcLevel = migrationPath.first;
         _batchedMigrate(
             dstLevel, srcLevel, migrationPages, /*updateSrc=*/true, {}, /*defrag=*/false, dstLocalityDomainId);
+        if (background)
+        {
+            // All pages in this batch share the migration stream's finish event.
+            if (!background->completion)
+            {
+                background->completion.emplace();
+            }
+            background->completion->waitEvent(migrationPages.front()->readyEvent);
+            background->submittedPages += migrationPages.size();
+        }
         // Per batch, after it landed: the pages are already grouped by source level, so this costs
         // nothing per page and never credits a batch that did not run.
         if (cacheTier(srcLevel) == CacheTier::DISK)
         {
             diskBlocksMigrated += static_cast<int64_t>(migrationPages.size());
         }
+    }
+    // One manager can hold one read. A busy ring or full pool group may
+    // still leave room for a smaller read from another group.
+    for (auto const& [path, batch] : stagedReads)
+    {
+        if (mRemotePrefetch)
+        {
+            break;
+        }
+        stageRemotePrefetch(*background, path.first, batch, dstLocalityDomainId);
     }
     reschedulePagesGuard.run();
     return diskBlocksMigrated;
@@ -5083,6 +5406,12 @@ SlotCount StorageManager::expandPoolGroupBestEfforts(
 void StorageManager::validateReleaseMemory(
     std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const
 {
+    // A demand restore can leave the read holding both the GPU page and
+    // its old remote slot. Neither can be reused for sleep until the read retires.
+    if (mRemotePrefetch && mRemotePrefetch->displaced)
+    {
+        throw ResourceBusyError("Retry KV sleep after the displaced background read completes");
+    }
     _planSleepOffload(requiredPages, retiringPages);
 }
 
@@ -6296,6 +6625,24 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     }
 
     TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
+
+    // Shrinking a hotter group can spill held pages into the pinned group.
+    // Reject before changing any target or reclaiming a retained copy.
+    if (mRemotePrefetch)
+    {
+        auto const& read = *mRemotePrefetch;
+        for (auto const lc : poolGroupMapping(read.level).lifeCycles(read.group))
+        {
+            auto const pg = getPoolGroupIndex(level, lc);
+            for (LocalityDomainId domain{0}; domain < numDomains; ++domain)
+            {
+                if (newNumSlots[pg] < lvlStorage.numSlots(pg, domain))
+                {
+                    throw ResourceBusyError("Retry KV pool shrink after the background read completes");
+                }
+            }
+        }
+    }
 
     // Validation succeeded and this strict resize is about to supersede the level layout.
     mBestEffortRestoreTargets.erase(level);

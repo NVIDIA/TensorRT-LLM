@@ -38,6 +38,7 @@
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2218,6 +2219,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("target"), nb::call_guard<nb::gil_scoped_release>())
         .def("close", &kv::KvCache::close, nb::call_guard<nb::gil_scoped_release>())
         .def("commit_pending_stats", &kv::KvCache::commitPendingStats, nb::call_guard<nb::gil_scoped_release>())
+        .def("_detach_request_stats", &kv::KvCache::detachRequestStats, nb::call_guard<nb::gil_scoped_release>())
         .def("discard_pending_stats", &kv::KvCache::discardPendingStats, nb::call_guard<nb::gil_scoped_release>())
         .def("record_connector_reuse", &kv::KvCache::recordConnectorReuse, nb::arg("token_begin"), nb::arg("token_end"),
             nb::call_guard<nb::gil_scoped_release>())
@@ -2410,6 +2412,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "manager", [](kv::KvCache& self) -> kv::KvCacheManager& { return self.manager(); },
             nb::rv_policy::reference_internal)
         .def_prop_ro("committed_tokens", &committedTokensList)
+        .def("_retained_prefix_key",
+            [](kv::KvCache const& self, int numTokens)
+            {
+                kv::BlockKey key;
+                {
+                    nb::gil_scoped_release release;
+                    key = self.retainedPrefixKey(numTokens);
+                }
+                return nb::bytes(reinterpret_cast<char const*>(key.data()), key.size());
+            })
         .def("_get_committed_prefix_key",
             [](kv::KvCache const& self, int numTokens) -> nb::object
             {
@@ -3759,17 +3771,76 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target,
+                std::optional<int> localityDomainId)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId.has_value())
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self->prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                        return self->prefetchReuse(
+                            std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest, domainId);
                     });
             },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"),
+            nb::arg("locality_domain_id").none() = std::nullopt)
+        .def(
+            "_prefetch_reuse_to_gpu",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::optional<int> localityDomainId, nb::object isCancelled)
+            {
+                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId)
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        kv::BackgroundPrefetch progress;
+                        progress.cancelled = [&isCancelled]()
+                        {
+                            nb::gil_scoped_acquire acquire;
+                            return !isCancelled.is_none() && nb::cast<bool>(isCancelled());
+                        };
+                        bool complete = false;
+                        try
+                        {
+                            complete = self->prefetchReuse(
+                                std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
+                        }
+                        catch (kv::RemoteMemError const& error)
+                        {
+                            // A retired remote tier does not undo earlier batches. Keep their
+                            // reservation until the request claims or cancels the prefetch.
+                            if (progress.submittedPages == 0)
+                            {
+                                throw;
+                            }
+                            TLLM_LOG_WARNING("Partial KV prefetch: %s", error.what());
+                        }
+                        // Only this helper waits. No GIL or manager lock is held here.
+                        if (progress.completion)
+                        {
+                            progress.completion->synchronize();
+                        }
+                        KVCM2_REJECT_IF_POISONED();
+                        // A failed migration may have submitted more work than
+                        // the completed batches account for.
+                        auto const moved = complete ? std::optional<size_t>{progress.submittedPages} : std::nullopt;
+                        return std::make_pair(moved, progress.insufficientSlots);
+                    });
+            },
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt,
+            nb::arg("is_cancelled").none() = nb::none())
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,

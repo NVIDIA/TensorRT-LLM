@@ -51,6 +51,19 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+struct RemotePrefetchRead;
+
+//! Progress of a background prefetch using free slots only.
+struct BackgroundPrefetch
+{
+    std::optional<CachedCudaStream> completion; //!< Joins migration events before the API lock drops.
+    size_t submittedPages = 0;                  //!< Pages submitted across all source levels.
+    bool insufficientSlots = false;             //!< A destination pool lacked room in the requested domain.
+    //! Only storage may retain the staging lease and pages between operations.
+    std::weak_ptr<RemotePrefetchRead> read;
+    std::function<bool()> cancelled; //!< Checked outside the API lock before publication.
+};
+
 // Forward declarations.
 class Page;
 class StaticHostMem;
@@ -313,7 +326,7 @@ public:
     // dstLocalityDomainId is required when the destination is a localized GPU tier.
     int64_t prefetch(CacheLevel dstLevel,
         TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
-        std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt, BackgroundPrefetch* background = nullptr);
 
     // ---- Query helpers -----------------------------------------------------
 
@@ -716,7 +729,8 @@ private:
 
     std::optional<std::vector<Slot>> _batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
         std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder = {},
-        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
+        StagingBuffer* prefetched = nullptr);
 
     // The domain whose allocator serves `level`: 0 unless the level is a localized GPU tier, which
     // then requires an explicit domain. Also the eviction filter for that level, if any.
@@ -746,8 +760,19 @@ private:
     //! Run one remote transfer of a migration batch and act on its outcome: stream-ordered, the enqueue's; on the
     //! host, waited for up to the transfer timeout, and a transfer not quiesced by then keeps `staging` out of use.
     //! A fault or timeout fails the client (RemoteMemError).
-    void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
-        CUstream stream, std::unique_ptr<StagingBuffer>& staging);
+    static void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
+        CUstream stream, std::unique_ptr<StagingBuffer>& staging, std::list<UnquiescedRemoteTransfer>& quarantine);
+
+    //! Reserve staging and retain the source pages under the API lock.
+    void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,
+        std::optional<LocalityDomainId> domain);
+    //! Read into the reserved staging buffer without holding the API lock.
+    static void readRemotePrefetch(BackgroundPrefetch& progress);
+    //! Revalidate the source and publish or discard the read under the API lock.
+    void finishRemotePrefetch(BackgroundPrefetch& progress, bool publish);
+    //! Transfer any outstanding RDMA leases to quarantine before releasing the read.
+    void retireRemotePrefetch() noexcept;
+    std::shared_ptr<RemotePrefetchRead> mRemotePrefetch; //!< Owns the active read through teardown.
     //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
     //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.
     void reapCompletedAsyncRemoteStaging() noexcept;
