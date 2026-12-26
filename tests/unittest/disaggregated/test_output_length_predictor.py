@@ -230,6 +230,24 @@ def test_prior_then_median_then_ema():
     assert predictor.median.n == 2
 
 
+def test_previous_turn_predicts_the_last_reply_and_fits_nothing():
+    predictor = olp.OnlineLengthPredictor("previous_turn")
+    assert predictor.predict("a", 1000, 0.0)[0] == olp.PRIOR_TOKENS
+    for out in (100, 300, 50):
+        _, key = predictor.predict("a", 1000, 1.0)
+        assert predictor.record("a", 1000, out, key, 1.0)
+    predictor.record("b", 1000, 500, None, 2.0)
+    assert predictor.predict("a", 1000, 3.0)[0] == 50.0  # the last reply, not the EMA
+    assert predictor.predict("new", 1000, 3.0)[0] == 200.0  # median of the learned replies
+    _, key = predictor.predict("a", 1000, 4.0)
+    assert not predictor.record("a", 1000, None, key, 4.0)  # a failed reply keeps the last one
+    assert predictor.predict("a", 1000, 5.0)[0] == 50.0
+    _learn(predictor, olp.RIDGE_MIN_ROWS, 6.0)
+    predictor.predict("a", 1000, 10 * olp.RIDGE_REFIT_S)
+    assert predictor.ridge_fits == 0 and predictor.ridge.coef is None
+    assert predictor.sources["previous_turn"] == 6
+
+
 def _learn(predictor, n, t, conv=lambda i: f"c{i}"):
     for i in range(n):
         _, key = predictor.predict(conv(i), 1000 + i, t)

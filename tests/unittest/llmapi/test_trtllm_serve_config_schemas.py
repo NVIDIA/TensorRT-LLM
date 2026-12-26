@@ -1722,6 +1722,7 @@ def test_load_balancer_schema_defaults_match_runtime(
         ({"output_length_prediction": {}}, True),
         ({"output_length_prediction": {"predictor": "ridge"}}, True),
         ({"output_length_prediction": {"predictor": "ridge_gbm"}}, True),
+        ({"output_length_prediction": {"predictor": "previous_turn"}}, True),
         ({"output_length_prediction": None, "schedule_style": "generation_first"}, True),
         ({"output_length_prediction": {}, "schedule_style": "context_first"}, True),
         ({"output_length_prediction": {"predictor": "ema"}}, False),

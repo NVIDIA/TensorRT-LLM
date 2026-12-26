@@ -33,7 +33,10 @@ appended since the last reply (NaN without history). Rules: a history of exactly
 prompt under 1,500 tokens is dropped when the next request appends over 10,000 tokens (a new prefix),
 and replies of at most 2 tokens (cache primers) are not learned.
 
-Predictors, each taking over at its first fit:
+``previous_turn``: a conversation with history gets its last reply's length; otherwise the median of
+the last ``MEDIAN_WINDOW`` learned replies, or ``PRIOR_TOKENS`` before the first. Nothing is fitted.
+
+The other predictors, each taking over at its first fit:
   * a conversation with history gets its EMA(0.5); otherwise the median of the last
     ``MEDIAN_WINDOW`` learned replies, or ``PRIOR_TOKENS`` before the first;
   * ``ridge``: a ridge regression of log1p(output tokens) on the features (NaN as -1 plus a missing
@@ -639,6 +642,7 @@ class OnlineLengthPredictor:
         self.median = RunningMedian()
         self.ridge = OnlineRidge(2 * len(FEATURES))
         self.gbm_on = predictor == "ridge_gbm"
+        self.ridge_on = predictor != "previous_turn"
         self.gbm_fitter = gbm_fitter
         if self.gbm_on and self.gbm_fitter is None:
             check_gbm_dependencies()
@@ -664,7 +668,7 @@ class OnlineLengthPredictor:
         self.without_conversation = 0
         self.invalid = 0
         self.reported = 0
-        self.sources = {"prior": 0, "median": 0, "ema": 0, "ridge": 0, "gbm": 0}
+        self.sources = {"prior": 0, "median": 0, "previous_turn": 0, "ema": 0, "ridge": 0, "gbm": 0}
         self._last_stats = time.monotonic()
 
     def _tick(self, t: float) -> None:
@@ -743,7 +747,9 @@ class OnlineLengthPredictor:
         snapshot = self.table.snapshot_for(conv_id, isl)
         x = features(snapshot, isl)
         tokens, source = NAN, "prior"
-        if self.gbm is not None:
+        if not self.ridge_on and snapshot is not None:
+            tokens, source = snapshot[1], "previous_turn"
+        elif self.gbm is not None:
             tokens, source = _tokens_of(self.gbm.raw(x)), "gbm"
         elif self.ridge.coef is not None:
             tokens, source = _tokens_of(self.ridge.raw(ridge_row(x))), "ridge"
@@ -808,7 +814,8 @@ class OnlineLengthPredictor:
             self.unmatched += 1
         else:
             y = math.log1p(out)
-            self.ridge.add(ridge_row(x), y)
+            if self.ridge_on:
+                self.ridge.add(ridge_row(x), y)
             if self.gbm_on:
                 self._add_gbm_row(x, y)
         return self._learned(True)
