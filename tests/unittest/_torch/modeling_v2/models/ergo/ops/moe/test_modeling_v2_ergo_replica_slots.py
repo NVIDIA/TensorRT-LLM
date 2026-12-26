@@ -83,6 +83,9 @@ def test_replica_router(
     assert torch.equal(slots, ref_slots)
     torch.testing.assert_close(weights, ref_weights, rtol=1e-6, atol=1e-7)
     if tables:
+        # A second launch adds to the first one's statistics.
+        ergo_replica_router(*args, *tables)
+        ergo_replica_router.reference(*args, *ref_tables)
         assert torch.equal(tables[1], ref_tables[1])
 
 

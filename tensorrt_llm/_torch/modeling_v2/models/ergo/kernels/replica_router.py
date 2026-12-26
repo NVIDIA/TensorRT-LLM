@@ -135,6 +135,19 @@ def st_g_s32(addr, v, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def st_g_v4b32(addr, a, b, c, d, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_l(addr, loc, ip), _i(a, loc, ip), _i(b, loc, ip), _i(c, loc, ip), _i(d, loc, ip)],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def st_g_f32(addr, v, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -648,6 +661,11 @@ class _ReplicaRouter:
             t0, t1, t2, t3 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane))
             t4, t5, t6, t7 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane) + 16)
             rs = [t0, t1, t2, t3, t4, t5, t6, t7]
+            # Only this layer's launch of the previous step wrote its statistics row, so the
+            # placement warp adds with plain loads and stores: atomics would delay grid completion.
+            tiles_lo = ld_g_cg_v4b32(stats + Int64(32) * Int64(lane))
+            tiles_hi = ld_g_cg_v4b32(stats + Int64(32) * Int64(lane) + 16)
+            summary = ld_g_cg_v4b32(stats + Int64(4 * STATS_PEAK_BEFORE))
         bar_sync(1, nthr)
         if const_expr(self.pdl):
             griddep_wait()
@@ -772,8 +790,6 @@ class _ReplicaRouter:
                 if const_expr(self.dynamic):
                     replica = rs[c]
                     out = out + moved * u[c]
-                    if lt_i32(zero, u[c]) != zero:
-                        red_add_global(stats + Int64(4) * Int64(e), u[c])
                 sl = sel_i32(own, e - LE * rank, sel_i32(rep, replica, Int32(-1)))
                 st_s_s32(slot_s + 4 * e, sl)
             if const_expr(self.dynamic):
@@ -787,11 +803,17 @@ class _ReplicaRouter:
                     total = total + pr[k]
                 for dd in cutlass.range_constexpr(5):
                     after = max_i32(after, shfl_xor_i32(after, 16 >> dd))
+                lane_stats = stats + Int64(32) * Int64(lane)
+                st_g_v4b32(lane_stats, *[tiles_lo[c] + u[c] for c in range(4)])
+                st_g_v4b32(lane_stats + 16, *[tiles_hi[c] + u[4 + c] for c in range(4)])
                 if lane == zero:
-                    red_add_global(stats + Int64(4 * STATS_PEAK_BEFORE), peak)
-                    red_add_global(stats + Int64(4 * STATS_PEAK_AFTER), after)
-                    red_add_global(stats + Int64(4 * STATS_TILES), total)
-                    red_add_global(stats + Int64(4 * STATS_STEPS), Int32(1))
+                    st_g_v4b32(
+                        stats + Int64(4 * STATS_PEAK_BEFORE),
+                        summary[0] + peak,
+                        summary[1] + after,
+                        summary[2] + total,
+                        summary[3] + 1,
+                    )
         bar_sync(1, nthr)
 
         # each route's slot on this rank (SENTINEL: another rank's)
@@ -834,7 +856,7 @@ def _check_table(table: torch.Tensor | None, stats: torch.Tensor | None, dynamic
         or not table.is_contiguous()
         or not stats.is_contiguous()
         or table.data_ptr() % 16
-        or stats.data_ptr() % 4
+        or stats.data_ptr() % 16
     ):
         raise ValueError("A dynamic plan needs a 16-byte aligned int32 table and statistics row")
 
