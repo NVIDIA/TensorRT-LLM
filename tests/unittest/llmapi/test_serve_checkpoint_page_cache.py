@@ -24,6 +24,7 @@ import pytest
 
 from tensorrt_llm._torch.mmap_utils import RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _ENV
 from tensorrt_llm.commands import serve
+from tensorrt_llm.commands.serve_cli import disaggregated as disagg_module
 
 pytestmark = pytest.mark.cpu_only
 
@@ -275,11 +276,13 @@ def test_disaggregated_mpi_worker_client_sets_page_cache_default_by_colocation(
         built_args["env_overrides"] = dict(caller_overrides)
 
     monkeypatch.setattr(
-        serve._command_telemetry, "apply_disaggregated_telemetry_config", lambda *_a, **_k: None
+        disagg_module._command_telemetry,
+        "apply_disaggregated_telemetry_config",
+        lambda *_a, **_k: None,
     )
-    monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _path: fake_cfg)
+    monkeypatch.setattr(disagg_module, "parse_disagg_config_file", lambda _path: fake_cfg)
     monkeypatch.setattr(serve, "_build_llm_args_from_disagg_server_cfg", lambda _other: built_args)
-    monkeypatch.setattr(serve, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(disagg_module, "mpi_rank", lambda: 0)
     orig_launch = serve.launch_server
     monkeypatch.setattr(
         serve,
@@ -290,7 +293,7 @@ def test_disaggregated_mpi_worker_client_sets_page_cache_default_by_colocation(
     monkeypatch.setattr(serve, "PyTorchLLM", llm)
 
     with pytest.raises(_LlmBuilt):
-        serve.disaggregated_mpi_worker.callback(
+        disagg_module.disaggregated_mpi_worker.callback(
             config_file=str(tmp_path / "disagg.yaml"), log_level="info", telemetry=False
         )
 
@@ -344,10 +347,12 @@ def test_disaggregated_mpi_worker_probes_colocation_on_all_ranks_and_frees_comm(
         ctx_frontend_affinity=None,
     )
     monkeypatch.setattr(
-        serve._command_telemetry, "apply_disaggregated_telemetry_config", lambda *_a, **_k: None
+        disagg_module._command_telemetry,
+        "apply_disaggregated_telemetry_config",
+        lambda *_a, **_k: None,
     )
-    monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _path: fake_cfg)
-    monkeypatch.setattr(serve, "set_cuda_device", lambda: None)
+    monkeypatch.setattr(disagg_module, "parse_disagg_config_file", lambda _path: fake_cfg)
+    monkeypatch.setattr(disagg_module, "set_cuda_device", lambda: None)
     monkeypatch.setattr(
         "tensorrt_llm.llmapi.disagg_utils.split_world_comm",
         lambda _cfgs: (is_leader, instance_idx, sub_comm),
@@ -362,13 +367,13 @@ def test_disaggregated_mpi_worker_probes_colocation_on_all_ranks_and_frees_comm(
     def _capture_leader(
         _sub_comm: Any, _instance_idx: int, _config_file: str, _log_level: str
     ) -> None:
-        captured_env["colocated"] = serve.os.environ.get(
+        captured_env["colocated"] = disagg_module.os.environ.get(
             serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES
         )
 
-    monkeypatch.setattr(serve, "_launch_disaggregated_leader", _capture_leader)
+    monkeypatch.setattr(disagg_module, "_launch_disaggregated_leader", _capture_leader)
 
-    serve.disaggregated_mpi_worker.callback(
+    disagg_module.disaggregated_mpi_worker.callback(
         config_file=str(tmp_path / "disagg.yaml"), log_level="info", telemetry=False
     )
 

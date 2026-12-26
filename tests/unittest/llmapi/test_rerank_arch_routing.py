@@ -165,11 +165,6 @@ def test_encode_only_server_rejects_multi_gpu_config(monkeypatch, parallelism_ke
     )
     monkeypatch.setattr(
         serve,
-        "update_llm_args_with_extra_dict",
-        lambda args, *unused_args, **unused_kwargs: args,
-    )
-    monkeypatch.setattr(
-        serve,
         "_apply_effective_telemetry_config",
         lambda llm_args, **kwargs: llm_args,
     )
@@ -210,11 +205,6 @@ def test_rerank_server_rejects_extra_model_inputs(monkeypatch, cuda_graph_config
         serve._command_telemetry,
         "apply_raw_config_telemetry_opt_out",
         lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        serve,
-        "update_llm_args_with_extra_dict",
-        lambda args, *unused_args, **unused_kwargs: args,
     )
     monkeypatch.setattr(
         serve,

@@ -172,7 +172,7 @@ def test_extract_disagg_cfg_ctx_frontend_affinity(ctx_frontends, expected):
 def test_disaggregated_mpi_worker_rejects_ctx_frontend_affinity(tmp_path):
     from click.testing import CliRunner
 
-    from tensorrt_llm.commands import serve
+    from tensorrt_llm.commands.serve_cli import disaggregated as serve
 
     config = get_yaml_config()
     config["context_servers"].update({
@@ -613,7 +613,8 @@ def test_shared_draft_kv_under_helix_needs_the_cutedsl_dspark_drafter(
         decoding_type, backend, blocked):
     from types import SimpleNamespace
 
-    from tensorrt_llm.commands.serve import _shared_draft_kv_blocker
+    from tensorrt_llm.commands.serve_cli.disaggregated import \
+        _shared_draft_kv_blocker
 
     spec = {"decoding_type": decoding_type, "attention_backend": backend}
     configs = [
@@ -641,7 +642,8 @@ def test_shared_draft_kv_page_size_follows_the_dspark_drafter_backend(
         backend, tokens_per_block, blocked):
     from types import SimpleNamespace
 
-    from tensorrt_llm.commands.serve import _shared_draft_kv_blocker
+    from tensorrt_llm.commands.serve_cli.disaggregated import \
+        _shared_draft_kv_blocker
 
     spec = {"decoding_type": "DSpark", "attention_backend": backend}
     configs = [
@@ -671,7 +673,8 @@ def test_shared_draft_kv_needs_one_drafter_backend_in_both_sections(
     """Sections whose drafters name different backends would decide differently."""
     from types import SimpleNamespace
 
-    from tensorrt_llm.commands.serve import _shared_draft_kv_blocker
+    from tensorrt_llm.commands.serve_cli.disaggregated import \
+        _shared_draft_kv_blocker
 
     configs = [
         SimpleNamespace(
@@ -706,7 +709,8 @@ def test_shared_draft_kv_checks_a_one_sided_config_for_its_own_side(
     """A DWDP context MPI world's config lists only its context servers."""
     from types import SimpleNamespace
 
-    from tensorrt_llm.commands.serve import _shared_draft_kv_blocker
+    from tensorrt_llm.commands.serve_cli.disaggregated import \
+        _shared_draft_kv_blocker
 
     spec = {"decoding_type": "DSpark", "attention_backend": "CUTEDSL"}
     configs = [
@@ -741,7 +745,8 @@ def test_launcher_shares_draft_kv_by_default_only_when_both_sides_are_listed(
     """
     from types import SimpleNamespace
 
-    from tensorrt_llm.commands.serve import _shared_draft_kv_default
+    from tensorrt_llm.commands.serve_cli.disaggregated import \
+        _shared_draft_kv_default
 
     configs = [SimpleNamespace(type=role, other_args={}) for role in roles]
     assert _shared_draft_kv_default(configs, blocker) == expected
