@@ -252,14 +252,18 @@ class _HeadExchange:
             return None
         comm = _get_mnnvl_workspace_comm(mapping)
         # The peers must agree on the buffer offsets and on every collective.
-        supported = (
-            comm.Get_size() == mapping.tp_size == 8
-            and mapping.local_rank == torch.cuda.current_device()
-            and limits.query_heads == 64
-            and limits.max_query_tokens <= 8192
-            and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
-        )
-        if not _mnnvl_workspace_all_succeeded(comm, supported):
+        supported = False
+        try:
+            supported = (
+                comm.Get_size() == mapping.tp_size == 8
+                and mapping.local_rank == torch.cuda.current_device()
+                and limits.query_heads == 64
+                and limits.max_query_tokens <= 8192
+                and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
+            )
+        finally:
+            agreed = _mnnvl_workspace_all_succeeded(comm, supported)
+        if not agreed:
             return None
         if len(set(comm.allgather(limits))) != 1:
             raise ValueError("Prefill ranks disagree on their attention limits")

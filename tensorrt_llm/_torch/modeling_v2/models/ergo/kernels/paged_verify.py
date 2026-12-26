@@ -960,14 +960,11 @@ class PagedVerifyPlan:
             ):
                 raise ValueError("prepare paged verification on SM103 before graph capture")
             num_ctas = torch.cuda.get_device_properties(device).multi_processor_count // kv_heads
-            # An attention-DP worker has all eight KV heads. Issue two waves on SM103
-            # so every head can serve all 32 requests in the partition scan.
+            # The partition scan needs a CTA per request per head. A narrower device
+            # can run the extra CTAs in later waves before the merge.
             if kv_heads == 8:
                 num_ctas *= 2
-            if num_ctas < MAX_REQUESTS:
-                raise ValueError(
-                    "paged verification needs at least one CTA per request per KV head"
-                )
+            num_ctas = max(num_ctas, MAX_REQUESTS)
             if single_tep16:
                 if (rows, kv_heads, heads_per_kv) != (QUERY_ROWS, 1, 4):
                     raise ValueError("TP16 verification requires nine rows and four query heads")

@@ -16,6 +16,10 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.router_projection impor
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection import (
     SharedProjectionPlan,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection_kernel import (
+    JOINT_TILES,
+    SPLITS,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     DOT_ROWS,
     ergo_prefill_router,
@@ -265,7 +269,19 @@ def test_router_logits_certified_cells(
         assert_within_ulp(out, ref, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
 
 
-@pytest.mark.parametrize("cell", ergo_prefill_router.CELLS, ids=lambda c: c.why)
+_joint_grid = pytest.mark.skipif(
+    torch.cuda.get_device_properties("cuda").multi_processor_count < JOINT_TILES * SPLITS,
+    reason="The cooperative joint projection needs one resident CTA per tile and split",
+)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        pytest.param(cell, id=cell.why, marks=_joint_grid if cell.spec.get("joint") else ())
+        for cell in ergo_prefill_router.CELLS
+    ],
+)
 def test_prefill_router(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811

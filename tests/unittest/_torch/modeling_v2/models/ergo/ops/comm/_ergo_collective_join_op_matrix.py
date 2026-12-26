@@ -41,7 +41,10 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts impo
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots import (
     replica_slots_reference,
 )
-from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import (
+    get_moe_comm_timeout_budgets,
+    set_moe_comm_warmup,
+)
 from tensorrt_llm.mapping import Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -178,6 +181,7 @@ def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
     _, local, _, peers, _ = plan.storage
     rank = plan.rank % 2
     peer = peers[plan.rank ^ 1]
+    timeout_ns = get_moe_comm_timeout_budgets().warmup_seconds * 1_000_000_000
     for cell in ergo_pair_exchange.CELLS:
         rows = cell.spec["rows"]
         size = max(rows) * HIDDEN * 2
@@ -193,9 +197,11 @@ def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
                 2, n * (1 + scatter), HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen
             )
             args = (rank, channel, size)
-            ergo_pair_exchange.is_valid(inputs[rank], *args, scatter=scatter)
-            actual = ergo_pair_exchange(inputs[rank], *args, scatter=scatter)
-            expected = ergo_pair_exchange.reference(inputs.unbind(), *args, scatter=scatter)
+            ergo_pair_exchange.is_valid(inputs[rank], *args, scatter=scatter, timeout_ns=timeout_ns)
+            actual = ergo_pair_exchange(inputs[rank], *args, scatter=scatter, timeout_ns=timeout_ns)
+            expected = ergo_pair_exchange.reference(
+                inputs.unbind(), *args, scatter=scatter, timeout_ns=timeout_ns
+            )
             assert torch.equal(actual, expected)
         torch.cuda.synchronize()
         dist.barrier()

@@ -29,6 +29,7 @@ class ErgoPairExchange(OpWrapper):
         slot_bytes: int,
         *,
         scatter: bool,
+        timeout_ns: int,
     ) -> torch.Tensor:
         local, remote, state = channel
         rows = x.size(0) // 2 if scatter else x.size(0)
@@ -51,6 +52,7 @@ class ErgoPairExchange(OpWrapper):
             128,
             16,
             False,
+            timeout_ns,
         )
         return out
 
@@ -62,8 +64,9 @@ class ErgoPairExchange(OpWrapper):
         slot_bytes: int,
         *,
         scatter: bool,
+        timeout_ns: int,
     ) -> torch.Tensor:
-        """Take both ranks' inputs. The reference needs no channel or slot capacity."""
+        """Take both ranks' inputs. The reference ignores channel, slot_bytes and timeout_ns."""
         return torch.stack([v.chunk(2)[rank] if scatter else v for v in x])
 
     def is_valid(
@@ -74,8 +77,10 @@ class ErgoPairExchange(OpWrapper):
         slot_bytes: int,
         *,
         scatter: bool,
+        timeout_ns: int,
     ) -> None:
         local, remote, state = channel
+        assert timeout_ns > 0
         assert rank in (0, 1)
         assert x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()
         assert (

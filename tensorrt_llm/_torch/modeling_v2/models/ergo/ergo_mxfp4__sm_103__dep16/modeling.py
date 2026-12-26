@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -119,8 +120,11 @@ class DecodeTarget(StagedDecodeTarget):
         core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
         if core.comm is not None:
             self._verify_rows = rows
-            # The sentinel setup vote already checked this limit on every rank.
-            if rows[-1] >= DecodeExperts.verify_rows[0]:
+            # All ranks capture the same batches. Only eligible graphs need the extra workspace.
+            if rows[-1] >= DecodeExperts.verify_rows[0] and any(
+                batch_size * QUERY_ROWS in DecodeExperts.verify_rows
+                for batch_size in core.model_config.cuda_graph_batch_sizes
+            ):
                 core._decode_experts = DecodeExperts.prepare(
                     core.model_config.mapping, self._decode_expert_layout
                 )
@@ -226,7 +230,12 @@ class DecodeTarget(StagedDecodeTarget):
         side.wait_stream(main)
         with torch.cuda.stream(side):
             gathered = ergo_pair_exchange(
-                x, rank, plan.shared_channel(0), plan.shared_slot_bytes, scatter=False
+                x,
+                rank,
+                plan.shared_channel(0),
+                plan.shared_slot_bytes,
+                scatter=False,
+                timeout_ns=plan.timeout.timeout_ns,
             )
             ready = side.record_event()
             up = self._project(
@@ -272,7 +281,12 @@ class DecodeTarget(StagedDecodeTarget):
         if record:
             partial.record_stream(main)
         shared = ergo_pair_exchange(
-            partial, rank, plan.shared_channel(1), plan.shared_slot_bytes, scatter=True
+            partial,
+            rank,
+            plan.shared_channel(1),
+            plan.shared_slot_bytes,
+            scatter=True,
+            timeout_ns=plan.timeout.timeout_ns,
         )
         return ergo_feed_forward_join(
             routed,
@@ -407,11 +421,14 @@ class _GenerationAdmission:
         pool = ids[group]
         if ids.count(pool) != 1:
             return self
-        # Available slots exclude permanent pages. Reserve space for graph padding and idle ranks.
-        available = int(cache.impl.get_storage_statistics()[pool].available)
+        # Available slots exclude permanent pages. Keep utilization low enough for KV resume.
+        stats = cache.impl.get_storage_statistics()[pool]
+        total = int(stats.total)
+        resume_util = cache.kv_cache_manager_py_config.max_util_for_resume
+        resume_slots = total - math.floor(resume_util * total)
         padding = (cache.max_batch_size + 1) * cache._adp_dummy_completion_blocks()
         block = cache.tokens_per_block
-        capacity = (available - padding) * block
+        capacity = (int(stats.available) - resume_slots - padding) * block
         # A receiving request carries placeholder drafts. Overlap can issue another step before rewind.
         lead = cache._generation_kv_capacity_headroom + cache.max_total_draft_tokens
         if not cache._disable_overlap_scheduler:
@@ -462,6 +479,8 @@ class _GenerationAdmission:
         # Reconsider the same queue window. A blocked group keeps priority over later groups.
         loads = rank_tokens.copy()
         counts = rank_num_requests.copy()
+        # All ranks pad to the largest batch. Keep the engine's count cap when a rank has room.
+        count_cap = max(max(counts), math.ceil((sum(counts) + len(selected)) / len(counts)))
         result: list[tuple[int, int]] = []
         blocked = None
         order = sorted(
@@ -484,7 +503,9 @@ class _GenerationAdmission:
                     break
                 blocked = candidate_groups[idx]
                 continue
-            rank = min(valid, key=lambda r: (loads[r], counts[r], r))
+            rank = min(
+                valid, key=lambda r: (max(0, counts[r] + 1 - count_cap), loads[r], counts[r], r)
+            )
             loads[rank] += tokens
             counts[rank] += 1
             result.append((idx, rank))

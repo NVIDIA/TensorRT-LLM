@@ -325,7 +325,10 @@ def _layer_views(
 
 
 class _TargetSetup(AbstractContextManager["_TargetSetup"]):
-    """Report local plan failures before the next collective."""
+    """Report local plan failures before the next collective.
+
+    The block must contain no collective that a failing rank can skip.
+    """
 
     def __init__(self, core: ErgoDecoder) -> None:
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
@@ -617,13 +620,12 @@ class ErgoDecoder(DecoderModel):
 
     def prepare_targets(self) -> None:
         """Build both targets from materialized weights before the shell configures DSpark."""
+        tp_sum = _tp_sum(self)
         with _TargetSetup(self):
-            tp_sum = _tp_sum(self)
             prefill, decode = self._build_targets(tp_sum)
-        with _TargetSetup(self):
-            decode.prepare_communication()
-            if decode._collective is not None:
-                self.add_module("_row_exchange", decode._collective.whole_rows)
+        decode.prepare_communication()
+        if decode._collective is not None:
+            self.add_module("_row_exchange", decode._collective.whole_rows)
         self._prefill, self._decode = prefill, decode
 
     def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:

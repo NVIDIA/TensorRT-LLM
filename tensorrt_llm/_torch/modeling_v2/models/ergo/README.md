@@ -91,8 +91,9 @@ The TEP8 `test_gsm8k` accuracy case covers sums across two trays.
 For standalone checks, run `_ergo_mnnvl_sum_op_matrix.py` with one `srun`
 task per rank. The script is in `tests/unittest/_torch/modeling_v2/models/ergo/ops/comm/`.
 
-The collective residual join and distributed Markov sampler use the engine's
-communication timeout guard. `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` sets the
+The collective residual join, distributed Markov sampler, DP16 pair exchange
+and native routed-expert exchanges use the engine's communication timeout
+guard. `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` sets the
 warmup timeout in seconds. `TRTLLM_MOE_COMM_TIMEOUT_SEC` sets the serving timeout.
 The engine sets the warmup state automatically. In standalone tests, call
 `set_moe_comm_warmup(True)` before the first compilation and warmup.
@@ -294,7 +295,10 @@ accumulates in FP32. The order of the reductions can affect rounding.
 With `attention_dp_config.enable_kv_balanced_admission: true`, paged DP16
 generation workers can account for each request's maximum output length.
 This requires a fixed GPU-only pool with block reuse disabled. The planner
-reserves space for speculative steps and padding in its placement budget.
+reserves space for speculative steps, padding and the free pages required
+to resume a request. Setting `max_util_for_resume: 1.0` removes the resume
+reserve. When a placement would exceed the budget, the planner prefers ranks
+that keep the padded batch small.
 It leaves requests queued when no rank can fit them. Set realistic output
 limits because large limits can reduce concurrency. If any request in the
 admission window specifies a rank or has multiple return sequences, the
@@ -332,7 +336,8 @@ verification. Batch sizes count requests per rank after graph padding.
   BF16 before normalization.
 
 On DP16, uniform verification with 14 or 16 requests per rank can run a
-single cooperative kernel for routed experts. It reads MXFP4 weights and
+single cooperative kernel for routed experts. The worker reserves its workspace
+only if the CUDA graph batch sizes include 14 or 16. It reads MXFP4 weights and
 MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert.
 The residual join sums the two BF16 contributions in FP32.
 
