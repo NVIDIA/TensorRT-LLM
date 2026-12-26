@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import argparse
 import atexit
 import os
@@ -42,11 +57,11 @@ if __name__ == '__main__':
         # LLM._shutdown_wrapper shuts down the live executor at interpreter exit.
         llm_ref = []
 
-        def _verify_atexit_shutdown():
+        def _verify_atexit_shutdown() -> None:
             assert llm_ref, "LLM instance was never constructed"
             instance = llm_ref[0]
-            assert instance._executor is None, (
-                "LLM._executor is still live after atexit; "
+            assert not instance.executor_available, (
+                "LLM executor is still live after atexit; "
                 "atexit shutdown hook did not shut down the executor")
             print(ATEXIT_SHUTDOWN_MARKER, flush=True)
 
@@ -55,10 +70,10 @@ if __name__ == '__main__':
         llm = LLM(model=str(model_path))
         llm_ref.append(llm)
         _run_generation(llm, prompts, sampling_params)
-        assert llm._executor is not None, (
-            "LLM._executor was already shut down before interpreter exit")
+        assert llm.executor_available, (
+            "LLM executor was already shut down before interpreter exit")
     else:
         with LLM(model=str(model_path)) as llm:
             _run_generation(llm, prompts, sampling_params)
-        assert llm._executor is None, (
-            "LLM._executor was not shut down by context manager __exit__")
+        assert not llm.executor_available, (
+            "LLM executor was not shut down by context manager __exit__")

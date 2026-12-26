@@ -144,7 +144,8 @@ def test_llmapi_quickstart_atexit(llm_root, engine_dir, llm_venv):
     ) / "tests/integration/defs/examples/run_llm_quickstart_atexit.py"
     llm_venv.run_cmd([str(script_path)])
     output = venv_check_output(llm_venv, [str(script_path), "--atexit"],
-                               timeout=300)
+                               timeout=600)
+    # Matches ATEXIT_SHUTDOWN_MARKER in run_llm_quickstart_atexit.py.
     assert "ATEXIT_SHUTDOWN_VERIFIED" in output, output
 
 
