@@ -104,12 +104,13 @@ def test_noncontiguous_fallback_matches_triton() -> None:
 @pytest.mark.no_xdist
 def test_triton_sum_topk_int64_offsets() -> None:
     """Verify _sum_topk_kernel uses 64-bit pointer offsets when num_tokens * top_k * hidden_size > 2^31."""
-    free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < 6 * (1 << 30):
-        pytest.skip("Requires at least 6 GiB of free GPU memory")
-
     num_tokens, top_k, hidden_size = 37450, 8, 7168
     assert num_tokens * top_k * hidden_size > (1 << 31)
+    # bf16 input [num_tokens * top_k, hidden_size] + bf16 output [num_tokens, hidden_size] + 1 GiB headroom
+    required_bytes = (num_tokens * top_k + num_tokens) * hidden_size * 2 + (1 << 30)
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < required_bytes:
+        pytest.skip(f"Requires at least {required_bytes / (1 << 30):.1f} GiB of free GPU memory")
 
     expert_outputs = None
     actual = None
