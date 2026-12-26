@@ -248,6 +248,16 @@ class DecodeTarget(PagedTarget):
 
 class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
     step_targets = (PrefillTarget, DecodeTarget)
+    # Between decode replays: the overlap loop's stream work on the forward's stream, the
+    # executor's timing events on side streams, and page-table copies of 1-4 requests bounded to
+    # their live columns. None of them changes what a forward computes.
+    runtime_hooks = replace(
+        PagedTPModel.runtime_hooks,
+        loop_on_execution_stream=True,
+        iteration_timing_one_event=True,
+        perf_metrics_timing_side_stream=True,
+        limit_per_layer_block_offsets=True,
+    )
 
     def _build_dspark(self, model_config: ModelConfig, spec_config: DSparkDecodingConfig) -> None:
         super()._build_dspark(model_config, spec_config)

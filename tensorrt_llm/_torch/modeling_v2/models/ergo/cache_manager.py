@@ -42,9 +42,13 @@ class ErgoKVCacheManager(KVCacheManagerV2):
     native_per_layer_copy = True
     _supports_defer_decode_resize = True
     _e4m3_attention_pages: tuple[E4m3AttentionPages | None, ...] = ()
-    # Only the last single-row destination can still have the known invalid suffix.
-    _per_layer_extent: tuple[weakref.ReferenceType[torch.Tensor], int, int] | None = None
+    # Only the last destination can still have the known invalid suffix, after each row's blocks.
+    _per_layer_extent: tuple[weakref.ReferenceType[torch.Tensor], int, tuple[int, ...]] | None = (
+        None
+    )
     _captured_per_layer_copy = False
+    # Bounded copies serve decode batches of up to this many rows; larger ones copy every column.
+    _BOUNDED_ROWS = 4
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -216,7 +220,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             raise ValueError(f"Layer {global_layer_id} has no bound E4M3 target pages")
         return binding
 
-    def _copy_single_per_layer_row(
+    def _copy_bounded_per_layer_rows(
         self,
         dst_tensor: torch.Tensor,
         request_ids: list[int],
@@ -224,7 +228,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         num_seqs: int,
         max_blocks: int | None,
     ) -> bool:
-        """Copy the live columns and clear the previous request's remaining columns.
+        """Copy the live columns and clear the previous requests' remaining columns.
 
         The host row contains BAD_PAGE_INDEX after the allocated blocks, including
         the speculative reservation. The native conversion preserves that value.
@@ -238,27 +242,36 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         if (
             self._captured_per_layer_copy
             or max_blocks is not None
-            or num_seqs != 1
-            or len(request_ids) != 1
+            or not 1 <= num_seqs <= self._BOUNDED_ROWS
+            or len(request_ids) != num_seqs
             or self.max_beam_width != 1
             or self.kv_cache_type == CacheTypeCpp.CROSS
             or self.enable_swa_scratch_reuse
             or self._page_table_materializer.uses_device_staging
-            or dst_tensor.shape[1:] != (1, 2, self.max_blocks_per_seq)
+            or dst_tensor.dim() != 4
+            or dst_tensor.shape[1] < num_seqs
+            or dst_tensor.shape[2:] != (2, self.max_blocks_per_seq)
             or not dst_tensor.is_contiguous()
         ):
             return False
-        cache = self.kv_cache_map.get(request_ids[0])
-        if cache is None or cache.batch_row is not None:
-            return False
-        allocated = int(cache.num_blocks)
+        allocated = []
+        for request_id in request_ids:
+            cache = self.kv_cache_map.get(request_id)
+            if cache is None or cache.batch_row is not None:
+                return False
+            allocated.append(int(cache.num_blocks))
         width = self.max_blocks_per_seq
         address = dst_tensor.data_ptr()
+        known: tuple[int, ...] = ()
         if previous is not None and previous[0]() is dst_tensor and previous[1] == address:
-            # Include the attention kernel's prefetch margin beyond the live range.
-            width = min(width, max(allocated, previous[2]) + 64)
-        self._copy_per_layer_block_offsets(dst_tensor, copy_idx, 1, width, self._stream)
-        self._per_layer_extent = (weakref.ref(dst_tensor), address, allocated)
+            known = previous[2]
+        if len(known) >= num_seqs:
+            # A row's previous request may have held more blocks. Include the attention
+            # kernel's prefetch margin beyond the live range.
+            width = min(width, max(max(a, k) for a, k in zip(allocated, known)) + 64)
+        self._copy_per_layer_block_offsets(dst_tensor, copy_idx, num_seqs, width, self._stream)
+        # Rows past this batch keep their earlier extents.
+        self._per_layer_extent = (weakref.ref(dst_tensor), address, (*allocated, *known[num_seqs:]))
         return True
 
     def _copy_batch_block_offsets_per_layer(
@@ -270,7 +283,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         num_seqs: int,
         max_blocks: int | None,
     ) -> None:
-        if self.limit_per_layer_block_offsets and self._copy_single_per_layer_row(
+        if self.limit_per_layer_block_offsets and self._copy_bounded_per_layer_rows(
             dst_tensor, request_ids, copy_idx, num_seqs, max_blocks
         ):
             return
