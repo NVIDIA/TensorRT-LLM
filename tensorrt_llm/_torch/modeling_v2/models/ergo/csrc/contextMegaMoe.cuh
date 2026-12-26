@@ -13,6 +13,10 @@
 // row's 64 partials in the combine's order and sends one value per route instead of 64 four-byte NVLink writes, and
 // each FC2 epilogue loads its tile's expert-norm gamma once instead of once per row.
 // Every tile's math, the norms and the combine order are unchanged: outputs equal the DeepGEMM kernel's bit for bit.
+// With kNumSharedExperts == 2 the launch also runs the 8192-wide BF16 shared expert as tasks of its scheduler:
+// up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) before the routed tasks, down projection
+// tiles after them (before them when one wave holds them). Both write BF16 rows to the caller's buffers through TMA;
+// the routed output is unchanged.
 #pragma once
 
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
@@ -69,8 +73,16 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
 
-    DG_STATIC_ASSERT(not kRelu2 or (not kHasShared and BLOCK_N == 128 and kHidden % BLOCK_N == 0),
-        "Expert RMS requires full 128-column tiles and no shared routes");
+    DG_STATIC_ASSERT(
+        not kRelu2 or (BLOCK_N == 128 and kHidden % BLOCK_N == 0), "Expert RMS requires full 128-column tiles");
+
+    // The ReLU squared kernel takes its shared expert in BF16, outside the routed workspace.
+    constexpr bool kBf16Shared = kRelu2 and kHasShared;
+    constexpr uint32_t kSharedBlockK = BLOCK_K / 2;
+    using shared_dtype_t = cutlass::bfloat16_t;
+    constexpr uint32_t kNumSharedL1BlockNs = SHARED_L2_SHAPE_K / BLOCK_N;
+    DG_STATIC_ASSERT(not kHasShared or (kBf16Shared and kNumSharedExperts == 2 and kIntermediateHidden * 2 == kHidden),
+        "The context kernel's shared expert is one 8192-wide BF16 expert");
 
     constexpr bool kCountReady = kRelu2 and kTrtllmWeights and kNumRanks == 16;
 
@@ -107,14 +119,14 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
     // Workspaces and Buffer
     auto const buffer = layout::MegaMoEBuffer(sym_buffer.get_base_ptr(), kHidden, kIntermediateHidden, kNumRanks,
         kNumExperts, kNumMaxTokensPerRank, kNumTopk, kNumRingTokens, kNumSFRingTokens,
-        /*with_sf=*/true, kNumSharedExperts);
+        /*with_sf=*/true, /*num_shared_experts=*/0);
     auto const workspace = buffer.workspace;
 
     // An ungated projection feeds a whole K tile per producer. Gate/up consumes two.
     constexpr uint32_t L1_OUT_BLOCK_N = kRelu2 ? BLOCK_N : BLOCK_N / 2;
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N>;
-    DG_STATIC_ASSERT(not kRelu2 or (not kUseSiTU and not kHasShared and L1_SHAPE_N == L2_SHAPE_K),
-        "ReLU squared needs a single, unshared FC1 projection");
+    DG_STATIC_ASSERT(
+        not kRelu2 or (not kUseSiTU and L1_SHAPE_N == L2_SHAPE_K), "ReLU squared needs a single FC1 projection");
 
     // SF and its buffer configs
     constexpr uint32_t kGranK = 32;
@@ -207,7 +219,7 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
         uint32_t last_fc2_epilogue;
     };
 
-    static_assert(not kCountReady and kRelu2 and not kHasShared, "Context experts only");
+    static_assert(not kCountReady and kRelu2, "Context experts only");
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
     SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
 
@@ -729,6 +741,49 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
         task_info_t task_info;
         while (scheduler.get_next_task(task_info))
         {
+            if constexpr (kBf16Shared)
+            {
+                if (task_info.is_shared())
+                {
+                    // BF16 rows of 64 channels fill the same 128-byte swizzled stage rows as FP8 rows of 128.
+                    bool const up = task_info.block_phase == sched::BlockPhase::SharedLinear1;
+                    auto const* tensor_map = up ? &tensor_map_shared_l1_acts : &tensor_map_shared_l2_acts;
+                    uint32_t const block_idx = task_info.pool_block_idx;
+                    if (not up)
+                    {
+                        // Every up projection tile of this M block is stored.
+                        auto const ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
+                        while (ptx::ld_acq(ptr) != kNumSharedL1BlockNs)
+                            ;
+                    }
+                    uint32_t m_idx = block_idx * BLOCK_M;
+                    if (not is_leader_cta)
+                        m_idx += task_info.get_umma_aligned_valid_m() / 2;
+                    uint32_t const num_k_blocks = task_info.shape_k / kSharedBlockK;
+                    for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx))
+                    {
+                        shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                        if (cute::elect_one_sync())
+                        {
+                            tma::copy<kSharedBlockK, LOAD_BLOCK_M, kSwizzleAMode, shared_dtype_t>(tensor_map,
+                                &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<shared_dtype_t*>(shared_storage.smem_a[stage_idx]),
+                                k_block_idx * kSharedBlockK, m_idx, 2);
+                            if (is_leader_cta)
+                            {
+                                shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
+                                    2 * LOAD_BLOCK_M * kSharedBlockK * sizeof(shared_dtype_t));
+                            }
+                            else
+                            {
+                                shared_storage.full_barriers[stage_idx].arrive(0u);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    continue;
+                }
+            }
             auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts
                 : task_info.block_phase == sched::BlockPhase::Linear2                   ? &tensor_map_l2_acts
                 : task_info.block_phase == sched::BlockPhase::SharedLinear1
@@ -842,6 +897,38 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
         task_info_t task_info;
         while (scheduler.get_next_task(task_info))
         {
+            if constexpr (kBf16Shared)
+            {
+                if (task_info.is_shared())
+                {
+                    bool const up = task_info.block_phase == sched::BlockPhase::SharedLinear1;
+                    auto const* tensor_map = up ? &tensor_map_shared_l1_weights : &tensor_map_shared_l2_weights;
+                    uint32_t const n_idx = (task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u)) * BLOCK_N;
+                    uint32_t const num_k_blocks = task_info.shape_k / kSharedBlockK;
+                    for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx))
+                    {
+                        shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                        if (cute::elect_one_sync())
+                        {
+                            tma::copy<kSharedBlockK, LOAD_BLOCK_N, kSwizzleBMode, shared_dtype_t>(tensor_map,
+                                &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<shared_dtype_t*>(shared_storage.smem_b[stage_idx]),
+                                k_block_idx * kSharedBlockK, n_idx, 2);
+                            if (is_leader_cta)
+                            {
+                                shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
+                                    2 * LOAD_BLOCK_N * kSharedBlockK * sizeof(shared_dtype_t));
+                            }
+                            else
+                            {
+                                shared_storage.full_barriers[stage_idx].arrive(0u);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    continue;
+                }
+            }
             auto const tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights
                 : task_info.block_phase == sched::BlockPhase::Linear2                         ? &tensor_map_l2_weights
                 : task_info.block_phase == sched::BlockPhase::SharedLinear1
@@ -972,6 +1059,58 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
             task_info_t task_info;
             while (scheduler.get_next_task(task_info))
             {
+                if constexpr (kBf16Shared)
+                {
+                    if (task_info.is_shared())
+                    {
+                        // BF16 x BF16 -> FP32: four K = 16 instructions per 128-byte stage row.
+                        auto instr = cute::UMMA::make_instr_desc<shared_dtype_t, shared_dtype_t, float, UMMA_M, UMMA_N,
+                            cute::UMMA::Major::K, cute::UMMA::Major::K>();
+                        mma::sm100::update_instr_desc_with_umma_n(instr, task_info.get_umma_aligned_valid_m());
+                        auto shared_a = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, kSharedBlockK,
+                            kSwizzleAMode>(reinterpret_cast<shared_dtype_t*>(shared_storage.smem_a[0]), 0, 0);
+                        auto shared_b = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, kSharedBlockK,
+                            kSwizzleBMode>(reinterpret_cast<shared_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+                        uint32_t const shared_a_lo = shared_a.lo;
+                        uint32_t const shared_b_lo = shared_b.lo;
+                        auto const accum_stage_idx = current_iter_idx % kNumEpilogueStages;
+                        auto const accum_phase = (current_iter_idx++ / kNumEpilogueStages) & 1;
+                        shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1);
+                        ptx::tcgen05_after_thread_sync();
+                        uint32_t const num_k_blocks = task_info.shape_k / kSharedBlockK;
+                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx))
+                        {
+                            shared_storage.full_barriers[stage_idx].wait(phase);
+                            ptx::tcgen05_after_thread_sync();
+                            uint32_t const a_base = shared_a_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                            uint32_t const b_base = shared_b_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
+                            if (cute::elect_one_sync())
+                            {
+#pragma unroll
+                                for (uint32_t k = 0; k < kSharedBlockK / 16; ++k)
+                                {
+                                    shared_a.lo = mma::sm100::advance_umma_desc_lo<cute::UMMA::Major::K, LOAD_BLOCK_M,
+                                        kSwizzleAMode, shared_dtype_t>(a_base, 0, k * 16);
+                                    shared_b.lo = mma::sm100::advance_umma_desc_lo<cute::UMMA::Major::K, LOAD_BLOCK_N,
+                                        kSwizzleBMode, shared_dtype_t>(b_base, 0, k * 16);
+                                    ptx::SM100_MMA_F16BF16_2x1SM_SS::fma(shared_b, shared_a, accum_stage_idx * UMMA_N,
+                                        k_block_idx > 0 or k > 0,
+                                        static_cast<uint64_t>(static_cast<uint32_t>(instr)) << 32);
+                                }
+                            }
+                            __syncwarp();
+                            constexpr uint16_t kCTAMask = (1 << 2) - 1;
+                            cutlass::arch::umma_arrive_multicast_2x1SM(
+                                reinterpret_cast<uint64_t*>(&shared_storage.empty_barriers[stage_idx]), kCTAMask);
+                            if (k_block_idx == num_k_blocks - 1)
+                                cutlass::arch::umma_arrive_multicast_2x1SM(
+                                    reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[accum_stage_idx]),
+                                    kCTAMask);
+                            __syncwarp();
+                        }
+                        continue;
+                    }
+                }
                 auto const num_k_blocks = task_info.shape_k / BLOCK_K;
 
                 // Dynamic update of UMMA N based on effective M
@@ -1159,6 +1298,89 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
             const uint32_t pool_m_idx = pool_block_idx * BLOCK_M; // Full-pool offset for non-ring metadata
             const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             uint32_t n_idx = n_block_idx * BLOCK_N;
+
+            if constexpr (kBf16Shared)
+            {
+                if (task_info.is_shared())
+                {
+                    // Rounded to BF16 like a BF16 GEMM's output; the up projection then takes relu(x)^2 in FP32 and
+                    // rounds once. Each warpgroup stores its 40-row blocks through TMA, one 64-column half at a time.
+                    bool const up = task_info.block_phase == sched::BlockPhase::SharedLinear1;
+                    // The BF16 variant passes the shared expert's output map in the unused shared L2 scale slot.
+                    auto const* tensor_map_out = up ? &tensor_map_shared_l1_output : &tensor_map_shared_l2_acts_sf;
+                    auto* tile = shared_storage.smem_d.l2[epilogue_wg_idx];
+#pragma unroll
+                    for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++s)
+                    {
+                        if (epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M >= valid_m)
+                        {
+                            ptx::tcgen05_before_thread_sync();
+                            shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                            break;
+                        }
+
+                        // The previous store from this tile has completed.
+                        ptx::tma_store_wait<0>();
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+#pragma unroll
+                        for (uint32_t i = 0; i < STORE_BLOCK_M / ATOM_M; ++i)
+                        {
+                            uint32_t const tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M
+                                + s * STORE_BLOCK_M + i * ATOM_M;
+                            uint32_t values[ATOM_M];
+                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(
+                                tmem_addr, values[0], values[1], values[2], values[3]);
+                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(
+                                tmem_addr | 0x00100000, values[4], values[5], values[6], values[7]);
+                            cutlass::arch::fence_view_async_tmem_load();
+                            if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == STORE_BLOCK_M / ATOM_M - 1)
+                            {
+                                ptx::tcgen05_before_thread_sync();
+                                shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                            }
+
+                            nv_bfloat162 rows[ATOM_M / 2];
+#pragma unroll
+                            for (uint32_t j = 0; j < ATOM_M / 2; ++j)
+                            {
+                                rows[j] = math::cast_into_bf16x2(values[2 * j], values[2 * j + 1]);
+                                if (up)
+                                {
+                                    // NaN passes through the max, as in torch.relu.
+                                    auto const positive
+                                        = __bfloat1622float2(__hmax2_nan(rows[j], __float2bfloat162_rn(0.f)));
+                                    rows[j] = __float22bfloat162_rn(__fmul2_rn(positive, positive));
+                                }
+                            }
+                            uint32_t const row = lane_idx % 8;
+                            uint32_t const col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
+                            auto const smem_ptr = reinterpret_cast<uint8_t*>(tile)
+                                + (warp_idx_in_wg / 2) * STORE_BLOCK_M * kSwizzleCDMode + i * ATOM_M * kSwizzleCDMode
+                                + row * (kNumBankGroupBytes * 8) + (col ^ row) * kNumBankGroupBytes;
+                            ptx::SM90_U32x4_STSM_T<nv_bfloat162>::copy(rows[0], rows[1], rows[2], rows[3], smem_ptr);
+                        }
+                        cutlass::arch::fence_view_async_shared();
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                        if (warp_idx_in_wg == 0 and cute::elect_one_sync())
+                        {
+                            uint32_t const row_idx = m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M;
+                            cute::SM90_TMA_STORE_2D::copy(tensor_map_out, tile, n_idx, row_idx);
+                            cute::SM90_TMA_STORE_2D::copy(
+                                tensor_map_out, tile + STORE_BLOCK_M * BLOCK_N / 2, n_idx + BLOCK_N / 2, row_idx);
+                            cute::tma_store_arrive();
+                        }
+                        __syncwarp();
+                    }
+
+                    // The rows are in memory before the tile is reused or the down projection reads them.
+                    ptx::tma_store_wait<0>();
+                    ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                    if (up and epilogue_warp_idx == 0 and cute::elect_one_sync())
+                        ptx::red_add_rel(workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
+                    __syncwarp();
+                    continue;
+                }
+            }
 
             if (task_info.block_phase == sched::BlockPhase::Linear1
                 or task_info.block_phase == sched::BlockPhase::SharedLinear1)
@@ -1739,7 +1961,8 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
             int const stored_topk_slot_idx = lane_idx < kNumTopk
                 ? static_cast<int>(
                     buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx])
-                : (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
+                : (not kBf16Shared and kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk)
+                                                                                      : -1);
             const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 
             // Wait for the ranks of the selected experts to finish their L2 writes

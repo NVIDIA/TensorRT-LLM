@@ -693,7 +693,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_routes=(1, 0, 0),
             ),
         ),
-        # The DEP8 context worker's native exchange: rank r of eight sends `exchange_rows[r]` rows.
+        # The native DEP8 context exchange: rank r of eight sends `exchange_rows[r]` rows.
         # Skewed routes give every route to the experts of ranks 2 and 3 and none to the others.
         Cell(
             why="every DEP8 context rank sends a full step, all of it to two ranks' experts",

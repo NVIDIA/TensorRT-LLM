@@ -87,13 +87,15 @@ struct Launch
         }
         else
         {
-            return &dg::sm100_fp8_fp4_context_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
-                /*kNumSharedExperts=*/0, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
-                kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
-                /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
-                /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
-                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
-                /*kHasShared=*/false, /*kRelu2=*/true, /*kTrtllmWeights=*/true>;
+            // Variant 2 also runs the 8192-wide BF16 shared expert, as two 4096-wide units of the scheduler.
+            return &dg::sm100_fp8_fp4_context_mega_moe_impl < kMaxRows, kHidden, kIntermediate, kExperts,
+                   /*kNumSharedExperts=*/Variant == 2 ? 2 : 0, kTopK, kBlockM, kTile, kTile, kStoreM,
+                   /*SF_BLOCK_M=*/kScaleRows, kTile, kRing, kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128,
+                   /*kNumNonEpilogueThreads=*/128,
+                   /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
+                   /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
+                   /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
+                   /*kHasShared=*/Variant == 2, /*kRelu2=*/true, /*kTrtllmWeights=*/true > ;
         }
     }();
 
@@ -130,6 +132,13 @@ struct Launch
                    {k, 4, 8, kExpertsPerRank * n / 32}, {8 * stride, stride, 32 * stride}, {kTile, 4, 8, 4})
             && encode<4>(scales, matrixScales, CU_TENSOR_MAP_DATA_TYPE_INT32, /*swizzle=*/false,
                 {4, 4, 8, kExpertsPerRank * (n / kTile) * (k / kTile)}, {128, 16, 512}, {4, 4, 8, 1});
+    }
+
+    // BF16 [rows, cols] row-major in 64-column (128-byte) swizzled boxes of `box` rows.
+    static bool bf16Rows(CUtensorMap& map, void const* ptr, U64 rows, U64 cols, unsigned box)
+    {
+        return encode<2>(
+            map, ptr, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, /*swizzle=*/true, {cols, rows}, {cols * 2}, {64U, box});
     }
 
     static bool inputMaps(CUtensorMap& input, CUtensorMap& scales, void* tokens, void* tokenScales, U64 k)
@@ -229,7 +238,8 @@ struct Launch
             }
         }
         if (!projection(weight, scales, scratch, scratch, kIntermediate, kHidden)
-            || !projection(weight, scales, scratch, scratch, kHidden, kIntermediate))
+            || !projection(weight, scales, scratch, scratch, kHidden, kIntermediate)
+            || (Variant == 2 && !bf16Rows(weight, scratch, kHidden, kHidden, kTile)))
         {
             return false;
         }
@@ -240,8 +250,13 @@ struct Launch
 
     static cudaError_t run(std::array<int64_t, kRanks> const& addresses, int rank, void const* fc1,
         void const* fc1Scales, void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon,
-        unsigned timeoutSeconds, void* output, cudaStream_t stream)
+        unsigned timeoutSeconds, void* output, cudaStream_t stream, SharedOperands const* shared = nullptr)
     {
+        // Only variant 2 takes, and requires, the shared expert's operands.
+        if ((shared != nullptr) != (Variant == 2))
+        {
+            return cudaErrorInvalidValue;
+        }
         auto arena = workspace(reinterpret_cast<void*>(addresses[rank]));
         PeerMap peers(addresses, rank);
         VerifyActMaps maps;
@@ -270,9 +285,21 @@ struct Launch
         }
         else
         {
-            // Supply valid maps for the unused shared-expert operands.
+            // Shared slots: input, -, up, -, intermediate store, intermediate load, output store, down, -. Without
+            // a shared expert they hold valid maps that the kernel never reads.
+            CUtensorMap sx = a1, sup = w1, sstore = inter, sload = a2, sout = sf2, sdown = w2;
+            if (shared != nullptr
+                && (!bf16Rows(sx, shared->x, rows, kHidden, kBlockM / 2)
+                    || !bf16Rows(sup, shared->up, kHidden, kHidden, kTile)
+                    || !bf16Rows(sstore, shared->inter, rows, kHidden, kStoreM)
+                    || !bf16Rows(sload, shared->inter, rows, kHidden, kBlockM / 2)
+                    || !bf16Rows(sout, shared->out, rows, kHidden, kStoreM)
+                    || !bf16Rows(sdown, shared->down, kHidden, kHidden, kTile)))
+            {
+                return cudaErrorInvalidValue;
+            }
             return cudaLaunchKernelEx(&cfg, kKernel, output, norm, static_cast<uint32_t>(rows), timeoutSeconds, peers,
-                a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2, a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2);
+                a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2, sx, sf1, sup, sw1, sstore, sload, sout, sdown, sw2);
         }
     }
 };

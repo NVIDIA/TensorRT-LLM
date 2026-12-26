@@ -11,6 +11,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
+#include <tuple>
 #include <vector>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
@@ -37,6 +38,56 @@ struct ExpertBinding
         at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma, int64_t rows, double eps,
         int64_t timeoutSeconds)
     {
+        c10::cuda::CUDAGuard const deviceGuard(fc1.device());
+        auto const peers = validate(buffers, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, eps, timeoutSeconds);
+        auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
+        auto out = at::empty({rows, kernels::kHidden}, fc1.options().dtype(at::kBFloat16));
+        auto const result = Group::launch(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),
+            fc2.const_data_ptr(), fc2Scales.const_data_ptr(), gamma.const_data_ptr<float>(), static_cast<int>(rows),
+            static_cast<float>(eps), static_cast<unsigned>(timeoutSeconds), out.mutable_data_ptr(), stream);
+        TORCH_CHECK(result == cudaSuccess, "Ergo expert launch failed: ", cudaGetErrorString(result));
+        return out;
+    }
+
+    //! Return this rank's weighted BF16 sums and its rows of the BF16 shared expert, `x` [rows, hidden] through the
+    //! [out, in] `up` and `down` projections, from one launch.
+    static std::tuple<at::Tensor, at::Tensor> runShared(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
+        at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
+        int64_t rows, double eps, int64_t timeoutSeconds, at::Tensor const& x, at::Tensor const& up,
+        at::Tensor const& down)
+    {
+        using kernels::kHidden;
+        c10::cuda::CUDAGuard const deviceGuard(fc1.device());
+        auto const peers = validate(buffers, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, eps, timeoutSeconds);
+        auto const check = [&](at::Tensor const& tensor, int64_t height)
+        {
+            TORCH_CHECK(tensor.device() == fc1.device() && tensor.scalar_type() == at::kBFloat16
+                    && tensor.is_contiguous() && tensor.dim() == 2 && tensor.size(0) == height
+                    && tensor.size(1) == kHidden && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
+                "Expected contiguous, aligned BF16 on ", fc1.device(), " with shape [", height, ", ", kHidden, "]");
+        };
+        check(x, rows);
+        check(up, kHidden);
+        check(down, kHidden);
+        auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
+        auto const options = fc1.options().dtype(at::kBFloat16);
+        auto out = at::empty({rows, kHidden}, options);
+        auto shared = at::empty({rows, kHidden}, options);
+        auto inter = at::empty({rows, kHidden}, options);
+        kernels::SharedOperands const operands{x.const_data_ptr(), up.const_data_ptr(), down.const_data_ptr(),
+            inter.mutable_data_ptr(), shared.mutable_data_ptr()};
+        auto const result = Group::launchShared(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),
+            fc2.const_data_ptr(), fc2Scales.const_data_ptr(), gamma.const_data_ptr<float>(), static_cast<int>(rows),
+            static_cast<float>(eps), static_cast<unsigned>(timeoutSeconds), out.mutable_data_ptr(), operands, stream);
+        TORCH_CHECK(result == cudaSuccess, "Ergo expert launch failed: ", cudaGetErrorString(result));
+        return {out, shared};
+    }
+
+private:
+    static typename Group::Peers validate(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
+        at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
+        int64_t rows, double eps, int64_t timeoutSeconds)
+    {
         using namespace kernels;
         constexpr int kRanks = Group::kRanks;
         constexpr int kExpertsPerRank = Group::kExpertsPerRank;
@@ -47,7 +98,6 @@ struct ExpertBinding
         float const epsilon = static_cast<float>(eps);
         TORCH_CHECK(std::isfinite(epsilon) && epsilon > 0.0f, "Expected finite positive RMSNorm epsilon");
         TORCH_CHECK(fc1.is_cuda(), "Expected CUDA expert weights");
-        c10::cuda::CUDAGuard const deviceGuard(fc1.device());
 
         auto const check = [&](at::Tensor const& tensor, at::ScalarType dtype, at::IntArrayRef shape)
         {
@@ -76,14 +126,7 @@ struct ExpertBinding
                 TORCH_CHECK(std::abs(peers[i] - peers[j]) >= bytes, "Overlapping expert peer arenas");
             }
         }
-
-        auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
-        auto out = at::empty({rows, kHidden}, fc1.options().dtype(at::kBFloat16));
-        auto const result = Group::launch(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),
-            fc2.const_data_ptr(), fc2Scales.const_data_ptr(), gamma.const_data_ptr<float>(), static_cast<int>(rows),
-            epsilon, static_cast<unsigned>(timeoutSeconds), out.mutable_data_ptr(), stream);
-        TORCH_CHECK(result == cudaSuccess, "Ergo expert launch failed: ", cudaGetErrorString(result));
-        return out;
+        return peers;
     }
 };
 

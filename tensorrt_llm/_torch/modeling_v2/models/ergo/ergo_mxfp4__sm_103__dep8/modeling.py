@@ -119,15 +119,16 @@ class ContextDecoder(StagedDecoder):
             or self.model_config.max_num_tokens != 8192
             or d.expert_offset != self.rank * 32
             or d.replica_offset is not None
+            or d.shared_local != 8192
         ):
             return None
-        # This kernel sends each route row's squared norm once, not once per output tile.
-        layout = native_ops.packed_norm_context_expert_layout()
+        # The packed-norm kernel that also runs the BF16 shared expert as tasks of its launch.
+        layout = native_ops.shared_context_expert_layout()
         if not ContextExperts.eligible(
             mapping, device, self._prefill._layers, self.checkpoint.rms_norm_eps, layout
         ):
             return None
-        return layout, native_ops.packed_norm_context_experts
+        return layout, native_ops.shared_context_experts
 
     def _context_exchange(
         self, md: TrtllmAttentionMetadata, rows: int, sizes: list[int] | None

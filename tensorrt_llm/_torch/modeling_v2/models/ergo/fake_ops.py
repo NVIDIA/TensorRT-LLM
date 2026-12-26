@@ -23,3 +23,21 @@ def routed_experts(
     timeout_seconds: int,
 ) -> torch.Tensor:
     return fc1_w.new_empty((rows, 8192), dtype=torch.bfloat16)
+
+
+def routed_and_shared_experts(
+    buffers: list[torch.Tensor],
+    rank: int,
+    fc1_w: torch.Tensor,
+    fc1_s: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_s: torch.Tensor,
+    gamma: torch.Tensor,
+    rows: int,
+    eps: float,
+    timeout_seconds: int,
+    x: torch.Tensor,
+    shared_up: torch.Tensor,
+    shared_down: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty((rows, 8192)), x.new_empty((rows, 8192))

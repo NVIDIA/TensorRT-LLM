@@ -138,6 +138,7 @@ from .ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from .ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from .ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_balanced_slots, ergo_replica_router
 from .ops.moe.ergo_router import DOT_ROWS, ergo_prefill_router, ergo_router, ergo_router_logits
+from .ops.moe.ergo_shared_context_experts import ergo_shared_context_experts
 from .ops.moe.ergo_shared_route import ergo_shared_route
 from .ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
@@ -1449,57 +1450,60 @@ class LayerTarget:
                 router_stream.wait_stream(main)
             side.wait_stream(main)
         routes = None
+        shared = None
         fused_prefill = self._tp16_prefill and num_tokens > 0
-        with torch.cuda.stream(side) if side is not None else nullcontext():
-            sizes = None
-            shared_input = x
-            if group is not None:
-                sizes = [dp_sizes[r] for r in group] if dp_sizes is not None else None
-                shared_input = allgather(x, sizes, group)
-            up = (
-                L.shared_up
-                if joint is not None
-                else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
-            )
-            del shared_input
-            if fused_prefill:
-                ids, weights, up = ergo_prefill_router(
-                    x,
-                    L.router,
-                    L.router_bias,
-                    cfg.moe_routed_scaling_factor,
-                    up,
-                    enable_pdl=pdl,
+        # The native context exchange runs the shared expert inside its expert launch.
+        if context_plan is None:
+            with torch.cuda.stream(side) if side is not None else nullcontext():
+                sizes = None
+                shared_input = x
+                if group is not None:
+                    sizes = [dp_sizes[r] for r in group] if dp_sizes is not None else None
+                    shared_input = allgather(x, sizes, group)
+                up = (
+                    L.shared_up
+                    if joint is not None
+                    else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
                 )
-                routes = (ids, weights)
-            elif joint is None:
-                up = self._activate(up, pdl)
-            if joint is not None:
-                # The joint projection activates the shared units. One launch then projects them
-                # down and routes the logits.
-                shared, ids, weights = ergo_shared_route(
-                    x,
-                    up,
-                    L.router,
-                    L.shared_down,
-                    L.router_bias,
-                    cfg.moe_routed_scaling_factor,
-                    joint,
-                )
-                routes = (ids, weights)
-            elif group is not None:
-                partial = cublas_mm(up, L.shared_down)
-                shared = ergo_reduce_scatter(
-                    partial,
-                    sizes,
-                    group,
-                    core.rank - group[0],
-                    # Uniform G2 steps consume both BF16 contributions in the residual join.
-                    defer_sum=side is not None and sizes is None and len(group) == 2,
-                )
-                del partial
-            else:
-                shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
+                del shared_input
+                if fused_prefill:
+                    ids, weights, up = ergo_prefill_router(
+                        x,
+                        L.router,
+                        L.router_bias,
+                        cfg.moe_routed_scaling_factor,
+                        up,
+                        enable_pdl=pdl,
+                    )
+                    routes = (ids, weights)
+                elif joint is None:
+                    up = self._activate(up, pdl)
+                if joint is not None:
+                    # The joint projection activates the shared units. One launch then projects
+                    # them down and routes the logits.
+                    shared, ids, weights = ergo_shared_route(
+                        x,
+                        up,
+                        L.router,
+                        L.shared_down,
+                        L.router_bias,
+                        cfg.moe_routed_scaling_factor,
+                        joint,
+                    )
+                    routes = (ids, weights)
+                elif group is not None:
+                    partial = cublas_mm(up, L.shared_down)
+                    shared = ergo_reduce_scatter(
+                        partial,
+                        sizes,
+                        group,
+                        core.rank - group[0],
+                        # Uniform G2 steps consume both BF16 contributions in the residual join.
+                        defer_sum=side is not None and sizes is None and len(group) == 2,
+                    )
+                    del partial
+                else:
+                    shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The DP exchange routes local rows and sends each row to its expert owners.
         # Other DP steps route the gathered rows on every rank.
         exchange = context_chunks is not None or (
@@ -1610,42 +1614,64 @@ class LayerTarget:
             if expert_input is None:
                 assert context_plan is None
                 expert_input = mxfp8_quantize(x_route, False)
-        parts = []
-        for start in range(0, route_rows, limit):
-            launch = run_experts
-            if context_chunks is not None:
-                launch = functools.partial(
-                    run_experts, exchange=transport, exchange_rows=context_chunks[start // limit]
-                )
-            stop = min(start + limit, route_rows)
-            if expert_input is None:
-                chunk = x_route[start:stop]
-            else:
-                data, scales = expert_input
-                blocks = d.hidden // 32
-                chunk = (data[start:stop], scales[start * blocks : stop * blocks])
-            parts.append(
-                launch(
-                    chunk,
-                    ids[start:stop],
-                    weights[start:stop],
-                    expert.fc1_w,
-                    expert.fc1_s,
-                    expert.fc2_w,
-                    expert.fc2_s,
-                    ones,
-                    expert.norm,
-                    d.num_experts,
-                    d.top_k,
-                    d.inter,
-                    offset,
-                    local,
-                    eps,
-                    dtype,
-                    append,
-                    pdl,
-                )
+        if context_plan is not None:
+            # One launch runs this rank's routed rows and its rows of the shared expert.
+            routed, shared = ergo_shared_context_experts(
+                expert_input,
+                ids,
+                weights,
+                expert.fc1_w,
+                expert.fc1_s,
+                expert.fc2_w,
+                expert.fc2_s,
+                expert.norm,
+                eps,
+                x,
+                L.shared_up.t(),
+                L.shared_down.t(),
+                exchange=context_plan,
+                exchange_rows=context_chunks[0],
             )
+            parts = [routed]
+        else:
+            parts = []
+            for start in range(0, route_rows, limit):
+                launch = run_experts
+                if context_chunks is not None:
+                    launch = functools.partial(
+                        run_experts,
+                        exchange=transport,
+                        exchange_rows=context_chunks[start // limit],
+                    )
+                stop = min(start + limit, route_rows)
+                if expert_input is None:
+                    chunk = x_route[start:stop]
+                else:
+                    data, scales = expert_input
+                    blocks = d.hidden // 32
+                    chunk = (data[start:stop], scales[start * blocks : stop * blocks])
+                parts.append(
+                    launch(
+                        chunk,
+                        ids[start:stop],
+                        weights[start:stop],
+                        expert.fc1_w,
+                        expert.fc1_s,
+                        expert.fc2_w,
+                        expert.fc2_s,
+                        ones,
+                        expert.norm,
+                        d.num_experts,
+                        d.top_k,
+                        d.inter,
+                        offset,
+                        local,
+                        eps,
+                        dtype,
+                        append,
+                        pdl,
+                    )
+                )
         if core.attention_dp:
             # The exchange returns complete sums. Gathered inputs still need reduce-scatter.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)

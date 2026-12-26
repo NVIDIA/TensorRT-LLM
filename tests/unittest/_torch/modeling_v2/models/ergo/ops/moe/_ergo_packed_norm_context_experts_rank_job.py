@@ -8,9 +8,9 @@ MASTER_PORT name the first node for the process group of the op's reference:
     MASTER_ADDR=<first node> MASTER_PORT=<port> srun --nodes=2 --ntasks=8 --ntasks-per-node=4 \\
         --mpi=pmix --kill-on-bad-exit=1 python _ergo_packed_norm_context_experts_rank_job.py
 
-Each cell runs the op once on DeepGEMM's kernel (`context_experts`) and twice on the worker's
-packed-norm kernel (`packed_norm_context_experts`). The three outputs must be equal bit for bit,
-and they must be within the band of the op's reference. Not a pytest module.
+Each cell runs the op once on DeepGEMM's kernel (`context_experts`) and twice on the packed-norm
+kernel (`packed_norm_context_experts`). The three outputs must be equal bit for bit, and they
+must be within the band of the op's reference. Not a pytest module.
 """
 
 import sys

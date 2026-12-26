@@ -27,6 +27,17 @@ struct ExpertLayout
     int64_t weights;    //!< Routing weight offset.
 };
 
+//! BF16 shared expert operands of a context launch: `x` and the outputs are [rows, kHidden]; `up` and `down` are
+//! [kHidden, kHidden] (out, in) row-major; `inter` holds the up projection's relu(x)^2 rows.
+struct SharedOperands
+{
+    void const* x;
+    void const* up;
+    void const* down;
+    void* inter;
+    void* out;
+};
+
 //! The CUDA translation unit instantiates this interface for its own expert group and kernel variant.
 template <int Ranks, int MaxRows, int Variant = 0>
 struct ExpertGroup
