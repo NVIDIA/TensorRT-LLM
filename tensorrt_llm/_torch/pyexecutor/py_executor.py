@@ -2047,7 +2047,6 @@ class PyExecutor:
         self._event_loop_completed = False
         self._fatal_error: Optional[BaseException] = None
         self._kv_connector_failed = False
-        self._kv_connector_shutdown_done = False
         self._kv_connector_has_pending = False
         self._kv_connector_deadlines: dict[int,
                                            _KvConnectorTransferDeadline] = {}
@@ -2610,8 +2609,7 @@ class PyExecutor:
 
     def _cleanup_unregistered_kv_connector(self) -> None:
         if (self.kv_connector_manager is None
-                or getattr(self, "_kv_connector_failed", False)
-                or getattr(self, "_kv_connector_shutdown_done", False)):
+                or getattr(self, "_kv_connector_failed", False)):
             return
         try:
             drained = self.kv_connector_manager.shutdown() is not False
@@ -2621,7 +2619,7 @@ class PyExecutor:
         except BaseException as exc:
             drained, reason = False, f"{type(exc).__name__}: {exc}"
         if drained:
-            self._kv_connector_shutdown_done = True
+            self.kv_connector_manager = None
             return
         self._kv_connector_failed = True
         _failed_kv_connector_executors[id(self)] = self
@@ -4282,9 +4280,7 @@ class PyExecutor:
             pin_stop = getattr(self, "_pin_remask_stop", None)
             if pin_stop is not None:
                 pin_stop.set()
-            if (self.kv_connector_manager is not None
-                    and not self._kv_connector_failed and
-                    not getattr(self, "_kv_connector_shutdown_done", False)):
+            if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 try:
                     drained = self.kv_connector_manager.shutdown() is not False
                     reason = "it did not drain its transfers"
@@ -4300,8 +4296,6 @@ class PyExecutor:
                         f"KV connector shutdown incomplete ({reason}); retaining "
                         "DMA resources until process exit. Process restart is "
                         "required.")
-                else:
-                    self._kv_connector_shutdown_done = True
             # The worker loop has exited; nothing in this process uses the
             # lent memory, so its registrations can be retired now.
             self._retire_store_host_donor()

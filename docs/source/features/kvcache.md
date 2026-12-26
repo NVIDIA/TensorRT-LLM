@@ -531,7 +531,10 @@ errors if a peer fails and rely on transfer timeouts, watchdogs, or caller healt
 `disk_write_behind_mib` > 0 runs inside a private cgroup namespace or bind-mounted cgroup view
 where parent limits are not directly visible, admission fails closed on any provably tighter or
 unreadable limit and otherwise enforces all visible cgroup and node headroom; the deployment is
-responsible for ensuring sufficient headroom in hidden ancestor cgroups.
+responsible for ensuring sufficient headroom in hidden ancestor cgroups. When a Mooncake KV
+connector fails during startup, restart the worker group rather than reusing a borrowed MPI
+session. Under `orchestrator_type="rpc"`, if the client receives a startup error while peer worker
+processes remain waiting to exit, terminate the worker group to recover.
 
 ```yaml
 kv_cache_config:
