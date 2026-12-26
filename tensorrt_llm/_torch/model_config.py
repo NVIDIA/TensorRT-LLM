@@ -58,8 +58,9 @@ from tensorrt_llm.models.quant_config_utils import \
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import (
     canonicalize_quant_algo, is_foreign_hf_quant_config,
-    is_modelopt_quant_config, read_modelopt_quant_config,
-    reject_checkpoint_nvfp4_plus, warn_if_inline_diverges)
+    is_modelopt_quant_config, parse_modelopt_layerwise_kv_cache,
+    read_modelopt_quant_config, reject_checkpoint_nvfp4_plus,
+    warn_if_inline_diverges)
 from tensorrt_llm.quantization.utils.fp4_utils import (
     NVFP4_SF_VEC_SIZE, W4A16_NVFP4_LINEAR_SF_VEC_SIZES,
     nvfp4_scaling_vector_size)
@@ -506,6 +507,7 @@ class ModelConfig(Generic[TConfig]):
     quant_config: QuantConfig = field(default_factory=QuantConfig)
     # Per linear layer quantization in quant_cfg.json or hf_quant_config.json
     quant_config_dict: Optional[Dict[str, QuantConfig]] = None
+    layerwise_kv_cache_quant_algos: dict[str, str] = field(default_factory=dict)
     # Delay weights creation to DecoderModelForCausalLM.__post_init__
     # to support mixed quantization.
     skip_create_weights_in_init: bool = False
@@ -1213,14 +1215,19 @@ class ModelConfig(Generic[TConfig]):
                 logger.info(
                     "No quant_cfg.json found for layer quant info, using hf_quant_config.json."
                 )
+            if "kv_cache_quantized_layers" in json_quant_configs:
+                json_extended_quant_configs.pop("kv_cache_quant_algo", None)
             json_quant_configs.update(json_extended_quant_configs)
-            # kv_cache_quant_algo is global regardless of MIXED_PRECISION
             kv_cache_quant_algo = (QuantAlgo(
                 json_quant_configs['kv_cache_quant_algo']) if
                                    json_quant_configs.get('kv_cache_quant_algo')
                                    is not None else None)
             mixed_quant_configs = json_quant_configs.get(
                 'quantized_layers', None)
+            if not mixed_quant_configs:
+                raise ModelLoadError(
+                    "MIXED_PRECISION weights require nonempty quantized_layers."
+                )
             if (kv_quant_lhs := json_extended_quant_configs.get(
                     "kv_cache_quant_algo", None)) is not None and (
                         kv_quant_rhs :=
@@ -2464,6 +2471,7 @@ class ModelConfig(Generic[TConfig]):
 
         quant_config = QuantConfig()
         layer_quant_config = None
+        normalized: dict[str, Any] = {}
         require_deepseek_v4_routed_moe_layout = False
         requested_moe_backend = kwargs.get('moe_backend', 'AUTO')
         moe_tactic = kwargs.get('moe_tactic')
@@ -2510,9 +2518,21 @@ class ModelConfig(Generic[TConfig]):
             # mutate ``normalized`` via ``.update`` from quant_cfg.json.
             warn_if_inline_diverges(
                 normalized,
-                getattr(pretrained_config, "quantization_config", None),
+                hf_quant_config,
                 source_file="hf_quant_config.json",
             )
+            # Resolve the weight and KV policies independently.
+            if is_modelopt_quant_config(hf_quant_config):
+                if ("kv_cache_quantized_layers" not in normalized
+                        and normalized.get("kv_cache_quant_algo") is None):
+                    recipe = parse_modelopt_layerwise_kv_cache(hf_quant_config)
+                    if recipe:
+                        normalized["kv_cache_quantized_layers"] = recipe
+                if ("kv_cache_quantized_layers" in normalized
+                        and normalized.get("quant_algo") is None):
+                    normalized = read_modelopt_quant_config(
+                        hf_quant_config, kv_sidecar=normalized)
+                    hf_quant_config = None
             if architecture in _DEEPSEEK_V4_ARCHITECTURES:
                 require_deepseek_v4_routed_moe_layout = (
                     cls._has_deepseek_v4_layer_only_modelopt_quant_config(
@@ -2543,20 +2563,19 @@ class ModelConfig(Generic[TConfig]):
                                 **hf_layer_quant_config,
                                 **layer_quant_config,
                             }
+        elif is_modelopt_quant_config(hf_quant_config):
+            normalized = read_modelopt_quant_config(hf_quant_config)
+            quant_config, layer_quant_config = cls._build_modelopt_quant_config(
+                normalized,
+                checkpoint_dir,
+                parse_request,
+                architecture=architecture)
         # DeepSeek-V4.1: 32x32 block-scaled dense FP8, which the generic
         # FP8_BLOCK_SCALES path cannot represent. Must precede the generic
         # branch below, which would assert on the block size.
         elif (architecture in _DEEPSEEK_V41_ARCHITECTURES
               and hf_quant_config is not None):
-            if is_modelopt_quant_config(hf_quant_config):
-                quant_config, layer_quant_config = cls._load_hf_quant_config(
-                    hf_quant_config,
-                    parse_request,
-                    checkpoint_dir,
-                    architecture=architecture)
-            else:
-                quant_config = cls._build_deepseek_v41_quant_config(
-                    hf_quant_config)
+            quant_config = cls._build_deepseek_v41_quant_config(hf_quant_config)
         # quantized ckpt in other formats
         elif getattr(pretrained_config, "quantization_config",
                      None) is not None:
@@ -2569,6 +2588,12 @@ class ModelConfig(Generic[TConfig]):
         elif quant_config_file := cached_file(checkpoint_dir, 'dtypes.json'):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)
+
+        layerwise_kv = normalized.get("kv_cache_quantized_layers", {})
+        if (layerwise_kv and quant_config.quant_algo is None
+                and normalized.get("quantized_layers") is not None):
+            raise ModelLoadError(
+                "ModelOpt quantized_layers requires a global quant_algo.")
 
         if (has_deepseek_v41_dense_fp8 and quant_config.quant_algo
                 in (None, QuantAlgo.MIXED_PRECISION)):
@@ -2625,6 +2650,7 @@ class ModelConfig(Generic[TConfig]):
         model_config = cls(pretrained_config=pretrained_config,
                            quant_config=quant_config,
                            quant_config_dict=layer_quant_config,
+                           layerwise_kv_cache_quant_algos=layerwise_kv,
                            **kwargs)
         model_config._frozen = True
         return model_config

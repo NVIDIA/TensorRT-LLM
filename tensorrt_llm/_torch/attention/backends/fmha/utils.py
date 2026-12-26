@@ -23,7 +23,7 @@ import triton
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.math_utils import ceil_div
@@ -64,8 +64,15 @@ def get_kv_page_offset(
         return kv_offset
 
     if isinstance(manager, KVCacheManagerV2):
-        kv_offsets = manager.kv_offset
-        kv_offset = int(kv_offsets[pool_index])
+        if manager._use_per_layer_page_tables:
+            # The mapping indexes layers here, while kv_offset indexes lifecycle groups.
+            key = manager.impl.get_page_index_converter(local_layer_idx, Role.KEY)
+            value = manager.impl.get_page_index_converter(local_layer_idx, Role.VALUE)
+            if key.scale != value.scale or key.expansion != value.expansion:
+                return None
+            kv_offset = (value.layer_offset - key.layer_offset) * key.expansion
+        else:
+            kv_offset = int(manager.kv_offset[pool_index])
         if kv_offset > 0:
             if cache is not None:
                 cache[cache_key] = kv_offset

@@ -627,7 +627,12 @@ class PrimsTSFmha(PhasedFmha):
 
         if q.dtype not in self.SUPPORTED_DTYPES:
             return False, f"query dtype {q.dtype} is unsupported."
-        cache_dtype = meta.kv_cache_manager.dtype
+        manager = meta.kv_cache_manager
+        cache_dtype = (
+            manager.get_layer_dtype(attn.layer_idx)
+            if isinstance(manager, KVCacheManagerV2)
+            else manager.dtype
+        )
         expected_dtype = torch.float8_e4m3fn if is_fp8_kv else q.dtype
         if cache_dtype != torch_dtype_to_binding(expected_dtype):
             if is_fp8_kv:
