@@ -2374,6 +2374,15 @@ def apply_chat_template(
                                   injected_keys=injected_chat_template_kwargs)
     has_developer = any(
         message.get("role") == "developer" for message in conversation)
+    # A Hugging Face tokenizer renders its template with its special tokens
+    # (bos_token, eos_token, ...) defined. The role probes render the template
+    # themselves, so they need the same names: a template that concatenates
+    # one ("... + eos_token") otherwise raises in every probe.
+    special_tokens = getattr(tokenizer, "special_tokens_map", None)
+    probe_template_kwargs = {
+        **(special_tokens if isinstance(special_tokens, dict) else {}),
+        **(chat_template_kwargs or {}),
+    }
     # Determine content format before probing so OpenAI-format block templates
     # receive list-of-blocks content during the role probe.
     content_format = _resolve_content_format(model_type, hf_chat_template)
@@ -2387,7 +2396,7 @@ def apply_chat_template(
             tools=tools,
             documents=documents,
             add_generation_prompt=add_generation_prompt,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=probe_template_kwargs,
         ),
         lambda tmpl, layout: _template_accepts_late_system(
             tmpl,
@@ -2396,7 +2405,7 @@ def apply_chat_template(
             tools=tools,
             documents=documents,
             add_generation_prompt=add_generation_prompt,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=probe_template_kwargs,
         ),
         hf_chat_template,
         mm_placeholder_counts=mm_placeholder_counts,
@@ -2421,7 +2430,7 @@ def apply_chat_template(
                     tools=tools,
                     documents=documents,
                     add_generation_prompt=add_generation_prompt,
-                    chat_template_kwargs=chat_template_kwargs,
+                    chat_template_kwargs=probe_template_kwargs,
                 ))
             if needs_wrap:
                 converted.append({
