@@ -15,11 +15,13 @@
 """/health, /version and /v1/models of the standalone VisualGenServer."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.websockets import WebSocketDisconnect
 from test_common.serve.app_factory import VisualGenConfig, isolated_serve_env
 
 import tensorrt_llm.version
@@ -124,6 +126,50 @@ def test_apply_user_middlewares_rejects_bad_spec_and_non_middleware():
         visual_gen_server.apply_user_middlewares(app, ["not_dotted"])
     with pytest.raises(ValueError, match="Must be a class or an async function"):
         visual_gen_server.apply_user_middlewares(app, [f"{__name__}._NOT_A_MIDDLEWARE"])
+
+
+@pytest.mark.parametrize("name", ["_HeaderClassMiddleware", "_header_fn_middleware"])
+def test_session_server_rejects_http_only_middleware(name):
+    app = FastAPI()
+    app.state.visual_gen_serving_sessions = object()
+    with pytest.raises(ValueError, match="ASGI"):
+        visual_gen_server.apply_user_middlewares(app, [f"{__name__}.{name}"])
+
+
+class _SessionGate:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket" and (b"x-test-access", b"allow") not in scope["headers"]:
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await self.app(scope, receive, send)
+
+
+def test_asgi_middleware_can_deny_upgrade_before_session_handler(tmp_path, monkeypatch):
+    from test_common.serve import fakes_visual_gen
+
+    from tensorrt_llm.visual_gen.streaming import StreamingVisualGen
+
+    class FakeStreamingVisualGen(fakes_visual_gen.FakeVisualGen, StreamingVisualGen):
+        pass
+
+    monkeypatch.setattr(fakes_visual_gen, "FakeVisualGen", FakeStreamingVisualGen)
+    with isolated_serve_env(tmp_path) as env:
+        app = env.build_visual_gen_server(VisualGenConfig(model_name="fake-visual-gen")).app
+        visual_gen_server.apply_user_middlewares(app, [f"{__name__}._SessionGate"])
+        handler = app.state.visual_gen_serving_sessions
+        client = env.client(app)
+        with patch.object(handler, "handle", wraps=handler.handle) as handle:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                with client.websocket_connect("/v1/sessions"):
+                    pytest.fail("The middleware accepted an unauthorized WebSocket")
+            assert exc_info.value.code == 1008
+            handle.assert_not_called()
+
+            with client.websocket_connect("/v1/sessions", headers={"x-test-access": "allow"}):
+                handle.assert_awaited_once()
 
 
 def test_visual_gen_server_init_cleans_up_executor_on_failure(monkeypatch):

@@ -25,6 +25,7 @@ from test_common.serve.app_factory import isolated_serve_env
 from test_common.serve.routes import (
     VISUAL_GEN_CONFIGS,
     compare,
+    effective_routes,
     format_failure,
     read_reference,
     snapshot_config,
@@ -99,3 +100,27 @@ def test_visual_gen_openapi_descriptions_match_handlers(config, tmp_path):
     assert paths["/v1/videos/sync"]["post"]["description"].startswith(
         "Synchronous video generation endpoint"
     )
+
+
+def test_session_route_is_local_to_the_streaming_app(tmp_path, monkeypatch):
+    from test_common.serve import fakes_visual_gen
+
+    from tensorrt_llm.visual_gen.streaming import StreamingVisualGen
+
+    class FakeStreamingVisualGen(fakes_visual_gen.FakeVisualGen, StreamingVisualGen):
+        pass
+
+    def session_routes():
+        with isolated_serve_env(tmp_path) as env:
+            app = env.build_visual_gen_server(VISUAL_GEN_CONFIGS[0].build).app
+            return [
+                type(route).__name__
+                for path, route in effective_routes(app)
+                if path == "/v1/sessions"
+            ]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fakes_visual_gen, "FakeVisualGen", FakeStreamingVisualGen)
+        assert session_routes() == ["APIWebSocketRoute"]
+    # Building one streaming app must leave the default router unchanged.
+    assert session_routes() == []

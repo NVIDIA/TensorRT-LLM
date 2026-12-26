@@ -26,7 +26,7 @@ import importlib
 import inspect
 import socket
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -37,6 +37,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import tensorrt_llm.usage as usage
@@ -53,6 +54,7 @@ from tensorrt_llm.serve.api.visual_gen.errors import (
     create_visual_gen_error_response,
     render_visual_gen_validation_error,
 )
+from tensorrt_llm.serve.api.visual_gen.serving_sessions import SESSION_MAX_MESSAGE_BYTES
 from tensorrt_llm.serve.api.visual_gen.utils import check_path_response_policy
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -145,30 +147,51 @@ class _VisualGenArrivalTimeMiddleware:
         await self.app(scope, receive, send)
 
 
+def _load_user_middleware(
+    middleware: str, *, streaming: bool
+) -> type | Callable[..., Awaitable[Response]]:
+    try:
+        module_path, object_name = middleware.rsplit(".", 1)
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid middleware import path '{middleware}'. Expected format: <module>.<object>."
+        ) from e
+
+    imported = getattr(importlib.import_module(module_path), object_name)
+    if inspect.isclass(imported):
+        http_only = issubclass(imported, BaseHTTPMiddleware)
+    elif inspect.iscoroutinefunction(imported):
+        http_only = True
+    else:
+        raise ValueError(f"Invalid middleware {middleware}. Must be a class or an async function.")
+    if streaming and http_only:
+        raise ValueError(
+            f"HTTP-only middleware '{middleware}' cannot protect /v1/sessions. "
+            "Use an ASGI middleware class that handles both HTTP and WebSocket scopes "
+            "with --visual_gen_streaming."
+        )
+    return imported
+
+
+def validate_streaming_middlewares(middlewares: Sequence[str]) -> None:
+    """Reject HTTP-only middleware before the launcher loads the model."""
+    for middleware in middlewares:
+        _load_user_middleware(middleware, streaming=True)
+
+
 def apply_user_middlewares(app: FastAPI, middlewares: Sequence[str]) -> None:
     """Import and register ``--middleware`` objects on a VisualGen FastAPI app."""
+    streaming = getattr(app.state, "visual_gen_serving_sessions", None) is not None
     for middleware in middlewares:
-        try:
-            module_path, object_name = middleware.rsplit(".", 1)
-        except ValueError as e:
-            raise ValueError(
-                f"Invalid middleware import path '{middleware}'. "
-                "Expected format: <module>.<object>."
-            ) from e
-
-        imported = getattr(importlib.import_module(module_path), object_name)
+        imported = _load_user_middleware(middleware, streaming=streaming)
         if inspect.isclass(imported):
             app.add_middleware(imported)
-        elif inspect.iscoroutinefunction(imported):
-            app.middleware("http")(imported)
         else:
-            raise ValueError(
-                f"Invalid middleware {middleware}. Must be a class or an async function."
-            )
+            app.middleware("http")(imported)
 
 
 class VisualGenServer:
-    """Standalone FastAPI HTTP server for VisualGen image and video endpoints."""
+    """Standalone FastAPI server for VisualGen HTTP and WebSocket endpoints."""
 
     create_error_response = staticmethod(create_visual_gen_error_response)
 
@@ -395,6 +418,10 @@ class VisualGenServer:
                 f"graceful_shutdown_timeout={self.graceful_shutdown_timeout}: "
                 "uvicorn graceful shutdown cancels request handlers "
                 f"still running after {self.graceful_shutdown_timeout}s"
+            )
+        if self.app.state.visual_gen_serving_sessions is not None:
+            config_kwargs.update(
+                ws_per_message_deflate=False, ws_max_size=SESSION_MAX_MESSAGE_BYTES, ws_max_queue=1
             )
         config = uvicorn.Config(
             self.app,

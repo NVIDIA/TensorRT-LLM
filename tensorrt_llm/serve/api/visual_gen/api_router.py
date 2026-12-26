@@ -12,24 +12,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The VisualGen router: the image and video endpoints of ``VisualGenServer``.
+"""The image, video and optional WebSocket endpoints of ``VisualGenServer``.
 
-The handlers live on :class:`ImageServing` and :class:`VideoServing`.
-:class:`VisualGenServer` builds both with :func:`init_serving_state` before
-attaching this router.
+The server builds the handlers with :func:`init_serving_state` before
+attaching the routers to its app.
 """
 
 from __future__ import annotations
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Request, Response, WebSocket
 
 from tensorrt_llm.serve.api.visual_gen.media import _resolve_media_dir
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
 from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
+from tensorrt_llm.serve.api.visual_gen.serving_sessions import VisualGenSessionHandler
 from tensorrt_llm.serve.api.visual_gen.serving_videos import VideoServing
 
 if TYPE_CHECKING:
@@ -48,7 +49,11 @@ __all__ = [
 router = APIRouter()
 
 # The serving objects init_serving_state puts on app.state; attach_router checks them.
-APP_STATE_KEYS = ("visual_gen_serving_images", "visual_gen_serving_videos")
+APP_STATE_KEYS = (
+    "visual_gen_serving_images",
+    "visual_gen_serving_videos",
+    "visual_gen_serving_sessions",
+)
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -141,6 +146,15 @@ router.add_api_route("/v1/videos/{video_id}/content", get_video_content, methods
 router.add_api_route("/v1/videos/{video_id}", delete_video, methods=["DELETE"])
 
 
+_session_router = APIRouter()
+
+
+@_session_router.websocket("/v1/sessions")
+async def visual_gen_session(websocket: WebSocket) -> None:
+    handler: VisualGenSessionHandler = websocket.app.state.visual_gen_serving_sessions
+    await handler.handle(websocket)
+
+
 def attach_router(app: FastAPI) -> None:
     for key in APP_STATE_KEYS:
         if not hasattr(app.state, key):
@@ -150,6 +164,8 @@ def attach_router(app: FastAPI) -> None:
                 "does both."
             )
     app.include_router(router)
+    if app.state.visual_gen_serving_sessions is not None:
+        app.include_router(_session_router)
 
 
 def init_serving_state(
@@ -179,5 +195,12 @@ def init_serving_state(
         media_storage_path=media_storage_path,
         adjusted_clock=adjusted_clock,
         media_load_executor=media_load_executor,
+    )
+    # A regular VisualGen server does not need the streaming executor.
+    streaming = sys.modules.get("tensorrt_llm.visual_gen.streaming")
+    state.visual_gen_serving_sessions = (
+        VisualGenSessionHandler(generator)
+        if streaming is not None and isinstance(generator, streaming.StreamingVisualGen)
+        else None
     )
     return media_storage_path

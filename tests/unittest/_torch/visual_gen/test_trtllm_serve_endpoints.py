@@ -6778,3 +6778,44 @@ class TestVisualGenGenerateEntryPoint:
         loop_thread, output = asyncio.run(submit())
         assert output.image is not None
         assert seen["thread"] is not loop_thread
+
+
+@pytest.mark.parametrize(
+    "path", ["/v1/images/generations", "/v1/images/edits", "/v1/videos", "/v1/videos/sync"]
+)
+def test_active_session_refuses_generation_before_job_creation(path, tmp_path, monkeypatch):
+    from tensorrt_llm.visual_gen.session_errors import EngineBusy
+
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    body = {"prompt": "test"}
+    if path == "/v1/images/edits":
+        generator = TestImageEdit()._generator()
+        body.update(image=_b64_white_png_1x1(), response_format="b64_json")
+    elif path.startswith("/v1/videos"):
+        generator = MockVisualGen(video_output=_make_dummy_video_tensor())
+        body.update(size="64x64", seconds=1.0, fps=8)
+    else:
+        generator = MockVisualGen(image_output=_make_dummy_image_tensor())
+        body.update(size="64x64", response_format="b64_json")
+
+    def job_ids(client: TestClient) -> set[str]:
+        listing = client.get("/v1/videos")
+        assert listing.status_code == 200
+        return {job["id"] for job in listing.json()["data"]}
+
+    with patch.object(
+        generator, "generate_async", side_effect=EngineBusy("session active")
+    ) as submit:
+        with _create_server(generator) as client:
+            before = job_ids(client) if path == "/v1/videos" else None
+            response = client.post(path, json=body)
+            if before is not None:
+                assert job_ids(client) == before
+    submit.assert_called_once()
+    assert response.status_code == 503
+    _assert_llm_envelope(
+        response.json(),
+        code=503,
+        err_type="ServiceUnavailableError",
+        message_contains="session active",
+    )

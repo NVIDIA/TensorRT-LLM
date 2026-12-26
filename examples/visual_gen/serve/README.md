@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Visual Generation API Examples
 
 This directory contains example scripts that demonstrate how to use the TensorRT-LLM Visual Generation API endpoints for image and video generation.
@@ -16,6 +21,7 @@ These examples show how to interact with the visual generation server using both
   - Both synchronous and asynchronous modes supported
   - Multipart/form-data support for file uploads
 - **Video Management**: Retrieving and deleting generated videos
+- [Interactive sessions over WebSocket](#interactive-sessions-over-websocket) for pipelines that implement lockstep sessions
 
 For online benchmarking, see [Benchmarking VisualGen](../../../tensorrt_llm/serve/scripts/BENCHMARKING_VISUAL_GEN.md).
 
@@ -276,6 +282,108 @@ python delete_video.py http://your-server:8000/v1
 5. Test deletion of non-existent video
 
 ---
+
+## Interactive sessions over WebSocket
+
+[`streaming_session.py`](streaming_session.py) replays a short sequence of
+inputs against a **session-capable, lockstep pipeline with host outputs**.
+Check that your pipeline supports sessions. Start the server with
+`--visual_gen_streaming`. This flag enables VisualGen and registers
+`/v1/sessions` on the same port as the HTTP API. A YAML file with
+`session_config` also requires this flag.
+
+```bash
+trtllm-serve "$MODEL" --visual_gen_args "$CONFIG" --visual_gen_streaming
+```
+
+The client needs NumPy and websockets. Save a request as `session.json`.
+This illustration assumes a pipeline declaring a single queued list input
+called `action`. Use the field names, types and shapes for your pipeline.
+
+```json
+{
+  "open": {"prompt": "Move the cube to the left"},
+  "steps": [{"action": [0.5, -0.25]}, {"action": [0.0, 0.25]}]
+}
+```
+
+```bash
+python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
+```
+
+- Add `--image first.png` to send a local first image as base64. For explicit
+  roles or multiple references, put `image_reference` in `open` instead.
+- Each step supplies all queued inputs together. The client reads any declared
+  initial observation before submitting the first step. For a tensor input it
+  converts a JSON array to the declared dtype and checks the exact shape
+  before sending little-endian, C-order bytes.
+- `--max-message-mib` sets the **client receive limit per message** before
+  connecting (64 MiB in this example). The client checks each declared output
+  against that limit. Size it for the largest stream in a result using
+  `prod(max_shape) * dtype.itemsize`. Multiple streams and queued messages
+  can use more memory in total. Use `--timeout` to change the client's default
+  120-second I/O timeout.
+
+### Session access and timeouts
+
+Protect both HTTP requests and WebSocket upgrades at your gateway or in an
+ASGI middleware class. A class passed with `--middleware` must check both
+`http` and `websocket` scopes. With `--visual_gen_streaming`, the server
+rejects HTTP-only async middleware functions and `BaseHTTPMiddleware`
+subclasses at startup. Enabling streaming does not authenticate clients.
+
+Send the complete `open` message within 30 seconds after the WebSocket
+handshake. Otherwise the server sends an `invalid_request` error and closes
+the connection with code 1008. This deadline applies only to the first
+message. The engine has its own idle timeout after the session opens.
+
+### Session limits and recovery
+
+- The server accepts up to 16 MiB per incoming WebSocket message. This limit
+  includes the `open` message with any base64 media and each binary input.
+  The transport can close an oversized message with code 1009.
+- Each tensor must match the declared shape and dtype. Variable-length binary
+  inputs in one `submit` share a 16 MiB budget. The server drains an
+  over-budget submit and returns `rejected`. You can correct it and retry.
+- An active session reserves its model instance. Other generation requests
+  to that instance receive HTTP 503. Close the session when you finish.
+- Read all streams in each result before you use it. A session can end with
+  `done.error` after a complete result. If the engine reclaims a result
+  during a write, the connection can close with code 1011 without `done`.
+  The server also aborts a write that stalls for 30 seconds. Discard an
+  incomplete result and open a new session after a disconnect.
+
+### Process results in Python
+
+To process media in Python, pass a callback to `run_session`. It receives a
+complete result header and read-only NumPy arrays backed by received bytes.
+The example accepts numeric and boolean NumPy dtypes.
+
+```python
+import asyncio
+import json
+from pathlib import Path
+
+from streaming_session import run_session
+
+def show(header, outputs):
+    for name, array in outputs.items():
+        print(header["advance_index"], name, array.shape)
+
+request = json.loads(Path("session.json").read_text())
+timings = asyncio.run(run_session(
+    "ws://localhost:8000/v1/sessions", request["open"], request["steps"], show
+))
+```
+
+The final JSON line reports `opened_ms` and `initial_ms` from sending the open
+request, plus one `step_ms` value per submit through receipt of all its media.
+The initial time is null if the pipeline declares no initial observation.
+The client checks admission indices, result positions, payload sizes and
+terminal errors. A failed step can end with `done.error` and WebSocket close
+code 1000. In that case the script exits with an error and omits the timing
+summary. A finite session ends with `done`. The client requests `close` after a
+short replay and accepts `closed` or a concurrent `done`.
 
 ## Cosmos3 (T2V / I2V / V2V / Transfer / Action / T2AV / T2I)
 

@@ -17,6 +17,7 @@ import signal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import click
 import pytest
 
 from tensorrt_llm import visual_gen
@@ -174,3 +175,39 @@ def test_the_media_load_pool_size_reaches_the_server(
     assert server_kwargs["media_load_workers"] == 3
     # The startup writes one settings record.
     assert sum(line.startswith("visual_gen_args: ") for line in info_lines) == 1
+
+
+def test_streaming_session_config_requires_explicit_opt_in(tmp_path, monkeypatch):
+    from tensorrt_llm.visual_gen.streaming_args import StreamingVisualGenArgs
+
+    launch = MagicMock()
+    monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda model: False)
+    monkeypatch.setattr(serve, "launch_visual_gen_server", launch)
+    path = tmp_path / "session.yaml"
+    path.write_text("session_config:\n  delivery_slots: 3\n")
+    args = ["serve", "test-model", "--visual_gen_args", str(path)]
+    with pytest.raises(click.UsageError, match="--visual_gen_streaming"):
+        serve.main(args=args, standalone_mode=False)
+    launch.assert_not_called()
+    serve.main(args=[*args, "--visual_gen_streaming"], standalone_mode=False)
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["enable_streaming"]
+    config = launch.call_args.kwargs["visual_gen_args"]
+    assert isinstance(config, StreamingVisualGenArgs)
+    assert config.session_config.delivery_slots == 3
+
+
+def test_http_only_middleware_rejected_before_streaming_model_load(monkeypatch):
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    engine = MagicMock()
+    monkeypatch.setattr(visual_gen, "StreamingVisualGen", engine)
+    with pytest.raises(ValueError, match="ASGI"):
+        serve.launch_visual_gen_server(
+            "127.0.0.1",
+            0,
+            "test-model",
+            enable_streaming=True,
+            middleware=[f"{BaseHTTPMiddleware.__module__}.{BaseHTTPMiddleware.__name__}"],
+        )
+    engine.assert_not_called()

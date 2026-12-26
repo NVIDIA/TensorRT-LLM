@@ -31,6 +31,7 @@ from tensorrt_llm.serve.api.visual_gen.protocol import (ImageEditRequest,
                                                         ImageObject)
 from tensorrt_llm.serve.api.visual_gen.serving_base import (
     VisualGenBaseServing, VisualGenServingArgs)
+from tensorrt_llm.visual_gen.session_errors import EngineBusy
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.output import VisualGenOutput
@@ -226,6 +227,8 @@ class ImageServing(VisualGenBaseServing):
                 # await it (bad params → 400 here); then await generation.
                 handle = await self._generate(request.prompt, params)
                 output = await handle.aresult()
+            except EngineBusy as exc:
+                return self._busy_response(exc)
             except ValueError as exc:
                 logger.error(f"Image request error: {exc}")
                 return self.create_error_response(
@@ -491,6 +494,8 @@ class ImageServing(VisualGenBaseServing):
             except ValidationError as exc:
                 return render_visual_gen_validation_error(
                     exc, self.create_error_response)
+            except EngineBusy as exc:
+                return self._busy_response(exc)
             except ValueError as exc:
                 logger.error(f"Image edit request error: {exc}")
                 return self.create_error_response(

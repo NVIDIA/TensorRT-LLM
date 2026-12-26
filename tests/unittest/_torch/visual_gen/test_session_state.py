@@ -563,6 +563,8 @@ def test_input_declares_a_known_type_and_its_default_matches_it():
         SessionInputSpec(name="controls", type="ndarray")
     with pytest.raises(ValueError, match="default is refused: expected type 'int'"):
         SessionInputSpec(name="camera", type="int", policy="live", default="left")
+    with pytest.raises(ValueError, match="default is refused: expected type 'list', got tuple"):
+        SessionInputSpec(name="views", type="list", policy="live", default=("left",))
     spec = SessionInputSpec(
         name="view", type="Literal['left', 'right']", policy="live", default="left"
     )
