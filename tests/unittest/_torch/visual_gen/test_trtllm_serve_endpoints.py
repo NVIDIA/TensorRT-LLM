@@ -4910,6 +4910,9 @@ class TestStagedSave:
 
 
             output = SimpleNamespace(save=save)
+            # torch.compile() in NGC 26.11 PyTorch (pytorch/pytorch#198747) hashes torch_key
+            # and triton_key on background threads that open files. Wait for those tasks so the
+            # descriptor snapshot below is stable; remove once no supported build prefetches them.
             codecache = sys.modules.get("torch._inductor.codecache")
             if codecache is not None:
                 for key_name in ("torch_key", "triton_key"):
@@ -4962,6 +4965,7 @@ class TestStagedSave:
             [sys.executable, "-c", script, str(tmp_path), kind],
             capture_output=True,
             text=True,
+            env={**os.environ, "CBTS_PERIODIC_SAVE_SECONDS": "3600"},
             timeout=600,
         )
         assert result.returncode == 0, result.stderr

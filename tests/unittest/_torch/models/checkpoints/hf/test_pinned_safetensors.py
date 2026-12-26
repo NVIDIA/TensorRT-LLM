@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
+from test_common.fd_utils import open_fd_inodes
 
 from tensorrt_llm._torch.models.checkpoints.hf import pinned_safetensors
 from tensorrt_llm._torch.models.checkpoints.hf.pinned_safetensors import PinnedSafetensorsFile
@@ -129,19 +130,6 @@ def test_unsupported_dtype_fails_only_its_own_tensor(tmp_path):
             shard.get_tensor("odd")
 
 
-def _open_fds_for(path) -> list[int]:
-    target = os.stat(path)
-    matched = []
-    for name in os.listdir("/proc/self/fd"):
-        try:
-            st = os.stat(f"/proc/self/fd/{name}")
-        except FileNotFoundError:
-            continue
-        if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
-            matched.append(int(name))
-    return matched
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "header",
@@ -151,9 +139,10 @@ def _open_fds_for(path) -> list[int]:
 def test_failed_open_does_not_leak_the_file_descriptor(tmp_path, header):
     path = tmp_path / "bad.safetensors"
     path.write_bytes(struct.pack("<Q", len(header)) + header + b"x")
+    st = os.stat(path)
     with pytest.raises((KeyError, ValueError, OSError)):
         PinnedSafetensorsFile(str(path)).__enter__()
-    assert _open_fds_for(path) == []
+    assert (st.st_dev, st.st_ino) not in open_fd_inodes()
 
 
 @pytest.mark.cpu_only

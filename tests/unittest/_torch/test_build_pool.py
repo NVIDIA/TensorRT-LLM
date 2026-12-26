@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import build_pool_targets as targets
 import pytest
+from test_common.fd_utils import open_fd_inodes
 
 from tensorrt_llm import _jit_share
 from tensorrt_llm._torch import build_pool
@@ -351,17 +352,6 @@ def test_a_later_batch_starts_the_workers_the_gpu_had_no_room_for(
     assert pool._workers_started == 2
 
 
-def _open_fd_inodes() -> set[tuple[int, int]]:
-    inodes = set()
-    for name in os.listdir("/proc/self/fd"):
-        try:
-            st = os.stat(f"/proc/self/fd/{name}")
-        except FileNotFoundError:
-            continue
-        inodes.add((st.st_dev, st.st_ino))
-    return inodes
-
-
 def _track_thread_pipes(monkeypatch: pytest.MonkeyPatch) -> set[tuple[int, int]]:
     owner_tid = threading.get_ident()
     real_pipe = os.pipe
@@ -397,7 +387,7 @@ def test_a_worker_that_cannot_start_leaves_no_descriptor_open(
         )
     assert [result.status for result in results] == ["refused", "refused"]
     assert len(opened_pipes) >= 2
-    assert opened_pipes.isdisjoint(_open_fd_inodes())
+    assert opened_pipes.isdisjoint(open_fd_inodes())
     assert len(starts) == 1 and pool._workers_started == 0
 
 
@@ -592,7 +582,7 @@ def test_a_worker_whose_serving_thread_does_not_start_is_not_counted(
     assert [result.status for result in results] == ["refused", "refused"]
     assert len(starts) == 1 and pool._workers_started == 0
     assert len(opened_pipes) >= 2
-    assert opened_pipes.isdisjoint(_open_fd_inodes())
+    assert opened_pipes.isdisjoint(open_fd_inodes())
     assert len(stderr_files) == 1 and stderr_files[0].closed
 
 
