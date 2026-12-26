@@ -66,6 +66,8 @@ class PrefixWaitPlanner:
         self._owners_by_digest: Dict[bytes, set[int]] = defaultdict(set)
         # Passes each candidate of the last pass has waited.
         self._wait_passes: Dict[int, int] = {}
+        # Cached upper bound on reusable prefix tokens: req_id -> (commit_seq, reusable_upper).
+        self._reuse_probe_cache: Dict[int, Tuple[int, int]] = {}
 
     def plan(self, requests: Sequence[LlmRequest]) -> Dict[int, Optional[int]]:
         """Context requests to keep queued in this pass.
@@ -94,8 +96,12 @@ class PrefixWaitPlanner:
             )
             if owner is None:
                 wait_passes[request_id] = waited
-                for digest in fingerprints:
-                    pass_owners.setdefault(digest, req)
+                # Digests are chained prefixes: stop once a prefix is already registered.
+                for idx in range(len(fingerprints) - 1, -1, -1):
+                    digest = fingerprints[idx]
+                    if digest in pass_owners:
+                        break
+                    pass_owners[digest] = req
                 continue
             wait_passes[request_id] = waited + 1
             owner_id = owner.py_request_id
@@ -107,11 +113,13 @@ class PrefixWaitPlanner:
             if request_id not in wait_passes and request_id not in self._owners
         ]:
             del self._fingerprints[request_id]
+            self._reuse_probe_cache.pop(request_id, None)
         return waiting
 
     def add_owner(self, req: LlmRequest) -> None:
         """Let later requests wait for the prefix of ``req``, admitted with a fresh claim."""
         request_id = req.py_request_id
+        self._reuse_probe_cache.pop(request_id, None)
         fingerprints = self._fingerprints.get(request_id)
         if fingerprints is None or request_id in self._owners:
             return
@@ -139,6 +147,7 @@ class PrefixWaitPlanner:
         ]
         for request_id in finished:
             del self._owners[request_id]
+            self._reuse_probe_cache.pop(request_id, None)
             for digest in self._fingerprints.pop(request_id, ()):
                 owner_ids = self._owners_by_digest[digest]
                 owner_ids.discard(request_id)
@@ -173,11 +182,64 @@ class PrefixWaitPlanner:
 
     def _deepest_owner(self, fingerprints: List[bytes]) -> Tuple[Optional[LlmRequest], int]:
         """The owner that shares the most units with ``fingerprints``, and that count."""
-        for depth in range(len(fingerprints), 0, -1):
-            owner_ids = self._owners_by_digest.get(fingerprints[depth - 1])
-            if owner_ids:
-                return self._owners[min(owner_ids)], depth
-        return None, 0
+        owners_by_digest = self._owners_by_digest
+        if not owners_by_digest or not fingerprints or fingerprints[0] not in owners_by_digest:
+            return None, 0
+        lo, hi = 1, len(fingerprints)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fingerprints[mid - 1] in owners_by_digest:
+                lo = mid
+            else:
+                hi = mid - 1
+        owner_ids = owners_by_digest[fingerprints[lo - 1]]
+        return self._owners[min(owner_ids)], lo
+
+    def _probe_context_reuse_cached(
+        self,
+        req: LlmRequest,
+        fingerprints: List[bytes],
+        shared: int,
+        limit: Optional[int],
+    ) -> int:
+        """Return reusable prefix tokens or a sound upper bound when no commit crossed the threshold."""
+        req_id = req.py_request_id
+        commit_seq = getattr(self._kv_cache_manager, "_prefix_commit_seq", None)
+        commit_log = getattr(self._kv_cache_manager, "_prefix_commit_log", None)
+        cached = self._reuse_probe_cache.get(req_id)
+        if cached is not None and commit_seq is not None and commit_log is not None:
+            cached_seq, cached_upper = cached
+            eff_upper = min(cached_upper, limit) if limit is not None else cached_upper
+            if shared - eff_upper >= self._min_gain_tokens:
+                if commit_seq == cached_seq:
+                    return cached_upper
+                if commit_log and commit_log[0][0] <= cached_seq + 1:
+                    need_tokens = shared - self._min_gain_tokens + 1
+                    check_units = need_tokens // self._unit_tokens
+                    may_have_grown = False
+                    for seq, cid, commit_end in reversed(commit_log):
+                        if seq <= cached_seq:
+                            break
+                        if commit_end < need_tokens:
+                            continue
+                        if check_units >= 1:
+                            fp_c = self._fingerprints.get(cid)
+                            if (
+                                fp_c is not None
+                                and len(fp_c) >= check_units
+                                and fp_c[check_units - 1] != fingerprints[check_units - 1]
+                            ):
+                                continue
+                        may_have_grown = True
+                        break
+                    if not may_have_grown:
+                        new_upper = max(cached_upper, need_tokens - 1)
+                        self._reuse_probe_cache[req_id] = (commit_seq, new_upper)
+                        return new_upper
+        reusable = self._kv_cache_manager.probe_context_reuse(req) or 0
+        if commit_seq is not None:
+            self._reuse_probe_cache[req_id] = (commit_seq, reusable)
+        return reusable
 
     def _owner_to_wait_for(
         self,
@@ -186,20 +248,30 @@ class PrefixWaitPlanner:
         pass_owners: Dict[bytes, LlmRequest],
     ) -> Optional[LlmRequest]:
         owner, units = self._deepest_owner(fingerprints)
-        for depth in range(len(fingerprints), units, -1):
-            pass_owner = pass_owners.get(fingerprints[depth - 1])
-            if pass_owner is not None:
-                owner, units = pass_owner, depth
-                break
+        n_fp = len(fingerprints)
+        if pass_owners and units < n_fp and fingerprints[units] in pass_owners:
+            lo, hi = units + 1, n_fp
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fingerprints[mid - 1] in pass_owners:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            owner, units = pass_owners[fingerprints[lo - 1]], lo
         if owner is None:
             return None
         shared = units * self._unit_tokens
-        reusable = self._kv_cache_manager.probe_context_reuse(req) or 0
+        if shared < self._min_gain_tokens:
+            return None
         # Only the part of the prefix the request may claim counts: a spec
         # recompute tail caps the claim (to 0 for a full re-prefill).
         limit = self._kv_cache_manager.context_reuse_claim_limit(req)
         if limit is not None:
             shared = min(shared, limit)
+            if shared < self._min_gain_tokens:
+                return None
+        reusable = self._probe_context_reuse_cached(req, fingerprints, shared, limit)
+        if limit is not None:
             reusable = min(reusable, limit)
         if shared - reusable < self._min_gain_tokens:
             return None
