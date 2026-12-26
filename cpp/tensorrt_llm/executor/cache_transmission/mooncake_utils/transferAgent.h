@@ -18,8 +18,10 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "tensorrt_llm/executor/transferAgent.h"
@@ -28,20 +30,32 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 
+using MooncakeEngineHandle = std::shared_ptr<std::remove_pointer_t<transfer_engine_t>>;
+
 class MooncakeTransferStatus final : public TransferStatus
 {
 public:
-    MooncakeTransferStatus(transfer_engine_t engine, uint64_t batchId, size_t requestCount);
+    MooncakeTransferStatus(
+        MooncakeEngineHandle engine, uint64_t batchId, size_t requestCount, bool hasNotify = false);
+    ~MooncakeTransferStatus() override;
+
+    MooncakeTransferStatus(MooncakeTransferStatus const&) = delete;
+    MooncakeTransferStatus& operator=(MooncakeTransferStatus const&) = delete;
 
     [[nodiscard]] bool isCompleted() const override;
 
     TransferState wait(int64_t timeout_ms = -1) const override;
 
 private:
-    transfer_engine_t mEngine;
+    bool freeBatchLocked() const noexcept;
+
+    MooncakeEngineHandle mEngine;
     uint64_t mBatchId;
     size_t mRequestCount;
+    bool mHasNotify{false};
+    mutable std::mutex mStatusMutex;
     mutable bool mBatchFreed = false;
+    mutable TransferState mTerminalState = TransferState::kIN_PROGRESS;
 };
 
 class MooncakeMemoryDesc
@@ -142,7 +156,7 @@ private:
     };
 
     mutable std::mutex mMutex;
-    transfer_engine_t mEngine;
+    MooncakeEngineHandle mEngine;
     std::unordered_map<uintptr_t, std::shared_ptr<MooncakeMemoryDesc>> mMemRegInfo;
     std::unordered_map<std::string, AgentInfo> mConnectedAgents;
     std::string mLocalAgentName;
