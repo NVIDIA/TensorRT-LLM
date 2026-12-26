@@ -21,6 +21,7 @@ from tensorrt_llm._torch.distributed.ops import (
     _mnnvl_workspace_size,
     use_mnnvl_fabric_handle,
 )
+from tensorrt_llm._torch.kernels.blackwell.utils import set_smem_carveout
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -202,6 +203,8 @@ class CollectiveResidualPlan:
         early_shared: bool = False,
         fold_preload: bool = False,
         oneshot_routed: bool = False,
+        # Shared-memory carveout percent of the short joins (0 keeps the driver's choice).
+        short_carveout: int = 0,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
         """`early_shared` (with `oneshot_routed`, its one-shot routed variant) and `fold_preload`
@@ -329,9 +332,10 @@ class CollectiveResidualPlan:
                                 preload=fold_preload,
                                 oneshot_offset=a.oneshot if send else 0,
                             )
-                            launchers[a.kind, a.two_shot, fold, quant, first, send] = cute.compile(
-                                kernel, *signature
-                            )
+                            launcher = cute.compile(kernel, *signature)
+                            if short_carveout:
+                                set_smem_carveout(launcher, short_carveout)
+                            launchers[a.kind, a.two_shot, fold, quant, first, send] = launcher
                 if row_arena is not None:
                     # The attention join, and the MoE join that normalizes and sums the expert routes.
                     row_launchers = tuple(
@@ -410,6 +414,7 @@ class CollectiveResidualPlan:
                     early_shared=early_shared,
                     fold_preload=fold_preload,
                     oneshot_routed=oneshot_routed,
+                    short_carveout=short_carveout,
                     comm=comm,
                 )
             raise RuntimeError(

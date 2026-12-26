@@ -327,9 +327,12 @@ def check_rank(rank: int) -> None:
         # its short joins with PDL and claims expert units in short steps. With the joint
         # projection at one to ten requests, its MoE joins send the shared partial early (the
         # routed partial of every short join in one hop) and its folds read their inputs before
-        # the PDL wait; they must match the plain joins bit for bit.
+        # the PDL wait. Its short joins use the full shared-memory carveout. They must match the
+        # plain joins bit for bit.
         plain = dict(enable_pdl=enable_pdl, short_pdl=True, fold_all=True)
-        target = dict(plain, early_shared=True, fold_preload=True, oneshot_routed=True)
+        target = dict(
+            plain, early_shared=True, fold_preload=True, oneshot_routed=True, short_carveout=100
+        )
         early = range(1, MAX_JOIN_TOKENS + 1)
         window = (rank * local, local)
         plan = CollectiveResidualPlan.build(mapping, EPS, *window, **target).with_early_rows(early)

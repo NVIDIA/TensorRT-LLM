@@ -82,6 +82,9 @@ class DecodeTarget(PagedTarget):
     _early_shared_joins = True
     _fold_preload = True
     _oneshot_routed = True
+    # The cooperative joint and QKV projections of two to four requests need the full carveout.
+    # An SM takes their CTAs beside a short join's CTAs only if the join uses the same carveout.
+    _join_carveout = 100
     _pdl_qk_norm = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
