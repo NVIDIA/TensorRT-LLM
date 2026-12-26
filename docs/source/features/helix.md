@@ -27,10 +27,24 @@ On a typical latency vs. throughput Pareto curve, Helix targets operating points
 
 ## Supported Models
 
-Helix parallelism currently supports models using **Multi-head Latent Attention (MLA)** on Blackwell GPU architecture:
+On Blackwell, `TRTLLM` attention supports **Multi-head Latent Attention (MLA)** models such as:
 
 - DeepSeek-V3 / DeepSeek-V3-Lite
 - Kimi K3 (aggregated Helix)
+
+### Attention Backends
+
+Use `TRTLLM` attention for MLA models. Dense MHA generation workers can also use
+`attn_backend: FLASHINFER`, including the compiled in-place attention path. The
+FlashInfer HELIX path supports one beam, non-speculative decoding, and one query
+token per request per step. Beam search and speculative configurations are rejected
+during executor creation, before loading model weights. Custom generation masks
+are not supported; ordinary causal and sliding-window attention are supported.
+
+FlashInfer generation uses the configured decode backend, with FA2 as the default.
+Sliding windows use FA2 paged prefill over each rank's owned KV interval. BF16 and
+FP8 KV caches are covered by the focused generation tests; this does not qualify
+weight-quantized models or trained-model accuracy.
 
 ## Configuration
 

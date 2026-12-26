@@ -322,6 +322,8 @@ class DummyRequestFactory:
     ) -> ScheduledRequests | None:
         """Creates a dummy ScheduledRequests tailored for CUDA graph capture.
 
+        A provided ``max_seq_len`` uses global tokens.
+
         With ``context_token_nums``, the first rows are context requests of
         those lengths, created with ``context_request_kwargs``; the rest are
         generation requests. ``temperature_only`` (with ``force_non_greedy``)
@@ -509,9 +511,12 @@ class DummyRequestFactory:
 
         # Add the dummy requests with the maximum possible sequence length.
         available_tokens_batch_size = math.ceil(batch_size / num_long_requests)
+        manager_max_seq_len = kv_cache_manager.max_seq_len
+        if isinstance(kv_cache_manager, KVCacheManager) and kv_cache_manager.mapping.has_cp_helix():
+            manager_max_seq_len *= kv_cache_manager.mapping.cp_size
         max_seq_len = min(
             self._config.max_seq_len if max_seq_len is None else max_seq_len,
-            kv_cache_manager.max_seq_len,
+            manager_max_seq_len,
         )
 
         # Use max_draft_loop_tokens for capacity estimation to account
@@ -521,6 +526,7 @@ class DummyRequestFactory:
             token_num_upper_bound=max_seq_len,
             batch_size=available_tokens_batch_size,
             max_num_draft_tokens=_kv_draft,
+            is_gen=True,
         )
 
         # Also consider draft KV cache capacity when it exists
@@ -529,6 +535,7 @@ class DummyRequestFactory:
                 batch_size=available_tokens_batch_size,
                 token_num_upper_bound=max_seq_len,
                 max_num_draft_tokens=_kv_draft,
+                is_gen=True,
             )
             available_tokens = min(available_tokens, draft_available_tokens)
 
