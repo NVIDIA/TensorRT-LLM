@@ -2125,9 +2125,9 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
 ) -> None:
     pipeline = _SyntheticMiniMaxH3Pipeline()
     captured: dict[str, object] = {}
-    marker = object()
+    marker = Image.new("RGB", (40, 30))
 
-    def _return_marker(*args: object, **kwargs: object) -> object:
+    def _return_marker(*args: object, **kwargs: object) -> Image.Image:
         del args, kwargs
         return marker
 
@@ -2157,7 +2157,8 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
     )
 
     assert pipeline.infer(request) == "output"
-    assert captured["keyframes"] == [marker]
+    assert len(captured["keyframes"]) == 1
+    assert captured["keyframes"][0].size == (40, 30)
     assert captured["keyframe_anchors"] == ("last",)
 
 
@@ -2274,6 +2275,247 @@ def test_prepare_request_rejects_partial_canvas_override() -> None:
 
     with pytest.raises(ValueError, match="height and width must be set together"):
         pipeline.prepare_request(request)
+
+
+def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    from io import BytesIO
+
+    from tensorrt_llm.inputs import utils as inputs_utils
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+
+    def _asymmetric_image(
+        mode: str, size: tuple[int, int], *, transparent_bottom_left: bool = False
+    ) -> Image.Image:
+        bg = (0, 0, 255, 255) if mode == "RGBA" else (0, 0, 255)
+        marker = (255, 0, 0, 255) if mode == "RGBA" else (255, 0, 0)
+        image = Image.new(mode, size, color=bg)
+        for y in range(12):
+            for x in range(12):
+                image.putpixel((x, y), marker)
+        if transparent_bottom_left and mode == "RGBA":
+            for y in range(size[1] - 12, size[1]):
+                for x in range(12):
+                    image.putpixel((x, y), (0, 0, 0, 0))
+        return image
+
+    def _encode_image(
+        mode: str,
+        size: tuple[int, int],
+        fmt: str,
+        orientation: int | None = None,
+        *,
+        transparent_bottom_left: bool = False,
+    ) -> bytes:
+        buf = BytesIO()
+        image = _asymmetric_image(
+            mode, size, transparent_bottom_left=transparent_bottom_left
+        )
+        save_kwargs: dict[str, Any] = {"format": fmt}
+        if orientation is not None:
+            exif = image.getexif()
+            exif[0x0112] = orientation
+            save_kwargs["exif"] = exif
+        image.save(buf, **save_kwargs)
+        return buf.getvalue()
+
+    def _assert_top_right_red_only(image: Image.Image) -> None:
+        w, h = image.size
+        dx = max(1, w // 10)
+        dy = max(1, h // 10)
+        tr = image.getpixel((w - 1 - dx, dy))
+        tl = image.getpixel((dx, dy))
+        bl = image.getpixel((dx, h - 1 - dy))
+        br = image.getpixel((w - 1 - dx, h - 1 - dy))
+        assert tr[0] > 200 and tr[1] < 50 and tr[2] < 50
+        for corner in (tl, bl, br):
+            assert corner[2] > 200 and corner[0] < 50 and corner[1] < 50
+
+    exif_rotated_bytes = _encode_image("RGB", (40, 30), "JPEG", orientation=6)
+    ordinary_bytes = _encode_image("RGB", (40, 30), "JPEG")
+    rgba_png_path = tmp_path / "rotated_rgba.png"
+    rgba_png_path.write_bytes(_encode_image("RGBA", (40, 30), "PNG", orientation=6))
+    rgba_transparent_png_bytes = _encode_image(
+        "RGBA", (40, 30), "PNG", orientation=6, transparent_bottom_left=True
+    )
+    rgba_data_url = (
+        "data:image/png;base64," + base64.b64encode(rgba_transparent_png_bytes).decode("ascii")
+    )
+
+    implicit_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=exif_rotated_bytes, format="bytes", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    implicit_ordinary_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=ordinary_bytes, format="bytes", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    explicit_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=exif_rotated_bytes, format="bytes", role="first_frame")
+            ],
+            height=512,
+            width=768,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    pil_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(
+                    content=Image.open(BytesIO(exif_rotated_bytes)),
+                    format="pil",
+                    role="first_frame",
+                )
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    rgba_path_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=str(rgba_png_path), format="path", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    rgba_data_url_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=rgba_data_url, format="url", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+
+    pipeline.prepare_request(implicit_exif_request)
+    pipeline.prepare_request(implicit_ordinary_request)
+    pipeline.prepare_request(explicit_exif_request)
+    pipeline.prepare_request(pil_exif_request)
+    pipeline.prepare_request(rgba_path_request)
+    pipeline.prepare_request(rgba_data_url_request)
+
+    portrait_canvas = resolve_canvas_size(30, 40)
+    landscape_canvas = resolve_canvas_size(40, 30)
+
+    # EXIF orientation-6 JPEG bytes: 90 deg CW (top-left red -> top-right red) and no double rotation
+    exif_frame = implicit_exif_request.prepared_inputs["keyframes"][0]
+    assert exif_frame.size == (30, 40)
+    _assert_top_right_red_only(exif_frame)
+    assert (
+        implicit_exif_request.params.height,
+        implicit_exif_request.params.width,
+    ) == portrait_canvas
+    prepared_frames = pipeline._prepare_keyframes(
+        implicit_exif_request.prepared_inputs["keyframes"],
+        implicit_exif_request.prepared_inputs["keyframe_anchors"],
+        implicit_exif_request.params.height,
+        implicit_exif_request.params.width,
+    )
+    assert prepared_frames[0].size == (portrait_canvas[1], portrait_canvas[0])
+    _assert_top_right_red_only(prepared_frames[0])
+
+    # Ordinary 40x30 JPEG without EXIF
+    assert implicit_ordinary_request.prepared_inputs["keyframes"][0].size == (40, 30)
+    assert (
+        implicit_ordinary_request.params.height,
+        implicit_ordinary_request.params.width,
+    ) == landscape_canvas
+
+    # Explicit height/width preserved on EXIF-rotated JPEG
+    assert explicit_exif_request.prepared_inputs["keyframes"][0].size == (30, 40)
+    assert (explicit_exif_request.params.height, explicit_exif_request.params.width) == (512, 768)
+
+    # EXIF-oriented PIL.Image input
+    pil_frame = pil_exif_request.prepared_inputs["keyframes"][0]
+    assert pil_frame.size == (30, 40)
+    _assert_top_right_red_only(pil_frame)
+    assert (pil_exif_request.params.height, pil_exif_request.params.width) == portrait_canvas
+
+    # EXIF-oriented RGBA PNG file path preserves EXIF before RGB conversion
+    rgba_frame = rgba_path_request.prepared_inputs["keyframes"][0]
+    assert rgba_frame.size == (30, 40)
+    _assert_top_right_red_only(rgba_frame)
+    assert (rgba_path_request.params.height, rgba_path_request.params.width) == portrait_canvas
+
+    # EXIF-oriented RGBA PNG base64 data URL preserves EXIF and composites alpha onto white
+    data_url_frame = rgba_data_url_request.prepared_inputs["keyframes"][0]
+    assert data_url_frame.size == (30, 40)
+    assert (
+        rgba_data_url_request.params.height,
+        rgba_data_url_request.params.width,
+    ) == portrait_canvas
+    assert data_url_frame.getpixel((27, 2)) == (255, 0, 0)
+    assert data_url_frame.getpixel((2, 2)) == (255, 255, 255)
+    assert data_url_frame.getpixel((2, 37)) == (0, 0, 255)
+    assert data_url_frame.getpixel((27, 37)) == (0, 0, 255)
+
+    # EXIF-oriented HTTP JPEG URL routed through load_image (only _safe_request_get mocked)
+    def _fake_safe_request_get(url: str, *, stream: bool = False, **kwargs: object) -> object:
+        assert url == "https://example.com/rotated.jpg"
+        assert stream is True
+        del kwargs
+        return SimpleNamespace(raw=BytesIO(exif_rotated_bytes))
+
+    monkeypatch.setattr(inputs_utils, "_safe_request_get", _fake_safe_request_get)
+    http_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(
+                    content="https://example.com/rotated.jpg", format="url", role="first_frame"
+                )
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    pipeline.prepare_request(http_exif_request)
+    http_frame = http_exif_request.prepared_inputs["keyframes"][0]
+    assert http_frame.size == (30, 40)
+    _assert_top_right_red_only(http_frame)
+    assert (
+        http_exif_request.params.height,
+        http_exif_request.params.width,
+    ) == portrait_canvas
+    assert portrait_canvas == (1024, 768)
+    http_prepared = pipeline._prepare_keyframes(
+        http_exif_request.prepared_inputs["keyframes"],
+        http_exif_request.prepared_inputs["keyframe_anchors"],
+        http_exif_request.params.height,
+        http_exif_request.params.width,
+    )
+    assert http_prepared[0].size == (portrait_canvas[1], portrait_canvas[0])
+    _assert_top_right_red_only(http_prepared[0])
 
 
 @pytest.mark.parametrize(

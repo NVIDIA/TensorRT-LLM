@@ -17,12 +17,15 @@
 
 """TRT-LLM VisualGen pipeline for MiniMax-H3 FL2VA and Ref2VA checkpoints."""
 
+import base64
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import torch
@@ -41,7 +44,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     RoleSpec,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm.inputs.utils import load_image
+from tensorrt_llm.inputs.utils import convert_image_mode, load_image
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import SeaCacheConfig, VCQuantAttentionConfig
 
@@ -568,9 +571,44 @@ class H3PipelineBase(BasePipeline):
             if content is not None:
                 if isinstance(content, (bytes, bytearray, memoryview)):
                     with Image.open(BytesIO(bytes(content))) as image:
-                        keyframes.append(image.convert("RGB"))
+                        keyframes.append(
+                            convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                        )
+                elif isinstance(content, Image.Image):
+                    keyframes.append(convert_image_mode(ImageOps.exif_transpose(content), "RGB"))
+                elif isinstance(content, (str, Path)):
+                    raw_uri = str(content)
+                    parsed = urlparse(raw_uri)
+                    if parsed.scheme in ("", "file"):
+                        local_path = Path(
+                            unquote(parsed.path) if parsed.scheme == "file" else raw_uri
+                        )
+                        if local_path.is_file():
+                            with Image.open(local_path) as image:
+                                keyframes.append(
+                                    convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                                )
+                        else:
+                            keyframes.append(
+                                convert_image_mode(
+                                    ImageOps.exif_transpose(load_image(raw_uri)), "RGB"
+                                )
+                            )
+                    elif parsed.scheme == "data" and ";base64," in parsed.path:
+                        _, encoded = parsed.path.split(";base64,", 1)
+                        raw = base64.b64decode(encoded)
+                        with Image.open(BytesIO(raw)) as image:
+                            keyframes.append(
+                                convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                            )
+                    else:
+                        keyframes.append(
+                            convert_image_mode(ImageOps.exif_transpose(load_image(raw_uri)), "RGB")
+                        )
                 else:
-                    keyframes.append(load_image(content))
+                    keyframes.append(
+                        convert_image_mode(ImageOps.exif_transpose(load_image(content)), "RGB")
+                    )
                 keyframe_anchors.append(anchor)
         return keyframes, tuple(keyframe_anchors)
 
