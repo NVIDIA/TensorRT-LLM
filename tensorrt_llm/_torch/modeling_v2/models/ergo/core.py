@@ -778,6 +778,8 @@ class LayerTarget:
     _pdl_short_joins = False
     # TP8 MoE joins send the shared expert's partial before the routed rows exist.
     _early_shared_joins = False
+    # Folding joins read their routing ids, weights and expert norms before the PDL wait.
+    _fold_preload = False
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
     # The decode target moves online expert replicas between steps.
@@ -888,6 +890,7 @@ class LayerTarget:
                     short_pdl=self._pdl_short_joins,
                     fold_all=self._fold_short_joins,
                     early_shared=self._early_shared_joins,
+                    fold_preload=self._fold_preload,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
                     and d.local_slots > d.local_experts

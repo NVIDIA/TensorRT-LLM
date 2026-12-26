@@ -325,10 +325,11 @@ def check_rank(rank: int) -> None:
     if ranks == 8:
         # The TP8 generation target folds the expert routes into every short join, launches
         # its short joins with PDL and claims expert units in short steps. With the joint
-        # projection at one to ten requests, its MoE joins send the shared partial early; they
-        # must match the plain joins bit for bit.
+        # projection at one to ten requests, its MoE joins send the shared partial early, and
+        # its folds read their inputs before the PDL wait; they must match the plain joins bit
+        # for bit.
         plain = dict(enable_pdl=enable_pdl, short_pdl=True, fold_all=True)
-        target = dict(plain, early_shared=True)
+        target = dict(plain, early_shared=True, fold_preload=True)
         early = range(1, MAX_JOIN_TOKENS + 1)
         window = (rank * local, local)
         plan = CollectiveResidualPlan.build(mapping, EPS, *window, **target).with_early_rows(early)

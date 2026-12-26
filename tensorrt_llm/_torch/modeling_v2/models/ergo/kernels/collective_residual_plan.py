@@ -188,10 +188,11 @@ class CollectiveResidualPlan:
         short_pdl: bool = False,
         fold_all: bool = False,
         early_shared: bool = False,
+        fold_preload: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
-        """`early_shared` also compiles the TP8 MoE joins that send the shared partial first, for
-        the token counts `with_early_rows` names; whole-row joins always send it first."""
+        """`early_shared` compiles MoE joins that send the shared partial first, for the counts
+        `with_early_rows` names; `fold_preload` reads fold inputs early. Whole rows do both."""
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
         rank = mapping.tp_rank
@@ -309,6 +310,7 @@ class CollectiveResidualPlan:
                                 enable_pdl=enable_pdl,
                                 short_pdl=short_pdl,
                                 early_shared=first,
+                                preload=fold_preload,
                             )
                             launchers[a.kind, a.two_shot, fold, quant, first] = cute.compile(
                                 kernel, *signature
@@ -388,6 +390,7 @@ class CollectiveResidualPlan:
                     short_pdl=short_pdl,
                     fold_all=fold_all,
                     early_shared=early_shared,
+                    fold_preload=fold_preload,
                     comm=comm,
                 )
             raise RuntimeError(
