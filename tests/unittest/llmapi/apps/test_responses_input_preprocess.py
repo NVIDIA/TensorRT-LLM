@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 import torch
 from openai.types.responses import ResponseFunctionToolCall
+from openai_harmony import Role, TextContent
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
@@ -33,6 +34,7 @@ from tensorrt_llm.serve.openai_protocol import ResponsesRequest, ResponsesRespon
 from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _get_chat_completion_function_tools,
+    _parse_response_input,
     _response_output_item_to_chat_completion_message,
     _tool_resolution,
     chat_messages_from_responses_input,
@@ -920,3 +922,32 @@ async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
             _video_embeds_request(torch.randn(4, 8)),
             multimodal_server_config=MultimodalServerConfig(embeds_max_bytes=16),
         )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "reasoning", "id": "rs_1"},
+        {"type": "reasoning", "id": "rs_1", "content": []},
+        {"type": "reasoning", "id": "rs_1", "content": None, "encrypted_content": "gAAAAA"},
+    ],
+)
+def test_harmony_reasoning_item_without_content_is_skipped(item):
+    # A replayed reasoning item may omit its text; it used to hit a KeyError or
+    # a bare assert and fail the whole request.
+    assert _parse_response_input(item, []) is None
+
+
+def test_harmony_reasoning_item_with_one_content_element():
+    item = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "thinking"}]}
+    msg = _parse_response_input(item, [])
+    assert msg.author.role == Role.ASSISTANT
+    (content,) = msg.content
+    assert isinstance(content, TextContent)
+    assert content.text == "thinking"
+
+
+def test_harmony_reasoning_item_with_many_content_elements_is_rejected():
+    text = {"type": "reasoning_text", "text": "x"}
+    with pytest.raises(ValueError, match="at most one 'content' element, got 2"):
+        _parse_response_input({"type": "reasoning", "content": [text, text]}, [])
