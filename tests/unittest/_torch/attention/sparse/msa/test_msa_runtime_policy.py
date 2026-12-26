@@ -12,6 +12,7 @@ from unittest.mock import create_autospec
 import numpy as np
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3KVCacheManagerV2,
@@ -66,11 +67,25 @@ def manager(monkeypatch) -> MiniMaxM3KVCacheManagerV2:
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
     monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", no_index_k_buffer)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "_compute_num_total_slots",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2._compute_num_total_slots",
+        )(lambda self: 0),
+    )
     # The constructor resolves each layer's K/V views; the bare base has no pools to resolve them
     # from. Stub that only while constructing, so the pool-view tests below build real views.
     with monkeypatch.context() as construct:
-        construct.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+        construct.setattr(
+            MiniMaxM3KVCacheManagerV2,
+            "get_buffers",
+            mock_target(
+                "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+                "MiniMaxM3KVCacheManagerV2.get_buffers",
+            )(lambda self, layer_idx, kv_layout=None: None),
+        )
         return MiniMaxM3KVCacheManagerV2(
             num_layers=4, sparse_attention_config=MiniMaxM3SparseAttentionConfig()
         )
@@ -322,10 +337,18 @@ def pools(monkeypatch):
     kv_pool = torch.zeros(numel, dtype=torch.bfloat16, device="cuda")
     scale_pool = torch.zeros(numel, dtype=torch.uint8, device="cuda")
 
-    def kv_slot_geometry(self, layer_idx, kv_layout):
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2._kv_slot_geometry",
+    )
+    def kv_slot_geometry(self, layer_idx, kv_layout=None):
         del self, layer_idx, kv_layout
         return kv_pool.data_ptr(), torch.bfloat16, NUM_SLOTS, SCALE, list(PAGE_SHAPE)
 
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2._kv_scale_slot_geometry",
+    )
     def kv_scale_slot_geometry(self, layer_idx, kv_layout):
         del self, layer_idx, kv_layout
         return scale_pool.data_ptr(), torch.uint8, NUM_SLOTS, SCALE, list(PAGE_SHAPE)
@@ -435,19 +458,23 @@ def _page_index_views(seed: int):
     return views
 
 
-def _bare_manager() -> MiniMaxM3KVCacheManagerV2:
-    """A manager with only the state get_block_ids_per_seq reads (no pools, no V2 base)."""
+def _bare_manager(kv_cache_map: dict[int, _PageIndexView]) -> MiniMaxM3KVCacheManagerV2:
+    """Supply only the state the block-index queries read."""
     manager = object.__new__(MiniMaxM3KVCacheManagerV2)
     manager.layer_specs = None
+    manager.layer_offsets = {}
+    manager.layer_to_pool_mapping_dict = {}
+    manager._legacy_draft_layer_ids = set()
+    manager.impl = None
     manager.kv_factor = 2
+    manager.kv_cache_map = kv_cache_map
     return manager
 
 
 @pytest.mark.parametrize("seed", range(24))
 def test_block_ids_per_seq_matches_the_cache_index_rows(seed):
     """The view-copied table equals the get_batch_cache_indices rows, zero-padded with BAD_PAGE_INDEX as 0."""
-    manager = _bare_manager()
-    manager.kv_cache_map = _page_index_views(seed)
+    manager = _bare_manager(_page_index_views(seed))
     request_ids = list(manager.kv_cache_map)
 
     table = manager.get_block_ids_per_seq(request_ids)

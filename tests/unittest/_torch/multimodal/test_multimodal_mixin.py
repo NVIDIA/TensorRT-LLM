@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.models.modeling_multimodal_mixin as mixin_module
 import tensorrt_llm._torch.models.multimodal_encoder_data_parallel as dp_module
@@ -670,9 +671,15 @@ def _shared_encoder_tp_input(num_tokens: int, dim: int, device: str) -> list:
 class _SameBatchOnEveryRank:
     """Object allgather where the peer owner sent the same batch as this rank."""
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
     @staticmethod
     def get(mapping):
-        return SimpleNamespace(tp_allgather=lambda obj, **kwargs: [obj, obj])
+        return SimpleNamespace(
+            tp_allgather=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+                bound=True,
+            )(lambda obj, *, small_payload=False: [obj, obj])
+        )
 
 
 @pytest.mark.cpu_only
@@ -778,9 +785,14 @@ def _owner_tagged_input(tag: float, device: str = "cpu", extra_dtype: bool = Fal
 class _EveryRankSendsATaggedBatch:
     """Object allgather where every rank sent this rank's batch, tagged with its rank."""
 
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
     @staticmethod
     def get(mapping):
-        def tp_allgather(obj, **kwargs):
+        @mock_target(
+            "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+            bound=True,
+        )
+        def tp_allgather(obj, *, small_payload=False):
             leaves, *rest = obj
             return [
                 (
@@ -893,10 +905,16 @@ def test_shared_encoder_tp_collectives_per_step(max_tokens, status_exchanges, al
         return torch.zeros(sum(sizes), dtype=payload.dtype, device="cuda")
 
     class _Gather(_EveryRankSendsATaggedBatch):
+        @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
         @staticmethod
         def get(mapping):
             gather = _EveryRankSendsATaggedBatch.get(mapping).tp_allgather
-            return SimpleNamespace(tp_allgather=lambda obj: object_gathers.append(1) or gather(obj))
+            return SimpleNamespace(
+                tp_allgather=mock_target(
+                    "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+                    bound=True,
+                )(lambda obj, *, small_payload=False: object_gathers.append(1) or gather(obj))
+            )
 
     with (
         patch.object(dp_module, "Distributed", _Gather),

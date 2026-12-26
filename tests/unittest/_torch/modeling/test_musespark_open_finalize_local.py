@@ -25,6 +25,7 @@ order of every step can be checked exactly.
 import numpy as np
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.distributed import communicator
 from tensorrt_llm._torch.models import musespark_open_finalize_ar
@@ -183,7 +184,13 @@ def test_construction_under_meta_init_exchanges_real_tensors(
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     group = _StagingGroup()
-    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda mapping: group))
+    monkeypatch.setattr(
+        communicator.Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: group)
+        ),
+    )
     monkeypatch.setattr(
         FinalizeIpcWorkspace,
         "_prepare",

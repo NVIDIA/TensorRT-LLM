@@ -20,9 +20,10 @@ import json
 import queue
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
 import tensorrt_llm._torch.disaggregation.transceiver as python_transceiver_module
@@ -202,8 +203,17 @@ def test_gen_ingress_uses_full_cp_prompt_length(monkeypatch: pytest.MonkeyPatch)
     executor = object.__new__(PyExecutor)
     executor.waiting_queue = []
     executor.active_requests = []
-    executor._fetch_new_requests = Mock(return_value=[request])
-    executor._validate_request = Mock()
+    executor._fetch_new_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_new_requests", bound=True
+        )(lambda waiting_queue, active_requests: DEFAULT),
+        return_value=[request],
+    )
+    executor._validate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._validate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
     executor._mm_encoder_item_scheduling_enabled = False
     executor.global_rank = 4
     executor.dist = SimpleNamespace(tp_rank=1, pp_rank=0, cp_rank=3)
@@ -550,7 +560,11 @@ def test_gen_decode_ready_requires_successful_handoff_and_uses_full_cp_prompt_le
         resource_managers={ResourceManagerType.SEQ_SLOT_MANAGER: seq_slot_manager},
     )
 
-    def prepare_sampler(_requests) -> None:
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._setup_sampler_step",
+        bound=True,
+    )
+    def prepare_sampler(requests) -> None:
         if not preparation_succeeds:
             request.state = LlmRequestState.DISAGG_TRANS_ERROR
             request.is_disagg_generation_transmission_complete = False
@@ -560,8 +574,19 @@ def test_gen_decode_ready_requires_successful_handoff_and_uses_full_cp_prompt_le
     executor.model_engine = SimpleNamespace()
     executor.draft_model_engine = None
     executor.kv_cache_transceiver = SimpleNamespace(commit_blocks_for_reuse=Mock())
-    executor._update_sampler_state_for_disagg_gen_request = Mock(return_value=True)
-    executor._maybe_prepend_logprobs_and_logits = Mock()
+    executor._update_sampler_state_for_disagg_gen_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_sampler_state_for_disagg_gen_request",
+            bound=True,
+        )(lambda req, beam_width, first_gen_tokens: DEFAULT),
+        return_value=True,
+    )
+    executor._maybe_prepend_logprobs_and_logits = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_prepend_logprobs_and_logits",
+            bound=True,
+        )(lambda req, beam_width, logits_device=None: DEFAULT)
+    )
     executor.global_rank = 4
     executor.dist = SimpleNamespace(tp_rank=1, pp_rank=0, cp_rank=3)
     executor._disagg_coordinator = _coordinator()
@@ -1495,20 +1520,35 @@ def test_backend_wait_continues_when_submission_diagnostic_callback_fails(
         task.retire_backend_done_physical_operation.assert_not_called()
 
 
+def _make_context_transfer_request(
+    request_id: int,
+    state: LlmRequestState,
+    *,
+    prompt_len: int = 1,
+    disagg_request_id: int | None = None,
+) -> LlmRequest:
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=1,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    )
+    request.state = state
+    if disagg_request_id is not None:
+        request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=disagg_request_id)
+    return request
+
+
 def test_request_cleanup_continues_when_diagnostic_emission_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    request = SimpleNamespace(
-        is_context_only_request=True,
-        py_request_id=51,
-        request_id=51,
-        py_request_termination_requested=False,
-        py_request_terminated=False,
-        py_request_resources_released=False,
-        py_request_pp_termination_agreed=False,
-        py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
+    request = _make_context_transfer_request(
+        51,
+        LlmRequestState.DISAGG_CONTEXT_COMPLETE,
         prompt_len=128,
-        state=SimpleNamespace(name="DISAGG_CONTEXT_COMPLETE"),
+        disagg_request_id=5051,
     )
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
@@ -1551,11 +1591,7 @@ def test_source_unpin_continues_when_diagnostic_inspection_fails(
             self.mapping_accessed = True
             raise RuntimeError("diagnostic mapping inspection failed")
 
-    request = SimpleNamespace(
-        is_context_only_request=True,
-        py_request_id=61,
-        state=LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS,
-    )
+    request = _make_context_transfer_request(61, LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS)
     block_ids = [9]
     metadata = AsyncTransferManager.RequestTransferMetadata(block_id=block_ids)
     metadata.start_transfer()
@@ -1580,11 +1616,8 @@ def test_source_unpin_summarizes_real_block_id_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     block_ids = [9, 10, 11]
-    request = SimpleNamespace(
-        is_context_only_request=True,
-        py_request_id=62,
-        py_disaggregated_params=SimpleNamespace(disagg_request_id=6062),
-        state=LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS,
+    request = _make_context_transfer_request(
+        62, LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS, disagg_request_id=6062
     )
     metadata = AsyncTransferManager.RequestTransferMetadata(block_id=block_ids)
     metadata.start_transfer()

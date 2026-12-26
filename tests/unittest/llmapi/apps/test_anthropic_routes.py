@@ -26,11 +26,12 @@ import re
 import time
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import aiohttp
 import pytest
 from fastapi.responses import StreamingResponse
+from test_common.interface_checks import mock_target
 from test_common.serve.app_factory import AggConfig, DisaggConfig, isolated_serve_env
 from test_common.serve.routes import effective_routes
 
@@ -332,13 +333,14 @@ def test_messages_route_reframes_streaming_response(server_kind, tmp_path):
 
 
 def _records_executor_client_id(request_id, *, stream=False):
-    """An openai_chat stand-in that, like the real one, notes the executor client id.
+    """A chat completion stub that records the executor client ID.
 
     A streamed answer names its chunks ``chatcmpl-5``, which the message must not take.
     """
 
-    async def answer(chat_request, raw_request):
-        raw_request.state.executor_client_id = request_id
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.create_chat_completion", bound=True)
+    async def answer(request, ctx):
+        ctx.state.executor_client_id = request_id
         if stream:
             return _streaming_chat_result("standard", chat_id="chatcmpl-5")
         return _chat_response()
@@ -495,6 +497,14 @@ def _streaming_chat_server(monkeypatch, generation):
     async def render(**kwargs):
         return "rendered prompt"
 
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected", bound=True)
+    async def await_disconnected(raw_request: object, promise: object) -> object:
+        return DEFAULT
+
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._extract_metrics", bound=True)
+    async def extract_metrics(res: object, raw_request: object) -> object:
+        return DEFAULT
+
     monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render)
     server = object.__new__(OpenAIServer)
     server.model = MODEL
@@ -507,6 +517,8 @@ def _streaming_chat_server(monkeypatch, generation):
     server.tool_call_id_type = "random"
     server.multimodal_server_config = None
     server._adjusted_steady_clock = SimpleNamespace(now=time.monotonic)
+    server._input_proc_executor = None
+    server._tokenization_owners = None
     server.generator = SimpleNamespace(
         args=SimpleNamespace(
             gather_generation_logits=False,
@@ -519,8 +531,8 @@ def _streaming_chat_server(monkeypatch, generation):
         ),
         generate_async=Mock(return_value=generation),
     )
-    server.await_disconnected = AsyncMock()
-    server._extract_metrics = AsyncMock()
+    server.await_disconnected = AsyncMock(side_effect=await_disconnected)
+    server._extract_metrics = AsyncMock(side_effect=extract_metrics)
     return server
 
 
@@ -862,7 +874,8 @@ def test_closing_unstarted_resumed_stream_cancels_first_read(
     """Failing on http.response.start before body iteration still cancels the first read."""
     upstream_closed = False
 
-    async def _hanging_chat_stream(*args, **kwargs):
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.create_chat_completion", bound=True)
+    async def _hanging_chat_stream(request, ctx):
         async def source():
             nonlocal upstream_closed
             try:
@@ -1002,6 +1015,10 @@ def test_standard_and_disagg_register_messages_route(tmp_path):
 def _batch_client(env, runner=None):
     """A client over the real app, with the batch serving's item runner stubbed."""
 
+    @mock_target(
+        "tensorrt_llm.serve.api.anthropic.serving:AnthropicMessagesServing.run_batched_message",
+        bound=True,
+    )
     async def ok(request):
         return "succeeded", {"type": "message", "role": "assistant", "content": []}
 
@@ -1084,6 +1101,10 @@ def test_results_of_an_unfinished_batch_are_400_not_404():
     async def scenario():
         blocked = asyncio.Event()
 
+        @mock_target(
+            "tensorrt_llm.serve.api.anthropic.serving:AnthropicMessagesServing.run_batched_message",
+            bound=True,
+        )
         async def never_finishes(request):
             await blocked.wait()
             return "succeeded", {"type": "message"}
@@ -1624,6 +1645,10 @@ def test_create_batch_at_capacity_is_429_not_400():
     """
     from tensorrt_llm.serve.api.anthropic.batches import BatchStoreFullError
 
+    @mock_target(
+        "tensorrt_llm.serve.api.anthropic.serving:AnthropicMessagesServing.run_batched_message",
+        bound=True,
+    )
     async def ok(request):
         return "succeeded", {"type": "message"}
 

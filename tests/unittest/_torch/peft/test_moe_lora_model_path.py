@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.models.modeling_glm as glm_module
 import tensorrt_llm._torch.models.modeling_minimaxm3 as minimaxm3_module
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassFp8Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import DeepGemmFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import ExternalCommMoEScheduler
 from tensorrt_llm._torch.peft.lora.layer import LoraModuleType
+from tensorrt_llm.functional import AllReduceStrategy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -379,16 +381,28 @@ def test_feed_forward_moe_wrappers_combine_routed_and_shared_lora() -> None:
             lora_params=_LORA_PARAMS_SENTINEL,
         )
 
-    m3_shared = MagicMock(return_value=shared.clone())
-    m3_self = SimpleNamespace(
-        gate=MagicMock(return_value=torch.zeros(2, 2)),
-        experts=MagicMock(return_value=routed.clone()),
-        shared_experts=m3_shared,
-        routed_output_is_global=False,
-        event_dict=MagicMock(),
-        aux_stream=object(),
-        allreduce=None,
-    )
+    m3_shared_output = shared.clone()
+
+    @mock_target("tensorrt_llm._torch.modules.gated_mlp:GatedMLP.forward", bound=True)
+    def shared_forward(
+        x: torch.Tensor,
+        all_rank_num_tokens: list[int] | None = None,
+        final_all_reduce_params: object | None = None,
+        lora_params: dict | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        return m3_shared_output
+
+    m3_shared = MagicMock(return_value=m3_shared_output, side_effect=shared_forward)
+    m3_self = object.__new__(MiniMaxM3MoE)
+    torch.nn.Module.__init__(m3_self)
+    m3_self.gate = MagicMock(return_value=torch.zeros(2, 2))
+    m3_self.experts = MagicMock(return_value=routed.clone())
+    m3_self.shared_experts = m3_shared
+    m3_self.routed_output_is_global = False
+    m3_self.event_dict = MagicMock()
+    m3_self.aux_stream = object()
+    m3_self.allreduce = None
     with patch.object(minimaxm3_module, "maybe_execute_in_parallel", side_effect=run_both):
         m3_output = MiniMaxM3MoE.forward(
             m3_self,
@@ -464,6 +478,7 @@ def test_step3p7_moe_lora_uses_clamp_capable_expert_path() -> None:
         pretrained_config=text_config,
         mapping=SimpleNamespace(enable_attention_dp=True, tp_size=1),
         lora_config=object(),
+        allreduce_strategy=AllReduceStrategy.AUTO,
         quant_config=None,
         quant_config_dict=None,
     )

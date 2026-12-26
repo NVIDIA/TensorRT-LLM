@@ -683,3 +683,146 @@ def test_initializer_members_follow_active_initializer(
     (result,) = results
     assert result["status"] == status
     assert [error["code"] for error in result["diagnostics"]] == diagnostics
+
+
+def test_namespace_method_signatures(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Keyword:
+            def __eq__(self, other): ...
+
+        class Positional:
+            def __eq__(self, other, /): ...
+            def __repr__(self): ...
+        """,
+        """
+        from types import SimpleNamespace
+        from test_common.interface_checks import verify_instance
+
+        stub = SimpleNamespace()
+        verify_instance(stub, "production:Keyword")
+        verify_instance(stub, "production:Positional")
+        verify_instance(stub, "production:Keyword", members_only=True)
+        verify_instance(stub, "production:Keyword", members=("__eq__",))
+        """,
+    )
+    assert [r["status"] for r in results] == ["mismatched", "matched", "matched", "matched"]
+    assert results[0]["diagnostics"][0]["code"] == "signature"
+
+
+def test_mock_spec_set_restricts_later_writes(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        "class Real:\n    ready = True\n",
+        """
+        from unittest.mock import AsyncMock
+        from test_common.interface_checks import verify_instance
+
+        direct = AsyncMock(spec_set=["other"])
+        direct.ready = True
+        verify_instance(direct, "production:Real", members=("ready",))
+
+        indirect = AsyncMock(spec_set=("other",))
+        setattr(indirect, "ready", True)
+        verify_instance(indirect, "production:Real", members=("ready",))
+
+        def fixture(enabled):
+            if enabled:
+                merged = AsyncMock(spec_set=["ready"])
+            else:
+                merged = AsyncMock(spec_set=["other"])
+            merged.ready = True
+            verify_instance(merged, "production:Real", members=("ready",))
+
+        allowed = AsyncMock(spec_set=["ready"])
+        allowed.return_value = True
+        allowed.ready = True
+        verify_instance(allowed, "production:Real", members=("ready",))
+        """,
+    )
+    assert [r["status"] for r in results] == ["unverified"] * 3 + ["matched"]
+    for result in results[:3]:
+        assert any("spec_set" in d["message"] for d in result["diagnostics"])
+
+
+def test_literal_branches_in_initializers(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from dataclasses import dataclass
+
+        class Real:
+            def __init__(self):
+                if True:
+                    self.ready = True
+
+        @dataclass
+        class Record:
+            def __post_init__(self):
+                if False:
+                    self.unreachable = True
+                else:
+                    self.ready = True
+        """,
+        """
+        from production import Real, Record
+        from test_common.interface_checks import verify_instance
+
+        verify_instance(object.__new__(Real), "production:Real", members_only=True)
+        record = object.__new__(Record)
+        verify_instance(record, "production:Record", members_only=True)
+        record.ready = True
+        verify_instance(record, "production:Record", members_only=True)
+        """,
+    )
+    assert [r["status"] for r in results] == ["mismatched", "mismatched", "matched"]
+    for result in results[:2]:
+        assert [(d["code"], d["message"]) for d in result["diagnostics"]] == [
+            ("missing-initialization", "ready")
+        ]
+
+
+def test_inline_classmethod_receiver_keyword(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Real:
+            @classmethod
+            def send(cls, **kwargs): ...
+        """,
+        """
+        from test_common.interface_checks import mock_target
+
+        mock_target("production:Real.send")(classmethod(lambda context, **kwargs: None))
+        mock_target("production:Real.send")(classmethod(lambda cls, **kwargs: None))
+        mock_target("production:Real.send")(classmethod(lambda context, /, **kwargs: None))
+        """,
+    )
+    assert [r["status"] for r in results] == ["mismatched", "matched", "matched"]
+    assert "bound receiver rejects keyword 'context'" in results[0]["diagnostics"][0]["message"]
+
+
+def test_conditional_writes_in_defaults(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        "class Real:\n    ready = True\n",
+        """
+        from types import SimpleNamespace
+        from test_common.interface_checks import verify_instance
+
+        def fixture(enabled):
+            first = SimpleNamespace()
+            def helper(value=setattr(first, "ready", True) if enabled else None): ...
+            verify_instance(first, "production:Real", members=("ready",))
+
+            second = SimpleNamespace()
+            fn = lambda value=None if enabled else setattr(second, "ready", True): None
+            verify_instance(second, "production:Real", members=("ready",))
+
+            always = SimpleNamespace()
+            def eager(value=setattr(always, "ready", True) if True else None): ...
+            verify_instance(always, "production:Real", members=("ready",))
+        """,
+    )
+    assert [r["status"] for r in results] == ["unverified", "unverified", "matched"]

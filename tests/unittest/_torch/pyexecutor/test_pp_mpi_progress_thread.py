@@ -18,10 +18,11 @@ import atexit
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 from mpi4py import MPI
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.pp_utils import MPI_PROGRESS_POLL_MS_ENV_VAR_NAME, PPCommTag
 from tensorrt_llm._torch.pyexecutor.py_executor import (
@@ -192,8 +193,14 @@ def _executor(monkeypatch, pp_size: int) -> PyExecutor:
     executor._mpi_progress_thread = None
     executor._mpi_progress_thread_exit_hook = None
     executor.sampler = None
-    executor._event_loop_wrapper = lambda: None
-    executor._broadcast_sample_state_loop = lambda: None
+    executor._event_loop_wrapper = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._event_loop_wrapper",
+        bound=True,
+    )(lambda: None)
+    executor._broadcast_sample_state_loop = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._broadcast_sample_state_loop",
+        bound=True,
+    )(lambda: None)
     executor.executor_request_queue = Mock()
     executor.shutdown_event = Mock()
     executor._profile_manager = Mock()
@@ -202,7 +209,12 @@ def _executor(monkeypatch, pp_size: int) -> PyExecutor:
     executor.kv_connector_manager = None
     executor.enable_attention_dp = False
     executor._kv_connector_failed = False
-    executor._shutdown_sleep_wakeup_listeners = Mock()
+    executor._shutdown_sleep_wakeup_listeners = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._shutdown_sleep_wakeup_listeners",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.model_engine = None
     executor.draft_model_engine = None
     executor.resource_manager = SimpleNamespace(resource_managers={})
