@@ -197,7 +197,7 @@ def _compressed_tensors_fp8_block_config(**overrides):
         "config_groups": {
             "group_0": {
                 "weights": {"num_bits": 8, "type": "float", "strategy": "block"},
-                "input_activations": {"strategy": "group", "group_size": 128},
+                "input_activations": {"type": "float", "strategy": "group", "group_size": 128},
             },
         },
     }
