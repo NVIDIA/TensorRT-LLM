@@ -14,7 +14,9 @@ import json
 import os
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
@@ -70,11 +72,17 @@ def build_tree(tmp_path, monkeypatch):
 PACKAGE_DATA = ["libs/*.so"]
 
 
-def _run(extract, source, workspace, link):
+def _run(
+    extract: Callable[[str, list[str], str], None],
+    source: Path,
+    workspace: Path,
+    link: bool,
+    package_data: list[str] | None = None,
+) -> None:
     previous = os.environ.get("TRTLLM_PRECOMPILED_LINK")
     os.environ["TRTLLM_PRECOMPILED_LINK"] = "1" if link else "0"
     try:
-        extract(str(source), PACKAGE_DATA, str(workspace))
+        extract(str(source), PACKAGE_DATA if package_data is None else package_data, str(workspace))
     finally:
         if previous is None:
             os.environ.pop("TRTLLM_PRECOMPILED_LINK", None)
@@ -356,3 +364,178 @@ def test_skew_check_is_skipped_outside_a_repo(warn_on_build_skew, monkeypatch, c
 )
 def test_m31_tactic_pins_are_source_owned(filename, skipped):
     assert _load("should_skip_precompiled_package_data")(filename) is skipped
+
+
+_CUDA_HEADERS = tuple(
+    f"cuda_{kind}.{suffix}" for kind in ("bf16", "fp16", "fp8") for suffix in ("h", "hpp")
+)
+
+
+@pytest.fixture(scope="module")
+def linux_package_data() -> list[str]:
+    tree = ast.parse(_SETUP_PY.read_text(encoding="utf-8"))
+    platform_block = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "on_windows"
+    )
+    assignment = next(
+        node
+        for node in platform_block.orelse
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "package_data" for target in node.targets
+        )
+    )
+    return ast.literal_eval(assignment.value)
+
+
+def _cuda_source(build_tree: Path, tmp_path: Path, source_kind: str) -> Path:
+    include = build_tree / "tensorrt_llm/include"
+    include.mkdir(parents=True)
+    for name in _CUDA_HEADERS:
+        (include / name).write_text(name)
+    toolkit_header = tmp_path / "build-toolkit-header.h"
+    toolkit_header.write_text(_CUDA_HEADERS[0])
+    (include / _CUDA_HEADERS[0]).unlink()
+    (include / _CUDA_HEADERS[0]).symlink_to(toolkit_header)
+    nested = include / "deep_gemm/compiler.cuh"
+    nested.parent.mkdir()
+    nested.write_text("nested header")
+    if source_kind != "wheel":
+        return build_tree
+    wheel = tmp_path / "headers.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for file in build_tree.rglob("*"):
+            if file.is_file():
+                relative = file.relative_to(build_tree).as_posix()
+                archive.write(file, relative.removeprefix("3rdparty/"))
+    return wheel
+
+
+@pytest.mark.parametrize("source_kind", ["wheel", "copy", "link"])
+def test_precompiled_cuda_headers_replace_file_entries(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    build_tree: Path,
+    tmp_path: Path,
+    linux_package_data: list[str],
+    source_kind: str,
+) -> None:
+    source = _cuda_source(build_tree, tmp_path, source_kind)
+    include = Path("tensorrt_llm/include")
+    include.mkdir(parents=True)
+    external = tmp_path / "toolkit"
+    external.mkdir()
+    for name in _CUDA_HEADERS:
+        (external / name).write_text("toolkit")
+    (include / _CUDA_HEADERS[1]).symlink_to(external / _CUDA_HEADERS[1])
+    os.link(external / _CUDA_HEADERS[2], include / _CUDA_HEADERS[2])
+    # A source and destination can already be the same inode in copy mode.
+    os.link(build_tree / include / _CUDA_HEADERS[3], include / _CUDA_HEADERS[3])
+    unrelated = include / "developer.h"
+    unrelated.write_text("local header")
+
+    _run(extract_from_precompiled, source, tmp_path, source_kind == "link", linux_package_data)
+
+    for name in _CUDA_HEADERS:
+        header = include / name
+        assert header.read_text() == name
+        assert header.is_symlink() == (source_kind == "link")
+        assert (build_tree / include / name).read_text() == name
+        assert (external / name).read_text() == "toolkit"
+    assert (include / "deep_gemm/compiler.cuh").read_text() == "nested header"
+    assert unrelated.read_text() == "local header"
+    assert not list(include.glob(".cuda-headers-*"))
+    if source_kind == "link":
+        (build_tree / include / _CUDA_HEADERS[0]).write_text("rebuilt")
+        assert (include / _CUDA_HEADERS[0]).read_text() == "rebuilt"
+
+
+@pytest.mark.parametrize(
+    "invalid_layout", ["package_link", "include_link", "header_directory", "missing_source"]
+)
+def test_precompiled_cuda_headers_reject_invalid_layout_before_mutation(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    build_tree: Path,
+    tmp_path: Path,
+    linux_package_data: list[str],
+    invalid_layout: str,
+) -> None:
+    from setuptools.errors import SetupError
+
+    source = _cuda_source(build_tree, tmp_path, "copy")
+    include = Path("tensorrt_llm/include")
+    external = tmp_path / "shared"
+    external.mkdir()
+    (external / "keep.h").write_text("untouched")
+    linked_parent = None
+    if invalid_layout in ("package_link", "include_link"):
+        linked_parent = include.parent if invalid_layout == "package_link" else include
+        linked_parent.parent.mkdir(parents=True, exist_ok=True)
+        linked_parent.symlink_to(external, target_is_directory=True)
+        error = "must be a real directory"
+    else:
+        include.mkdir(parents=True)
+        (include / _CUDA_HEADERS[0]).write_text("old")
+        if invalid_layout == "header_directory":
+            (include / _CUDA_HEADERS[-1]).mkdir()
+            error = "Cannot replace CUDA header directory"
+        else:
+            missing = source / include / _CUDA_HEADERS[-1]
+            missing.unlink()
+            missing.symlink_to(tmp_path / "missing-toolkit-header.h")
+            error = "CUDA header source is not a readable file"
+    fmha = Path("3rdparty/fmha_sm100")
+    fmha.mkdir(parents=True)
+    (fmha / "keep.py").write_text("old fmha")
+
+    with pytest.raises(SetupError, match=error):
+        _run(extract_from_precompiled, source, tmp_path, False, linux_package_data)
+
+    assert sorted(path.name for path in external.iterdir()) == ["keep.h"]
+    assert (external / "keep.h").read_text() == "untouched"
+    assert (fmha / "keep.py").read_text() == "old fmha"
+    assert not Path("tensorrt_llm/libs").exists()
+    if linked_parent is not None:
+        assert linked_parent.is_symlink() and linked_parent.resolve() == external
+    else:
+        assert (include / _CUDA_HEADERS[0]).read_text() == "old"
+        if invalid_layout == "header_directory":
+            assert (include / _CUDA_HEADERS[-1]).is_dir()
+
+
+def test_precompiled_cuda_header_read_failure_preserves_existing_headers(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    build_tree: Path,
+    tmp_path: Path,
+    linux_package_data: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    source = _cuda_source(build_tree, tmp_path, "copy")
+    include = Path("tensorrt_llm/include")
+    include.mkdir(parents=True)
+    for name in _CUDA_HEADERS:
+        (include / name).write_text("old")
+    original_copy = shutil.copyfileobj
+    calls = 0
+
+    def fail_second_header(src: BinaryIO, dst: BinaryIO, length: int = 0) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            dst.write(b"partial")
+            raise OSError("injected header read failure")
+        original_copy(src, dst, length)
+
+    monkeypatch.setattr(shutil, "copyfileobj", fail_second_header)
+    with pytest.raises(OSError, match="injected header read failure"):
+        _run(extract_from_precompiled, source, tmp_path, False, linux_package_data)
+
+    assert calls == 2
+    assert all((include / name).read_text() == "old" for name in _CUDA_HEADERS)
+    assert not list(include.glob(".cuda-headers-*"))
+    assert not Path("tensorrt_llm/libs").exists()
