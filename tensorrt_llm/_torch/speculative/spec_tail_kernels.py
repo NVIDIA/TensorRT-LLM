@@ -19,6 +19,8 @@ produces the same values:
 
 * :func:`strict_accept` -- strict (token-equality) acceptance of the previous
   draft against the sampled target tokens.
+* :func:`dflash_kv_rewind` -- the draft-forward ``kv_lens`` increment and the
+  rewind amount of a DFlash generation step.
 * :func:`decode_draft_block_table` -- the DFlash draft-KV block-table decode
   (blocks per request, clamped and divided block offsets).
 * :func:`dflash_paged_latent_prepare` -- the per-request bookkeeping of a
@@ -131,6 +133,93 @@ def strict_accept(
         num_warps=4,
     )
     return accepted, num_accepted
+
+
+# Generation rows per program of _kv_rewind_kernel.
+_KV_REWIND_BLOCK = 256
+_KV_REWIND_DTYPES = (torch.int32, torch.int64)
+
+
+# The first generation row, the generation count and the views of the
+# per-request buffers follow the batch composition. Specializing them (a value
+# of 1 or a multiple of 16, a 16-byte-aligned pointer) would compile kernel
+# variants mid-serving.
+@triton.jit(
+    do_not_specialize=["num_contexts", "num_gens"],
+    do_not_specialize_on_alignment=["num_accepted_ptr", "kv_lens_ptr"],
+)
+def _kv_rewind_kernel(
+    num_accepted_ptr,
+    kv_lens_ptr,
+    rewind_ptr,
+    num_contexts,
+    num_gens,
+    BLOCK: tl.constexpr,
+):
+    g = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = g < num_gens
+    row = num_contexts + g
+    num_accepted = tl.load(num_accepted_ptr + row, mask=mask)
+    tl.store(rewind_ptr + g, 1 - num_accepted, mask=mask)
+    kv_len = tl.load(kv_lens_ptr + row, mask=mask)
+    tl.store(kv_lens_ptr + row, kv_len + 1, mask=mask)
+
+
+def dflash_kv_rewind(
+    num_accepted_tokens: torch.Tensor,
+    kv_lens: torch.Tensor,
+    num_contexts: int,
+    batch_size: int,
+) -> torch.Tensor | None:
+    """The draft-forward KV bookkeeping of ``DFlashWorker._prepare_kv_for_draft_forward``
+    for the generation rows, in one launch.
+
+    Adds one to ``kv_lens[num_contexts:batch_size]`` in place and returns a new
+    tensor ``1 - num_accepted_tokens[num_contexts:batch_size]`` in the dtype of
+    ``num_accepted_tokens``. Integer arithmetic only, so both equal the eager
+    lines bit for bit.
+
+    Args:
+        num_accepted_tokens: ``[>= batch_size]`` int32 or int64, unit stride.
+        kv_lens: ``[>= batch_size]`` int32 or int64, unit stride.
+        num_contexts, batch_size: request counts.
+    Returns:
+        The rewind amount, or None (nothing written) for operands the kernel
+        does not take: no generation row, tensors that are not CUDA tensors on
+        one device, other dtypes, ranks or strides, or buffers shorter than
+        ``batch_size``.
+    """
+    num_gens = batch_size - num_contexts
+    if not (
+        isinstance(num_contexts, int)
+        and isinstance(batch_size, int)
+        and num_contexts >= 0
+        and num_gens > 0
+        and num_accepted_tokens.is_cuda
+        and kv_lens.device == num_accepted_tokens.device
+        and num_accepted_tokens.dtype in _KV_REWIND_DTYPES
+        and kv_lens.dtype in _KV_REWIND_DTYPES
+        and num_accepted_tokens.dim() == 1
+        and kv_lens.dim() == 1
+        and num_accepted_tokens.stride(0) == 1
+        and kv_lens.stride(0) == 1
+        and num_accepted_tokens.shape[0] >= batch_size
+        and kv_lens.shape[0] >= batch_size
+    ):
+        return None
+    rewind = torch.empty(
+        (num_gens,), dtype=num_accepted_tokens.dtype, device=num_accepted_tokens.device
+    )
+    _kv_rewind_kernel[(triton.cdiv(num_gens, _KV_REWIND_BLOCK),)](
+        num_accepted_tokens,
+        kv_lens,
+        rewind,
+        num_contexts,
+        num_gens,
+        BLOCK=_KV_REWIND_BLOCK,
+        num_warps=4,
+    )
+    return rewind
 
 
 @triton.jit
