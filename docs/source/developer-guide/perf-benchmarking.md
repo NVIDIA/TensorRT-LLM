@@ -252,6 +252,20 @@ trtllm-bench --model meta-llama/Llama-3.1-8B \
   --backend pytorch
 ```
 
+#### Availability of Decode Metrics
+
+Time per output token (TPOT) and generation throughput use requests with a recorded
+first-token timestamp, a positive decode interval, and at least one token after
+the first. If a streaming run has no eligible samples, the terminal displays
+`N/A` for those metrics and `--report_json` writes `null` for their averages and
+percentile objects. End-to-end latency and whole-request throughput still include
+short responses.
+
+With `--request_json`, an ineligible request has `null` in its
+`intertoken_latency` and `generation_token_throughput` fields. This also applies
+to single-turn requests in the default non-streaming mode, where the client only
+receives the completed response.
+
 #### Keeping Host Stalls out of the Measured Run
 
 With many short requests, for example context-only runs at high concurrency,
