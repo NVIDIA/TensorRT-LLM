@@ -44,8 +44,6 @@ finishSubmitOnly() {
     exit 0
 }
 
-# A previous invocation can still own a builder. Remove the netrc only
-# after a successful lookup rules out that reader.
 removeUnusedNetrc() {
     if [ -n "${FAT_ARTIFACTORY_NETRC:-}" ]; then
         rm -f "$FAT_ARTIFACTORY_NETRC"
@@ -53,6 +51,24 @@ removeUnusedNetrc() {
 }
 
 fatSqshPath="${FAT_SQSH_PATH}"
+
+finishCached() {
+    echo "Fat sqsh already cached: $fatSqshPath"
+    touch -c "$fatSqshPath" 2>/dev/null || true
+    if [ "$SUBMIT_ONLY" = "1" ]; then
+        finishSubmitOnly cached
+    fi
+    echo "=== [Prepare Container] STAGE END (cache hit): $(date '+%Y-%m-%d %H:%M:%S') fat_sqsh=$fatSqshPath ==="
+    exit 0
+}
+
+# A published image takes precedence over any earlier builder. Clean up
+# this stage's netrc without waiting for Slurm to report ownership.
+if [ -f "$fatSqshPath" ]; then
+    trap removeUnusedNetrc EXIT
+    finishCached
+fi
+
 BUILDER_ID=""
 STATUS=""
 actualFatBuildLogPath=""
@@ -101,16 +117,20 @@ fi
 # Serialize only the decision and sbatch, never the wait for CPU resources.
 # Both submit-only and normal runs use the same path. A failed lock permits
 # one last read for a peer, but never an unlocked submission.
-maySubmit=false
-if [ ! -f "$fatSqshPath" ]; then
-    if exec 9>"${fatSqshPath}.lock" && flock -w 60 9; then
-        maySubmit=true
-    else
-        echo "Warning: could not acquire fat sqsh submission lock (rc=$?). Checking for an existing builder."
-    fi
+if exec 9>"${fatSqshPath}.lock" && flock -w 60 9; then
+    maySubmit=true
+else
+    echo "Warning: could not acquire fat sqsh submission lock (rc=$?). Checking for an existing builder."
+    maySubmit=false
 fi
 
-# A cache hit can come from a peer while our earlier builder still needs its netrc.
+# A peer may have published while we waited, even if the lock timed out.
+if [ -f "$fatSqshPath" ]; then
+    trap removeUnusedNetrc EXIT
+    finishCached
+fi
+
+# On a miss, protect a previous invocation's builder until ownership is clear.
 if ! lookupFatBuilders; then
     echo "Warning: could not confirm fat sqsh builder ownership. Skipping submission."
     maySubmit=false
@@ -124,13 +144,7 @@ fi
 
 # Recheck after the lookup because a builder can publish and leave the queue.
 if [ -f "$fatSqshPath" ]; then
-    echo "Fat sqsh already cached: $fatSqshPath"
-    touch -c "$fatSqshPath" 2>/dev/null || true
-    if [ "$SUBMIT_ONLY" = "1" ]; then
-        finishSubmitOnly cached
-    fi
-    echo "=== [Prepare Container] STAGE END (cache hit): $(date '+%Y-%m-%d %H:%M:%S') fat_sqsh=$fatSqshPath ==="
-    exit 0
+    finishCached
 fi
 
 if [ -n "$EXISTING" ]; then

@@ -333,17 +333,25 @@ def test_submit_only_submits_a_builder_when_none_exists(tmp_path: Path) -> None:
     assert stage.netrc.exists()
 
 
-@pytest.mark.parametrize("own", [False, True])
-def test_submit_only_finds_a_cached_fat_sqsh(tmp_path: Path, own: bool) -> None:
-    stage = _Stage(tmp_path, jobs=[("201", "RUNNING", "own")] if own else [])
+@pytest.mark.parametrize("submit_only", [True, False])
+def test_cache_hit_skips_slurm_and_the_submit_lock(tmp_path: Path, submit_only: bool) -> None:
+    # A previous invocation may still have a job in the queue. A cache hit
+    # uses the published image without checking that job's state.
+    stage = _Stage(tmp_path, jobs=[("201", "RUNNING", "own")])
     stage.fat_sqsh.parent.mkdir()
     stage.fat_sqsh.touch()
+    os.utime(stage.fat_sqsh, (1, 1))
 
-    run = stage.run(submit_only=True)
+    run = stage.run(submit_only=submit_only)
 
-    _assert_submit_only(run, "cached")
-    assert run.called("sbatch") == []
-    assert stage.netrc.exists() == own
+    assert not run.calls
+    assert not stage.fat_sqsh.with_suffix(".sqsh.lock").exists()
+    assert stage.fat_sqsh.stat().st_mtime > 1
+    assert not stage.netrc.exists()
+    if submit_only:
+        _assert_submit_only(run, "cached")
+    else:
+        assert "STAGE END (cache hit)" in run.stdout
 
 
 def test_submit_only_skips_a_fat_sqsh_directory_it_cannot_create(tmp_path: Path) -> None:
@@ -561,7 +569,20 @@ def test_image_published_while_waiting_for_lock(tmp_path: Path, lock_rc: int) ->
     )
     run = stage.run(submit_only=True)
     _assert_submit_only(run, "cached")
-    assert not run.called("sbatch")
+    assert not run.calls
+    assert not stage.netrc.exists()
+
+
+@pytest.mark.parametrize("lookup_rc", [0, 1])
+def test_image_published_during_queue_lookup(tmp_path: Path, lookup_rc: int) -> None:
+    stage = _Stage(tmp_path)
+    stage._executable("squeue", f'touch "$FAT_SQSH_PATH"\nexit {lookup_rc}\n')
+
+    run = stage.run(submit_only=False)
+
+    assert "STAGE END (cache hit)" in run.stdout
+    assert not run.called("sbatch") and not run.called("sacct")
+    assert stage.netrc.exists() == (lookup_rc != 0)
 
 
 def test_failed_lookup_after_early_submission_keeps_the_netrc(tmp_path: Path) -> None:
