@@ -637,6 +637,27 @@ def test_mistral_attention_swa_wiring():
     assert call_kwargs["attention_window_size"] == config.sliding_window
 
 
+def test_mistral_attention_yarn_uses_neox_pairing():
+    """YaRN must keep split-half pairing for HF Ministral weights."""
+    config = transformers.MistralConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=4096,
+        rope_scaling={
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 1024,
+        },
+    )
+    mc = model_config_lib.ModelConfig(
+        pretrained_config=config,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
+    )
+    attn = modeling_mistral.MistralAttention(mc, layer_idx=0)
+    assert attn.pos_embd_params.is_neox is True
+
+
 def test_mistral_attention_swa_none_when_unset():
     """Verify MistralAttention.forward passes None when sliding_window is unset."""
     config = transformers.MistralConfig(

@@ -85,7 +85,11 @@ class MistralAttention(Attention):
             pos_embd_params = PositionalEmbeddingParams(
                 type=PositionEmbeddingType.yarn,
                 rope=rope_params,
-                is_neox=False)
+                # Ministral/Mistral HF weights use split-half (NeoX)
+                # pairing, same as the non-YaRN path below. The fused
+                # kernel ignores this flag for YaRN; the unfused path
+                # honors it.
+                is_neox=True)
         else:
             pos_embd_params = PositionalEmbeddingParams(
                 type=PositionEmbeddingType.rope_gpt_neox,
