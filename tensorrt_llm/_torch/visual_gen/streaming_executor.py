@@ -747,10 +747,13 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         return fut
 
     def session_return_slot(self, channel: SessionChannel, slot_id: int) -> None:
-        if self._worker_failure is None:
-            self._enqueue_control(
-                SessionControl(channel.session_id, ControlType.SLOT_RETURN, slot_id)
-            )
+        def send() -> None:
+            if self._worker_failure is None:
+                self._enqueue_control(
+                    SessionControl(channel.session_id, ControlType.SLOT_RETURN, slot_id)
+                )
+
+        channel.return_slot(slot_id, send)
 
     def session_keep_alive(self, channel: SessionChannel) -> None:
         """Tell the worker the client is still there (restarts its idle clock);
