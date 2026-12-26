@@ -177,3 +177,62 @@ def test_generation_owner_plans_are_the_engines(att):
     _, again = _gen_step(att, manager, tables, (4, 4, 4, 4), uniform=True)
     assert [t.data_ptr() for o in _SOURCES for t in again["owners"][o][1:3]] == addresses
     _assert_engines(again, tables, (4, 4, 4, 4))
+
+
+@pytest.mark.parametrize("prefix,tail", [(256, 4), (257, 69)])
+def test_tp_encoder_replay_skips_retired_compressor_pages(monkeypatch, prefix, tail):
+    """Exercise both the fused and native reductions with a 140-row replay and a fresh request."""
+    tp = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__default.attention_tp.attention"
+    )
+    # Expose the projected rows directly. A retired page maps to a sentinel here
+    # so an incorrect state write fails the assertion without poisoning CUDA.
+    monkeypatch.setattr(tp, "csa2_bf16_lowm_proj", lambda x, w: x)
+    n = 140 + tail
+    src = torch.randn(n + 4, 1024, device=DEV, dtype=torch.bfloat16)
+    pages = torch.tensor([[0, 0, 1], [2, 0, 0]], device=DEV, dtype=torch.int32)
+    state = torch.full((3, 128, 512), 123.0, device=DEV)
+    score = state.clone()
+    core = importlib.import_module(f"{tp.__package__}.core")
+    monkeypatch.setattr(core, "engine_swa_tables", lambda *args: None)
+    monkeypatch.setattr(core, "KvPools", lambda *args: None)
+    model = NS(_recovery=([prefix, 0], [prefix - 140, 0]), cfg=NS(num_hidden_layers=3), rope={})
+    step = NS(
+        positions=torch.empty(n + 4, device=DEV),
+        tok_req=None,
+        cs=None,
+        ce=None,
+        nreq=2,
+        uniform=False,
+        capturing=False,
+    )
+    ctx = core.ModelingV2Core._step_ctx(
+        model, step, NS(kv_cache_manager=None), [(0, n, 0, prefix + tail), (n, n + 4, 1, 4)], False
+    )
+    ctx.cache.update(
+        {
+            ("t", 2, tp.GLOBAL): pages,
+            ("t", 2, tp.COMP_KV): pages,
+            ("t", 2, tp.COMP_SCORE): pages,
+            ("p", 2, tp.COMP_KV): state,
+            ("p", 2, tp.COMP_SCORE): score,
+        }
+    )
+    layer = NS(
+        layer=2,
+        sources=(2,),
+        ratios={2: 2},
+        ratio=2,
+        c_wkvg_bf16=None,
+        c_norm=torch.ones(512, device=DEV, dtype=src.dtype),
+        eps=1e-6,
+        i_wk=torch.randn(128, 512, device=DEV, dtype=src.dtype),
+    )
+    _, _, slots, first = tp._Attention._compress(layer, ctx, src, None)
+    count = tail + prefix % 2
+    assert (state[0] == 123).all() and (score[0] == 123).all()
+    for page, rows in [(1, src[n - count : n]), (2, src[n:])]:
+        assert torch.equal(state[page, : len(rows)], rows[:, :512].float())
+        assert torch.equal(score[page, : len(rows)], rows[:, 512:].float())
+    assert slots[slots >= 0].tolist() == [*range(64, 64 + count // 2), 128, 129]
+    assert first[slots >= 0].tolist() == [*range(256, 256 + count, 2), 0, 2]

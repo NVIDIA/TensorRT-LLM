@@ -163,26 +163,22 @@ class StepCtx:
     floor: Optional[torch.Tensor] = (
         None  # int64 [nreq] first window position each request's rows may read (bounded replay)
     )
-    # [nreq] int64: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
-    # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
-    hist_end: Optional[torch.Tensor] = None
+    # Host-side GLOBAL prefix lengths for a context step with pending Encoder replay.
+    hist_end: Optional[List[int]] = None
 
 
-def _unpublished_history(
-    addr: torch.Tensor,
-    first: torch.Tensor,
-    cu_out: torch.Tensor,
-    hist_end: torch.Tensor,
-    ratio: int,
-) -> torch.Tensor:
-    """`addr` (an owner's GLOBAL write slot per compressed output) with -1 for the outputs an Encoder replay must not
-    publish: request `r`'s outputs (`cu_out[r]:cu_out[r + 1]`) whose group `[first, first + ratio)` ends at or before
-    its Global end `hist_end[r]`. Those rows are in the cache already (the replay's Global claim); stock's encoder
-    replay compresses each owner from `hist_end - hist_end % ratio` on (`_prepare_owner_tables`), which is the same
-    set of groups."""
-    out = torch.arange(addr.shape[0], device=addr.device)
-    req = torch.searchsorted(cu_out[1:].long(), out, right=True).clamp_max(hist_end.shape[0] - 1)
-    return torch.where(first.long() + ratio > hist_end.long()[req], addr, -1)
+def _replay_sources(segs, hist_end, ratio):
+    """Keep the source suffix used by CSA2TrtllmMetadata._prepare_owner_tables.
+
+    Historical queries rebuild SWA, but their compressor pages may already be
+    unmapped. Keep the first half of a pair crossing an odd prefix boundary.
+    """
+    slices = []
+    for begin, end, request, span in segs:
+        prefix = hist_end[request]
+        count = min(end - begin, max(0, span - (prefix - prefix % ratio)))
+        slices.append(slice(end - count, end))
+    return slices
 
 
 def _swa_plan(ctx: StepCtx, ratios) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -324,7 +320,7 @@ def _owner_plan(ctx: StepCtx, sources, ratios) -> dict:
     return plan
 
 
-def _context_owner_plan(ctx: StepCtx, sources, ratios) -> dict:
+def _context_owner_plan(ctx: StepCtx, sources, ratios, source_slices=None) -> dict:
     """`_owner_plan` of a context chunk: request `r` (`segs[r]`) has `t1 - t0` rows ending at position `span`, as the
     engine's prepare uploads its query lengths and KV ends; its compression batch has as many output rows as the step
     has rows (the engine's `capacity`). (The dep target's form.)"""
@@ -335,6 +331,9 @@ def _context_owner_plan(ctx: StepCtx, sources, ratios) -> dict:
     assert [r for _, _, r, _ in ctx.segs] == list(range(nreq)) and sum(rows) == n, (
         "requests in table order, every row"
     )
+    if source_slices is not None:
+        rows = [s.stop - s.start for s in source_slices]
+        n = sum(rows)
     cu = [0]
     for r in rows:
         cu.append(cu[-1] + r)
@@ -751,7 +750,18 @@ class _Attention(nn.Module):
         (`CSA2Compressor.project`: `csa2_compressor_project` over the bf16 projection) on the step's compressed groups
         (`_owner_plan`), for generation steps and context chunks alike (as the dep target)."""
         L = self.layer
-        plan = _owner_plan(ctx, self.sources, self.ratios)
+        if ctx.hist_end is None:
+            plan = _owner_plan(ctx, self.sources, self.ratios)
+        else:
+            # Restrict the state writes before compression. Masking GLOBAL
+            # slots afterwards still writes every historical KV/score row.
+            key = ("replay_owners", self.ratio)
+            if key not in ctx.cache:
+                slices = _replay_sources(ctx.segs, ctx.hist_end, self.ratio)
+                owners = [o for o in self.sources if self.ratios[o] == self.ratio]
+                ctx.cache[key] = slices, _context_owner_plan(ctx, owners, self.ratios, slices)
+            slices, plan = ctx.cache[key]
+            x = x[slices[0]] if len(slices) == 1 else torch.cat([x[s] for s in slices])
         _, slots, first, _, _, starts, ends, cu_comp = plan["owners"][L]
         if self.ratio == 2:
             src = csa2_bf16_lowm_proj(
@@ -779,8 +789,6 @@ class _Attention(nn.Module):
             self.i_wk,
             self.ratio,
         )
-        if ctx.hist_end is not None:  # an Encoder replay's historical groups publish nothing
-            slots = _unpublished_history(slots, first, cu_comp, ctx.hist_end, self.ratio)
         return lat, k_raw, slots, first
 
     def publish_global(self, x: torch.Tensor, ctx: StepCtx) -> None:
