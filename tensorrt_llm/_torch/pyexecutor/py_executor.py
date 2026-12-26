@@ -109,6 +109,7 @@ from ..models.modeling_multimodal_mixin import (
 from ..models.modeling_utils import DecoderModelForCausalLM
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.dwdp.dense.manager import DenseDwdpManager
+from ..modules.multi_stream_utils import _record_stream
 from ..moe.expert_statistic import ExpertStatistic
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_restart as moe_warmup_placement_restart
@@ -6340,6 +6341,9 @@ class PyExecutor:
                                         value, torch.Tensor) else value
                                     for name, value in batch_outputs.items()
                                 }
+                                # The popped clones are freed while sample_stream still copies from them.
+                                _record_stream(batch_outputs_copy,
+                                               self.sample_stream)
                                 self.sample_stream.wait_stream(
                                     torch.cuda.current_stream())
                                 with torch.cuda.stream(self.sample_stream):
@@ -14969,9 +14973,12 @@ class PyExecutor:
                     req.py_request_id, beam_width)
             else:
                 device = logits_device or torch.device('cuda', self.device_id)
-                for logits_tensor in disagg_params.first_gen_logits:
+                # The list holds one row per context sequence or beam; a beam-1 sequence needs one.
+                for logits_tensor in disagg_params.first_gen_logits[:1]:
+                    # Every PP rank prepends the broadcast first_gen_logits locally,
+                    # so keep it out of PyResult.diff to avoid duplicating it on rank 0.
                     req.py_result.append_generation_logits(
-                        logits_tensor.to(device))
+                        logits_tensor.to(device), record_diff=False)
 
     @staticmethod
     def _first_gen_log_probs_in_request_format(req, disagg_params) -> list:
@@ -15469,8 +15476,8 @@ class PyExecutor:
                                beam_width,
                                num_context_logits_prefix_sum,
                                context_logits_handled=context_logits_handled,
-                               full_context_logits=batch_outputs.get(
-                                   FULL_CONTEXT_LOGITS_KEY))
+                               full_context_logits=batch_outputs.pop(
+                                   FULL_CONTEXT_LOGITS_KEY, None))
 
                 HandleAdditionalOutputs()(scheduled_batch.context_requests,
                                           scheduled_batch.generation_requests,

@@ -410,12 +410,13 @@ class GenerationResultBase:
                                                               float]] = None,
                          *,
                          output_token_ids=None,
-                         request_perf_metrics=None):
+                         request_perf_metrics=None,
+                         generation_logits: Optional[torch.Tensor] = None):
         """Handle a single sequence in the response.
 
-        ``output_token_ids`` and ``request_perf_metrics`` are the
-        corresponding ``response_tensors`` attributes, pre-read by the caller
-        so a per-beam loop does not re-read (and re-convert) them per beam.
+        ``output_token_ids``, ``request_perf_metrics``, and ``generation_logits``
+        are the corresponding ``response_tensors`` attributes, pre-read by the
+        caller so a per-beam loop does not re-read (or re-join) them per beam.
         """
         seq_idx = sequence_index
         src_idx = sequence_index if self.sampling_params.use_beam_search else 0
@@ -582,9 +583,11 @@ class GenerationResultBase:
                 per_pos_accepted=response_tensors.per_pos_accepted,
                 spec_dec_totals=response_tensors.spec_dec_totals)
 
-            if (generation_logits :=
-                    response_tensors.generation_logits) is not None:
-                output.generation_logits = generation_logits[
+            resolved_gen_logits = (generation_logits
+                                   if generation_logits is not None else
+                                   response_tensors.generation_logits)
+            if resolved_gen_logits is not None:
+                output.generation_logits = resolved_gen_logits[
                     src_idx, :output.length]
 
             if (additional_context_outputs :=
@@ -894,6 +897,9 @@ class GenerationResultBase:
             # otherwise repeat beam_width times.
             output_token_ids = response_result.output_token_ids
             request_perf_metrics = response_result.request_perf_metrics
+            generation_logits = (None
+                                 if isinstance(response_result, tllm.Result)
+                                 else response_result.generation_logits)
             if self.sampling_params.use_beam_search:
                 for beam_idx in range(len(output_token_ids)):
                     self._handle_sequence(
@@ -903,7 +909,8 @@ class GenerationResultBase:
                         logprobs_result,
                         req_perf_metrics_dict,
                         output_token_ids=output_token_ids,
-                        request_perf_metrics=request_perf_metrics)
+                        request_perf_metrics=request_perf_metrics,
+                        generation_logits=generation_logits)
             else:
                 for idx, other_output in enumerate(self._outputs):
                     if idx != response_result.sequence_index:
@@ -917,7 +924,8 @@ class GenerationResultBase:
                                       logprobs_result,
                                       req_perf_metrics_dict,
                                       output_token_ids=output_token_ids,
-                                      request_perf_metrics=request_perf_metrics)
+                                      request_perf_metrics=request_perf_metrics,
+                                      generation_logits=generation_logits)
 
             # For context_only responses, carry the first gen token's
             # logprobs and generation logits so the generation_only side

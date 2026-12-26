@@ -125,7 +125,10 @@ class PoolingCompletion:
     def store(self, requests: list[LlmRequest], outputs: dict[str, Any]) -> None:
         for request, row in zip(requests, outputs["logits"]):
             if request.py_return_context_logits:
-                request.py_result.append_context_logits(row.unsqueeze(0) if row.ndim == 1 else row)
+                request.py_result.append_context_logits(
+                    row.unsqueeze(0) if row.ndim == 1 else row,
+                    retain_owned=True,
+                )
 
     def retire(self, requests: list[LlmRequest]) -> None:
         for request in requests:

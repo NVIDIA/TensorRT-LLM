@@ -1365,11 +1365,23 @@ class TestPpLoopDrainWiring:
         exe.pp_multi_stream_sample = True
         exe.finish_sample_event = MagicMock()
         exe.sample_stream = MagicMock()
-        outputs = {"logits": torch.arange(6).reshape(2, 3), "context_logits_handled": True}
+        from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+        from tensorrt_llm._torch.pyexecutor.context_logits_plan import FULL_CONTEXT_LOGITS_KEY
+
+        logits = torch.arange(6).reshape(2, 3)
+        full_context_logits = torch.arange(12).reshape(4, 3)
+        outputs: dict[str, object] = {
+            "logits": logits,
+            FULL_CONTEXT_LOGITS_KEY: full_context_logits,
+            "context_logits_handled": True,
+        }
         exe._forward_step = MagicMock(return_value=outputs)
         exe._sample_async = MagicMock()
+        record_stream_mock = MagicMock()
+        monkeypatch.setattr(py_executor_mod, "_record_stream", record_stream_mock)
         sampling_calls = MagicMock()
         sampling_calls.attach_mock(exe.finish_sample_event.wait, "event_wait")
+        sampling_calls.attach_mock(record_stream_mock, "record_stream")
         sampling_calls.attach_mock(exe.sample_stream.wait_stream, "stream_wait")
         sampling_calls.attach_mock(exe._sample_async, "sample")
         sampling_calls.attach_mock(exe.finish_sample_event.record, "event_record")
@@ -1383,13 +1395,19 @@ class TestPpLoopDrainWiring:
         exe._sample_async.assert_called_once()
         sampled = exe._sample_async.call_args.args[1]
         assert sampled["context_logits_handled"] is True
-        assert sampled["logits"].data_ptr() != outputs["logits"].data_ptr()
-        torch.testing.assert_close(sampled["logits"], outputs["logits"])
-        outputs["logits"].zero_()
+        assert sampled["logits"].data_ptr() != logits.data_ptr()
+        assert sampled[FULL_CONTEXT_LOGITS_KEY].data_ptr() != full_context_logits.data_ptr()
+        torch.testing.assert_close(sampled["logits"], logits)
+        torch.testing.assert_close(sampled[FULL_CONTEXT_LOGITS_KEY], full_context_logits)
+        logits.zero_()
+        full_context_logits.zero_()
         torch.testing.assert_close(sampled["logits"], torch.arange(6).reshape(2, 3))
+        torch.testing.assert_close(sampled[FULL_CONTEXT_LOGITS_KEY], torch.arange(12).reshape(4, 3))
         exe.sample_stream.wait_stream.assert_called_once_with(torch.cuda.current_stream())
+        record_stream_mock.assert_called_once_with(sampled, exe.sample_stream)
         assert sampling_calls.mock_calls == [
             call.event_wait(),
+            call.record_stream(sampled, exe.sample_stream),
             call.stream_wait(torch.cuda.current_stream()),
             call.sample(*exe._sample_async.call_args.args),
             call.event_record(),
