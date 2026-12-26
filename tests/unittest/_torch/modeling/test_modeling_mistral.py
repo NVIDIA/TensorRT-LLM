@@ -1139,21 +1139,35 @@ def test_mistral_attention_llama_4_scaling_dynamic_tree_spec_dec_fused_rope(monk
     beta = 0.1
     orig_max_pos = 16384
     q_size, kv_size = 16, 8
+    expected_scale = 1.0 + beta * math.log(2.0)
 
-    attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
-    torch.nn.Module.__init__(attn)
-    attn.q_size = q_size
-    attn.kv_size = kv_size
-    attn.rope_fusion = True
-    attn.attention_window_size = None
-    attn.llama_4_scaling_beta = beta
-    attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+    def make_attn(*, rope_fusion: bool, scaling_beta):
+        attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
+        torch.nn.Module.__init__(attn)
+        attn.q_size = q_size
+        attn.kv_size = kv_size
+        attn.rope_fusion = rope_fusion
+        attn.attention_window_size = None
+        attn.llama_4_scaling_beta = scaling_beta
+        attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+        if not rope_fusion:
+            attn.rotary_emb = lambda pos, tensors: tensors
+        return attn
+
+    captured = {}
+
+    def fake_super_forward(self, position_ids, hidden_states, attn_metadata, **kwargs):
+        captured["position_ids"] = position_ids
+        out_q, out_k, out_v = self.apply_rope(hidden_states.clone(), None, None, position_ids)
+        return out_q
+
+    monkeypatch.setattr(modeling_mistral.Attention, "forward", fake_super_forward)
 
     # Sequential position_ids cross 16384 ([16384, 16385]), while dynamic-tree
     # effective positions are past_seq_len (16383) + offsets ([0, 1]) = [16383, 16384].
     seq_positions = torch.tensor([16384, 16385], dtype=torch.int32)
     orig_positions = seq_positions.clone()
-    attn_metadata = SimpleNamespace(
+    gen_metadata = SimpleNamespace(
         is_spec_dec_dynamic_tree=True,
         use_spec_decoding=True,
         spec_decoding_position_offsets=torch.tensor([0, 1], dtype=torch.int32),
@@ -1168,30 +1182,79 @@ def test_mistral_attention_llama_4_scaling_dynamic_tree_spec_dec_fused_rope(monk
     qkv = torch.randn((2, q_size + 2 * kv_size), dtype=torch.float32)
     q_orig, k_orig, v_orig = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-    captured = {}
-
-    def fake_super_forward(self, position_ids, hidden_states, attn_metadata, **kwargs):
-        captured["position_ids"] = position_ids
-        out_q, out_k, out_v = self.apply_rope(hidden_states.clone(), None, None, position_ids)
-        return out_q
-
-    monkeypatch.setattr(modeling_mistral.Attention, "forward", fake_super_forward)
-
-    out_qkv = attn.forward(seq_positions, qkv, attn_metadata)
+    # 1. Fused RoPE generation-only batch with beta set remaps a cloned position_ids tensor.
+    attn = make_attn(rope_fusion=True, scaling_beta=beta)
+    out_qkv = attn.forward(seq_positions, qkv, gen_metadata)
     scaled_q, scaled_k, scaled_v = out_qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-    # Caller's position_ids must not be mutated in place.
     torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
-    # Effective tree positions passed to Attention.forward / apply_rope are [16383, 16384].
     torch.testing.assert_close(
         captured["position_ids"],
         torch.tensor([16383, 16384], dtype=torch.int32),
         rtol=0,
         atol=0,
     )
-    # Token 0 (tree pos 16383 < 16384) has scale 1.0; token 1 (tree pos 16384) is scaled.
     torch.testing.assert_close(scaled_q[0], q_orig[0], rtol=0, atol=0)
-    expected_scale_1 = 1.0 + beta * math.log(2.0)
-    torch.testing.assert_close(scaled_q[1], q_orig[1] * expected_scale_1, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(scaled_q[1], q_orig[1] * expected_scale, rtol=1e-6, atol=1e-6)
     torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
     torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)
+
+    # 2. Case A: unfused RoPE (rope_fusion=False) with beta set leaves position_ids untouched.
+    captured.clear()
+    unfused_attn = make_attn(rope_fusion=False, scaling_beta=beta)
+    unfused_attn.forward(seq_positions, qkv, gen_metadata)
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    torch.testing.assert_close(captured["position_ids"], seq_positions, rtol=0, atol=0)
+
+    # 3. Case B: fused RoPE with beta=None leaves position_ids and QKV untouched.
+    captured.clear()
+    disabled_attn = make_attn(rope_fusion=True, scaling_beta=None)
+    noop_qkv = disabled_attn.forward(seq_positions, qkv, gen_metadata)
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    torch.testing.assert_close(captured["position_ids"], seq_positions, rtol=0, atol=0)
+    torch.testing.assert_close(noop_qkv, qkv, rtol=0, atol=0)
+
+    # 4. Case C: mixed context + generation batch preserves context positions [0:2]
+    # and remaps only the generation slice [2:4].
+    captured.clear()
+    mixed_positions = torch.tensor([16384, 16385, 16384, 16385], dtype=torch.int32)
+    orig_mixed_positions = mixed_positions.clone()
+    mixed_metadata = SimpleNamespace(
+        is_spec_dec_dynamic_tree=True,
+        use_spec_decoding=True,
+        spec_decoding_position_offsets=torch.tensor([0, 1], dtype=torch.int32),
+        num_contexts=1,
+        num_seqs=2,
+        num_ctx_tokens=2,
+        seq_lens=torch.tensor([2, 2], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([2, 16385], dtype=torch.int32),
+    )
+    mixed_qkv = torch.randn((4, q_size + 2 * kv_size), dtype=torch.float32)
+    mixed_q_orig, mixed_k_orig, mixed_v_orig = mixed_qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    mixed_out_qkv = attn.forward(mixed_positions, mixed_qkv, mixed_metadata)
+    mixed_scaled_q, mixed_scaled_k, mixed_scaled_v = mixed_out_qkv.split(
+        [q_size, kv_size, kv_size], dim=-1
+    )
+
+    torch.testing.assert_close(mixed_positions, orig_mixed_positions, rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured["position_ids"],
+        torch.tensor([16384, 16385, 16383, 16384], dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+    # Context tokens (0, 1) and generation token 3 (tree pos 16384) are scaled;
+    # generation token 2 (tree pos 16383 < 16384) has scale 1.0.
+    torch.testing.assert_close(
+        mixed_scaled_q[0], mixed_q_orig[0] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(
+        mixed_scaled_q[1], mixed_q_orig[1] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(mixed_scaled_q[2], mixed_q_orig[2], rtol=0, atol=0)
+    torch.testing.assert_close(
+        mixed_scaled_q[3], mixed_q_orig[3] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(mixed_scaled_k, mixed_k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(mixed_scaled_v, mixed_v_orig, rtol=0, atol=0)
