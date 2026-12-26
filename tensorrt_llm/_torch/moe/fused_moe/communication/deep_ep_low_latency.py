@@ -21,6 +21,7 @@ DeepEP Low Latency is optimized for small token counts with minimal communicatio
 """
 
 import os
+from math import gcd
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -101,12 +102,13 @@ class DeepEPLowLatency(Communication):
             os.environ.get("TRTLLM_DEEP_EP_TOKEN_LIMIT", str(default_limit))
         )
 
+        buffer_capacity = self._dispatch_capacity(self.deep_ep_max_num_tokens)
         # Set nvshmem queue pair depth larger than the number of on-flight WRs
         # (ref: https://github.com/deepseek-ai/DeepEP/issues/427)
-        os.environ["NVSHMEM_QP_DEPTH"] = str(max(128, 2 * (self.deep_ep_max_num_tokens + 1)))
+        os.environ["NVSHMEM_QP_DEPTH"] = str(max(128, 2 * (buffer_capacity + 1)))
 
         self.deep_ep_buffer = buffer_pool.get_low_latency_buffer(mapping)
-        self.deep_ep_buffer.reserve(self.deep_ep_max_num_tokens, hidden_size, num_slots)
+        self.deep_ep_buffer.reserve(buffer_capacity, hidden_size, num_slots)
         self._adapter_free_placeholder_cache: Dict[
             Tuple[torch.device, int, torch.dtype], Tuple[torch.Tensor, torch.Tensor]
         ] = {}
@@ -198,6 +200,12 @@ class DeepEPLowLatency(Communication):
             return False
         return True
 
+    def _dispatch_capacity(self, num_tokens: int) -> int:
+        # The native TMA layout requires a multiple of four rows per expert,
+        # including BF16 dispatch. The input token count can be smaller.
+        alignment = 4 // gcd(4, self.mapping.moe_ep_size)
+        return (num_tokens + alignment - 1) // alignment * alignment
+
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -217,6 +225,7 @@ class DeepEPLowLatency(Communication):
         all_rank_max_num_tokens = max(all_rank_num_tokens)
 
         assert all_rank_max_num_tokens <= self.deep_ep_max_num_tokens
+        dispatch_capacity = self._dispatch_capacity(all_rank_max_num_tokens)
         if remove_adapter and not use_direct_expert_metadata:
             raise ValueError("Removing the DeepEP adapter requires direct expert metadata")
         if remove_adapter and (not self._has_nvfp4() or not self.supports_post_quant_dispatch()):
@@ -231,7 +240,7 @@ class DeepEPLowLatency(Communication):
             # Pre-quant dispatch (unquantized data)
             hidden_states, recv_expert_count, deep_ep_handle = (
                 self.deep_ep_buffer.low_latency_dispatch(
-                    hidden_states, deep_ep_topk_idx, all_rank_max_num_tokens, self.num_slots
+                    hidden_states, deep_ep_topk_idx, dispatch_capacity, self.num_slots
                 )
             )
             expert_capacity = hidden_states.shape[1]
@@ -266,7 +275,7 @@ class DeepEPLowLatency(Communication):
                 hidden_states = hidden_states.view(torch.bfloat16)
                 hidden_states, recv_expert_count, deep_ep_handle = (
                     self.deep_ep_buffer.low_latency_dispatch(
-                        hidden_states, deep_ep_topk_idx, all_rank_max_num_tokens, self.num_slots
+                        hidden_states, deep_ep_topk_idx, dispatch_capacity, self.num_slots
                     )
                 )
                 hidden_states = hidden_states.view(torch.float8_e4m3fn)
@@ -301,7 +310,7 @@ class DeepEPLowLatency(Communication):
                         hidden_states,
                         hidden_states_sf,
                         deep_ep_topk_idx,
-                        all_rank_max_num_tokens,
+                        dispatch_capacity,
                         self.num_slots,
                     )
                 )
@@ -326,7 +335,7 @@ class DeepEPLowLatency(Communication):
                 )
                 hidden_states, recv_expert_count, deep_ep_handle = (
                     self.deep_ep_buffer.low_latency_dispatch(
-                        hidden_states, deep_ep_topk_idx, all_rank_max_num_tokens, self.num_slots
+                        hidden_states, deep_ep_topk_idx, dispatch_capacity, self.num_slots
                     )
                 )
                 hidden_states = hidden_states.view(torch.float8_e4m3fn)
@@ -376,11 +385,7 @@ class DeepEPLowLatency(Communication):
         deep_ep_topk_weights = self._dispatch_state["deep_ep_topk_weights"]
         recv_expert_count = self._dispatch_state["recv_expert_count"]
 
-        all_rank_max_num_tokens = kwargs.get("all_rank_max_num_tokens")
-        assert all_rank_max_num_tokens is not None, (
-            "all_rank_max_num_tokens must be provided in kwargs"
-        )
-        num_tokens_per_expert = self.mapping.moe_ep_size * all_rank_max_num_tokens
+        num_tokens_per_expert = self._dispatch_state["expert_capacity"]
 
         final_hidden_states = final_hidden_states.view(
             self.expert_size_per_partition, num_tokens_per_expert, self.hidden_size
@@ -458,7 +463,9 @@ class DeepEPLowLatency(Communication):
                     raise RuntimeError(
                         "DeepEP adapter-free placeholders must be warmed up before CUDA graph capture"
                     )
-                max_expert_capacity = self.mapping.moe_ep_size * self.deep_ep_max_num_tokens
+                max_expert_capacity = self.mapping.moe_ep_size * self._dispatch_capacity(
+                    self.deep_ep_max_num_tokens
+                )
                 max_num_rows = num_local_experts * max_expert_capacity
                 token_selected_slots = torch.full(
                     (max_num_rows, 1), -1, dtype=torch.int32, device=hidden_states.device

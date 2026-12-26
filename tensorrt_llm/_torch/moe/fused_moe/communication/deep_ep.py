@@ -27,7 +27,7 @@ import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool, deep_ep_installed
-from tensorrt_llm._utils import local_mpi_size
+from tensorrt_llm._utils import local_mpi_size, mpi_disabled, torch_comm
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -58,7 +58,11 @@ class DeepEP(Communication):
         super().__init__(mapping)
 
         # Check if DeepEP is feasible for the given number of ranks
-        if not self._is_deepep_feasible(mapping.moe_ep_size):
+        ep_hosts = None
+        if mpi_disabled():
+            cluster_info = torch_comm().cluster_info
+            ep_hosts = [cluster_info[rank][0] for rank in mapping.moe_ep_group]
+        if not self._is_deepep_feasible(mapping.moe_ep_size, ep_hosts):
             raise RuntimeError(
                 f"DeepEP is not feasible for {mapping.moe_ep_size} ranks. "
                 f"DeepEP supports: "
@@ -124,7 +128,7 @@ class DeepEP(Communication):
         return deep_ep_installed and MnnvlMemory.supports_mnnvl()
 
     @staticmethod
-    def _is_deepep_feasible(num_ranks: int) -> bool:
+    def _is_deepep_feasible(num_ranks: int, ep_hosts: Optional[List[str]] = None) -> bool:
         """
         Check if DeepEP is feasible for the given number of ranks
 
@@ -133,18 +137,30 @@ class DeepEP(Communication):
         2. Internode: 2, 4, 8, or 16 nodes with 8 ranks per node
         """
         NUM_INTRANODE_SUPPORTED_RANKS = {2, 4, 8}
-        REQUIRED_LOCAL_MPI_SIZE = 8
+        REQUIRED_LOCAL_SIZE = 8
         NUM_INTERNODE_SUPPORTED_RDMA_RANKS = {2, 4, 8, 16}
-        mpi_size = local_mpi_size()
+        if ep_hosts is None:
+            local_size = local_mpi_size()
+        else:
+            # Ray may place any subset of the EP group on a host. DeepEP maps
+            # consecutive groups of eight EP ranks to distinct NVLink domains.
+            local_size = min(num_ranks, REQUIRED_LOCAL_SIZE)
+            if not local_size or len(ep_hosts) != num_ranks or num_ranks % local_size:
+                return False
+            domains = ep_hosts[::local_size]
+            if len(set(domains)) != len(domains):
+                return False
+            if any(host != domains[i // local_size] for i, host in enumerate(ep_hosts)):
+                return False
 
         # Intranode cases
-        if num_ranks == mpi_size and num_ranks in NUM_INTRANODE_SUPPORTED_RANKS:
+        if num_ranks == local_size and num_ranks in NUM_INTRANODE_SUPPORTED_RANKS:
             return True
 
         # Internode cases
-        if mpi_size != REQUIRED_LOCAL_MPI_SIZE:
+        if local_size != REQUIRED_LOCAL_SIZE:
             return False
-        num_rdma_nodes = num_ranks // mpi_size
+        num_rdma_nodes = num_ranks // local_size
         return num_rdma_nodes in NUM_INTERNODE_SUPPORTED_RDMA_RANKS
 
     def supports_post_quant_dispatch(self) -> bool:
