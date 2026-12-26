@@ -588,12 +588,17 @@ class GenerationExecutor(ABC):
         postproc_worker_config: PostprocWorkerConfig,
         is_llm_executor: bool,
         use_worker: bool = False,
+        owns_mpi_session: Optional[bool] = None,
     ):
         """Create IPC-based executor (GenerationExecutorProxy or GenerationExecutorWorker).
 
         Args:
             use_worker: If True, creates GenerationExecutorWorker (single process).
                        If False, creates GenerationExecutorProxy (multi-process with IPC).
+            owns_mpi_session: If True, delegates init-failure abort and teardown of
+                a supplied spawned-pool ``mpi_session`` to ``GenerationExecutorProxy``
+                (ignored when ``use_worker=True`` or for supplied ``MpiCommSession`` /
+                ``RemoteMpiCommSessionClient`` instances).
         """
         logger.warning(f"Orchestrator is creating IPC executor")
         if use_worker:
@@ -607,7 +612,8 @@ class GenerationExecutor(ABC):
                 model_world_size=model_world_size,
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                is_llm_executor=is_llm_executor,
+                owns_mpi_session=owns_mpi_session)
 
     @staticmethod
     def create(
@@ -621,9 +627,18 @@ class GenerationExecutor(ABC):
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[BaseLlmArgs] = None,
+        owns_mpi_session: Optional[bool] = None,
         **args,
     ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker",
                "GenerationExecutorGrpcProxy"]:
+        """Create a GenerationExecutor for the configured orchestrator.
+
+        ``owns_mpi_session=True`` delegates init-failure abort and teardown of
+        a supplied spawned-pool ``mpi_session`` to ``GenerationExecutorProxy``
+        on IPC routes; it is ignored with ``use_worker=True``, for supplied
+        ``MpiCommSession`` / ``RemoteMpiCommSessionClient`` instances, and on
+        the RPC and Ray routes.
+        """
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
 
@@ -823,7 +838,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                owns_mpi_session=owns_mpi_session)
 
         # WAR: For the performance of gathering logits, we use single process worker
         # for TP1 to avoid the large overhead of IPC.
@@ -847,7 +863,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=True)
+                use_worker=True,
+                owns_mpi_session=owns_mpi_session)
 
         # For single-gpu case:
         # Partition the workload to multiple processes for streaming performance.
@@ -868,7 +885,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                owns_mpi_session=owns_mpi_session)
         else:
             ctx = multiprocessing.get_context("spawn")
             # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.

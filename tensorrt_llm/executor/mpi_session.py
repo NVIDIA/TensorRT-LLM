@@ -15,7 +15,8 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import wait as futures_wait
 from queue import SimpleQueue
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
+from typing import (TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple,
+                    TypeVar)
 
 import zmq
 from mpi4py import MPI
@@ -29,6 +30,10 @@ from tensorrt_llm.logger import logger
 from .. import _utils
 from .._utils import global_mpi_rank, mpi_rank
 from ..llmapi.utils import logger_debug, print_colored
+
+if TYPE_CHECKING:
+    from .worker_process_monitor import (WorkerProcessIdentity,
+                                         WorkerProcessMonitor)
 
 # Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info
 # keys to values.
@@ -376,6 +381,12 @@ def validate_session_world_size(mpi_session, model_world_size: int) -> None:
             f"the model needs world_size={model_world_size}.")
 
 
+class _AbortFuture(Future):
+    """Per-call shutdown_abort completion future carrying an optional abort action."""
+
+    _abort_action: Optional[Callable[[], None]] = None
+
+
 class MpiSession(abc.ABC):
 
     @abc.abstractmethod
@@ -418,6 +429,10 @@ class MpiSession(abc.ABC):
     def is_comm_session(self) -> bool:
         return isinstance(self, (MpiCommSession, RemoteMpiCommSessionClient))
 
+    def _prepare_abort(self) -> Optional[Callable[[], None]]:
+        """Return a per-watchdog abort action, or ``None`` to use ``self.abort``."""
+        return None
+
     def _is_abandoned(self) -> bool:
         return bool(
             getattr(self, '_pool_dead', False)
@@ -426,10 +441,11 @@ class MpiSession(abc.ABC):
     def _get_abandon_cond(self) -> threading.Condition:
         cond = getattr(self, '_abandon_cond', None)
         if cond is None:
+            candidate = threading.Condition()
             with _SESSION_SYNC_INIT_LOCK:
                 cond = getattr(self, '_abandon_cond', None)
                 if cond is None:
-                    cond = threading.Condition()
+                    cond = candidate
                     self._abandon_cond = cond
         return cond
 
@@ -442,14 +458,15 @@ class MpiSession(abc.ABC):
     def _get_abort_lock(self) -> threading.Lock:
         lock = getattr(self, '_abort_lock', None)
         if lock is None:
+            candidate = threading.Lock()
             with _SESSION_SYNC_INIT_LOCK:
                 lock = getattr(self, '_abort_lock', None)
                 if lock is None:
-                    lock = threading.Lock()
+                    lock = candidate
                     self._abort_lock = lock
         return lock
 
-    def _shutdown_owned_executor(self, resource, wait: bool) -> None:
+    def _shutdown_owned_executor(self, resource, wait: bool) -> bool:
         if wait and not self._is_abandoned():
             claim_lock = threading.Lock()
             claimed = False
@@ -468,15 +485,16 @@ class MpiSession(abc.ABC):
 
             try:
                 if self._run_interruptible_join(_join):
-                    return
+                    return True
             except BaseException:
                 if _claim():
                     resource.shutdown(wait=False)
                 raise
             if _claim():
                 resource.shutdown(wait=False)
-            return
+            return False
         resource.shutdown(wait=False)
+        return False
 
     def _run_interruptible_join(self, fn: Callable[[], None]) -> bool:
         if self._is_abandoned():
@@ -501,11 +519,15 @@ class MpiSession(abc.ABC):
         with cond:
             while not finished and not self._is_abandoned():
                 cond.wait()
-        if finished:
-            t.join()
-            if err_box and not self._is_abandoned():
+            completed = finished
+        if not completed:
+            return False
+        t.join()
+        if err_box:
+            if not self._is_abandoned():
                 raise err_box[0]
-        return finished
+            return False
+        return True
 
     def _abort_on_timeout(self, fut: Future, timeout: float, reason=None):
         try:
@@ -520,7 +542,8 @@ class MpiSession(abc.ABC):
             with self._get_abort_lock():
                 if fut.done() or self._is_abandoned():
                     return
-                self.abort()
+                abort_action = getattr(fut, '_abort_action', None)
+                (abort_action or self.abort)()
             logger.critical("MpiSession MPI_Abort returned")
 
     def shutdown_abort(self, grace: float = 60, reason=None):
@@ -532,20 +555,25 @@ class MpiSession(abc.ABC):
         logger.info(
             f"MpiSession.shutdown_abort: waiting up to {grace}s for workers to exit"
         )
-        fut = Future()
+        fut = _AbortFuture()
+        fut._abort_action = self._prepare_abort()
         killer = threading.Thread(group=None,
                                   target=self._abort_on_timeout,
                                   name="MpiSessionTimeoutKiller",
                                   args=(fut, grace, reason))
-        killer.start()
         try:
+            killer.start()
             self.shutdown()
-            logger.info("MpiSession.shutdown_abort: workers exited cleanly")
         finally:
             with self._get_abort_lock():
                 if not fut.done():
                     fut.set_result(None)
-            killer.join()
+                fut._abort_action = None
+            try:
+                killer.join()
+            except RuntimeError:
+                pass
+        logger.info("MpiSession.shutdown_abort: workers exited cleanly")
 
     def release_exit_joins(self):
         """Mark the worker world dead and release anything that would join it.
@@ -830,6 +858,13 @@ def _worker_identity() -> tuple[int, Optional[bytes]]:
     return pid, _process_start_time(pid)
 
 
+def _worker_process_identity() -> "WorkerProcessIdentity":
+    """Capture this worker's local process identity for abort-time verification."""
+    from .worker_process_monitor import capture_worker_process_identity
+
+    return capture_worker_process_identity(mpi_rank())
+
+
 _SESSION_SYNC_INIT_LOCK = threading.Lock()
 
 
@@ -871,6 +906,9 @@ class MpiPoolSession(MpiSession):
         self._env_overrides = dict(env_overrides) if env_overrides else {}
         self._mpi_info = mpi_info
         self._worker_identities: Tuple = ()
+        self._worker_identity_futures: List[Future] = []
+        self._worker_process_monitor: Optional["WorkerProcessMonitor"] = None
+        self._worker_handles_closed = False
         # Keeps the copies of one submission contiguous in the pool's queue
         # and prevents destructive shutdown from splitting a multi-rank submit.
         self._submit_lock = threading.Lock()
@@ -890,10 +928,11 @@ class MpiPoolSession(MpiSession):
     def _get_submit_lock(self) -> threading.Lock:
         lock = getattr(self, '_submit_lock', None)
         if lock is None:
+            candidate = threading.Lock()
             with _SESSION_SYNC_INIT_LOCK:
                 lock = getattr(self, '_submit_lock', None)
                 if lock is None:
-                    lock = threading.Lock()
+                    lock = candidate
                     self._submit_lock = lock
         return lock
 
@@ -949,14 +988,20 @@ class MpiPoolSession(MpiSession):
     def shutdown(self, wait=True):
         submit_lock = self._get_submit_lock()
         pool = None
+        requested_wait = bool(wait)
         with submit_lock:
             shutdown_done = self._get_shutdown_done()
             wait_done = self._get_shutdown_wait_done()
             pool_dead = getattr(self, '_pool_dead', False)
             if getattr(self, '_shutting_down', False):
+                if requested_wait and pool_dead:
+                    self._clear_worker_abort_handles_unlocked()
+                    return
                 is_owner = False
                 is_wait_owner = False
             elif self.mpi_pool is None:
+                if requested_wait:
+                    self._clear_worker_abort_handles_unlocked()
                 return
             else:
                 self._shutting_down = True
@@ -983,6 +1028,7 @@ class MpiPoolSession(MpiSession):
                     self._shutdown_wait_claimed = True
         if is_owner and pool is not None:
             try:
+                join_finished = False
                 try:
                     logger.info(
                         f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
@@ -996,15 +1042,18 @@ class MpiPoolSession(MpiSession):
                         _abandon_mpi_pool_threads(pool)
                         _abandon_mpi_thread(
                             getattr(self, '_shutdown_pool_thread', None))
-                    self._shutdown_owned_executor(pool, wait=wait)
+                    join_finished = self._shutdown_owned_executor(pool,
+                                                                  wait=wait)
                     logger.info("MpiPoolSession.shutdown: done")
                 finally:
                     with submit_lock:
                         if self.mpi_pool is pool:
                             self.mpi_pool = None
-                if (wait and getattr(self, '_wait_shutdown', False)
-                        and not getattr(self, '_pool_dead', False)):
-                    self._wait_workers_exit()
+                if requested_wait and (pool_dead or
+                                       (join_finished
+                                        and self._confirm_workers_exited())):
+                    with submit_lock:
+                        self._clear_worker_abort_handles_unlocked()
             except BaseException as exc:
                 self._shutdown_error = exc
                 if is_wait_owner:
@@ -1055,16 +1104,41 @@ class MpiPoolSession(MpiSession):
                     _abandon_mpi_thread(
                         getattr(self, '_shutdown_pool_thread', None))
                     return
-                self._run_interruptible_join(
+                join_finished = self._run_interruptible_join(
                     lambda: saved_pool.shutdown(wait=True))
-                if (getattr(self, '_wait_shutdown', False)
-                        and not getattr(self, '_pool_dead', False)):
-                    self._wait_workers_exit()
+                if join_finished and self._confirm_workers_exited():
+                    with submit_lock:
+                        self._clear_worker_abort_handles_unlocked()
         except BaseException as exc:
             self._shutdown_wait_error = exc
             raise
         finally:
             wait_done.set()
+
+    def _confirm_workers_exited(self) -> bool:
+        if not getattr(self, '_wait_shutdown', False):
+            return True
+        return self._wait_workers_exit() is not False
+
+    def _clear_worker_abort_handles_unlocked(self) -> None:
+        self._worker_handles_closed = True
+        self._worker_identity_futures = []
+        self._worker_process_monitor = None
+
+    def submit_worker_process_identities(self) -> List[Future]:
+        """Queue one identity capture per worker ahead of subsequent tasks."""
+        futures = self.submit(_worker_process_identity)
+        with self._get_submit_lock():
+            if not getattr(self, '_worker_handles_closed', False):
+                self._worker_identity_futures = futures
+        return futures
+
+    def attach_worker_process_monitor(self,
+                                      monitor: "WorkerProcessMonitor") -> None:
+        """Reuse the proxy's verified WorkerProcessMonitor handles on abort."""
+        with self._get_submit_lock():
+            if not getattr(self, '_worker_handles_closed', False):
+                self._worker_process_monitor = monitor
 
     def _collect_worker_identities(self) -> Tuple:
         """(pid, start_time) of every worker, recorded right after spawn.
@@ -1126,26 +1200,47 @@ class MpiPoolSession(MpiSession):
             except (ProcessLookupError, PermissionError):
                 pass
 
-    def _wait_workers_exit(self, timeout: float = 30.0) -> None:
+    def _wait_workers_exit(self, timeout: float = 30.0) -> bool:
         """Block until the spawned worker processes have actually exited.
 
         Bounded: a wedged worker stops blocking the caller after ``timeout``
         (its memory is not coming back anyway; the caller's own recovery —
         e.g. an OOM retry or a fresh spawn — takes over from there).
         """
+        from .worker_process_monitor import (_is_process_exited,
+                                             _read_process_state)
+
         deadline = time.monotonic() + timeout
+        all_confirmed = True
         for pid, start in self._worker_identities:
             if start is None:
+                all_confirmed = False
                 continue
-            while _process_start_time(pid) == start:
+            try:
+                expected_start = int(start)
+            except (TypeError, ValueError):
+                all_confirmed = False
+                continue
+            while True:
+                try:
+                    proc_state = _read_process_state(pid)
+                except OSError as exc:
+                    logger.warning(
+                        f"MpiPoolSession.shutdown: unable to confirm exit for "
+                        f"worker pid {pid} ({exc!r}); not waiting further")
+                    all_confirmed = False
+                    break
+                if _is_process_exited(proc_state, expected_start):
+                    break
                 if getattr(self, '_pool_dead', False):
-                    return
+                    return False
                 if time.monotonic() >= deadline:
                     logger.warning(
                         f"MpiPoolSession.shutdown: worker pid {pid} still "
                         f"alive after {timeout}s; not waiting further")
-                    return
+                    return False
                 time.sleep(0.05)
+        return all_confirmed
 
     def check_worker_error(self) -> Optional[BaseException]:
         """Detect a dead pool manager thread, e.g. after a failed spawn.
@@ -1182,8 +1277,90 @@ class MpiPoolSession(MpiSession):
         if wait_done is not None:
             wait_done.set()
 
+    def abandon(self):
+        self.release_exit_joins()
+        with self._get_submit_lock():
+            self._clear_worker_abort_handles_unlocked()
+        self.shutdown(wait=False)
+
+    def _prepare_abort(self) -> Optional[Callable[[], None]]:
+        monitor = getattr(self, "_worker_process_monitor", None)
+        identity_futures = tuple(getattr(self, "_worker_identity_futures", ()))
+        if monitor is None and not identity_futures:
+            return None
+        return lambda: self._abort_with_handles(monitor, identity_futures)
+
+    def _abort_with_handles(
+        self,
+        monitor: Optional["WorkerProcessMonitor"],
+        identity_futures: Tuple[Future, ...],
+    ) -> None:
+        try:
+            killed = 0
+            registered_keys = set()
+            if monitor is not None:
+                killed += monitor.terminate_workers()
+                registered_keys = monitor.signalable_process_keys()
+            missing_by_process = {}
+            for fut in identity_futures:
+                if not fut.done() or fut.cancelled():
+                    continue
+                try:
+                    identity = fut.result()
+                except Exception:  # noqa: BLE001 - best-effort abort cleanup
+                    continue
+                if identity is not None:
+                    key = (identity.hostname, identity.pid_namespace,
+                           identity.pid)
+                    if key not in registered_keys:
+                        missing_by_process[key] = identity
+            missing_identities = list(missing_by_process.values())
+            if missing_identities:
+                from .worker_process_monitor import WorkerProcessMonitor
+
+                fallback_monitor = WorkerProcessMonitor()
+                try:
+                    fallback_monitor.register(missing_identities)
+                    killed += fallback_monitor.terminate_workers()
+                finally:
+                    fallback_monitor.close()
+            if killed:
+                logger.warning(
+                    f"MpiPoolSession.abort: sent SIGKILL to {killed} live worker(s)"
+                )
+        except Exception as exc:  # noqa: BLE001 - never suppress MPI_Abort
+            logger.warning(
+                f"MpiPoolSession.abort: local worker termination failed "
+                f"(continuing to MPI_Abort): {exc!r}")
+        finally:
+            self.get_comm().Abort(1)
+
     def abort(self):
-        self.get_comm().Abort(1)
+        """Force-terminate stuck local workers and call parent MPI_Abort(1).
+
+        Invoked when the entire ``shutdown()`` call overruns the
+        ``shutdown_abort()`` grace period (default 60 s) and the watchdog
+        acquires ``_abort_lock`` while the completion future is still pending
+        and the session has not been abandoned. For default
+        ``wait_shutdown=False`` pools, ``shutdown()`` returns at disconnect; if
+        disconnect finishes and disarms the completion future (or
+        ``release_exit_joins()`` marks the session dead) before the watchdog
+        acquires ``_abort_lock``, ``abort()`` is skipped even if the grace
+        timer expired, and a worker stalling while exiting afterward is not
+        signaled. Once the watchdog acquires ``_abort_lock`` first, it attempts
+        local termination using its captured handles and calls ``MPI_Abort(1)``
+        even if disconnect completes concurrently. For ``wait_shutdown=True``
+        pools, the bounded 30 s post-disconnect exit poll runs inside
+        ``shutdown()``, so the grace timer covers disconnect plus that poll and
+        fires if their combined duration exceeds the grace period and the
+        watchdog wins ``_abort_lock``. Sends best-effort SIGKILL only to
+        positively verified local workers on the same host and PID namespace,
+        then unconditionally calls ``MPI_Abort(1)``.
+        """
+        self._abort_with_handles(
+            getattr(self, "_worker_process_monitor", None),
+            tuple(getattr(self, "_worker_identity_futures", ())),
+        )
 
     def _start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'
@@ -1311,10 +1488,11 @@ class MpiCommSession(MpiSession):
     def _get_shutdown_lock(self) -> threading.Lock:
         lock = getattr(self, '_shutdown_lock', None)
         if lock is None:
+            candidate = threading.Lock()
             with _SESSION_SYNC_INIT_LOCK:
                 lock = getattr(self, '_shutdown_lock', None)
                 if lock is None:
-                    lock = threading.Lock()
+                    lock = candidate
                     self._shutdown_lock = lock
         return lock
 

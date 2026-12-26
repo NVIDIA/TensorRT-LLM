@@ -2846,6 +2846,7 @@ class _TorchLLM(BaseLLM):
         self._executor = self._executor_cls.create(
             model_world_size=self.args.parallel_config.world_size,
             mpi_session=self.mpi_session,
+            owns_mpi_session=getattr(self, "_owns_mpi_session", False),
             reuse_mpi_comm=(self._supervised_attach_info is None
                             and external_mpi_comm_available(
                                 self.args.parallel_config.world_size)),

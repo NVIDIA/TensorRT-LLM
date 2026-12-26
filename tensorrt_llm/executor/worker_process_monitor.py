@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import select
+import signal
 import socket
 import threading
 from typing import Dict, List, NamedTuple, Optional
@@ -37,27 +38,48 @@ class WorkerProcessIdentity(NamedTuple):
     pid_namespace: Optional[int]
 
 
-def _read_process_state(pid: int) -> Optional[tuple[str, int]]:
-    """Read the Linux process state and start time from ``/proc``.
+def _read_process_state(pid: int) -> Optional[tuple[str, int, int]]:
+    """Read the Linux process state, start time, and thread count from ``/proc``.
 
     Returns:
-        A ``(state, start_time)`` tuple, or ``None`` when the process does not
-        exist or procfs is unavailable.
+        A ``(state, start_time, num_threads)`` tuple, or ``None`` when the
+        process does not exist or procfs is unavailable.
     """
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat_file:
+        with open(f"/proc/{pid}/stat", "rb") as stat_file:
             stat = stat_file.read()
     except (FileNotFoundError, ProcessLookupError):
         return None
 
     # The second field is parenthesized and may contain spaces or parentheses.
-    command_end = stat.rfind(")")
+    command_end = stat.rfind(b")")
     if command_end < 0:
         return None
     fields = stat[command_end + 2 :].split()
     if len(fields) <= 19:
         return None
-    return fields[0], int(fields[19])
+    return (
+        fields[0].decode("ascii", errors="replace"),
+        int(fields[19]),
+        int(fields[17]),
+    )
+
+
+def _is_process_exited(
+    process_state: Optional[tuple[object, ...]], expected_start_time: int
+) -> bool:
+    """Return True only when the whole process incarnation has exited.
+
+    A Linux thread-group leader can enter zombie state (``Z``) while another
+    thread in the process is still running (``num_threads > 1``); treat
+    ``Z``/``X``/``x`` as whole-process exit only when no other threads remain.
+    """
+    if process_state is None or process_state[1] != expected_start_time:
+        return True
+    if process_state[0] in ("Z", "X", "x"):
+        num_threads = process_state[2] if len(process_state) > 2 else 1
+        return int(num_threads) <= 1
+    return False
 
 
 def _read_pid_namespace(pid: int) -> Optional[int]:
@@ -96,6 +118,7 @@ class WorkerProcessMonitor:
 
     def __init__(self) -> None:
         self._pidfd_to_identity: Dict[int, WorkerProcessIdentity] = {}
+        self._signalable_pidfds: set[int] = set()
         self._procfs_identities: List[WorkerProcessIdentity] = []
         self._dead_identity: Optional[WorkerProcessIdentity] = None
         self._dead_identities: Dict[int, WorkerProcessIdentity] = {}
@@ -128,6 +151,7 @@ class WorkerProcessMonitor:
                     except OSError as error:
                         logger.debug("pidfd_open(%d) failed: %s", identity.pid, error)
                     else:
+                        verified_for_signal = False
                         if identity.start_time is not None:
                             try:
                                 process_state = _read_process_state(identity.pid)
@@ -138,15 +162,17 @@ class WorkerProcessMonitor:
                                     error,
                                 )
                             else:
-                                if (
-                                    process_state is None
-                                    or process_state[0] == "Z"
-                                    or process_state[1] != identity.start_time
-                                ):
+                                if _is_process_exited(process_state, identity.start_time):
                                     os.close(pidfd)
                                     self._record_dead_unlocked(identity)
                                     continue
+                                verified_for_signal = (
+                                    self._local_pid_namespace is not None
+                                    and identity.pid_namespace is not None
+                                )
                         self._pidfd_to_identity[pidfd] = identity
+                        if verified_for_signal:
+                            self._signalable_pidfds.add(pidfd)
                         self._poller.register(
                             pidfd, select.POLLIN | select.POLLERR | select.POLLHUP
                         )
@@ -185,15 +211,40 @@ class WorkerProcessMonitor:
                         "Failed to check process state for pid %d: %s", identity.pid, error
                     )
                     continue
-                if (
-                    process_state is None
-                    or process_state[0] == "Z"
-                    or process_state[1] != identity.start_time
-                ):
+                if _is_process_exited(process_state, identity.start_time):
                     self._record_dead_unlocked(identity)
                     if rank is None or identity.rank == rank:
                         return identity
             return None
+
+    def signalable_process_keys(self) -> set[tuple[str, Optional[int], int]]:
+        """Return process keys with positively verified signalable pidfds."""
+        with self._lock:
+            keys: set[tuple[str, Optional[int], int]] = set()
+            for pidfd in self._signalable_pidfds:
+                identity = self._pidfd_to_identity.get(pidfd)
+                if identity is not None:
+                    keys.add((identity.hostname, identity.pid_namespace, identity.pid))
+            return keys
+
+    def terminate_workers(self) -> int:
+        """Send SIGKILL through retained pidfd handles for verified local workers."""
+        send_via_pidfd = getattr(signal, "pidfd_send_signal", None)
+        if send_via_pidfd is None:
+            return 0
+        self_pid = os.getpid()
+        killed = 0
+        with self._lock:
+            for pidfd in list(self._signalable_pidfds):
+                identity = self._pidfd_to_identity.get(pidfd)
+                if identity is None or identity.pid == self_pid:
+                    continue
+                try:
+                    send_via_pidfd(pidfd, signal.SIGKILL)
+                    killed += 1
+                except OSError:
+                    pass
+        return killed
 
     def is_monitoring_rank(self, rank: int) -> bool:
         """Return True if ``rank`` is tracked as a dead or external process."""
@@ -228,6 +279,7 @@ class WorkerProcessMonitor:
             except OSError:
                 pass
         self._pidfd_to_identity.clear()
+        self._signalable_pidfds.clear()
         self._procfs_identities.clear()
         self._dead_identity = None
         self._dead_identities.clear()
