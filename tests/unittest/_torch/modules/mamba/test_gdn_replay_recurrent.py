@@ -1328,3 +1328,60 @@ def test_gdn_replay_batch_schedule(
             call.args[0].shape[0] // call.args[10].numel()
             for call in tcgen05_launches.call_args_list
         } == {2, 3, 8}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_varlen", [True, False])
+def test_fused_recurrent_large_batch_exceeds_griddim_z(use_varlen: bool):
+    """N * HV > 65535 (e.g. N=1024, HV=64) must not exceed CUDA gridDim.z limit."""
+    torch.manual_seed(0)
+    N, H, HV, K, V = 1024, 16, 64, 64, 64
+    scale = K**-0.5
+    if use_varlen:
+        q = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, N, HV, V, device="cuda", dtype=torch.bfloat16)
+        g = -0.1 * torch.rand(1, N, HV, device="cuda", dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn(1, N, HV, device="cuda", dtype=torch.float32))
+        cu_seqlens = torch.arange(0, N + 1, device="cuda", dtype=torch.long)
+    else:
+        q = torch.randn(N, 1, H, K, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(N, 1, H, K, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(N, 1, HV, V, device="cuda", dtype=torch.bfloat16)
+        g = -0.1 * torch.rand(N, 1, HV, device="cuda", dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn(N, 1, HV, device="cuda", dtype=torch.float32))
+        cu_seqlens = None
+
+    h0 = torch.randn(N, HV, V, K, device="cuda", dtype=torch.bfloat16) * 0.1
+    h0_ref_0 = h0[0].float().clone()
+    h0_ref_last = h0[-1].float().clone()
+    h0_indices = torch.arange(N, device="cuda", dtype=torch.int32)
+
+    out = fused_recurrent_gated_delta_rule_update(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state_source=h0,
+        initial_state_indices=h0_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    for seq_idx, init_s in ((0, h0_ref_0), (N - 1, h0_ref_last)):
+        if use_varlen:
+            q_s = q[0, seq_idx : seq_idx + 1]
+            k_s = k[0, seq_idx : seq_idx + 1]
+            v_s = v[0, seq_idx : seq_idx + 1]
+            g_s = g[0, seq_idx : seq_idx + 1]
+            b_s = beta[0, seq_idx : seq_idx + 1]
+            out_s = out[0, seq_idx]
+        else:
+            q_s, k_s, v_s = q[seq_idx], k[seq_idx], v[seq_idx]
+            g_s, b_s = g[seq_idx], beta[seq_idx]
+            out_s = out[seq_idx, 0]
+        ref_o, ref_states = _seq_ref_step(init_s, q_s, k_s, v_s, g_s, b_s, scale)
+        torch.testing.assert_close(out_s.float(), ref_o[0], atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(h0[seq_idx].float(), ref_states[-1], atol=1e-2, rtol=1e-2)
