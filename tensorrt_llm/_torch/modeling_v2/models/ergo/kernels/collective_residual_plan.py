@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load-time storage and launchers for ordered TP8 and TP16 residual joins."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from collections.abc import Mapping as ReadOnlyMapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -166,11 +166,14 @@ class CollectiveResidualPlan:
     storage: tuple
     device: torch.device
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
-    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool], Callable]
+    # Keyed by kind, two-shot, fold, quantized output and early shared read.
+    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool], Callable]
     whole_rows: _WholeRows | None = None
     max_tokens: int = MAX_JOIN_TOKENS
     # MoE joins up to this many tokens normalize and sum the expert routes themselves.
     fold_limit: int = _FOLD_LIMIT
+    # MoE joins of these token counts read the shared rows before the PDL wait.
+    early_rows: frozenset[int] = frozenset()
 
     @classmethod
     def build(
@@ -184,8 +187,11 @@ class CollectiveResidualPlan:
         whole_rows: bool = False,
         short_pdl: bool = False,
         fold_all: bool = False,
+        early_shared: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
+        """`early_shared` also compiles the TP8 MoE joins that send the shared partial first, for
+        the token counts `with_early_rows` names; whole-row joins always send it first."""
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
         rank = mapping.tp_rank
@@ -285,24 +291,28 @@ class CollectiveResidualPlan:
                         modes = ((False, False), (False, True))
                     else:
                         modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
+                    # Only TP8 two-shot MoE joins can send the shared partial first.
+                    early = early_shared and a.kind == KIND_MOE and a.two_shot and ranks == CTAS
                     for fold, quant in modes:
-                        kernel = ErgoCollectiveResidualKernel(
-                            a.kind,
-                            a.two_shot,
-                            fold,
-                            quant,
-                            float(eps),
-                            a.region,
-                            a.scatter,
-                            offset,
-                            local_experts,
-                            ranks,
-                            enable_pdl=enable_pdl,
-                            short_pdl=short_pdl,
-                        )
-                        launchers[a.kind, a.two_shot, fold, quant] = cute.compile(
-                            kernel, *signature
-                        )
+                        for first in (False, True) if early else (False,):
+                            kernel = ErgoCollectiveResidualKernel(
+                                a.kind,
+                                a.two_shot,
+                                fold,
+                                quant,
+                                float(eps),
+                                a.region,
+                                a.scatter,
+                                offset,
+                                local_experts,
+                                ranks,
+                                enable_pdl=enable_pdl,
+                                short_pdl=short_pdl,
+                                early_shared=first,
+                            )
+                            launchers[a.kind, a.two_shot, fold, quant, first] = cute.compile(
+                                kernel, *signature
+                            )
                 if row_arena is not None:
                     # The attention join, and the MoE join that normalizes and sums the expert routes.
                     row_launchers = tuple(
@@ -377,6 +387,7 @@ class CollectiveResidualPlan:
                     enable_pdl=enable_pdl,
                     short_pdl=short_pdl,
                     fold_all=fold_all,
+                    early_shared=early_shared,
                     comm=comm,
                 )
             raise RuntimeError(
@@ -394,6 +405,13 @@ class CollectiveResidualPlan:
             raise ValueError("Balanced verification routes to local replica slots")
         tokens = self.whole_rows.arena.max_tokens
         return replace(self, max_tokens=tokens, fold_limit=tokens)
+
+    def with_early_rows(self, rows: Iterable[int]) -> "CollectiveResidualPlan":
+        """This plan with the MoE joins of `rows` tokens reading the shared rows before the wait."""
+        rows = frozenset(rows)
+        if rows and not any(key[4] for key in self.launchers):
+            raise ValueError("The plan has no MoE joins that send the shared partial first")
+        return replace(self, early_rows=rows)
 
     def _route(self, kind: int, tokens: int) -> bool:
         if not 0 < tokens <= MAX_JOIN_TOKENS:
@@ -492,7 +510,8 @@ class CollectiveResidualPlan:
         else:
             two = self._route(kind, tokens)
             arena = self.addresses[kind, two]
-            fn = self.launchers[kind, two, fold is not None, quant]
+            early = two and kind == KIND_MOE and tokens in self.early_rows
+            fn = self.launchers[kind, two, fold is not None, quant, early]
         if tokens > arena.max_tokens:
             raise ValueError("join exceeds its selected multicast arena")
         out = torch.empty_like(res)

@@ -150,8 +150,10 @@ def check_experts(
     enable_pdl: bool,
     online: bool = False,
     short_rows: int = 0,
+    twin: CollectiveResidualPlan | None = None,
 ) -> None:
-    """Online replicas are checked against the owners' layer without replicas."""
+    """Online replicas are checked against the owners' layer without replicas. `twin`, a plan
+    over the same window with other join paths, must match `plan` bit for bit."""
     import flashinfer
 
     n = plan.local_experts
@@ -200,7 +202,10 @@ def check_experts(
         shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
         args = (plan, expert_plan, xq, ids, weights)
         kw = {}
-        if (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36):
+        # Joins that read the shared rows early get them from the main stream, as in the model.
+        if t not in plan.early_rows and (
+            (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36)
+        ):
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
@@ -210,6 +215,10 @@ def check_experts(
         ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
         out = ergo_collective_experts(*args, packed, *tail, **kw)
         assert not expert_plan.counters.any(), (cell.why, trial, plan.rank)
+        if twin is not None:
+            again = ergo_collective_experts(twin, *args[1:], packed, *tail, **kw)
+            for a, b in zip(out, again):
+                assert torch.equal(a, b), (cell.why, trial, plan.rank)
         if online:
             owners = replace(plan, local_offset=plan.rank * 32, local_experts=32)
             args = (owners, expert_plan, xq, experts, weights)
@@ -315,32 +324,34 @@ def check_rank(rank: int) -> None:
             check_pair_exchange(plan)
     if ranks == 8:
         # The TP8 generation target folds the expert routes into every short join, launches
-        # its short joins with PDL and claims expert units in short steps.
-        plan = CollectiveResidualPlan.build(
-            mapping,
-            EPS,
-            rank * local,
-            local,
-            enable_pdl=enable_pdl,
-            short_pdl=True,
-            fold_all=True,
-        )
+        # its short joins with PDL and claims expert units in short steps. With the joint
+        # projection at one to ten requests, its MoE joins send the shared partial early; they
+        # must match the plain joins bit for bit.
+        plain = dict(enable_pdl=enable_pdl, short_pdl=True, fold_all=True)
+        target = dict(plain, early_shared=True)
+        early = range(1, MAX_JOIN_TOKENS + 1)
+        window = (rank * local, local)
+        plan = CollectiveResidualPlan.build(mapping, EPS, *window, **target).with_early_rows(early)
+        twin = CollectiveResidualPlan.build(mapping, EPS, *window, **plain)
         check_projection(plan)
-        check_experts(plan, False, enable_pdl, short_rows=SHORT_ROWS)
+        check_experts(plan, False, enable_pdl, short_rows=SHORT_ROWS, twin=twin)
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Static replicas skip the joint projection below five requests: their nine-row blocks
+        # read the shared rows after the PDL wait, other token counts early.
+        window = (0, 2 * local)
+        plan = CollectiveResidualPlan.build(mapping, EPS, *window, **target)
+        plan = plan.with_early_rows(n for n in early if n % 9)
+        twin = CollectiveResidualPlan.build(mapping, EPS, *window, **plain)
+        check_experts(plan, True, enable_pdl, short_rows=SHORT_ROWS, twin=twin)
         torch.cuda.synchronize()
         dist.barrier()
         # The generation target's online replicas: 16 slots of the left neighbor's experts.
-        plan = CollectiveResidualPlan.build(
-            mapping,
-            EPS,
-            0,
-            local + len(ONLINE),
-            enable_pdl=enable_pdl,
-            whole_rows=True,
-            short_pdl=True,
-            fold_all=True,
-        )
-        check_experts(plan, True, enable_pdl, online=True, short_rows=SHORT_ROWS)
+        window = (0, local + len(ONLINE))
+        plan = CollectiveResidualPlan.build(mapping, EPS, *window, whole_rows=True, **target)
+        plan = plan.with_early_rows(early)
+        twin = CollectiveResidualPlan.build(mapping, EPS, *window, **plain)
+        check_experts(plan, True, enable_pdl, online=True, short_rows=SHORT_ROWS, twin=twin)
         if plan.whole_rows is not None:
             check_experts(plan.for_balanced_slots(), True, enable_pdl, online=True)
         torch.cuda.synchronize()

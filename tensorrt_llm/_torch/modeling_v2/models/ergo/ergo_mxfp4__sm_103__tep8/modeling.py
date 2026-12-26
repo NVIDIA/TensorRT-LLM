@@ -79,6 +79,7 @@ class DecodeTarget(PagedTarget):
     _online_replicas = True
     _fold_short_joins = True
     _pdl_short_joins = True
+    _early_shared_joins = True
     _pdl_qk_norm = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
@@ -101,6 +102,13 @@ class DecodeTarget(PagedTarget):
         super().prepare_communication()
         if self._collective is not None:
             self._prepare_projections(self.core, self._layers)
+            # Joins read shared rows before the PDL wait only where the main stream made them.
+            joint = () if self._shared_projection is None else self._shared_projection.route_rows
+            self._collective = self._collective.with_early_rows(
+                n
+                for n in range(1, self._collective.max_tokens + 1)
+                if n in joint or not self._overlap_shared(n, None, True, self._collective)
+            )
         elif self.core.dims.online_replicas:
             raise ValueError("Online expert replicas require the TEP8 collective joins")
 

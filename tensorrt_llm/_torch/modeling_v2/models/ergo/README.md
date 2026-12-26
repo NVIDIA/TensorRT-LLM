@@ -125,6 +125,8 @@ Workers using a c10d process group widen the input to FP32 before reduce-scatter
   for the prefill and verification paths.
 * Under attention TP a layer sums across ranks after the attention output projection
   and after the feed-forward. The routed and shared partial outputs travel together.
+  On the TP8 generation worker, batch sizes that the joint shared and router projection
+  serves send the shared partial ahead of the routed partial.
   Small decode steps can fuse the sums with the residual joins.
 * The LM head writes fp32 logits by default (`get_model_defaults`). In bf16 the logits of
   distinct tokens tie exactly.
