@@ -60,6 +60,7 @@ __all__ = [
     "KimiK3ForConditionalGeneration",
     "KimiLinearForCausalLM",
     "LagunaForCausalLM",
+    "LaraMiniForCausalLM",
     "LlamaForCausalLM",
     "LlavaNextModel",
     "MBartForConditionalGeneration",

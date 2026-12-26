@@ -75,6 +75,7 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "KimiK3ForConditionalGeneration",
         "KimiLinearForCausalLM",
         "LagunaForCausalLM",
+        "LaraMiniForCausalLM",
         "LiLiCorrDraftModel",
         "Llama4ForConditionalGeneration",
         "LlamaForCausalLM",
