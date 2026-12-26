@@ -354,16 +354,22 @@ def test_cache_hit_skips_slurm_and_the_submit_lock(tmp_path: Path, submit_only: 
         assert "STAGE END (cache hit)" in run.stdout
 
 
-def test_submit_only_skips_a_fat_sqsh_directory_it_cannot_create(tmp_path: Path) -> None:
+@pytest.mark.parametrize("submit_only", [True, False])
+def test_mkdir_failure_skips_slurm(tmp_path: Path, submit_only: bool) -> None:
     stage = _Stage(tmp_path)
     blocker = tmp_path / "not-a-directory"
     blocker.touch()
 
-    run = stage.run(submit_only=True, fat_sqsh_path=blocker / "fat_sqsh" / f"{FAT_NAME}.sqsh")
+    run = stage.run(
+        submit_only=submit_only, fat_sqsh_path=blocker / "fat_sqsh" / f"{FAT_NAME}.sqsh"
+    )
 
-    _assert_submit_only(run, "skipped")
-    assert run.called("sbatch") == []
+    assert not run.calls
     assert not stage.netrc.exists()
+    if submit_only:
+        _assert_submit_only(run, "skipped")
+    else:
+        assert "STAGE END (mkdir failed)" in run.stdout
 
 
 @pytest.mark.parametrize(
@@ -585,6 +591,19 @@ def test_image_published_during_queue_lookup(tmp_path: Path, lookup_rc: int) -> 
     assert "STAGE END (cache hit)" in run.stdout
     assert not run.called("sbatch") and not run.called("sacct")
     assert stage.netrc.exists() == (lookup_rc != 0)
+
+
+def test_publication_during_lookup_cancels_only_own_pending_builder(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, jobs=[("200", "PENDING", "other"), ("201", "PENDING", "own")])
+    lookup = (stage.bin_dir / "squeue").read_text()
+    stage._executable("squeue", 'touch "$FAT_SQSH_PATH"\n' + lookup)
+
+    run = stage.run(submit_only=False)
+
+    assert not run.called("sbatch") and not run.called("sacct")
+    assert run.called("scancel") == [["--ctld", "--state=PENDING", "201"]]
+    assert not stage.netrc.exists()
+    assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
 
 
 def test_failed_lookup_after_early_submission_keeps_the_netrc(tmp_path: Path) -> None:

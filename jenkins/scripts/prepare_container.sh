@@ -103,9 +103,7 @@ fatBuilderLogPath() {
 }
 
 if ! mkdir -p "$(dirname "$fatSqshPath")" 2>&1; then
-    if lookupFatBuilders && [ -z "$OWN_BUILDER_ID" ]; then
-        removeUnusedNetrc
-    fi
+    trap removeUnusedNetrc EXIT
     echo "Warning: mkdir -p $(dirname "$fatSqshPath") failed; fat sqsh will not be built on this run."
     if [ "$SUBMIT_ONLY" = "1" ]; then
         finishSubmitOnly skipped
@@ -142,11 +140,8 @@ elif [ -z "$OWN_BUILDER_ID" ]; then
     fi
 fi
 
-# Recheck after the lookup because a builder can publish and leave the queue.
-if [ -f "$fatSqshPath" ]; then
-    finishCached
-fi
-
+# The wait loop checks for publication before polling and still cleans up
+# this stage's pending builder if a peer published during the lookup.
 if [ -n "$EXISTING" ]; then
     exec 9>&-
     echo "Fat sqsh builder already running as job $EXISTING, will wait for it"
@@ -161,6 +156,9 @@ if [ -n "$EXISTING" ]; then
     fi
     BUILDER_ID="$EXISTING"
     actualFatBuildLogPath=$(fatBuilderLogPath "$BUILDER_ID")
+elif [ -f "$fatSqshPath" ]; then
+    # A builder can publish and leave the queue during the lookup.
+    finishCached
 else
     if [ "$maySubmit" = false ]; then
         if [ "$SUBMIT_ONLY" = "1" ]; then
