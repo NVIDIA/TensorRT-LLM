@@ -248,6 +248,7 @@ class _BlockScan:
         next header can still be arriving. The next call continues at it.
         """
         i = self.pos
+        no_gt_from = len(body)
         if self._held_tag_from is not None:
             if body.find(">", self._held_tag_from) < 0 and not final:
                 self._held_tag_from = len(body)
@@ -318,13 +319,14 @@ class _BlockScan:
                 i = m.end()
                 continue
             if m.group("name") is not None:
-                gt = body.find(">", m.end())
+                gt = -1 if m.end() >= no_gt_from else body.find(">", m.end(), no_gt_from)
                 if gt < 0:
                     if not final:
                         i = m.start()
                         self._held_tag_from = len(body)
                         break
-                    # The tag never ends, so it opens no invoke.
+                    # The tag never ends, so it opens no invoke; no '>' exists at or after m.end().
+                    no_gt_from = m.end()
                     i = m.end()
                     continue
                 if current is not None:
@@ -480,9 +482,8 @@ class MuseSparkToolParser(BaseToolParser):
     _HEADER_TAIL_RE = re.compile(r"(?:<\|start\|>assistant\s+|(?<!\s)\s+)to=" + _NAME + r"\s*$")
     # A parameter name is a JSON-schema property key, which may hold any
     # character: a quoted name runs to its closing quote.
-    _PARAM_RE = re.compile(
-        r"<atem:parameter\s+name=(?:\"([^\"]*)\"|'([^']*)'|(" + _NAME + r"))[^>]*>"
-        r"(.*?)</atem:parameter>",
+    _PARAM_HEAD_RE = re.compile(
+        r"<atem:parameter\s+name=(?:\"([^\"]*)\"|'([^']*)'|((?>" + _NAME + r")))",
         re.DOTALL,
     )
     _NON_TOOL_RECIPIENTS = frozenset({"self", "user", "commentary"})
@@ -541,13 +542,33 @@ class MuseSparkToolParser(BaseToolParser):
         self, invoke_content: str, func_name: str, tools: List[Tool]
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {}
-        for m in self._PARAM_RE.finditer(invoke_content):
+        last_close = invoke_content.rfind(_PARAM_END)
+        if last_close == -1:
+            return params
+        last_gt = invoke_content.rfind(">", 0, last_close)
+        if last_gt == -1:
+            return params
+        close_len = len(_PARAM_END)
+        pos = 0
+        while pos < last_gt:
+            m = self._PARAM_HEAD_RE.search(invoke_content, pos, last_gt)
+            if m is None:
+                break
+            gt = invoke_content.find(">", m.end())
+            if gt == -1:
+                break
+            close_idx = invoke_content.find(_PARAM_END, gt + 1)
+            if close_idx == -1:
+                break
             name = next(group for group in m.group(1, 2, 3) if group is not None)
-            if name in params:
+            if name not in params:
                 # The first value wins: streamed arguments only ever extend, so a
                 # repeated name cannot replace a value a client already has.
-                continue
-            params[name] = _parse_param_value(m.group(4), _declared_schema(name, func_name, tools))
+                raw_value = invoke_content[gt + 1 : close_idx]
+                params[name] = _parse_param_value(
+                    raw_value, _declared_schema(name, func_name, tools)
+                )
+            pos = close_idx + close_len
         return params
 
     def _parse_invoke_content(
