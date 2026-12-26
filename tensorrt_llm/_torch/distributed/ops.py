@@ -1604,13 +1604,13 @@ class AllReduce(nn.Module):
     def uses_nccl_symmetric_memory_window(self) -> bool:
         """Return True if this allreduce can use an NCCL window output buffer.
 
-        Requires TLLM_NCCL_SYMMETRIC_ZERO_COPY=1 AND NCCL_SYMMETRIC/NCCL/AUTO
-        strategy AND tp_size > 1 AND MPI not disabled.
+        Requires TLLM_NCCL_SYMMETRIC_ZERO_COPY=1, NCCL_SYMMETRIC/NCCL/AUTO
+        strategy, tp_size > 1, MPI enabled, and NCCL symmetric not excluded.
         """
         return (_NCCL_SYMMETRIC_ZERO_COPY and self.strategy
                 in (AllReduceStrategy.NCCL_SYMMETRIC, AllReduceStrategy.NCCL,
                     AllReduceStrategy.AUTO) and self.mapping.tp_size > 1
-                and not self._disable_mpi)
+                and not self._disable_mpi and not self._exclude_nccl_symmetric)
 
     @property
     def output_buffer_kind(self) -> int:
