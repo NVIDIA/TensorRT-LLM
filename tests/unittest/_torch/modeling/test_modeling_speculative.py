@@ -24,6 +24,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 import tensorrt_llm._torch.models.modeling_speculative as speculative_modeling
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch import model_config as model_config_module
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
@@ -34,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     MTPForCausalLM,
     SpecDecOneEngineForCausalLM,
     _build_mtp_one_model_draft,
+    _check_d2t_matches_t2d,
     _copy_model_config_with_moe_selection,
     _draft_moe_selection,
     _get_mtp_moe_quant_config,
@@ -54,6 +56,8 @@ from tensorrt_llm.llmapi.llm_args import (
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
+
+_BASE_CLS = "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM"
 
 
 @pytest.mark.cpu_only
@@ -349,10 +353,257 @@ def test_apply_eagle3_fc_with_fc_norm(num_capture_layers):
 
 
 # ---------------------------------------------------------------------------
-# SpecDecOneEngineForCausalLM: optional hidden_size / vocab_size
+# Eagle3 d2t / t2d consistency at load time
 # ---------------------------------------------------------------------------
 
-_BASE_CLS = "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM"
+# Offsets reach past 256, beyond BF16's exact integer range, as in real drafts.
+_TARGET_VOCAB_SIZE = 1024
+_DRAFT_VOCAB_SIZE = 32
+_SPECULATIVE_LOGGER_WARNING = "tensorrt_llm._torch.models.modeling_speculative.logger.warning"
+
+
+def _make_vocab_maps() -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact maps selecting 32 target ids spread over the target vocab."""
+    target_ids = torch.arange(5, _TARGET_VOCAB_SIZE, 32)
+    t2d = torch.zeros(_TARGET_VOCAB_SIZE, dtype=torch.bool)
+    t2d[target_ids] = True
+    d2t = target_ids - torch.arange(_DRAFT_VOCAB_SIZE)
+    return t2d, d2t
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.float32])
+def test_check_d2t_accepts_matching_maps(dtype: torch.dtype) -> None:
+    t2d, d2t = _make_vocab_maps()
+    assert d2t.max() > 256
+    _check_d2t_matches_t2d(t2d, d2t.to(dtype))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.int64, torch.bfloat16])
+def test_check_d2t_accepts_zero_one_mask_t2d(dtype: torch.dtype) -> None:
+    """A t2d holding only 0 and 1 is a mask, whatever its dtype."""
+    t2d, d2t = _make_vocab_maps()
+    _check_d2t_matches_t2d(t2d.to(dtype), d2t)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_accepts_permuted_maps() -> None:
+    """Draft ids need not follow target id order, e.g. a frequency-ordered draft vocab."""
+    t2d, _ = _make_vocab_maps()
+    target_ids = t2d.nonzero().squeeze(-1)[
+        torch.randperm(_DRAFT_VOCAB_SIZE, generator=torch.Generator().manual_seed(0))
+    ]
+    d2t = target_ids - torch.arange(_DRAFT_VOCAB_SIZE)
+    assert not torch.equal(target_ids, target_ids.sort().values)
+    _check_d2t_matches_t2d(t2d, d2t)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_skips_non_mask_t2d() -> None:
+    """A t2d holding draft ids instead of a 0/1 mask is not interpreted."""
+    _, d2t = _make_vocab_maps()
+    draft_ids = torch.arange(_DRAFT_VOCAB_SIZE)
+    t2d = torch.zeros(_TARGET_VOCAB_SIZE, dtype=torch.int64)
+    t2d[draft_ids + d2t] = draft_ids
+    swapped = d2t.clone()
+    swapped[[1, 2]] = d2t[[2, 1]] + torch.tensor([1, -1])  # Ids 1 and 2 swap targets.
+
+    for offsets in (d2t, swapped):
+        with patch(_SPECULATIVE_LOGGER_WARNING) as warning:
+            _check_d2t_matches_t2d(t2d, offsets)
+        warning.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_skips_non_1d_maps() -> None:
+    t2d, d2t = _make_vocab_maps()
+
+    for maps in (
+        (t2d.unsqueeze(0), d2t),
+        (t2d, d2t.unsqueeze(-1)),
+        (t2d[5], d2t),
+        (t2d, d2t[0]),
+    ):
+        with patch(_SPECULATIVE_LOGGER_WARNING) as warning:
+            _check_d2t_matches_t2d(*maps)
+        warning.assert_called_once()
+
+
+class _LazySlice:
+    """Stands in for a safetensors slice, which only [:] turns into a tensor."""
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._tensor = tensor
+
+    def __getitem__(self, index):
+        return self._tensor[index]
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_materializes_lazy_slices() -> None:
+    t2d, d2t = _make_vocab_maps()
+    _check_d2t_matches_t2d(_LazySlice(t2d), _LazySlice(d2t))
+
+    with pytest.raises(ModelLoadError, match=f"15 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(_LazySlice(t2d), _LazySlice(d2t.to(torch.bfloat16)))
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_reads_zero_one_integer_t2d_as_mask() -> None:
+    """A 0/1 integer t2d is always read as a mask, also where an inverse map would match."""
+    # Targets 1 and 3 hold draft ids 0 and 1 as an inverse map, but the mask marks only 3.
+    with pytest.raises(ModelLoadError, match="1 of 2 draft ids"):
+        _check_d2t_matches_t2d(torch.tensor([0, 0, 0, 1]), torch.tensor([1, 2]))
+    # One draft id mapping to target 2, which an all-zero t2d does not mark.
+    with pytest.raises(ModelLoadError, match="1 of 1 draft ids"):
+        _check_d2t_matches_t2d(torch.zeros(4, dtype=torch.int64), torch.tensor([2]))
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_bf16_rounded_d2t() -> None:
+    t2d, d2t = _make_vocab_maps()
+
+    with pytest.raises(ModelLoadError, match=f"15 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, d2t.to(torch.bfloat16).to(torch.int64))
+    # The same map stored in BF16 is checked on the offsets it rounds to.
+    with pytest.raises(ModelLoadError, match=f"15 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, d2t.to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_error_is_model_load_error_with_hint() -> None:
+    t2d, d2t = _make_vocab_maps()
+
+    with pytest.raises(ModelLoadError, match=r"\(d2t is stored as torch.int64\)") as error:
+        _check_d2t_matches_t2d(t2d, d2t.to(torch.bfloat16).to(torch.int64))
+    assert error.value.category == "model_load"
+    assert "BF16" in error.value.hint
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_absolute_ids() -> None:
+    """A d2t holding absolute target ids instead of offsets is rejected."""
+    t2d = torch.zeros(_TARGET_VOCAB_SIZE, dtype=torch.bool)
+    t2d[:_DRAFT_VOCAB_SIZE] = True
+    absolute_ids = torch.arange(_DRAFT_VOCAB_SIZE)
+
+    # Draft id i maps to 2 * i, which t2d marks only for i < 16.
+    with pytest.raises(ModelLoadError, match=f"16 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, absolute_ids)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_duplicate_target_ids() -> None:
+    t2d, d2t = _make_vocab_maps()
+    duplicated = d2t.clone()
+    duplicated[1] = d2t[0] - 1  # Draft id 1 maps to draft id 0's target id.
+
+    with pytest.raises(ModelLoadError, match=f"1 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, duplicated)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_out_of_range_target_id() -> None:
+    t2d, d2t = _make_vocab_maps()
+    past_end = d2t.clone()
+    past_end[-1] = _TARGET_VOCAB_SIZE - (_DRAFT_VOCAB_SIZE - 1)  # One past the last target id.
+
+    with pytest.raises(ModelLoadError, match=f"1 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, past_end)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_negative_target_id() -> None:
+    t2d, d2t = _make_vocab_maps()
+    wrapped = d2t.clone()
+    # Maps to -27, which would index the same marked id as the correct target 997.
+    wrapped[-1] -= _TARGET_VOCAB_SIZE
+
+    with pytest.raises(ModelLoadError, match=f"1 of {_DRAFT_VOCAB_SIZE} draft ids"):
+        _check_d2t_matches_t2d(t2d, wrapped)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_size_mismatch() -> None:
+    t2d, d2t = _make_vocab_maps()
+
+    with pytest.raises(ModelLoadError, match="t2d marks 32 target ids but d2t has 31"):
+        _check_d2t_matches_t2d(t2d, d2t[:-1])
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_skips_absent_maps() -> None:
+    t2d, d2t = _make_vocab_maps()
+    _check_d2t_matches_t2d(None, d2t)
+    _check_d2t_matches_t2d(t2d, None)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_all_zero_t2d() -> None:
+    _, d2t = _make_vocab_maps()
+    zeros = torch.zeros(_TARGET_VOCAB_SIZE, dtype=torch.bool)
+
+    with pytest.raises(
+        ModelLoadError, match=f"{_DRAFT_VOCAB_SIZE} of {_DRAFT_VOCAB_SIZE} draft ids"
+    ):
+        _check_d2t_matches_t2d(zeros, d2t)
+
+
+@pytest.mark.cpu_only
+def test_check_d2t_rejects_empty_t2d() -> None:
+    _, d2t = _make_vocab_maps()
+    empty = torch.zeros(0, dtype=torch.int64)
+
+    with pytest.raises(
+        ModelLoadError, match=f"{_DRAFT_VOCAB_SIZE} of {_DRAFT_VOCAB_SIZE} draft ids"
+    ):
+        _check_d2t_matches_t2d(empty, d2t)
+
+
+def _make_eagle3_draft(**model_attrs) -> Eagle3ForCausalLM:
+    """An Eagle3ForCausalLM with only the attributes load_weights reads."""
+    draft = Eagle3ForCausalLM.__new__(Eagle3ForCausalLM)
+    vars(draft).update(
+        model=SimpleNamespace(num_layers=1, **model_attrs),
+        _use_mla=False,
+        load_lm_head_from_target=True,
+    )
+    return draft
+
+
+@pytest.mark.cpu_only
+def test_eagle3_load_weights_rejects_mismatched_d2t() -> None:
+    """The check runs before any weight is loaded into the model."""
+    t2d, d2t = _make_vocab_maps()
+    weights = {"t2d": t2d, "d2t": d2t.to(torch.bfloat16).to(torch.int64)}
+    draft = _make_eagle3_draft(d2t=torch.empty(_DRAFT_VOCAB_SIZE))
+
+    with patch(f"{_BASE_CLS}.load_weights") as base_load_weights:
+        with pytest.raises(ModelLoadError, match="d2t does not match t2d"):
+            Eagle3ForCausalLM.load_weights(draft, weights, MagicMock())
+    base_load_weights.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_eagle3_load_weights_skips_d2t_check_for_full_vocab_draft() -> None:
+    """A full-vocab draft has no d2t parameter.
+
+    So the check does not run and stale maps reach the base loader unchecked.
+    """
+    t2d, d2t = _make_vocab_maps()
+    weights = {"t2d": t2d, "d2t": d2t.to(torch.bfloat16).to(torch.int64)}
+    draft = _make_eagle3_draft()
+
+    with patch(f"{_BASE_CLS}.load_weights") as base_load_weights:
+        Eagle3ForCausalLM.load_weights(draft, weights, MagicMock())
+
+    assert base_load_weights.call_args.kwargs["weights"]["model.d2t"] is weights["d2t"]
+
+
+# ---------------------------------------------------------------------------
+# SpecDecOneEngineForCausalLM: optional hidden_size / vocab_size
+# ---------------------------------------------------------------------------
 
 
 def _init_specdec_with_mocked_base(model_config, **kwargs):

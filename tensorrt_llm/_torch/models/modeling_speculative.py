@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import LlamaConfig, PretrainedConfig
 
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (MoeLoadBalancerConfigType,
                                           auto_moe_backend_for_load_balancer)
@@ -62,6 +63,65 @@ def _ensure_draft_vocab_size(config: PretrainedConfig) -> None:
         "Set 'draft_vocab_size' explicitly if the draft head uses a different vocabulary."
     )
     config.draft_vocab_size = config.vocab_size
+
+
+_D2T_MISMATCH_HINT = (
+    "The draft checkpoint's d2t and t2d disagree, so one of them is corrupt. "
+    "A common cause is a conversion that casts d2t through BF16, which keeps "
+    "integers exact only up to 256. Restore both maps from the original draft "
+    "checkpoint, with d2t stored as an integer tensor.")
+
+
+def _check_d2t_matches_t2d(t2d: Optional[torch.Tensor],
+                           d2t: Optional[torch.Tensor]) -> None:
+    """Raise if ``arange + d2t`` does not map onto the target ids that ``t2d`` marks.
+
+    ``t2d`` is the mask of target ids in the draft vocab: a bool tensor, or
+    any dtype holding only 0 and 1. Each draft id ``i`` must map to a distinct
+    marked target id ``i + d2t[i]``, and ``t2d`` must mark no other id; the
+    order of the draft ids is free.
+
+    Nothing is checked when either map is absent. Maps that are not 1-D, and
+    a ``t2d`` holding other values, are not interpreted: a warning is logged
+    and nothing is checked.
+
+    Args:
+        t2d: The checkpoint's target-to-draft mask, or None if absent.
+        d2t: The checkpoint's draft-to-target offsets, or None if absent.
+
+    Raises:
+        ModelLoadError: If ``d2t`` does not match the ``t2d`` mask.
+    """
+    if t2d is None or d2t is None:
+        return
+    # Maps may be lazy safetensors slices; [:] materializes them. Tensors are
+    # used as they are, since [:] fails on a 0-d tensor.
+    t2d, d2t = (x if isinstance(x, torch.Tensor) else x[:] for x in (t2d, d2t))
+    if t2d.dim() != 1 or d2t.dim() != 1 or not (t2d.dtype == torch.bool or bool(
+        ((t2d == 0) | (t2d == 1)).all())):
+        logger.warning(
+            "Skipping the Eagle3 d2t check: it needs a 1-D d2t and a 1-D bool "
+            f"or 0/1 t2d mask, got d2t {tuple(d2t.shape)} and t2d "
+            f"{t2d.dtype} {tuple(t2d.shape)}.")
+        return
+    t2d = t2d.bool()
+    # Use the integer offsets the int32 d2t parameter will hold, also for
+    # maps stored in floating point.
+    mapped = torch.arange(len(d2t), device=d2t.device) + d2t.long()
+    mapped = mapped[(mapped >= 0) & (mapped < len(t2d))]
+    num_wrong = len(d2t) - mapped[t2d[mapped]].unique().numel()
+    num_marked = int(t2d.count_nonzero())
+    if num_wrong:
+        problem = (f"{num_wrong} of {len(d2t)} draft ids map to an unmarked, "
+                   "out-of-range or duplicate target id")
+    elif num_marked != len(d2t):
+        problem = (f"t2d marks {num_marked} target ids but d2t has "
+                   f"{len(d2t)} entries")
+    else:
+        return
+    raise ModelLoadError(
+        f"d2t does not match t2d: {problem} (d2t is stored as {d2t.dtype}).",
+        hint=_D2T_MISMATCH_HINT)
 
 
 def _set_draft_kv_cache_quant_algo(draft_config: ModelConfig,
@@ -1098,6 +1158,9 @@ class Eagle3ForCausalLM(DecoderModelForCausalLM[Eagle3DraftModel,
         )
 
     def load_weights(self, weights: Dict, weight_mapper: BaseWeightMapper):
+        """Check the draft's vocab maps, then load the draft weights."""
+        if hasattr(self.model, "d2t"):
+            _check_d2t_matches_t2d(weights.get("t2d"), weights.get("d2t"))
         # Remap weight names: some Eagle3 checkpoints use "layers.X.*" naming convention
         # while the model expects "midlayer.*" naming. Handle both formats.
         import re
