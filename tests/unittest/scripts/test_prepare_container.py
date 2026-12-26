@@ -175,6 +175,7 @@ class _Stage:
         *,
         jobs=(),
         sbatch_rc=0,
+        lose_reply=False,
         sacct=None,
         publish=False,
         flow="sbatch",
@@ -200,7 +201,7 @@ class _Stage:
             json.dumps(
                 {
                     "jobs": [self._job(*job) for job in jobs],
-                    "sbatch": {"rc": sbatch_rc, "id": "555"},
+                    "sbatch": {"rc": sbatch_rc, "id": "555", "lose_reply": lose_reply},
                     "sacct": sacct or {},
                     "publish": publish,
                     "cancel": cancel,
@@ -421,11 +422,12 @@ def test_no_builder_is_submitted_without_its_netrc(tmp_path: Path, submit_only: 
 def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
     tmp_path: Path, lose_reply: bool
 ) -> None:
-    stage = _Stage(tmp_path, sacct={"555": ["PENDING", "RUNNING", "COMPLETED"]}, publish=True)
-    if lose_reply:
-        data = json.loads(stage.state.read_text())
-        data["sbatch"]["lose_reply"] = True
-        stage.state.write_text(json.dumps(data))
+    stage = _Stage(
+        tmp_path,
+        lose_reply=lose_reply,
+        sacct={"555": ["PENDING", "RUNNING", "COMPLETED"]},
+        publish=True,
+    )
 
     early = stage.run(submit_only=True)
     _assert_submit_only(
@@ -444,6 +446,38 @@ def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
     assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
     assert "=== [Prepare Container] STAGE END:" in run.stdout
     assert run.called("scancel") == []
+
+
+@pytest.mark.parametrize("flow", ["agent", "sbatch"])
+def test_normal_submit_recovers_its_builder_after_lost_reply(tmp_path: Path, flow: str) -> None:
+    stage = _Stage(
+        tmp_path, flow=flow, lose_reply=True, sacct={"555": ["RUNNING", "COMPLETED"]}, publish=True
+    )
+
+    run = stage.run(submit_only=False)
+
+    assert len(run.called("sbatch")) == 1
+    assert [call[1] for call in run.called("sacct")] == ["555", "555"]
+    assert not run.called("scancel")
+    assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
+
+
+@pytest.mark.parametrize("command", ["/peer/fat_build_sbatch.sh", "(null)"])
+def test_rejected_submit_does_not_claim_an_unconfirmed_builder(
+    tmp_path: Path, command: str
+) -> None:
+    stage = _Stage(tmp_path, sbatch_rc=1, sacct={"201": ["COMPLETED"]})
+    # The queue is empty until the sbatch stub records the rejected attempt.
+    stage._executable(
+        "squeue", f'if [ -s "$SLURM_STUB_LOG" ]; then echo "201 RUNNING {command}"; fi\n'
+    )
+
+    run = stage.run(submit_only=False)
+
+    assert len(run.called("sbatch")) == 1
+    assert not run.called("sacct") and not run.called("scancel")
+    assert "GPU job will fall back" in run.stdout
+    assert stage.netrc.exists() == (command == "(null)")
 
 
 @pytest.mark.parametrize(
