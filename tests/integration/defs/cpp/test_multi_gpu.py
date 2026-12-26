@@ -17,6 +17,7 @@ import os as _os
 import pathlib as _pl
 import platform
 from enum import Enum, auto
+from typing import Optional
 
 import defs.cpp.cpp_common as _cpp
 import pytest
@@ -142,7 +143,10 @@ def run_kv_cache_manager_v2_numa_tests(build_dir, timeout=600):
     _cpp.run_command(numa_test, cwd=tests_dir, env=mgpu_env, timeout=timeout)
 
 
-def run_nccl_utils_tests(build_dir: _pl.Path, nprocs=2, timeout=300):
+def run_nccl_utils_tests(build_dir: _pl.Path,
+                         nprocs: int = 2,
+                         timeout: int = 300,
+                         gtest_filter: Optional[str] = None) -> None:
     tests_dir = build_dir / "tests" / "unit_tests" / "multi_gpu"
     mgpu_env = get_multi_gpu_env()
 
@@ -153,6 +157,8 @@ def run_nccl_utils_tests(build_dir: _pl.Path, nprocs=2, timeout=300):
         "--allow-run-as-root",
         "ncclUtilsTest",
     ]
+    if gtest_filter:
+        nccl_utils_test.append(f"--gtest_filter={gtest_filter}")
 
     _cpp.run_command(nccl_utils_test,
                      cwd=tests_dir,
@@ -244,3 +250,20 @@ def test_nccl_utils(build_google_tests, nprocs, build_dir):
 
     if platform.system() != "Windows":
         run_nccl_utils_tests(build_dir=build_dir, nprocs=nprocs, timeout=300)
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
+                         indirect=True)
+@pytest.mark.parametrize("nprocs", [4], ids=["4proc"])
+def test_nccl_utils_subgroup(build_google_tests, nprocs: int,
+                             build_dir: _pl.Path) -> None:
+
+    if platform.system() != "Windows":
+        run_nccl_utils_tests(
+            build_dir=build_dir,
+            nprocs=nprocs,
+            timeout=300,
+            gtest_filter=
+            "*SubgroupWindowCapabilityUsesCommunicatorMembersOnly*:*RegistrationCapabilityProbesDoNotBlockOnAllocatorMutex*",
+        )

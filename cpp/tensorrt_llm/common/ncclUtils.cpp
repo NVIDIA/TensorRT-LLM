@@ -21,11 +21,15 @@
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/nvmlWrapper.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "tensorrt_llm/runtime/utils/pgUtils.h"
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -69,48 +73,29 @@ TRTLLM_NAMESPACE_BEGIN
 namespace common::nccl_util
 {
 
-void NcclCommResourceManager::registerHostCommunicator(ncclComm_t comm, HostCommunicator hostComm, int size, int rank)
+void NcclCommResourceManager::registerHostCommunicator(ncclComm_t comm, HostCommunicator hostComm, bool windowSupported)
 {
-    TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
-    int ncclSize = 0;
-    int ncclRank = 0;
-    TLLM_NCCL_CHECK(ncclCommCount(comm, &ncclSize));
-    TLLM_NCCL_CHECK(ncclCommUserRank(comm, &ncclRank));
-    TLLM_CHECK_WITH_INFO(size == ncclSize && rank == ncclRank,
-        "Host consensus communicator must match the NCCL communicator's size and rank order");
     std::lock_guard<std::mutex> lock(mMutex);
-    mHostCommunicators.insert_or_assign(comm, std::move(hostComm));
+    mHostCommunicators.insert_or_assign(comm, HostCommRecord{std::move(hostComm), windowSupported});
 }
 
-void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks)
+NcclCommResourceManager::CommCountFunc NcclCommResourceManager::getCommCountFunc() const
 {
-    TLLM_CHECK_WITH_INFO(hostComm != MPI_COMM_NULL, "Host MPI communicator cannot be null");
-    int rank = 0;
-    MPICHECK(MPI_Comm_rank(hostComm, &rank));
-    auto const it = std::find(ranks.begin(), ranks.end(), rank);
-    TLLM_CHECK_WITH_INFO(it != ranks.end(), "Current rank is not in the host subgroup");
-    NcclCommResourceManager::getInstance().registerHostCommunicator(
-        comm, NcclCommResourceManager::MpiHostGroup{hostComm, ranks}, ranks.size(), std::distance(ranks.begin(), it));
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mCommCountFunc;
 }
 
-void registerHostCommunicator(
-    ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm, std::vector<int> ranks)
+NcclCommResourceManager::CommCuDeviceFunc NcclCommResourceManager::getCommCuDeviceFunc() const
 {
-    TLLM_CHECK_WITH_INFO(hostComm != nullptr, "Host process group cannot be null");
-    TLLM_CHECK_WITH_INFO(
-        hostComm->getBackend(c10::DeviceType::CPU) != nullptr, "Host consensus requires a CPU process-group backend");
-    if (ranks.empty())
-    {
-        ranks.resize(hostComm->getSize());
-        std::iota(ranks.begin(), ranks.end(), 0);
-    }
-    auto const it = std::find(ranks.begin(), ranks.end(), hostComm->getRank());
-    TLLM_CHECK_WITH_INFO(it != ranks.end(), "Current rank is not in the host subgroup");
-    int const rank = std::distance(ranks.begin(), it);
-    int const size = ranks.size();
-    NcclCommResourceManager::getInstance().registerHostCommunicator(comm,
-        NcclCommResourceManager::PgHostGroup{c10::weak_intrusive_ptr<c10d::ProcessGroup>(hostComm), std::move(ranks)},
-        size, rank);
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mCommCuDeviceFunc;
+}
+
+bool NcclCommResourceManager::isCommWindowSupported(ncclComm_t comm) const
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto const it = mHostCommunicators.find(comm);
+    return it == mHostCommunicators.end() || it->second.windowSupported;
 }
 
 NcclCommResourceManager::HostCommunicator NcclCommResourceManager::lookupHostCommunicator(ncclComm_t comm) const
@@ -118,24 +103,24 @@ NcclCommResourceManager::HostCommunicator NcclCommResourceManager::lookupHostCom
     std::lock_guard<std::mutex> lock(mMutex);
     auto const it = mHostCommunicators.find(comm);
     TLLM_CHECK_WITH_INFO(it != mHostCommunicators.end(), "Matching host consensus communicator is missing");
-    return it->second;
+    return it->second.hostComm;
 }
 
 namespace
 {
 
-bool mpiAllTrue(MPI_Comm comm, std::vector<int> const& ranks, bool localOk)
+bool mpiAllTrue(
+    MPI_Comm comm, std::vector<int> const& ranks, bool localOk, mpi::MpiTag tag = mpi::MpiTag::kNcclWindowAllocation)
 {
     mpi::MpiComm const hostMpi(comm, false);
     int value = localOk;
-    if (ranks.size() == static_cast<size_t>(hostMpi.getSize()))
+    if (tag == mpi::MpiTag::kNcclWindowAllocation && ranks.size() == static_cast<size_t>(hostMpi.getSize()))
     {
         int allOk = 0;
         hostMpi.allreduce(&value, &allOk, 1, mpi::MpiType::kINT32, mpi::MpiOp::MIN);
         return allOk != 0;
     }
-    auto const root = ranks.front();
-    auto const tag = mpi::MpiTag::kNcclWindowAllocation;
+    auto const root = *std::min_element(ranks.begin(), ranks.end());
     // Only subgroup members participate; no communicator is created during capture.
     if (hostMpi.getRank() != root)
     {
@@ -146,7 +131,9 @@ bool mpiAllTrue(MPI_Comm comm, std::vector<int> const& ranks, bool localOk)
     for (auto const rank : ranks)
     {
         if (rank == root)
+        {
             continue;
+        }
         int peerOk = 0;
         hostMpi.recvValue(peerOk, rank, tag);
         value = std::min(value, peerOk);
@@ -154,23 +141,26 @@ bool mpiAllTrue(MPI_Comm comm, std::vector<int> const& ranks, bool localOk)
     for (auto const rank : ranks)
     {
         if (rank != root)
+        {
             hostMpi.sendValue(value, rank, tag);
+        }
     }
     return value != 0;
 }
 
-bool pgAllTrue(c10::intrusive_ptr<c10d::ProcessGroup> const& pg, std::vector<int> const& ranks, bool localOk)
+bool pgAllTrue(c10::intrusive_ptr<c10d::ProcessGroup> const& pg, std::vector<int> const& ranks, bool localOk,
+    mpi::MpiTag tagEnum = mpi::MpiTag::kNcclWindowAllocation)
 {
     int value = localOk;
     pg_utils::PgHelper hostPg(pg);
-    if (ranks.size() == static_cast<size_t>(pg->getSize()))
+    if (tagEnum == mpi::MpiTag::kNcclWindowAllocation && ranks.size() == static_cast<size_t>(pg->getSize()))
     {
         PGCHECK_THROW(hostPg.allreduce(&value, {c10d::ReduceOp::MIN}));
         return value != 0;
     }
     // Only subgroup members participate; no process group is created during capture.
-    auto const root = ranks.front();
-    int const tag = static_cast<int>(mpi::MpiTag::kNcclWindowAllocation);
+    auto const root = *std::min_element(ranks.begin(), ranks.end());
+    int const tag = static_cast<int>(tagEnum);
     if (pg->getRank() != root)
     {
         PGCHECK_THROW(hostPg.send(&value, root, tag));
@@ -197,7 +187,193 @@ bool pgAllTrue(c10::intrusive_ptr<c10d::ProcessGroup> const& pg, std::vector<int
     return value != 0;
 }
 
+template <typename AllTrueFn>
+int validateCommMembershipCollectively(ncclComm_t comm, int size, int rank, char const* localExtraError,
+    ncclResult_t (*commCountFunc)(ncclComm_t const, int*), ncclResult_t (*commCuDeviceFunc)(ncclComm_t const, int*),
+    AllTrueFn&& allTrue)
+{
+    TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
+    int ncclSize = 0;
+    int ncclRank = 0;
+    int commDevice = -1;
+    ncclResult_t const countErr = commCountFunc(comm, &ncclSize);
+    ncclResult_t const rankErr = (countErr == ncclSuccess) ? ncclCommUserRank(comm, &ncclRank) : ncclSuccess;
+    ncclResult_t const devErr
+        = (countErr == ncclSuccess && rankErr == ncclSuccess) ? commCuDeviceFunc(comm, &commDevice) : ncclSuccess;
+    bool const localReady = (countErr == ncclSuccess && rankErr == ncclSuccess && devErr == ncclSuccess
+        && commDevice >= 0 && size == ncclSize && rank == ncclRank && localExtraError == nullptr);
+    bool const allMembersReady = allTrue(localReady);
+    if (!allMembersReady)
+    {
+        TLLM_NCCL_CHECK(countErr);
+        TLLM_NCCL_CHECK(rankErr);
+        TLLM_NCCL_CHECK(devErr);
+        TLLM_CHECK_WITH_INFO(commDevice >= 0, "NCCL communicator reported an invalid CUDA device index");
+        TLLM_CHECK_WITH_INFO(size == ncclSize && rank == ncclRank,
+            "Host consensus communicator must match the NCCL communicator's size and rank order");
+        if (localExtraError != nullptr)
+        {
+            TLLM_THROW("%s", localExtraError);
+        }
+        TLLM_THROW("NCCL communicator registration failed on a peer rank; communicator is unusable");
+    }
+    return commDevice;
+}
+
 } // namespace
+
+void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks)
+{
+    TLLM_CHECK_WITH_INFO(hostComm != MPI_COMM_NULL, "Host MPI communicator cannot be null");
+    int rank = 0;
+    MPICHECK(MPI_Comm_rank(hostComm, &rank));
+    auto const it = std::find(ranks.begin(), ranks.end(), rank);
+    TLLM_CHECK_WITH_INFO(it != ranks.end(), "Current rank is not in the host subgroup");
+    auto& manager = NcclCommResourceManager::getInstance();
+    auto const registrationAllTrue
+        = [&](bool localOk) { return mpiAllTrue(hostComm, ranks, localOk, mpi::MpiTag::kNcclWindowRegistration); };
+    int const commDevice = validateCommMembershipCollectively(comm, static_cast<int>(ranks.size()),
+        static_cast<int>(std::distance(ranks.begin(), it)), /*localExtraError=*/nullptr, manager.getCommCountFunc(),
+        manager.getCommCuDeviceFunc(), registrationAllTrue);
+
+    bool localWindowOk = isNcclWindowSupported();
+    bool windowSupported = localWindowOk;
+    if (ranks.size() > 1)
+    {
+        std::vector<int> sortedRanks(ranks.begin(), ranks.end());
+        std::sort(sortedRanks.begin(), sortedRanks.end());
+        MPI_Group hostGroup = MPI_GROUP_NULL;
+        MPI_Group subGroup = MPI_GROUP_NULL;
+        MPI_Comm subComm = MPI_COMM_NULL;
+        MPI_Comm localSubComm = MPI_COMM_NULL;
+        MPICHECK(MPI_Comm_group(hostComm, &hostGroup));
+        MPICHECK(MPI_Group_incl(hostGroup, static_cast<int>(sortedRanks.size()), sortedRanks.data(), &subGroup));
+        MPICHECK(MPI_Group_free(&hostGroup));
+        MPICHECK(MPI_Comm_create_group(
+            hostComm, subGroup, static_cast<int>(mpi::MpiTag::kNcclWindowRegistration), &subComm));
+        MPICHECK(MPI_Group_free(&subGroup));
+        int subRank = 0;
+        MPICHECK(MPI_Comm_rank(subComm, &subRank));
+        MPICHECK(MPI_Comm_split_type(subComm, MPI_COMM_TYPE_SHARED, subRank, MPI_INFO_NULL, &localSubComm));
+
+        int localSize = 1;
+        MPICHECK(MPI_Comm_size(localSubComm, &localSize));
+        if (localSize > 1)
+        {
+            auto& allocator = NCCLWindowAllocator::getInstance();
+            auto const myInfo = allocator.queryLocalDeviceInfo(comm, commDevice);
+            std::vector<NCCLWindowAllocator::PeerDeviceInfo> localPeers(static_cast<size_t>(localSize));
+            MPICHECK(MPI_Allgather(&myInfo, static_cast<int>(sizeof(myInfo)), MPI_BYTE, localPeers.data(),
+                static_cast<int>(sizeof(myInfo)), MPI_BYTE, localSubComm));
+            localWindowOk = localWindowOk && allocator.checkLocalPeersP2p(comm, commDevice, myInfo, localPeers);
+        }
+        MPICHECK(MPI_Comm_free(&localSubComm));
+        MPICHECK(MPI_Comm_free(&subComm));
+        windowSupported = registrationAllTrue(localWindowOk);
+        if (localWindowOk && !windowSupported)
+        {
+            TLLM_LOG_WARNING(
+                "[NCCLUtil] Disabling NCCL symmetric window registration for comm %p because a peer rank lacks "
+                "support.",
+                static_cast<void*>(comm));
+        }
+    }
+    manager.registerHostCommunicator(comm, NcclCommResourceManager::MpiHostGroup{hostComm, ranks}, windowSupported);
+}
+
+void registerHostCommunicator(ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm,
+    std::vector<int> ranks, std::vector<int> localRanks)
+{
+    TLLM_CHECK_WITH_INFO(hostComm != nullptr, "Host process group cannot be null");
+    TLLM_CHECK_WITH_INFO(
+        hostComm->getBackend(c10::DeviceType::CPU) != nullptr, "Host consensus requires a CPU process-group backend");
+    if (ranks.empty())
+    {
+        ranks.resize(hostComm->getSize());
+        std::iota(ranks.begin(), ranks.end(), 0);
+    }
+    auto const myRank = hostComm->getRank();
+    auto const it = std::find(ranks.begin(), ranks.end(), myRank);
+    TLLM_CHECK_WITH_INFO(it != ranks.end(), "Current rank is not in the host subgroup");
+    int const rank = static_cast<int>(std::distance(ranks.begin(), it));
+    int const size = static_cast<int>(ranks.size());
+    std::vector<int> memberLocalRanks;
+    memberLocalRanks.reserve(localRanks.size());
+    for (int const localRank : localRanks)
+    {
+        if (std::find(ranks.begin(), ranks.end(), localRank) != ranks.end())
+        {
+            memberLocalRanks.push_back(localRank);
+        }
+    }
+    std::sort(memberLocalRanks.begin(), memberLocalRanks.end());
+    memberLocalRanks.erase(std::unique(memberLocalRanks.begin(), memberLocalRanks.end()), memberLocalRanks.end());
+    if (size <= 1 && memberLocalRanks.empty())
+    {
+        memberLocalRanks = {myRank};
+    }
+    localRanks = std::move(memberLocalRanks);
+    char const* const localRanksError
+        = (!localRanks.empty() && std::binary_search(localRanks.begin(), localRanks.end(), myRank))
+        ? nullptr
+        : "ProcessGroup host registration requires authoritative localRanks containing the current rank";
+
+    auto& manager = NcclCommResourceManager::getInstance();
+    auto const registrationAllTrue
+        = [&](bool localOk) { return pgAllTrue(hostComm, ranks, localOk, mpi::MpiTag::kNcclWindowRegistration); };
+    int const commDevice = validateCommMembershipCollectively(comm, size, rank, localRanksError,
+        manager.getCommCountFunc(), manager.getCommCuDeviceFunc(), registrationAllTrue);
+
+    bool localWindowOk = isNcclWindowSupported();
+    bool windowSupported = localWindowOk;
+    if (size > 1)
+    {
+        if (localRanks.size() > 1)
+        {
+            auto& allocator = NCCLWindowAllocator::getInstance();
+            auto myInfo = allocator.queryLocalDeviceInfo(comm, commDevice);
+            std::vector<NCCLWindowAllocator::PeerDeviceInfo> localPeers(localRanks.size());
+            pg_utils::PgHelper hostPg(hostComm);
+            constexpr auto elemSize = static_cast<int64_t>(sizeof(NCCLWindowAllocator::PeerDeviceInfo));
+            auto const totalSize = static_cast<int64_t>(localPeers.size()) * elemSize;
+            auto const byteOptions = at::TensorOptions().dtype(at::kByte);
+            int const root = localRanks.front();
+            int const tag = static_cast<int>(mpi::MpiTag::kNcclWindowPeerDiscovery);
+            auto allTensor = at::from_blob(localPeers.data(), {totalSize}, byteOptions);
+            if (myRank != root)
+            {
+                auto sendTensor = at::from_blob(&myInfo, {elemSize}, byteOptions);
+                PGCHECK_THROW(hostPg.send(sendTensor, root, tag));
+                PGCHECK_THROW(hostPg.recv(allTensor, root, tag));
+            }
+            else
+            {
+                localPeers[0] = myInfo;
+                for (size_t idx = 1; idx < localRanks.size(); ++idx)
+                {
+                    auto peerTensor = at::from_blob(&localPeers[idx], {elemSize}, byteOptions);
+                    PGCHECK_THROW(hostPg.recv(peerTensor, localRanks[idx], tag));
+                }
+                for (size_t idx = 1; idx < localRanks.size(); ++idx)
+                {
+                    PGCHECK_THROW(hostPg.send(allTensor, localRanks[idx], tag));
+                }
+            }
+            localWindowOk = localWindowOk && allocator.checkLocalPeersP2p(comm, commDevice, myInfo, localPeers);
+        }
+        windowSupported = registrationAllTrue(localWindowOk);
+        if (localWindowOk && !windowSupported)
+        {
+            TLLM_LOG_WARNING(
+                "[NCCLUtil] Disabling NCCL symmetric window registration for comm %p because a peer rank lacks "
+                "support.",
+                static_cast<void*>(comm));
+        }
+    }
+    manager.registerHostCommunicator(comm,
+        NcclCommResourceManager::PgHostGroup{c10::weak_intrusive_ptr<c10d::ProcessGroup>(hostComm), std::move(ranks)},
+        windowSupported);
+}
 
 bool hostAllTrue(ncclComm_t comm, bool localOk)
 {
@@ -614,11 +790,16 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
             static_cast<void*>(comm), size);
         return NCCLWindowBuffer();
     }
-    // Recorded whatever the outcome below: every rank makes this request.
-    mBufferRequested.store(true, std::memory_order_relaxed);
-
     TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
     TLLM_CHECK_WITH_INFO(size > 0, "Buffer size must be greater than 0");
+
+    if (!NcclCommResourceManager::getInstance().isCommWindowSupported(comm))
+    {
+        return NCCLWindowBuffer();
+    }
+
+    // Recorded whatever the outcome below: every rank makes this request.
+    mBufferRequested.store(true, std::memory_order_relaxed);
 
     cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
     auto const captureError = cudaStreamIsCapturing(stream, &captureStatus);
@@ -1369,6 +1550,196 @@ bool NCCLWindowAllocator::isCommValid(ncclComm_t comm) const noexcept
     return comm != nullptr;
 }
 
+namespace
+{
+
+bool queryNvmlPeerAccessWithWrapper(
+    NVMLWrapper const& nvml, char const* localPciBusId, char const* peerPciBusId) noexcept
+{
+    if (localPciBusId[0] == '\0' || peerPciBusId[0] == '\0')
+    {
+        return false;
+    }
+    try
+    {
+        nvmlDevice_t localDev{};
+        nvmlDevice_t peerDev{};
+        auto const localErr = nvml.nvmlDeviceGetHandleByPciBusId(localPciBusId, &localDev);
+        if (localErr != NVML_SUCCESS)
+        {
+            TLLM_LOG_DEBUG("[NCCLUtil] NVML local handle lookup failed for %s (err=%d).", localPciBusId,
+                static_cast<int>(localErr));
+            return false;
+        }
+        auto const peerErr = nvml.nvmlDeviceGetHandleByPciBusId(peerPciBusId, &peerDev);
+        if (peerErr != NVML_SUCCESS)
+        {
+            TLLM_LOG_DEBUG(
+                "[NCCLUtil] NVML peer handle lookup failed for %s (err=%d).", peerPciBusId, static_cast<int>(peerErr));
+            return false;
+        }
+        nvmlGpuP2PStatus_t readStatus = NVML_P2P_STATUS_UNKNOWN;
+        auto const readErr = nvml.nvmlDeviceGetP2PStatus(localDev, peerDev, NVML_P2P_CAPS_INDEX_READ, &readStatus);
+        if (readErr != NVML_SUCCESS)
+        {
+            TLLM_LOG_DEBUG("[NCCLUtil] NVML P2P read status query failed for %s -> %s (err=%d).", localPciBusId,
+                peerPciBusId, static_cast<int>(readErr));
+            return false;
+        }
+        nvmlGpuP2PStatus_t writeStatus = NVML_P2P_STATUS_UNKNOWN;
+        auto const writeErr = nvml.nvmlDeviceGetP2PStatus(localDev, peerDev, NVML_P2P_CAPS_INDEX_WRITE, &writeStatus);
+        if (writeErr != NVML_SUCCESS)
+        {
+            TLLM_LOG_DEBUG("[NCCLUtil] NVML P2P write status query failed for %s -> %s (err=%d).", localPciBusId,
+                peerPciBusId, static_cast<int>(writeErr));
+            return false;
+        }
+        return readStatus == NVML_P2P_STATUS_OK && writeStatus == NVML_P2P_STATUS_OK;
+    }
+    catch (std::exception const& err)
+    {
+        TLLM_LOG_DEBUG("[NCCLUtil] NVML P2P query threw for %s -> %s: %s", localPciBusId, peerPciBusId, err.what());
+        return false;
+    }
+    catch (...)
+    {
+        TLLM_LOG_DEBUG(
+            "[NCCLUtil] NVML P2P query threw an unknown exception for %s -> %s.", localPciBusId, peerPciBusId);
+        return false;
+    }
+}
+
+} // namespace
+
+NCCLWindowAllocator::PeerDeviceInfo NCCLWindowAllocator::queryLocalDeviceInfo(
+    ncclComm_t comm, int commDevice) const noexcept
+{
+    PeerDeviceInfo info{};
+    CudaDeviceGetPciBusIdFunc pciBusIdFunc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mCapabilityHooksMutex);
+        pciBusIdFunc = mDevicePciBusIdFunc;
+    }
+    cudaError_t const busErr = pciBusIdFunc(info.pciBusId, static_cast<int>(sizeof(info.pciBusId)), commDevice);
+    if (busErr != cudaSuccess || info.pciBusId[0] == '\0')
+    {
+        static_cast<void>(cudaGetLastError());
+        TLLM_LOG_WARNING(
+            "[NCCLUtil] Failed to query PCI bus ID for device %d (%s); disabling NCCL symmetric window registration "
+            "for comm %p.",
+            commDevice, cudaGetErrorString(busErr), static_cast<void*>(comm));
+        return info;
+    }
+    info.pciBusId[sizeof(info.pciBusId) - 1] = '\0';
+    info.valid = 1;
+    return info;
+}
+
+bool NCCLWindowAllocator::checkLocalPeersP2p(ncclComm_t comm, int myDevice, PeerDeviceInfo const& myInfo,
+    std::vector<PeerDeviceInfo> const& localPeers) const noexcept
+{
+    if (myInfo.valid == 0)
+    {
+        return false;
+    }
+    CudaDeviceGetByPciBusIdFunc byBusIdFunc = nullptr;
+    CudaDeviceCanAccessPeerFunc canAccessFunc = nullptr;
+    NvmlPeerAccessFunc nvmlFunc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mCapabilityHooksMutex);
+        byBusIdFunc = mDeviceByPciBusIdFunc;
+        canAccessFunc = mCanAccessPeerFunc;
+        nvmlFunc = mNvmlPeerAccessFunc;
+    }
+    std::optional<NvmlManager> nvmlManager;
+    for (auto const& peer : localPeers)
+    {
+        if (peer.valid == 0)
+        {
+            return false;
+        }
+        if (std::strncmp(peer.pciBusId, myInfo.pciBusId, sizeof(myInfo.pciBusId)) == 0)
+        {
+            continue;
+        }
+        int peerDevice = -1;
+        cudaError_t const byBusErr = byBusIdFunc(&peerDevice, peer.pciBusId);
+        if (byBusErr == cudaSuccess && peerDevice >= 0)
+        {
+            int canAccessPeer = 0;
+            cudaError_t const p2pErr = canAccessFunc(&canAccessPeer, myDevice, peerDevice);
+            if (p2pErr != cudaSuccess)
+            {
+                static_cast<void>(cudaGetLastError());
+                TLLM_LOG_WARNING(
+                    "[NCCLUtil] Peer access query (%d -> %d) failed (%s); disabling NCCL symmetric window "
+                    "registration for comm %p.",
+                    myDevice, peerDevice, cudaGetErrorString(p2pErr), static_cast<void*>(comm));
+                return false;
+            }
+            if (canAccessPeer == 0)
+            {
+                TLLM_LOG_WARNING(
+                    "[NCCLUtil] CUDA P2P is not supported between local devices %d and %d; disabling NCCL symmetric "
+                    "window registration for comm %p.",
+                    myDevice, peerDevice, static_cast<void*>(comm));
+                return false;
+            }
+        }
+        else if (byBusErr == cudaErrorInvalidDevice)
+        {
+            static_cast<void>(cudaGetLastError());
+            bool peerOk = false;
+            if (nvmlFunc != nullptr)
+            {
+                peerOk = nvmlFunc(myInfo.pciBusId, peer.pciBusId);
+            }
+            else
+            {
+                try
+                {
+                    if (!nvmlManager.has_value())
+                    {
+                        nvmlManager.emplace();
+                    }
+                    peerOk = queryNvmlPeerAccessWithWrapper(nvmlManager->wrapper(), myInfo.pciBusId, peer.pciBusId);
+                }
+                catch (std::exception const& err)
+                {
+                    TLLM_LOG_DEBUG("[NCCLUtil] NvmlManager initialization failed for %s -> %s: %s", myInfo.pciBusId,
+                        peer.pciBusId, err.what());
+                    peerOk = false;
+                }
+                catch (...)
+                {
+                    TLLM_LOG_DEBUG(
+                        "[NCCLUtil] NvmlManager initialization failed with an unknown exception for %s -> %s.",
+                        myInfo.pciBusId, peer.pciBusId);
+                    peerOk = false;
+                }
+            }
+            if (!peerOk)
+            {
+                TLLM_LOG_WARNING(
+                    "[NCCLUtil] Could not confirm P2P access to same-host masked peer GPU %s from %s (missing P2P or "
+                    "NVML query failed); disabling NCCL symmetric window registration for comm %p.",
+                    peer.pciBusId, myInfo.pciBusId, static_cast<void*>(comm));
+                return false;
+            }
+        }
+        else
+        {
+            static_cast<void>(cudaGetLastError());
+            TLLM_LOG_WARNING(
+                "[NCCLUtil] Failed to resolve same-host peer GPU %s (%s); disabling NCCL symmetric window "
+                "registration for comm %p.",
+                peer.pciBusId, cudaGetErrorString(byBusErr), static_cast<void*>(comm));
+            return false;
+        }
+    }
+    return true;
+}
+
 NCCLWindowBuffer NCCLWindowAllocator::allocateAndRegisterBuffer(
     ncclComm_t comm, size_t size, int handle, cudaStream_t /*stream*/)
 {
@@ -1401,7 +1772,7 @@ NCCLWindowBuffer NCCLWindowAllocator::allocateAndRegisterBuffer(
     // Failure here is non-fatal: warn and fall back to regular allreduce.
     // ncclGuard frees ncclPtr on return.
     ncclWindow_t window = nullptr;
-    ncclResult_t const regResult = ncclCommWindowRegister(comm, ncclPtr, size, &window, NCCL_WIN_COLL_SYMMETRIC);
+    ncclResult_t const regResult = mWindowRegisterFunc(comm, ncclPtr, size, &window, NCCL_WIN_COLL_SYMMETRIC);
     TLLM_NCCL_CHECK_WARN(regResult);
     if (regResult != ncclSuccess)
     {

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import threading
 from collections.abc import Callable, Generator
 from operator import attrgetter
 from typing import Any
@@ -31,6 +32,7 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.mapping import DeviceMeshTopology, Mapping
 
 _PG_OP_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (64, 1024))
+_NCCL_WINDOW_ALLOCATION_TAG = 1030
 _CP_TENSOR_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (32, 512))
 _CP_BROADCAST_OBJECTS: tuple[Any, ...] = (
     {
@@ -195,6 +197,92 @@ class PgOpTest(_DistributedRayWorkerBase):
             atol=0.15,
         )
         return True
+
+    def run_window_preallocate(self) -> tuple[bool, int]:
+        assert self.mapping is not None
+        assert self.store is not None
+        store = self.store
+        release_key = "test_nccl_window_preallocate_pg_release"
+        recv_work = None
+        recv_tensor = torch.full((1, ), -1, dtype=torch.int32)
+        allreduce_work = None
+        allreduce_tensor = torch.tensor(
+            [2 if self.rank == 0 else 3],
+            dtype=torch.int32,
+        )
+        rank1_thread: threading.Thread | None = None
+        rank1_error: list[BaseException] = []
+
+        if self.rank == 0:
+            recv_work = torch.distributed.irecv(recv_tensor,
+                                                src=1,
+                                                tag=_NCCL_WINDOW_ALLOCATION_TAG)
+            allreduce_work = torch.distributed.all_reduce(
+                allreduce_tensor,
+                op=torch.distributed.ReduceOp.MIN,
+                async_op=True,
+            )
+            allreduce_future = allreduce_work.get_future()
+            allreduce_future.add_done_callback(
+                lambda _fut: store.set(release_key, "1"))
+        else:
+
+            def _run_rank1_allreduce() -> None:
+                try:
+                    store.wait([release_key])
+                    torch.distributed.all_reduce(
+                        allreduce_tensor,
+                        op=torch.distributed.ReduceOp.MIN,
+                    )
+                except BaseException as exc:
+                    rank1_error.append(exc)
+
+            rank1_thread = threading.Thread(target=_run_rank1_allreduce,
+                                            daemon=True)
+
+        torch.distributed.all_reduce(
+            torch.zeros((1, ), dtype=torch.int32, device="cuda"))
+        if rank1_thread is not None:
+            rank1_thread.start()
+
+        tensor = torch.empty((16, 128), dtype=torch.bfloat16, device="cuda")
+        allgather_op = attrgetter("ops.trtllm.allgather")(torch)
+        try:
+            allgather_op(tensor, None, self.mapping.tp_group)
+        finally:
+            if self.rank == 0:
+                store.set(release_key, "1")
+
+        if self.rank == 1:
+            assert rank1_thread is not None
+            rank1_thread.join()
+            if rank1_error:
+                raise rank1_error[0]
+            send_tensor = torch.zeros((1, ), dtype=torch.int32)
+            torch.distributed.send(send_tensor,
+                                   dst=0,
+                                   tag=_NCCL_WINDOW_ALLOCATION_TAG)
+        elif self.rank == 0:
+            assert recv_work is not None
+            recv_work.wait()
+            assert int(recv_tensor.item()) == 0
+            assert allreduce_work is not None
+            allreduce_work.wait()
+
+        assert int(allreduce_tensor.item()) == 2, (
+            f"full-world registration collided with pending host all_reduce "
+            f"(rank {self.rank} got {int(allreduce_tensor.item())}, expected 2)"
+        )
+
+        prealloc_op = attrgetter(
+            "ops.trtllm.preallocate_nccl_window_buffer.bytes")(torch)
+        ok = bool(prealloc_op(
+            tensor,
+            self.mapping.tp_group,
+            1,
+            tensor.nbytes,
+        ))
+        return ok, self.gpu
 
     def run_compiled_collective(
         self,
@@ -420,6 +508,25 @@ class TestPgOps:
                                                      expected_result_list)
             ])
             assert all(r is True for r in results)
+
+    def test_nccl_window_preallocate_pg(self, pg_workers: list[Any]) -> None:
+        from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
+
+        refs = [worker.run_window_preallocate.remote() for worker in pg_workers]
+        pending = list(refs)
+        while pending:
+            ready, pending = ray.wait(pending, num_returns=1)
+            ray.get(ready)
+        results = ray.get(refs)
+        assigned_devs = [
+            RayWorkerWrapper.physical_to_local_id(gpu) for _, gpu in results
+        ]
+        all_p2p = all(
+            torch.cuda.can_device_access_peer(dev_a, dev_b)
+            for dev_a in assigned_devs for dev_b in assigned_devs
+            if dev_a != dev_b)
+        expected = all_p2p and torch.cuda.nccl.version() >= (2, 28, 0)
+        assert [ok for ok, _ in results] == [expected] * len(pg_workers)
 
     def test_allreduce_pg_op(self, pg_workers: list[Any]) -> None:
         torch.manual_seed(42)

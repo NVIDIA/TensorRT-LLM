@@ -83,6 +83,7 @@ NVMLWrapper::NVMLWrapper()
     *reinterpret_cast<void**>(&_nvmlDeviceGetMaxPcieLinkGeneration)
         = loadSym(mHandle, "nvmlDeviceGetMaxPcieLinkGeneration");
     *reinterpret_cast<void**>(&_nvmlDeviceGetMaxPcieLinkWidth) = loadSym(mHandle, "nvmlDeviceGetMaxPcieLinkWidth");
+    *reinterpret_cast<void**>(&_nvmlDeviceGetP2PStatus) = loadSym(mHandle, "nvmlDeviceGetP2PStatus");
 
     if (!_nvmlDeviceGetGpuFabricInfoV)
     {
@@ -208,6 +209,16 @@ bool NVMLWrapper::hasGpuFabricInfoV() const
 bool NVMLWrapper::hasGpuFabricInfo() const
 {
     return _nvmlDeviceGetGpuFabricInfo != nullptr;
+}
+
+nvmlReturn_t NVMLWrapper::nvmlDeviceGetP2PStatus(
+    nvmlDevice_t device1, nvmlDevice_t device2, nvmlGpuP2PCapsIndex_t p2pIndex, nvmlGpuP2PStatus_t* p2pStatus) const
+{
+    if (!_nvmlDeviceGetP2PStatus)
+    {
+        return NVML_ERROR_FUNCTION_NOT_FOUND;
+    }
+    return (*_nvmlDeviceGetP2PStatus)(device1, device2, p2pIndex, p2pStatus);
 }
 
 } // namespace common

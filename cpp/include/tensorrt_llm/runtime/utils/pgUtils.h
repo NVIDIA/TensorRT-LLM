@@ -23,6 +23,7 @@
 #include <numeric>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/torch.h>
+#include <unordered_set>
 #include <vector>
 
 #include "tensorrt_llm/common/assert.h"
@@ -83,8 +84,17 @@ c10::intrusive_ptr<c10d::ProcessGroup> get_world_pg();
 
 c10::intrusive_ptr<c10d::ProcessGroup> get_local_pg();
 
+/// @brief Returns the default-group world ranks belonging to the local process group.
+/// @return Unordered set of world ranks on the current host, or empty if no local group is initialized.
+std::unordered_set<int> const& get_local_world_ranks();
+
+/// @brief Initializes the global world and local PyTorch process groups.
+/// @param process_group_world Non-null default-group ProcessGroup spanning all ranks.
+/// @param process_group_local Optional node-local ProcessGroup; may be null for single-rank setups.
+/// @param local_world_ranks Default-group ranks of @p process_group_local; when @p process_group_local is non-null,
+/// must contain the current world rank and match @p process_group_local->getSize().
 void init_pg(c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_world,
-    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local);
+    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local, std::vector<int> local_world_ranks);
 
 void shutdown_pg();
 
