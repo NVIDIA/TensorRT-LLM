@@ -325,9 +325,9 @@ def check_rank(rank: int) -> None:
     if ranks == 8:
         # The TP8 generation target folds the expert routes into every short join, launches
         # its short joins with PDL and claims expert units in short steps. With the joint
-        # projection at one to ten requests, its MoE joins send the shared partial early (one
-        # request's routed partial in one hop) and its folds read their inputs before the PDL
-        # wait; they must match the plain joins bit for bit.
+        # projection at one to ten requests, its MoE joins send the shared partial early (the
+        # routed partial of every short join in one hop) and its folds read their inputs before
+        # the PDL wait; they must match the plain joins bit for bit.
         plain = dict(enable_pdl=enable_pdl, short_pdl=True, fold_all=True)
         target = dict(plain, early_shared=True, fold_preload=True, oneshot_routed=True)
         early = range(1, MAX_JOIN_TOKENS + 1)
@@ -339,7 +339,8 @@ def check_rank(rank: int) -> None:
         torch.cuda.synchronize()
         dist.barrier()
         # Static replicas skip the joint projection below five requests: their nine-row blocks
-        # read the shared rows after the PDL wait, other token counts early.
+        # read the shared rows after the PDL wait and keep the two-shot exchange, other token
+        # counts early.
         window = (0, 2 * local)
         plan = CollectiveResidualPlan.build(mapping, EPS, *window, **target)
         plan = plan.with_early_rows(n for n in early if n % 9)

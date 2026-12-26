@@ -47,8 +47,8 @@ _SCATTER = ((_MAX_ROWS + 7) // 8) * 8 * 2 * HIDDEN * 2
 _REGION = _SCATTER + _MAX_ROWS * 2 * HIDDEN * 2
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
-# One verification block: above it, every rank would receive all ranks' routed rows at once.
-_ONE_SHOT_ROUTED_ROWS = 9
+# Every short join: the last ranks finish apart, so one hop after the last push beats two.
+_ONE_SHOT_ROUTED_ROWS = MAX_JOIN_TOKENS
 _VB = THREADS * 16
 _TIMEOUT = CommTimeout("ErgoCollectiveResidual", 30)
 _Fold = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -88,7 +88,7 @@ def _arenas(ranks: int, oneshot_routed: bool) -> tuple[_Arena, ...]:
             if oneshot_routed and kind == KIND_MOE and two and ranks == CTAS:
                 # Every rank's routed slice of each (token, column part), multicast by its rank.
                 oneshot = region
-                region += tokens * CTAS * ranks * _VB
+                region += _ONE_SHOT_ROUTED_ROWS * CTAS * ranks * _VB
             region = ((region + 4095) // 4096) * 4096
             arena = _Arena(kind, two, tokens, scatter, region, data, control, oneshot)
             result.append(arena)
@@ -204,7 +204,7 @@ class CollectiveResidualPlan:
         oneshot_routed: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
-        """`early_shared` (with `oneshot_routed`, its one-request variant) and `fold_preload`
+        """`early_shared` (with `oneshot_routed`, its one-shot routed variant) and `fold_preload`
         compile MoE join paths; `with_early_rows` picks the early counts. Whole rows do both."""
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
@@ -306,10 +306,10 @@ class CollectiveResidualPlan:
                     else:
                         modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
                     # (early shared read, one-shot routed partial); only TP8 two-shot MoE joins can
-                    # send the shared partial first.
+                    # send the shared partial first. With one-shot slots, every early join uses them.
                     variants = ((False, False),)
                     if early_shared and a.kind == KIND_MOE and a.two_shot and ranks == CTAS:
-                        variants += ((True, False), (True, True)) if a.oneshot else ((True, False),)
+                        variants += ((True, True),) if a.oneshot else ((True, False),)
                     for fold, quant in modes:
                         for first, send in variants:
                             kernel = ErgoCollectiveResidualKernel(

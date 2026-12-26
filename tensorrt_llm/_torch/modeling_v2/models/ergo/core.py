@@ -781,7 +781,7 @@ class LayerTarget:
     _early_shared_joins = False
     # Folding joins read their routing ids, weights and expert norms before the PDL wait.
     _fold_preload = False
-    # TP8 MoE joins of one verification block multicast the routed partial to every rank.
+    # Early short TP8 MoE joins multicast the routed partial to every rank.
     _oneshot_routed = False
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
