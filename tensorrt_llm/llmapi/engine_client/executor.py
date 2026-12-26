@@ -56,6 +56,11 @@ __all__ = [
     "CppExecutorError",
 ]
 
+# Upper bound for one engine-config metadata lookup. The reply is small, so a
+# longer wait means the worker is unresponsive. A bounded lookup keeps the
+# frontend from blocking a request forever on stalled metadata recovery.
+ENGINE_CONFIG_RPC_TIMEOUT_S = 30.0
+
 if enable_llm_debug():
     # Mainly enable more detailed logging from cpp runtime.
     set_level("info")
@@ -542,7 +547,11 @@ class GenerationExecutor(ABC):
         return {}
 
     def get_engine_config(self) -> dict:
-        """Return resolved model and KV-cache dtype metadata from the runtime."""
+        """Return resolved runtime metadata from the runtime.
+
+        Implementations also carry the effective chunked prefill flag.
+        Implementations also carry the effective block reuse flag.
+        """
         return {}
 
     @staticmethod

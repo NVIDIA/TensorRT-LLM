@@ -226,6 +226,14 @@ def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
     return False
 
 
+# Bounds the lazy retries of the effective-args sync after a failed lookup.
+# The constructor already tries once, and each retry is a synchronous RPC, so
+# retries back off exponentially. The backoff bounds the per-request cost and
+# still lets the sync recover after a transient worker failure.
+_SYNC_RETRY_BACKOFF_S = 30.0
+_SYNC_RETRY_MAX_BACKOFF_S = 300.0
+
+
 def _multimodal_params_have_encoder_features(
         multimodal_params: Optional["MultimodalParams"]) -> bool:
     """True when multimodal data carries an encoder feature tensor.
@@ -642,6 +650,19 @@ class BaseLLM:
 
         try:
             self._executor: Optional[GenerationExecutor] = None
+            self._effective_llm_args_synced: bool = False
+            # Retries back off so a worker that cannot answer does not add one
+            # synchronous lookup to every request, and a recovered worker can
+            # still be retried later. The delay is stored already bounded, so
+            # doubling it can never overflow.
+            self._effective_llm_args_retry_delay: float = 0.0
+            self._effective_llm_args_next_sync_at: float = 0.0
+            # Capture the requested value before the worker can mutate its
+            # copy. The frontend copy still holds the requested value here.
+            self._requested_enable_chunked_prefill: bool = bool(
+                getattr(self.args, "enable_chunked_prefill", False))
+            self._chunked_prefill_disabled_by_gate: bool = False
+            self._effective_enable_block_reuse: Optional[bool] = None
             self._encode_only: bool = False
             self._encoder_executor = None
 
@@ -655,6 +676,8 @@ class BaseLLM:
             self._generation_config_explicit_values: dict[str, Any] = {}
 
             self._build_model()
+            if self._sync_effective_llm_args():
+                self._effective_llm_args_synced = True
 
         except Exception:
             # _owns_mpi_session is assigned before this try block, so it is
@@ -2096,6 +2119,51 @@ class BaseLLM:
         if reason is not None:
             raise RequestRejectedError(reason)
 
+    def _sync_effective_llm_args(self) -> bool:
+        """Copy the effective runtime flags from the executor.
+
+        The worker can disable chunked prefill during engine creation.
+        The frontend copy of ``llm_args`` does not see that change. This
+        method reads the rank-0 engine config. The method then updates
+        the frontend flags before request validation uses the flags.
+
+        The method returns ``True`` only when the effective config was
+        retrieved and contains the chunked prefill flag. A failed sync
+        keeps the previous frontend values. Callers can retry the sync
+        after a transient failure.
+        """
+        if getattr(self, "_is_remote_engine_frontend", False):
+            return False
+        executor = getattr(self, "_executor", None)
+        get_engine_config = getattr(executor, "get_engine_config", None)
+        if get_engine_config is None:
+            return False
+        try:
+            config = get_engine_config()
+        except Exception as e:
+            logger.warning(f"Error fetching effective llm_args via RPC: {e}")
+            return False
+        if not isinstance(config, dict):
+            return False
+        value = config.get("enable_chunked_prefill")
+        if value is None:
+            return False
+        if getattr(self, "_requested_enable_chunked_prefill", None) is None:
+            self._requested_enable_chunked_prefill = bool(
+                getattr(self.args, "enable_chunked_prefill", False))
+        effective_chunked_prefill = bool(value)
+        # Write the derived flags before the chunked flag. A concurrent caller
+        # that reads the chunked flag first then sees consistent flags, so it
+        # cannot reject a prompt that the reuse exception would forward.
+        reuse_value = config.get("enable_block_reuse")
+        if reuse_value is not None:
+            self._effective_enable_block_reuse = bool(reuse_value)
+        self._chunked_prefill_disabled_by_gate = bool(
+            self._requested_enable_chunked_prefill
+            and not effective_chunked_prefill)
+        self.args.enable_chunked_prefill = effective_chunked_prefill
+        return True
+
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
         if self._is_remote_engine_frontend:
@@ -2103,9 +2171,41 @@ class BaseLLM:
             # validates each request against the engine's capabilities.
             return
 
+        # Read the chunked flag before the derived flags. A concurrent sync
+        # writes the derived flags first, so a False value here implies that
+        # the derived flags are already up to date.
+        chunked_prefill_enabled = self.args.enable_chunked_prefill
+        if (not getattr(self, "_effective_llm_args_synced", False)
+                and time.monotonic() >= getattr(
+                    self, "_effective_llm_args_next_sync_at", 0.0)):
+            sync = getattr(self, "_sync_effective_llm_args", None)
+            if sync is not None:
+                if sync():
+                    self._effective_llm_args_synced = True
+                    chunked_prefill_enabled = self.args.enable_chunked_prefill
+                else:
+                    previous_delay = getattr(self,
+                                             "_effective_llm_args_retry_delay",
+                                             0.0)
+                    # Double an already bounded delay instead of exponentiating
+                    # a growing counter, which would overflow after many fails.
+                    delay = min(max(previous_delay * 2, _SYNC_RETRY_BACKOFF_S),
+                                _SYNC_RETRY_MAX_BACKOFF_S)
+                    self._effective_llm_args_retry_delay = delay
+                    self._effective_llm_args_next_sync_at = (time.monotonic() +
+                                                             delay)
+
         # Check prompt length against max_num_tokens to filter illegal requests.
-        # Skip check for gen-only requests.
-        if not self.args.enable_chunked_prefill and not is_gen_only:
+        # Skip check for gen-only requests. Skip the check only for the
+        # gate transition: the user requested chunked prefill, the runtime
+        # disabled it, and effective block reuse stays on. The scheduler
+        # subtracts the reusable prefix from the prompt length. A
+        # cache-hit prompt can exceed the raw limit and still run.
+        gate_disabled_chunked_prefill = bool(
+            getattr(self, "_chunked_prefill_disabled_by_gate", False)
+            and getattr(self, "_effective_enable_block_reuse", None) is True)
+        if (not chunked_prefill_enabled and not is_gen_only
+                and not gate_disabled_chunked_prefill):
             max_num_tokens = self.args.max_num_tokens
             parallel = self.args.parallel_config
             cp_size = parallel.cp_size
