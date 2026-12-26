@@ -3424,8 +3424,8 @@ class OpenAIServer:
             # model extension's tool serialization apply here too.
             render_resources = RenderResources.from_server(self)
             tool_dicts = None if request.tools is None else [
-                render_resources.extension.serialize_tool(tool)
-                for tool in request.tools
+                render_resources.extension.serialize_tool_with_resources(
+                    tool, render_resources) for tool in request.tools
             ]
 
             try:
