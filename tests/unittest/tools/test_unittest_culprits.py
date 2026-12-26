@@ -458,6 +458,7 @@ def _run_wrapper(
     case: str = _FAKE_CASE,
     test_prefix: str | None = None,
     markexpr: str | None = None,
+    user_properties: list[tuple[str, str]] | None = None,
 ) -> Path:
     """Run the wrapper on a fake case and return its final report."""
     monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
@@ -465,7 +466,7 @@ def _run_wrapper(
     options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
     request = SimpleNamespace(
         config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
-        node=SimpleNamespace(user_properties=[]),
+        node=SimpleNamespace(user_properties=[] if user_properties is None else user_properties),
     )
     output_dir = tmp_path / "output"
     output_dir.mkdir(exist_ok=True)
@@ -576,6 +577,28 @@ def test_failed_parallel_phase_retries_before_the_serial_phase(
     # The retry keeps deselecting no_xdist tests, so they run once, in the serial phase.
     assert venv.phases() == ["parallel", "parallel --lf", "serial"]
     assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
+
+
+@pytest.mark.parametrize("retry_exit_code", [0, 1], ids=["recovered-retry", "failed-retry"])
+def test_interrupted_parallel_phase_retains_status_after_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_exit_code: int
+) -> None:
+    retry_outcome = "failed" if retry_exit_code else "passed"
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": [], "tests": {"t1": "failed"}, "returncode": 143},
+            {"tests": {"t1": retry_outcome}, "returncode": retry_exit_code},
+        ]
+    )
+    user_properties: list[tuple[str, str]] = []
+
+    with pytest.raises(AssertionError, match="failure reported in unittests"):
+        _run_wrapper(tmp_path, monkeypatch, venv, user_properties=user_properties)
+
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    assert not venv.runs
+    assert _report_outcomes(report) == {"t1": retry_outcome}
+    assert dict(user_properties)["unittest_exit_code"] == "143"
 
 
 def test_failed_serial_phase_fails_the_bundle(
