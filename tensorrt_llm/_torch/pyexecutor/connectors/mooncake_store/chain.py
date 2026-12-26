@@ -134,6 +134,8 @@ class HostChain:
     _DELETE_DELAY_S = 12.0
     _DELETE_RETRY_S = 1.5
     _DELETE_TRIES = 4
+    #: Mooncake's code for a key that is no longer in the pool.
+    _OBJECT_NOT_FOUND = -704
     #: Mooncake's code for a removal refused because a read lease still covers the key.
     _OBJECT_HAS_LEASE = -706
 
@@ -205,6 +207,8 @@ class HostChain:
         self._reput: "OrderedDict[str, float]" = OrderedDict()  # key -> time last queued for a put
         # Removals of each key still pending, so a mark outlives them.
         self._pending_count: "collections.Counter" = collections.Counter()
+        # Latest (due, loaded_at) for a key already in `_pending_deletes` that was loaded again.
+        self._pending_reschedule: Dict[str, Tuple[float, float]] = {}
         self._put_codes: "collections.Counter" = collections.Counter()
         self._delete_codes: "collections.Counter" = collections.Counter()
         self._deleter: Optional[threading.Thread] = None
@@ -567,13 +571,24 @@ class HostChain:
         """Pages that landed in GPU pages from the pool: schedule their pool copies for removal."""
         if not self._exclusive or not keys:
             return
+        unique_keys = list(dict.fromkeys(keys))
         now = time.monotonic()
         due = now + self._delete_delay_s
+        scheduled = 0
         with self._delete_lock:
-            for key in keys:
-                heapq.heappush(self._pending_deletes, (due, now, key, 0))
-                self._pending_count[key] += 1
-        self.count(excl_loaded=len(keys))
+            for key in unique_keys:
+                if self._pending_count[key] > 0:
+                    prev = self._pending_reschedule.get(key)
+                    if prev is None:
+                        self._pending_reschedule[key] = (due, now)
+                    else:
+                        self._pending_reschedule[key] = (max(prev[0], due), max(prev[1], now))
+                else:
+                    heapq.heappush(self._pending_deletes, (due, now, key, 0))
+                    self._pending_count[key] = 1
+                    scheduled += 1
+        if scheduled:
+            self.count(excl_loaded=scheduled)
 
     def _remove(self, keys: List[str]) -> List[int]:
         batch = getattr(self._store, "batch_remove", None)
@@ -634,17 +649,25 @@ class HostChain:
             self._lost_drops = lost
             self._drop_lost_at = max(self._drop_lost_at, now)
         due_items = []
+        popped = 0
         with self._delete_lock:
-            while (
-                self._pending_deletes
-                and self._pending_deletes[0][0] <= now
-                and len(due_items) < 4096
-            ):
+            while self._pending_deletes and self._pending_deletes[0][0] <= now and popped < 4096:
                 item = heapq.heappop(self._pending_deletes)
-                self._pending_count[item[2]] -= 1
-                if self._pending_count[item[2]] <= 0:
-                    del self._pending_count[item[2]]
+                popped += 1
+                key = item[2]
+                rescheduled = self._pending_reschedule.pop(key, None)
+                if rescheduled is not None:
+                    new_due = max(rescheduled[0], item[0])
+                    new_loaded_at = max(rescheduled[1], item[1])
+                    if new_due > now:
+                        heapq.heappush(self._pending_deletes, (new_due, new_loaded_at, key, 0))
+                        continue
+                    item = (new_due, new_loaded_at, key, 0)
+                self._pending_count[key] -= 1
+                if self._pending_count[key] <= 0:
+                    del self._pending_count[key]
                 due_items.append(item)
+            has_more_due = bool(self._pending_deletes and self._pending_deletes[0][0] <= now)
             live = []
             canceled = kept = 0
             for item in due_items:
@@ -669,7 +692,7 @@ class HostChain:
         if canceled or kept:
             self.count(excl_delete_canceled=canceled, excl_kept_after_lost_drop=kept)
         if not live:
-            return bool(due_items)
+            return bool(due_items) or has_more_due
         try:
             codes = self._remove([item[2] for item in live])
         finally:
@@ -684,6 +707,8 @@ class HostChain:
         for item, code in zip(live, codes):
             if code == 0:
                 deleted += 1
+                continue
+            if code == self._OBJECT_NOT_FOUND:
                 continue
             if item[3] + 1 < self._delete_max_tries:
                 retry += 1
@@ -705,8 +730,12 @@ class HostChain:
         if again:
             with self._delete_lock:
                 for item in again:
+                    key = item[2]
+                    if self._pending_count[key] > 0:
+                        retry -= 1
+                        continue
                     heapq.heappush(self._pending_deletes, item)
-                    self._pending_count[item[2]] += 1
+                    self._pending_count[key] = 1
         self.count(excl_deleted=deleted, excl_delete_retry=retry, excl_delete_failed=failed)
         return True
 

@@ -736,6 +736,133 @@ def test_exclusive_pool_runs_a_due_retry_ahead_of_a_later_load(monkeypatch, make
     make_chain.stop_all()
 
 
+def test_exclusive_pool_deduplicates_same_batch_and_pending_loads(monkeypatch, make_chain):
+    """Shared-prefix loads in the same or overlapping batches coalesce into a single removal."""
+    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 10.0)
+    chain, store, _, _ = make_chain(exclusive=True)
+    store.objects["pool/shared"] = b"x"
+    store.objects["pool/uniq"] = b"y"
+    # Second removal of the same key would return Mooncake's OBJECT_NOT_FOUND (-704).
+    store.remove_codes["pool/shared"] = [0, HostChain._OBJECT_NOT_FOUND]
+    start = time.monotonic()
+    chain.on_loaded(["pool/shared", "pool/shared", "pool/uniq"])
+    assert len(chain._pending_deletes) == 2
+    # A later load of the shared prefix extends its due time instead of adding a duplicate entry.
+    chain._delete_delay_s = 20.0
+    chain.on_loaded(["pool/shared"])
+    assert len(chain._pending_deletes) == 2
+    assert chain._delete_step(start + 10.5)
+    # Only the unextended key is removed at 10.5 s; the shared key waits past its newer load's lease.
+    assert removes(store) == [("pool/uniq",)]
+    assert "pool/shared" in store.objects
+    assert chain._delete_step(start + 21.0)
+    make_chain.stop_all()
+    assert removes(store) == [("pool/uniq",), ("pool/shared",)]
+    assert "pool/shared" not in store.objects
+    assert chain._stats["excl_loaded"] == 2
+    assert chain._stats["excl_deleted"] == 2
+    assert chain._stats["excl_delete_retry"] == 0
+    assert chain._stats["excl_delete_failed"] == 0
+    assert not chain._delete_codes
+    assert not chain._pending_count
+    assert not chain._pending_reschedule
+
+
+def test_exclusive_pool_treats_object_not_found_as_terminal(monkeypatch, make_chain):
+    """A key already removed by another rank or evicted (-704) is not retried or counted as failed."""
+    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 600.0)
+    chain, store, _, _ = make_chain(exclusive=True)
+    store.remove_codes["pool/absent"] = [HostChain._OBJECT_NOT_FOUND] * 5
+    chain.on_loaded(["pool/absent"])
+    t = time.monotonic()
+    assert chain._delete_step(t + 601.0)
+    assert not chain._delete_step(t + 605.0)
+    make_chain.stop_all()
+    assert removes(store) == [("pool/absent",)]
+    assert chain._stats["excl_deleted"] == 0
+    assert chain._stats["excl_delete_retry"] == 0
+    assert chain._stats["excl_delete_failed"] == 0
+    assert not chain._delete_codes
+    assert not chain._pending_count
+
+
+def test_exclusive_pool_coalesced_loads_preserve_reeviction_ordering(monkeypatch, make_chain):
+    """Coalesced loads cancel on a later re-put, but a load after a re-put still removes its copy."""
+    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 600.0)
+    chain, store, _, _ = make_chain(exclusive=True)
+    clock = [100.0]
+    monkeypatch.setattr(chain_module.time, "monotonic", lambda: clock[0])
+    # load1 (100) -> load2 (101) -> re-put (102): re-put is newer than both loads, so it cancels.
+    store.objects["pool/k_cancel"] = b"fresh"
+    chain.on_loaded(["pool/k_cancel"])
+    clock[0] = 101.0
+    chain.on_loaded(["pool/k_cancel"])
+    clock[0] = 102.0
+    chain._note_put("pool/k_cancel")
+    # load1 (200) -> re-put (201) -> load2 (202): re-put is strictly between load1 and load2;
+    # retaining load1's timestamp would wrongly cancel, while load2's timestamp removes the copy.
+    store.objects["pool/k_remove"] = b"reloaded"
+    clock[0] = 200.0
+    chain.on_loaded(["pool/k_remove"])
+    clock[0] = 201.0
+    chain._note_put("pool/k_remove")
+    clock[0] = 202.0
+    chain.on_loaded(["pool/k_remove"])
+    assert chain._delete_step(1000.0)
+    make_chain.stop_all()
+    assert removes(store) == [("pool/k_remove",)]
+    assert "pool/k_cancel" in store.objects
+    assert "pool/k_remove" not in store.objects
+    assert chain._stats["excl_delete_canceled"] == 1
+    assert chain._stats["excl_deleted"] == 1
+    assert chain._stats["excl_delete_failed"] == 0
+    assert not chain._pending_count
+    assert not chain._pending_reschedule
+
+
+def test_exclusive_pool_newer_load_supersedes_inflight_retry(monkeypatch, make_chain):
+    """A load arriving while an older removal is in flight supersedes its retry."""
+    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 0.05)
+    monkeypatch.setattr(HostChain, "_DELETE_RETRY_S", 0.05)
+    chain, store, _, _ = make_chain(exclusive=True)
+    step_done = threading.Event()
+    real_delete_step = chain._delete_step
+
+    def tracked_delete_step(now: float) -> bool:
+        ran = real_delete_step(now)
+        if ran and store.remove_started.is_set():
+            step_done.set()
+        return ran
+
+    monkeypatch.setattr(chain, "_delete_step", tracked_delete_step)
+    key = "pool/k_race"
+    store.objects[key] = b"x"
+    store.remove_codes[key] = [HostChain._OBJECT_HAS_LEASE, 0]
+    store.remove_gate = threading.Event()
+    chain.on_loaded([key])
+    assert store.remove_started.wait(5)
+    # While the first remove is in flight, a newer load arrives with a long delay.
+    chain._delete_delay_s = 600.0
+    chain.on_loaded([key])
+    store.remove_gate.set()
+    # Wait until the background deletion step finishes retry bookkeeping, then stop the deleter.
+    assert step_done.wait(5)
+    chain._stop = True
+    chain._deleter.join(timeout=10)
+    assert not chain._deleter.is_alive()
+    # The failed first try must not re-queue a stale retry behind the newer load.
+    with chain._delete_lock:
+        assert len(chain._pending_deletes) == 1
+        assert chain._pending_count[key] == 1
+    assert chain._stats["excl_delete_retry"] == 0
+    assert real_delete_step(time.monotonic() + 1000.0)
+    make_chain.stop_all()
+    assert removes(store) == [(key,), (key,)]
+    assert chain._stats["excl_deleted"] == 1
+    assert chain._stats["excl_delete_retry"] == 0
+    assert chain._stats["excl_delete_failed"] == 0
+
+
 def test_shutdown_releases_every_slot_the_poller_drained(make_chain):
     store = FakeStore()
     store.put_gate = threading.Event()
