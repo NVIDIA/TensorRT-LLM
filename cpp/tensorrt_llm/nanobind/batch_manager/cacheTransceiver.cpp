@@ -183,8 +183,13 @@ void tb::CacheTransceiverBindings::initBindings(nb::module_& m)
             "allgatherv",
             [](tb::CacheTransceiverComm const& self, std::vector<int64_t> input, std::vector<int> const& sizes)
             {
-                int total_size = std::accumulate(sizes.begin(), sizes.end(), 0);
-                std::vector<int64_t> output(total_size);
+                int const worldSize = self.getSize();
+                TLLM_CHECK_WITH_INFO(worldSize > 0 && sizes.size() == static_cast<size_t>(worldSize),
+                    "sizes.size() must equal worldSize in allgatherv");
+                size_t const totalSize = tensorrt_llm::mpi::computeCheckedGathervTotal(sizes);
+                TLLM_CHECK_WITH_INFO(static_cast<size_t>(sizes[static_cast<size_t>(self.getRank())]) == input.size(),
+                    "sizes[rank] must equal local input size in allgatherv");
+                std::vector<int64_t> output(totalSize);
                 bool ok = self.allgatherv(std::ref(input), std::ref(output), std::cref(sizes));
                 return nb::make_tuple(ok, output);
             },
@@ -193,8 +198,13 @@ void tb::CacheTransceiverBindings::initBindings(nb::module_& m)
             "allgatherv",
             [](tb::CacheTransceiverComm const& self, std::vector<double> input, std::vector<int> const& sizes)
             {
-                int total_size = std::accumulate(sizes.begin(), sizes.end(), 0);
-                std::vector<double> output(total_size);
+                int const worldSize = self.getSize();
+                TLLM_CHECK_WITH_INFO(worldSize > 0 && sizes.size() == static_cast<size_t>(worldSize),
+                    "sizes.size() must equal worldSize in allgatherv");
+                size_t const totalSize = tensorrt_llm::mpi::computeCheckedGathervTotal(sizes);
+                TLLM_CHECK_WITH_INFO(static_cast<size_t>(sizes[static_cast<size_t>(self.getRank())]) == input.size(),
+                    "sizes[rank] must equal local input size in allgatherv");
+                std::vector<double> output(totalSize);
                 bool ok = self.allgatherv(std::ref(input), std::ref(output), std::cref(sizes));
                 return nb::make_tuple(ok, output);
             },
@@ -203,8 +213,13 @@ void tb::CacheTransceiverBindings::initBindings(nb::module_& m)
             "allgatherv",
             [](tb::CacheTransceiverComm const& self, std::vector<char> input, std::vector<int> const& sizes)
             {
-                int total_size = std::accumulate(sizes.begin(), sizes.end(), 0);
-                std::vector<char> output(total_size);
+                int const worldSize = self.getSize();
+                TLLM_CHECK_WITH_INFO(worldSize > 0 && sizes.size() == static_cast<size_t>(worldSize),
+                    "sizes.size() must equal worldSize in allgatherv");
+                size_t const totalSize = tensorrt_llm::mpi::computeCheckedGathervTotal(sizes);
+                TLLM_CHECK_WITH_INFO(static_cast<size_t>(sizes[static_cast<size_t>(self.getRank())]) == input.size(),
+                    "sizes[rank] must equal local input size in allgatherv");
+                std::vector<char> output(totalSize);
                 bool ok = self.allgatherv(std::ref(input), std::ref(output), std::cref(sizes));
                 return nb::make_tuple(ok, output);
             },

@@ -137,6 +137,8 @@ add_tllm_gtest(
   ucxCommTest.cpp
   LINK_LIBRARIES
   tllm::runtime_buffers
+  tllm::executor_socket_serialization
+  pg_utils
   ${CMAKE_DL_LIBS}
   ${Python3_LIBRARIES}
   LABELS
@@ -167,6 +169,7 @@ if(NIXL_ROOT OR (MOONCAKE_ROOT AND NOT IS_ROCKY8))
     agentCommTest.cpp
     LINK_LIBRARIES
     tllm::executor_agent_connection
+    pg_utils
     LABELS
     "unit;executor;agent;integration;gpu")
   add_tllm_gtest(

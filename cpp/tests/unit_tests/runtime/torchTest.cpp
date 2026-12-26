@@ -17,11 +17,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "../common/stubProcessGroup.h"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/runtime/bufferManager.h"
 #include "tensorrt_llm/runtime/torch.h"
 #include "tensorrt_llm/runtime/torchView.h"
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -150,5 +152,64 @@ TEST_F(TorchTest, Resize)
         EXPECT_EQ(tensorView->getSize(), size / 2);
         EXPECT_NO_THROW(tensorView->resize(size * 2));
         EXPECT_EQ(tensorView->getSize(), size * 2);
+    }
+}
+
+TEST(PgHelperAllgathervTest, ValidatesSizesAndPreservesCollectiveOnOutputMismatch)
+{
+    using tensorrt_llm::pg_utils::PgHelper;
+    using tensorrt_llm::testing::StubProcessGroup;
+
+    // Valid 2-rank control.
+    {
+        auto pg = c10::make_intrusive<StubProcessGroup>(0, 2,
+            [](at::Tensor& out, at::Tensor& in)
+            {
+                int64_t const maxSize = in.numel();
+                out.narrow(0, 0, maxSize).copy_(in);
+                auto peer = torch::tensor({30, 40, 50}, out.options());
+                out.narrow(0, maxSize, 3).copy_(peer);
+            });
+        PgHelper helper{pg};
+        std::vector<int64_t> input{10, 20};
+        std::vector<int64_t> output(5, 0);
+        std::vector<int> sizes{2, 3};
+        EXPECT_TRUE(helper.allgatherv(std::ref(input), std::ref(output), sizes));
+        EXPECT_EQ(pg->allgatherCount(), 1);
+        EXPECT_EQ(output, (std::vector<int64_t>{10, 20, 30, 40, 50}));
+    }
+
+    // Mismatched sizes vector length rejected before collective.
+    {
+        auto pg = c10::make_intrusive<StubProcessGroup>(0, 2);
+        PgHelper helper{pg};
+        std::vector<int64_t> input{1, 2};
+        std::vector<int64_t> output(2, 0);
+        std::vector<int> sizes{2};
+        EXPECT_THROW(helper.allgatherv(std::ref(input), std::ref(output), sizes), tc::TllmException);
+        EXPECT_EQ(pg->allgatherCount(), 0);
+    }
+
+    // Negative peer count rejected before collective.
+    {
+        auto pg = c10::make_intrusive<StubProcessGroup>(0, 2);
+        PgHelper helper{pg};
+        std::vector<int64_t> input{1, 2};
+        std::vector<int64_t> output(1, 0);
+        std::vector<int> sizes{2, -1};
+        EXPECT_THROW(helper.allgatherv(std::ref(input), std::ref(output), sizes), tc::TllmException);
+        EXPECT_EQ(pg->allgatherCount(), 0);
+    }
+
+    // Rank-local output size mismatch runs the collective first so peers complete, then throws.
+    {
+        auto pg = c10::make_intrusive<StubProcessGroup>(
+            0, 2, [](at::Tensor& out, at::Tensor& in) { out.narrow(0, 0, in.numel()).copy_(in); });
+        PgHelper helper{pg};
+        std::vector<int64_t> input{1, 2};
+        std::vector<int64_t> wrongOutput(3, 0);
+        std::vector<int> sizes{2, 2};
+        EXPECT_THROW(helper.allgatherv(std::ref(input), std::ref(wrongOutput), sizes), tc::TllmException);
+        EXPECT_EQ(pg->allgatherCount(), 1);
     }
 }
