@@ -472,6 +472,11 @@ def test_chat_placeholder_and_disabled_encoder(
     assert model.embedding_dim == text.hidden_size
     assert model.embedding_dtype == torch.bfloat16
     assert model.text_embedding_layer.weight is model.llm.model.w["embed"]
+    embed = model.llm.model.w["embed"]
+    with torch.no_grad():
+        embed.copy_(
+            torch.arange(embed.numel(), dtype=torch.float32).reshape(embed.shape).to(embed.dtype)
+        )
     assert model.text_embedding_layer(torch.tensor([1])).shape == (1, text.hidden_size)
     assert model.llm.model.supports_prefill_cuda_graph is True
     text_only = model.prepare_breakable_cuda_graph_inputs({"input_ids": torch.tensor([1, 2])})

@@ -4910,6 +4910,15 @@ class TestStagedSave:
 
 
             output = SimpleNamespace(save=save)
+            # torch.compile() in NGC 26.11 PyTorch (pytorch/pytorch#198747) hashes torch_key
+            # and triton_key on background threads that open files. Wait for those tasks so the
+            # descriptor snapshot below is stable; remove once no supported build prefetches them.
+            codecache = sys.modules.get("torch._inductor.codecache")
+            if codecache is not None:
+                for key_name in ("torch_key", "triton_key"):
+                    key_fn = getattr(codecache, key_name, None)
+                    if callable(key_fn) and hasattr(key_fn, "prefetch"):
+                        key_fn()
             held = set()
             for name in os.listdir("/proc/self/fd"):
                 try:
@@ -4921,33 +4930,42 @@ class TestStagedSave:
             while free < 4:  # the limit bounds descriptor numbers, not their count
                 free += limit not in held
                 limit += 1
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
-            probe = [os.open(os.devnull, os.O_RDONLY) for _ in range(4)]
+            probe = []
             try:
-                os.open(os.devnull, os.O_RDONLY)
-            except OSError as e:
-                assert e.errno == errno.EMFILE, e
-            else:
-                raise AssertionError("more than four descriptors are free")
-            for fd in probe:
-                os.close(fd)
-            try:
-                if kind == "mp4":
-                    paths = [out / f"vid_{i}" for i in range(5)]
-                    _save_video_files(output, paths, {"format": "mp4"})
+                for _ in range(4):
+                    probe.append(os.open(os.devnull, os.O_RDONLY))
+                try:
+                    extra = os.open(os.devnull, os.O_RDONLY)
+                except OSError as e:
+                    assert e.errno == errno.EMFILE, e
                 else:
-                    _save_tensor_files(output, [out / f"vid_{i}.pt" for i in range(5)], "pt")
-            except OSError as e:
-                print("refused:", e)
-            else:
-                print("published")
+                    os.close(extra)
+                    raise AssertionError("more than four descriptors are free")
+                while probe:
+                    os.close(probe.pop())
+                try:
+                    if kind == "mp4":
+                        paths = [out / f"vid_{i}" for i in range(5)]
+                        _save_video_files(output, paths, {"format": "mp4"})
+                    else:
+                        _save_tensor_files(output, [out / f"vid_{i}.pt" for i in range(5)], "pt")
+                except OSError as e:
+                    print("refused:", e)
+                else:
+                    print("published")
+            finally:
+                while probe:
+                    os.close(probe.pop())
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
             """
         )
         result = subprocess.run(
             [sys.executable, "-c", script, str(tmp_path), kind],
             capture_output=True,
             text=True,
+            env={**os.environ, "CBTS_PERIODIC_SAVE_SECONDS": "3600"},
             timeout=600,
         )
         assert result.returncode == 0, result.stderr

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import build_pool_targets as targets
 import pytest
+from utils.fd_utils import open_fd_inodes
 
 from tensorrt_llm import _jit_share
 from tensorrt_llm._torch import build_pool
@@ -351,6 +352,22 @@ def test_a_later_batch_starts_the_workers_the_gpu_had_no_room_for(
     assert pool._workers_started == 2
 
 
+def _track_thread_pipes(monkeypatch: pytest.MonkeyPatch) -> set[tuple[int, int]]:
+    owner_tid = threading.get_ident()
+    real_pipe = os.pipe
+    pipe_inodes: set[tuple[int, int]] = set()
+
+    def tracking_pipe() -> tuple[int, int]:
+        r, w = real_pipe()
+        if threading.get_ident() == owner_tid:
+            st = os.fstat(r)
+            pipe_inodes.add((st.st_dev, st.st_ino))
+        return r, w
+
+    monkeypatch.setattr(build_pool.os, "pipe", tracking_pipe)
+    return pipe_inodes
+
+
 def test_a_worker_that_cannot_start_leaves_no_descriptor_open(
     pool: BuildPool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -363,13 +380,14 @@ def test_a_worker_that_cannot_start_leaves_no_descriptor_open(
         raise OSError(errno.EMFILE, "Too many open files")
 
     monkeypatch.setattr(build_pool.tempfile, "TemporaryFile", no_file)
-    before = len(os.listdir("/proc/self/fd"))
+    opened_pipes = _track_thread_pipes(monkeypatch)
     with pool.pass_scope():
         results = pool.build([_record(tmp_path / "a", 1)]) + pool.build(
             [_record(tmp_path / "b", 2)]
         )
     assert [result.status for result in results] == ["refused", "refused"]
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert len(opened_pipes) >= 2
+    assert opened_pipes.isdisjoint(open_fd_inodes())
     assert len(starts) == 1 and pool._workers_started == 0
 
 
@@ -536,21 +554,36 @@ def test_a_worker_whose_serving_thread_does_not_start_is_not_counted(
     """A worker whose serving thread does not start ends at once and is not counted: the pass
     starts no other, its builds are left to the caller, and its pipes are closed."""
     start = threading.Thread.start
+    starts = []
 
     def no_serving_thread(thread: threading.Thread) -> None:
         if thread.name.startswith("tllm-build-pool-"):
+            starts.append(1)
             raise RuntimeError("can't start new thread")
         start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", no_serving_thread)
-    before = len(os.listdir("/proc/self/fd"))
+    owner_tid = threading.get_ident()
+    real_temporary_file = build_pool.tempfile.TemporaryFile
+    stderr_files = []
+
+    def tracking_temporary_file(*args, **kwargs):
+        f = real_temporary_file(*args, **kwargs)
+        if threading.get_ident() == owner_tid:
+            stderr_files.append(f)
+        return f
+
+    monkeypatch.setattr(build_pool.tempfile, "TemporaryFile", tracking_temporary_file)
+    opened_pipes = _track_thread_pipes(monkeypatch)
     with pool.pass_scope():
         results = pool.build([_record(tmp_path / "a", 1)]) + pool.build(
             [_record(tmp_path / "b", 2)]
         )
     assert [result.status for result in results] == ["refused", "refused"]
-    assert pool._workers_started == 0
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert len(starts) == 1 and pool._workers_started == 0
+    assert len(opened_pipes) >= 2
+    assert opened_pipes.isdisjoint(open_fd_inodes())
+    assert len(stderr_files) == 1 and stderr_files[0].closed
 
 
 def test_a_build_that_finds_its_kernel_made_ends_present(pool: BuildPool, tmp_path: Path) -> None:
