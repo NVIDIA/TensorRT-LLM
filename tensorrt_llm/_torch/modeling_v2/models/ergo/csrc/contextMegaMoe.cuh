@@ -15,14 +15,65 @@
 // Every tile's math, the norms and the combine order are unchanged: outputs equal the DeepGEMM kernel's bit for bit.
 // With kNumSharedExperts == 2 the launch also runs the 8192-wide BF16 shared expert as tasks of its scheduler:
 // up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) before the routed tasks, down projection
-// tiles after them (before them when one wave holds them). Both write BF16 rows to the caller's buffers through TMA;
-// the routed output is unchanged.
+// tiles after them, or before them when this rank's routed work is light. Both write BF16 rows to the caller's buffers
+// through TMA; the routed output is unchanged.
 #pragma once
 
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
 
 namespace deep_gemm
 {
+
+//! DeepGEMM's MegaMoE schedule with the BF16 shared expert: its up projections first (they need no dispatch), then its
+//! down projections before the routed tasks when this rank's routed work is light (fewer than kEarlyRatio routed M
+//! blocks per shared M block: an unbalanced step, whose rank waits on NVLink anyway) or one wave holds them, after
+//! the routed tasks otherwise.
+template <typename Base, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumSMs, uint32_t kEarlyRatio>
+struct ContextSharedScheduler : Base
+{
+    using Base::Base;
+    using task_info_t = typename Base::task_info_t;
+
+    template <sched::BlockPhase kPhase>
+    CUTLASS_DEVICE void shared_tasks(uint32_t const& num_tokens, uint32_t const& lane_idx)
+    {
+        if constexpr (kPhase == sched::BlockPhase::SharedLinear1)
+            this->template shared_mainloop<kPhase, Base::SHARED_L1_SHAPE_N, Base::SHARED_L1_SHAPE_K>(
+                num_tokens, lane_idx, this->workspace.get_shared_l1_task_count_ptr());
+        else
+            this->template shared_mainloop<kPhase, Base::SHARED_L2_SHAPE_N, Base::SHARED_L2_SHAPE_K>(
+                num_tokens, lane_idx, this->workspace.get_shared_l2_task_count_ptr());
+    }
+
+    CUTLASS_DEVICE void mainloop(uint32_t const& num_tokens)
+    {
+        auto const lane_idx = ptx::get_lane_idx();
+        constexpr uint32_t kNumSharedL2Clusters = Base::SHARED_L2_SHAPE_N / BLOCK_N / 2;
+        uint32_t const num_shared_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
+        shared_tasks<sched::BlockPhase::SharedLinear1>(num_tokens, lane_idx);
+        this->fetch_expert_recv_count();
+        bool const early = this->num_total_m_blocks < kEarlyRatio * num_shared_m_blocks
+            or num_shared_m_blocks * kNumSharedL2Clusters <= kNumSMs / 2;
+        if (early)
+            shared_tasks<sched::BlockPhase::SharedLinear2>(num_tokens, lane_idx);
+
+        // Keep the base schedule's wait -> claim -> publish order.
+        task_info_t task_info;
+        do
+        {
+            this->task_info_empty_barriers[this->sched_stage_idx].wait(this->sched_phase ^ 1);
+            task_info = this->get_next_task();
+            if (task_info.is_valid())
+                this->publish_task(task_info, lane_idx);
+        } while (task_info.is_valid());
+        if (not early)
+            shared_tasks<sched::BlockPhase::SharedLinear2>(num_tokens, lane_idx);
+
+        // Sentinel.
+        this->task_info_empty_barriers[this->sched_stage_idx].wait(this->sched_phase ^ 1);
+        this->publish_task(task_info_t(sched::BlockPhase::None, 0, 0, 0, 0, 0, 0, 0), lane_idx);
+    }
+};
 
 template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediateHidden, uint32_t kNumExperts,
     uint32_t kNumSharedExperts, uint32_t kNumTopk, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
@@ -303,9 +354,12 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
     cudaGridDependencySynchronize();
 
     // Task scheduler
-    auto scheduler = sched::MegaMoEScheduler<BLOCK_M, BLOCK_N, BLOCK_K, L1_SHAPE_N, L1_SHAPE_K, L2_SHAPE_N, L2_SHAPE_K,
-        kNumExpertsPerRank, kNumSMs, kNumRanks, kNumRingBlocks, kNumSharedExperts>(workspace,
-        shared_storage.task_info_full_barriers, shared_storage.task_info_empty_barriers, shared_storage.task_infos);
+    using base_scheduler_t = sched::MegaMoEScheduler<BLOCK_M, BLOCK_N, BLOCK_K, L1_SHAPE_N, L1_SHAPE_K, L2_SHAPE_N,
+        L2_SHAPE_K, kNumExpertsPerRank, kNumSMs, kNumRanks, kNumRingBlocks, kNumSharedExperts>;
+    using scheduler_t = cute::conditional_t<kBf16Shared,
+        ContextSharedScheduler<base_scheduler_t, BLOCK_M, BLOCK_N, kNumSMs, /*kEarlyRatio=*/4>, base_scheduler_t>;
+    auto scheduler = scheduler_t(workspace, shared_storage.task_info_full_barriers,
+        shared_storage.task_info_empty_barriers, shared_storage.task_infos);
 
     // MMA pipeline and TMA phases
     uint32_t stage_idx = 0, phase = 0;

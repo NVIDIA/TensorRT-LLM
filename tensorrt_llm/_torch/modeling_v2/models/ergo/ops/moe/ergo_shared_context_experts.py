@@ -46,6 +46,11 @@ class ErgoSharedContextExperts(OpWrapper):
             "down projection",
             spec=dict(exchange_rows=_UNEVEN_ROWS, routes="uniform"),
         ),
+        Cell(
+            why="two full DEP8 context ranks beside 16-row ranks: little routed work, so the full "
+            "ranks project the shared expert down before their routed tasks",
+            spec=dict(exchange_rows=(8192, 8192) + (16,) * 6, routes="uniform"),
+        ),
     )
 
     note = """
@@ -54,8 +59,8 @@ class ErgoSharedContextExperts(OpWrapper):
 
     The shared expert's tiles run on the routed stages of the same persistent launch: its up
     projection before the routed tasks, and its down projection after them, or before them when
-    one wave holds it. Both round to BF16 as the BF16 GEMMs do, and the up projection takes
-    `relu(x)^2` in fp32 as `ergo_relu2` does.
+    this rank's routed work is light or one wave holds it. Both round to BF16 as the BF16 GEMMs
+    do, and the up projection takes `relu(x)^2` in fp32 as `ergo_relu2` does.
 
     The cells run on eight ranks over two GB300 trays. No CI stage launches one process per rank
     across trays, so `ops/moe/_ergo_shared_context_experts_rank_job.py` runs them by hand under

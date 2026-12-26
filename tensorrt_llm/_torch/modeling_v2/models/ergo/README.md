@@ -302,9 +302,10 @@ workers can send MXFP8 rows directly to expert owners. This requires
   normalization. The rank of an expert adds the partial squared norms of each
   route row and sends one sum to the token owner. The same launch runs the
   BF16 shared expert of the rank's own rows: its up projection before the
-  routed experts and its down projection after them, or before them when one
-  wave holds it. Each rank requests an additional 4.44 GiB of symmetric
-  memory (4.5 GiB with 512 MiB multicast alignment).
+  routed experts and its down projection after them, or before them when the
+  rank has little routed work or one wave holds it. Each rank requests an
+  additional 4.44 GiB of symmetric memory (4.5 GiB with 512 MiB multicast
+  alignment).
   The kernel reads the existing MXFP4 expert weights. When all ranks accept
   the layout, it runs for 1 to 8,192 rows per rank, including idle ranks
   padded with a single row. KV sizing and serving use the same exchange.
