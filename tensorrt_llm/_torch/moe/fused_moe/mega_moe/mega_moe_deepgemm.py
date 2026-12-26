@@ -22,6 +22,7 @@ weight transform. The backend owns SymmBuffer allocation and reuse.
 
 from __future__ import annotations
 
+import os
 from types import ModuleType
 from typing import Dict, List, Optional, Tuple
 
@@ -87,6 +88,18 @@ _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
 # activation constants and the tile, never on a layer's weights, so later
 # layers with the same key would only repeat the same ladder.
 _MEGA_MOE_PRIMED_TILES: set = set()
+
+
+def _get_dispatch_options(dg: ModuleType, *, default_on_gb300: bool = False):
+    override = os.environ.get("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
+    if override is None:
+        if not default_on_gb300 or "GB300" not in torch.cuda.get_device_name():
+            return None
+    elif override != "1":
+        return None
+    if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
+        return dg.MegaMoEDispatchOptions(zero_skip=True)
+    return None
 
 
 class _DeepGemmTimeoutProxy:
@@ -331,6 +344,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     input_requirement = descriptor.input_requirement
 
+    _dispatch_options = None
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -569,6 +583,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         # paying that on every forward (``run_moe`` path) shows up in host-side
         # CPU overhead even though the underlying ``import`` is cached by Python.
         self._dg = _import_deep_gemm()
+        self._dispatch_options = _get_dispatch_options(self._dg)
         _register_timeout_proxy(self._dg)
 
         # NVLink SymmBuffer activation workspace. Allocation is a
@@ -823,6 +838,10 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
 
+    def enable_gb300_dispatch_by_default(self) -> None:
+        """Apply the model's dispatch policy before warmup and graph capture."""
+        self._dispatch_options = _get_dispatch_options(self._dg, default_on_gb300=True)
+
     def _launch_kernel(
         self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None
     ) -> None:
@@ -833,6 +852,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             fc1=self._t_l1,
             fc2=self._t_l2,
             deep_gemm=self._dg,
+            dispatch_options=self._dispatch_options,
             activation=self.dg_activation,
             activation_clamp=self.act_clamp,
             fast_math=self.fast_math,
@@ -865,6 +885,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.act_alpha,
             self.act_beta,
             self.fast_math,
+            self._dispatch_options,
             str(buf.x.device),
         )
         if key in _MEGA_MOE_PRIMED_TILES:
