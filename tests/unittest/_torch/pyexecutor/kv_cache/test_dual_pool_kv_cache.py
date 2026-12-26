@@ -129,6 +129,9 @@ def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
     engine.cuda_graph_batch_sizes = []
     engine.cuda_graph_padding_enabled = False
