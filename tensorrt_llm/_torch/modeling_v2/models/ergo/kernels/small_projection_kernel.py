@@ -37,6 +37,8 @@ SPLITS = 11
 JOINT_TILES = (SHARED + EXPERTS) // TILE_M
 # A TP8 rank's QKV rows: eight query heads, one key head and one value head.
 QKV_WIDTH = 1280
+# Shared memory for the stage ring; leaves room for barriers and alignment.
+RING_BYTES = 224 * 1024
 
 
 class ErgoSmallProjectionKernel:
@@ -50,7 +52,12 @@ class ErgoSmallProjectionKernel:
     """
 
     def __init__(
-        self, enable_pdl: bool, rows: int = ROWS, input_width: int = INPUT_WIDTH, qkv: bool = False
+        self,
+        enable_pdl: bool,
+        rows: int = ROWS,
+        input_width: int = INPUT_WIDTH,
+        qkv: bool = False,
+        ring_bytes: int = RING_BYTES,
     ) -> None:
         self.enable_pdl = enable_pdl
         self.rows = rows
@@ -67,7 +74,7 @@ class ErgoSmallProjectionKernel:
         self.input_bytes = self.tile_n * TILE_K * 2
         self.stage_bytes = WEIGHT_BYTES + self.input_bytes
         # The first load wave fits the shortest K partition. Reserve room for alignment and barriers.
-        self.stages = min(self.k // TILE_K // self.split, (224 * 1024) // self.stage_bytes)
+        self.stages = min(self.k // TILE_K // self.split, ring_bytes // self.stage_bytes)
         self.barriers = 2 * self.stages + 1
         self.smem_bytes = self.stages * self.stage_bytes + 1024 + 128 + 8 * (self.barriers + 1)
 

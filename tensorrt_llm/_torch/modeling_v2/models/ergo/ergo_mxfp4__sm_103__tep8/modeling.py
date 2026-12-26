@@ -184,8 +184,9 @@ class DecodeTarget(PagedTarget):
             if graph_pdl and (route_rows or output_rows):
                 from ..kernels.small_projection import SharedProjectionPlan
 
+                # At two to four requests the joint and QKV grids fit beside the short joins' CTAs.
                 self._shared_projection = SharedProjectionPlan.build(
-                    device, layers, route_rows, qkv_rows, output_rows
+                    device, layers, route_rows, qkv_rows, output_rows, fit_rows=qkv_rows
                 )
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 if (

@@ -56,6 +56,24 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.5)
 
 
+def test_short_ring_matches_full_ring() -> None:
+    """The TEP8 joint and QKV grids staged in the smaller ring give the same bits."""
+    rows = range(2 * QUERY_ROWS, 4 * QUERY_ROWS + 1, QUERY_ROWS)
+    device = torch.device("cuda")
+    full = SharedProjectionPlan(device, rows, qkv_rows=rows)
+    short = SharedProjectionPlan(device, rows, qkv_rows=rows, fit_rows=rows)
+    rng = torch.Generator(device="cuda").manual_seed(31)
+    up = (0.02 * torch.randn(1024, 8192, device="cuda", generator=rng)).bfloat16()
+    router = (0.02 * torch.randn(256, 8192, device="cuda", generator=rng)).bfloat16()
+    qkv = (0.02 * torch.randn(1280, 8192, device="cuda", generator=rng)).bfloat16()
+    for n in rows:
+        x = torch.randn(n, 8192, device="cuda", generator=rng).bfloat16()
+        a = full.up_router(x, up.t(), router)
+        b = short.up_router(x, up.t(), router)
+        assert all(torch.equal(p, q) for p, q in zip(a, b, strict=True))
+        assert torch.equal(full.qkv(x, qkv.t()), short.qkv(x, qkv.t()))
+
+
 @pytest.mark.parametrize("cell", ergo_prefetch_weights.CELLS, ids=lambda cell: cell.why)
 def test_prefetch_preserves_weights(cell, certifying) -> None:  # noqa: F811
     certifying(ergo_prefetch_weights)

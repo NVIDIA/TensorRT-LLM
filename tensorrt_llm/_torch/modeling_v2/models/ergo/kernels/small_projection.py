@@ -19,6 +19,7 @@ from .small_projection_kernel import (
     JOINT_TILES,
     OUTPUT_WIDTH,
     QKV_WIDTH,
+    RING_BYTES,
     ROWS,
     SHARED,
     SPLITS,
@@ -26,11 +27,18 @@ from .small_projection_kernel import (
     ErgoSmallProjectionKernel,
 )
 
+# A ring this small lets a cooperative grid be resident beside four short-join CTAs on an SM.
+FIT_RING_BYTES = 200 * 1024
 
-def _compile(rows: int, width: int, enable_pdl: bool, qkv: bool = False):
+
+def _compile(
+    rows: int, width: int, enable_pdl: bool, qkv: bool = False, ring_bytes: int = RING_BYTES
+):
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     return cute.compile(
-        ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv), *([Int64(0)] * 7), stream
+        ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv, ring_bytes),
+        *([Int64(0)] * 7),
+        stream,
     )
 
 
@@ -114,12 +122,14 @@ class SharedProjectionPlan:
         route_rows: range,
         qkv_rows: range = range(0),
         output_rows: range = range(0),
+        fit_rows: range = range(0),
     ) -> "SharedProjectionPlan | None":
         """Prepare the local workspace only for supported devices and matrix layouts.
 
         Steps of `route_rows` rows route from the joint projection, and one launch projects
         their shared rows down. Steps of `qkv_rows` rows also project QKV, and steps of
-        `output_rows` rows the attention output.
+        `output_rows` rows the attention output. The joint and QKV grids of `fit_rows` stage a
+        ring of `FIT_RING_BYTES`.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -139,7 +149,7 @@ class SharedProjectionPlan:
         if not eligible:
             return None
         with torch.cuda.device(device):
-            return cls(device, route_rows, qkv_rows, output_rows)
+            return cls(device, route_rows, qkv_rows, output_rows, fit_rows)
 
     def __init__(
         self,
@@ -147,14 +157,21 @@ class SharedProjectionPlan:
         route_rows: range,
         qkv_rows: range = range(0),
         output_rows: range = range(0),
+        fit_rows: range = range(0),
     ) -> None:
         self.route_rows = route_rows
         self.qkv_rows = qkv_rows
         self.output_rows = output_rows
         rows = sorted({*route_rows, *qkv_rows, *output_rows})
-        self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
+
+        def ring(n: int) -> int:
+            return FIT_RING_BYTES if n in fit_rows else RING_BYTES
+
+        self._up = {n: _compile(n, OUTPUT_WIDTH, True, ring_bytes=ring(n)) for n in route_rows}
         self._route = {n: _compile_route(n) for n in route_rows}
-        self._qkv = {n: _compile(n, OUTPUT_WIDTH, True, qkv=True) for n in qkv_rows}
+        self._qkv = {
+            n: _compile(n, OUTPUT_WIDTH, True, qkv=True, ring_bytes=ring(n)) for n in qkv_rows
+        }
         self._down = {n: _compile(n, SHARED, True) for n in output_rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
