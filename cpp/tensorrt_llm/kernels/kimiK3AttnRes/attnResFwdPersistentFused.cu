@@ -415,7 +415,10 @@ __global__ void __launch_bounds__(BLK, 1)
         }
     }
 
-    const uint32_t my_v_tmem = comp_tid >= 0 ? plan.tmem_base + group * TMEM_V_COLS_PER_GROUP : 0;
+    // tcgen05.ld/st .32x32b: warp w may only access TMEM lanes 32 * (w % 4) .. 32 * (w % 4) + 31 (PTX ISA, Tensor
+    // Memory access restrictions), so the address's lane field (bits 31:16) must name the warp's lane quadrant.
+    const uint32_t my_v_tmem
+        = comp_tid >= 0 ? plan.tmem_base + group * TMEM_V_COLS_PER_GROUP + (((wid % 4) * 32u) << 16) : 0;
     float q_cache[ACC_PER_THREAD];
     if (comp_tid >= 0)
     {
