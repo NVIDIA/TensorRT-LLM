@@ -51,6 +51,7 @@ from ci_test_runner.results import (  # noqa: E402
     print_xml_failure_summary,
 )
 from test_rerun import load_rerun_policy  # noqa: E402
+from timeout_snapshot import finalize as finalize_timeouts  # noqa: E402
 
 # Exit codes. Callers treat EXIT_TESTS_FAILED as a deterministic test failure
 # (no infra retry); EXIT_SETUP_FAILED and EXIT_INTERNAL_ERROR mean the run did
@@ -212,6 +213,10 @@ def run(args):
         print(f"No isolated tests to run for stage {stage_name}")
 
     print_banner("RESULT MERGING", char="-")
+    # Compare the per-step timeout snapshots with the real results before merge_results
+    # rewrites results.xml and deletes the isolated results: results-timeout.xml keeps only
+    # the tests that never got a real result.
+    finalize_timeouts(output_dir, stage_name)
     merge_results(output_dir, stage_name, outcomes)
 
     print_banner(f"TEST EXECUTION COMPLETE — stage [{stage_name}]")

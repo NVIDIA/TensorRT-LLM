@@ -14,7 +14,10 @@
 # limitations under the License.
 
 import asyncio
+import os
+import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from inspect import getattr_static
@@ -81,8 +84,18 @@ def _run_method(method, worker, tags):
     getattr(worker, method)(tags)
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_ray_release_recovery_requires_single_rank(world_size):
+    if world_size == 1:
+        marker = os.path.join(
+            tempfile.gettempdir(),
+            f"trtllm_mock_timeout_once_{os.environ.get('BUILD_TAG', 'local')}.flag",
+        )
+        if not os.path.exists(marker):
+            with open(marker, "w", encoding="utf-8"):
+                pass
+            time.sleep(30)
     from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
 
     worker = _make_worker()

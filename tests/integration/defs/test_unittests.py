@@ -390,11 +390,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     # for MoE by prefixing with "moe-" (CI only collects files starting
     # with "results" for JUnit reporting). Their unfinished tests go to a
     # separate file too, so the stage does not report them as terminated
-    # unexpectedly from the shared unfinished_test.txt. Otherwise, MoE sub-test
-    # history can contain only terminated unexpectedly errors without corresponding
-    # passing results, skewing the test quality metrics.
+    # unexpectedly. Otherwise, MoE sub-test history can contain only
+    # terminated unexpectedly errors without corresponding passing results,
+    # skewing the test quality metrics.
     case_path = case.rstrip("/")
-    unfinished_test_path = None
     if case_path == "unittest/_torch/moe" or case_path.startswith(
             "unittest/_torch/moe/"):
         output_xml = os.path.join(output_dir,
@@ -404,6 +403,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
+        # Keep the inner pytest's unfinished tests separate from the outer
+        # unfinished_test.txt so timeout_snapshot.py can snapshot and clear each.
+        unfinished_test_path = os.path.join(
+            output_dir, f'unfinished-sub-unittests-{case_fn}.txt')
     report_id = str(uuid.uuid4())
     request.node.user_properties.extend([
         ("unittest_report", os.path.basename(output_xml)),
@@ -422,10 +425,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         "--periodic-junit",
         "--periodic-batch-size=1",
         "--periodic-save-unfinished-test",
+        f"--periodic-unfinished-test-path={unfinished_test_path}",
         "--periodic-hang-traceback",
     ]
-    if unfinished_test_path:
-        command += [f"--periodic-unfinished-test-path={unfinished_test_path}"]
 
     if test_prefix:
         command += [f"--test-prefix={test_prefix}"]
