@@ -1042,6 +1042,21 @@ def test_mistral_extract_llama_4_scaling_params():
     )
     assert modeling_mistral._extract_llama_4_scaling_params(native_obj_cfg) == (0.2, 8192)
 
+    # HF rope_scaling fallback (Transformers v4 style) and top-level attribute fallback.
+    rope_scaling_cfg = SimpleNamespace(
+        rope_scaling={
+            "type": "yarn",
+            "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(rope_scaling_cfg) == (0.1, 16384)
+    top_level_cfg = SimpleNamespace(
+        llama_4_scaling_beta=0.1,
+        original_max_position_embeddings=16384,
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(top_level_cfg) == (0.1, 16384)
+
     # Standard YaRN / plain Mistral without llama_4_scaling_beta -> disabled.
     yarn_only_cfg = SimpleNamespace(
         rope_parameters={"type": "yarn", "original_max_position_embeddings": 16384}
@@ -1105,8 +1120,14 @@ def test_mistral_attention_llama_4_scaling_matches_hf(fused_qkv, dtype):
     torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
     torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)
 
-    # Disabled config must be a strict no-op.
+    # Disabled config must be a strict no-op while preserving the base RoPE layout contract.
     attn.llama_4_scaling_beta = None
-    noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
-    assert noop_k is None and noop_v is None
-    torch.testing.assert_close(noop_q, qkv, rtol=0, atol=0)
+    if fused_qkv:
+        noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        assert noop_k is None and noop_v is None
+        torch.testing.assert_close(noop_q, qkv, rtol=0, atol=0)
+    else:
+        noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        torch.testing.assert_close(noop_q, q_orig, rtol=0, atol=0)
+        torch.testing.assert_close(noop_k, k_orig, rtol=0, atol=0)
+        torch.testing.assert_close(noop_v, v_orig, rtol=0, atol=0)
