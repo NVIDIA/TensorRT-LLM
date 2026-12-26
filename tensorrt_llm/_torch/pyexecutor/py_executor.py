@@ -132,7 +132,8 @@ from .config_utils import configured_disagg_role, is_decode_only
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             KvCacheConnectorShutdownIncomplete,
                                             is_one_token_request)
-from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
+from .connectors.kv_cache_layout import (KvCacheLayout,
+                                         build_kv_cache_layout_v2,
                                          has_state_layers)
 from .context_logits_plan import FULL_CONTEXT_LOGITS_KEY, context_logits_rows
 from .conversation_activity import ConversationActivityTracker
@@ -1694,6 +1695,17 @@ class PyExecutor:
         self._sync_kv_cache_disk_poison_cp = (self._check_kv_cache_disk_poison
                                               and getattr(
                                                   self.dist, "cp_size", 1) > 1)
+        if (self._defer_generation_only_release
+                and self._check_kv_cache_disk_poison
+                and self.kv_cache_transceiver is not None
+                and not ctx_only_skip_gen_sync_enabled(
+                    configured_disagg_role(getattr(self, "llm_args", None)))
+                and self._dist_size(self.dist, "pp_size") == 1
+                and self.enable_attention_dp
+                and getattr(self.dist, "tp_size", 1) > 1
+                and self.dist.mapping.has_cp_helix()
+                and getattr(self.dist, "cp_size", 1) > 1):
+            self._defer_generation_only_release = False
         self._pending_disk_error: Optional[BaseException] = None
         self._deferred_forward_error_msg: Optional[str] = None
         self._last_forward_step_failed = False
@@ -2754,25 +2766,40 @@ class PyExecutor:
                 accepts_lower_tiers = getattr(self.kv_connector_manager,
                                               "accepts_cache_tiers_below_gpu",
                                               False) is True
-                if not capacity_only:
-                    if not accepts_lower_tiers:
-                        self._reject_non_gpu_cache_tiers(self.kv_cache_manager)
-                    self._reject_connector_prefix_without_block_reuse(
-                        self.kv_cache_manager)
-                if accepts_lower_tiers:
-                    self.kv_connector_manager.worker.bind_kv_cache_manager(
-                        self.kv_cache_manager)
-                else:
-                    bind_mapping = getattr(self.kv_connector_manager.worker,
-                                           "_bind_mapping", None)
-                    if callable(bind_mapping):
-                        bind_mapping(self.dist.mapping)
-                layout = build_kv_cache_layout_v2(self.kv_cache_manager)
-                self.kv_connector_manager.reject_flat_only_scheduler(
-                    len(layout.groups))
-                window = (layout.groups[0].window_size
-                          if len(layout.groups) == 1 else None)
-                self.kv_connector_manager.warn_flat_scheduler_under_swa(window)
+                sync_pre_layout = (
+                    getattr(self.kv_connector_manager,
+                            "defers_staging_wb_admission", False) is True
+                    and getattr(self.dist, "mapping", None) is not None
+                    and self.dist.mapping.world_size > 1)
+                layout: Optional[KvCacheLayout] = None
+                pre_layout_error: Optional[BaseException] = None
+                try:
+                    if not capacity_only:
+                        if not accepts_lower_tiers:
+                            self._reject_non_gpu_cache_tiers(
+                                self.kv_cache_manager)
+                        self._reject_connector_prefix_without_block_reuse(
+                            self.kv_cache_manager)
+                    if accepts_lower_tiers:
+                        self.kv_connector_manager.worker.bind_kv_cache_manager(
+                            self.kv_cache_manager)
+                    layout = build_kv_cache_layout_v2(self.kv_cache_manager)
+                    self.kv_connector_manager.reject_flat_only_scheduler(
+                        len(layout.groups))
+                    window = (layout.groups[0].window_size
+                              if len(layout.groups) == 1 else None)
+                    self.kv_connector_manager.warn_flat_scheduler_under_swa(
+                        window)
+                except BaseException as error:
+                    if not sync_pre_layout:
+                        raise
+                    pre_layout_error = error
+                if sync_pre_layout:
+                    from .kv_cache.kv_cache_manager_v2 import \
+                        _raise_on_every_rank
+                    _raise_on_every_rank(pre_layout_error, self.dist.mapping,
+                                         "KV connector layout setup")
+                assert layout is not None
                 try:
                     self.kv_connector_manager.worker.register_kv_cache_layout(
                         layout)
@@ -9842,10 +9869,13 @@ class PyExecutor:
 
                         self._update_request_states(scheduled_batch)
                         self._deferred_multistep_corrupted_error = None
-                        self._update_requests(
-                            sample_state,
-                            self.resource_manager,
-                            defer_disk_poison_check=stage_disk_sync)
+                        if stage_disk_sync:
+                            self._update_requests(sample_state,
+                                                  self.resource_manager,
+                                                  defer_disk_poison_check=True)
+                        else:
+                            self._update_requests(sample_state,
+                                                  self.resource_manager)
                         deferred_sample_corrupted = (
                             self._deferred_multistep_corrupted_error)
                         self._deferred_multistep_corrupted_error = None
@@ -9860,6 +9890,8 @@ class PyExecutor:
                                     sample_state,
                                     iteration_id=self.iter_counter)
 
+                            deferred_page_failed: Optional[
+                                DiskPageFailedError] = None
                             if self._is_kv_manager_v2:
                                 # Finalize V2 KV before transfer/response handling can
                                 # terminate the request.
@@ -9868,14 +9900,21 @@ class PyExecutor:
                                         scheduled_batch)
                                     self._update_v2_generation_resources(
                                         scheduled_batch)
-                                except CorruptedError as e:
+                                except (CorruptedError,
+                                        DiskPageFailedError) as e:
                                     if not stage_disk_sync:
                                         raise
-                                    deferred_poison_error = (poison_reason()
-                                                             or str(e))
+                                    if isinstance(e, DiskPageFailedError):
+                                        deferred_page_failed = e
+                                    else:
+                                        deferred_poison_error = (
+                                            poison_reason() or str(e))
+                        else:
+                            deferred_page_failed = None
                         if stage_disk_sync:
                             reason = self._check_kv_cache_disk_poison_after_sample(
-                                local_poison_override=deferred_poison_error)
+                                local_poison_override=deferred_poison_error,
+                                local_page_failed=deferred_page_failed)
                             if reason is not None:
                                 raise CorruptedError(
                                     f"KV cache manager is poisoned: {reason}")
@@ -11393,7 +11432,8 @@ class PyExecutor:
                                 try:
                                     self._update_v2_context_resources(
                                         scheduled_batch)
-                                except CorruptedError as e:
+                                except (CorruptedError,
+                                        DiskPageFailedError) as e:
                                     if not stage_disk_sync:
                                         raise
                                     self._pending_disk_error = e
@@ -11405,17 +11445,24 @@ class PyExecutor:
                 if self.previous_batch is not None and should_process_previous_batch:
                     if not (stage_disk_sync and getattr(
                             self, "_pending_disk_error", None) is not None):
-                        self._commit_kv_cache_stats(
-                            self.previous_batch.scheduled_requests)
+                        try:
+                            self._commit_kv_cache_stats(
+                                self.previous_batch.scheduled_requests)
+                        except (CorruptedError, DiskPageFailedError) as e:
+                            if not stage_disk_sync:
+                                raise
+                            self._pending_disk_error = e
                         # _process_previous_batch may terminate requests or resize
                         # generation KV caches, both of which can mutate V2 page
                         # indices used by the current batch's input preparation.
                         self._wait_for_model_engine_input_copy()
-                        if stage_disk_sync and self._is_kv_manager_v2:
+                        if (stage_disk_sync
+                                and self._is_kv_manager_v2 and getattr(
+                                    self, "_pending_disk_error", None) is None):
                             try:
                                 self._update_v2_generation_resources(
                                     self.previous_batch.scheduled_requests)
-                            except CorruptedError as e:
+                            except (CorruptedError, DiskPageFailedError) as e:
                                 self._pending_disk_error = e
                             v2_gen_updated = True
                 if stage_disk_sync:
@@ -11521,7 +11568,10 @@ class PyExecutor:
                             defer_kv_close and
                             (not self.active_requests or
                              (not can_queue and self.previous_batch is None))),
-                        sync_stage=not can_queue,
+                        sync_stage=(not can_queue
+                                    or (defer_kv_close
+                                        and not self.enable_attention_dp
+                                        and not self.active_requests)),
                     )
                     if defer_kv_close:
                         defer_kv_close = False
@@ -16193,6 +16243,7 @@ class PyExecutor:
             *,
             local_poison_override: Optional[str] = None,
             local_forward_failed: bool = False,
+            local_page_failed: Optional[DiskPageFailedError] = None,
             sync_stage_peers: bool = True) -> Optional[str]:
         if getattr(self, "_check_kv_cache_disk_poison", False) is not True:
             return None
@@ -16212,7 +16263,8 @@ class PyExecutor:
             display_reason = local_poison_override
         if sync_stage_peers:
             local_flag = ((1 if local_corrupted else 0)
-                          | (2 if local_forward_failed else 0))
+                          | (2 if local_forward_failed else 0)
+                          | (4 if local_page_failed is not None else 0))
             gathered, peer_label = self._gather_stage_disk_poison_flags(
                 local_flag)
             if gathered is not None:
@@ -16228,6 +16280,15 @@ class PyExecutor:
                     return (
                         f"disk KV cache poisoned on {peer_label} peer rank(s) {poisoned_ranks}"
                     )
+                page_failed_ranks = [
+                    rank for rank, row in enumerate(rows) if row[0] & 4
+                ]
+                if page_failed_ranks:
+                    if local_page_failed is not None:
+                        raise local_page_failed
+                    raise DiskPageFailedError(
+                        f"Disk page read preflight failed on {peer_label} peer rank(s) "
+                        f"{page_failed_ranks}")
                 fwd_failed_ranks = [
                     rank for rank, row in enumerate(rows) if row[0] & 2
                 ]
@@ -16235,6 +16296,8 @@ class PyExecutor:
                     raise RuntimeError(
                         f"model forward failed on {peer_label} peer rank(s) "
                         f"{fwd_failed_ranks}; see peer rank logs")
+        if display_reason is None and local_page_failed is not None:
+            raise local_page_failed
         return display_reason
 
     @nvtx_range("_update_requests")

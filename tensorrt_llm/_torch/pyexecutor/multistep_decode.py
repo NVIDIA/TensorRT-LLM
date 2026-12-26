@@ -115,6 +115,16 @@ class MultistepDecode:
         enabled = requested and not reasons
         if pure_tp and dist.tp_size > 1:
             votes = dist.tp_allgather_int64([int(requested), int(enabled)], prefer_cpu=True)
+            if (
+                bool(votes[:, 0].any())
+                and getattr(executor, "_check_kv_cache_disk_poison", False) is True
+            ):
+                raise ValueError(
+                    "kv_cache_config.disk_cache_size > 0 with KV cache manager V2 "
+                    "is not supported on multi-rank TP when "
+                    "TRTLLM_DSPARK_MULTISTEP_GRAPH is set; set disk_cache_size=0 "
+                    "or unset TRTLLM_DSPARK_MULTISTEP_GRAPH."
+                )
             enabled = bool(votes[:, 1].all())
             if bool(votes[:, 0].any()) and not enabled and not reasons:
                 reasons.append("the same opt-in and supported settings on all TP ranks")

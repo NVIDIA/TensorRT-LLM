@@ -3605,36 +3605,75 @@ TEST(DiskIoCoreTest, UnrepairableEmergencySlotFailsWritesClosedAndReleaseEpochTr
     auto hA = wb.registerOwnedFile(makeManagedFd(), inst);
     wb.reserveFileSlots(hA, kSlotBytes, kSlots);
 
-    // 65 simultaneous OOM failures exhaust the 64-entry detail table on hA, making slot 64 unrepairable.
+    // 65 simultaneous OOM failures on mapped slots retain exact per-slot order records and remain
+    // repairable, whereas an unknown-extent (-1) emergency failure is unrepairable.
     wb.injectFailureRecordAllocFailuresForTesting(65);
     for (size_t i = 0; i < 65; ++i)
     {
-        wb.recordUntrackedWriteFailure(hA->fd, hA->fileGeneration, static_cast<ssize_t>(i * kSlotBytes));
+        wb.recordUntrackedWriteFailure(
+            hA->fd, hA->fileGeneration, static_cast<ssize_t>(i * kSlotBytes), 0, nullptr, false, kSlotBytes, hA);
     }
-    ssize_t const unrepairablePos = static_cast<ssize_t>(64 * kSlotBytes);
+    ssize_t const slot64Pos = static_cast<ssize_t>(64 * kSlotBytes);
+    ssize_t const unrepairablePos = static_cast<ssize_t>(65 * kSlotBytes);
     ssize_t const healthyPos = static_cast<ssize_t>(70 * kSlotBytes);
+    EXPECT_FALSE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, slot64Pos, hA.get()));
+    EXPECT_FALSE(wb.preflightReadSource(hA->fd, slot64Pos));
+    auto const payload = makePattern(kSlotBytes, 0x3C);
+    // Slot 64 (the 65th simultaneous OOM failure) must repair cleanly via a full overwrite.
+    EXPECT_TRUE(wb.writePageSync(nullptr, hA->fd, hA->fileGeneration, slot64Pos, payload.data(), kSlotBytes));
+    EXPECT_TRUE(wb.preflightReadSource(hA->fd, slot64Pos));
+
+    // Record an unknown-extent (-1) OOM failure on slot 65 to exercise the fail-closed unrepairable path.
+    wb.injectFailureRecordAllocFailuresForTesting(1);
+    wb.recordUntrackedWriteFailure(hA->fd, hA->fileGeneration, unrepairablePos, 0, nullptr, false, -1, hA);
     EXPECT_TRUE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, unrepairablePos, hA.get()));
     EXPECT_FALSE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, healthyPos, hA.get()));
 
-    auto const payload = makePattern(kSlotBytes, 0x3C);
-    // Sync write to the unrepairable 65th slot must fail closed instead of returning success on an unreadable slot.
+    // Sync write to an unrepairable slot must fail closed instead of returning success on an unreadable slot.
     EXPECT_FALSE(wb.writePageSync(nullptr, hA->fd, hA->fileGeneration, unrepairablePos, payload.data(), kSlotBytes));
     EXPECT_TRUE(wb.writePageSync(nullptr, hA->fd, hA->fileGeneration, healthyPos, payload.data(), kSlotBytes));
     EXPECT_TRUE(wb.preflightReadSource(hA->fd, healthyPos));
 
-    // Async direct untracked write to the unrepairable slot must also fail closed.
-    auto directTx = std::make_shared<DiskIoTransfer>();
-    directTx->isRead = false;
-    directTx->writeBehind = &wb;
-    directTx->numBytes = kSlotBytes;
-    directTx->writes.push_back(
-        DiskIoWriteTask{hA->fd, unrepairablePos, payload.data(), hA->fileGeneration, nullptr, 0, {}, false, hA});
-    ASSERT_TRUE(directTx->acquireFileOps());
-    pool.submit(directTx);
-    directTx->wait();
-    EXPECT_FALSE(directTx->ok.load());
+    // Sync write with an explicit generation mismatch must reject without overwriting disk data.
+    auto const wrongGenPayload = makePattern(kSlotBytes, 0x9E);
+    EXPECT_FALSE(
+        wb.writePageSync(nullptr, hA->fd, hA->fileGeneration + 1, healthyPos, wrongGenPayload.data(), kSlotBytes));
+    {
+        std::vector<std::byte> syncReadBack(static_cast<size_t>(kSlotBytes));
+        EXPECT_TRUE(
+            wb.readPageSync(hA->fd, healthyPos, syncReadBack.data(), kSlotBytes, hA, false, hA->fileGeneration));
+        EXPECT_EQ(syncReadBack, payload);
+    }
 
-    // Async staged write to the unrepairable slot must fail closed and release its staging reservation cleanly.
+    // Async direct untracked batch [unrepairable=65, healthy=70] must fail the batch without
+    // cancelling or poisoning healthy sibling slot 70, including inline execution on queue failure.
+    for (bool const forceInline : {false, true})
+    {
+        auto const freshPayload = makePattern(kSlotBytes, forceInline ? 0x6B : 0x5A);
+        if (forceInline)
+        {
+            pool.injectQueuePushFailuresForTesting(1);
+        }
+        auto directTx = std::make_shared<DiskIoTransfer>();
+        directTx->isRead = false;
+        directTx->writeBehind = &wb;
+        directTx->numBytes = kSlotBytes;
+        directTx->writes.push_back(DiskIoWriteTask{
+            hA->fd, unrepairablePos, freshPayload.data(), hA->fileGeneration, nullptr, 0, {}, false, hA});
+        directTx->writes.push_back(
+            DiskIoWriteTask{hA->fd, healthyPos, freshPayload.data(), hA->fileGeneration, nullptr, 0, {}, false, hA});
+        ASSERT_TRUE(directTx->acquireFileOps());
+        pool.submit(directTx);
+        directTx->wait();
+        EXPECT_FALSE(directTx->ok.load());
+        EXPECT_TRUE(wb.preflightReadSource(hA->fd, healthyPos));
+        std::vector<std::byte> readBack(static_cast<size_t>(kSlotBytes));
+        EXPECT_TRUE(wb.readPageSync(hA->fd, healthyPos, readBack.data(), kSlotBytes, hA, false, hA->fileGeneration));
+        EXPECT_EQ(readBack, freshPayload);
+    }
+
+    // Async staged write with slot-only handle (task fileHandle unset) must still reject unrepairable
+    // slot and release its staging reservation cleanly.
     uint64_t stagedSeq = 0;
     auto stagedSlot = wb.prepareWriteSlotResolved(
         hA->fd, unrepairablePos, /*requireSlot=*/true, hA->fileGeneration, inst, hA, &stagedSeq);
@@ -3647,13 +3686,30 @@ TEST(DiskIoCoreTest, UnrepairableEmergencySlotFailsWritesClosedAndReleaseEpochTr
     stagedTx->stagedTaskCount = 1;
     stagedTx->stagedInstance = inst;
     stagedTx->unconsumedStagingBytes.store(static_cast<size_t>(kSlotBytes), std::memory_order_relaxed);
-    stagedTx->writes.push_back(DiskIoWriteTask{
-        hA->fd, unrepairablePos, payload.data(), hA->fileGeneration, stagedSlot, stagedSeq, {}, false, hA});
+    stagedTx->writes.push_back(
+        DiskIoWriteTask{hA->fd, unrepairablePos, payload.data(), 0, stagedSlot, stagedSeq, {}, false, nullptr});
     ASSERT_TRUE(stagedTx->acquireFileOps());
     pool.submit(stagedTx);
     stagedTx->wait();
     EXPECT_FALSE(stagedTx->ok.load());
     EXPECT_EQ(wb.stats().logicalReservedBytes, 0u);
+
+    // Explicit generation mismatch must reject before touching disk.
+    auto badGenTx = std::make_shared<DiskIoTransfer>();
+    badGenTx->isRead = false;
+    badGenTx->writeBehind = &wb;
+    badGenTx->numBytes = kSlotBytes;
+    badGenTx->writes.push_back(
+        DiskIoWriteTask{hA->fd, healthyPos, payload.data(), hA->fileGeneration + 99, nullptr, 0, {}, false, nullptr});
+    pool.submit(badGenTx);
+    badGenTx->wait();
+    EXPECT_FALSE(badGenTx->ok.load());
+
+    // Shrink + regrow must clear tail emergency order records so regrown slots start clean.
+    wb.reserveFileSlots(hA, kSlotBytes, 60);
+    wb.reserveFileSlots(hA, kSlotBytes, kSlots);
+    EXPECT_FALSE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, unrepairablePos, hA.get()));
+    EXPECT_TRUE(wb.preflightReadSource(hA->fd, unrepairablePos));
 
     // Physical staging buffer release advances releaseBeginEpoch so concurrent budget samplers detect shrinkage.
     auto const snapBefore = wb.hostBudgetSnapshot();

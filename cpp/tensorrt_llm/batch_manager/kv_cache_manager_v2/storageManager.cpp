@@ -6053,13 +6053,21 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
 
     // Pre-allocate all temporary drop containers and overflow storage BEFORE handing off evicted
     // pages or mutating `allocator`, so an OOM here leaves pages and layout untouched.
+    size_t toDropCount = 0;
+    for (auto const& [local, _] : droppableTailPages)
+    {
+        if (local >= newNumSlots)
+        {
+            ++toDropCount;
+        }
+    }
     std::vector<SharedPtr<Page>> toDrop;
     std::vector<SharedPtr<Page>> excluded;
     try
     {
         allocator.reserveOverflowForShrink(newNumSlots);
-        toDrop.reserve(droppableTailPages.size());
-        excluded.reserve(droppableTailPages.size());
+        toDrop.reserve(toDropCount);
+        excluded.reserve(toDropCount);
     }
     catch (std::bad_alloc const&)
     {

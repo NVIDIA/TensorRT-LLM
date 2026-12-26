@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import os
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -363,7 +364,8 @@ class ModelEngine:
         # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
         # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
         # Every pool sized later reads the same value.
-        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
+        hooks = self._resolve_runtime_hooks_with_multistep_disk_check()
+        set_model_default(hooks.disagg_gen_prefetch_requests)
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             enable_attention_dp=self.mapping.enable_attention_dp,
@@ -485,6 +487,57 @@ class ModelEngine:
             ),
             breakable=self.llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE,
         )
+
+    def _resolve_runtime_hooks_with_multistep_disk_check(self):
+        """Read model runtime hooks and reject unsupported multi-rank TP multistep+disk configs."""
+        pure_tp = (
+            self.dist is not None
+            and not self.mapping.enable_attention_dp
+            and self.mapping.tp_size == self.mapping.world_size
+            and self.mapping.tp_size > 1
+        )
+        if not pure_tp:
+            return runtime_hooks_of(self.model)
+        hooks = None
+        local_env_err: ValueError | None = None
+        try:
+            hooks = runtime_hooks_of(self.model)
+            has_multistep_hook = hooks.multistep_decode_graph is not None
+        except ValueError as exc:
+            if "TRTLLM_DSPARK_MULTISTEP_GRAPH" not in str(exc):
+                raise
+            local_env_err = exc
+            has_multistep_hook = True
+        if has_multistep_hook:
+            raw_switch = os.environ.get("TRTLLM_DSPARK_MULTISTEP_GRAPH", "").strip().lower()
+            local_requested_switch = raw_switch not in ("", "0", "false", "off", "no")
+            kv_cfg = getattr(self.llm_args, "kv_cache_config", None)
+            local_has_v2_disk = bool(
+                kv_cfg is not None
+                and getattr(kv_cfg, "use_kv_cache_manager_v2", False) is True
+                and (getattr(kv_cfg, "disk_cache_size", 0) or 0) > 0
+            )
+            votes = self.dist.tp_allgather_int64(
+                [
+                    int(local_has_v2_disk),
+                    int(local_requested_switch),
+                    int(local_env_err is not None),
+                ],
+                prefer_cpu=True,
+            )
+            if bool(votes[:, 0].any()) and bool(votes[:, 1].any()):
+                raise ValueError(
+                    "kv_cache_config.disk_cache_size > 0 with KV cache manager V2 "
+                    "is not supported on multi-rank TP when "
+                    "TRTLLM_DSPARK_MULTISTEP_GRAPH is set; set disk_cache_size=0 "
+                    "or unset TRTLLM_DSPARK_MULTISTEP_GRAPH."
+                )
+            if bool(votes[:, 2].any()):
+                if local_env_err is not None:
+                    raise local_env_err
+                raise ValueError("Invalid TRTLLM_DSPARK_MULTISTEP_GRAPH on another TP rank")
+        assert hooks is not None
+        return hooks
 
     def _compile_model(self, configured_encoder_max_num_tokens: int | None) -> None:
         """Compile the model, capture the local multimodal encoders' CUDA

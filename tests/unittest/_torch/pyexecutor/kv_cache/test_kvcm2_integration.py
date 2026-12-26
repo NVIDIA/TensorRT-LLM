@@ -19,7 +19,7 @@ import sys
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -6421,6 +6421,7 @@ def _native_config_with_sparse_arena(
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
     kv_connector_manager: object | None = None,
+    use_real_planner: bool = False,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6477,6 +6478,11 @@ def _native_config_with_sparse_arena(
         self._host_history_budget = host_history_budget
         self._host_pinnable_bytes = host_pinnable_bytes
 
+    planner_patch = (
+        nullcontext()
+        if use_real_planner
+        else patch.object(KVCacheManagerV2, "_plan_host_history_budget", plan_host_history_budget)
+    )
     with (
         patch.dict(os.environ, {"TRTLLM_KV_GUARD_PAGE": "", "TRTLLM_KV_FRESH_PAGE_FILL": ""}),
         patch(f"{module}.IndexMapper"),
@@ -6540,7 +6546,7 @@ def _native_config_with_sparse_arena(
                 autospec=True,
             )
         ) as get_batch_buffer_bytes,
-        patch.object(KVCacheManagerV2, "_plan_host_history_budget", plan_host_history_budget),
+        planner_patch,
     ):
         KVCacheManagerV2(
             kv_cache_config or KvCacheConfig(max_gpu_total_bytes=budget, enable_block_reuse=False),
@@ -6634,7 +6640,7 @@ def test_offload_sizing_fails_on_every_rank_before_the_token_sync(
 ) -> None:
     ok, abort = int(_KVCacheManagerInitStatus.OK), int(_KVCacheManagerInitStatus.ABORT)
     dist = Mock()
-    # The config check passes everywhere; then sizing fails on some rank.
+    # The config check passes everywhere; then the real planner syncs offload_error first.
     dist.allreduce.side_effect = [ok, abort]
 
     with (
@@ -6652,9 +6658,10 @@ def test_offload_sizing_fails_on_every_rank_before_the_token_sync(
             budget=16 << 20,
             mapping=Mapping(world_size=2, rank=1, tp_size=2),
             sparse_kv_offload_config=SparseKvCacheOffloadConfig(),
+            use_real_planner=True,
         )
 
-    # Every rank stops after agreeing; none is left in the token sync.
+    # Every rank stops after agreeing; none enters _get_offload_sizing_config or token sync.
     this_rank = ok if arena_bytes == 0 else abort
     assert dist.allreduce.call_args_list == [
         call(ok, op=ReduceOp.MAX),
@@ -6847,9 +6854,10 @@ def test_automatic_host_tier_grows_into_unpinned_history(pinned: int, grown_to: 
 def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
     manager = _host_tier_growth_manager(2 << 30, world_size=2)
     dist = Mock()
-    # The ranks agree on capacity (64), no active write-behind (0), and the 6 GiB target;
-    # another rank fails to grow (0), then every rank rolls back together (1).
-    dist.allreduce.side_effect = [64, 0, 6 << 30, 0, 1]
+    # The ranks agree on capacity (64), no active write-behind (0), the 6 GiB target,
+    # and that growth is needed (1); another rank fails to grow (0), every rank rolls
+    # back together (1), and rollback verification succeeds everywhere (1).
+    dist.allreduce.side_effect = [64, 0, 6 << 30, 1, 0, 1, 1]
 
     with (
         patch.object(
@@ -6876,6 +6884,8 @@ def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
         call(64, op=ReduceOp.MIN),
         call(0, op=ReduceOp.MAX),
         call(6 << 30, op=ReduceOp.MIN),
+        call(1, op=ReduceOp.MAX),
+        call(1, op=ReduceOp.MIN),
         call(1, op=ReduceOp.MIN),
         call(1, op=ReduceOp.MIN),
     ]
@@ -7225,7 +7235,7 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     dist = Mock()
     dist.allreduce.return_value = int(_KVCacheManagerInitStatus.ABORT)
     error_type = ValueError if local_overflow else RuntimeError
-    message = "unit_tokens=1" if local_overflow else "sequence-length check failed on another rank"
+    message = "unit_tokens=1" if local_overflow else "sizing config check failed on another rank"
     with (
         patch.object(
             Distributed,

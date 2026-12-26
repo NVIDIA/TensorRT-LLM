@@ -5264,18 +5264,13 @@ class KvCacheCreator:
                 release_compression_manager
             release_compression_manager(compression_manager,
                                         profiling_args=self._llm_args)
-        kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
-                                         None)
-        if kv_cache_manager is not None:
-            kv_cache_manager.shutdown()
-        draft_kv_cache_manager = resources.pop(
-            ResourceManagerType.DRAFT_KV_CACHE_MANAGER, None)
-        if draft_kv_cache_manager is not None:
-            draft_kv_cache_manager.shutdown()
-        cross_kv_cache_manager = resources.pop(
-            ResourceManagerType.CROSS_KV_CACHE_MANAGER, None)
-        if cross_kv_cache_manager is not None:
-            cross_kv_cache_manager.shutdown()
+        for manager_type in (ResourceManagerType.KV_CACHE_MANAGER,
+                             ResourceManagerType.DRAFT_KV_CACHE_MANAGER,
+                             ResourceManagerType.CROSS_KV_CACHE_MANAGER):
+            manager = resources.get(manager_type)
+            if manager is not None:
+                manager.shutdown()
+                resources.pop(manager_type, None)
 
 
 def _build_per_layer_num_kv_heads(

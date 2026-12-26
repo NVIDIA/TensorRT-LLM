@@ -628,6 +628,7 @@ DiskEmergencyBitmapReservation DiskWriteBehindCore::prepareFileSlots(
         // Allocate off-handle outside mPageMutex so a std::bad_alloc or later resizeFile() failure
         // leaves existing handle metadata and failure bits untouched.
         reservation.bits.assign(wordsNeeded, 0);
+        reservation.orders.assign(wordsNeeded * 64, {});
     }
     return reservation;
 }
@@ -650,7 +651,7 @@ void DiskWriteBehindCore::commitFileSlots(
     }
     if (wordsNeeded <= handle->emergencySlotBits.size())
     {
-        if (slotCount < handle->emergencySlotCount && handle->emergencySlotFailedCount > 0)
+        if (slotCount < handle->emergencySlotCount)
         {
             for (size_t idx = slotCount; idx < handle->emergencySlotCount; ++idx)
             {
@@ -667,19 +668,10 @@ void DiskWriteBehindCore::commitFileSlots(
                         --mManagedFileEmergencyCount;
                     }
                 }
-            }
-            size_t detailWrite = 0;
-            for (size_t i = 0; i < handle->emergencySlotDetailCount; ++i)
-            {
-                if (handle->emergencySlotDetails[i].slotIdx < slotCount)
+                if (idx < handle->emergencySlotOrders.size())
                 {
-                    handle->emergencySlotDetails[detailWrite++] = handle->emergencySlotDetails[i];
+                    handle->emergencySlotOrders[idx] = {};
                 }
-            }
-            handle->emergencySlotDetailCount = detailWrite;
-            if (handle->emergencySlotFailedCount == 0)
-            {
-                handle->emergencyDetailOverflow = false;
             }
             handle->hasEmergencyFailures.store(
                 handle->emergencySlotFailedCount > 0 || handle->emergencyOverflow || handle->emergencyFallbackCount > 0,
@@ -690,10 +682,13 @@ void DiskWriteBehindCore::commitFileSlots(
         handle->emergencySlotCount = slotCount;
         return;
     }
-    if (reservation.bits.size() >= wordsNeeded && reservation.bits.size() >= handle->emergencySlotBits.size())
+    if (reservation.bits.size() >= wordsNeeded && reservation.bits.size() >= handle->emergencySlotBits.size()
+        && reservation.orders.size() == reservation.bits.size() * 64)
     {
         std::copy(handle->emergencySlotBits.begin(), handle->emergencySlotBits.end(), reservation.bits.begin());
+        std::copy(handle->emergencySlotOrders.begin(), handle->emergencySlotOrders.end(), reservation.orders.begin());
         handle->emergencySlotBits.swap(reservation.bits);
+        handle->emergencySlotOrders.swap(reservation.orders);
         handle->emergencySlotSize = slotSize;
         handle->emergencySlotCount = std::max(handle->emergencySlotCount, slotCount);
     }
@@ -728,7 +723,7 @@ void DiskWriteBehindCore::reserveFileSlots(
             return;
         }
     }
-    DiskEmergencyBitmapReservation shrinkOrNoop{{}, slotSize, slotCount};
+    DiskEmergencyBitmapReservation shrinkOrNoop{{}, {}, slotSize, slotCount};
     commitFileSlots(handle, shrinkOrNoop);
 }
 
@@ -1189,42 +1184,12 @@ bool tryMapEmergencySlot(DiskFileHandle const* handle, ssize_t pos, size_t& slot
         return false;
     }
     size_t const idx = upos / handle->emergencySlotSize;
-    if (idx >= handle->emergencySlotCount)
+    if (idx >= handle->emergencySlotCount || idx >= handle->emergencySlotOrders.size())
     {
         return false;
     }
     slotIdxOut = idx;
     return true;
-}
-
-DiskFileHandle::EmergencySlotDetail* findEmergencySlotDetailLocked(
-    DiskFileHandle& handle, size_t slotIdx, size_t* indexOut = nullptr) noexcept
-{
-    for (size_t i = 0; i < handle.emergencySlotDetailCount; ++i)
-    {
-        if (handle.emergencySlotDetails[i].slotIdx == slotIdx)
-        {
-            if (indexOut != nullptr)
-            {
-                *indexOut = i;
-            }
-            return &handle.emergencySlotDetails[i];
-        }
-    }
-    return nullptr;
-}
-
-DiskFileHandle::EmergencySlotDetail const* findEmergencySlotDetailLocked(
-    DiskFileHandle const& handle, size_t slotIdx) noexcept
-{
-    for (size_t i = 0; i < handle.emergencySlotDetailCount; ++i)
-    {
-        if (handle.emergencySlotDetails[i].slotIdx == slotIdx)
-        {
-            return &handle.emergencySlotDetails[i];
-        }
-    }
-    return nullptr;
 }
 
 } // namespace
@@ -1293,14 +1258,7 @@ bool DiskWriteBehindCore::hasActiveEmergencyWritersLocked(
         if (tryMapEmergencySlot(handle, key.pos, slotIdx)
             && (handle->emergencySlotBits[slotIdx >> 6] & (uint64_t{1} << (slotIdx & 63))) != 0)
         {
-            if (auto const* detail = findEmergencySlotDetailLocked(*handle, slotIdx); detail != nullptr)
-            {
-                if (detail->activeWriters > 0)
-                {
-                    return true;
-                }
-            }
-            else if (handle->activeOverflowEmergencyWriters > 0)
+            if (handle->emergencySlotOrders[slotIdx].activeWriters > 0)
             {
                 return true;
             }
@@ -1348,12 +1306,7 @@ bool DiskWriteBehindCore::isUnrepairableEmergencySlotLocked(
         if (tryMapEmergencySlot(handle, key.pos, slotIdx)
             && (handle->emergencySlotBits[slotIdx >> 6] & (uint64_t{1} << (slotIdx & 63))) != 0)
         {
-            if (auto const* detail = findEmergencySlotDetailLocked(*handle, slotIdx); detail != nullptr)
-            {
-                return detail->failedExtentBytes < 0;
-            }
-            // Bit is set without exact per-slot detail tracking (65th+ simultaneous OOM failure on this file).
-            return true;
+            return handle->emergencySlotOrders[slotIdx].failedExtentBytes < 0;
         }
     }
     if (handle == nullptr)
@@ -1397,12 +1350,10 @@ bool DiskWriteBehindCore::queryEmergencyPendingRecoveryLocked(DiskPageKey const&
         if (tryMapEmergencySlot(handle, key.pos, slotIdx)
             && (handle->emergencySlotBits[slotIdx >> 6] & (uint64_t{1} << (slotIdx & 63))) != 0)
         {
-            if (auto const* detail = findEmergencySlotDetailLocked(*handle, slotIdx); detail != nullptr)
-            {
-                failedSubmitOrderOut = std::max(failedSubmitOrderOut, detail->failedSubmitOrder);
-                mergeFailedExtent(failedExtentBytesOut, detail->failedExtentBytes);
-                found = true;
-            }
+            auto const& order = handle->emergencySlotOrders[slotIdx];
+            failedSubmitOrderOut = std::max(failedSubmitOrderOut, order.failedSubmitOrder);
+            mergeFailedExtent(failedExtentBytesOut, order.failedExtentBytes);
+            found = true;
         }
     }
     for (size_t i = 0; i < mEmergencyFailedCount; ++i)
@@ -1465,6 +1416,7 @@ void DiskWriteBehindCore::recordEmergencyFailureLocked(DiskPageKey const& key, D
         uint64_t& word = handle->emergencySlotBits[slotIdx >> 6];
         uint64_t const mask = uint64_t{1} << (slotIdx & 63);
         bool const newlyFailed = ((word & mask) == 0);
+        auto& order = handle->emergencySlotOrders[slotIdx];
         if (newlyFailed)
         {
             word |= mask;
@@ -1474,44 +1426,25 @@ void DiskWriteBehindCore::recordEmergencyFailureLocked(DiskPageKey const& key, D
                 ++mManagedFileEmergencyCount;
             }
             handle->hasEmergencyFailures.store(true, std::memory_order_release);
+            order.failedSubmitOrder = submitOrder;
+            order.failedOrder = failOrder;
+            order.failedExtentBytes = writeBytes < 0 ? -1 : writeBytes;
+            order.activeWriters = pinActive ? uint32_t{1} : uint32_t{0};
         }
-        bool recordedDetail = false;
-        if (auto* detail = findEmergencySlotDetailLocked(*handle, slotIdx); detail != nullptr)
+        else
         {
-            detail->failedSubmitOrder = std::max(detail->failedSubmitOrder, submitOrder);
-            detail->failedOrder = std::max(detail->failedOrder, failOrder);
-            mergeFailedExtent(detail->failedExtentBytes, writeBytes);
+            order.failedSubmitOrder = std::max(order.failedSubmitOrder, submitOrder);
+            order.failedOrder = std::max(order.failedOrder, failOrder);
+            mergeFailedExtent(order.failedExtentBytes, writeBytes);
             if (pinActive)
             {
-                ++detail->activeWriters;
-                pinOut->emergencyOnDetail = true;
-                pinOut->emergencySlotIdx = slotIdx;
+                ++order.activeWriters;
             }
-            recordedDetail = true;
         }
-        if (!recordedDetail && newlyFailed && handle->emergencySlotDetailCount < DiskFileHandle::kEmergencyDetailCap)
+        if (pinActive)
         {
-            auto& d = handle->emergencySlotDetails[handle->emergencySlotDetailCount++];
-            d.slotIdx = slotIdx;
-            d.failedSubmitOrder = submitOrder;
-            d.failedOrder = failOrder;
-            d.activeWriters = pinActive ? size_t{1} : size_t{0};
-            d.failedExtentBytes = writeBytes < 0 ? -1 : writeBytes;
-            if (pinActive)
-            {
-                pinOut->emergencyOnDetail = true;
-                pinOut->emergencySlotIdx = slotIdx;
-            }
-            recordedDetail = true;
-        }
-        if (!recordedDetail)
-        {
-            handle->emergencyDetailOverflow = true;
-            if (pinActive)
-            {
-                ++handle->activeOverflowEmergencyWriters;
-                pinOut->emergencyOnOverflow = true;
-            }
+            pinOut->emergencyOnDetail = true;
+            pinOut->emergencySlotIdx = slotIdx;
         }
         updateHasEmergencyFailureLocked();
         return;
@@ -1611,35 +1544,27 @@ bool DiskWriteBehindCore::tryClearEmergencyFailureKeyLocked(DiskPageKey const& k
         uint64_t const mask = uint64_t{1} << (slotIdx & 63);
         if ((word & mask) != 0)
         {
-            size_t detailIndex = 0;
-            if (auto* d = findEmergencySlotDetailLocked(*handle, slotIdx, &detailIndex); d != nullptr)
+            auto& d = handle->emergencySlotOrders[slotIdx];
+            if (submitOrder <= d.failedSubmitOrder)
             {
-                if (submitOrder <= d->failedSubmitOrder)
+                d.failedOrder = std::max(d.failedOrder, nextOrderSeq());
+            }
+            else if (d.activeWriters == 0 && startOrder != 0 && startOrder > d.failedOrder
+                && extentCoversFailure(d.failedExtentBytes, writeBytes))
+            {
+                word &= ~mask;
+                d = {};
+                assert(handle->emergencySlotFailedCount > 0);
+                --handle->emergencySlotFailedCount;
+                if (handle->emergencyCountedInCore)
                 {
-                    d->failedOrder = std::max(d->failedOrder, nextOrderSeq());
+                    assert(mManagedFileEmergencyCount > 0);
+                    --mManagedFileEmergencyCount;
                 }
-                else if (d->activeWriters == 0 && startOrder != 0 && startOrder > d->failedOrder
-                    && extentCoversFailure(d->failedExtentBytes, writeBytes))
-                {
-                    word &= ~mask;
-                    assert(handle->emergencySlotFailedCount > 0);
-                    --handle->emergencySlotFailedCount;
-                    if (handle->emergencyCountedInCore)
-                    {
-                        assert(mManagedFileEmergencyCount > 0);
-                        --mManagedFileEmergencyCount;
-                    }
-                    handle->emergencySlotDetails[detailIndex]
-                        = handle->emergencySlotDetails[--handle->emergencySlotDetailCount];
-                    if (handle->emergencySlotFailedCount == 0)
-                    {
-                        handle->emergencyDetailOverflow = false;
-                    }
-                    handle->hasEmergencyFailures.store(handle->emergencySlotFailedCount > 0 || handle->emergencyOverflow
-                            || handle->emergencyFallbackCount > 0,
-                        std::memory_order_release);
-                    cleared = true;
-                }
+                handle->hasEmergencyFailures.store(handle->emergencySlotFailedCount > 0 || handle->emergencyOverflow
+                        || handle->emergencyFallbackCount > 0,
+                    std::memory_order_release);
+                cleared = true;
             }
         }
     }
@@ -1693,7 +1618,7 @@ void DiskWriteBehindCore::clearEmergencyFailuresForFileLocked(
 {
     if (handle != nullptr)
     {
-        if (handle->emergencySlotSize > 0 && handle->emergencySlotFailedCount > 0)
+        if (handle->emergencySlotSize > 0 && handle->emergencySlotCount > 0)
         {
             size_t const startSlot = minPos <= 0
                 ? 0
@@ -1713,19 +1638,10 @@ void DiskWriteBehindCore::clearEmergencyFailuresForFileLocked(
                         --mManagedFileEmergencyCount;
                     }
                 }
-            }
-            size_t detailWrite = 0;
-            for (size_t i = 0; i < handle->emergencySlotDetailCount; ++i)
-            {
-                if (handle->emergencySlotDetails[i].slotIdx < startSlot)
+                if (idx < handle->emergencySlotOrders.size())
                 {
-                    handle->emergencySlotDetails[detailWrite++] = handle->emergencySlotDetails[i];
+                    handle->emergencySlotOrders[idx] = {};
                 }
-            }
-            handle->emergencySlotDetailCount = detailWrite;
-            if (handle->emergencySlotFailedCount == 0)
-            {
-                handle->emergencyDetailOverflow = false;
             }
         }
         if (minPos <= 0 && handle->emergencyOverflow)
@@ -2425,6 +2341,10 @@ DiskPageOpStatus DiskWriteBehindCore::tryBeginDirectWritePiece(
     {
         return DiskPageOpStatus::kSuperseded;
     }
+    if (slot->state == DiskPageState::kDirectWriting && slot->directWriteFailed)
+    {
+        return DiskPageOpStatus::kFailed;
+    }
     if (slot->activeReaders > 0 || slot->activeFailedUntrackedWriters > 0
         || hasActiveEmergencyWritersLocked(slot->key, slot->fileHandle.get())
         || (slot->activePhysicalThreads > 0 && slot->activePhysicalSeq != seq))
@@ -2986,7 +2906,7 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
                 if (pinActive)
                 {
                     pinOut->emergency = true;
-                    if (pinOut->emergencyOnDetail || pinOut->emergencyOnOverflow || pinOut->emergencyUnalignedOverflow)
+                    if (pinOut->emergencyOnDetail || pinOut->emergencyUnalignedOverflow)
                     {
                         pinOut->emergencyFileHandle = resolvedHandle;
                     }
@@ -3064,20 +2984,20 @@ void DiskWriteBehindCore::endUntrackedWriteFailure(
                 auto* handle = pin.emergencyFileHandle.get();
                 if (pin.emergencyOnDetail)
                 {
-                    if (auto* d = findEmergencySlotDetailLocked(*handle, pin.emergencySlotIdx); d != nullptr)
+                    if (pin.emergencySlotIdx < handle->emergencySlotOrders.size())
                     {
-                        if (d->activeWriters > 0)
+                        auto& d = handle->emergencySlotOrders[pin.emergencySlotIdx];
+                        if (d.activeWriters > 0)
                         {
-                            --d->activeWriters;
+                            --d.activeWriters;
                         }
-                        d->failedOrder = std::max(d->failedOrder, doneOrder);
-                    }
-                }
-                else if (pin.emergencyOnOverflow)
-                {
-                    if (handle->activeOverflowEmergencyWriters > 0)
-                    {
-                        --handle->activeOverflowEmergencyWriters;
+                        if (pin.emergencySlotIdx < handle->emergencySlotCount
+                            && (handle->emergencySlotBits[pin.emergencySlotIdx >> 6]
+                                   & (uint64_t{1} << (pin.emergencySlotIdx & 63)))
+                                != 0)
+                        {
+                            d.failedOrder = std::max(d.failedOrder, doneOrder);
+                        }
                     }
                 }
                 else if (pin.emergencyUnalignedOverflow)
@@ -3113,7 +3033,6 @@ void DiskWriteBehindCore::endUntrackedWriteFailure(
             }
             pin.emergency = false;
             pin.emergencyOnDetail = false;
-            pin.emergencyOnOverflow = false;
             pin.emergencyUnalignedOverflow = false;
             pin.emergencyUnregisteredOverflow = false;
             pin.emergencySlotIdx = 0;
@@ -3516,15 +3435,11 @@ bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const
                                                             : (leaseHeld ? nullptr : resolveFileHandle(fd)));
     if (opHandle != nullptr && fileGeneration != 0 && opHandle->fileGeneration != fileGeneration)
     {
-        if (leaseHeld || preResolvedHandle != nullptr)
+        if (slot != nullptr)
         {
-            if (slot != nullptr)
-            {
-                cancelPreparedWrite(slot, /*markFailed=*/false, submitOrder, numBytes);
-            }
-            return false;
+            cancelPreparedWrite(slot, /*markFailed=*/false, submitOrder, numBytes);
         }
-        opHandle.reset();
+        return false;
     }
     DiskFileOpLease opLease;
     if (opHandle != nullptr)
@@ -3567,12 +3482,9 @@ bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const
     uint64_t const effFileGen = (fileGeneration != 0)
         ? fileGeneration
         : (slot != nullptr ? slot->key.fileGeneration : (opHandle != nullptr ? opHandle->fileGeneration : 0));
-    if (isUnrepairableEmergencySlot(fd, effFileGen, pos, opHandle.get()))
+    if (slot != nullptr && isUnrepairableEmergencySlot(fd, effFileGen, pos, opHandle.get()))
     {
-        if (slot != nullptr)
-        {
-            cancelPreparedWrite(slot, /*markFailed=*/false, submitOrder, numBytes);
-        }
+        cancelPreparedWrite(slot, /*markFailed=*/false, submitOrder, numBytes);
         return false;
     }
 
@@ -3918,6 +3830,11 @@ bool DiskWriteBehindCore::isUnrepairableEmergencySlot(
     int fd, uint64_t fileGen, ssize_t pos, DiskFileHandle const* handle) const noexcept
 {
     if (!mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    if (handle != nullptr && fileGen == handle->fileGeneration
+        && !handle->hasEmergencyFailures.load(std::memory_order_acquire))
     {
         return false;
     }
@@ -4462,7 +4379,53 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
         return;
     }
 
-    if (!transfer->acquireFileOps())
+    bool handlesValid = true;
+    bool newlyResolvedHandle = false;
+    if (!transfer->isRead && mWriteBehind != nullptr)
+    {
+        for (auto& w : transfer->writes)
+        {
+            bool const hadLeaseSource
+                = (w.fileHandle != nullptr || (w.slot != nullptr && w.slot->fileHandle != nullptr));
+            std::shared_ptr<DiskFileHandle> eff
+                = w.fileHandle != nullptr ? w.fileHandle : (w.slot != nullptr ? w.slot->fileHandle : nullptr);
+            if (eff == nullptr)
+            {
+                eff = mWriteBehind->resolveFileHandle(w.fd);
+            }
+            if (eff != nullptr)
+            {
+                if (w.fileGeneration == 0)
+                {
+                    w.fileGeneration = eff->fileGeneration;
+                }
+                else if (w.fileGeneration != eff->fileGeneration)
+                {
+                    handlesValid = false;
+                    break;
+                }
+                if (w.fileHandle == nullptr)
+                {
+                    w.fileHandle = eff;
+                    if (!hadLeaseSource)
+                    {
+                        newlyResolvedHandle = true;
+                    }
+                }
+            }
+            else if (w.fileGeneration != 0)
+            {
+                handlesValid = false;
+                break;
+            }
+        }
+    }
+    if (handlesValid && newlyResolvedHandle && transfer->fileOpsAcquired)
+    {
+        transfer->releaseFileOps();
+    }
+
+    if (!handlesValid || !transfer->acquireFileOps())
     {
         if (!transfer->isRead && mWriteBehind != nullptr)
         {
@@ -4490,12 +4453,15 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
     if (!transfer->isRead && mWriteBehind != nullptr && tasks > 1)
     {
         bool needsWriteTaskStates = false;
-        for (size_t task = 0; task < tasks; ++task)
+        if (transfer->tryWriteTaskState(tasks - 1) == nullptr)
         {
-            if (transfer->writes[task].slot == nullptr && transfer->tryWriteTaskState(task) == nullptr)
+            for (size_t task = 0; task < tasks; ++task)
             {
-                needsWriteTaskStates = true;
-                break;
+                if (transfer->writes[task].slot == nullptr && transfer->tryWriteTaskState(task) == nullptr)
+                {
+                    needsWriteTaskStates = true;
+                    break;
+                }
             }
         }
         if (needsWriteTaskStates && !transfer->ensureWriteTaskStates(tasks))
@@ -5724,23 +5690,18 @@ void DiskIoPoolCore::runDirectWriteInline(std::shared_ptr<DiskIoTransfer> const&
     bool pieceOk = false;
     if (mWriteBehind != nullptr && w.slot != nullptr)
     {
-        if (!transfer->ok.load(std::memory_order_acquire) && !isStagedFallback)
-        {
-            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/false, /*ranPhysical=*/false);
-            auto ref = transfer;
-            finishPiece(ref, task, /*isWrite=*/false, /*releaseTransfer=*/false);
-            return;
-        }
+        (void) isStagedFallback;
         for (;;)
         {
             mWriteBehind->waitSlotWritable(w.slot, w.writeSeq);
             acquireInlineWriter();
             uint64_t observedEpoch = 0;
             DiskPageOpStatus const status = mWriteBehind->tryBeginDirectWritePiece(w.slot, w.writeSeq, observedEpoch);
-            if (status == DiskPageOpStatus::kSuperseded)
+            if (status == DiskPageOpStatus::kSuperseded || status == DiskPageOpStatus::kFailed)
             {
                 releaseInlineWriter();
-                mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/true, /*ranPhysical=*/false);
+                bool const superseded = (status == DiskPageOpStatus::kSuperseded);
+                mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/superseded, /*ranPhysical=*/false);
                 auto ref = transfer;
                 finishPiece(ref, task, /*isWrite=*/false, /*releaseTransfer=*/false);
                 return;
@@ -5753,9 +5714,11 @@ void DiskIoPoolCore::runDirectWriteInline(std::shared_ptr<DiskIoTransfer> const&
         }
         waitWriteHold();
         mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos, w.writeSeq, /*isFlush=*/false);
-        bool const retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
-        bool const unrepairable
-            = mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
+        auto const* effHandle = w.fileHandle != nullptr ? w.fileHandle.get() : w.slot->fileHandle.get();
+        uint64_t const effGen
+            = w.fileGeneration != 0 ? w.fileGeneration : (effHandle != nullptr ? effHandle->fileGeneration : 0);
+        bool const retired = effHandle != nullptr && effHandle->retired.load(std::memory_order_acquire);
+        bool const unrepairable = mWriteBehind->isUnrepairableEmergencySlot(w.fd, effGen, w.pos, effHandle);
         pieceOk = !retired && !unrepairable && !takeInjectedDiskWriteFailure()
             && diskWriteAll(w.fd, w.pos + offset, static_cast<std::byte const*>(w.src) + offset, length);
         mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, pieceOk, /*ranPhysical=*/true);
@@ -5770,10 +5733,11 @@ void DiskIoPoolCore::runDirectWriteInline(std::shared_ptr<DiskIoTransfer> const&
 
     acquireInlineWriter();
     waitWriteHold();
-    bool const retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
-    bool const unrepairable = mWriteBehind != nullptr
+    bool const taskAlreadyFailed = (ts != nullptr && ts->failedOrSkipped.load(std::memory_order_acquire));
+    bool retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
+    bool unrepairable = mWriteBehind != nullptr
         && mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
-    if (transfer->ok.load(std::memory_order_acquire) && !unrepairable)
+    if (!taskAlreadyFailed && !unrepairable)
     {
         if (mWriteBehind != nullptr && !retired)
         {
@@ -5784,8 +5748,10 @@ void DiskIoPoolCore::runDirectWriteInline(std::shared_ptr<DiskIoTransfer> const&
                 ts->recordPhysicalStart(noLocalFailure, *mWriteBehind);
             }
             mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos + offset, transfer->submitOrder, /*isFlush=*/false);
+            retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
+            unrepairable = mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
         }
-        pieceOk = !retired && !takeInjectedDiskWriteFailure()
+        pieceOk = !retired && !unrepairable && !takeInjectedDiskWriteFailure()
             && diskWriteAll(w.fd, w.pos + offset, static_cast<std::byte const*>(w.src) + offset, length);
     }
     if (!pieceOk)
@@ -5967,12 +5933,6 @@ bool DiskIoPoolCore::executeDirectWritePieceWorker(std::list<Piece>& node) noexc
                 mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, okVal, /*ranPhysical=*/false);
             }
         };
-        if (!piece.transfer->ok.load(std::memory_order_acquire) && !piece.isChunkedDirectFallback)
-        {
-            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/false, /*ranPhysical=*/false);
-            drainRemaining(false);
-            return true;
-        }
         uint64_t observedEpoch = 0;
         DiskPageOpStatus const status = mWriteBehind->tryBeginDirectWritePiece(w.slot, w.writeSeq, observedEpoch);
         if (status == DiskPageOpStatus::kWaitOlder)
@@ -5980,17 +5940,20 @@ bool DiskIoPoolCore::executeDirectWritePieceWorker(std::list<Piece>& node) noexc
             parkBlockedPiece(node, /*isWrite=*/true, observedEpoch);
             return false;
         }
-        if (status == DiskPageOpStatus::kSuperseded)
+        if (status == DiskPageOpStatus::kSuperseded || status == DiskPageOpStatus::kFailed)
         {
-            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/true, /*ranPhysical=*/false);
-            drainRemaining(true);
+            bool const superseded = (status == DiskPageOpStatus::kSuperseded);
+            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/superseded, /*ranPhysical=*/false);
+            drainRemaining(superseded);
             return true;
         }
         waitWriteHold();
         mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos + piece.offset, w.writeSeq, /*isFlush=*/false);
-        bool const retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
-        bool const unrepairable
-            = mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
+        auto const* effHandle = w.fileHandle != nullptr ? w.fileHandle.get() : w.slot->fileHandle.get();
+        uint64_t const effGen
+            = w.fileGeneration != 0 ? w.fileGeneration : (effHandle != nullptr ? effHandle->fileGeneration : 0);
+        bool const retired = effHandle != nullptr && effHandle->retired.load(std::memory_order_acquire);
+        bool const unrepairable = mWriteBehind->isUnrepairableEmergencySlot(w.fd, effGen, w.pos, effHandle);
         bool const pieceOk = !retired && !unrepairable && !takeInjectedDiskWriteFailure()
             && diskWriteAll(
                 w.fd, w.pos + piece.offset, static_cast<std::byte const*>(w.src) + piece.offset, piece.length);
@@ -6013,10 +5976,11 @@ bool DiskIoPoolCore::executeDirectWritePieceWorker(std::list<Piece>& node) noexc
 
     waitWriteHold();
     bool pieceOk = false;
-    bool const retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
-    bool const unrepairable = mWriteBehind != nullptr
+    bool const taskAlreadyFailed = (ts != nullptr && ts->failedOrSkipped.load(std::memory_order_acquire));
+    bool retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
+    bool unrepairable = mWriteBehind != nullptr
         && mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
-    if (piece.transfer->ok.load(std::memory_order_acquire) && !unrepairable)
+    if (!taskAlreadyFailed && !unrepairable)
     {
         if (mWriteBehind != nullptr && !retired)
         {
@@ -6028,8 +5992,10 @@ bool DiskIoPoolCore::executeDirectWritePieceWorker(std::list<Piece>& node) noexc
             }
             mWriteBehind->invokePhysicalWriteHook(
                 w.fd, w.pos + piece.offset, piece.transfer->submitOrder, /*isFlush=*/false);
+            retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
+            unrepairable = mWriteBehind->isUnrepairableEmergencySlot(w.fd, w.fileGeneration, w.pos, w.fileHandle.get());
         }
-        pieceOk = !retired && !takeInjectedDiskWriteFailure()
+        pieceOk = !retired && !unrepairable && !takeInjectedDiskWriteFailure()
             && diskWriteAll(
                 w.fd, w.pos + piece.offset, static_cast<std::byte const*>(w.src) + piece.offset, piece.length);
     }

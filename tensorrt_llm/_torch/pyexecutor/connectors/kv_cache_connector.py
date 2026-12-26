@@ -1146,6 +1146,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             if isinstance(pending_pinned, int) and not self.capacity_only
             else self.pinned_host_bytes
         )
+        self.defers_staging_wb_admission = (
+            getattr(worker, "defers_staging_wb_admission", False) is True
+        )
         self.drops_reuse_match_backoff = (
             worker.drops_reuse_match_backoff is True and not self.capacity_only
         )

@@ -187,27 +187,23 @@ struct DiskFileHandle
     std::atomic<bool> retired{false};
     DiskInFlightUntrackedList inFlightWrites;
 
-    // Pre-provisioned per-slot failure bitmap and per-file overflow state, guarded by DiskWriteBehindCore::mPageMutex.
-    struct EmergencySlotDetail
+    // Pre-provisioned per-slot failure bitmap and per-slot order table, guarded by DiskWriteBehindCore::mPageMutex.
+    struct EmergencySlotOrder
     {
-        size_t slotIdx = 0;
         uint64_t failedSubmitOrder = 0;
         uint64_t failedOrder = 0;
-        size_t activeWriters = 0;
         ssize_t failedExtentBytes = 0;
+        uint32_t activeWriters = 0;
     };
 
-    static constexpr size_t kEmergencyDetailCap = 64;
+    static_assert(sizeof(EmergencySlotOrder) == 32);
 
     size_t emergencySlotSize = 0;
     size_t emergencySlotCount = 0;
     std::vector<uint64_t> emergencySlotBits;
+    std::vector<EmergencySlotOrder> emergencySlotOrders;
     size_t emergencySlotFailedCount = 0;
     size_t emergencyFallbackCount = 0;
-    std::array<EmergencySlotDetail, kEmergencyDetailCap> emergencySlotDetails{};
-    size_t emergencySlotDetailCount = 0;
-    size_t activeOverflowEmergencyWriters = 0;
-    bool emergencyDetailOverflow = false;
     size_t activeUnalignedOverflowWriters = 0;
     bool emergencyOverflow = false;
     bool emergencyCountedInCore = true;
@@ -417,6 +413,7 @@ enum class DiskPageOpStatus : uint8_t
     kStart = 0,
     kSuperseded = 1,
     kWaitOlder = 2,
+    kFailed = 3,
 };
 
 //! Result of attempting to begin a read on a page slot.
@@ -481,16 +478,16 @@ struct DiskUntrackedFailurePin
     std::shared_ptr<DiskFileHandle> emergencyFileHandle;
     size_t emergencySlotIdx = 0;
     bool emergencyOnDetail = false;
-    bool emergencyOnOverflow = false;
     bool emergencyUnalignedOverflow = false;
     bool emergencyUnregisteredOverflow = false;
     bool emergency = false;
 };
 
-//! Off-handle preallocated emergency slot failure bitmap prepared before DiskSlotPool::resize() touches disk.
+//! Off-handle preallocated emergency slot failure bitmap and order table prepared before DiskSlotPool::resize().
 struct DiskEmergencyBitmapReservation
 {
     std::vector<uint64_t> bits;
+    std::vector<DiskFileHandle::EmergencySlotOrder> orders;
     size_t slotSize = 0;
     size_t slotCount = 0;
 };

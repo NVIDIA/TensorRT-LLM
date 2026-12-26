@@ -2072,6 +2072,7 @@ class TestDiskWriteBehindHostBudget:
             layers=[], constraints=[], tokens_per_block=32, max_util_for_resume=1.0
         )
         sp_mgr._get_host_tier_reserve_bytes = lambda *a, **kw: 0
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
         donor9_cfg = KvCacheConfig(
             use_kv_cache_manager_v2=True,
             disk_cache_size=16 * GiB,
@@ -2605,7 +2606,7 @@ class TestDiskWriteBehindHostBudget:
         w = object.__new__(mc_worker.MooncakeStoreConnectorWorker)
         w._kv_cache_manager = None
         w._host_tier_chain = False
-        w._mapping = SimpleNamespace(rank=0, world_size=4, local_rank=0)
+        w._attention_world_size = 1
         w._config = SimpleNamespace(
             role=SimpleNamespace(loads=True, saves=False),
             stage_through_host=True,
@@ -2616,9 +2617,17 @@ class TestDiskWriteBehindHostBudget:
         w._async_load = True
         w._async_workers = 2
         w._node_available_bytes = 64 * GiB
-        w._budgeted_staging = False
         w._rank = 0
-        # Multi-rank mapping must NOT call Distributed.get (no conditional world collective).
+        # Single-rank mapping must NOT call Distributed.get.
+        import tensorrt_llm._torch.distributed as dist_mod
+
+        monkeypatch.setattr(
+            dist_mod,
+            "Distributed",
+            SimpleNamespace(
+                get=lambda _m: (_ for _ in ()).throw(AssertionError("unexpected collective"))
+            ),
+        )
         monkeypatch.setattr(
             kv2,
             "Distributed",
@@ -2626,11 +2635,120 @@ class TestDiskWriteBehindHostBudget:
                 get=lambda _m: (_ for _ in ()).throw(AssertionError("unexpected collective"))
             ),
         )
+        single_layout = SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1, local_rank=0))
         # 2 async workers * 1 GiB/page = 2 GiB actual > 1 GiB remaining beyond 5 GiB write-behind.
         with pytest.raises(ValueError, match="exceeds available host memory"):
-            w._validate_write_behind_staging_headroom(2 * GiB)
+            w._check_write_behind_registration_budget(single_layout, 2 * GiB, None)
         # 512 MiB fits within 1 GiB remaining without touching Distributed.
-        w._validate_write_behind_staging_headroom(512 * MiB)
+        w._check_write_behind_registration_budget(single_layout, 512 * MiB, None)
+
+        # Real _register_layout path: raw (4 MiB), async (8 MiB), and bidirectional codec (16 MiB)
+        # compute staging upper bounds from layout, reject 1 byte short BEFORE any pin, and reach
+        # first pin at exact fit without invoking Distributed on single rank.
+        class _PinReached(Exception):
+            pass
+
+        pin_calls: list[str] = []
+        w._budgeted_staging = True
+        w._open_staging = lambda _addr: (
+            pin_calls.append("raw"),
+            (_ for _ in ()).throw(_PinReached()),
+        )
+        w._open_encoded_staging = lambda _addr: (
+            pin_calls.append("codec"),
+            (_ for _ in ()).throw(_PinReached()),
+        )
+        monkeypatch.setattr(mc_worker, "validate_layout", lambda _l: None)
+        monkeypatch.setattr(
+            mc_worker,
+            "PageAddressing",
+            lambda _l: SimpleNamespace(layer_group_ids=(0,), bytes_per_page=lambda _g: 3 * MiB),
+        )
+        codec_stub = SimpleNamespace(page_bytes=lambda _g: 3 * MiB)
+        for mode, async_load, role, budget_b, codec_obj, expected_upper in (
+            ("raw", False, SimpleNamespace(loads=True, saves=False), 3 * MiB, None, 4 * MiB),
+            ("raw", True, SimpleNamespace(loads=True, saves=False), 6 * MiB, None, 8 * MiB),
+            (
+                "codec",
+                False,
+                SimpleNamespace(loads=True, saves=True),
+                16 * MiB,
+                codec_stub,
+                16 * MiB,
+            ),
+        ):
+            w._async_load = async_load
+            w._async_workers = 2 if async_load else 1
+            w._config = SimpleNamespace(
+                role=role,
+                capacity_only=False,
+                stage_through_host=True,
+                staging_buffer_bytes=budget_b,
+                transfer_batch_size=1,
+                global_segment_size=0,
+            )
+            lay = SimpleNamespace(
+                mapping=SimpleNamespace(rank=0, world_size=1, local_rank=0),
+                page_codec=codec_obj,
+            )
+            pin_calls.clear()
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m, _avail=5 * GiB + expected_upper - 1: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(_avail), memlock_limit=float("inf")
+                ),
+            )
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                w._register_layout(lay)
+            assert pin_calls == []
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m, _avail=5 * GiB + expected_upper: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(_avail), memlock_limit=float("inf")
+                ),
+            )
+            with pytest.raises(_PinReached):
+                w._register_layout(lay)
+            assert pin_calls == [mode]
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(6 * GiB), memlock_limit=float("inf")
+            ),
+        )
+
+        # Two-rank collective admission: rank 0 has 5 GiB live WB (only 1 GiB left) while rank 1
+        # has no local WB; both submit 2 GiB planned pinned upper -> BOTH ranks reject consistently.
+        import threading
+
+        tls = threading.local()
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (tls.cap, tls.writers, 0))
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(dist_mod, "Distributed", SimpleNamespace(get=lambda _m: tls))
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+
+        def _wb_reg_worker(i: int, *, rank1_local_err: BaseException | None):
+            tls.cap = 5 * GiB if i == 0 else 0
+            tls.writers = 1 if i == 0 else 0
+            lay = SimpleNamespace(mapping=SimpleNamespace(rank=i, world_size=2, local_rank=i))
+            try:
+                w._check_write_behind_registration_budget(
+                    lay, 2 * GiB, rank1_local_err if i == 1 else None
+                )
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        res_wb = self._run_two_rank_comm(tls, lambda i: _wb_reg_worker(i, rank1_local_err=None))
+        assert res_wb == ["ValueError", "ValueError"]
+        res_err = self._run_two_rank_comm(
+            tls, lambda i: _wb_reg_worker(i, rank1_local_err=ValueError("node reserve"))
+        )
+        assert res_err == ["RuntimeError", "ValueError"]
 
     def test_page_table_replacement_estimate_and_two_rank_stage_b_resize_sync(
         self, monkeypatch, tmp_path
@@ -2657,6 +2775,8 @@ class TestDiskWriteBehindHostBudget:
         pt_mgr.max_beam_width = 1
         pt_mgr.max_copy_beam_width = 1
         pt_mgr._use_per_layer_page_tables = False
+        pt_mgr.enable_swa_scratch_reuse = False
+        pt_mgr._page_table_materializer = SimpleNamespace(uses_device_staging=False)
         pt_mgr._get_max_blocks_per_seq = lambda seq: (seq + 31) // 32
         scale_off = 2 * 2 * 4
         assert pt_mgr._estimate_page_table_replacement_bytes(
@@ -2666,7 +2786,13 @@ class TestDiskWriteBehindHostBudget:
             2048, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
         )
         wide_tbl = 2 * 64 * 1 * 2 * 64 * 4
-        assert wide_h == wide_tbl + scale_off and wide_d == 2 * wide_tbl
+        assert wide_h == wide_tbl + scale_off and wide_d == 0
+        pt_mgr._page_table_materializer = SimpleNamespace(uses_device_staging=True)
+        wide_h_stg, wide_d_stg = pt_mgr._estimate_page_table_replacement_bytes(
+            2048, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
+        )
+        assert wide_h_stg == wide_tbl + scale_off and wide_d_stg == wide_tbl + 64 * 4 + scale_off
+        pt_mgr._page_table_materializer = SimpleNamespace(uses_device_staging=False)
         shrink_h, _ = pt_mgr._estimate_page_table_replacement_bytes(
             1024, gpu_quota=512 * MiB, previous_gpu_quota=1 * GiB, max_tokens=None
         )
@@ -2681,8 +2807,19 @@ class TestDiskWriteBehindHostBudget:
             2048, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
         )
         pl_meta = 3 * 2 * (8 + 3 * 4)
-        assert pl_h == wide_tbl + scale_off + pl_meta
-        assert pl_d == wide_tbl + 3 * 64 * 1 * 2 * 64 * 4 + pl_meta
+        pl_scratch_beg_end = 2 * 64 * 4
+        pl_scratch_slots = 2 * 64 * 64 * 4
+        assert pl_h == wide_tbl + scale_off + pl_meta + 2 * pl_scratch_beg_end + pl_scratch_slots
+        assert pl_d == (
+            wide_tbl
+            + 3 * 64 * 1 * 2 * 64 * 4
+            + 4
+            + pl_meta
+            + 64 * 4
+            + 2 * pl_scratch_beg_end
+            + pl_scratch_slots
+            + 64 * 8
+        )
 
         # 6b. Cgroup v1 unlimited mount root stays unverified so two ranks in different namespaces
         #     seeing the same 8 GiB entity under different canonical paths (/tenant/job vs /job)
@@ -2831,6 +2968,8 @@ class TestDiskWriteBehindHostBudget:
         assert v2_high_snap.unreadable_limit is True and v2_high_snap.verified is False
 
         # 2. Initial page-table estimate shares _page_table_bytes with replacement estimate (I3/I8).
+        from types import SimpleNamespace
+
         pt_mgr = object.__new__(kv2.KVCacheManagerV2)
         pt_mgr._ledger_tokens_per_block = 32
         pt_mgr.max_seq_len = 2048
@@ -2841,6 +2980,7 @@ class TestDiskWriteBehindHostBudget:
         pt_mgr.max_copy_beam_width = 1
         pt_mgr._use_per_layer_page_tables = False
         pt_mgr.enable_swa_scratch_reuse = False
+        pt_mgr._page_table_materializer = SimpleNamespace(uses_device_staging=False)
         pt_mgr.max_attention_window_vec = [2048, 512]
         pt_mgr._get_max_blocks_per_seq = lambda seq: (seq + 31) // 32
         init_h, init_d = pt_mgr._estimate_initial_page_table_bytes(max_tokens=None, config=None)
@@ -2870,11 +3010,21 @@ class TestDiskWriteBehindHostBudget:
             ],
         )
         het_host, het_dev = pt_mgr._estimate_initial_page_table_bytes(None, config=het_cfg)
-        # pt_mgr has max_batch_size=64 rows, max_blocks_per_seq=64, 2 per-layer entries.
+        # pt_mgr has max_batch_size=64 rows, max_blocks_per_seq=64, 1 lifecycle pool, 2 op pools.
         het_table = 64 * 64 * 2 * 4
         het_meta = 2 * 2 * (8 + 3 * 4)
-        assert het_host == het_table + 8 + het_meta
-        assert het_dev == 3 * het_table + het_meta
+        het_scratch_beg_end = 1 * 64 * 4
+        het_scratch_slots = 1 * 64 * 64 * 4
+        assert het_host == het_table + 8 + het_meta + 2 * het_scratch_beg_end + het_scratch_slots
+        assert het_dev == (
+            3 * het_table
+            + 4
+            + het_meta
+            + 64 * 4
+            + 2 * het_scratch_beg_end
+            + het_scratch_slots
+            + 64 * 8
+        )
 
         # 4. Appending remote tiers via _append_cache_tiers preserves subclass-added cache_tiers (I9).
         base_gpu = kv2.GpuCacheTierConfig(quota=1 * GiB)

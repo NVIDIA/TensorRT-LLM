@@ -914,6 +914,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         return directions * self._config.staging_buffer_bytes
 
     @property
+    def defers_staging_wb_admission(self) -> bool:
+        """Whether write-behind staging admission runs with exact layout bytes at registration."""
+        return True
+
+    @property
     def pending_pinned_host_bytes(self) -> int:
         """Conservative host bytes this connector will pin once bound (write-behind accounting)."""
         staging = 0
@@ -1030,10 +1035,179 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             raise
 
+    def _actual_chain_ring_bytes(self, manager: object, layout: KvCacheLayout) -> int:
+        """Return exact pinned bytes ``StorageManager::setUpHostDropRing`` allocates."""
+        slot_bytes = 0
+        impl = getattr(manager, "impl", None)
+        cold_fn = getattr(impl, "cold_page_bytes", None)
+        for group in layout.groups:
+            if callable(cold_fn):
+                page_bytes = int(cold_fn(group.layer_group_id))
+            else:
+                page_bytes = int(group.bytes_per_page)
+            slot_bytes = max(slot_bytes, page_bytes)
+        if slot_bytes <= 0:
+            return self._chain_ring_bytes
+        alignment = 4096
+        min_slots = 16
+        slot_bytes = ((slot_bytes + alignment - 1) // alignment) * alignment
+        num_slots = max(HostChain.pinned_bytes() // slot_bytes, min_slots)
+        return num_slots * slot_bytes
+
+    def _plan_layout_pinned_upper(
+        self, layout: KvCacheLayout, chain_manager: Optional[object]
+    ) -> int:
+        """Compute exact pinned upper bound (staging pools + chain ring) for ``layout``."""
+        if self.capacity_only:
+            return 0
+        chain_ring = (
+            self._actual_chain_ring_bytes(chain_manager, layout) if chain_manager is not None else 0
+        )
+        loads, saves = self._config.role.loads, self._config.role.saves
+        codec = layout.page_codec
+        if codec is not None:
+            from tensorrt_llm.math_utils import pad_up
+
+            addressing = PageAddressing(layout)
+            layer_group_ids = addressing.layer_group_ids
+            largest = max(codec.page_bytes(gid) for gid in layer_group_ids)
+            aligned = pad_up(largest, ENCODED_GROUP_ALIGNMENT)
+            wanted_half = self._config.transfer_batch_size * largest + (
+                ENCODED_GROUP_ALIGNMENT * len(layer_group_ids)
+            )
+            budget = self._config.staging_buffer_bytes
+            half = pad_up(max(aligned, min(wanted_half, budget // 2)), ENCODED_GROUP_ALIGNMENT)
+            capacity = 2 * half
+            directions = int(loads) + int(saves)
+            validate_staging_allocation(
+                capacity * directions,
+                budget * directions if self._budgeted_staging else 0,
+                segment_bytes=self._config.global_segment_size,
+                available_bytes=self._node_available_bytes,
+            )
+            staging_upper = (
+                self._pinned_pool_upper_bound(capacity, huge_page_fallback=True) * directions
+            )
+            return chain_ring + staging_upper
+        if self._config.stage_through_host:
+            addressing = PageAddressing(layout)
+            max_bytes_per_page = max(
+                addressing.bytes_per_page(gid) for gid in addressing.layer_group_ids
+            )
+            batch = self._config.transfer_batch_size
+            budget = self._config.staging_buffer_bytes
+            slot_bytes, num_slots = plan_slot_geometry(max_bytes_per_page, batch, budget)
+            worker_slots = 0
+            if self._async_load:
+                _, worker_slots = plan_slot_geometry(
+                    max_bytes_per_page, batch, budget // self._async_workers
+                )
+            pinned = slot_bytes * (
+                num_slots * int(loads and not self._async_load)
+                + worker_slots * self._async_workers * int(self._async_load)
+                + num_slots * int(saves)
+            )
+            validate_staging_allocation(
+                pinned,
+                budget * (int(loads) + int(saves)),
+                segment_bytes=self._config.global_segment_size,
+                available_bytes=self._node_available_bytes,
+            )
+            staging_upper = (
+                (
+                    self._pinned_pool_upper_bound(slot_bytes * num_slots)
+                    if loads and not self._async_load
+                    else 0
+                )
+                + (
+                    self._pinned_pool_upper_bound(slot_bytes * worker_slots) * self._async_workers
+                    if self._async_load
+                    else 0
+                )
+                + (self._pinned_pool_upper_bound(slot_bytes * num_slots) if saves else 0)
+            )
+            return chain_ring + staging_upper
+        return chain_ring
+
+    def _check_write_behind_registration_budget(
+        self,
+        layout: KvCacheLayout,
+        planned_pinned_upper: int,
+        local_error: Optional[BaseException],
+    ) -> None:
+        """Synchronize pre-registration layout errors and write-behind host headroom across ranks."""
+        from tensorrt_llm._torch.distributed import Distributed
+        from tensorrt_llm.mapping import Mapping
+
+        from ...kv_cache.kv_cache_manager_v2 import (
+            ReduceOp,
+            _check_disk_write_behind_host_budget,
+            _has_active_disk_write_behind,
+        )
+
+        mapping = getattr(layout, "mapping", None)
+        if mapping is None:
+            mapping = getattr(self._kv_cache_manager, "mapping", None)
+        local_wb = _has_active_disk_write_behind()
+        if mapping is not None and mapping.world_size > 1:
+            local_code = 2 if local_error is not None else (1 if local_wb else 0)
+            global_code = int(Distributed.get(mapping).allreduce(local_code, op=ReduceOp.MAX))
+            if global_code == 2:
+                if local_error is not None:
+                    raise local_error
+                raise RuntimeError(
+                    "mooncake-store: KV cache layout validation failed on another rank"
+                )
+            if global_code == 1:
+                _check_disk_write_behind_host_budget(
+                    0,
+                    0,
+                    planned_pinned_upper,
+                    mapping,
+                    adds_host_demand=planned_pinned_upper > 0,
+                    pre_synced=True,
+                )
+            return
+        if local_error is not None:
+            raise local_error
+        if local_wb and planned_pinned_upper > 0:
+            world_size = int(getattr(self, "_attention_world_size", 1) or 1)
+            if mapping is None and world_size > 1:
+                raise RuntimeError(
+                    "mooncake-store: cannot verify multi-rank host headroom against active disk "
+                    "write-behind without layout.mapping"
+                )
+            _check_disk_write_behind_host_budget(
+                0,
+                0,
+                planned_pinned_upper,
+                mapping if mapping is not None else Mapping(world_size=1, rank=0, tp_size=1),
+                adds_host_demand=True,
+                pre_synced=True,
+            )
+
     def _register_layout(self, layout: KvCacheLayout) -> None:
         """Check the layout, then register the KV pools or open staging, and start the save thread and the chain."""
-        # Checked before anything is registered.
-        chain_manager = self._chain_manager(layout) if self.accepts_cache_tiers_below_gpu else None
+        # Validate layout and compute exact pinned upper bound before any collective or pin.
+        chain_manager = None
+        planned_pinned_upper = 0
+        local_error: Optional[BaseException] = None
+        try:
+            chain_manager = (
+                self._chain_manager(layout) if self.accepts_cache_tiers_below_gpu else None
+            )
+            if not self.capacity_only:
+                validate_layout(layout)
+                if layout.page_codec is not None and self._async_load:
+                    raise NotImplementedError(
+                        "mooncake-store async_load does not support a KV cache with a cold-page "
+                        "codec (kv_cache_compression_config): its loads decode pages on the "
+                        "executor thread. Turn off async_load, or drop the compression method."
+                    )
+                planned_pinned_upper = self._plan_layout_pinned_upper(layout, chain_manager)
+        except BaseException as error:
+            local_error = error
+        self._check_write_behind_registration_budget(layout, planned_pinned_upper, local_error)
 
         if self.capacity_only:
             # Nothing will ask the store to reach this rank's pages, so the
@@ -1046,22 +1220,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             return
 
-        validate_layout(layout)
         # Torch's current device is thread-local, so read it here on the
         # executor thread; the save thread would otherwise see device 0.
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
         codec = layout.page_codec
         if codec is not None:
-            if self._async_load:
-                # A load thread fills pages zero copy or through raw staging,
-                # never through the codec, so it would scatter encoded bytes
-                # straight into the KV pools.
-                raise NotImplementedError(
-                    "mooncake-store async_load does not support a KV cache with a cold-page "
-                    "codec (kv_cache_compression_config): its loads decode pages on the "
-                    "executor thread. Turn off async_load, or drop the compression method."
-                )
             # Pages pass through the codec and pinned staging, so the store
             # never reaches the KV pools and they are not registered.
             if self._config.stage_through_host:
@@ -1270,20 +1434,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             + worker_slots * self._async_workers * int(self._async_load)
             + num_slots * int(saves)
         )
-        pinned_upper = (
-            (
-                self._pinned_pool_upper_bound(slot_bytes * num_slots)
-                if loads and not self._async_load
-                else 0
-            )
-            + (
-                self._pinned_pool_upper_bound(slot_bytes * worker_slots) * self._async_workers
-                if self._async_load
-                else 0
-            )
-            + (self._pinned_pool_upper_bound(slot_bytes * num_slots) if saves else 0)
-        )
-        self._validate_write_behind_staging_headroom(pinned_upper)
         validate_staging_allocation(
             pinned,
             budget * (int(loads) + int(saves)),
@@ -1340,45 +1490,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "staging_buffer_bytes or lower transfer_batch_size."
             )
 
-    def _bind_mapping(self, mapping: object) -> None:
-        self._mapping = mapping
-
-    def _validate_write_behind_staging_headroom(self, actual_pinned_upper: int) -> None:
-        """Locally verify actual staging + chain pinned upper bound against live write-behind.
-
-        Runs once page sizes and codec activation are known and before any staging pool or
-        chain ring is pinned, covering one-page-per-pool raises, allocator rounding, and
-        runtime codec arenas. Stays strictly local (no conditional world-group collective) so
-        heterogeneous layout branches (capacity_only, zero-copy, or local layout errors) can
-        never deadlock peers.
-        """
-        planned = max(0, int(actual_pinned_upper)) + self._chain_ring_bytes
-        if planned <= 0:
-            return
-        from tensorrt_llm.mapping import Mapping
-
-        from ...kv_cache.kv_cache_manager_v2 import (
-            _check_disk_write_behind_host_budget,
-            _disk_write_behind_snapshot,
-        )
-
-        cap, active, _ = _disk_write_behind_snapshot()
-        if not (active > 0 and cap > 0):
-            return
-        mapping = getattr(self._kv_cache_manager, "mapping", None)
-        if mapping is None:
-            mapping = getattr(self, "_mapping", None)
-        if mapping is None:
-            mapping = Mapping(world_size=1, rank=0, tp_size=1)
-        _check_disk_write_behind_host_budget(
-            0,
-            0,
-            planned,
-            mapping,
-            adds_host_demand=True,
-            local_only=True,
-        )
-
     def _warn_raised_to_one_page(
         self, labels: List[str], budget: int, page_bytes: int, *, split: bool = False
     ) -> None:
@@ -1430,9 +1541,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # direction only if it expected staging, which a codec can contradict
         # (for example active NVFP4 falling back to FP8 KV on SM107), and an
         # arena whose halves must each hold one page can exceed it.
-        self._validate_write_behind_staging_headroom(
-            self._pinned_pool_upper_bound(capacity, huge_page_fallback=True) * directions
-        )
         validate_staging_allocation(
             capacity * directions,
             budget * directions if self._budgeted_staging else 0,

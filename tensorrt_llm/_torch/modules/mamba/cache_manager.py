@@ -779,6 +779,79 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             self._replay_region.shutdown()
         super().shutdown()
 
+    @override
+    def _get_reserved_device_bytes(self) -> int:
+        reserved = super()._get_reserved_device_bytes()
+        if (
+            self.spec_config is None
+            or not self.local_num_mamba_layers
+            or isinstance(self._speculative_state, ReplayHistory)
+            or not isinstance(self._speculative_state, Mamba2State)
+        ):
+            return reserved
+        common = (
+            self.local_num_mamba_layers * self.max_batch_size * self.spec_config.tokens_per_gen_step
+        )
+        return reserved + common * (self.ssm_bytes + self.conv_bytes) + self.max_batch_size * 4
+
+    @classmethod
+    def _resolve_estimated_mamba2_replay(
+        cls, model_config: ModelConfig, geometry: Any, **kwargs: Any
+    ) -> bool:
+        spec_config = kwargs.get("spec_config")
+        requested_replay = kwargs.get("use_replay_state_update")
+        if requested_replay is not None:
+            return bool(requested_replay)
+        if geometry.ssm_state_encoding is not None:
+            return False
+        ssm_cache_dtype = geometry.ssm_state_dtype
+        quant_config = getattr(model_config, "quant_config", None)
+        stochastic_rounding = kwargs.get(
+            "mamba_ssm_stochastic_rounding",
+            uses_mamba_ssm_stochastic_rounding(
+                getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
+                ssm_cache_dtype,
+            ),
+        )
+        use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
+        return bool(use_replay)
+
+    @classmethod
+    @override
+    def _estimate_reserved_device_bytes(
+        cls,
+        model_config,
+        mapping: Mapping,
+        *,
+        max_batch_size: int,
+        kv_cache_config,
+        **kwargs,
+    ) -> int:
+        reserved = super()._estimate_reserved_device_bytes(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            **kwargs,
+        )
+        spec_config = kwargs.get("spec_config")
+        if spec_config is None:
+            return reserved
+        source, local_layers, _ = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
+            spec_config=spec_config,
+            is_draft=kwargs.get("is_draft", False),
+            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+        )
+        if not local_layers:
+            return reserved
+        geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
+        if cls._resolve_estimated_mamba2_replay(model_config, geometry, **kwargs):
+            return reserved
+        common = len(local_layers) * max_batch_size * spec_config.tokens_per_gen_step
+        return reserved + common * (geometry.ssm_bytes + geometry.conv_bytes) + max_batch_size * 4
+
     @classmethod
     @override
     def _estimate_fixed_region_bytes(
@@ -818,19 +891,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         if not local_layers:
             return 0
         geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
-        if geometry.ssm_state_encoding is not None:
-            return 0
-        ssm_cache_dtype = geometry.ssm_state_dtype
-        quant_config = getattr(model_config, "quant_config", None)
-        stochastic_rounding = kwargs.get(
-            "mamba_ssm_stochastic_rounding",
-            uses_mamba_ssm_stochastic_rounding(
-                getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
-                ssm_cache_dtype,
-            ),
-        )
-        use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
-        if not use_replay:
+        if not cls._resolve_estimated_mamba2_replay(model_config, geometry, **kwargs):
             return 0
         context = geometry.to_estimation_layout(
             local_layers,

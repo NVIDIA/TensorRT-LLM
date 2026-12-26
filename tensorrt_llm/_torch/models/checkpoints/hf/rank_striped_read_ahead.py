@@ -324,21 +324,24 @@ def _unescape_mountinfo_field(field: str) -> str:
 
 def _parse_cgroup_mounts(
     mountinfo_path: Path = Path("/proc/self/mountinfo"),
-) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], str]:
-    """Return ``(v2_mounts, v1_memory_mounts, status)`` from Linux ``mountinfo``.
+) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], str, bool, bool]:
+    """Return ``(v2_mounts, v1_memory_mounts, status, v2_shadowed, v1_shadowed)`` from ``mountinfo``.
 
     Each mount entry is ``(fs_root, mount_point)``, ordered by priority (host-root
     ``fs_root == "/"`` first, then default mount path). ``status`` is ``"ok"``,
-    ``"missing"``, or ``"unreadable"``. Later mounts at the same mount point shadow
-    earlier ones.
+    ``"missing"``, or ``"unreadable"``. Later mounts at the same or ancestor mount
+    point shadow earlier ones; ``v2_shadowed`` / ``v1_shadowed`` are True when a
+    recorded mount existed for that hierarchy but every candidate was shadowed.
     """
     try:
         lines = mountinfo_path.read_text().splitlines()
     except FileNotFoundError:
-        return [], [], "missing"
+        return [], [], "missing", False, False
     except (OSError, UnicodeError):
-        return [], [], "unreadable"
+        return [], [], "unreadable", False, False
     active_by_mp: dict[Path, tuple[str, str, set[str]]] = {}
+    seen_v2 = False
+    seen_v1_mem = False
     for line in lines:
         before_sep, sep, after_sep = line.partition(" - ")
         if not sep:
@@ -351,6 +354,15 @@ def _parse_cgroup_mounts(
         mount_point = Path(_unescape_mountinfo_field(left[4]))
         fs_type = right[0]
         super_opts = set(right[2].split(","))
+        if fs_type == "cgroup2":
+            seen_v2 = True
+        elif fs_type == "cgroup" and "memory" in super_opts:
+            seen_v1_mem = True
+        # A mount at mount_point shadows both previous mounts at mount_point and
+        # any active submounts nested under mount_point.
+        covered = [mp for mp in active_by_mp if mp == mount_point or mount_point in mp.parents]
+        for mp in covered:
+            del active_by_mp[mp]
         active_by_mp[mount_point] = (fs_type, fs_root, super_opts)
 
     def _mount_priority(mount_point: Path, fs_root: str, default_mp: Path) -> tuple[int, int]:
@@ -371,6 +383,8 @@ def _parse_cgroup_mounts(
         [entry for _, entry in v2_candidates],
         [entry for _, entry in v1_candidates],
         "ok",
+        seen_v2 and not v2_candidates,
+        seen_v1_mem and not v1_candidates,
     )
 
 
@@ -393,8 +407,18 @@ def _read_cgroup_stat_field_state(stat_path: Path, field_name: str) -> tuple[str
     return "missing", None
 
 
-def _resolve_cgroup_leaf(fs_root: str, mount_root: Path, rel_path: Path) -> tuple[str, Path | None]:
-    """Resolve the process's leaf directory under ``mount_root``, returning None if missing."""
+def _resolve_cgroup_leaf(
+    fs_root: str, mount_root: Path, rel_path: Path
+) -> tuple[str, Path | None, bool]:
+    """Resolve the process's leaf directory under ``mount_root``.
+
+    Returns ``(canonical_root, leaf, direct_match)``. ``direct_match`` is True only
+    when ``fs_root == "/"`` or ``rel_path`` lies under ``fs_root``; suffix-only
+    candidates (``direct_match=False``) require inode anchoring against a verified
+    direct leaf before being trusted, so an unrelated subtree sharing a trailing
+    path component (e.g. ``/other/team/job`` vs ``/team/job``) cannot mask or
+    replace the process's actual cgroup.
+    """
     canonical_root = _canonical_cgroup_path(fs_root, Path("."))
     if canonical_root != "/":
         fs_root_rel = _safe_relative_path(fs_root)
@@ -405,11 +429,25 @@ def _resolve_cgroup_leaf(fs_root: str, mount_root: Path, rel_path: Path) -> tupl
         if stripped is not None:
             candidate = mount_root / stripped
             if candidate.is_dir():
-                return canonical_root, candidate
+                return canonical_root, candidate, True
         candidate = mount_root / rel_path
-        return canonical_root, candidate if candidate.is_dir() else None
+        return canonical_root, (candidate if candidate.is_dir() else None), False
     candidate = mount_root / rel_path
-    return canonical_root, candidate if candidate.is_dir() else None
+    return canonical_root, (candidate if candidate.is_dir() else None), True
+
+
+def _dir_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _is_strict_cgroup_ancestor(parent: str, child: str) -> bool:
+    if parent == child:
+        return False
+    return parent == "/" or child.startswith(parent + "/")
 
 
 def _read_cgroup_limit_state(
@@ -450,6 +488,7 @@ class _CgroupAncestorObservation(NamedTuple):
 
 
 class _CgroupMountInspection(NamedTuple):
+    canonical_root: str
     root_verified: bool
     mount_root_unreadable: bool
     v1_hidden_ancestor: bool
@@ -465,6 +504,8 @@ def _inspect_cgroup_mount(
     canonical_root: str,
     leaf: Path,
     unified: bool,
+    *,
+    anchored_leaf_canonical: str | None = None,
 ) -> _CgroupMountInspection:
     """Inspect one visible cgroup mount from ``leaf`` up to ``mount_root``."""
     root_verified = True
@@ -510,9 +551,21 @@ def _inspect_cgroup_mount(
             v1_hidden_ancestor = True
 
     v1_leaf_hier_limit: int | None = None
-    for path in _walk_to_mount_root(leaf, mount_root):
+    leaf_parts = (
+        [p for p in anchored_leaf_canonical.strip("/").split("/") if p]
+        if anchored_leaf_canonical is not None
+        else None
+    )
+    walk_paths = _walk_to_mount_root(leaf, mount_root)
+    for depth, path in enumerate(walk_paths):
         rel_from_mount = path.relative_to(mount_root)
-        canonical = _canonical_cgroup_path(fs_root, rel_from_mount)
+        if leaf_parts is not None:
+            if depth > len(leaf_parts):
+                continue
+            rem = leaf_parts[: len(leaf_parts) - depth]
+            canonical = "/" + "/".join(rem) if rem else "/"
+        else:
+            canonical = _canonical_cgroup_path(fs_root, rel_from_mount)
         key = (kind, canonical)
         if key in observations:
             continue
@@ -601,7 +654,15 @@ def _inspect_cgroup_mount(
                 v1_min_limit=min(finite_limits) if not unified else None,
             )
 
+    effective_canonical_root = canonical_root
+    if leaf_parts is not None:
+        mount_depth = len(walk_paths) - 1
+        if mount_depth <= len(leaf_parts):
+            rem = leaf_parts[: len(leaf_parts) - mount_depth]
+            effective_canonical_root = "/" + "/".join(rem) if rem else "/"
+
     return _CgroupMountInspection(
+        canonical_root=effective_canonical_root,
         root_verified=root_verified,
         mount_root_unreadable=mount_root_unreadable,
         v1_hidden_ancestor=v1_hidden_ancestor,
@@ -643,16 +704,16 @@ def _reconcile_cgroup_mount_inspections(
             o for o in obs_list if o.status == "constraint" and o.constraint is not None
         ]
         if readable_constraints:
-            best_avail = min(
-                o.constraint.available_bytes
-                for o in readable_constraints
-                if o.constraint is not None
+            all_constraints = [
+                o.constraint for o in readable_constraints if o.constraint is not None
+            ]
+            all_constraints.extend(
+                o.constraint
+                for o in obs_list
+                if o.status == "unreadable" and o.constraint is not None
             )
-            best_hard = min(
-                o.constraint.hard_available_bytes
-                for o in readable_constraints
-                if o.constraint is not None
-            )
+            best_avail = min(c.available_bytes for c in all_constraints)
+            best_hard = min(c.hard_available_bytes for c in all_constraints)
             constraints.append(
                 CgroupMemoryConstraint(
                     key=key,
@@ -690,14 +751,38 @@ def _reconcile_cgroup_mount_inspections(
                 )
 
     if not unified:
-        if all(insp.mount_root_unreadable for insp in inspections):
-            unreadable_limit = True
+        # Reconcile mount_root_unreadable per canonical mount root: a narrower bind mount
+        # cannot mask an unreadable wider root, whereas another mount at the same root (or
+        # a strictly wider mount that cleanly observed that root) can explain it.
+        for insp in inspections:
+            if not insp.mount_root_unreadable:
+                continue
+            resolved = any(
+                (other.canonical_root == insp.canonical_root and not other.mount_root_unreadable)
+                or (
+                    _is_strict_cgroup_ancestor(other.canonical_root, insp.canonical_root)
+                    and not other.mount_root_unreadable
+                    and ("v1", insp.canonical_root) in other.observations
+                    and other.observations[("v1", insp.canonical_root)].status != "unreadable"
+                )
+                for other in inspections
+            )
+            if not resolved:
+                unreadable_limit = True
         if all(insp.v1_leaf_hier_unreadable for insp in inspections):
             unreadable_limit = True
-        if any(insp.v1_hidden_ancestor for insp in inspections) and not any(
-            not insp.v1_hidden_ancestor and not insp.mount_root_unreadable for insp in inspections
-        ):
-            unreadable_limit = True
+        # A hidden ancestor above a mount root is only explained by a strictly wider mount
+        # that exposes the parent hierarchy cleanly without itself being hidden or unreadable.
+        for insp in inspections:
+            if not insp.v1_hidden_ancestor:
+                continue
+            if not any(
+                _is_strict_cgroup_ancestor(other.canonical_root, insp.canonical_root)
+                and not other.v1_hidden_ancestor
+                and not other.mount_root_unreadable
+                for other in inspections
+            ):
+                unreadable_limit = True
         leaf_hiers = [
             insp.v1_leaf_hier_limit for insp in inspections if insp.v1_leaf_hier_limit is not None
         ]
@@ -751,7 +836,9 @@ def cgroup_memory_snapshot(
         if "memory" in controllers.split(","):
             memory_raw = relative_path
 
-    v2_mounts, v1_mounts, mountinfo_status = _parse_cgroup_mounts(mountinfo_path)
+    v2_mounts, v1_mounts, mountinfo_status, v2_shadowed, v1_shadowed = _parse_cgroup_mounts(
+        mountinfo_path
+    )
     if mountinfo_status == "unreadable":
         return CgroupMemorySnapshot(phys_avail, (), (), False, True)
     if mountinfo_status != "ok" or (unified_raw is None and memory_raw is None):
@@ -763,11 +850,13 @@ def cgroup_memory_snapshot(
     verified = True
     unreadable_limit = False
 
-    hierarchies: list[tuple[str, str | None, list[tuple[str, Path]], bool]] = [
-        ("v2", unified_raw, v2_mounts, True),
-        ("v1", memory_raw, v1_mounts, False),
+    # In hybrid cgroup setups where v1 explicitly owns the memory controller, give v1
+    # priority so a shadowed v2-only mount does not falsely fail a readable v1 memory view.
+    hierarchies: list[tuple[str, str | None, list[tuple[str, Path]], bool, bool]] = [
+        ("v2", unified_raw, v2_mounts, True, v2_shadowed and memory_raw is None),
+        ("v1", memory_raw, v1_mounts, False, v1_shadowed),
     ]
-    for kind, raw_rel, mount_candidates, unified in hierarchies:
+    for kind, raw_rel, mount_candidates, unified, shadowed in hierarchies:
         if raw_rel is None:
             continue
         if _has_parent_traversal(raw_rel):
@@ -778,22 +867,67 @@ def cgroup_memory_snapshot(
             continue
         if not mount_candidates:
             verified = False
+            if shadowed:
+                # A recorded mount for this memory hierarchy was completely covered (e.g. by
+                # tmpfs); fail closed instead of treating the hidden hierarchy as unlimited.
+                unreadable_limit = True
             continue
         rel_path = _safe_relative_path(raw_rel)
-        inspections: list[_CgroupMountInspection] = []
+        direct_resolved: list[tuple[str, Path, str, Path]] = []
+        fallback_candidates: list[tuple[str, Path, str, Path]] = []
         for cand_fs_root, cand_mount_root in mount_candidates:
             if _has_parent_traversal(cand_fs_root):
                 continue
-            cand_canonical_root, cand_leaf = _resolve_cgroup_leaf(
+            cand_canonical_root, cand_leaf, direct_match = _resolve_cgroup_leaf(
                 cand_fs_root, cand_mount_root, rel_path
             )
             if cand_leaf is None:
                 continue
+            if direct_match:
+                direct_resolved.append(
+                    (cand_fs_root, cand_mount_root, cand_canonical_root, cand_leaf)
+                )
+            else:
+                fallback_candidates.append(
+                    (cand_fs_root, cand_mount_root, cand_canonical_root, cand_leaf)
+                )
+        inspections: list[_CgroupMountInspection] = []
+        anchored_ids: dict[tuple[int, int], str] = {}
+        for cand_fs_root, cand_mount_root, cand_canonical_root, cand_leaf in direct_resolved:
+            leaf_id = _dir_identity(cand_leaf)
+            if leaf_id is not None:
+                anchored_ids.setdefault(
+                    leaf_id,
+                    _canonical_cgroup_path(cand_fs_root, cand_leaf.relative_to(cand_mount_root)),
+                )
             inspections.append(
                 _inspect_cgroup_mount(
                     kind, cand_fs_root, cand_mount_root, cand_canonical_root, cand_leaf, unified
                 )
             )
+        # Only trust a non-prefix alias mount when its leaf inode matches a verified direct
+        # mount's leaf; publish its bounds under the anchored reference canonical path.
+        if anchored_ids:
+            for (
+                cand_fs_root,
+                cand_mount_root,
+                cand_canonical_root,
+                cand_leaf,
+            ) in fallback_candidates:
+                leaf_id = _dir_identity(cand_leaf)
+                if leaf_id is None or leaf_id not in anchored_ids:
+                    continue
+                inspections.append(
+                    _inspect_cgroup_mount(
+                        kind,
+                        cand_fs_root,
+                        cand_mount_root,
+                        cand_canonical_root,
+                        cand_leaf,
+                        unified,
+                        anchored_leaf_canonical=anchored_ids[leaf_id],
+                    )
+                )
         if not inspections:
             # No visible mount contains this process's cgroup leaf directory (including broken
             # alias mounts or missing container leaf); fail closed instead of falling back to

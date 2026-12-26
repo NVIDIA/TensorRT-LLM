@@ -732,14 +732,20 @@ def test_event_loop_wrapper_runs_crash_protocol_when_dynamo_hook_raises(monkeypa
     assert isinstance(ex._event_loop_error, ValueError)
 
 
-def test_event_loop_wrapper_hands_both_kill_paths_this_executors_gate(monkeypatch):
-    """Both kill paths must receive THIS executor's delivery gate.
+@pytest.mark.parametrize("unaligned_disk_fatal", [False, True])
+def test_event_loop_wrapper_hands_both_kill_paths_this_executors_gate(
+    monkeypatch, unaligned_disk_fatal
+):
+    """Both kill paths must receive THIS executor's delivery gate unless unaligned disk fatal.
 
     Handing over a fresh Event, or a different executor's, would read as
     "the error never reached the client" and kill the world even on the
-    path the grace exists to protect.
+    path the grace exists to protect. Conversely, an unaligned post-publication
+    disk failure must pass ``None`` to both kill paths so client delivery never
+    suppresses tearing down peers that may block indefinitely.
     """
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
 
     events, seen = [], []
     _stub_kill_paths(pe, monkeypatch, events, seen=seen)
@@ -747,15 +753,19 @@ def test_event_loop_wrapper_hands_both_kill_paths_this_executors_gate(monkeypatc
     ex._executor_loop_cleanup = lambda: events.append("cleanup")
 
     def crash():
-        raise ValueError("boom")
+        if unaligned_disk_fatal:
+            ex._unaligned_disk_fatal = True
+        raise CorruptedError("disk corruption")
 
     ex.event_loop = crash
 
-    with pytest.raises(ValueError, match="boom"):
+    with pytest.raises(CorruptedError, match="disk corruption"):
         ex._event_loop_wrapper()
 
+    assert events == [("watchdog", 4), "cleanup", "cancel", ("kill", 4, 1234.5)]
     assert [kind for kind, _ in seen] == ["watchdog", "kill"]
-    assert all(gate is ex._event_loop_error_delivered for _, gate in seen)
+    expected_gate = None if unaligned_disk_fatal else ex._event_loop_error_delivered
+    assert all(gate is expected_gate for _, gate in seen)
 
 
 def test_event_loop_wrapper_kills_world_when_cleanup_raises(monkeypatch):
