@@ -29,7 +29,17 @@ from ..llm_request import LlmRequest, get_draft_token_length
 from .ops.vanilla import Fusions
 from .sampler_common import _request_get_sampling_params, top_p_decay_active
 
-__all__ = ["TopPDecayHandler", "TopPDecayStore"]
+__all__ = [
+    "TopPDecayHandler",
+    "TopPDecayStore",
+    "UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG",
+]
+
+UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG = (
+    "top_p_decay is not supported for requests carrying speculative "
+    "draft tokens (req_num_steps > 1). Drop top_p_decay from the request, "
+    "or disable speculative decoding."
+)
 
 
 @dataclass(kw_only=True)
@@ -114,13 +124,14 @@ class TopPDecayHandler:
     return without touching the device.
     """
 
-    def __init__(self, max_num_sequences: int):
+    def __init__(self, max_num_sequences: int, *, has_speculative_draft_tokens: bool = False):
         # Allocated for all sampler instances; only slots in self._slots are
         # ever read.
         self.store = TopPDecayStore.create(max_num_sequences)
         # Slots with an active top-p-decay request. Discarded on slot reuse so
         # stale buffer entries are never consumed.
         self._slots: set[int] = set()
+        self._has_speculative_draft_tokens = has_speculative_draft_tokens
 
     @property
     def active(self) -> bool:
@@ -131,8 +142,7 @@ class TopPDecayHandler:
         """Whether the request admitted to ``slot`` uses top-p decay."""
         return slot in self._slots
 
-    @staticmethod
-    def validate_request(request: LlmRequest) -> None:
+    def validate_request(self, request: LlmRequest) -> None:
         """Reject unsupported combinations for a top-p-decay-active request.
 
         Top-p decay is supported only for single-token decode steps without beam
@@ -150,23 +160,13 @@ class TopPDecayHandler:
             return
         if params.use_beam_search:
             raise ValueError("top_p_decay is not supported with beam search.")
-        # A non-zero draft length means the request carries speculative draft
-        # tokens and produces multiple tokens per step (req_num_steps =
-        # 1 + draft_token_length). One-model speculation (vanilla MTP, one-model
-        # Eagle3 / MTP-Eagle, SA, draft-target-one-model) uses its own
-        # SpecSampler and never reaches TorchSampler; the
-        # drafter-based modes that DO flow draft tokens through TorchSampler
-        # (NGram, user-provided) are what can make this length non-zero. top-p
-        # decay does not support these multi-token steps.
-        # NB: at admission time the draft tokens of drafter-based modes are
-        # usually not attached yet, so this check is best-effort.
-        if get_draft_token_length(request) > 0:
-            raise ValueError(
-                "top_p_decay is not supported for requests carrying speculative "
-                "draft tokens (req_num_steps > 1). This covers the drafter-based "
-                "modes routed through TorchSampler (NGram, user-provided); one-model "
-                "speculation uses its own sampler and is unaffected."
-            )
+        # Drafter-based speculative modes routed through TorchSampler (NGram,
+        # user-provided) attach draft tokens during decode rather than at
+        # admission, so check both sampler-level draft capability and any
+        # draft tokens already present on the request. One-model speculation
+        # uses SpecSampler, which rejects top_p_decay on its own path.
+        if self._has_speculative_draft_tokens or get_draft_token_length(request) > 0:
+            raise ValueError(UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG)
 
     def setup_for_new_requests(
         self,

@@ -533,6 +533,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         is_sampling_rank: bool = True
         """Whether this rank runs sampling (the last pipeline-parallel rank).
         Only the sampling rank allocates beam-search CBA tensors."""
+        has_speculative_draft_tokens: Optional[bool] = None
 
     def __init__(self, args: Args):
         self.max_seq_len = args.max_seq_len
@@ -591,7 +592,15 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             )
         # Per-slot Top-P Decay runtime state. Allocated for all
         # sampler instances; only decay-admitted slots are ever read.
-        self._top_p_decay = TopPDecayHandler(self.max_num_sequences)
+        has_speculative_draft_tokens = (
+            args.max_total_draft_tokens > 0
+            if args.has_speculative_draft_tokens is None
+            else args.has_speculative_draft_tokens
+        )
+        self._top_p_decay = TopPDecayHandler(
+            self.max_num_sequences,
+            has_speculative_draft_tokens=has_speculative_draft_tokens,
+        )
 
         # Token-ban handling (bad words, no-repeat ngram). The overlap-aware
         # variant is selected once here from whether the overlap scheduler is
