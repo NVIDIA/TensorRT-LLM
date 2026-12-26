@@ -165,10 +165,6 @@ __global__ void loraGroupGEMMParamFillRowReorderFusionKernel(
     {
         int64_t slot_offset = 0;
         BlockLoad64().Load(slot_offsets, as_singleton_array(slot_offset), max_lora_count + 1);
-        if (linearIdx == max_lora_count)
-        {
-            row_count_to_gather = static_cast<int32_t>(slot_offset);
-        }
         slot_offset *= input_hidden_size;
         slot_offset *= dtype_element_size;
         slot_offset += a_base;
@@ -191,20 +187,12 @@ __global__ void loraGroupGEMMParamFillRowReorderFusionKernel(
             offset += d_base;
             BlockStore64().Store(d_ptrs + i * max_lora_count, as_singleton_array(offset), max_lora_count);
         }
-        if (linearIdx == max_lora_count)
-        {
-            row_count_to_gather = static_cast<int32_t>(slot_offset);
-        }
     }
     break;
     case D_PRIME_PTRS_INDEX:
     {
         int64_t slot_offset = 0;
         BlockLoad64().Load(slot_offsets, as_singleton_array(slot_offset), max_lora_count + 1);
-        if (linearIdx == max_lora_count)
-        {
-            row_count_to_gather = static_cast<int32_t>(slot_offset);
-        }
         slot_offset *= sum_output_hidden_size;
         for (int i = 0; i < MODULE_COUNT; i++)
         {
@@ -228,17 +216,11 @@ __global__ void loraGroupGEMMParamFillRowReorderFusionKernel(
     break;
     }
 
-    // Set row_count_to_gather for non-pointer blocks
-    switch (blockLinearIdx)
+    // Thread 0 of each block sets row_count_to_gather. A block can have exactly max_lora_count threads, so thread
+    // max_lora_count does not always exist.
+    if (linearIdx == 0)
     {
-    case A_PTRS_INDEX:
-    case D_PTRS_INDEX:
-    case D_PRIME_PTRS_INDEX: break;
-    default:
-        if (linearIdx == 0)
-        {
-            row_count_to_gather = static_cast<int32_t>(slot_offsets[max_lora_count]);
-        }
+        row_count_to_gather = static_cast<int32_t>(slot_offsets[max_lora_count]);
     }
 
     int constexpr ITEM_PER_THREAD = VECTOR_LOAD_WIDTH;
