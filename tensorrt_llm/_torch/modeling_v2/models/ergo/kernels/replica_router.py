@@ -209,6 +209,39 @@ def red_add_global(addr, v, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def red_release_add_global(addr, v, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_l(addr, loc, ip), _i(v, loc, ip)],
+        "red.release.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def ld_acquire_s32(addr, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            T.i32(),
+            [_l(addr, loc, ip)],
+            "ld.acquire.gpu.global.s32 $0, [$1];",
+            "=r,l,~{memory}",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def nanosleep(ns, *, loc=None, ip=None) -> None:
+    _asm(None, [_i(ns, loc, ip)], "nanosleep.u32 $0;", "r,~{memory}", True, loc, ip)
+
+
+@dsl_user_op
 def bits_f32(x, *, loc=None, ip=None) -> Float32:
     return Float32(_asm(T.f32(), [_i(x, loc, ip)], "mov.b32 $0, $1;", "=f,r", False, loc, ip))
 
@@ -948,8 +981,11 @@ BALANCE_ROUTES = _BALANCE_THREADS * _BALANCE_ROUNDS
 class _BalancedSlots:
     """One CTA per verification batch. Every rank computes the same eight transfer masks."""
 
-    def __init__(self, dynamic: bool = False):
+    def __init__(self, dynamic: bool = False, on_ready: bool = False):
         self.dynamic = dynamic
+        # Start on `expected` release-adds to `ready` from the routing CTAs; wait for their whole
+        # grid only before storing the slots.
+        self.on_ready = on_ready
         # Histogram and owner totals, maxima and masks; dynamic plans add movable totals and the table.
         self.words = EXPERTS + 24 + (8 + EXPERTS if dynamic else 0)
 
@@ -963,9 +999,11 @@ class _BalancedSlots:
         routes: Int32,
         rank: Int32,
         tile: Int32,
+        ready: Int64,
+        expected: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        self.kernel(ids, out, table, stats, routes, rank, tile).launch(
+        self.kernel(ids, out, table, stats, routes, rank, tile, ready, expected).launch(
             grid=(1, 1, 1),
             block=(_BALANCE_THREADS, 1, 1),
             smem=max(SMEM_BYTES, 4 * self.words + 128),
@@ -983,6 +1021,8 @@ class _BalancedSlots:
         routes: Int32,
         rank: Int32,
         tile: Int32,
+        ready: Int64,
+        expected: Int32,
     ) -> None:
         t, _, _ = cute.arch.thread_idx()
         tid = Int32(t)
@@ -1001,8 +1041,18 @@ class _BalancedSlots:
             st_s_s32(counts + 4 * tid, zero)
             if const_expr(self.dynamic):
                 st_s_s32(tab + 4 * tid, _load_id(table + Int64(tid) * 4))
-        griddep_wait()
-        griddep_launch()
+        if const_expr(self.on_ready):
+            griddep_launch()
+            if tid == 0:
+                count = ld_acquire_s32(ready)
+                while count < expected:
+                    nanosleep(32)
+                    count = ld_acquire_s32(ready)
+                # The next routing launch counts only after this grid ends.
+                st_g_s32(ready, zero)
+        else:
+            griddep_wait()
+            griddep_launch()
         cute.arch.sync_threads()
         # Thread t holds routes t, t + 768, ...
         experts = []
@@ -1083,6 +1133,9 @@ class _BalancedSlots:
                     red_add_global(stats + Int64(4 * STATS_STEPS), Int32(1))
         cute.arch.sync_threads()
 
+        if const_expr(self.on_ready):
+            # `out` may reuse memory the routing grid still reads; the experts read its other outputs.
+            griddep_wait()
         for k in cutlass.range_constexpr(_BALANCE_ROUNDS):
             route = tid + Int32(k * _BALANCE_THREADS)
             expert = experts[k]
@@ -1109,6 +1162,8 @@ class BalancedSlotPlan:
     """Compile on the paged TP8 decoder before graph capture."""
 
     launch: Callable
+    # The variant that starts on a routing launch's ready count (`run(ready=...)`).
+    ready_launch: Callable
     dynamic: bool = False
 
     @classmethod
@@ -1118,11 +1173,17 @@ class BalancedSlotPlan:
         with torch.cuda.device(device):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             z = Int64(0)
-            launch = cute.compile(
-                _BalancedSlots(dynamic), z, z, z, z, Int32(1), Int32(0), Int32(16), stream
-            )
-            set_smem_carveout(launch, 100)
-            return cls(launch, dynamic)
+
+            def compile_(on_ready: bool) -> Callable:
+                launch = cute.compile(
+                    _BalancedSlots(dynamic, on_ready),
+                    *(z, z, z, z, Int32(1), Int32(0), Int32(16), z, Int32(0)),
+                    stream,
+                )
+                set_smem_carveout(launch, 100)
+                return launch
+
+            return cls(compile_(False), compile_(True), dynamic)
 
     def run(
         self,
@@ -1131,12 +1192,15 @@ class BalancedSlotPlan:
         table: torch.Tensor | None = None,
         stats: torch.Tensor | None = None,
         tile: int = 16,
+        ready: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
+        """`ready`: the routing launch's counter and its routing CTAs, which wrote `ids`."""
         _check_table(table, stats, self.dynamic)
         if ids.numel() > BALANCE_ROUTES:
             raise ValueError(f"Balanced slot assignment takes up to {BALANCE_ROUTES} routes")
+        counter, expected = ready if ready is not None else (None, 0)
         slots = torch.empty_like(ids)
-        self.launch(
+        (self.launch if ready is None else self.ready_launch)(
             Int64(ids.data_ptr()),
             Int64(slots.data_ptr()),
             Int64(table.data_ptr() if table is not None else 0),
@@ -1144,6 +1208,8 @@ class BalancedSlotPlan:
             Int32(ids.numel()),
             Int32(rank),
             Int32(tile),
+            Int64(counter.data_ptr() if counter is not None else 0),
+            Int32(expected),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
         return slots

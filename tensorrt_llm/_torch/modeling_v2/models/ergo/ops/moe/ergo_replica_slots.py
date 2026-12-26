@@ -185,7 +185,9 @@ class ErgoBalancedSlots(OpWrapper):
     """Assign top-8 routes to rank-local slots, reserving 255 for remote experts.
 
     All ranks start from the same global expert IDs. A rank can move a whole
-    expert to its right neighbor only if the peak tile count decreases.
+    expert to its right neighbor only if the peak tile count decreases. With `ready`
+    (`SharedProjectionPlan.route_ready`), the assignment starts once the routing CTAs
+    that wrote `ids` have counted themselves, before their launch ends.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -219,8 +221,9 @@ class ErgoBalancedSlots(OpWrapper):
         table: torch.Tensor | None = None,
         stats: torch.Tensor | None = None,
         tile: int = 16,
+        ready: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
-        return plan.run(ids, rank, table, stats, tile)
+        return plan.run(ids, rank, table, stats, tile, ready)
 
     def is_valid(
         self,
@@ -230,6 +233,7 @@ class ErgoBalancedSlots(OpWrapper):
         table: torch.Tensor | None = None,
         stats: torch.Tensor | None = None,
         tile: int = 16,
+        ready: tuple[torch.Tensor, int] | None = None,
     ) -> None:
         assert ids.is_cuda and ids.dtype == torch.int32 and ids.is_contiguous()
         assert ids.ndim == 2 and ids.shape[1] == 8
@@ -239,6 +243,9 @@ class ErgoBalancedSlots(OpWrapper):
             assert tile in (8, 16) and 0 < ids.shape[0] <= BALANCED_ROWS[-1]
         else:
             assert tile == 16 and ids.shape[0] in BALANCED_ROWS
+        if ready is not None:
+            assert ready[1] > 0
+            assert ready[0].dtype == torch.int32 and ready[0].device == ids.device
 
     def reference(
         self,
@@ -248,6 +255,7 @@ class ErgoBalancedSlots(OpWrapper):
         table: torch.Tensor | None = None,
         stats: torch.Tensor | None = None,
         tile: int = 16,
+        ready: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
         return replica_slots_reference(
             ids, rank, 8, first_fit=True, table=table, tile=tile, stats=stats

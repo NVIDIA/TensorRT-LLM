@@ -25,6 +25,8 @@ class ErgoSharedRoute(OpWrapper):
     Return the [T, 8192] BF16 shared rows, [T, 8] int32 global expert IDs and [T, 8] FP32
     weights. The joint projection squares the shared units after their BF16 rounding. One
     launch then projects them down and routes the FP32 logits with `ergo_router`'s arithmetic.
+    With `ready`, its routing CTAs also count themselves on `plan.route_ready(T)` for the
+    balanced slot assignment that must follow.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -59,9 +61,10 @@ class ErgoSharedRoute(OpWrapper):
         bias: torch.Tensor,
         scale: float,
         plan: SharedProjectionPlan,
+        ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         up, logits = plan.up_router(x, shared_up, router)
-        return plan.down_route(up, shared_down, logits, bias, scale)
+        return plan.down_route(up, shared_down, logits, bias, scale, ready)
 
     def is_valid(
         self,
@@ -72,6 +75,7 @@ class ErgoSharedRoute(OpWrapper):
         bias: torch.Tensor,
         scale: float,
         plan: SharedProjectionPlan,
+        ready: bool = False,
     ) -> None:
         assert plan.supports(x, shared_up, router)
         assert shared_down.shape == (1024, 8192) and shared_down.stride() == (1, 1024)
@@ -89,6 +93,7 @@ class ErgoSharedRoute(OpWrapper):
         bias: torch.Tensor,
         scale: float,
         plan: SharedProjectionPlan,
+        ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """FP32 accumulation; the shared units round to BF16 before and after their square.
         `plan` does not change the value."""

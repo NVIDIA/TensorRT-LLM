@@ -6,7 +6,8 @@ The first 64 CTAs run the shared-down projection of `ErgoSmallProjectionKernel`.
 routes one token per warp from the joint projection's FP32 logits with `_ReplicaRouter`'s arithmetic
 (the Triton router's bits): global expert ids and renormalized weights. The routing hides behind
 the projection; the balancer that follows stays a light grid, so the cooperative expert launch
-after it can become resident early.
+after it can become resident early. Given a `ready` counter, each routing CTA release-adds one
+to it, and the balancer starts before the shared-down CTAs end.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from .replica_router import (
     mul_rn,
     neg_f32,
     pop_keys,
+    red_release_add_global,
     round64,
     sel_i32,
     shfl_idx_f32,
@@ -71,12 +73,13 @@ class ErgoSharedRouteKernel(ErgoSmallProjectionKernel):
         bias: Int64,
         ids: Int64,
         wts: Int64,
+        ready: Int64,
         scale: Float32,
         stream: cuda.CUstream,
     ) -> None:
         x_map = self._tensor_map(x, self.rows, self.tile_n)
         weight_map = self._tensor_map(weight, OUTPUT_WIDTH, TILE_M)
-        self.route_kernel(x_map, weight_map, out, logits, bias, ids, wts, scale).launch(
+        self.route_kernel(x_map, weight_map, out, logits, bias, ids, wts, ready, scale).launch(
             grid=(self.tiles + self.route_ctas, 1, 1),
             block=(_THREADS, 1, 1),
             smem=self.smem_bytes,
@@ -95,20 +98,31 @@ class ErgoSharedRouteKernel(ErgoSmallProjectionKernel):
         bias: Int64,
         ids: Int64,
         wts: Int64,
+        ready: Int64,
         scale: Float32,
     ) -> None:
         bid, _, _ = cute.arch.block_idx()
+        if ready != Int64(0):
+            # The balancer that follows waits for `ready`, not for this grid: let it start now.
+            cute.arch.griddepcontrol_launch_dependents()
         # Projection CTAs first: they stream weights before the wait and set the launch's length.
         if Int32(bid) < Int32(self.tiles):
             self._project(
                 x_map, weight_map, weight_map, out, Int64(0), Int64(0), Int64(0), Int32(bid)
             )
         else:
-            self._route(Int32(bid) - Int32(self.tiles), logits, bias, ids, wts, scale)
+            self._route(Int32(bid) - Int32(self.tiles), logits, bias, ids, wts, ready, scale)
 
     @cute.jit
     def _route(
-        self, cta: Int32, logits: Int64, bias: Int64, ids: Int64, wts: Int64, scale: Float32
+        self,
+        cta: Int32,
+        logits: Int64,
+        bias: Int64,
+        ids: Int64,
+        wts: Int64,
+        ready: Int64,
+        scale: Float32,
     ) -> None:
         tid_, _, _ = cute.arch.thread_idx()
         tid = Int32(tid_)
@@ -159,6 +173,11 @@ class ErgoSharedRouteKernel(ErgoSmallProjectionKernel):
         if (valid & lt_i32(lane, Int32(TOP_K))) != zero:
             st_g_s32(ids + Int64(4) * Int64(t * TOP_K + lane), mine)
             st_g_f32(wts + Int64(4) * Int64(t * TOP_K + lane), wv)
+        if ready != Int64(0):
+            # One release per routing CTA, after all of its warps stored their routes.
+            cute.arch.sync_threads()
+            if tid == zero:
+                red_release_add_global(ready, Int32(1))
 
 
 ErgoSharedRouteKernel.route_kernel.set_name_prefix(

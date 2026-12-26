@@ -12,7 +12,7 @@ from cutlass import Float32, Int64
 if TYPE_CHECKING:
     from ..core import LayerWeights
 
-from .shared_route import ErgoSharedRouteKernel
+from .shared_route import ROUTE_WARPS, ErgoSharedRouteKernel
 from .small_projection_kernel import (
     EXPERTS,
     INPUT_WIDTH,
@@ -44,7 +44,7 @@ def _compile(
 
 def _compile_route(rows: int):
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(ErgoSharedRouteKernel(rows), *([Int64(0)] * 7), Float32(1.0), stream)
+    return cute.compile(ErgoSharedRouteKernel(rows), *([Int64(0)] * 8), Float32(1.0), stream)
 
 
 def _run(
@@ -174,6 +174,9 @@ class SharedProjectionPlan:
         }
         self._down = {n: _compile(n, SHARED, True) for n in output_rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
+        # Routing CTAs that stored their routes; the balanced slot assignment that waits for them
+        # resets it.
+        self.ready = torch.zeros(1, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
             (JOINT_TILES * SPLITS, rows[-1], TILE_M), device=device, dtype=torch.float32
         )
@@ -260,6 +263,10 @@ class SharedProjectionPlan:
         _run(launch, x, weight, out, workspace=self._workspace, counters=self.counters)
         return out
 
+    def route_ready(self, rows: int) -> tuple[torch.Tensor, int]:
+        """The ready counter and the count that `down_route(ready=True)` of `rows` rows adds."""
+        return self.ready, (rows + ROUTE_WARPS - 1) // ROUTE_WARPS
+
     def down_route(
         self,
         up: torch.Tensor,
@@ -267,14 +274,18 @@ class SharedProjectionPlan:
         logits: torch.Tensor,
         bias: torch.Tensor,
         scale: float,
+        ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return the shared-down rows, global top-8 expert IDs and route weights of a step."""
+        """Return the shared-down rows, global top-8 expert IDs and route weights of a step.
+        With `ready`, the routing CTAs count themselves on `route_ready(rows)`: a balanced slot
+        assignment that waits for that count must follow."""
         rows = up.shape[0]
         shared = up.new_empty((rows, OUTPUT_WIDTH))
         ids = torch.empty((rows, 8), device=up.device, dtype=torch.int32)
         weights = torch.empty((rows, 8), device=up.device, dtype=torch.float32)
         self._route[rows](
             *(Int64(t.data_ptr()) for t in (up, weight, shared, logits, bias, ids, weights)),
+            Int64(self.ready.data_ptr() if ready else 0),
             Float32(scale),
             cuda.CUstream(torch.cuda.current_stream(up.device).cuda_stream),
         )
