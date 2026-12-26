@@ -19,6 +19,7 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
+from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (MXFP8_DEFAULT_BACKENDS,
                                                        validate_mxfp8_backends)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
@@ -1722,6 +1723,10 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
     def create_weights(self, module: Linear, in_features: int,
                        out_features: int, bias: bool, dtype: torch.dtype):
+        if 0 < get_sm_version() < 89:
+            raise UnsupportedError(
+                "FP8_BLOCK_SCALES Linear layers require SM89 or newer, got "
+                f"SM{get_sm_version()}")
         weight_shape = (out_features, in_features)
 
         module.weight = Parameter(torch.empty(weight_shape,

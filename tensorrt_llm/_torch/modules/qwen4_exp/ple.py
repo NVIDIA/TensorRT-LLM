@@ -25,6 +25,7 @@ import triton.language as tl
 from tensorrt_llm._torch.distributed import AllReduce, allgather, reducescatter
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
+from tensorrt_llm._torch.triton_fp8 import fp8_to_bf16, triton_supports_fp8e4nv
 from tensorrt_llm._utils import CUASSERT, prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -332,6 +333,7 @@ def _gather_pinned_embedding_kernel(
     vocab_start,
     vocab_end,
     is_fp8: tl.constexpr,
+    fp8_native: tl.constexpr,
     apply_weight_scale: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -342,15 +344,18 @@ def _gather_pinned_embedding_kernel(
     local_id = tl.where(is_owned, global_id - vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
-    if is_fp8:
+    if is_fp8 and fp8_native:
         weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+    elif is_fp8:
+        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
     else:
         weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
     values = tl.load(
         weight_ptr + local_id * embedding_dim + offsets,
         mask=is_owned & mask,
-        other=0.0,
-    ).to(tl.bfloat16)
+        other=0,
+    )
+    values = fp8_to_bf16(values)
     if apply_weight_scale:
         # Preserve the checkpoint contract: FP8 -> BF16 -> FP32 scale -> BF16.
         values = (values.to(tl.float32) * weight_scale).to(tl.bfloat16)
@@ -491,6 +496,7 @@ class Qwen4ExpPinnedHostEmbedding(nn.Module):
                 vocab_start=self.vocab_start_index,
                 vocab_end=self.vocab_end_index,
                 is_fp8=weight.dtype == torch.float8_e4m3fn,
+                fp8_native=triton_supports_fp8e4nv(),
                 apply_weight_scale=weight_scale is not None,
                 BLOCK_D=self._block_d,
             )

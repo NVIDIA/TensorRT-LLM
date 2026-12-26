@@ -1501,13 +1501,13 @@ _CUTLASS_DECLARATIONS = (
     ),
     pytest.param(
         TrtllmTritonFp8BlockScalesImpl,
-        {120, 121},
+        {80, 86, 87, 88, 120, 121},
         {torch.bfloat16},
         (False, False),
         (False, False),
         FusedMoeOpFlags(),
         False,
-        id="fp8_block_scales-sm120",
+        id="fp8_block_scales-triton",
     ),
     pytest.param(
         TrtllmCutlassNvfp4Impl,
@@ -1677,6 +1677,7 @@ def test_cutlass_leaf_input_declarations(leaf):
 @pytest.mark.parametrize(
     "sm, impl_id",
     [
+        pytest.param(86, "trtllm.triton.grouped_gemm.fp8_block_scales", id="sm86"),
         pytest.param(90, "deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales", id="sm90"),
         pytest.param(120, "trtllm.triton.grouped_gemm.fp8_block_scales", id="sm120"),
     ],

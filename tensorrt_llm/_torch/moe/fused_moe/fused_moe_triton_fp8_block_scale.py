@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 NVIDIA Corporation. All rights reserved.
 """
-Triton FP8 block-scale MoE forward passes: BF16 activations for SM120, FP8
-activations for decode-sized batches on SM90.
+Triton FP8 block-scale MoE forward passes: BF16 activations for SM80-SM88 and
+SM120, FP8 activations for decode-sized batches on SM90.
 """
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+from tensorrt_llm._torch.triton_fp8 import fp8_to_bf16, triton_supports_fp8e4nv
 
 _BLOCK_SHAPE = [128, 128]  # [group_k, group_n] for FP8 block-scale
 _BLOCK_SIZE_M = 16
@@ -324,8 +326,8 @@ def _fused_moe_bf16act_fp8w_kernel(
             mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
         )
-        b_fp8 = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
-        b = b_fp8.to(tl.bfloat16)
+        b_fp8 = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0)
+        b = fp8_to_bf16(b_fp8)
 
         k_start = k * BLOCK_SIZE_K
         offs_ks = k_start // group_k
@@ -400,7 +402,7 @@ def _invoke_bf16act_fp8w_moe_kernel(
 
     _fused_moe_bf16act_fp8w_kernel[grid](
         A,
-        B,
+        B if triton_supports_fp8e4nv() else B.view(torch.uint8),
         C,
         B_scale,
         topk_weights,
