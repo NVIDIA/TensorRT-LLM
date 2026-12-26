@@ -1919,6 +1919,25 @@ class DisaggTransferCoordinator:
         self._pending_ctx_transfer_failures = set()
         return pending
 
+    def apply_pending_context_failures(self) -> None:
+        """Fail active requests whose pipelined context send failed before response publication.
+
+        Under multi-rank attention DP, leaves pending failures for ``handle_errors_synced``
+        so the TP group votes on them together.
+        """
+        if self._enable_attention_dp and self._dist.world_size != 1:
+            return
+        pending_ids = self.take_pending_context_failures()
+        if not pending_ids:
+            return
+        pending_requests = [
+            req for req in self._registry.active_requests() if get_unique_rid(req) in pending_ids
+        ]
+        for request in pending_requests:
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
+        if pending_requests:
+            self._check_transfer_errors("context requests")
+
     def forget_request(self, request: LlmRequest) -> None:
         """Drop request bookkeeping; retain shared outcome latches until the last alias is freed."""
         request_id = request.py_request_id
@@ -2248,6 +2267,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def take_pending_context_failures(self) -> Set[int]:
         return set()
+
+    def apply_pending_context_failures(self) -> None:
+        return None
 
     def forget_request(self, request: LlmRequest) -> None:
         return None
