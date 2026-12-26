@@ -17,14 +17,18 @@ import argparse
 import glob
 import json
 import os
-import re
 import sys
 import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ci_test_runner.durations import normalize_test_spec, stage_family  # noqa: E402
+from ci_test_runner.durations import (  # noqa: E402
+    TEST_DURATIONS_DIR,
+    cluster_duration_filename,
+    normalize_test_spec,
+    stage_family,
+)
 
 OPENSEARCH_INDEX = "df-swdl-trtllm-infra-ci-prod-test_info-*"
 STAGE_INFO_INDEX = "df-swdl-trtllm-infra-ci-prod-stage_info-*"
@@ -33,11 +37,6 @@ STAGE_INFO_INDEX = "df-swdl-trtllm-infra-ci-prod-stage_info-*"
 # This file lives at <repo>/jenkins/scripts/, so go up three levels.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_TEST_LIST_DIR = os.path.join(_REPO_ROOT, "tests", "integration", "test_lists", "test-db")
-
-# Per-cluster duration files live at <TEST_DURATIONS_DIR>/.<clusterKey>, relative
-# to the repo root. Keep in sync with TEST_DURATIONS_DIR in
-# jenkins/UpdateTestDurations.groovy.
-TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
 
 CLUSTER_QUERY_PREFIXES = {
     "computelabSC01": "computelab-sc-01",
@@ -413,7 +412,7 @@ def main():
         type=str,
         default=None,
         help="Path to the output duration file. Defaults to "
-        f"{TEST_DURATIONS_DIR}/.<cluster> (relative to the "
+        f"{TEST_DURATIONS_DIR}/.<sha256(clusterKey)[:16]> (relative to the "
         "repo root) when --cluster is set, otherwise new_test_duration.json.",
     )
     parser.add_argument(
@@ -464,14 +463,12 @@ def main():
     # TODO: The run without --cluster writes the legacy shared duration file. File a
     # follow-up PR to stop generating it once the per-cluster files are in use and
     # verified stable.
-    # Resolve output path. clusterKey mirrors the sanitization L0_Test.groovy
-    # applies to SlurmPartition.clusterName when it names the per-cluster file
-    # (non-alphanumeric chars -> "_").
     if args.duration_file:
         NEW_TEST_DURATION = args.duration_file
     elif args.cluster:
-        cluster_key = re.sub(r"[^a-zA-Z0-9]", "_", args.cluster)
-        NEW_TEST_DURATION = os.path.join(_REPO_ROOT, TEST_DURATIONS_DIR, f".{cluster_key}")
+        NEW_TEST_DURATION = os.path.join(
+            _REPO_ROOT, TEST_DURATIONS_DIR, cluster_duration_filename(args.cluster)
+        )
     else:
         NEW_TEST_DURATION = "new_test_duration.json"
 
