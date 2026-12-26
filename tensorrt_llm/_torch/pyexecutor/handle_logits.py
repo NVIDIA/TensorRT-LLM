@@ -9,7 +9,8 @@ import torch
 from tensorrt_llm._torch.pyexecutor.context_logits_plan import \
     store_context_logits
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
-                                                        LlmRequestState)
+                                                        LlmRequestState,
+                                                        get_draft_token_length)
 from tensorrt_llm._utils import nvtx_range
 
 
@@ -32,7 +33,11 @@ class HandleLogits:
         Args:
             context_requests: List of context requests to process
             generation_requests: List of generation requests to process
-            logits: Input logits tensor
+            logits: Input logits tensor of shape
+                ``[context_rows + sum((1 + drafts) * beam_width), vocab]``
+                (context rows followed by ``(1 + drafts) * beam_width`` rows
+                per generation request; for generation requests with draft
+                tokens, one row per step is appended)
             beam_width: Beam width for the generation requests
             num_context_logits_prefix_sum: Prefix sum of the logits
             context_logits_handled: Whether ``logits`` holds one row per context
@@ -51,7 +56,9 @@ class HandleLogits:
                 logits_end = logits_begin + llm_req.context_chunk_size
                 if llm_req.py_return_context_logits:
                     store_context_logits(
-                        llm_req, full_context_logits[logits_begin:logits_end])
+                        llm_req,
+                        full_context_logits[logits_begin:logits_end],
+                        retain_owned=True)
                 logits_begin = logits_end
 
         # Copy logits into the per-request logits buffers
@@ -74,8 +81,11 @@ class HandleLogits:
                     llm_req.py_result.append_generation_logits(
                         logits_view.unsqueeze(1))
 
-        total_context_logits = num_context_logits_prefix_sum[-1]
-        for batch_index, llm_req in enumerate(generation_requests):
+        logits_offset = num_context_logits_prefix_sum[-1]
+        for llm_req in generation_requests:
+            logits_begin = logits_offset
+            logits_offset += (1 + get_draft_token_length(llm_req)) * beam_width
+
             if llm_req.state == LlmRequestState.GENERATION_COMPLETE:
                 # With the overlap scheduler, a request that stopped on its
                 # previous token (end id, stop words) is still in this batch,
@@ -85,10 +95,8 @@ class HandleLogits:
                     llm_req.set_exclude_last_generation_logits(False)
                 continue
 
-            logits_begin = total_context_logits + batch_index * beam_width
-            logits_end = logits_begin + beam_width
-
             if llm_req.py_return_generation_logits:
+                logits_end = logits_begin + beam_width
                 logits_view = logits[logits_begin:logits_end].reshape(
                     1, beam_width, -1)
                 llm_req.py_result.append_generation_logits(logits_view)
