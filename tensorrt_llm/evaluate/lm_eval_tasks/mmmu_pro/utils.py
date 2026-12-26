@@ -15,6 +15,7 @@ import ast
 import os
 import random
 import re
+import sys
 
 import numpy as np
 
@@ -108,6 +109,18 @@ def parse_multi_choice_response(response, all_choices, index2ans):
         if m and m.group(1).upper() in valid_set:
             return m.group(1).upper()
 
+    # Match a complete option before scanning its text for other labels,
+    # as in "D. Both (A) and (B)" or "(D) Both (A) and (B)".
+    parts = response.strip().split(maxsplit=1)
+    if len(parts) == 2:
+        label, text = parts
+        for choice in all_choices:
+            if label not in (f"{choice}.", f"({choice})"):
+                continue
+            option = index2ans.get(choice)
+            if isinstance(option, str) and text == option.strip():
+                return choice
+
     for char in [",", ".", "!", "?", ";", ":", "'"]:
         response = response.strip(char)
     response = " " + response + " "
@@ -132,7 +145,12 @@ def parse_multi_choice_response(response, all_choices, index2ans):
                 index_ans = False
 
     if len(candidates) == 0:
-        pred_index = random.choice(all_choices)
+        # lm-eval loads separate copies of this module for YAML callbacks.
+        # Read the shared context without importing TensorRT-LLM in standalone runs.
+        evaluator = sys.modules.get("tensorrt_llm.evaluate.lm_eval")
+        scoring_rng = getattr(evaluator, "_PARTIAL_SCORING_RNG", None)
+        rng = scoring_rng.get(random) if scoring_rng is not None else random
+        pred_index = rng.choice(all_choices)
     elif len(candidates) > 1:
         start_indexes = []
         if index_ans:

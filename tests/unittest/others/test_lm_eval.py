@@ -37,8 +37,11 @@ from __future__ import annotations
 
 import importlib
 import os
+import random
+import runpy
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -732,7 +735,7 @@ def test_prompt_text_uses_hf_ast_format():
 # MMMU Pro parser — parse_multi_choice_response + MMMU_PRO_PROMPT_MODE
 # ===========================================================================
 #
-# Guards two fixes:
+# Guards the following behavior:
 #
 # 1. ``_ANSWER_RE`` + reverse-scan in ``parse_multi_choice_response``: the
 #    default MMMU parser scanned forward, which caused CoT / thinking-mode
@@ -745,6 +748,8 @@ def test_prompt_text_uses_hf_ast_format():
 #    between the MMMU-Benchmark's ``direct/standard`` template (default)
 #    and ``cot/standard`` (opt-in).  The latter adds +10-25 pp on smaller
 #    models by asking for "Answer: $LETTER" on the final line.
+#
+# 3. A complete labeled option takes precedence over letters in its text.
 
 
 # Reload the module under test whenever the env flips, since the suffix is
@@ -835,6 +840,27 @@ def test_reverse_scan_picks_last_answer_line_across_multiple():
     utils = _reload_mmmu_pro_utils(None)
     resp = "Answer: A\nWait, let me reconsider.\nAnswer: B"
     assert utils.parse_multi_choice_response(resp, ["A", "B", "C", "D"], {}) == "B"
+
+
+@pytest.mark.parametrize(
+    ("response", "answer", "expected_acc"),
+    [
+        (" C. Hair cells\n", "C", 1.0),
+        ("D. Both (A) and (B)", "B", 0.0),
+        ("(D) Both (A) and (B)", "D", 1.0),
+        ("C. Hair cells are incorrect. I choose (B).", "B", 1.0),
+        ("C. Hair cells\nAnswer: B", "B", 1.0),
+    ],
+)
+def test_mmmu_pro_labeled_option(response: str, answer: str, expected_acc: float) -> None:
+    from tensorrt_llm.evaluate.lm_eval_tasks.mmmu_pro import utils
+
+    doc = {
+        "options": "['Skin cells', 'Blood cells', 'Hair cells ', 'Both (A) and (B)']",
+        "answer": answer,
+    }
+    with patch.object(utils.random, "choice", side_effect=AssertionError("Unexpected guess")):
+        assert utils.process_results(doc, [response]) == {"acc": expected_acc}
 
 
 def test_default_mode_is_direct():
@@ -942,6 +968,66 @@ def test_running_score_tracker_does_not_mutate_instance():
     tracker.update(instance, "42")
     assert instance.resps == []
     assert instance.filtered_resps == {}
+
+
+def test_running_score_tracker_mmmu_pro_concurrent_draws() -> None:
+    """Keep consecutive guesses private without rewinding another thread's draws."""
+    from tensorrt_llm.evaluate.lm_eval import _RunningScoreTracker
+
+    original = random.getstate()
+    try:
+        from tensorrt_llm.evaluate.lm_eval_tasks.mmmu_pro import utils
+
+        # lm-eval loads the scoring callback separately from the package.
+        score = runpy.run_path(utils.__file__)["process_results"]
+        draws = []
+
+        def process(doc: dict, results: list[str]) -> dict:
+            metrics = score(doc, results)
+            draws.append(pool.submit(random.random).result(timeout=5))
+            return metrics
+
+        task = SimpleNamespace(_filters=[_FakeEnsemble("none")], process_results=process)
+        random.seed(17)
+        guesses = random.Random(17)
+        caller = random.Random(17)
+        tracker = _RunningScoreTracker({"pro": task}, 100)
+        choices = "ABCDEFGHIJ"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for _ in range(2):
+                doc = {"options": repr(list(choices)), "answer": guesses.choice(choices)}
+                tracker.update(_FakeInstance("pro", doc), "?")
+        assert draws == [caller.random(), caller.random()]
+        assert random.getstate() == caller.getstate()
+        assert tracker.metric_sums["pro,acc,none"] == 2
+    finally:
+        random.setstate(original)
+
+
+def test_running_score_tracker_mmmu_pro_failure() -> None:
+    """A missing answer raises after the guess. Final scoring still uses the global RNG."""
+    from tensorrt_llm.evaluate.lm_eval import _RunningScoreTracker
+
+    original = random.getstate()
+    try:
+        from tensorrt_llm.evaluate.lm_eval_tasks.mmmu_pro import utils
+
+        task = SimpleNamespace(
+            _filters=[_FakeEnsemble("none")], process_results=utils.process_results
+        )
+        choices = "ABCDEFGHIJ"
+        doc = {"options": repr(list(choices))}
+        random.seed(42)
+        tracker = _RunningScoreTracker({"pro": task}, 1)
+        tracker.update(_FakeInstance("pro", doc), "?")
+        assert tracker.disabled
+        caller = random.Random(42)
+        assert random.getstate() == caller.getstate()
+        complete = {**doc, "answer": caller.choice(choices)}
+        assert utils.process_results(complete, ["?"]) == {"acc": 1.0}
+        assert random.getstate() == caller.getstate()
+    finally:
+        random.setstate(original)
 
 
 def test_running_score_tracker_unknown_task_disables():
