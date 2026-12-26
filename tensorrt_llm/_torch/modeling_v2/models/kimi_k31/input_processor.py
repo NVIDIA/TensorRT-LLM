@@ -47,7 +47,12 @@ from tensorrt_llm.inputs import (
     MultimodalPlaceholderPlacement,
     TextPrompt,
 )
-from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+from tensorrt_llm.inputs.multimodal import (
+    MultimodalItemMetadata,
+    _call_hf_processor,
+    _token_id_array,
+    _tokenize_text,
+)
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -473,7 +478,9 @@ class K31InputProcessor(
         medias: List[Dict[str, Any]] = [
             {"type": "image", "image": _as_pil_image(img)} for img in images
         ]
-        processed = self._processor(medias=medias, text=text_prompt, return_tensors="pt")
+        processed = _call_hf_processor(
+            self._processor, dict(medias=medias, text=text_prompt, return_tensors="pt")
+        )
         input_ids = processed["input_ids"][0]
 
         # Repeat each <|media_pad|> to the number of rows the vision tower produces for its image,
@@ -501,7 +508,7 @@ class K31InputProcessor(
                 new_ids.append(tok)
         if media_idx != len(images):
             raise ValueError(f"Found {media_idx} media placeholders for {len(images)} input images")
-        input_ids = torch.tensor(new_ids, dtype=torch.int32)
+        input_ids = torch.tensor(_token_id_array(new_ids, dtype=np.int32), dtype=torch.int32)
 
         multimodal_data: Dict[str, Any] = {}
         pixel_values = processed.get("pixel_values")
@@ -1433,7 +1440,7 @@ class KimiPromptEncoder:
         tok = self._hf_tokenizer
         split = self._fast_split(text)
         if split is None:
-            return self._tokenizer(text, return_tensors="pt").input_ids[0].tolist()
+            return _tokenize_text(self._tokenizer, text, return_tensors="pt").input_ids[0].tolist()
         pattern, added = split
         use_cache = self._prefix_cache_enabled()
         matched_len, ids = self._lookup_prefix(text) if use_cache else (0, [])

@@ -49,7 +49,13 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MultimodalItemMetadata,
+    MultimodalParams,
+    _call_hf_processor,
+    _token_id_array,
+    _tokenize_text,
+)
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import prefer_pinned
@@ -1292,7 +1298,9 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
 
         # Text-only path
         if not images and not videos:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+            token_ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt").input_ids[
+                0
+            ]
             return token_ids.to(torch.int32).tolist(), {}
 
         # Build the ``medias`` list expected by KimiK25Processor.
@@ -1410,13 +1418,15 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 self._processor, "image_processor", self._processor.media_processor
             )
             preprocessed = image_processor.preprocess(medias, return_tensors="pt")
-            text_inputs = self._tokenizer(text_prompt, return_tensors="pt")
+            text_inputs = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt")
             # Merge into a single dict matching the processor's output format.
             # Both BatchFeature and BatchEncoding support dict-like iteration.
             processed = dict(text_inputs)
             processed.update(dict(preprocessed))
         else:
-            processed = self._processor(medias=medias, text=text_prompt, return_tensors="pt")
+            processed = _call_hf_processor(
+                self._processor, dict(medias=medias, text=text_prompt, return_tensors="pt")
+            )
 
         input_ids = processed["input_ids"][0]
 
@@ -1463,7 +1473,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     media_idx += 1
                 else:
                     new_ids.append(tok)
-            input_ids = torch.tensor(new_ids, dtype=torch.int32)
+            input_ids = torch.tensor(_token_id_array(new_ids, dtype=np.int32), dtype=torch.int32)
 
         # Build multimodal_data dict with pixel values and grid_thws.
         # MoonViT3d requires image_grid_thw for 3D patch embedding.
@@ -1526,7 +1536,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     f"must match model hidden size {expected_hidden_size}"
                 )
 
-        input_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+        input_ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt").input_ids[0]
 
         placeholder_id = self._media_placeholder_token_id
         image_mask = input_ids == self._media_placeholder_token_id

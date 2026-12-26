@@ -343,6 +343,8 @@ def _fake_kimi_processor(processor_cls, *, include_sep: bool = True, add_bos: bo
     "processor_cls", [K31InputProcessor, modeling_kimi_k3_vl.KimiK3InputProcessor]
 )
 def test_tokenized_media_pad_and_legacy_placeholder_match_text_prompt(processor_cls):
+    from unittest.mock import patch
+
     import numpy as np
 
     from tensorrt_llm.inputs import create_input_processor_with_hash
@@ -353,8 +355,16 @@ def test_tokenized_media_pad_and_legacy_placeholder_match_text_prompt(processor_
     imgs = [Image.new("RGB", (56, 28), color=(1, 2, 3)), Image.new("RGB", (84, 56))]
 
     text_prompt = "<|kimi_image_placeholder|><|kimi_image_placeholder|>Done."
-    text_ids, text_extra = wrapped(
-        {"prompt": text_prompt, "multi_modal_data": {"image": imgs}}, SamplingParams()
+    with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        text_ids, text_extra = wrapped(
+            {"prompt": text_prompt, "multi_modal_data": {"image": imgs}}, SamplingParams()
+        )
+    assert any(
+        isinstance(call.args[0], np.ndarray)
+        and call.args[0].dtype == np.int32
+        and call.args[0].tolist() == text_ids
+        for call in convert.call_args_list
+        if call.args and call.kwargs.get("dtype") == torch.int32
     )
     # Bare adjacent <|media_pad|>, already-framed + bare mix, and legacy tokenized text all match.
     framed_and_bare = (

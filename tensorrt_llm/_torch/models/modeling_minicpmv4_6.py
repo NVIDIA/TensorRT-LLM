@@ -31,7 +31,7 @@ import transformers
 from packaging.version import Version
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, _tokenize_text
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range
@@ -797,6 +797,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             call_kwargs["videos"] = videos
             call_kwargs["video_metadata"] = video_metadata
             call_kwargs["do_sample_frames"] = False
+        # The native processor requires Transformers 5.7 or later. Keep its tensor settings for media and token counts.
         return self.processor(**call_kwargs)
 
     def get_num_tokens_per_image(self, *, image, **kwargs) -> int:
@@ -834,7 +835,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         mm_processor_kwargs = inputs.get("mm_processor_kwargs", {}) or {}
 
         if not mm_data:
-            input_ids = self.tokenizer(text_prompt, return_tensors="pt").input_ids
+            input_ids = _tokenize_text(self.tokenizer, text_prompt, return_tensors="pt").input_ids
             return input_ids[0].to(torch.int32).tolist(), None
 
         images = mm_data.get("image")

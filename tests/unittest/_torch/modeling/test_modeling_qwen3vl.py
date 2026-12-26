@@ -1622,6 +1622,24 @@ def _make_qwen_media_processor(model):
     return processor
 
 
+@pytest.mark.cpu_only
+def test_qwen_prompt_tensor_conversion() -> None:
+    processor = _make_qwen_media_processor("qwen3")
+    hf = processor.processor
+    text = "before<|vision_start|><|image_pad|><|vision_end|>after"
+    images = [Image.new("RGB", (32, 32))]
+    expected = hf(text=[text], images=images, padding=True, return_tensors="pt")
+    with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        actual = processor._preprocess(text, {"image": images}, {})
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        torch.testing.assert_close(actual[key], value, rtol=0, atol=0, check_stride=True)
+    # Check the expanded prompt, including the image placeholders.
+    for call in convert.call_args_list:
+        if call.args and isinstance(call.args[0], list):
+            assert call.args[0] != expected.input_ids.tolist()
+
+
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
     """The frames that the loader decodes from an encoded file."""
     from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource, plan_video_frames
