@@ -356,6 +356,16 @@ def _draft_spec(layer_id, dtype=DataType.FP8):
     )
 
 
+def test_draft_specs_added_after_initial_layer_lookup():
+    manager = object.__new__(KVCacheManagerV2)
+    manager.layer_specs = None
+    manager._appended_draft_layer_specs = {}
+    assert manager._explicit_layer_spec(4) is None
+    draft = _draft_spec(4)
+    manager._appended_draft_layer_specs[4] = draft
+    assert manager._explicit_layer_spec(4) is draft
+
+
 def test_append_draft_layers_follows_the_target_layers():
     specs = (_draft_spec(4), _draft_spec(5))
 

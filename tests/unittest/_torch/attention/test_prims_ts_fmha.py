@@ -47,7 +47,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.mapping import Mapping
@@ -123,6 +123,7 @@ class _Attention:
         self.q_scaling = 1.0
         self.attention_chunk_size = 0
         self.rope_dim = head_dim
+        self.layer_idx = 3
         self.local_layer_idx = 0
         self.rope_params = SimpleNamespace(
             dim=head_dim,
@@ -155,6 +156,7 @@ def _make_v2_manager(
     else:
         manager = object.__new__(KVCacheManagerV2)
     manager._use_per_layer_page_tables = False
+    manager.layer_offsets = {3: 0}
     for name, value in attributes.items():
         setattr(manager, name, value)
     return manager
@@ -742,6 +744,22 @@ def test_fp8_standard_supported(phase, dtype, use_v2) -> None:
     assert supported, reason
 
 
+@pytest.mark.cpu_only
+def test_fp8_support_uses_layer_storage_dtype() -> None:
+    manager = _make_v2_manager(
+        dtype=DataType.BF16,
+        layer_specs=(SimpleNamespace(dtype=DataType.FP8),),
+        enable_swa_scratch_reuse=False,
+        kv_offset=torch.tensor([128], dtype=torch.int32),
+    )
+    supported, reason = _support_result(
+        attention_input_type=AttentionInputType.mixed,
+        quant_mode=QuantMode.FP8_KV_CACHE,
+        metadata_overrides={"kv_cache_manager": manager},
+    )
+    assert supported, reason
+
+
 @pytest.mark.parametrize("num_heads", [6, 12, 64, 96, 128])
 @pytest.mark.parametrize("use_kv_cache_v2", [False, True])
 @pytest.mark.parametrize("tokens_per_block", [16, 32, 64, 128])
@@ -1309,6 +1327,28 @@ def test_kv_page_offset_uses_v2_manager_displacement() -> None:
         )
         == 128
     )
+
+
+@pytest.mark.cpu_only
+def test_kv_page_offset_uses_layer_converters_in_a_shared_group() -> None:
+    attn = _Attention()
+    attn.local_layer_idx = 1
+
+    def converter(layer, role):
+        assert layer == 1
+        return SimpleNamespace(
+            scale=4, expansion=1, layer_offset={Role.KEY: 2, Role.VALUE: 3}[role]
+        )
+
+    metadata = SimpleNamespace(
+        kv_cache_manager=_make_v2_manager(
+            _use_per_layer_page_tables=True,
+            impl=SimpleNamespace(get_page_index_converter=converter),
+            kv_offset=torch.tensor([128]),
+        ),
+        host_kv_cache_pool_mapping=torch.tensor([[0, 0], [1, 0]], dtype=torch.int32),
+    )
+    assert fmha_utils.get_kv_page_offset(attn, metadata, 0) == 1
 
 
 def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:

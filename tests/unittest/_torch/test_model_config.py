@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from tensorrt_llm._errors import ModelLoadError, UnsupportedError
 from tensorrt_llm._torch.model_config import (
     _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE,
     ModelConfig,
@@ -18,18 +19,23 @@ from tensorrt_llm._torch.model_config import (
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 from tensorrt_llm._torch.pyexecutor.model_loader import (
+    _resolve_layerwise_kv_cache,
     validate_and_set_kv_cache_quant,
     validate_encoder_decoder_kv_cache_config,
 )
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
+    KvCacheConfig,
     MiniMaxM3SparseAttentionConfig,
+    TorchLlmArgs,
 )
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.modelopt_config import read_modelopt_quant_config
+from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
 pytestmark = pytest.mark.cpu_only
 
@@ -500,6 +506,113 @@ def test_deepseek_v4_mtp_layers_take_the_routed_moe_layout_of_their_mtp_block(
     for layer_idx, layout in enumerate(expected):
         experts = layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"]
         assert (experts.quant_algo, experts.group_size) == layout, layer_idx
+
+
+def test_modelopt_flat_kv_scheme_with_null_algo():
+    config = {"quant_method": "modelopt", "kv_cache_quant_algo": None, "kv_cache_scheme": "FP8"}
+    assert read_modelopt_quant_config(config)["kv_cache_quant_algo"] == "FP8"
+
+
+def _write_modelopt_config(
+    tmp_path: Path, inline: dict | None = None, sidecar: dict | None = None
+) -> None:
+    config = {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"], "num_hidden_layers": 3}
+    if inline is not None:
+        config["quantization_config"] = {"quant_method": "modelopt", **inline}
+    if sidecar is not None:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": sidecar}))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+
+_KV_FORMATS = {"model.layers.0.self_attn": "FP8", "model.layers.1.self_attn": "NVFP4"}
+_KV_RECIPE = {
+    "kv_cache_schema_version": 1,
+    "kv_cache_quantized_layers": {k: {"quant_algo": v} for k, v in _KV_FORMATS.items()},
+}
+_MIXED_WEIGHTS = {
+    "quant_algo": "MIXED_PRECISION",
+    "quantized_layers": {"proj": {"quant_algo": "NVFP4"}},
+    "kv_cache_schema_version": 1,
+    "kv_cache_quantized_layers": {"model.layers.0.self_attn": {"quant_algo": "FP8_K_NVFP4_V"}},
+}
+
+
+@pytest.mark.parametrize(
+    "inline, sidecar, expected",
+    [
+        ({**_KV_RECIPE, "kv_cache_scheme": "FP8"}, None, None),
+        (None, {**_KV_RECIPE, "quant_algo": None, "quantized_layers": {}}, None),
+        (_KV_RECIPE, {"quant_algo": "FP8"}, "FP8"),
+        (
+            _MIXED_WEIGHTS,
+            {**_KV_RECIPE, "kv_cache_quant_algo": "MIXED_PRECISION"},
+            "MIXED_PRECISION",
+        ),
+    ],
+)
+def test_modelopt_layerwise_kv_cache(
+    tmp_path: Path, inline: dict | None, sidecar: dict | None, expected: str | None
+) -> None:
+    """Select the source of weight metadata independently from the KV recipe."""
+    _write_modelopt_config(tmp_path, inline, sidecar)
+    args = TorchLlmArgs(model=str(tmp_path))
+    assert ModelLoader(args)._update_from_hf_quant_config()
+    model = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert model.layerwise_kv_cache_quant_algos == _KV_FORMATS
+    for quant in (model.quant_config, args.quant_config):
+        assert quant.quant_algo == expected
+        assert quant.kv_cache_quant_algo is None
+    if expected == QuantAlgo.MIXED_PRECISION:
+        assert model.quant_config_dict["proj"].quant_algo == QuantAlgo.NVFP4
+        assert model.quant_config_dict["proj"].kv_cache_quant_algo is None
+
+
+@pytest.mark.parametrize("source", ["inline", "sidecar"])
+def test_modelopt_kv_recipe_needs_weight_fallback(tmp_path: Path, source: str) -> None:
+    config = {**_KV_RECIPE, "quantized_layers": _MIXED_WEIGHTS["quantized_layers"]}
+    _write_modelopt_config(tmp_path, **{source: config})
+    with pytest.raises(ModelLoadError, match="quant_algo"):
+        ModelLoader(TorchLlmArgs(model=str(tmp_path)))._update_from_hf_quant_config()
+    with pytest.raises(ModelLoadError, match="quant_algo"):
+        ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+
+
+def test_modelopt_kv_recipe_cannot_replace_missing_weight_map(tmp_path: Path) -> None:
+    _write_modelopt_config(tmp_path, sidecar={**_KV_RECIPE, "quant_algo": "MIXED_PRECISION"})
+    with pytest.raises(ModelLoadError, match="quantized_layers"):
+        ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+
+
+def test_modelopt_explicit_dtype_ignores_unsupported_kv_format(tmp_path: Path) -> None:
+    _write_modelopt_config(tmp_path, inline=_MIXED_WEIGHTS)
+    args = TorchLlmArgs(model=str(tmp_path), kv_cache_config=KvCacheConfig(dtype="fp8"))
+    assert ModelLoader(args)._update_from_hf_quant_config()
+    model = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert not model.quant_config.quant_mode.has_fp8_kv_cache()
+    assert not model.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
+    resolved = _resolve_layerwise_kv_cache(model, args)
+    validate_and_set_kv_cache_quant(resolved, args.kv_cache_config.dtype)
+    assert resolved.quant_config.quant_mode.has_fp8_kv_cache()
+    assert resolved.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
+    assert nvfp4_scaling_vector_size(resolved.quant_config_dict["proj"]) == 16
+    assert model.quant_config.kv_cache_quant_algo is None
+    assert not resolved.layerwise_kv_cache_quant_algos
+    with pytest.raises(UnsupportedError, match="FP8 or NVFP4"):
+        _resolve_layerwise_kv_cache(model, TorchLlmArgs(model=str(tmp_path)))
+
+
+@pytest.mark.parametrize(
+    "version, layers, message",
+    [
+        (True, {}, "kv_cache_schema_version"),
+        (1, {}, "kv_cache_quantized_layers"),
+        (1, {"layer": {}}, "nonempty quant_algo"),
+    ],
+)
+def test_modelopt_rejects_invalid_kv_recipe(version, layers, message):
+    recipe = {"kv_cache_schema_version": version, "kv_cache_quantized_layers": layers}
+    with pytest.raises(ValueError, match=message):
+        read_modelopt_quant_config({"quantization": recipe})
 
 
 @pytest.mark.parametrize("sidecar", [True, False], ids=["modelopt-file", "modelopt-inline"])
