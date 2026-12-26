@@ -308,6 +308,52 @@ def test_x264_preset_rejects_unknown_value(monkeypatch):
         encoding._x264_preset()
 
 
+# ---------------------------------------------------------------------------
+# Transparent huge pages for ffmpeg (TRTLLM_VIDEO_ENCODING_THP)
+# ---------------------------------------------------------------------------
+
+
+def _thp_enabled(status: str) -> Optional[str]:
+    """The ``THP_enabled`` value of a ``/proc/<pid>/status`` text; None if it has none."""
+    for line in status.splitlines():
+        if line.startswith("THP_enabled:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def test_thp_setting_default_is_on(monkeypatch):
+    monkeypatch.delenv(encoding._THP_ENV, raising=False)
+    assert encoding._thp_setting() == "on"
+
+
+def test_thp_setting_normalizes_case_and_whitespace(monkeypatch):
+    monkeypatch.setenv(encoding._THP_ENV, "  OFF ")
+    assert encoding._thp_setting() == "off"
+
+
+def test_thp_setting_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv(encoding._THP_ENV, "never")
+    with pytest.raises(ValueError, match="TRTLLM_VIDEO_ENCODING_THP"):
+        encoding._thp_setting()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux prctl")
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_popen_ffmpeg_applies_the_thp_setting_to_the_child_only(monkeypatch, setting):
+    """``off`` starts the child with huge pages off; this process keeps its own flag."""
+    own = _thp_enabled(Path("/proc/self/status").read_text())
+    if own is None:
+        pytest.skip("the kernel does not report THP_enabled (Linux before 5.0)")
+    monkeypatch.setenv(encoding._THP_ENV, setting)
+    process = encoding._popen_ffmpeg(
+        [sys.executable, "-c", "import sys; sys.stdout.write(open('/proc/self/status').read())"]
+    )
+    out, err = process.communicate(timeout=60)
+    assert process.returncode == 0, err.decode()
+    assert _thp_enabled(out.decode()) == ("0" if setting == "off" else own)
+    assert _thp_enabled(Path("/proc/self/status").read_text()) == own
+
+
 def _encoded_command(tmp_path, name="out.mp4") -> list:
     # The mocked process takes the clip in the serial path's single communicate() call.
     process = mock.Mock(returncode=0)

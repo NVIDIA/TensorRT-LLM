@@ -1311,7 +1311,7 @@ def launch_visual_gen_server(
             ``format='path'`` references.
     """
     from tensorrt_llm import _visual_gen_work_log as work_log
-    from tensorrt_llm.media.encoding import _x264_preset
+    from tensorrt_llm.media.encoding import _thp_setting, _x264_preset
     from tensorrt_llm.serve.api.visual_gen.utils import \
         check_path_response_policy
 
@@ -1320,9 +1320,11 @@ def launch_visual_gen_server(
             "--metadata_server_config_file is not supported for VisualGen serving."
         )
 
-    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
+    # Refuse a misconfigured path-response switch, MP4 preset or ffmpeg
+    # huge-page setting before the model loads.
     check_path_response_policy()
     _x264_preset()
+    _thp_setting()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
