@@ -161,6 +161,12 @@ class KimiK3ToolParser(BaseToolParser):
         self._trailing_structural = re.compile(
             r"(?:<\|close\|>message<\|sep\|>|<\|end_of_msg\|>)+\s*$"
         )
+        # Single structural suffix forwarded by KimiK3ReasoningParser when an
+        # unclosed tools opener stays text: an optional response closer
+        # followed by trailing message/EOM framing.
+        self._trailing_recovery_structural = re.compile(
+            r"(?:<\|close\|>response<\|sep\|>)?(?:<\|close\|>message<\|sep\|>|<\|end_of_msg\|>)+\s*$"
+        )
 
         # Tag headers run to the next special token. The encoder escapes only
         # ``&`` and ``"`` in attribute values, so a literal ``<`` (or ``>``)
@@ -178,7 +184,8 @@ class KimiK3ToolParser(BaseToolParser):
             re.DOTALL,
         )
         self._open_element_regex = re.compile(
-            r"\s*<\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>", re.DOTALL
+            r"\s*(?P<tag><\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>)",
+            re.DOTALL,
         )
         # A call header followed straight by an element opener: used inside a
         # matched element so an unclosed value does not swallow the next call's
@@ -393,45 +400,93 @@ class KimiK3ToolParser(BaseToolParser):
         is a value that the section's close tag follows: the value may quote
         that tag, and the section ends there.
         """
+        section_len = len(section)
+        next_close: Dict[str, int] = {}
+        next_named_call = -1
+        next_named_call_scanned = 0
+
+        def _next_call_inside_span(kind: str, span_start: int, span_end: int):
+            for candidate in self._next_call_in_element_regex.finditer(
+                section, span_start, span_end
+            ):
+                if (
+                    candidate.group("kind") == kind
+                    and _parse_attrs(candidate.group("attrs")).get("tool")
+                    and (kind != "argument" or "key" in _parse_attrs(candidate.group("elem_attrs")))
+                ):
+                    return candidate
+            return None
+
+        def _next_close_at(kind: str, offset: int) -> int:
+            cached = next_close.get(kind, -1)
+            if cached == section_len:
+                return -1
+            if cached < offset:
+                found = section.find(f"<|close|>{kind}<|sep|>", offset)
+                cached = section_len if found == -1 else found
+                next_close[kind] = cached
+            return -1 if cached == section_len else cached
+
+        def _next_named_call_at(offset: int) -> int:
+            nonlocal next_named_call, next_named_call_scanned
+            if next_named_call >= offset:
+                return next_named_call
+            scan_from = max(offset, next_named_call_scanned)
+            for candidate in self._call_header_regex.finditer(section, scan_from):
+                next_named_call_scanned = candidate.end()
+                if _parse_attrs(candidate.group("attrs")).get("tool"):
+                    next_named_call = candidate.start()
+                    return next_named_call
+            next_named_call_scanned = section_len
+            next_named_call = section_len
+            return next_named_call
+
         pos = 0
         while (header := self._call_header_regex.search(section, pos)) is not None:
             attrs, start = header.group("attrs"), header.end()
             close = section.find(self._CALL_CLOSE, start)
-            limit = len(section) if close == -1 else close
+            limit = section_len if close == -1 else close
             # The call's complete elements, stopping at any next call opener.
             last = start
             next_call = None
-            for element in self._element_regex.finditer(section, start, limit):
-                next_call = self._call_open_regex.search(section, last, element.start())
-                if next_call is None:
-                    kind = element.group("kind")
-                    for candidate in self._next_call_in_element_regex.finditer(
-                        section, element.start(), element.end()
-                    ):
-                        if (
-                            candidate.group("kind") == kind
-                            and _parse_attrs(candidate.group("attrs")).get("tool")
-                            and (
-                                kind != "argument"
-                                or "key" in _parse_attrs(candidate.group("elem_attrs"))
-                            )
-                        ):
-                            next_call = candidate
-                            break
-                if next_call is not None:
-                    break
-                last = element.end()
-            else:
-                if self._open_element_regex.match(section, last, limit):
-                    if close != -1:
-                        for candidate in self._call_header_regex.finditer(section, last, limit):
-                            if not section[candidate.end() : limit].strip() and _parse_attrs(
-                                candidate.group("attrs")
-                            ).get("tool"):
-                                next_call = candidate
-                                break
+            while True:
+                next_call = None
+                for element in self._element_regex.finditer(section, last, limit):
+                    next_call = self._call_open_regex.search(section, last, element.start())
+                    if next_call is None:
+                        next_call = _next_call_inside_span(
+                            element.group("kind"), element.start(), element.end()
+                        )
+                    if next_call is not None:
+                        break
+                    last = element.end()
                 else:
-                    next_call = self._call_open_regex.search(section, last, limit)
+                    open_elem = self._open_element_regex.match(section, last, limit)
+                    if open_elem is not None:
+                        if close != -1:
+                            for candidate in self._call_header_regex.finditer(section, last, limit):
+                                if not section[candidate.end() : limit].strip() and _parse_attrs(
+                                    candidate.group("attrs")
+                                ).get("tool"):
+                                    next_call = candidate
+                                    break
+                            if next_call is None:
+                                kind = open_elem.group("kind")
+                                after_close = close + len(self._CALL_CLOSE)
+                                close_elem_start = _next_close_at(kind, after_close)
+                                if (
+                                    close_elem_start != -1
+                                    and close_elem_start < _next_named_call_at(after_close)
+                                    and _next_call_inside_span(kind, open_elem.start("tag"), close)
+                                    is None
+                                ):
+                                    last = close_elem_start + len(f"<|close|>{kind}<|sep|>")
+                                    close = section.find(self._CALL_CLOSE, last)
+                                    limit = section_len if close == -1 else close
+                                    continue
+                    else:
+                        next_call = self._call_open_regex.search(section, last, limit)
+                break
             if (
                 next_call is not None
                 and last > start
@@ -515,6 +570,14 @@ class KimiK3ToolParser(BaseToolParser):
         if eot_idx != -1:
             # Keep the section's close tag: a call left open ends at it.
             section = section[: eot_idx + len(self.eot_token)]
+        elif self._call_open_regex.search(section) is None:
+            cleaned_section = self._trailing_recovery_structural.sub("", section)
+            remainder = cleaned_section.strip()
+            if remainder and not "<|open|>call".startswith(remainder):
+                return StreamingParseResult(
+                    normal_text=normal_text + self.bot_token + cleaned_section,
+                    calls=[],
+                )
         calls = self._parse_tools_section(section, tools)
         self.prev_tool_call_arr = []
         for call in calls:

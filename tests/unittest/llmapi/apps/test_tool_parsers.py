@@ -8448,6 +8448,109 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert any("'get_weather' read without <|close|>call<|sep|>" in warning
                    for warning in warnings)
 
+    @pytest.mark.parametrize(
+        ("call_header", "element", "tool_name", "expected_args"),
+        [
+            pytest.param(
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|> Side"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {"location": "North<|close|>call<|sep|> Side"},
+                id="before-text",
+            ),
+            pytest.param(
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|>"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {"location": "North<|close|>call<|sep|>"},
+                id="at-value-end",
+            ),
+            pytest.param(
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|> <|open|>call<|sep|> Side"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {
+                    "location":
+                    "North<|close|>call<|sep|> <|open|>call<|sep|> Side"
+                },
+                id="before-unnamed-call-header",
+            ),
+            pytest.param(
+                '<|open|>call tool="search_web" index="1"<|sep|>',
+                '<|open|>json type="object"<|sep|>'
+                '{"query":"North<|close|>call<|sep|> Side"}'
+                "<|close|>json<|sep|>",
+                "search_web",
+                {"query": "North<|close|>call<|sep|> Side"},
+                id="closed-json",
+            ),
+        ],
+    )
+    def test_closed_value_containing_call_close_is_preserved(
+            self, sample_tools, call_header, element, tool_name, expected_args):
+        """Keep `<|close|>call<|sep|>` inside a closed argument or json value."""
+        generation = (self.PREFIX + self.BOT + call_header + element +
+                      "<|close|>call<|sep|>" + self.EOT + self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (
+            "Checking.",
+            [(0, tool_name, expected_args)],
+        )
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            pytest.param(" notes", id="plain-text"),
+            pytest.param(
+                " notes <|close|>response<|sep|>",
+                id="literal-response-close",
+            ),
+            pytest.param(
+                " notes <|close|>message<|sep|>",
+                id="literal-message-close",
+            ),
+            pytest.param(" notes <|end_of_msg|>", id="literal-end-of-msg"),
+        ],
+    )
+    def test_tools_opener_with_trailing_text_and_no_call_stays_text(
+            self, sample_tools, tail):
+        """Keep trailing text after `<|open|>tools<|sep|>` without exposing closing tags."""
+        body = f"Summary: {self.BOT}{tail}"
+        generation = ("Plan.<|close|>think<|sep|><|open|>response<|sep|>" +
+                      body + "<|close|>response<|sep|>" + self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (body, [])
+
+        if tail in (" notes", " notes <|close|>response<|sep|>"):
+            oneshot = self.make_parser().detect_and_parse(body, sample_tools)
+            assert oneshot.normal_text == body
+            assert oneshot.calls == []
+
+    def test_empty_tools_section_controls_stay_stripped(self, sample_tools):
+        """Control: an empty or closed tools section still strips markup."""
+        for suffix in ("", self.EOT):
+            result = self.make_parser().detect_and_parse(
+                f"Summary: {self.BOT}{suffix}", sample_tools)
+            assert result.normal_text == "Summary: "
+            assert result.calls == []
+
+    def test_standalone_response_close_text_stays_intact(self, sample_tools):
+        """Control: no-opener text ending in `<|close|>response<|sep|>` stays intact."""
+        text = "The response closing tag is <|close|>response<|sep|>"
+        oneshot = self.make_parser().detect_and_parse(text, sample_tools)
+        assert oneshot.normal_text == text
+        assert oneshot.calls == []
+
+        streamer = self.make_parser()
+        chunks = [
+            streamer.parse_streaming_increment(text[idx:idx + 7], sample_tools)
+            for idx in range(0, len(text), 7)
+        ]
+        chunks.append(streamer.finish(sample_tools))
+        assert "".join(chunk.normal_text for chunk in chunks) == text
+        assert [call for chunk in chunks for call in chunk.calls] == []
+
 
 class TestForcedToolChoicePostprocessing:
     """Serve-level tests for named/forced ``tool_choice`` and stream flush.
