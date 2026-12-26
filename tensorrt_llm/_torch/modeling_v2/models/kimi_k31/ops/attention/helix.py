@@ -444,6 +444,18 @@ def _setup_helix_mappings(
     model_config._frozen = True
 
 
+def helix_combine_noop_rows(metadata, rows: int) -> Optional[torch.Tensor]:
+    """The bool mask of the ``rows`` generation rows this CP rank contributes nothing to in the Helix combine, or
+    None where the step has no such mask: this rank's zero-KV rows and the rows whose Top-K kept nothing."""
+    empty = helix_gen_zero_kv_mask(metadata, rows)
+    sparse_empty = getattr(metadata, "helix_sparse_empty_rows", None)
+    if sparse_empty is not None:
+        sparse_empty = sparse_empty(rows)
+        if sparse_empty is not None:
+            empty = sparse_empty if empty is None else empty | sparse_empty
+    return empty
+
+
 class HelixTargetCombine(OpWrapper):
     """Drop padded query heads, exchange CP partials, and return this rank's head shard."""
 
@@ -460,12 +472,6 @@ class HelixTargetCombine(OpWrapper):
         rows = partial.shape[0]
         partial = partial.view(rows, -1, latent_dim)[:, :heads].contiguous().view(rows, -1)
         stats = stats[:, :heads].contiguous()
-        empty = helix_gen_zero_kv_mask(metadata, rows)
-        sparse_empty = getattr(metadata, "helix_sparse_empty_rows", None)
-        if sparse_empty is not None:
-            sparse_empty = sparse_empty(rows)
-            if sparse_empty is not None:
-                empty = sparse_empty if empty is None else empty | sparse_empty
         return _helix_post_process(
             partial,
             stats,
@@ -474,7 +480,7 @@ class HelixTargetCombine(OpWrapper):
             latent_dim,
             stream,
             events,
-            zero_kv_mask=empty,
+            zero_kv_mask=helix_combine_noop_rows(metadata, rows),
         )
 
     def reference(self, partials, stats, cp_rank):
@@ -1136,12 +1142,14 @@ def _helix_key_shard_top_k(
     return True
 
 
-def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tensor:
-    """``mla``'s absorbed attention on a Helix rank: ``[rows, num_heads_tp_cp * kv_lora_rank]``.
+def helix_mla_partials(
+    mla, q: torch.Tensor, metadata, **kwargs
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``mla``'s absorbed attention over this Helix rank's CP-owned pages, before the CP combine: the partials
+    ``[rows, num_heads_attn * kv_lora_rank]`` and their softmax statistics ``[rows, num_heads_attn, 2]``.
 
-    The engine backend (``mla.mqa``, :func:`create_helix_attention`) attends over this rank's CP-owned pages and
-    returns its softmax statistics; :data:`helix_target_combine` exchanges the CP partials and returns this rank's head
-    shard. ``kwargs`` are the backend's forward arguments, including the MLA scale keywords.
+    The engine backend (``mla.mqa``, :func:`create_helix_attention`) attends and returns the statistics. ``kwargs``
+    are the backend's forward arguments, including the MLA scale keywords.
     """
     stats = torch.empty((q.shape[0], mla.num_heads_attn, 2), device=q.device, dtype=torch.float32)
     kwargs["softmax_stats_tensor"] = stats
@@ -1155,6 +1163,12 @@ def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tenso
             metadata,
             forward_args=merge_attention_forward_args(None, kwargs),
         )
+    return partial, stats
+
+
+def helix_mla_combine(mla, partial: torch.Tensor, stats: torch.Tensor, metadata) -> torch.Tensor:
+    """This rank's head shard of the CP combine of :func:`helix_mla_partials`' outputs,
+    ``[rows, num_heads_tp_cp * kv_lora_rank]`` (:data:`helix_target_combine`)."""
     return helix_target_combine(
         partial,
         stats,
@@ -1165,3 +1179,13 @@ def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tenso
         mla.aux_stream,
         mla.ln_events,
     )
+
+
+def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tensor:
+    """``mla``'s absorbed attention on a Helix rank: ``[rows, num_heads_tp_cp * kv_lora_rank]``.
+
+    :func:`helix_mla_partials` attends over this rank's CP-owned pages; :func:`helix_mla_combine` exchanges the CP
+    partials and returns this rank's head shard.
+    """
+    partial, stats = helix_mla_partials(mla, q, metadata, **kwargs)
+    return helix_mla_combine(mla, partial, stats, metadata)
