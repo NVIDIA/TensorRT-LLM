@@ -257,6 +257,7 @@ class MTPSpecMetadata(SpecMetadata):
 class MTPWorker(SpecWorkerBase):
 
     verifies_on_target_shard = True
+    commits_recurrent_base_state = True
 
     def __init__(self,
                  spec_config: "MTPDecodingConfig",

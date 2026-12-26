@@ -465,6 +465,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     """
 
     verifies_on_target_shard = True
+    commits_recurrent_base_state = True
     # Declared by the MTP draft model (set_draft_model): pass 0 takes the kept
     # rows; the recurrent-state promotion runs beside the draft loop.
     _draft_takes_kept_rows: bool = False

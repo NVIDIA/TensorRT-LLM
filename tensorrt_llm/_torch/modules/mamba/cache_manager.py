@@ -591,6 +591,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
     mamba_metadata_cls = ReplayMamba2Metadata
     _replay_region: Mamba2ReplayRegion | None = None
     _context_only = False
+    supports_tree_spec_acceptance = True
 
     @override
     def __init__(
