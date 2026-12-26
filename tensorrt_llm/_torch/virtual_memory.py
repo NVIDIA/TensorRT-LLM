@@ -83,6 +83,11 @@ _pool_stack: list[tuple[contextlib.AbstractContextManager, _MultiPoolProxy,
                         str]] = []
 
 
+def current_tag() -> str | None:
+    """Return the VMM tag for allocations in the innermost scope."""
+    return _pool_stack[-1][2] if _pool_stack else None
+
+
 def _scope(
     tag: str,
     mode: RestoreMode = RestoreMode.NONE
@@ -188,11 +193,15 @@ class TaggedMemoryResource(Protocol):
         """
         ...
 
-    def materialize_memory(self, tags: tuple[str, ...]) -> None:
+    def materialize_memory(self,
+                           tags: tuple[str, ...],
+                           *,
+                           deadline: float | None = None) -> None:
         """Restore native backing after tagged storage and CUDA synchronization.
 
         Args:
             tags: Normalized tags whose native resources must be rebuilt.
+            deadline: Optional monotonic deadline for the native owner's wake operation.
 
         Rebuild graph-visible bindings before returning. Failures propagate and
         must keep admission closed; success alone is not distributed readiness.
@@ -223,11 +232,13 @@ def release_with_tag(*tags: str,
 
 
 def materialize_with_tag(*tags: str,
-                         resource: TaggedMemoryResource | None = None) -> int:
+                         resource: TaggedMemoryResource | None = None,
+                         deadline: float | None = None) -> int:
     """Materialize virtual memory allocated with given tags
 
     :param tags: The tag of the scope when the virtual memory is allocated
     :param resource: Native owner restored after tagged allocations and CUDA synchronization.
+    :param deadline: Optional monotonic deadline for the native owner's wake operation.
     :return: Number of memory blobs materialized
     """
     manager = get_virtual_memory_manager()
@@ -240,7 +251,10 @@ def materialize_with_tag(*tags: str,
             monitor_pools.mark_materialized((tag, ))
         if resource is not None:
             torch.cuda.synchronize()
-            resource.materialize_memory(tags)
+            if deadline is None:
+                resource.materialize_memory(tags)
+            else:
+                resource.materialize_memory(tags, deadline=deadline)
     except Exception as exc:
         # Materializing allocates outside PyTorch, so no allocator hook sees
         # a failure; every caller (the sleep/wakeup listener and

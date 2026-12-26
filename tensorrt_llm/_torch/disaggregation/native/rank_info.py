@@ -107,6 +107,9 @@ class RankInfo:
     helix_adp_local_tp: bool = False
     # The drafter declares the size and rank of its own head group.
     head_tp: tuple[int, int] | None = None
+    # Only a sleep-enabled receiver asks each sender rank to confirm shared progress.
+    shared_ucx_progress: Optional[bool] = None
+    writer_challenge: Optional[bytes] = None
 
     def __post_init__(self) -> None:
         if self.head_tp is not None:
@@ -123,6 +126,10 @@ class RankInfo:
 
     def to_bytes(self) -> bytes:
         data = asdict(self)
+        if self.shared_ucx_progress is None:
+            data.pop("shared_ucx_progress")
+        if self.writer_challenge is None:
+            data.pop("writer_challenge")
         if not self.context_first_ownership:
             # Preserve the legacy wire shape for endpoints outside this profile.
             data.pop("context_first_ownership")

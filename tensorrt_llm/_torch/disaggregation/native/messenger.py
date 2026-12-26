@@ -130,11 +130,29 @@ class ZMQMessenger(MessengerInterface):
         else:
             self._socket.send_multipart(messages)
 
-    def try_send(self, messages: list[bytes]) -> bool:
+    def send_interruptible(
+        self, messages: list[bytes], *, should_retry: Callable[[], bool]
+    ) -> None:
+        """Retry a worker result without holding the socket lock across backpressure."""
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise zmq.ZMQError(zmq.ENOTSOCK)
+                try:
+                    self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+                except zmq.Again:
+                    if not should_retry():
+                        raise
+                else:
+                    return
+            self._stop_event.wait(0.001)
+
+    def try_send(self, messages: list[bytes], *, wait_for_lock: bool = False) -> bool:
         """Queue one DEALER message without waiting for transport capacity.
 
         Args:
             messages: Complete multipart message to queue.
+            wait_for_lock: Serialize with another local send without waiting for peer capacity.
 
         Returns:
             False on backpressure; the caller retains responsibility for retry.
@@ -144,11 +162,18 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
-        try:
-            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
-        except zmq.Again:
+        if not self._lock.acquire(blocking=wait_for_lock):
             return False
-        return True
+        try:
+            if self._closed:
+                return False
+            try:
+                self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+            except zmq.Again:
+                return False
+            return True
+        finally:
+            self._lock.release()
 
     def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):

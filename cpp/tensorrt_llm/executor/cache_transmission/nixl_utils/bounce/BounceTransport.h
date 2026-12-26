@@ -688,10 +688,8 @@ public:
     /// bounce fast path so we never WANT a peer that cannot answer. Thread-safe.
     [[nodiscard]] bool hasPeerHandshake(std::string const& peer) const;
 
-    /// A peer is gone (NixlTransferAgent::invalidateRemoteAgent). Drop its registration and route
-    /// synchronously, so nothing carrying its receive token is sent from then on, then queue
-    /// receiver-credit reclamation and sender-request failure for the IO thread. A fresh
-    /// loadRemoteAgent must validate a new handshake.
+    /// Drop the registration and route. Wait for the IO thread to reclaim receiver credits and
+    /// fail pending sender requests before the caller can register the same peer again.
     void forgetPeer(std::string const& peer);
 
     /// Submit a WRITE of (src -> dst) descriptors to `peer`. Returns a future that resolves
@@ -764,7 +762,7 @@ private:
 
     // forgetPeer() requests queued from app threads -> applied on the IO thread
     std::mutex mForgetMu;
-    std::vector<std::string> mForgetPeers;
+    std::vector<std::packaged_task<void()>> mForgets;
 };
 
 } // namespace tensorrt_llm::executor::kv_cache::bounce

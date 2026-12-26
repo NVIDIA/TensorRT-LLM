@@ -868,7 +868,10 @@ TEST(KvCacheManagerV2ColdPageTest, SleepRecoversAfterEvictionButBeforeUnmapping)
 
     // A non-cache slot prevents unmapping after the cache's pages have been evicted.
     EXPECT_NO_THROW(manager->validateMemoryRelease(false));
-    EXPECT_THROW(manager->releaseGpuMemory(false), ResourceBusyError);
+    int unmaps = 0;
+    auto const beforeUnmap = [&]() { ++unmaps; };
+    EXPECT_THROW(manager->releaseGpuMemory(false, beforeUnmap), ResourceBusyError);
+    EXPECT_EQ(unmaps, 0);
     ASSERT_TRUE(manager->isMemoryReady());
     ASSERT_TRUE(cache->isActive());
     std::vector<uint8_t> payload(bytes);
@@ -877,11 +880,15 @@ TEST(KvCacheManagerV2ColdPageTest, SleepRecoversAfterEvictionButBeforeUnmapping)
 
     storage.releaseSlot(lifeCycle, kHotLevel, std::move(reserved[lifeCycle].front()));
     reserved[lifeCycle].clear();
+    EXPECT_THROW(manager->releaseGpuMemory(false, [] { throw ResourceBusyError("consumer busy"); }), ResourceBusyError);
+    ASSERT_TRUE(manager->isMemoryReady());
+    ASSERT_TRUE(cache->isActive());
     for (int cycle = 0; cycle != 2; ++cycle)
     {
-        manager->releaseGpuMemory(false);
+        manager->releaseGpuMemory(false, beforeUnmap);
         EXPECT_FALSE(manager->isMemoryReady());
-        EXPECT_NO_THROW(manager->releaseGpuMemory(false));
+        EXPECT_NO_THROW(manager->releaseGpuMemory(false, beforeUnmap));
+        EXPECT_EQ(unmaps, cycle + 1);
         EXPECT_THROW(manager->releaseGpuMemory(true), TllmException);
         manager->materializeGpuMemory(false);
         EXPECT_NO_THROW(manager->materializeGpuMemory(false));

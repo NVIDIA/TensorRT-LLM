@@ -1914,7 +1914,9 @@ class KVCacheManager:
         layer_group_id: int,
         out: Any,
     ) -> None: ...
-    def release_gpu_memory(self, discard: bool = False) -> None:
+    def release_gpu_memory(
+        self, discard: bool = False, before_unmap: Callable[[], None] | None = None
+    ) -> None:
         """Release native backing after owner-thread and GPU work is quiescent.
 
         Args:
@@ -1922,6 +1924,10 @@ class KVCacheManager:
                 Only stats-excluded, uncommitted internal caches may survive.
                 Otherwise preserve held pages through configured cold tiers;
                 reusable pages are best effort.
+            before_unmap: Stop external consumers after offload and slot checks.
+                Runs under the manager lock and must not call back into the manager.
+                Raise ResourceBusyError to request rollback if all consumers can resume.
+                Other callback exceptions leave the manager failed.
 
         Repeating the same released mode is a no-op. Changing that mode raises
         RuntimeError. Capacity or allocation failure may require recovery; check

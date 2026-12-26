@@ -221,7 +221,8 @@ class TestRxSessionVerification:
         assert session._kv_tasks[0].status == TaskStatus.TRANSFERRED
         assert not session.kv_write_verified()
 
-    def test_failed_result_bytes_do_not_count(self):
+    @pytest.mark.parametrize("status", [AgentResult.FAILED, AgentResult.FAILED_QUIESCED])
+    def test_failed_result_bytes_do_not_count(self, status: AgentResult) -> None:
         session = _make_rx_session(expected_write_bytes=4096)
         session._kv_tasks[0].expected_transfers = 1
         _publish_report_tokens(session)
@@ -229,11 +230,15 @@ class TestRxSessionVerification:
             peer_rank=0,
             receiver_slice_id=0,
             is_last_slice=True,
-            status=AgentResult.FAILED,
+            status=status,
             transfer_size=4096,
             kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         )
+        assert session._kv_tasks[0].status == TaskStatus.ERROR
         assert session._kv_tasks[0].verified_write_bytes == 0
+        assert (0 in session._kv_tasks[0]._drained_writers) == (
+            status == AgentResult.FAILED_QUIESCED
+        )
         assert not session.kv_write_verified()
 
     def test_session_without_tasks_is_unverified(self):

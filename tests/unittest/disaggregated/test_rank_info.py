@@ -77,6 +77,13 @@ def test_rank_info_msgpack_roundtrip(bounded_replay_on_generation: bool) -> None
     assert restored.transfer_engine_info == ri.transfer_engine_info
     assert restored.aux_meta is None
     assert restored.bounded_replay_on_generation is bounded_replay_on_generation
+    assert "shared_ucx_progress" not in msgpack.unpackb(data)
+    assert "writer_challenge" not in msgpack.unpackb(data)
+    ri.shared_ucx_progress = True
+    ri.writer_challenge = b"challenge"
+    restored = RankInfo.from_bytes(ri.to_bytes())
+    assert restored.shared_ucx_progress is True
+    assert restored.writer_challenge == ri.writer_challenge
 
 
 @pytest.mark.parametrize("exponent", [None, 0, -3, 2])

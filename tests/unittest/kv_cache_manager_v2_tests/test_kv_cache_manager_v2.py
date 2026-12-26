@@ -74,6 +74,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -139,6 +140,7 @@ else:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -6531,6 +6533,19 @@ class TestNoBatching(_NoBatchingWorkload):
             cache.close()
         self.manager.clear_reusable_blocks()
         self.assertEqual(self.manager.get_reuse_state_version(), version + 1)
+
+    def test_before_unmap_refusal_allows_retry(self) -> None:
+        self.prepare(2 << 20, 0, 0, 1, None, 0, tokens_per_block=4)
+
+        def refuse() -> None:
+            raise ResourceBusyError("consumer busy")
+
+        with self.assertRaisesRegex(ResourceBusyError, "consumer busy"):
+            self.manager.release_gpu_memory(discard=True, before_unmap=refuse)
+        self.assertTrue(self.manager.is_memory_ready())
+        self.manager.release_gpu_memory(discard=True)
+        self.manager.materialize_gpu_memory()
+        self.assertTrue(self.manager.is_memory_ready())
 
     def test_sleep_capacity_rejection_keeps_batch_usable(self) -> None:
         import torch
