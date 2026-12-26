@@ -3157,6 +3157,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # manager's pools in place, so FMHA libraries that cache get_buffers()
     # views per manager invalidate estimation-sized views.
     pool_generation: int = 0
+    _fresh_page_fill: Optional[float] = None
+    _windowed_layer_group_sizes: Optional[Dict[int, int]] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -8934,7 +8936,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 return False
             self._restore_page_index_bufs(request_id, kv_cache)
 
-        if not self._ensure_generation_beam_width(req, kv_cache):
+        # A cache already at the request's width passes the full check unchanged,
+        # so only a mismatch runs it.
+        if kv_cache.beam_width != req.py_beam_width and not self._ensure_generation_beam_width(
+            req, kv_cache
+        ):
             return False
 
         retained = self._retained_generation_allocations.pop(request_id, None)
@@ -8983,8 +8989,13 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)
-        self._fill_fresh_kv_pages(request_id)
-        self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
+        # Both are diagnostics that do nothing with the fill off or with no
+        # windowed pool, so skip the calls rather than return from them.
+        if self._fresh_page_fill is not None:
+            self._fill_fresh_kv_pages(request_id)
+        windowed = self._windowed_layer_group_sizes
+        if windowed is None or windowed:
+            self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
         if is_helix_req:
             # Commit only on success so a same-pass retry recomputes the
             # same step instead of skipping one.
@@ -14780,9 +14791,15 @@ class KVCacheManagerV2(BaseResourceManager):
         batch_caps: list = []
         batch_hists: list = []
         swa_lazy = self._can_defer_decode_resize()
+        # The loop below runs once per decoding request on every step, so what
+        # stays fixed across the batch is read once here.
+        kv_cache_map = self.kv_cache_map
+        finished_states = (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
+        keep_growth = self._keep_growth_block and not self.kv_compression_manages_history
+        kept_growth_slack = self._kept_growth_slack if keep_growth else None
         for req in scheduled_batch.generation_requests:
             rid = req.py_request_id
-            kv_cache = self.kv_cache_map.get(rid)
+            kv_cache = kv_cache_map.get(rid)
             if kv_cache is None:
                 continue
             # A terminated attention-DP dummy freed its caches in
@@ -14838,10 +14855,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Reclaim every reserved slot that was not occupied by an accepted
             # draft token.
             rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
-            is_terminal_or_ctx = req.state in (
-                LlmRequestState.GENERATION_COMPLETE,
-                LlmRequestState.CONTEXT_INIT,
-            )
+            is_terminal_or_ctx = req.state in finished_states
             history_length = self._generation_history_length(req)
             if in_lazy and history_length is None:
                 self._flush_deferred_state(rid, kv_cache)
@@ -14905,11 +14919,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     self._disagg_prealloc_credit.get(rid, 0) + rewind_len
                 )
                 new_capacity = None
-            elif self._keep_growth_block and not self.kv_compression_manages_history:
+            elif keep_growth and (rewind_len or rid in kept_growth_slack):
                 new_capacity = self._kept_generation_update(
                     rid, kv_cache.capacity, rewind_len, allocated_draft_slots
                 )
             else:
+                # Also what _kept_generation_update returns with nothing to rewind
+                # and no slack kept.
                 new_capacity = kv_cache.capacity - rewind_len
             batch_reqs.append(req)
             batch_caches.append(kv_cache)
