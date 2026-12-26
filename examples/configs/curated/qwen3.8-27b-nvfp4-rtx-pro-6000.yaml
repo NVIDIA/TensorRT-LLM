@@ -1,0 +1,35 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# nvidia/Qwen3.8-27B-NVFP4 (ModelOpt MIXED_PRECISION export) on one RTX PRO 6000 Blackwell (96 GB),
+# agentic serving with long reused prefixes (traces up to 256k tokens). Runs the modeling_v2
+# sm_120 target qwen3_8_27b_nvfp4__sm_120__tp1: FP8 KV, INT8 GDN state, TRTLLM attention,
+# KV cache manager V2, eager prefill steps, no speculative decoding.
+# Against the built-in implementation it serves 34-41% more output tokens per GPU at 16-64
+# concurrent requests (32k shared prefix, 2k input, 256 output).
+# GDN state snapshots are periodic: with additional_snapshot_offsets_from_end the target
+# reused no prefix, and time to first token on a cached 32k prefix grew from 0.2 s to 2 s.
+modeling_v2: require
+attn_backend: TRTLLM
+max_batch_size: 128
+max_num_tokens: 8192
+max_seq_len: 262144
+enable_chunked_prefill: true
+prefill_cuda_graph_backend: disabled
+cuda_graph_config:
+  enable_padding: true
+  batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128]
+kv_cache_config:
+  dtype: fp8
+  mamba_ssm_cache_dtype: int8
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+  mamba_state_config:
+    periodic_snapshot_interval: 4096
+  free_gpu_memory_fraction: 0.85
+  avg_seq_len: 102150
+  host_cache_size: 137438953472
+scheduler_config:
+  capacity_scheduler_policy: MAX_UTILIZATION
+stream_interval: 20
+trust_remote_code: true
