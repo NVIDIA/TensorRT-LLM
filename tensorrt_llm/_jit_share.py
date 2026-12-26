@@ -464,14 +464,21 @@ def share_kernel_caches(runners: Iterable["TunableRunner"]) -> None:
     (``TunableRunner.share_library_kernel_caches``)."""
     for runner in runners:
         type(runner).share_library_kernel_caches()
-        for cls in type(runner).__mro__:
-            cache = cls.__dict__.get("kernel_cache")
-            if cache is None:
-                continue
-            if isinstance(cache, dict) and not isinstance(cache, SharedKernelCache):
-                owner = f"{cls.__module__}.{cls.__qualname__}|{source_digest(cls)}"
-                setattr(cls, "kernel_cache", SharedKernelCache(owner, cache))
-            break
+        share_class_kernel_cache(type(runner))
+
+
+def share_class_kernel_cache(runner_class: type) -> None:
+    """Make the ``kernel_cache`` dict that ``runner_class`` uses (its own, or else the first of
+    its bases') a :class:`SharedKernelCache`. A runner that compiles its kernels through another
+    runner class shares that class's cache from ``TunableRunner.share_library_kernel_caches``."""
+    for cls in runner_class.__mro__:
+        cache = cls.__dict__.get("kernel_cache")
+        if cache is None:
+            continue
+        if isinstance(cache, dict) and not isinstance(cache, SharedKernelCache):
+            owner = f"{cls.__module__}.{cls.__qualname__}|{source_digest(cls)}"
+            setattr(cls, "kernel_cache", SharedKernelCache(owner, cache))
+        break
 
 
 def source_digest(obj: Any) -> str:
