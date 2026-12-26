@@ -44,30 +44,36 @@ def initial_replicas(count: int, ranks: int) -> np.ndarray:
 
 
 def plan_replicas(
-    history: np.ndarray, held: np.ndarray, margin: float
-) -> list[tuple[int, int, int]]:
-    """`(owner, k, expert)` replacements that bring each window's hottest experts (by `history`)
-    into the replica slots, where `held[owner, k]` is the expert in slot `k`."""
-    ranks, count = held.shape
-    local = history.shape[0] // ranks
-    moves = []
-    for owner in range(ranks):
-        base = owner * local
-        window = history[base : base + local]
-        hot = base + np.lexsort((np.arange(local), -window))[:count]
-        current = held[owner]
-        incoming = [int(e) for e in hot if e not in current]
-        wanted = set(hot.tolist())
-        outgoing = sorted(
-            (k for k in range(count) if int(current[k]) not in wanted),
-            key=lambda k: (history[current[k]], current[k]),
-        )
-        for new, k in zip(incoming, outgoing):
-            old = int(current[k])
-            if history[new] <= (1.0 + margin) * history[old] + 1e-9:
-                break
-            moves.append((owner, k, new))
-    return moves
+    history: np.ndarray, held: np.ndarray, margin: float, max_moves: int
+) -> list[tuple[int, int, int, int]]:
+    """`(layer, owner, k, expert)` replacements that bring each window's hottest experts (by
+    `history[layer]`) into slots `held[layer, owner]`, hottest first, at most `max_moves` per owner."""
+    layers, ranks, count = held.shape
+    local = history.shape[1] // ranks
+    rows = np.arange(layers)[:, None, None]
+    # Each window's `count` hottest experts, ties to the lower id.
+    order = np.argsort(-history.reshape(layers, ranks, local), axis=-1, kind="stable")
+    hot = np.arange(0, ranks * local, local)[None, :, None] + order[..., :count]
+    is_held = np.zeros(history.shape, dtype=bool)
+    is_held[rows, held] = True
+    is_hot = np.zeros(history.shape, dtype=bool)
+    is_hot[rows, hot] = True
+    # Unheld hot experts, hottest first, pair with unwanted replicas, coldest first.
+    incoming = np.take_along_axis(hot, np.argsort(is_held[rows, hot], axis=-1, kind="stable"), -1)
+    outgoing = np.lexsort((held, history[rows, held], is_hot[rows, held]), axis=-1)
+    old = np.take_along_axis(held, outgoing, -1)
+    fresh = np.arange(count) < (~is_held[rows, hot]).sum(-1, keepdims=True)
+    gain = history[rows, incoming] > (1.0 + margin) * history[rows, old] + 1e-9
+    # A window stops at its first pair without enough gain.
+    layer, owner, i = np.nonzero(np.logical_and.accumulate(fresh & gain, axis=-1))
+    k, expert = outgoing[layer, owner, i], incoming[layer, owner, i]
+    order = np.lexsort((expert, k, owner, layer, -history[layer, expert]))
+    layer, owner, k, expert = layer[order], owner[order], k[order], expert[order]
+    by_owner = np.argsort(owner, kind="stable")
+    nth = np.empty_like(by_owner)
+    nth[by_owner] = np.arange(len(by_owner)) - np.searchsorted(owner[by_owner], owner[by_owner])
+    keep = nth < max_moves
+    return list(zip(*(a[keep].tolist() for a in (layer, owner, k, expert))))
 
 
 class OnlineReplicas:
@@ -140,9 +146,8 @@ class OnlineReplicas:
 
     def _write_table(self) -> None:
         table = np.full((len(self._moe), _EXPERTS), -1, dtype=np.int32)
-        for j in range(len(self._moe)):
-            for owner in range(self._ranks):
-                table[j, self._held[j, owner]] = self._local + np.arange(self._count)
+        rows = np.arange(len(self._moe))[:, None, None]
+        table[rows, self._held] = self._local + np.arange(self._count)
         with torch.inference_mode():
             self._table.copy_(torch.from_numpy(table).to(self._table.device), non_blocking=False)
 
@@ -175,7 +180,7 @@ class OnlineReplicas:
         try:
             self._fold()
             if vote and self._folds:
-                chosen = self._plan()
+                chosen = plan_replicas(self._history, self._held, _MARGIN, _MAX_MOVES)
                 digest = hashlib.sha256(repr(chosen).encode()).hexdigest()
         except Exception:  # noqa: BLE001 - a rank that cannot plan votes None, so no rank moves
             logger.exception("Ergo online replicas: planning failed; keeping the current replicas")
@@ -230,20 +235,6 @@ class OnlineReplicas:
             f"{after / steps:.3f} with replicas (rank mean {mean:.3f}), "
             f"{self._moved} experts moved, {self._stalled_ms:.0f} ms of moves"
         )
-
-    def _plan(self) -> list[tuple[int, int, int, int]]:
-        """`(j, owner, k, expert)` replacements, hottest first within each source rank's budget."""
-        plan = []
-        for j in range(len(self._moe)):
-            plan += [(j, *m) for m in plan_replicas(self._history[j], self._held[j], _MARGIN)]
-        plan.sort(key=lambda m: (-self._history[m[0], m[3]], m))
-        per_owner = np.zeros(self._ranks, dtype=np.int64)
-        chosen = []
-        for move in plan:
-            if per_owner[move[1]] < _MAX_MOVES:
-                chosen.append(move)
-                per_owner[move[1]] += 1
-        return chosen
 
     def _parts(self, j: int, slot: int) -> list[torch.Tensor]:
         shard = self._layers[self._moe[j]].slots
