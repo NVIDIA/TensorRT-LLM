@@ -258,7 +258,7 @@ struct LowLatencyLayerNorm
         if constexpr (!Traits::RMS_NORM)
         {
             mean = var_and_mean[1] / param.n;
-            variance = rsqrtf(var_and_mean[0] / param.n - var_and_mean[1] * var_and_mean[1]
+            variance = rsqrtf(var_and_mean[0] / param.n - mean * mean
                 + (Traits::AccumulatorType)(param.layernorm_eps));
         }
         else
