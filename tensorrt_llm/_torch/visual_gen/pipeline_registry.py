@@ -270,6 +270,8 @@ class AutoPipeline:
                 return "FluxPipeline"
             if "QwenImageLayered" in class_name:
                 return "QwenImageLayeredPipeline"
+            if "QwenImage21" in class_name:
+                return "QwenImage21Pipeline"
             if "QwenImage" in class_name:
                 return "QwenImagePipeline"
 
