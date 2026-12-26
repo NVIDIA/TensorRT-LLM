@@ -63,9 +63,10 @@ and native C++ wrappers keep their own case selectors and launch requirements.
 - **When consolidating, renaming, or re-batching entries** (not needed for
   routine single-entry additions): verify real pytest collection (node IDs,
   multiplicity, skip/xfail), check worker lookup in `agg_unit_mem_df.csv`
-  (unmatched entries default to serial), update affected waivers and CBTS rules,
-  and validate execution compatibility (including GPU memory and retained CUDA
-  or process-group state on GPU stages). See the
+  (an entry that no entry row or `<dir>/**` row covers runs serially), update
+  affected waivers and CBTS rules, and validate execution compatibility
+  (including GPU memory and retained CUDA or process-group state on GPU
+  stages). See the
   [batching and re-grouping reference](README.md#batching-and-re-grouping-reference)
   for the full validation checklist.
 

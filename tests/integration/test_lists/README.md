@@ -172,10 +172,16 @@ entries. Routine single-test additions only need the rules in
   fixture, event-loop, or environment-variable interactions. Matching
   collections do not prove runtime isolation.
 - **Recheck effective parallelism:** the
-  [unittest bridge](../defs/test_unittests.py) looks up `(gpu_name, normalized_entry)`
-  in `agg_unit_mem_df.csv` (capped at 8 workers, defaulting unmatched entries to
-  serial) and honors `LLM_TEST_PARALLEL_OVERRIDE`. Do not assume a regrouped
-  entry inherits an old worker count or is safe at a smaller entry's factor.
+  [unittest bridge](../defs/test_unittests.py) takes the worker count of an
+  entry from `agg_unit_mem_df.csv` ([rules](../defs/unittest_workers.py)). A row
+  names an entry without its `--ignore=` arguments, or a directory as
+  `<dir>/**`. A directory row also covers the entries below it that have no
+  row, on single-GPU stages only. An entry that no row covers runs serially.
+  The bridge uses at most 8 workers and honors `LLM_TEST_PARALLEL_OVERRIDE`.
+  Do not assume a regrouped entry inherits an old worker count or is safe at a
+  smaller entry's factor. To keep an entry below a directory row serial, give
+  it a row with 1 worker. `scripts/check_test_list.py` rejects rows that apply
+  to no entry.
   In an entry with workers, tests marked `no_xdist` run in a serial phase after
   the workers finish; mark tests that need the GPU to themselves, such as
   checks of device-wide free memory.
