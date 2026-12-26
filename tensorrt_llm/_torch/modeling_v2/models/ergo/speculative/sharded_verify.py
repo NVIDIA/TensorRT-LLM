@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Verify temperature-only TP8 blocks on vocabulary shards in the replicated verifier's arithmetic order,
-exchanging tile peaks, split statistics, drafted-token probabilities, residual masses and the emitted row."""
+"""Verify temperature-only TP8 blocks on vocabulary shards. Tile peaks, split statistics,
+drafted-token probabilities and residual masses decide the acceptance in the replicated verifier's
+arithmetic order; one round of tile draws (Gumbel-max) emits the next token."""
 
 from __future__ import annotations
 
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.random import philox
 
 from tensorrt_llm._torch.speculative import logit_edits
 
@@ -36,6 +38,8 @@ _LIMIT = tl.constexpr(3.4028234663852886e38)
 _FLOAT_MAX = tl.constexpr(3.4028234663852886e38)
 _NEG_FLT_MAX = tl.constexpr(-3.4028234663852886e38)
 _LO = tl.constexpr(0xFFFFFFFF)
+# Philox counter word 1 of the emission's Gumbel noise (the Markov draft's noise uses 1).
+_EMIT_STREAM = tl.constexpr(2)
 
 RANKS = 8
 VOCAB = 262144
@@ -43,10 +47,11 @@ SHARD = VOCAB // RANKS
 EDIT_TILE = 8192
 THREADS = 512
 
-# Packets per receive-buffer half of each verification exchange, per request of capacity.
+# Packets per receive-buffer half of each verification exchange, per request of capacity. The
+# emission takes two (noisy maximum, column) per 1024-column tile.
 STATS_PACKETS = 9 * RANKS * 8
 MASS_PACKETS = 8 * 2 + 256 * 8 * 2
-EMIT_PACKETS = VOCAB
+EMIT_PACKETS = 2 * VOCAB // 1024
 
 
 @triton.jit
@@ -79,15 +84,6 @@ def _push(peers, offs, words, epoch, mask, RANKS: tl.constexpr):
     pk = _packet(words, epoch)
     for r in tl.static_range(RANKS):
         tl.store(_peer(peers, r) + offs, pk, mask=mask)
-
-
-@triton.jit
-def _push_rotated(peers, offs, words, epoch, mask, rank, RANKS: tl.constexpr):
-    """``_push`` starting at the next rank and ending at ``rank``, so that no rank always
-    receives its copy last."""
-    pk = _packet(words, epoch)
-    for k in tl.static_range(1, RANKS + 1):
-        tl.store(_peer(peers, (rank + k) % RANKS) + offs, pk, mask=mask)
 
 
 @triton.jit
@@ -608,8 +604,16 @@ def _shard_decision(
     tl.store(use_residual + request, keep)
 
 
-@triton.jit(do_not_specialize=["capacity", "region", "rank", "timeout"])
-def _shard_emission(
+@triton.jit
+def _gumbel(x):
+    """-log(-log(u)) for u = (x + 1/2) / 2^32 (``x`` uint32), accurate in both tails of u."""
+    upper = (x >> 31) != 0
+    t = tl.where(upper, ~x, x).to(tl.float32) * 2.3283064365386963e-10 + 1.1641532182693481e-10
+    return -libdevice.log(tl.where(upper, -libdevice.log1p(-t), -libdevice.log(t)))
+
+
+@triton.jit(do_not_specialize=["capacity", "region", "rank"])
+def _shard_emission_draw(
     probs,
     proposals,
     tokens,
@@ -619,26 +623,27 @@ def _shard_emission(
     count,
     selected_weight,
     use_residual,
-    out,
+    seed,
+    offset,
     peers,
     ctl,
     region,
     rank,
-    timeout,
     CAP: tl.constexpr,
     NCOL: tl.constexpr,
     VOCAB: tl.constexpr,
     RANKS: tl.constexpr,
+    TILES: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     PDL: tl.constexpr,
 ):
-    """_slot_emission on this rank's tile, then that tile of every rank into the full row."""
+    """_slot_emission's weights on this rank's tile, drawn by Gumbel-max: the tile sends every rank
+    its largest log-weight plus noise and that column (lowest on ties)."""
     start_program(PDL)
     request = tl.program_id(1)
     tile = tl.program_id(0)
-    rx = _peer(peers, rank)
-    epoch, half = _half(ctl, CAP * VOCAB)
-    base = region + half + request * VOCAB
+    epoch, half = _half(ctl, CAP * 2 * RANKS * TILES)
+    base = region + half + request * 2 * RANKS * TILES
     slot, length = _proposal_slot(slots, lengths, capacity, request, HAS_LENGTHS)
     row = tl.load(count + request) - 1
     take = tl.load(use_residual + request) != 0
@@ -652,9 +657,60 @@ def _shard_emission(
         row < length, proposal, (cols == tl.load(tokens + request * 8 + src)).to(tl.float32)
     )
     residual = _positive_residual(p, proposal, tl.load(selected_weight + request))
-    words = _bits(tl.where(take, residual, p))
-    _push_rotated(peers, base + cols, words, epoch, cols < VOCAB, rank, RANKS)
-    owners = tl.arange(0, RANKS)
-    gcols = owners[:, None] * NCOL + tile * 1024 + tl.arange(0, 1024)[None, :]
-    got = _poll(rx, base + gcols, epoch, owners[:, None] < RANKS, timeout)
-    tl.store(out + request * VOCAB + gcols, _float(got))
+    weight = tl.where(take, residual, p)
+    # One Philox block per four columns, keyed by the request's acceptance-slot RNG state.
+    groups = (rank * NCOL + tile * 1024) // 4 + tl.arange(0, 256)
+    off = tl.load(offset + request)
+    zero = tl.zeros((256,), tl.uint32)
+    r0, r1, r2, r3 = philox(
+        tl.load(seed + request),
+        groups.to(tl.uint32),
+        zero + _EMIT_STREAM,
+        zero + (off & _LO).to(tl.uint32),
+        zero + ((off >> 32) & _LO).to(tl.uint32),
+    )
+    noise = _gumbel(tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (1024,)))
+    score = libdevice.log(weight) + noise
+    score = tl.where(score == score, score, float("-inf"))
+    best = tl.max(score, 0)
+    first = tl.min(tl.where(score == best, cols, VOCAB), 0)
+    k2 = tl.arange(0, 2)
+    words = tl.where(k2 == 0, _bits(best), first)
+    _push(peers, base + 2 * (rank * TILES + tile) + k2, words, epoch, k2 < 2, RANKS)
+
+
+@triton.jit(do_not_specialize=["region", "rank", "timeout"])
+def _emission_place(
+    tokens,
+    count,
+    accepted,
+    peers,
+    ctl,
+    region,
+    rank,
+    timeout,
+    CAP: tl.constexpr,
+    VOCAB: tl.constexpr,
+    RANKS: tl.constexpr,
+    TILES: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    """The emitted token, the largest of every rank's tile draws (lowest column on ties), placed
+    after the accepted prefix as ``_place`` does."""
+    start_program(PDL)
+    request = tl.program_id(0)
+    rx = _peer(peers, rank)
+    epoch, half = _half(ctl, CAP * 2 * RANKS * TILES)
+    base = region + half + request * 2 * RANKS * TILES
+    n = tl.arange(0, RANKS * TILES)
+    every = n < RANKS * TILES
+    best = _float(_poll(rx, base + 2 * n, epoch, every, timeout))
+    column = _poll(rx, base + 2 * n + 1, epoch, every, timeout)
+    best = tl.where(best == best, best, float("-inf"))
+    token = tl.min(tl.where(best == tl.max(best, 0), column, VOCAB), 0)
+    token = tl.minimum(tl.maximum(token, 0), VOCAB - 1)
+    i = tl.arange(0, 16)
+    length = tl.load(count + request) - 1
+    prefix = tl.load(tokens + request * 8 + i, mask=i < 8, other=-1)
+    out = tl.where(i < length, prefix, tl.where(i == length, token, -1))
+    tl.store(accepted + request * 9 + i, out, mask=i < 9)

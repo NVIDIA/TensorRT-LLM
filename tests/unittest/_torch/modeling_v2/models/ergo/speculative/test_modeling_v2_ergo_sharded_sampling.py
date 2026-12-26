@@ -141,13 +141,12 @@ def _plans(device, w1, w2, cap):
     return plans
 
 
-def _warm(plans, worker, metadata, device):
+def _warm(plans, metadata, device):
     """Load the non-exchange kernels once before ranks can wait on each other (lazy loading)."""
     from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.filtered_markov import (
         _gather_anchor,
     )
     from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.linear_block_verify import (
-        _place,
         draft_rng_offsets,
         zero_padding_rows_inplace,
     )
@@ -161,12 +160,6 @@ def _warm(plans, worker, metadata, device):
     _gather_anchor[(1,)](metadata.batch_slot_ids[:1], plan.w1, anchor, VOCAB, 256, num_warps=1)
     for rows in range(1, 4):
         torch.mm(plan.anchor[0, :rows], plan.w2_shard.t(), out=plan.bias[0, :rows])
-    tokens = torch.zeros((1, 8), dtype=torch.int32, device=device)
-    seed = torch.zeros((1,), dtype=torch.int64, device=device)
-    emitted = worker._block_emission_sampler(metadata, seed, seed)(
-        torch.ones((1, VOCAB), device=device)
-    )
-    _place[(1,)](tokens, emitted, plan.count[:1], tokens.new_empty((1, 9)), VOCAB, num_warps=1)
     torch.cuda.synchronize()
 
 
@@ -242,7 +235,7 @@ def test_sharded_chain_matches_replicated(batch):
     deferred = _defer_proposals(plans)
     metas = [_copy_meta(reference) for _ in range(RANKS)]
     streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
-    _warm(plans, worker, reference, device)
+    _warm(plans, reference, device)
     filters = (
         temps,
         torch.full((batch,), 2**31 - 1, dtype=torch.int32, device=device),
@@ -315,18 +308,19 @@ def test_sharded_chain_matches_replicated(batch):
             lambda r: tuple(
                 t.clone()
                 for t in plans[r].verify(
-                    target[:, r * SHARD : (r + 1) * SHARD].clone(),
-                    tokens,
-                    metas[r],
-                    seed,
-                    offset,
-                    worker._block_emission_sampler(metas[r], seed, offset),
+                    target[:, r * SHARD : (r + 1) * SHARD].clone(), tokens, metas[r], seed, offset
                 )
             ),
         )
         for r in range(RANKS):
-            assert torch.equal(got[r][0], want[0]), f"step {step} rank {r} accepted tokens"
+            assert torch.equal(got[r][0], got[0][0]), f"step {step} rank {r} accepted tokens"
             assert torch.equal(got[r][1], want[1]), f"step {step} rank {r} counts"
+        # The ranks emit by Gumbel-max: the accepted prefixes match.
+        for row in range(batch):
+            emitted = int(want[1][row]) - 1
+            assert torch.equal(got[0][0][row, :emitted], want[0][row, :emitted]), (
+                f"step {step} row {row} accepted prefix"
+            )
         previous = want[0][torch.arange(batch, device=device), want[1] - 1].to(torch.int64)
 
 
@@ -345,14 +339,13 @@ def test_one_round_draft():
     penalty, edits = _edit_tables(device, gen)
     slots = torch.tensor([3, 6], dtype=torch.int64, device=device)
     temps = torch.tensor([0.7, 0.0], device=device)
-    worker = _worker()
     reference = _metadata(batch, slots, temps, gen, device, penalty, edits)
     sampler = FilteredMarkovSampler(device, False, None, 0, max_rows=10)
     plans = _plans(device, w1, w2, cap=4)
     deferred = _defer_proposals(plans)
     metas = [_copy_meta(reference) for _ in range(RANKS)]
     streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
-    _warm(plans, worker, reference, device)
+    _warm(plans, reference, device)
     filters = (
         temps,
         torch.full((batch,), 2**31 - 1, dtype=torch.int32, device=device),
@@ -445,5 +438,168 @@ def test_one_round_draft():
     chi2 = float(((observed - expect) ** 2 / expect).sum())
     # The 0.1% critical value of chi-square with seven degrees of freedom.
     assert chi2 < 24.32, (
+        f"chi-square {chi2:.1f}: observed {observed.tolist()}, expected {expect.tolist()}"
+    )
+
+
+def test_one_round_emission():
+    """The Gumbel-max emission: counts, accepted prefixes and greedy rows as the replicated verifier
+    gives them, and emitted tokens distributed as the residual weights."""
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative import sharded_verify as K
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.fused_logit_edits import (
+        edit_linear_requests,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.linear_slot_verify import (
+        verify_linear_rejection,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.sharded_chain import (
+        TILES,
+        _regions,
+    )
+
+    batch = 2
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(1357)
+    w1 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    w2 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    penalty, edits = _edit_tables(device, gen)
+    slots = torch.tensor([3, 6], dtype=torch.int64, device=device)
+    temps = torch.tensor([1.0, 0.0], device=device)
+    worker = _worker()
+    reference = _metadata(batch, slots, temps, gen, device, penalty, edits)
+    reference.draft_probs.copy_(
+        torch.rand(reference.draft_probs.shape, generator=gen, device=device)
+    )
+    reference.draft_probs /= reference.draft_probs.sum(-1, keepdim=True)
+    plans = _plans(device, w1, w2, cap=4)
+    metas = [_copy_meta(reference) for _ in range(RANKS)]
+    streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
+    _warm(plans, reference, device)
+    for step in range(3):
+        tokens = torch.randint(
+            0, VOCAB, (batch, 8), generator=gen, device=device, dtype=torch.int32
+        )
+        target = torch.randn((9 * batch, VOCAB), generator=gen, device=device) * 4
+        # Favor each request's drafts up to a random depth so prefixes of every length occur.
+        depth = torch.randint(0, 10, (batch,), generator=gen, device=device)
+        rows = torch.arange(9 * batch, device=device)
+        position = rows % 9
+        favored = (position < 8) & (position < depth.repeat_interleave(9))
+        drafted = (
+            tokens.to(torch.int64)
+            .repeat_interleave(9, dim=0)
+            .gather(1, position.clamp(max=7).view(-1, 1))
+            .view(-1)
+        )
+        target[rows[favored], drafted[favored]] += 40.0
+        seed = torch.randint(0, 2**62, (batch,), generator=gen, device=device)
+        offset = torch.randint(0, 2**40, (batch,), generator=gen, device=device)
+        edited = edit_linear_requests(target, tokens, slots, penalty, edits)
+        want = verify_linear_rejection(
+            edited, tokens, reference, seed, offset, pdl=False, worker=worker
+        )
+        got = _on_ranks(
+            streams,
+            lambda r: tuple(
+                t.clone()
+                for t in plans[r].verify(
+                    target[:, r * SHARD : (r + 1) * SHARD].clone(), tokens, metas[r], seed, offset
+                )
+            ),
+        )
+        for r in range(RANKS):
+            assert torch.equal(got[r][0], got[0][0]), f"step {step} rank {r} accepted tokens"
+            assert torch.equal(got[r][1], want[1]), f"step {step} rank {r} counts"
+        for row in range(batch):
+            emitted = int(want[1][row]) - 1
+            assert torch.equal(got[0][0][row, :emitted], want[0][row, :emitted]), "accepted prefix"
+        assert torch.equal(got[0][0][1], want[0][1]), f"step {step} greedy row"
+
+    # Rank 0 alone: its peer table points at its own buffer, which holds the other ranks' tile draws
+    # for shards without a positive weight. The residual of eight likely tokens at position 0 is
+    # [0.25, 0, 0.05, 0, 0.05, 0.06, 0, 0]: draws over many RNG offsets must follow it.
+    cap = 4
+    regions, total = _regions(cap)
+    buffer = torch.full((total,), -1, dtype=torch.int64, device=device)
+    peers = torch.full((RANKS,), buffer.data_ptr(), dtype=torch.int64, device=device)
+    epoch = 1
+    ctl = torch.tensor([epoch, 0, 0, 0], dtype=torch.int32, device=device)
+    words = buffer.view(torch.int32).view(-1, 2)
+    first = regions["emission"] + (epoch & 1) * cap * K.EMIT_PACKETS
+    silent = int(torch.tensor([float("-inf")]).view(torch.int32))
+    senders = torch.arange(TILES, RANKS * TILES, device=device)
+    words[first + 2 * senders] = torch.tensor([silent, epoch], dtype=torch.int32, device=device)
+    words[first + 2 * senders + 1] = torch.tensor([VOCAB, epoch], dtype=torch.int32, device=device)
+    likely = torch.randperm(SHARD, generator=gen, device=device)[:8]
+    probs = torch.zeros((9, SHARD), device=device)
+    probs[0, likely] = torch.tensor([0.3, 0.2, 0.15, 0.1, 0.1, 0.08, 0.04, 0.03], device=device)
+    proposals = torch.zeros((SLOTS, 8, VOCAB), device=device)
+    proposals[3, 0, likely] = torch.tensor(
+        [0.05, 0.3, 0.1, 0.2, 0.05, 0.02, 0.04, 0.24], device=device
+    )
+    one = dict(dtype=torch.int32, device=device)
+    draft = torch.zeros((1, 8), **one)
+    count = torch.ones((1,), **one)
+    lengths = torch.full((1,), 8, **one)
+    use_residual = torch.ones((1,), **one)
+    selected = torch.ones((1,), device=device)
+    accepted = torch.empty((1, 9), **one)
+    seed = torch.full((1,), 12345, dtype=torch.int64, device=device)
+    draws = 1000
+    emitted = torch.empty((draws,), dtype=torch.int64, device=device)
+    for i in range(draws):
+        offset = torch.full((1,), 1_000_003 * (i + 1), dtype=torch.int64, device=device)
+        K._shard_emission_draw[(TILES, 1)](
+            probs,
+            proposals,
+            draft,
+            slots[:1],
+            lengths,
+            SLOTS,
+            count,
+            selected,
+            use_residual,
+            seed,
+            offset,
+            peers,
+            ctl,
+            regions["emission"],
+            0,
+            CAP=cap,
+            NCOL=SHARD,
+            VOCAB=VOCAB,
+            RANKS=RANKS,
+            TILES=TILES,
+            HAS_LENGTHS=True,
+            PDL=False,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        K._emission_place[(1,)](
+            draft,
+            count,
+            accepted,
+            peers,
+            ctl,
+            regions["emission"],
+            0,
+            10**10,
+            CAP=cap,
+            VOCAB=VOCAB,
+            RANKS=RANKS,
+            TILES=TILES,
+            PDL=False,
+            num_warps=4,
+        )
+        emitted[i] = accepted[0, 0]
+    residual = torch.tensor([0.25, 0.0, 0.05, 0.0, 0.05, 0.06, 0.0, 0.0], device=device)
+    positive = residual > 0
+    observed = (emitted.view(-1, 1) == likely.view(1, -1)).sum(0).double()
+    assert int(observed.sum()) == draws, "a token outside the likely set"
+    assert int(observed[~positive].sum()) == 0, "a token without residual weight"
+    expect = (residual[positive] / residual.sum()).double() * draws
+    chi2 = float(((observed[positive] - expect) ** 2 / expect).sum())
+    # The 0.1% critical value of chi-square with three degrees of freedom.
+    assert chi2 < 16.27, (
         f"chi-square {chi2:.1f}: observed {observed.tolist()}, expected {expect.tolist()}"
     )

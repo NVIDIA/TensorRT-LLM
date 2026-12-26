@@ -524,7 +524,6 @@ class ErgoDSparkWorker(DSparkWorker):
             spec_metadata,
             seed,
             offset,
-            self._block_emission_sampler(spec_metadata, seed, offset),
             # Once no kernel waits on a peer, the projection's all-reduce holds no SMs that a peer's
             # exchange kernel needs.
             after_exchange=None

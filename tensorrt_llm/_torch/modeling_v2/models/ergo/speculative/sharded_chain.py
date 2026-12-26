@@ -33,7 +33,6 @@ from . import sharded_verify as K
 from .filtered_markov import _COMPILE_ERRORS, _gather_anchor
 from .linear_block_verify import (
     VERIFICATION_FP_OPTIONS,
-    _place,
     draft_rng_offsets,
     zero_padding_rows_inplace,
 )
@@ -122,7 +121,6 @@ class ShardedSampling:
         self.count = torch.empty((max_rows,), **i32)
         self.selected = torch.empty((max_rows,), **f32)
         self.use_residual = torch.empty((max_rows,), **i32)
-        self.weights = torch.empty((max_rows, VOCAB), **f32)
         # Every position's Markov bias: the proposal launch reads them all after the draws.
         self.bias = torch.empty((DEPTH, max_rows, SHARD), dtype=torch.bfloat16, device=device)
         self.anchor = torch.empty((2, max_rows, WIDTH), dtype=torch.bfloat16, device=device)
@@ -204,6 +202,7 @@ class ShardedSampling:
         edits,
         seed: torch.Tensor,
         offset: torch.Tensor,
+        accepted: torch.Tensor,
     ) -> list[tuple]:
         """(kernel, grid, args, options) of every exchange kernel of one verification."""
         rows = 9 * batch
@@ -320,7 +319,7 @@ class ShardedSampling:
                 dict(**common, **options),
             ),
             (
-                K._shard_emission,
+                K._shard_emission_draw,
                 (TILES, batch),
                 (
                     self.probs,
@@ -332,14 +331,29 @@ class ShardedSampling:
                     self.count,
                     self.selected,
                     self.use_residual,
-                    self.weights,
+                    seed,
+                    offset,
+                    self.peers,
+                    self.ctl,
+                    self.regions["emission"],
+                    self.rank,
+                ),
+                dict(**shard, **common, **options, TILES=TILES),
+            ),
+            (
+                K._emission_place,
+                (batch,),
+                (
+                    tokens,
+                    self.count,
+                    accepted,
                     self.peers,
                     self.ctl,
                     self.regions["emission"],
                     self.rank,
                     timeout,
                 ),
-                dict(**shard, **common, **options),
+                dict(VOCAB=VOCAB, RANKS=RANKS, TILES=TILES, **common, launch_pdl=self.pdl),
             ),
         ]
 
@@ -388,6 +402,7 @@ class ShardedSampling:
                 edits,
                 zeros((1,), i64),
                 zeros((1,), i64),
+                zeros((1, 9), i32),
             )
             for kernel, grid, args, options in launches:
                 kernel.warmup(*args, grid=grid, **options)._init_handles()
@@ -399,7 +414,6 @@ class ShardedSampling:
         metadata: SpecMetadata,
         seed: torch.Tensor,
         offset: torch.Tensor,
-        sample_emitted: Callable[[torch.Tensor], torch.Tensor],
         after_exchange: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Accepted tokens [batch, 9] and counts [batch] from this rank's target columns.
@@ -409,6 +423,7 @@ class ShardedSampling:
         if not 1 <= batch <= self.max_rows or logits.shape != (rows, SHARD):
             raise ValueError("Unexpected sharded verification layout")
         tokens = tokens.to(torch.int32).contiguous()
+        accepted = tokens.new_empty((batch, 9))
         launches = self._verify_launches(
             batch,
             logits.contiguous(),
@@ -422,16 +437,13 @@ class ShardedSampling:
             metadata.logit_edit_state,
             seed,
             offset,
+            accepted,
         )
         for kernel, grid, args, options in launches:
             kernel[grid](*args, **options)
         if after_exchange is not None:
             after_exchange()
-        emitted = sample_emitted(self.weights[:batch])
-        accepted = tokens.new_empty((batch, 9))
-        count = self.count[:batch]
-        _place[(batch,)](tokens, emitted, count, accepted, VOCAB, num_warps=1)
-        return accepted, count.clone()
+        return accepted, self.count[:batch].clone()
 
     def first_position(self, previous: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The first draft position's anchors and Markov bias on this rank's columns, from the
