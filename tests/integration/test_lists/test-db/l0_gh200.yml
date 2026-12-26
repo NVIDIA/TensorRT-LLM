@@ -15,6 +15,7 @@ l0_gh200:
       backend: pytorch
   tests:
   - unittest/bindings
+  - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress"
   - llmapi/test_llm_examples.py::test_llmapi_quickstart_atexit
   - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_quickstart
   - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_api_walkthrough
