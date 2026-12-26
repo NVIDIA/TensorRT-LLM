@@ -812,6 +812,33 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
         assert calls == []
         assert parser.prev_tool_call_arr == []
 
+    def test_preserves_multiline_argument_text(self, sample_tools, parser):
+        text = _KIMI_K2_OUTPUTS["quoted_tokens_then_call"]
+        calls = parser.detect_and_parse(text, sample_tools).calls
+        assert [call.name for call in calls] == ["get_weather", "search_web"]
+        assert calls[0].parameters == _KIMI_K2_QUOTED_ARGS
+        streamed = [
+            parser.parse_streaming_increment(c, sample_tools) for c in text
+        ]
+        assert "".join(call.parameters for result in streamed
+                       for call in result.calls
+                       if call.tool_index == 0) == _KIMI_K2_QUOTED_ARGS
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            '{"location":}<|tool_call_end|>',
+            '{} trailing<|tool_call_end|>',
+            '{}',  # Missing end token.
+        ])
+    def test_skip_invalid_call_before_valid_call(self, sample_tools, parser,
+                                                 invalid):
+        text = ('<|tool_calls_section_begin|><|tool_call_begin|>'
+                'functions.get_weather:0<|tool_call_argument_begin|>' +
+                invalid + _KIMI_K2_SEARCH_CALL + '<|tool_calls_section_end|>')
+        calls = parser.detect_and_parse(text, sample_tools).calls
+        assert [call.name for call in calls] == ["search_web"]
+
     def test_kimi_k2_format_compliance(self, sample_tools, parser):
         """Test that KimiK2ToolParser follows the documented format structure."""
 
@@ -895,7 +922,20 @@ _KIMI_K2_WEATHER_CALL = (
 _KIMI_K2_SEARCH_CALL = (
     '<|tool_call_begin|>functions.search_web:1<|tool_call_argument_begin|>'
     '{"query": "SF \\"weather\\" {today} <b>"}<|tool_call_end|>')
+_KIMI_K2_QUOTED_ARGS = json.dumps(
+    {"location": 'a "quote" }<|tool_call_end|>' + _KIMI_K2_SEARCH_CALL},
+    indent=2)
 _KIMI_K2_OUTPUTS = {
+    "multiline_arguments":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.search_web:0'
+     '<|tool_call_argument_begin|>{\n  "query": "a < b",\n'
+     '  "options": {\n    "limit": 2\n  }\n}<|tool_call_end|>'
+     '<|tool_calls_section_end|>'),
+    "quoted_tokens_then_call":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0'
+     '<|tool_call_argument_begin|>' + _KIMI_K2_QUOTED_ARGS +
+     '\n<|tool_call_end|>' + _KIMI_K2_SEARCH_CALL +
+     '<|tool_calls_section_end|>'),
     "one_call": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
                  "<|tool_calls_section_end|>"),
     "two_calls": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
@@ -921,6 +961,10 @@ _KIMI_K2_OUTPUTS = {
     ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather"
      "<|tool_call_argument_begin|>{}<|tool_call_end|>" + _KIMI_K2_SEARCH_CALL +
      "<|tool_calls_section_end|>"),
+    "undeclared_incomplete_object_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>{"arg":\n' + _KIMI_K2_SEARCH_CALL +
+     '<|tool_calls_section_end|>'),
     "undeclared_missing_end_then_declared":
     ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
      '<|tool_call_argument_begin|>{"arg": "incomplete call"}\n' +
