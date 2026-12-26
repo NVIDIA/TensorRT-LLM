@@ -45,6 +45,7 @@ _NATIVE_PROJECTION_CAPABILITIES: Dict[str, str] = {
     "RenormalizeMoeRoutingMethod": "exact",
     "RenormalizeNaiveMoeRoutingMethod": "exact",
     "SigmoidRenormMoeRoutingMethod": "exact_ids",
+    "Mistral5FlashRoutingMethod": "exact_ids",
     "Llama4RenormalizeMoeRoutingMethod": "top1_exact",
     "MiniMaxM2MoeRoutingMethod": "exact_with_zero_bias",
     "MiniMaxM3MoeRoutingMethod": "exact_ids",
