@@ -46,8 +46,12 @@ REQUEST_ID = 0
 @pytest.fixture(scope="module")
 def hf_phi3() -> transformers.Phi3ForCausalLM:
     """Seeded Transformers reference shared by both backend cases."""
+    return _make_hf_phi3(PHI3_TINY_CONFIG)
+
+
+def _make_hf_phi3(config_dict: dict) -> transformers.Phi3ForCausalLM:
     torch.random.manual_seed(0)
-    config = transformers.Phi3Config.from_dict(PHI3_TINY_CONFIG)
+    config = transformers.Phi3Config.from_dict(config_dict)
     # Create the parameters in BF16 rather than casting the model afterwards,
     # which would also round the reference's FP32 rotary inverse frequencies.
     default_dtype = torch.get_default_dtype()
@@ -74,7 +78,7 @@ def _build_phi3(
 
 
 def _create_kv_cache_manager(
-    exit_stack: contextlib.ExitStack, config: transformers.Phi3Config
+    exit_stack: contextlib.ExitStack, config: transformers.Phi3Config, decode_steps: int = 1
 ) -> KVCacheManagerV2:
     kv_cache_manager = KVCacheManagerV2(
         KvCacheConfig(enable_block_reuse=False, max_tokens=TOKENS_PER_BLOCK),
@@ -89,9 +93,9 @@ def _create_kv_cache_manager(
         dtype=tensorrt_llm.bindings.DataType.BF16,
     )
     exit_stack.callback(kv_cache_manager.shutdown)
-    # Room for the prompt and one decoded token. Callbacks run in reverse, so
+    # Reserve the prompt and decode steps. Callbacks run in reverse, so
     # the dummy request is released before the pool shuts down.
-    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [len(PROMPT) + 1]):
+    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [len(PROMPT) + decode_steps]):
         exit_stack.callback(kv_cache_manager.free_resources, request)
     return kv_cache_manager
 
@@ -182,3 +186,28 @@ def test_phi3_trtllm_fused_rope_unaffected(hf_phi3: transformers.Phi3ForCausalLM
         )
     ref = hf_phi3.forward(input_ids=torch.tensor([PROMPT], device="cuda"))
     torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
+
+
+@torch.no_grad()
+def test_phi3_unfused_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MMHA must read the same positions that unfused prefill wrote past the window."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused,mmha")
+    reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=5))
+    decode_tokens = [DECODE_TOKEN, 700, 800]
+
+    def run(backend: str) -> list[torch.Tensor]:
+        model = _build_phi3(reference, backend)
+        with contextlib.ExitStack() as stack:
+            cache = _create_kv_cache_manager(stack, reference.config, len(decode_tokens))
+            logits = []
+            cached = 0
+            for tokens in [PROMPT, *[[token] for token in decode_tokens]]:
+                metadata = _attn_metadata(backend, cache, len(tokens), cached)
+                logits.append(_forward(model, metadata, tokens, cached).clone())
+                cached += len(tokens)
+            return logits
+
+    expected = run("VANILLA")
+    actual = run("TRTLLM")
+    for result, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, ref, atol=0.1, rtol=0.1)

@@ -148,7 +148,7 @@ void verifyKVTransposed(int batchSize, int headsNum, int dimsPerHead, int seqLen
 }
 
 template <typename T, typename T_DST>
-void testTransposeBatch4dPaged(bool multiQueryMode, bool int8KVCache, bool fp8KVCache)
+void testTransposeBatch4dPaged(bool multiQueryMode, bool int8KVCache, bool fp8KVCache, int32_t window = 0)
 {
     // Fix seed
     srand(42);
@@ -168,7 +168,7 @@ void testTransposeBatch4dPaged(bool multiQueryMode, bool int8KVCache, bool fp8KV
     constexpr int32_t blockSize = tokensPerBlock * dimsPerHead;
     constexpr int32_t bytesPerBlock = blockSize * elemSize;
     constexpr int32_t bytesPerToken = dimsPerHead * elemSize;
-    constexpr int32_t maxAttentionWindow = maxSeqLen;
+    int32_t const maxAttentionWindow = window > 0 ? window : maxSeqLen;
     constexpr int32_t sinkTokenLen{0};
     constexpr int32_t onlyKorV{false};
     constexpr bool canUseOneMoreBlock{true};
@@ -244,8 +244,8 @@ void testTransposeBatch4dPaged(bool multiQueryMode, bool int8KVCache, bool fp8KV
     KvCacheDataType const cache_type
         = int8KVCache ? KvCacheDataType::INT8 : (fp8KVCache ? KvCacheDataType::FP8 : KvCacheDataType::BASE);
     invokeTranspose4dBatchMajor(kTransposedCache->template getBufferPtr<T>(),
-        vTransposedCache->template getBufferPtr<T>(), blockArray, batchSize, seqLen, maxSeqLen, dimsPerHead, headsNum,
-        cache_type, kvScaleOrigQuantPtr, sequenceLengths, streamPtr->get());
+        vTransposedCache->template getBufferPtr<T>(), blockArray, batchSize, seqLen, maxAttentionWindow, dimsPerHead,
+        headsNum, cache_type, kvScaleOrigQuantPtr, sequenceLengths, streamPtr->get());
 
     // Synchronize
     streamPtr->synchronize();
@@ -359,6 +359,12 @@ TEST(AttentionKernelTest, transposeBatch4dPagedFloat)
 TEST(AttentionKernelTest, transposeBatch4dPagedHalf)
 {
     testTransposeBatch4dPaged<half, half>(false, false, false);
+}
+
+TEST(AttentionKernelTest, transposeBatch4dPagedShortWindow)
+{
+    // 16 prompt tokens exceed the 5-token window plus one 8-token block.
+    testTransposeBatch4dPaged<half, half>(true, false, false, 5);
 }
 
 TEST(AttentionKernelTest, transposeBatch4dPagedMultiQuery)
