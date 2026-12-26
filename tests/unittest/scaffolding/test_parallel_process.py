@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import threading
 import time
 from enum import Enum
 from typing import List
@@ -8,6 +9,7 @@ import pytest
 
 from tensorrt_llm.scaffolding import (Controller, ParallelProcess,
                                       ScaffoldingLlm, Task, TaskStatus, Worker)
+from tensorrt_llm.scaffolding.result import ScaffoldingOutput
 
 pytestmark = pytest.mark.cpu_only
 
@@ -153,3 +155,56 @@ def test_parallel_process_helper_with_two_level():
         controllers_level_2.append(controller)
 
     parallel_process_helper_run_and_verify(controllers_level_2)
+
+
+class UncloneableController(DummyController):
+
+    def clone(self):
+        raise RuntimeError("clone failed")
+
+
+class NumbersController(DummyController):
+    """Returns the numbers that the worker added to the task."""
+
+    def generate(self, prompt: str, **kwargs):
+        task = DummyTask.create_from_prompt(prompt)
+        yield from self.process([task], **kwargs)
+        return ScaffoldingOutput(text="", token_ids=task.numbers)
+
+
+class GatedWorker(Worker):
+    """Holds each task until the test opens the gate."""
+
+    def __init__(self):
+        self.gate = threading.Event()
+
+    async def gated_handler(self, task: DummyTask):
+        while not self.gate.is_set():
+            await asyncio.sleep(0.01)
+        task.numbers.append(len(task.numbers))
+        return TaskStatus.SUCCESS
+
+    task_handlers = {DummyTask: gated_handler}
+
+
+def test_clone_failure_ends_the_request():
+    with ScaffoldingLlm(UncloneableController(), {}) as llm:
+        # Without a terminal output this call raises TimeoutError.
+        result = llm.generate_async("").result(timeout=10)
+
+    assert result.outputs[0].text == ""
+
+
+def test_result_timeout_keeps_the_request_usable():
+    worker = GatedWorker()
+    with ScaffoldingLlm(NumbersController(),
+                        {NumbersController.WorkerTag.DUMMY: worker}) as llm:
+        result = llm.generate_async("")
+        try:
+            with pytest.raises(TimeoutError):
+                result.result(timeout=0.05)
+        finally:
+            worker.gate.set()
+
+        # A failed request has an empty output.
+        assert result.result(timeout=10).outputs[0].token_ids == [0, 1]
