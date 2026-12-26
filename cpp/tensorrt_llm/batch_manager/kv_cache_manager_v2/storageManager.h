@@ -83,16 +83,37 @@ struct HostDropRingInfo
     bool kernelCopy;    //!< True: the batched page-copy kernel; false: a host-callback memcpy on the ring's stream.
 };
 
+//! Lossless ring hand-off (see StorageManager::setUpHostDropRing): when the ring has no free slot, the evicting call
+//! waits for slots instead of dropping the page without a hand-off.
+struct HostDropLosslessConfig
+{
+    bool enabled = false; //!< Wait for released slots instead of dropping pages when the ring is full.
+    //! Waiting budget, in seconds, in (0, kHostDropMaxWaitS]. Within any interval of 2 x maxWaitS, all waits total at
+    //! most maxWaitS; while it is spent, pages are dropped and counted in ringFull. A wait holds the exclusive API
+    //! lock, so keep it short. Only capacity eviction waits, including the capacity eviction a resize or
+    //! defragmentation runs; forced eviction's own host drops, the best-effort tail shrink and destroyed pages never
+    //! do. Checked and read only when `enabled`.
+    double maxWaitS = 2.0;
+    //! A wait ends once this many slots (or every page still to stage) are free; capped at half the ring. Read only
+    //! when `enabled`.
+    size_t minChunk = 64;
+};
+
+//! Upper bound of HostDropLosslessConfig::maxWaitS.
+inline constexpr double kHostDropMaxWaitS = 60.0;
 //! Longest teardown wait, in seconds, for ring slots a consumer still holds.
 inline constexpr double kHostDropTeardownMaxWaitS = 5.0;
 
-//! Cumulative host-drop hand-off counters, in pages.
+//! Cumulative host-drop hand-off counters.
 struct HostDropStats
 {
     std::atomic<int64_t> handed{0};   //!< Pages staged in the ring.
     std::atomic<int64_t> ringFull{0}; //!< Pages dropped without a hand-off: no ring slot was free, or the ring
                                       //!< closed before the consumer drained them.
     std::atomic<int64_t> errors{0};   //!< Failed hand-off calls.
+    std::atomic<int64_t> waits{0};    //!< Lossless ring only: waits of an evicting thread for released ring slots.
+    std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration, in nanoseconds.
+    std::atomic<int64_t> timeouts{0}; //!< Lossless ring only: waits that spent the budget without enough slots.
 };
 
 // Immutable bidirectional mapping between lifecycles and pool groups.
@@ -459,21 +480,26 @@ public:
 
     //! Hands the last host level's drops off: each dropped committed page is copied into a pinned ring on a dedicated
     //! stream and queued for drainHostDrops(). The ring is allocated on the first call (at most `ringBytes`, at least
-    //! 16 slots), and a repeated call must pass the same size. Copies use the batched page-copy kernel where the
-    //! device offers it, and a host-callback copy otherwise. A page that finds the ring full is dropped and counted
-    //! in ringFull.
+    //! 16 slots), and a repeated call must pass the same size and the same lossless configuration (maxWaitS and
+    //! minChunk only if lossless). Copies use the batched page-copy kernel where the device offers it, and a
+    //! host-callback copy otherwise. A page that finds the ring full is dropped and counted in ringFull, unless
+    //! `lossless.enabled`: then capacity eviction waits for releaseHostDropSlots(), within
+    //! HostDropLosslessConfig::maxWaitS, instead of dropping.
     //!
     //! Teardown closes the ring: nothing more is drained, undrained records move from handed to ringFull, and late
     //! releases are ignored. It waits up to kHostDropTeardownMaxWaitS for drained slots, and leaks the ring if the
     //! consumer still holds some.
-    HostDropRingInfo setUpHostDropRing(size_t ringBytes);
+    HostDropRingInfo setUpHostDropRing(
+        size_t ringBytes, HostDropLosslessConfig const& lossless = HostDropLosslessConfig{});
     //! Ring records whose copies have completed, oldest first; a batch is never split. Empty once the ring is closed or
     //! KVCM2 is poisoned.
     std::vector<HostDropRingRecord> drainHostDrops(size_t maxRecords);
     //! Takes back drained records that never reached the consumer (e.g. a failed conversion), freeing their slots and
     //! counting their pages in ringFull instead of handed.
     void returnUndeliveredHostDrops(std::vector<HostDropRingRecord> const& records);
-    //! Returns drained ring slots to the free list, each once; otherwise nothing is released and this throws.
+    //! Returns drained ring slots to the free list, each once; otherwise nothing is released and this throws. A
+    //! consumer must not take the manager's lock between drainHostDrops() and this call, since a lossless wait holds
+    //! it.
     void releaseHostDropSlots(std::vector<int32_t> const& slots);
 
     [[nodiscard]] bool hostDropAsync() const noexcept
@@ -823,17 +849,24 @@ private:
 
     // Host-drop hand-off; inert unless a connector sets up the ring.
     HostDropStats mHostDropStats;
-    //! Hands off the committed host pages that eviction is about to drop from `level`, and marks every page handled
-    //! so its destruction does not hand it off again. The pages must be droppable and still hold their slots.
-    void _handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
+    //! Hands off the committed host pages that eviction is about to drop from `level`, waiting for ring slots when the
+    //! ring is lossless and `mayWait`, and marks every page handled so its destruction does not hand it off again. The
+    //! pages must be droppable and still hold their slots.
+    void _handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
     //! _handOffEvictedPages() for `pages` alone, without the pages their destruction prunes.
-    void _handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
+    void _handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
     //! Droppable committed host pages that destroying `pages` frees with them: destroying a page whose life cycle
     //! requires prefix coverage removes its block's subtree, and the other pages of those blocks are freed unlinked,
     //! where no hand-off can see them. Excludes pages already handed off.
     [[nodiscard]] std::vector<SharedPtr<Page>> _pagesPrunedWith(std::vector<SharedPtr<Page>> const& pages) const;
-    //! Copies `pages` into free ring slots and queues them for the consumer as one batch; the rest count in ringFull.
-    void _queueHostDrops(std::vector<Page*> const& pages, CacheLevel level);
+    //! `mayWait` allows the lossless hand-off to wait for released slots; a page destroyed outside eviction passes
+    //! false, since its destructor may run anywhere.
+    void _queueHostDrops(std::vector<Page*> const& pages, CacheLevel level, bool mayWait);
+    //! Waits for `want` free ring slots within the lossless waiting budget. Returns with `lock` held.
+    void _waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want);
+    //! Lossless waiting budget left at `atNs`: maxWait less the waiting inside [atNs - 2 x maxWait, atNs]. Prunes
+    //! older waits. The caller holds mHostDropMutex.
+    [[nodiscard]] int64_t _hostDropWaitBudgetNs(int64_t atNs);
     void _releaseHostDropResources();
     //! Leaks the ring and what may still access it (stream, page-index buffer, copier), for a teardown that cannot
     //! prove a consumer or a queued copy is done with them.
@@ -855,9 +888,16 @@ private:
         kDrained, //!< Returned by drainHostDrops() and not yet released.
     };
 
+    //! Arguments of the setUpHostDropRing() call that allocated the ring; a repeated call must match them.
+    struct HostDropRingRequest
+    {
+        size_t ringBytes = 0;          //!< Requested ring size.
+        HostDropLosslessConfig config; //!< Requested lossless configuration.
+    };
+
     std::mutex mHostDropMutex; //!< Guards the ring state below; never held while waiting for the API lock.
     std::unique_ptr<StaticHostMem> mHostDropRing;       //!< The pinned ring; null until set up.
-    size_t mHostDropRingBytes = 0;                      //!< Size the ring was set up with.
+    HostDropRingRequest mHostDropRequest;               //!< What the ring was set up with.
     size_t mHostDropSlotBytes = 0;                      //!< Stride between ring slots.
     std::vector<int32_t> mHostDropFree;                 //!< Free ring slots.
     std::vector<HostDropSlotState> mHostDropSlotState;  //!< Owner of each ring slot.
@@ -869,8 +909,12 @@ private:
     CudaUniqPtr<PageIndexPair> mHostDropPairsDev;       //!< Page-index pairs the copy kernel reads.
     size_t mHostDropPairsCap = 0;                       //!< Capacity of mHostDropPairsDev, in pairs.
     std::atomic<bool> mHostDropAsync{false};            //!< Whether the ring takes drops.
+    bool mHostDropLossless = false;                     //!< Lossless hand-off enabled.
+    int64_t mHostDropMaxWaitNs = 0;                     //!< Lossless waiting budget per interval of twice its length.
+    size_t mHostDropMinChunk = 0;                       //!< Slots a lossless wait asks for.
+    std::deque<std::pair<int64_t, int64_t>> mHostDropWaitSpans; //!< Recent lossless waits, as [start, end) in ns.
     bool mHostDropClosing = false; //!< Set by teardown: nothing more is drained, and releases are lenient.
-    std::condition_variable mHostDropSlotsFreed; //!< Signalled when slots are released.
+    std::condition_variable mHostDropSlotsFreed; //!< Signalled when slots are released or the ring goes away.
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;

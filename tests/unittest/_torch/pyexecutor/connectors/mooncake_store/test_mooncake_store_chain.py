@@ -150,8 +150,8 @@ class FakeManagerImpl:
         self.ring_full = 0
         self.drop_errors = 0
 
-    def host_drop_ring(self, ring_bytes):
-        self.ring_calls.append(ring_bytes)
+    def host_drop_ring(self, ring_bytes, lossless=False, lossless_max_wait_s=2.0):
+        self.ring_calls.append((ring_bytes, lossless, lossless_max_wait_s))
         if self.ring is None:
             self.ring = (ctypes.c_uint8 * (self.slot_bytes * 8))()
         return ctypes.addressof(self.ring), self.slot_bytes, 8, True
@@ -276,10 +276,31 @@ def make_chain():
 
 def test_shutdown_unregisters_the_ring(make_chain):
     chain, store, impl, _ = make_chain()
-    assert impl.ring_calls == [HostChain._RING_BYTES]
+    assert impl.ring_calls == [(HostChain._RING_BYTES, False, HostChain._LOSSLESS_MAX_WAIT_S)]
     assert store.registered == [(ctypes.addressof(impl.ring), impl.slot_bytes * 8)]
     make_chain.stop_all()
     assert store.unregistered == [store.registered[0][0]]
+
+
+@pytest.mark.parametrize(
+    "options, lossless, text",
+    [({}, False, ""), ({"lossless": True}, True, ", lossless (waits up to 10 s per 20 s)")],
+    ids=["default", "lossless"],
+)
+def test_the_ring_is_lossless_only_when_asked(make_chain, monkeypatch, options, lossless, text):
+    """Eviction waits for released slots only when asked to, and the start-up line says so."""
+    lines = []
+    monkeypatch.setattr(
+        chain_module.logger, "info", lambda *message, **_: lines.append(" ".join(message))
+    )
+    chain, _, impl, _ = make_chain(**options)
+    make_chain.stop_all()
+    assert impl.ring_calls == [(HostChain._RING_BYTES, lossless, HostChain._LOSSLESS_MAX_WAIT_S)]
+    assert [line for line in lines if "pool written on host-tier eviction" in line] == [
+        f"mooncake-store chain rank {chain._rank}: pool written on host-tier eviction, not on "
+        f"compute; ring 8 x {impl.slot_bytes} B, copy=kernel{text}, "
+        f"{HostChain._NUM_PUT_THREADS} put threads"
+    ]
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["status", "raises"])
