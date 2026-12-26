@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
 
 skip_unsupported = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_flashinfer_cached_replay_available(),
-    reason="Requires SM90/SM100/SM103 and FlashInfer gated_delta_rule_mtp_ucache_flush",
+    reason="Requires SM90/SM100/SM103/SM120/SM121 and FlashInfer gated_delta_rule_mtp_ucache_flush",
 )
 
 

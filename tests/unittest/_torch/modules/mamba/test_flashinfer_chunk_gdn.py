@@ -57,19 +57,43 @@ def test_is_flashinfer_gdn_prefill_supported_arch(sm_version, expected):
         (100, True),  # datacenter Blackwell (B200)
         (103, True),  # datacenter Blackwell (B300/GB200)
         (107, False),  # FlashInfer prefill only; decode stays on Triton
-        (120, False),  # consumer Blackwell: prefill kernel exists, decode does not
-        (121, False),  # consumer Blackwell: prefill kernel exists, decode does not
+        (120, True),  # consumer Blackwell (RTX 5090 / PRO 6000)
+        (121, True),  # consumer Blackwell (GB10 / DGX Spark)
         (89, False),  # Ada
         (80, False),  # Ampere
     ],
 )
 def test_is_flashinfer_gdn_decode_supported_arch(sm_version, expected):
-    """The bf16-state decode / MTP-verify kernels are SM90/SM100/SM103 only --
-    narrower than the prefill set, which also covers SM107/SM120/SM121. Pure
+    """The bf16-state decode / MTP-verify kernels cover SM90, SM100/SM103, and
+    SM120/SM121 (excluding SM107, which only uses FlashInfer prefill). Pure
     predicate, no GPU required."""
     from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
 
     assert is_flashinfer_gdn_decode_supported_arch(sm_version) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sm_version, expected",
+    [
+        (90, True),
+        (100, True),
+        (103, True),
+        (107, False),
+        (120, False),
+        (121, False),
+    ],
+)
+def test_gdn_prefill_plain_pin_stays_datacenter_only(monkeypatch, sm_version, expected):
+    """The plain-chunked prefill pin applies on SM90/SM100/SM103 only; SM120/SM121 keep auto."""
+    import tensorrt_llm._torch.modules.mamba.gdn_mixer as gm
+
+    gm._gdn_prefill_plain_pin_applies.cache_clear()
+    monkeypatch.setattr(gm, "get_sm_version", lambda: sm_version)
+    try:
+        assert gm._gdn_prefill_plain_pin_applies() is expected
+    finally:
+        gm._gdn_prefill_plain_pin_applies.cache_clear()
 
 
 # Input factory ------------------------------------------------------------
