@@ -155,6 +155,27 @@ class TestRecomputeSkipsTransferBoundRequests:
         assert ex.reset_calls == 1
         assert ex._response_channel.result_wait_queues == queues
 
+    @pytest.mark.cpu_only
+    def test_failed_release_clears_prefixes_from_earlier_requests(self):
+        first, second = _request(4), _request(5)
+        ex = _RecomputeExecutor([first, second], transceiver=None, transfer_manager=None)
+        reusable = []
+
+        def release(request: MagicMock, *, for_recompute: bool = False) -> None:
+            assert for_recompute is True
+            if request is second:
+                raise RuntimeError("connector reset failed")
+            reusable.append(request)
+
+        ex._free_request_resources = release
+        ex.reset_prefix_cache = MagicMock(side_effect=reusable.clear)
+        with pytest.raises(RuntimeError, match="connector reset failed"):
+            PyExecutor.recompute_active_requests(ex)
+
+        assert ex.paused == [first]
+        assert reusable == []
+        ex.reset_prefix_cache.assert_called_once_with()
+
     def test_in_flight_batch_is_a_precondition_violation(self):
         """The control action retires the overlap batch first; recompute must
         never consume it itself (that path gathers on some ADP ranks only)."""
@@ -165,6 +186,7 @@ class TestRecomputeSkipsTransferBoundRequests:
         with pytest.raises(RuntimeError, match="quiescent"):
             PyExecutor.recompute_active_requests(ex)
         assert ex.freed == []
+        assert ex.reset_calls == 0
 
     def test_context_only_requests_are_left_alone(self):
         """On a context engine every context-only request is transfer-bound.

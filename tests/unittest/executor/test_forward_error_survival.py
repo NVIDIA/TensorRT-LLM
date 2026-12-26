@@ -438,6 +438,7 @@ def test_handle_errors_tags_first_chunk_prefill_failures_as_reuse_poisoned():
 def _kv_cache_manager_shell():
     manager = object.__new__(KVCacheManager)
     manager.impl = Mock()
+    manager.kv_connector_manager = None
     manager._preprepared_dummy_request_ids = set()
     return manager
 
