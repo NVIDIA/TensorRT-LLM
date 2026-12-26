@@ -443,11 +443,16 @@ class TestWan21T2VPipelineFeatures:
     """Quantization loading, dtype layout, numerical accuracy, and memory for Wan 2.1 T2V."""
 
     def test_parameter_dtypes(self, wan21_t2v_bf16):
-        """BF16 pipeline: CUDA tensors, FP32 LayerNorms, BF16 everything else."""
+        """CUDA tensors, FP32 norms, timestep MLP and modulation tables, BF16 projections."""
         bf16_count = 0
         for name, param in wan21_t2v_bf16.transformer.named_parameters():
             assert param.device.type == "cuda", f"{name} not on CUDA"
-            if _is_fp32_layernorm_param(name):
+            fp32 = (
+                _is_fp32_layernorm_param(name)
+                or name.startswith("condition_embedder.time_embedder.")
+                or name.endswith("scale_shift_table")
+            )
+            if fp32:
                 assert param.dtype == torch.float32, f"{name}: expected float32, got {param.dtype}"
             elif "scale" not in name.lower():
                 assert param.dtype == torch.bfloat16, (

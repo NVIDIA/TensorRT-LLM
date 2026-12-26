@@ -30,10 +30,15 @@ import tensorrt_llm
 from tensorrt_llm import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..memory_buffer_utils import retire_memory_buffers_for_pool
+from ..nccl_window_graph import release_nccl_window_graph_owner
 from .multi_stream.auto_multi_stream import multi_stream_schedule
+from .nccl_window import (insert_nccl_window_tensor_scopes,
+                          lower_nccl_window_tensor_scope_effects)
 from .patterns import MATCHER_SUBSYSTEM
 from .patterns.ar_residual_norm import register_ar_fusions
-from .patterns.residual_add_norm import (register_add_norm,
+from .patterns.residual_add_norm import (mark_add_norm_aliases,
+                                         register_add_norm,
                                          register_add_norm_quant)
 from .piecewise_optimizer import PiecewiseRunner, piecewise_optimizer
 from .recover_pass import recover_pass
@@ -64,6 +69,18 @@ class Backend:
         self.module_inference_time = 0
         self.call_count = 0
         self.mapping = mapping
+        self._ub_passes_provisional = False
+        self._provisional_non_ub_passes: Optional[
+            List[PatternMatcherPass]] = None
+        if enable_userbuffers:
+            world_size = (mapping.world_size if mapping is not None else
+                          tensorrt_llm.mpi_world_size())
+            if world_size > 1:
+                ub_module = tensorrt_llm.bindings.internal.userbuffers
+                self._ub_passes_provisional = (
+                    not ub_module.ub_is_initialized()
+                    and os.environ.get("UB_SKIPMC") is None
+                    and ub_module.ub_supported())
         self.custom_passes = Backend.build_custom_passes(
             enable_userbuffers, mapping)
         self.rank = tensorrt_llm.mpi_rank()
@@ -81,15 +98,25 @@ class Backend:
 
     @classmethod
     def build_custom_passes(cls, enable_userbuffers, mapping: Mapping):
-        world_size = tensorrt_llm.mpi_world_size()
+        # mpi_world_size() reports 1 under non-MPI orchestrators (Ray sets
+        # TLLM_DISABLE_MPI); the mapping carries the real world size on every
+        # orchestrator.
+        world_size = (mapping.world_size
+                      if mapping is not None else tensorrt_llm.mpi_world_size())
         # Really naive pass manager here
         custom_passes = [PatternMatcherPass("add_norm", MATCHER_SUBSYSTEM)]
         if world_size > 1:
             # Currently torch compile cannot work properly with lamport fusion kernel
             # TO-DO: Fix this issue
             os.environ["DISABLE_LAMPORT_REDUCE_NORM_FUSION"] = "1"
-            ub_enabled = enable_userbuffers and tensorrt_llm.bindings.internal.userbuffers.ub_supported(
-            )
+            ub_enabled = False
+            if enable_userbuffers:
+                ub_module = tensorrt_llm.bindings.internal.userbuffers
+                if ub_module.ub_is_initialized():
+                    ub_enabled = ub_module.ub_mc_supported()
+                else:
+                    ub_enabled = (ub_module.ub_supported()
+                                  and os.environ.get("UB_SKIPMC") is None)
             custom_passes[-1] = PatternMatcherPass("ar_residual_norm",
                                                    MATCHER_SUBSYSTEM)
             register_ar_fusions(custom_passes, mapping, ub_enabled)
@@ -119,10 +146,20 @@ class Backend:
                 torch.cuda.Event() for _ in range(num_events - len(self.events))
             ]
 
-    def clear_piecewise_cuda_graphs(self) -> None:
+    def clear_piecewise_cuda_graphs(self,
+                                    *,
+                                    release_nccl_window_owners: bool = True
+                                    ) -> None:
         runners = list(self._piecewise_runners)
+        old_pools = {runner.graph_pool_handle for runner in runners}
         for runner in runners:
             runner.clear_cuda_graphs()
+        if release_nccl_window_owners:
+            for graph_pool in old_pools:
+                release_nccl_window_graph_owner(graph_pool)
+        else:
+            for graph_pool in old_pools:
+                retire_memory_buffers_for_pool(graph_pool)
 
         # CUDACachingAllocator does not allow a private pool handle to be
         # reused after its last graph is reset. Preserve the sharing between
@@ -142,7 +179,28 @@ class Backend:
         graph = gm.graph
         self.match_count = []
         self.match_count_by_pass = OrderedDict()
-        for custom_pass in self.custom_passes:
+        passes = self.custom_passes
+        if self._ub_passes_provisional:
+            ub_module = tensorrt_llm.bindings.internal.userbuffers
+            if not ub_module.ub_is_initialized():
+                if self._provisional_non_ub_passes is None:
+                    self._provisional_non_ub_passes = (
+                        Backend.build_custom_passes(False, self.mapping))
+                passes = self._provisional_non_ub_passes
+            else:
+                if not ub_module.ub_mc_supported():
+                    logger.warning(
+                        "Rebuilding torch.compile custom passes without "
+                        "UserBuffers: multicast is not active on the "
+                        "UserBuffers communicator.")
+                    self.custom_passes = (self._provisional_non_ub_passes
+                                          or Backend.build_custom_passes(
+                                              False, self.mapping))
+                    passes = self.custom_passes
+                self._provisional_non_ub_passes = None
+                self._ub_passes_provisional = False
+        mark_add_norm_aliases(graph)
+        for custom_pass in passes:
             total_match_count = 0
             match_count = custom_pass.apply(graph)
             self.match_count.append(match_count)
@@ -155,6 +213,10 @@ class Backend:
                 f"unnamed_pass_{len(self.match_count_by_pass)}")
             self.match_count_by_pass[pass_name] = total_match_count
         graph.eliminate_dead_code()
+        if not self.enable_inductor:
+            # AOT has already used the effect token to preserve the boundaries.
+            # Lower it before execution to avoid per-layer Python HOP dispatch.
+            lower_nccl_window_tensor_scope_effects(gm)
         # After this pass, cannot run any dce!!!
         remove_copy_for_mutates_args(graph)
 
@@ -218,6 +280,9 @@ class Backend:
             ), "Cannot detect input_num_tokens. Cannot use piecewise CUDA graph. What is the name of `input_ids`?"
 
         gm = recover_pass(gm)
+        # Python layer wrappers specialize once per module in Dynamo. Insert
+        # opaque runtime scope operations into the traced graph instead.
+        gm = insert_nccl_window_tensor_scopes(gm)
 
         return aot_module_simplified(
             gm,

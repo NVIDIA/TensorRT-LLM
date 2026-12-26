@@ -29,7 +29,6 @@ from typing import Callable
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -40,6 +39,8 @@ from tensorrt_llm.visual_gen.args import (
     TeaCacheConfig,
     TorchCompileConfig,
 )
+
+from ._worker_pool import run_distributed
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -53,46 +54,10 @@ def _cleanup_mpi_env():
 # =============================================================================
 
 
-def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", port: int = 29500):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-    torch.cuda.set_device(rank % torch.cuda.device_count())
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-
-
-def cleanup_distributed():
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def _distributed_worker(rank, world_size, backend, test_fn, port, fn_args):
-    try:
-        init_distributed_worker(rank, world_size, backend, port)
-        test_fn(rank, world_size, *fn_args)
-    except Exception as e:
-        print(f"Rank {rank} failed with error: {e}")
-        raise
-    finally:
-        cleanup_distributed()
-
-
 def run_test_in_distributed(world_size: int, test_fn: Callable, *fn_args):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-    # Spawn distributed workers via a helper that retries with a fresh master
-    # port when the c10d rendezvous TCPStore loses the bind race (EADDRINUSE).
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _distributed_worker,
-            args=(world_size, "nccl", test_fn, port, fn_args),
-            nprocs=world_size,
-            join=True,
-        )
-    )
+    run_distributed(world_size, test_fn, *fn_args, dist_backend="nccl", preload=("tensorrt_llm",))
 
 
 # =============================================================================
@@ -318,7 +283,7 @@ class TestWanAsyncUlysses:
 
 
 def test_forward_async_uses_tp_local_heads_for_qkv_gates_and_output() -> None:
-    from tensorrt_llm._torch.visual_gen.modules.attention import Attention
+    from tensorrt_llm._torch.visual_gen.attention.attention import Attention
 
     class _CaptureAsyncAttention(torch.nn.Module):
         def forward_async(
@@ -352,7 +317,9 @@ def test_forward_async_uses_tp_local_heads_for_qkv_gates_and_output() -> None:
     attention.to_q = torch.nn.Linear(12, 8, bias=False)
     attention.to_k = torch.nn.Linear(12, 8, bias=False)
     attention.to_v = torch.nn.Linear(12, 8, bias=False)
-    attention.attn = _CaptureAsyncAttention()
+    captured = _CaptureAsyncAttention()
+    attention._attn = captured
+    attention._bf16_attn = None
     output_projection = _CaptureOutputProjection()
     attention.to_out = torch.nn.ModuleList([output_projection])
     gate_compress = torch.randn(1, 3, 8)
@@ -365,15 +332,13 @@ def test_forward_async_uses_tp_local_heads_for_qkv_gates_and_output() -> None:
     )
 
     expected_shape = (1, 3, 2, 4)
-    assert attention.attn.q.shape == expected_shape
-    assert attention.attn.k.shape == expected_shape
-    assert attention.attn.v.shape == expected_shape
-    assert attention.attn.kwargs["gate_compress"].shape == expected_shape
-    assert attention.attn.kwargs["gate_fine"].shape == expected_shape
-    torch.testing.assert_close(
-        attention.attn.kwargs["gate_compress"], gate_compress.view(expected_shape)
-    )
-    torch.testing.assert_close(attention.attn.kwargs["gate_fine"], gate_fine.view(expected_shape))
+    assert captured.q.shape == expected_shape
+    assert captured.k.shape == expected_shape
+    assert captured.v.shape == expected_shape
+    assert captured.kwargs["gate_compress"].shape == expected_shape
+    assert captured.kwargs["gate_fine"].shape == expected_shape
+    torch.testing.assert_close(captured.kwargs["gate_compress"], gate_compress.view(expected_shape))
+    torch.testing.assert_close(captured.kwargs["gate_fine"], gate_fine.view(expected_shape))
     assert output_projection.input.shape == (1, 3, 8)
     assert output.shape == (1, 3, 8)
 

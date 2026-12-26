@@ -356,6 +356,17 @@ public:
     // Release the event back to pool. Visible to ALL copies sharing this event.
     void close() const noexcept;
 
+    // Prefetch hint for the shared payload; no state change.
+    void prefetch() const noexcept
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        if (mEvent)
+        {
+            __builtin_prefetch(mEvent.get());
+        }
+#endif
+    }
+
     // Raw CUevent handle. Returns nullptr for NULL/closed events.
     // Also serves as identity key for deduplication.
     [[nodiscard]] CUevent handle() const noexcept
@@ -382,6 +393,8 @@ private:
 inline void streamWaitEvents(CudaStream stream, std::vector<CUevent> events)
 {
     events.erase(std::remove(events.begin(), events.end(), nullptr), events.end());
+    // Neighbouring pages mostly share one event: collapse runs before sorting.
+    events.erase(std::unique(events.begin(), events.end()), events.end());
     std::sort(events.begin(), events.end());
     events.erase(std::unique(events.begin(), events.end()), events.end());
     for (CUevent h : events)
@@ -469,7 +482,14 @@ private:
 // Merge multiple CUDA events into one.
 // Returns makeNull() for 0 live events, the single live event for 1,
 // or a TemporaryCudaStream-merged event for many.
-// Mirrors Python's merge_events() utility.
-CachedCudaEvent mergeEvents(std::vector<CachedCudaEvent>& events);
+// Mirrors Python's merge_events() utility. Moves the single live event out of `events`.
+CachedCudaEvent mergeEvents(CachedCudaEvent* events, size_t count);
+
+//! mergeEvents over any contiguous container of events (std::vector, SmallVector).
+template <typename Events>
+CachedCudaEvent mergeEvents(Events& events)
+{
+    return mergeEvents(events.data(), events.size());
+}
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

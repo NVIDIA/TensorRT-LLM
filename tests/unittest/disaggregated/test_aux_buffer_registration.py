@@ -73,7 +73,11 @@ def _build_aux_write_meta(
     sender = SimpleNamespace(_registrar=registrar)
     task = SimpleNamespace(_perf_timer=None, _slot=src_slot, _unique_rid=7)
     req_info = SimpleNamespace(
-        instance_name="peer", instance_rank=1, aux_slot=dst_slot, unique_rid=7
+        instance_name="peer",
+        instance_rank=1,
+        aux_slot=dst_slot,
+        unique_rid=7,
+        kv_result_report_token=b"report-token-123",
     )
     return Sender._build_aux_write_meta(sender, task, req_info), registrar
 
@@ -147,6 +151,8 @@ def test_real_empty_draft_buffer_is_skipped_during_transfer() -> None:
     )
     np.testing.assert_array_equal(write_meta.sizes, src_buffer.meta.item_sizes[expected_indices])
     assert write_meta.src_ptrs.size == 3
+    # The writer echoes the receiver's report token in its auxiliary result.
+    assert write_meta.kv_result_report_token == b"report-token-123"
     assert all(int(ptr) != 0 for ptr in write_meta.src_ptrs)
     assert all(int(ptr) != 0 for ptr in write_meta.dst_ptrs)
     registrar.cache_aux_transfer_layout.assert_called_once()

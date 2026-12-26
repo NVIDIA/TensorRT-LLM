@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import argparse
 import json
 import time
@@ -60,9 +62,7 @@ def parse_arguments():
 @dataclass
 class BenchResult:
     right_answer_count: int = 0
-    total_answer_count: int = 0
     accuracy: float = 0.0
-    generated_tokens: int = 0
 
 
 def run_scaffolding_llm(prompts,
@@ -82,6 +82,8 @@ def run_scaffolding_llm(prompts,
         controller, DeepConfOnlineMajorityVoteController) or isinstance(
             controller, DeepConfOfflineMajorityVoteController)
     vote_policy_to_bench_result: Dict[str, BenchResult] = {}
+    generated_tokens = 0
+    total_answer_count = 0
     times = []
     for i in range(repeat_times):
         print(f"=========== round {i} ===========")
@@ -94,32 +96,30 @@ def run_scaffolding_llm(prompts,
                 f"result {j}: {extract_answer_from_boxed(result.outputs[0].text)}"
             )
 
-            if is_majority_vote and ground_truth is not None:
-                vote_policy_to_voted_task = result.cur_output.vote_policy_to_voted_task
-                for vote_policy, voted_task in vote_policy_to_voted_task.items(
-                ):
-                    bench_result = vote_policy_to_bench_result.get(
+            if is_majority_vote:
+                metadata = result.outputs[0].metadata or {}
+                generated_tokens += metadata.get("output_token_num", 0)
+                if ground_truth is None:
+                    continue
+                # A prompt with no valid answer still counts toward accuracy.
+                total_answer_count += 1
+                for vote_policy, answer in metadata.get("vote_policy_to_answer",
+                                                        {}).items():
+                    bench_result = vote_policy_to_bench_result.setdefault(
                         vote_policy, BenchResult())
-
-                    voted_answer = voted_task.customized_result_fields[
-                        'extracted_answer']
-                    if equal_func(voted_answer, ground_truth[j]):
+                    if equal_func(answer, ground_truth[j]):
                         bench_result.right_answer_count += 1
-                    bench_result.total_answer_count += 1
-                    bench_result.generated_tokens += result.cur_output.output_token_num
-
-                    vote_policy_to_bench_result[vote_policy] = bench_result
 
     print(f"e2e inference median time cost: {np.median(times):.2f} seconds")
 
     if is_majority_vote:
         for vote_policy, bench_result in vote_policy_to_bench_result.items():
-            bench_result.accuracy = bench_result.right_answer_count / bench_result.total_answer_count
+            bench_result.accuracy = bench_result.right_answer_count / total_answer_count
             print(
                 f"vote_policy: {vote_policy}, accuracy: {bench_result.accuracy}"
             )
 
-        print(f"generated tokens: {bench_result.generated_tokens}")
+        print(f"generated tokens: {generated_tokens}")
 
     llm.shutdown(shutdown_workers=True)
 

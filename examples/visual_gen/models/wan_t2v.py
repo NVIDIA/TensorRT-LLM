@@ -46,7 +46,15 @@ def main():
         default="wan_t2v_output.avi",
         help="Path to save the output video",
     )
+    parser.add_argument(
+        "--num_frames",
+        type=int,
+        default=165,
+        help="Number of video frames (4n + 1, default: 165)",
+    )
     args = parser.parse_args()
+    if args.num_frames < 1 or (args.num_frames - 1) % 4:
+        parser.error("--num_frames must be positive and have the form 4n + 1")
 
     # Engine config from shared YAML (optional); model-specific defaults apply otherwise.
     extra_args = VisualGenArgs.from_yaml(args.visual_gen_args) if args.visual_gen_args else None
@@ -57,7 +65,7 @@ def main():
     params = visual_gen.default_params
     params.height = 480
     params.width = 832
-    params.num_frames = 165
+    params.num_frames = args.num_frames
 
     output = visual_gen.generate(
         inputs="A cute cat playing piano",

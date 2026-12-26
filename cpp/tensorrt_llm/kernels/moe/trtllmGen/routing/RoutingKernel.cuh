@@ -456,6 +456,10 @@ __device__ void routingPermutation(KernelParams params, PackedScoreIdx<BaseType>
                 offset = mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim);
             }
 
+            int32_t const paddedCount = params.mIsPow2 ? mulLog2<int32_t>(numCta[e], params.mPaddingLog2)
+                                                       : mulTileN<int32_t>(numCta[e], params.mTileTokensDim);
+            fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, offset + count[e], offset + paddedCount,
+                clusterBlockRank, NumBlocksPerCluster);
             smemExpertOffset[expert] = offset + blockExpertOffset[e];
         }
     }
@@ -799,6 +803,12 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                 }
                 params.mPtrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
             }
+            int32_t const expertOffset = params.mIsPow2 ? mulLog2<int32_t>(ctaOffset[e], params.mPaddingLog2)
+                                                        : mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim);
+            int32_t const paddedCount = params.mIsPow2 ? mulLog2<int32_t>(numCta[e], params.mPaddingLog2)
+                                                       : mulTileN<int32_t>(numCta[e], params.mTileTokensDim);
+            fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, expertOffset + count[e],
+                expertOffset + paddedCount, blockIdx.x, gridDim.x);
         }
     }
 
@@ -1202,6 +1212,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts) routingIndicesCoo
     {
         offset = mulTileN<int32_t>(ctaOffset, params.mTileTokensDim);
     }
+    int32_t const paddedCount = params.mIsPow2 ? mulLog2<int32_t>(numCta, params.mPaddingLog2)
+                                               : mulTileN<int32_t>(numCta, params.mTileTokensDim);
+    fillPermutedIdxPadding(
+        params.mPtrPermutedIdxToTokenIdx, offset + count, offset + paddedCount, gridBlockIdx, numBlocks);
     int32_t permutedIdxSize;
     if (params.mIsPow2)
     {

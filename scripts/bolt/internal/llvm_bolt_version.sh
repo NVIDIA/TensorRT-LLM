@@ -20,17 +20,20 @@
 # apply exchange .fdata and .yaml profiles, and those formats are not guaranteed
 # stable across releases -- so a version that drifts between steps does not fail
 # the build, it silently produces a bad or empty profile. That failure mode is
-# why this is a shared file rather than a comment asking five call sites to stay
+# why this is a shared file rather than a comment asking every call site to stay
 # in sync.
 #
 # Sourced by:
 #   scripts/bolt/internal/slurm_merge.sh          (merge job, cluster-side)
 #   scripts/bolt/internal/perf_instrument_hook.sh (collect job, per node)
-#   jenkins/Build.groovy                          (pre-merge consume, build pod)
-#   jenkins/L0_Test.groovy                        (release wheel, build pod)
+#   scripts/bolt/internal/stage_llvm_bolt.sh      (staging for apply_latest.sh,
+#                                                  which pre-merge consume in
+#                                                  jenkins/Build.groovy and the
+#                                                  release wheel in
+#                                                  jenkins/L0_Test.groovy run)
 #   jenkins/BoltProfileGen.groovy                 (bootstrap, cluster frontend)
 #
-# The Groovy callers source this from the checkout they already have rather than
+# The Groovy caller sources this from the checkout it already has rather than
 # interpolating a literal, so bumping the pin here is the whole change.
 #
 # Assignment is conditional so a one-off run can pin a different release from the

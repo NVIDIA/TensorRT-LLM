@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import asyncio
 import logging
 import threading
@@ -8,8 +23,8 @@ from typing import Any, Generator, List, Mapping, Union
 
 from .controller import Controller, ParallelProcess
 from .execution_scope import ExecutionScope, current_scope
-from .result import ScaffoldingResult
-from .task import Task
+from .result import ScaffoldingOutput, ScaffoldingResult
+from .task import Task, TaskStatus
 from .worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -66,13 +81,17 @@ class ScaffoldingLlm:
             return asyncio.new_event_loop()
         return None
 
-    async def _handle_controller_generator(self,
-                                           gen: Generator,
-                                           request: ScaffoldingRequest = None):
+    async def _handle_controller_generator(
+            self,
+            gen: Generator,
+            request: ScaffoldingRequest | None = None) -> None:
         """Handle a controller generator, processing tasks and parallel processes."""
         for obj in gen:
             if isinstance(obj, ParallelProcess):
                 await self._handle_parallel_process(obj, request)
+            elif isinstance(obj, ScaffoldingOutput):
+                if request is not None:
+                    request.result.set_output_streaming(obj)
             else:
                 await self._handle_task_list(obj, request)
 
@@ -84,11 +103,14 @@ class ScaffoldingLlm:
             asyncio.create_task(self.workers[task.worker_tag].run_task(task))
             for task in tasks
         ]
-        await asyncio.gather(*async_tasks)
-        for task in tasks:
+        statuses = await asyncio.gather(*async_tasks)
+        for task, status in zip(tasks, statuses):
+            task.worker_failed = status in (TaskStatus.WORKER_EXECEPTION,
+                                            TaskStatus.WORKER_NOT_SUPPORTED)
             if task.streaming_output_flag:
-                for output in task.streaming_output_list:
-                    request.result.set_output_streaming(output)
+                if request is not None and not task.worker_failed:
+                    for output in task.streaming_output_list:
+                        request.result.set_output_streaming(output)
                 task.streaming_output_list = []
 
     async def _handle_parallel_process(self,
@@ -106,7 +128,7 @@ class ScaffoldingLlm:
             asyncio.create_task(
                 self._handle_branch(
                     sub_gen,
-                    request,
+                    request if tasks.publish_output else None,
                     self._get_parallel_branch_scope(tasks, parent_scope, idx),
                 )) for idx, sub_gen in enumerate(tasks.sub_gens)
         ]
@@ -120,8 +142,9 @@ class ScaffoldingLlm:
             return parent_scope.child(branch_index)
         return parent_scope.with_branch_path(tasks.branch_paths[branch_index])
 
-    async def _handle_branch(self, gen: Generator, request: ScaffoldingRequest,
-                             scope: ExecutionScope):
+    async def _handle_branch(self, gen: Generator,
+                             request: ScaffoldingRequest | None,
+                             scope: ExecutionScope) -> None:
         """Run a single parallel branch under its own scope."""
         token = current_scope.set(scope)
         try:

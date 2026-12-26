@@ -629,6 +629,9 @@ def _capture_path(
 
         field_value = getattr(value, segments[segment_index], None)
         if segment_index == len(segments) - 1:
+            # Match ReasoningParserFactory lookup before checking the explicit allowlist.
+            if entry.path == "reasoning_parser" and type(field_value) is str:
+                field_value = field_value.lower()
             safe, captured = _sanitize_policy(field_value, matching[0].policy, field_state)
             return True, safe, captured
         annotation = type(value).model_fields[segments[segment_index]].annotation

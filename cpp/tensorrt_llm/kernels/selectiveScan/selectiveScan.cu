@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -315,7 +315,7 @@ __launch_bounds__(256, 1) __global__ void selective_scan_loop_kernel(SSMParamsBa
         // Write the new state back out to the cache
         for (int i = 0; i < DSTATE; i++)
         {
-            input_t* my_state = &state[slot_idx * num_channels * DSTATE];
+            input_t* my_state = &state[static_cast<int64_t>(slot_idx) * num_channels * DSTATE];
             int offset = i * num_channels + channel;
             convertAndStore(&my_state[offset], state_reg[i]);
         }
@@ -385,6 +385,9 @@ void invokeChunkScan(SSMParamsBase& params, cudaStream_t stream, tensorrt_llm::c
         B, L, H, P, G, N, Q, numTokens, hopper, driver, &bds[3], &tds[3], &shms[3], &useTmas[3], &descs_host[2], tp);
     ChunkScanKernelFunc chunk_scan = getChunkScanKernel(B, L, H, P, G, N, Q, numTokens, hopper, driver, &bds[4],
         &tds[4], &shms[4], &useTmas[4], &descs_host[4], tp, wt);
+
+    TLLM_CHECK_WITH_INFO(chunk_cumsum && chunk_state && state_passing && bmm_chunk && chunk_scan,
+        "No Mamba2 chunk-scan kernel for H=%d P=%d G=%d N=%d Q=%d", H, P, G, N, Q);
 
     void* mxY = params.out_ptr;
     void* mxOs = params.Os_ptr;
@@ -502,7 +505,7 @@ __launch_bounds__(128, 2) __global__ void selective_scan_update_kernel(SSMParams
     int const b_offset = MAMBA_V1 ? params.dt_rank : num_channels + params.dstate * group;
     int const c_offset = MAMBA_V1 ? params.dt_rank + DSTATE : num_channels + params.dstate * (ngroups + group);
 
-    input_t* my_state = &state[slot_idx * num_channels * (MAMBA_V1 ? DSTATE : params.dstate)];
+    input_t* my_state = &state[static_cast<int64_t>(slot_idx) * num_channels * (MAMBA_V1 ? DSTATE : params.dstate)];
     input_t* my_output = &output[sample * num_channels];
 
     int const state_loops = ((MAMBA_V1 ? DSTATE : params.dstate) + STATE_UNROLL - 1) / STATE_UNROLL;

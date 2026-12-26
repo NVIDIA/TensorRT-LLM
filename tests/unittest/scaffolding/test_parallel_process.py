@@ -51,6 +51,7 @@ class DummyController(DummyControllerBase):
         while len(yield_tasks) > 0:
             new_tasks = []
             for task in yield_tasks:
+                assert isinstance(task, DummyTask)
                 if len(task.numbers) < task.turn:
                     task.worker_tag = self.WorkerTag.DUMMY
                     new_tasks.append(task)

@@ -160,7 +160,7 @@ TEST(SplitAndCoalesceTest, UnsortedInput)
 
 TEST(SplitAndCoalesceTest, NonVramPassthrough)
 {
-    // Non-kVRAM descs pass through unchanged: no region info exists to bound a merge
+    // Non-kVRAM descs without region maps pass through unchanged: no region info exists to bound a merge
     TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x1000, 256, 0}, MemoryDesc{0x1100, 256, 0}}};
     TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x5000, 256, 0}, MemoryDesc{0x5100, 256, 0}}};
     auto [resSrc, resDst] = run(src, dst);
@@ -413,4 +413,82 @@ TEST(SplitAndCoalesceTest, SplitAndMergeScatteredBlocks)
     EXPECT_EQ(resSrc.getDescs()[1].getLen(), 0x100000);
     EXPECT_EQ(resDst.getDescs()[0].getAddr(), 0x900000);
     EXPECT_EQ(resDst.getDescs()[1].getAddr(), 0xA00000);
+}
+
+TEST(SplitAndCoalesceTest, DramCoalesceWithinRegisteredRegions)
+{
+    // Out-of-order contiguous kDRAM pages inside registered local/remote regions coalesce cleanly.
+    TransferDescs src{
+        MemoryType::kDRAM, {MemoryDesc{0x20000, 4096, 0}, MemoryDesc{0x22000, 4096, 0}, MemoryDesc{0x21000, 4096, 0}}};
+    TransferDescs dst{
+        MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x82000, 4096, 0}, MemoryDesc{0x81000, 4096, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, flatRegion(0x20000, 0x10000), flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 1);
+    ASSERT_EQ(resDst.getDescs().size(), 1);
+    EXPECT_EQ(resSrc.getType(), MemoryType::kDRAM);
+    EXPECT_EQ(resSrc.getDescs()[0].getAddr(), 0x20000);
+    EXPECT_EQ(resSrc.getDescs()[0].getLen(), 12288);
+    EXPECT_EQ(resDst.getDescs()[0].getAddr(), 0x80000);
+    EXPECT_EQ(resDst.getDescs()[0].getLen(), 12288);
+}
+
+TEST(SplitAndCoalesceTest, DramNoMergeAcrossSeparateRegisteredRegions)
+{
+    // VA-adjacent but separately registered DRAM buffers must never coalesce across rkey boundaries.
+    VramRegionMap localMap;
+    localMap[0x20000] = {4096, 0};
+    localMap[0x21000] = {4096, 0};
+
+    TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x20000, 4096, 0}, MemoryDesc{0x21000, 4096, 0}}};
+    TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x81000, 4096, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, localMap, flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 2);
+    ASSERT_EQ(resDst.getDescs().size(), 2);
+}
+
+TEST(SplitAndCoalesceTest, DramMismatchedLengthsPassthrough)
+{
+    // A DRAM pair with mismatched src/dst lengths must pass through unchanged so the caller's
+    // exact lengths reach the backend rather than overwriting dst length with src length.
+    TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x20000, 4096, 0}, MemoryDesc{0x21000, 4096, 0}}};
+    TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x80000, 2048, 0}, MemoryDesc{0x81000, 4096, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, flatRegion(0x20000, 0x10000), flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 2);
+    ASSERT_EQ(resDst.getDescs().size(), 2);
+    EXPECT_EQ(resSrc.getDescs()[0].getLen(), 4096U);
+    EXPECT_EQ(resDst.getDescs()[0].getLen(), 2048U);
+    EXPECT_EQ(resSrc.getDescs()[1].getLen(), 4096U);
+    EXPECT_EQ(resDst.getDescs()[1].getLen(), 4096U);
+}
+
+TEST(SplitAndCoalesceTest, DramOverlappingRegistrationsNeverExceedSingleRegion)
+{
+    // Overlapping local DRAM registrations [0x10000, 0x12000) (8 KiB) and [0x11000, 0x13000) (8 KiB):
+    // spans [0x10000, 0x11000) and [0x11000, 0x13000) must NOT merge into [0x10000, 0x13000) (12 KiB)
+    // because no single registration covers the full 12 KiB span.
+    VramRegionMap localMap;
+    localMap[0x10000] = {8192, 0};
+    localMap[0x11000] = {8192, 0};
+
+    TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x10000, 4096, 0}, MemoryDesc{0x11000, 8192, 0}}};
+    TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x81000, 8192, 0}}};
+
+    auto [resSrc, resDst] = run(src, dst, localMap, flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(resSrc.getDescs().size(), 2);
+    ASSERT_EQ(resDst.getDescs().size(), 2);
+    EXPECT_EQ(resSrc.getDescs()[0].getAddr(), 0x10000U);
+    EXPECT_EQ(resSrc.getDescs()[0].getLen(), 4096U);
+    EXPECT_EQ(resSrc.getDescs()[1].getAddr(), 0x11000U);
+    EXPECT_EQ(resSrc.getDescs()[1].getLen(), 8192U);
+
+    // Adjacent spans that DO fit inside the single overlapping registration [0x11000, 0x13000) still merge.
+    TransferDescs srcInside{MemoryType::kDRAM, {MemoryDesc{0x11000, 4096, 0}, MemoryDesc{0x12000, 4096, 0}}};
+    TransferDescs dstInside{MemoryType::kDRAM, {MemoryDesc{0x80000, 4096, 0}, MemoryDesc{0x81000, 4096, 0}}};
+    auto [mergedSrc, mergedDst] = run(srcInside, dstInside, localMap, flatRegion(0x80000, 0x10000));
+    ASSERT_EQ(mergedSrc.getDescs().size(), 1);
+    EXPECT_EQ(mergedSrc.getDescs()[0].getAddr(), 0x11000U);
+    EXPECT_EQ(mergedSrc.getDescs()[0].getLen(), 8192U);
 }

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -73,18 +76,17 @@ class RuntimeConfig(BaseModel):
             explicit_cli_keys=self.explicit_cli_keys)
 
         if self.backend == "pytorch":
-            cuda_graph_config = updated_llm_args.pop(
-                "cuda_graph_config", llm_args["cuda_graph_config"])
-            if cuda_graph_config:
-                # Use runtime max_batch_size as cuda_graph_config.max_batch_size
-                # if both max_batch_size and batch_sizes are not set.
-                batch_sizes_set = cuda_graph_config.get("batch_sizes",
-                                                        None) is not None
+            cuda_graph_config = updated_llm_args.get("cuda_graph_config", {})
+            if cuda_graph_config is not None:
+                cuda_graph_config = dict(cuda_graph_config)
+                # Derive defaults from the final YAML/CLI capacity without
+                # mutating the reusable performance options.
+                batch_sizes_set = bool(cuda_graph_config.get("batch_sizes"))
                 max_batch_size_set = cuda_graph_config.get(
                     "max_batch_size", None) is not None
                 if not batch_sizes_set and not max_batch_size_set:
-                    cuda_graph_config[
-                        "max_batch_size"] = self.settings_config.max_batch_size
+                    cuda_graph_config["max_batch_size"] = updated_llm_args[
+                        "max_batch_size"]
             updated_llm_args["cuda_graph_config"] = cuda_graph_config
 
         return updated_llm_args
@@ -121,8 +123,8 @@ class DecodingConfig(BaseModel):
 
 class ExecutorSettingsConfig(BaseModel):
     chunking: bool = True
-    scheduler_policy: CapacitySchedulerPolicy = Field(
-        default=CapacitySchedulerPolicy.MAX_UTILIZATION)
+    # None leaves the policy unset: V1 runs its default, V2 runs MAX_UTILIZATION.
+    scheduler_policy: Optional[CapacitySchedulerPolicy] = None
     max_batch_size: int
     max_num_tokens: int
     kv_cache_percent: PositiveFloat = Field(default=.90, le=1.0)
@@ -145,14 +147,10 @@ class ExecutorSettingsConfig(BaseModel):
         )
 
     def get_scheduler_config(self) -> SchedulerConfig:
+        kwargs = {"dynamic_batch_config": self.get_dynamic_config()}
+        if self.scheduler_policy is not None:
+            kwargs["capacity_scheduler_policy"] = self.scheduler_policy
         if self.chunking:
-            return SchedulerConfig(
-                capacity_scheduler_policy=self.scheduler_policy,
-                context_chunking_policy=ContextChunkingPolicy.
-                FIRST_COME_FIRST_SERVED,
-                dynamic_batch_config=self.get_dynamic_config(),
-            )
-        else:
-            return SchedulerConfig(
-                capacity_scheduler_policy=self.scheduler_policy,
-                dynamic_batch_config=self.get_dynamic_config())
+            kwargs["context_chunking_policy"] = (
+                ContextChunkingPolicy.FIRST_COME_FIRST_SERVED)
+        return SchedulerConfig(**kwargs)

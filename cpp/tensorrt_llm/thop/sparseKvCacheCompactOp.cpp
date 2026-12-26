@@ -81,12 +81,12 @@ void sparseKvCacheCompactLayers(std::vector<th::Tensor> const& pools, th::Tensor
             && sourceIndices.scalar_type() == th::kInt32 && sourceIndices.is_contiguous()
             && (sourceIndices.dim() == 2 || sourceIndices.dim() == 3),
         "sparse_kv_cache_compact_layers: source_indices must be contiguous CUDA int32 "
-        "[kv_heads, total] or [source_layers, kv_heads, total]");
+        "[1 or kv_heads, total] or [source_layers, kv_heads, total]");
     int64_t sourceLayerStride = 0;
     int32_t const* sourceLayerPtr = nullptr;
     if (sourceIndices.dim() == 2)
     {
-        TORCH_CHECK(sourceIndices.size(0) == numKvHeads,
+        TORCH_CHECK(sourceIndices.size(0) == 1 || sourceIndices.size(0) == numKvHeads,
             "sparse_kv_cache_compact_layers: source_indices KV-head dimension mismatch");
         TORCH_CHECK(!sourceLayerIndices.has_value(),
             "sparse_kv_cache_compact_layers: source_layer_indices require 3-D per-layer source_indices");
@@ -123,7 +123,8 @@ void sparseKvCacheCompactLayers(std::vector<th::Tensor> const& pools, th::Tensor
 
     auto const stream = at::cuda::getCurrentCUDAStream(device);
     auto const* bases = destinationBases.data_ptr<int32_t>();
-    auto const sourceHeadStride = sourceIndices.size(-1);
+    // A single index row describes a contiguous suffix shared by every KV head.
+    auto const sourceHeadStride = sourceIndices.dim() == 2 && sourceIndices.size(0) == 1 ? 0 : sourceIndices.size(-1);
     if (dtype == th::kBFloat16)
     {
         tk::invokeSparseKvCacheCompactLayers<__nv_bfloat16>(poolPointers.data_ptr<int64_t>(),

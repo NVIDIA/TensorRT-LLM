@@ -1,0 +1,19 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Qwen4-35B-A3B FP8 on one RTX PRO 6000 (96 GB): text and image input, MTP
+# speculative decoding with draft length 3.
+# Prompts longer than max_num_tokens (default 8192) are prefilled in chunks.
+trust_remote_code: true
+max_batch_size: 16
+enable_chunked_prefill: true
+encoder_max_batch_size: 8
+encoder_max_num_tokens: 16384
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 16
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3

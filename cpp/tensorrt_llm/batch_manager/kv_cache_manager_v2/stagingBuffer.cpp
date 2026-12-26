@@ -35,29 +35,23 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 namespace
 {
 
-using MemoryOwner = std::variant<HostMem, CudaUniqPtr>;
-
-CudaUniqPtr allocateDeviceMemory(size_t size)
-{
-    CUdeviceptr ptr = 0;
-    cuCheck(cuMemAlloc(&ptr, size));
-    return CudaUniqPtr{reinterpret_cast<std::byte*>(ptr)};
-}
+using MemoryOwner = std::variant<StaticHostMem, CudaUniqPtr<std::byte>>;
 
 MemoryOwner makeMemoryOwner(size_t size, StagingBufferMemory memory)
 {
     TLLM_CHECK_WITH_INFO(size > 0, "Staging buffer size must be non-zero");
     switch (memory)
     {
-    case StagingBufferMemory::kPinnedHost: return MemoryOwner{std::in_place_type<HostMem>, size};
-    case StagingBufferMemory::kDevice: return MemoryOwner{std::in_place_type<CudaUniqPtr>, allocateDeviceMemory(size)};
+    case StagingBufferMemory::kPinnedHost: return MemoryOwner{std::in_place_type<StaticHostMem>, size};
+    case StagingBufferMemory::kDevice:
+        return MemoryOwner{std::in_place_type<CudaUniqPtr<std::byte>>, allocateDeviceMemory<std::byte>(size)};
     default: throw std::invalid_argument("StagingBufferManager received an invalid memory kind");
     }
 }
 
 } // namespace
 
-void DeviceDeleter::operator()(std::byte* ptr) const noexcept
+void DeviceDeleter::operator()(void* ptr) const noexcept
 {
     if (ptr != nullptr)
     {
@@ -101,8 +95,21 @@ StagingBuffer::StagingBuffer(StagingBufferManager& manager, size_t minSize, size
 {
 }
 
+StagingBuffer::StagingBuffer(
+    StagingBufferManager& manager, StagingBufferRange* range, std::optional<CUstream> stream) noexcept
+    : mManager(manager)
+    , mRange(range)
+    , mStream(stream)
+{
+}
+
 StagingBuffer::~StagingBuffer() noexcept
 {
+    if (mUseExplicitEvent)
+    {
+        mManager.retire(mRange, std::move(mExplicitEvent));
+        return;
+    }
     // One completion event protects the entire reserved byte range.
     CachedCudaEvent finishEvent = CachedCudaEvent::makeNull();
     if (mStream.has_value())
@@ -110,6 +117,13 @@ StagingBuffer::~StagingBuffer() noexcept
         finishEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(*mStream));
     }
     mManager.retire(mRange, std::move(finishEvent));
+}
+
+void StagingBuffer::setCompletionEvent(CachedCudaEvent event) noexcept
+{
+    mExplicitEvent = std::move(event);
+    mUseExplicitEvent = true;
+    mStream = std::nullopt;
 }
 
 MemAddress StagingBuffer::address() const noexcept
@@ -170,17 +184,30 @@ StagingBufferManager::~StagingBufferManager() noexcept
 
 MemAddress StagingBufferManager::baseAddress() const noexcept
 {
-    if (auto const* host = std::get_if<HostMem>(&mMemoryOwner))
+    if (auto const* host = std::get_if<StaticHostMem>(&mMemoryOwner))
     {
         return host->address();
     }
-    return reinterpret_cast<MemAddress>(std::get<CudaUniqPtr>(mMemoryOwner).get());
+    return reinterpret_cast<MemAddress>(std::get<CudaUniqPtr<std::byte>>(mMemoryOwner).get());
 }
 
 StagingBufferMemory StagingBufferManager::memory() const noexcept
 {
-    return std::holds_alternative<HostMem>(mMemoryOwner) ? StagingBufferMemory::kPinnedHost
-                                                         : StagingBufferMemory::kDevice;
+    return std::holds_alternative<StaticHostMem>(mMemoryOwner) ? StagingBufferMemory::kPinnedHost
+                                                               : StagingBufferMemory::kDevice;
+}
+
+size_t StagingBufferManager::freeBytes() const noexcept
+{
+    size_t free = 0;
+    for (auto const& range : mRanges)
+    {
+        if (range.retired)
+        {
+            free += range.end - range.begin;
+        }
+    }
+    return free;
 }
 
 StagingBuffer StagingBufferManager::acquire(
@@ -189,7 +216,32 @@ StagingBuffer StagingBufferManager::acquire(
     return {*this, minSize, maxSize, sizeGranularity, alignment, stream};
 }
 
+std::unique_ptr<StagingBuffer> StagingBufferManager::tryAcquire(
+    size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream)
+{
+    StagingBufferRange* const range = reserveOrNull(minSize, maxSize, sizeGranularity, alignment, stream);
+    if (range == nullptr)
+    {
+        return nullptr;
+    }
+    return std::unique_ptr<StagingBuffer>(new StagingBuffer(*this, range, stream));
+}
+
 StagingBufferRange* StagingBufferManager::reserve(
+    size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream)
+{
+    if (auto* const range = reserveOrNull(minSize, maxSize, sizeGranularity, alignment, stream))
+    {
+        return range;
+    }
+    TLLM_CHECK_WITH_INFO(false,
+        "StagingBufferManager has no contiguous retired range satisfying the request: minSize=%zu, maxSize=%zu, "
+        "totalSize=%zu",
+        minSize, maxSize, mSize);
+    return nullptr;
+}
+
+StagingBufferRange* StagingBufferManager::reserveOrNull(
     size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream)
 {
     TLLM_CHECK_WITH_INFO(minSize > 0 && minSize <= mSize && minSize <= maxSize && sizeGranularity > 0 && alignment > 0
@@ -321,10 +373,6 @@ StagingBufferRange* StagingBufferManager::reserve(
         }
     }
 
-    TLLM_CHECK_WITH_INFO(false,
-        "StagingBufferManager has no contiguous retired range satisfying the request: minSize=%zu, maxSize=%zu, "
-        "totalSize=%zu",
-        minSize, maxSize, mSize);
     return nullptr;
 }
 

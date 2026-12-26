@@ -3,17 +3,17 @@
 
 """Resolved settings for scheduled decoder execution."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 
-from tensorrt_llm.llmapi.llm_args import (
-    CudaGraphConfig,
-    DecodingBaseConfig,
-    PrefillCudaGraphBackend,
-)
+from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, PrefillCudaGraphBackend, SpeculativeConfig
 
 from ..interface import RunnerConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.watermark.config import WatermarkConfig
 
 
 @dataclass(frozen=True)
@@ -23,9 +23,8 @@ class DecoderRunnerConfig(RunnerConfig):
     dtype: torch.dtype
     enable_attention_dp: bool
     disable_overlap_scheduler: bool
-    is_encode_only: bool
     is_spec_decode: bool
-    spec_config: DecodingBaseConfig | None
+    spec_config: SpeculativeConfig | None
     max_draft_len: int
     max_total_draft_tokens: int
     max_draft_loop_tokens: int
@@ -43,8 +42,26 @@ class DecoderRunnerConfig(RunnerConfig):
     torch_compile_enabled: bool
     torch_compile_piecewise_cuda_graph: bool
     torch_compile_prefill_only: bool
+    compile_only_piecewise_graphs: bool
     use_mrope: bool
     is_multimodal: bool
     mm_encoder_cache_enabled: bool
     enable_autotuner: bool
     cuda_graph_specialize_lora: bool
+    # The one-engine worker samples greedy and temperature-only target rows from vocabulary shards.
+    samples_from_vocab_shards: bool
+    # The model takes the one-engine speculative fast paths
+    # (SpecDecOneEngineForCausalLM.spec_decode_fast_paths); False for a config
+    # built without it. Keyword-only, so subclasses may still add required fields.
+    spec_decode_fast_paths: bool = field(default=False, kw_only=True)
+    # The one-engine spec worker draws the target tokens of temperature-only
+    # batches on the LM head's vocab shard
+    # (SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature), so the
+    # decode CUDA graphs capture the temperature-only variant.
+    spec_samples_sharded_temperature: bool = field(default=False, kw_only=True)
+    guided_decoding_enabled: bool = field(default=False, kw_only=True)
+    watermark_config: "WatermarkConfig | None" = field(default=None, kw_only=True)
+    # The executor serves disaggregated (a cache transceiver is configured).
+    is_disagg: bool = field(kw_only=True)
+    # The model opts into loads-first MTP staging, CUDA graph padding and admissions.
+    steady_decode_prepare: bool = field(default=False, kw_only=True)

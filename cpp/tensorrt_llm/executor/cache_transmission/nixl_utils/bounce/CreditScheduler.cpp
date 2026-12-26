@@ -142,7 +142,7 @@ void CreditScheduler::issueGrant(
     st.held.insert(offset);
     st.blockedAtGrantSequence.reset();
     st.lastProgress = mClock();             // issuing a grant renews the flow's lease
-    grants.push_back(Grant{flow, offset, mBaseAddr + offset, want});
+    grants.push_back(Grant{flow, offset, mBaseAddr + offset, want, st.requestToken});
     mCursor = (ringIdx + 1) % mRing.size(); // next sweep starts AFTER this flow -> round-robin
     ++mGrantSequence;
 }
@@ -284,10 +284,16 @@ void CreditScheduler::eraseIfDone(std::string const& flow)
     }
 }
 
-std::vector<Grant> CreditScheduler::onWant(std::string const& flow, std::vector<std::uint32_t> const& chunkBytes)
+std::vector<Grant> CreditScheduler::onWant(
+    std::string const& flow, std::vector<std::uint32_t> const& chunkBytes, RequestToken const& requestToken)
 {
     std::lock_guard<std::mutex> lk(mMu);
-    auto& st = mFlows[flow];
+    auto const [it, created] = mFlows.try_emplace(flow);
+    auto& st = it->second;
+    if (created)
+    {
+        st.requestToken = requestToken;
+    }
     st.pending.assign(chunkBytes.begin(), chunkBytes.end());
     st.blockedAtGrantSequence.reset();
     st.lastProgress = mClock(); // a fresh WANT renews the flow's lease
@@ -446,6 +452,17 @@ bool CreditScheduler::knowsFlow(std::string const& flow) const
 {
     std::lock_guard<std::mutex> lk(mMu);
     return mFlows.find(flow) != mFlows.end();
+}
+
+std::optional<RequestToken> CreditScheduler::requestToken(std::string const& flow) const
+{
+    std::lock_guard<std::mutex> lk(mMu);
+    auto const it = mFlows.find(flow);
+    if (it == mFlows.end())
+    {
+        return std::nullopt;
+    }
+    return it->second.requestToken;
 }
 
 std::vector<Grant> CreditScheduler::freeOrphanRegion(std::uint64_t offset)

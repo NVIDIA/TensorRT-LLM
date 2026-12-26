@@ -2,17 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the trtllm-serve post-processing hook."""
 
+import logging
+
 import pytest
 
-from tensorrt_llm.executor.postprocessor_hook import (
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
     apply_post_processor_hook,
     emit,
+    end_post_processor_hook,
     load_post_processor_hook,
     suppress,
     terminate,
 )
-from tensorrt_llm.executor.result import CompletionOutput
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _FakeResult:
@@ -227,7 +232,7 @@ def test_per_request_state_is_keyed_by_request_id():
 
 def test_unknown_verdict_action_rejected_at_construction():
     """An unknown action cannot be smuggled: the verdict rejects it on build."""
-    from tensorrt_llm.executor.postprocessor_hook import PostProcessorHookVerdict
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookVerdict
 
     with pytest.raises(ValueError):
         PostProcessorHookVerdict(action="bogus")
@@ -235,7 +240,7 @@ def test_unknown_verdict_action_rejected_at_construction():
 
 def test_unknown_action_fails_closed_through_apply():
     """A hook constructing a bad verdict fails the request closed (re-raised)."""
-    from tensorrt_llm.executor.postprocessor_hook import PostProcessorHookVerdict
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookVerdict
 
     out = _make_output("x", 0)
     result = _FakeResult([out])
@@ -280,7 +285,7 @@ def test_loader_builds_independent_instances():
 
 def test_apply_method_reads_hook_from_instance_attribute():
     """The detok read site applies the hook owned by the result instance."""
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     out = _make_output("hello world", last_text_len=len("hello"))
     result = _FakeResult([out], post_processor_hook=lambda c: emit(c.text_diff.upper()))
@@ -293,7 +298,7 @@ def test_apply_method_reads_hook_from_instance_attribute():
 
 def test_apply_method_is_noop_when_instance_has_no_hook():
     """With no hook on the instance, the chunk passes through untouched."""
-    from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 
     out = _make_output("hello world", last_text_len=len("hello"))
     result = _FakeResult([out], post_processor_hook=None)
@@ -318,3 +323,103 @@ def test_harmony_model_rejects_post_processor_hook():
     guard(use_harmony=False, post_processor_hook="my_pkg.guardrail.Hook")
     guard(use_harmony=True, post_processor_hook=None)
     guard(use_harmony=False, post_processor_hook=None)
+
+
+class _EndingHook:
+    """A hook that records the requests it is told ended without a final chunk."""
+
+    def __init__(self, fail=False):
+        self.ended = []
+        self.fail = fail
+
+    def __call__(self, chunk):
+        return emit(chunk.text_diff)
+
+    def on_request_end(self, request_id, reason):
+        if self.fail:
+            raise RuntimeError("cleanup failed")
+        self.ended.append((request_id, reason))
+
+
+def test_end_hook_calls_on_request_end_when_the_hook_defines_it():
+    hook = _EndingHook()
+
+    end_post_processor_hook(hook, 7, "error")
+
+    assert hook.ended == [(7, "error")]
+
+
+def test_end_hook_leaves_hooks_without_it_and_no_hook_alone():
+    """The method is optional: a hook without it, or no hook, is not an error."""
+    end_post_processor_hook(lambda chunk: emit(chunk.text_diff), 7, "error")
+    end_post_processor_hook(None, 7, "error")
+
+
+def test_end_hook_never_raises(caplog):
+    """A failing on_request_end is logged, never raised as a second error."""
+    with caplog.at_level(
+        logging.ERROR, logger="tensorrt_llm.llmapi.engine_client.postprocessor_hook"
+    ):
+        end_post_processor_hook(_EndingHook(fail=True), 7, "error")
+
+    assert any(
+        "on_request_end" in record.getMessage() and "7" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_load_post_processor_hook_from_legacy_module_path(tmp_path, monkeypatch):
+    """User hooks importing from tensorrt_llm.executor.postprocessor_hook still load and run."""
+    import sys
+    import warnings
+
+    import tensorrt_llm.executor as executor_pkg
+
+    hook_mod_name = "_legacy_user_postprocessor_hook_test"
+    shim_mod_name = "tensorrt_llm.executor.postprocessor_hook"
+    hook_file = tmp_path / f"{hook_mod_name}.py"
+    hook_file.write_text(
+        "from tensorrt_llm.executor.postprocessor_hook import (\n"
+        "    PostProcessorHookChunk,\n"
+        "    PostProcessorHookVerdict,\n"
+        "    emit,\n"
+        "    suppress,\n"
+        "    terminate,\n"
+        ")\n"
+        "\n"
+        "class LegacyUpperHook:\n"
+        "    def __call__(self, chunk: PostProcessorHookChunk) -> PostProcessorHookVerdict:\n"
+        "        return emit(chunk.text_diff.upper())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    had_shim_mod = shim_mod_name in sys.modules
+    saved_shim_mod = sys.modules.pop(shim_mod_name, None)
+    had_pkg_attr = "postprocessor_hook" in vars(executor_pkg)
+    saved_pkg_attr = vars(executor_pkg).pop("postprocessor_hook", None)
+    sys.modules.pop(hook_mod_name, None)
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            hook = load_post_processor_hook(f"{hook_mod_name}.LegacyUpperHook")
+
+        assert any(
+            issubclass(r.category, FutureWarning)
+            and "tensorrt_llm.executor.postprocessor_hook has moved to " in str(r.message)
+            for r in caught
+        )
+        out = _make_output("hello world", last_text_len=len("hello"))
+        result = _FakeResult([out])
+        apply_post_processor_hook(hook, result, streaming=True)
+        assert out.text == "hello WORLD"
+    finally:
+        sys.modules.pop(hook_mod_name, None)
+        if had_shim_mod:
+            sys.modules[shim_mod_name] = saved_shim_mod
+        else:
+            sys.modules.pop(shim_mod_name, None)
+        if had_pkg_attr:
+            vars(executor_pkg)["postprocessor_hook"] = saved_pkg_attr
+        else:
+            vars(executor_pkg).pop("postprocessor_hook", None)

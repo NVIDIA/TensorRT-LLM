@@ -11,6 +11,8 @@ import torch
 from tensorrt_llm._torch.visual_gen.models.wan.parallel_vae import WanCausalConvHalo
 from tensorrt_llm._torch.visual_gen.models.wan.wan_vae import WanCausalConv3d
 
+pytestmark = pytest.mark.cpu_only
+
 
 @pytest.mark.parametrize(
     ("chunk_dim", "spatial_padding"),

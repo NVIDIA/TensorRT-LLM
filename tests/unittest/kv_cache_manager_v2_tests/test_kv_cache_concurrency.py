@@ -42,6 +42,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GpuCacheTierConfig,
     KVCacheManager,
     KVCacheManagerConfig,
+    ReusePolicy,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -178,11 +179,60 @@ def _await_antagonist(antagonist: threading.Thread, hits: dict) -> None:
         time.sleep(0.001)
 
 
-def test_capacity_and_history_length_setters_do_not_deadlock() -> None:
-    """The `capacity` / `history_length` property setters reach resize(), so they must free the GIL.
+def test_optional_selection_and_resume_with_concurrent_priority_callbacks() -> None:
+    """Candidate claims and selection share the ordinary resume lock/GIL contract."""
+    config = _make_config()
+    config.layers = [
+        *config.layers,
+        AttentionLayerConfig(
+            layer_id=1,
+            buffers=[BufferConfig(role="key", size=4096)],
+            sliding_window_size=4,
+            reuse_policy=ReusePolicy.OPTIONAL,
+        ),
+    ]
+    manager = KVCacheManager(config)
+    source = None
+    try:
+        tokens = list(range(100000, 100008))
+        stream = CudaStream(torch.cuda.Stream().cuda_stream)
+        source = manager.create_kv_cache(None, [])
+        assert source.resume(stream)
+        assert source.resize(len(tokens))
+        source.commit(tokens, is_end=True)
+        source.suspend()
+        group = manager.get_layer_group_id(1)
+        stop = threading.Event()
+        hits = {"n": 0}
+        antagonist = _priority_callback_antagonist(manager, stop, hits)
+        antagonist.start()
+        try:
+            _await_antagonist(antagonist, hits)
+            for iteration in range(50):
+                reader = manager.create_kv_cache(None, tokens)
+                try:
+                    status = next(s for s in reader.reuse_status if s.group_id == group)
+                    assert status.complete and status.endpoint == len(tokens)
+                    selected = [group] if iteration % 2 else []
+                    assert reader.resume(stream, optional_reuse_groups=selected)
+                    reader.suspend()
+                    assert reader.resume(stream)
+                finally:
+                    reader.close()
+            assert manager.probe_reuse(None, tokens) == len(tokens)
+        finally:
+            stop.set()
+            _join(antagonist)
+    finally:
+        if source is not None:
+            source.close()
+        manager.shutdown()
 
-    Unlike `resize()` itself, these are `def_prop_rw` setters, which have no `call_guard` unless one
-    is written out by hand -- the case this guards against.
+
+def test_capacity_and_history_updates_do_not_deadlock() -> None:
+    """Capacity and history updates must release the GIL before taking the API lock.
+
+    Property setters release it explicitly; resize uses a call guard.
     """
     manager = KVCacheManager(_make_config())
     try:
@@ -203,6 +253,7 @@ def test_capacity_and_history_length_setters_do_not_deadlock() -> None:
             cache.capacity = tokens_per_block * 4
             for history_length in range(tokens_per_block * 4):
                 cache.history_length = history_length
+                assert cache.resize(history_length=history_length, complete_optional_recovery=True)
             cache.suspend()
             cache.close()
         finally:
@@ -305,6 +356,8 @@ def test_stats_queries_do_not_block_a_concurrent_resize() -> None:
                 manager.get_and_reset_iteration_stats()
                 manager.get_and_reset_iteration_cached_tokens_by_level()
                 manager.get_and_reset_iteration_reused_blocks_by_level()
+                manager.get_and_reset_iteration_connector_reused_blocks()
+                manager.get_and_reset_iteration_connector_cached_tokens()
                 manager.get_and_reset_iteration_disk_prefetch_blocks()
                 manager.get_and_reset_iteration_peak_block_stats_by_level()
                 for stats in manager.get_storage_statistics():
@@ -336,6 +389,8 @@ def test_stats_queries_do_not_block_a_concurrent_resize() -> None:
     [
         ("manager", "get_and_reset_iteration_cached_tokens_by_level"),
         ("manager", "get_and_reset_iteration_reused_blocks_by_level"),
+        ("manager", "get_and_reset_iteration_connector_reused_blocks"),
+        ("manager", "get_and_reset_iteration_connector_cached_tokens"),
         ("manager", "get_and_reset_iteration_disk_prefetch_blocks"),
         ("manager", "get_and_reset_iteration_peak_block_stats_by_level"),
         ("manager", "get_storage_statistics"),
@@ -459,6 +514,52 @@ def test_many_threads_probe_reuse_concurrently() -> None:
         assert len(results) == 8 * 500
         assert all(value == 0 for value in results)
     finally:
+        manager.shutdown()
+
+
+def test_gil_fast_path_resize_and_probe_with_priority_callback_antagonist() -> None:
+    """resize() and probe_reuse() keep the GIL when the API lock is free and release it otherwise.
+
+    The antagonist holds the lock while it reacquires the GIL for its priority callback, so the main
+    thread meets both a free lock (fast path, GIL kept) and a held one (GIL released before waiting).
+    Neither may deadlock, and the probe must answer the same depth on either path.
+    """
+    manager = KVCacheManager(_make_config())
+    manager.set_gil_fast_path(True)  # a per-manager opt-in
+    source = None
+    try:
+        tokens_per_block = manager.tokens_per_block
+        # Far above the antagonist's ever-growing token ids, so its commits never extend this prefix.
+        tokens = list(range(1 << 30, (1 << 30) + tokens_per_block * 4))
+        stream = CudaStream(torch.cuda.Stream().cuda_stream)
+        source = manager.create_kv_cache(None, [])
+        assert source.resume(stream)
+        assert source.resize(len(tokens))
+        source.commit(tokens, is_end=True)
+        source.suspend()
+        stop = threading.Event()
+        hits = {"n": 0}
+        antagonist = _priority_callback_antagonist(manager, stop, hits)
+        antagonist.start()
+        try:
+            _await_antagonist(antagonist, hits)
+            cache = manager.create_kv_cache(None, [])
+            assert cache.resume(stream)
+            depths = set()
+            for _ in range(500):
+                assert cache.resize(tokens_per_block * 4)
+                assert cache.resize(tokens_per_block * 2)
+                depths.add(manager.probe_reuse(None, tokens))
+            cache.suspend()
+            cache.close()
+        finally:
+            stop.set()
+            _join(antagonist)
+        assert depths == {len(tokens)}
+        assert hits["n"] > 0, "priority callback never ran; test proves nothing"
+    finally:
+        if source is not None:
+            source.close()
         manager.shutdown()
 
 

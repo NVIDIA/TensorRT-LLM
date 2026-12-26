@@ -18,6 +18,7 @@
 #pragma once
 
 #include "nixl.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/registeredVram.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <array>
 #include <atomic>
@@ -26,7 +27,9 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace tensorrt_llm::executor::kv_cache
 {
@@ -99,19 +102,28 @@ private:
     mutable std::mutex mHandleMutex;
 };
 
-// Not `final`: the low-level virtuals below (postXferRequest / registerRegionImpl) are the
-// fault-injection seam — bounce failure tests subclass this agent and override them.
+// Not `final`: the low-level virtuals below (postXferRequest / registerRegionImpl / lockRegisteredVram)
+// are the test seam — bounce failure tests subclass this agent and override them to inject transfer
+// faults or to observe and substitute the registered VRAM a scatter checks.
 class NixlTransferAgent : public BaseTransferAgent
 {
 public:
+    static std::string normalizeBackend(std::string const& backend);
+    /// Parse a Linux sysfs cpulist string (e.g. "0-35,72-107") into sorted unique CPU IDs.
+    /// Returns an empty vector on empty or malformed input.
+    [[nodiscard]] static std::vector<int> parseCpuList(std::string_view cpuList);
+
     NixlTransferAgent(BaseAgentConfig const& config);
     ~NixlTransferAgent();
 
-    /// Synchronously release NIXL agent / UCX / prog_thread. Idempotent.
+    /// Close public admission, then synchronously release NIXL agent / UCX / prog_thread.
+    /// Concurrent and repeated calls wait for teardown and are idempotent.
     void shutdown() noexcept;
 
     void registerMemory(RegisterDescs const& descs) override;
 
+    /// Throws once shutdown() has begun. The range then stays registered, and bounce scatters drained by
+    /// shutdown() may still write it, until shutdown() returns.
     void deregisterMemory(RegisterDescs const& descs) override;
 
     void loadRemoteAgent(std::string const& name, AgentDesc const& agentDesc) override;
@@ -144,6 +156,15 @@ public:
         return &mExtraParams;
     }
 
+    /// Shared access to the VRAM registered through registerMemory, the only memory a bounce scatter may
+    /// write. registerMemory records a range only after NIXL registered it, and deregisterMemory forgets
+    /// it, waiting for every guard, before NIXL deregisters it, so a scatter whose destination check runs
+    /// after the removal NACKs. Virtual so tests can observe or substitute what a scatter reads.
+    [[nodiscard]] virtual RegisteredVram::ReadGuard lockRegisteredVram() const
+    {
+        return mRegisteredVram.read();
+    }
+
     void notifySyncMessage(std::string const& name, SyncMessage const& syncMessage) override;
 
     [[nodiscard]] std::unordered_map<std::string, std::vector<SyncMessage>> getNotifiedSyncMessages() override;
@@ -160,6 +181,16 @@ public:
     {
         return mBounce != nullptr;
     }
+
+    /// Enqueue bounce receive scatters on the CUDA stream `stream` (a cudaStream_t passed as an
+    /// integer handle; 0 restores the private copy streams), so each scatter runs between the model
+    /// forwards queued on that stream instead of concurrently with them. Returns whether the stream is
+    /// now in effect: false when bounce is inactive, the scatter_on_order_stream knob is off, or the
+    /// stream belongs to another device. After shutdown is requested, waits for exclusive lifecycle access
+    /// and reports the live receiver's result or false after transport removal, not transfer retirement.
+    bool setScatterOrderStream(std::uintptr_t stream);
+
+    [[nodiscard]] bool peerSupportsBounce(std::string const& name) const;
 
     /// Number of transfer requests routed to the bounce fast path so far.
     [[nodiscard]] std::uint64_t getBounceSubmitCount() const noexcept
@@ -193,6 +224,33 @@ public:
         return out;
     }
 
+    /// Effective NIXL progress thread event-wait delay in microseconds (nixlAgentConfig::pthrDelay).
+    [[nodiscard]] uint64_t getProgressThreadDelayUs() const noexcept
+    {
+        return mProgressThreadDelayUs;
+    }
+
+    /// Effective number of shared UCX workers configured on this agent (after accounting for
+    /// dedicated num_threads workers in NIXL's UCX plugin), or 0 when the active backend does not
+    /// expose a num_workers parameter (e.g. LIBFABRIC).
+    [[nodiscard]] uint32_t getNumWorkers() const noexcept
+    {
+        return mNumWorkers;
+    }
+
+    /// Effective host NUMA node applied during agent/backend initialization, if any.
+    [[nodiscard]] std::optional<int> getNumaNode() const noexcept
+    {
+        return mNumaNode;
+    }
+
+    /// Descriptor count passed to postXferRequest by the most recent submitTransferRequests call
+    /// after VMM splitting and VRAM/DRAM coalescing (programmatic observability for tests).
+    [[nodiscard]] std::size_t getLastSubmittedDescCount() const noexcept
+    {
+        return mLastSubmittedDescCount.load(std::memory_order_relaxed);
+    }
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -212,24 +270,43 @@ private:
     std::string mAddress;
     int mRank{0};
     int mWorldSize{1};
-    std::atomic<bool> mShutdown{false};
+    uint64_t mProgressThreadDelayUs{0};
+    uint32_t mNumWorkers{1};
+    std::optional<int> mNumaNode{std::nullopt};
+    std::atomic<std::size_t> mLastSubmittedDescCount{0};
+    std::atomic<bool> mShutdown{false}; //!< Admission is closed; only !mRawAgent under mLock proves teardown complete.
 
     /// Serializes (a) wrapper-map mutations vs reads and (b) drain-on-shutdown.
     /// Writers (register/deregister/load/invalidate/shutdown) take unique_lock;
-    /// readers (submit / getLocalAgentDesc / checkRemoteDescs / etc.) take shared_lock.
+    /// public readers check mShutdown before shared_lock and recheck while locked.
+    /// Stream setters use unique_lock after intent; capability queries can refuse without locking.
     mutable std::shared_mutex mLock;
 
     /// Local VMM region info (from registerMemory). Keyed by local virtual address.
     VramRegionMap mLocalVramRegionInfo;
 
+    /// See lockRegisteredVram(). Never accessed while mLock is held, so waiting for the scatters in
+    /// flight blocks no agent call other than registerMemory and deregisterMemory.
+    RegisteredVram mRegisteredVram;
+
+    /// Held by registerMemory and deregisterMemory across both the NIXL call and the mRegisteredVram
+    /// update, so a racing pair cannot interleave them and leave a range recorded that NIXL no longer
+    /// has registered. Taken by nothing else; mLock and mRegisteredVram are acquired under it.
+    std::mutex mRegistrationMutex;
+
     /// Remote VMM region info (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
     /// Per-agent maps because different remote agents may have overlapping virtual addresses.
     std::unordered_map<std::string, VramRegionMap> mRemoteVramRegionInfo;
 
-    /// Bounce v2 transport (opt-in via CacheTransceiverConfig.agent_bounce_buffer_enable +
-    /// kv_cache_bounce_size_mb). Null unless
-    /// enabled & built; when null the agent behaves exactly as before. See the design overview at
-    /// the top of bounce/BounceTransport.h.
+    /// Local registered DRAM regions (from registerMemory) for registration-bounded DRAM coalescing.
+    VramRegionMap mLocalDramRegionInfo;
+
+    /// Remote registered DRAM regions (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
+    std::unordered_map<std::string, VramRegionMap> mRemoteDramRegionInfo;
+
+    /// Bounce v2 transport (opt-in via CacheTransceiverConfig.kv_cache_bounce_size_mb > 0). Null
+    /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
+    /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.

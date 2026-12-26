@@ -1,11 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import random
 from collections import Counter, deque
+from copy import copy
 from dataclasses import dataclass, field
-from typing import List, Mapping
+from typing import TYPE_CHECKING, List, Mapping
 
 import numpy as np
 
-from tensorrt_llm.scaffolding import Task, extract_answer_from_boxed
+from tensorrt_llm.scaffolding import GenerationTask, extract_answer_from_boxed
+
+if TYPE_CHECKING:
+    from tensorrt_llm.executor.logprobs import Logprob
 
 
 @dataclass
@@ -70,17 +76,18 @@ class ConfidenceInfo:
                                             self.conf_group_size)
 
 
-def basic_majority_vote(tasks: List[Task], answers, **kwargs) -> Task:
+def basic_majority_vote(tasks: List[GenerationTask], answers,
+                        **kwargs) -> GenerationTask:
     majority_answer = Counter(answers).most_common(1)[0][0]
     return tasks[answers.index(majority_answer)]
 
 
-def weighted_majority_vote(tasks: List[Task],
+def weighted_majority_vote(tasks: List[GenerationTask],
                            answers,
                            confidences,
                            filter_top_percent=1.0,
                            type="",
-                           **kwargs) -> Task:
+                           **kwargs) -> GenerationTask:
     if filter_top_percent < 1.0:
         sorted_indices = np.argsort(confidences)[::-1]
         num_keep = max(1, int(len(confidences) * filter_top_percent))
@@ -98,26 +105,42 @@ def weighted_majority_vote(tasks: List[Task],
     return tasks[answers.index(majority_answer)]
 
 
-def majority_vote(tasks_list: List[List[Task]], vote_policy: str = 'majority'):
+def majority_vote(tasks_list: List[List[GenerationTask]],
+                  vote_policy: str = 'majority') -> GenerationTask:
     tasks = [tasks[0] for tasks in tasks_list]
-    output_token_num = sum([
-        len(task.customized_result_fields['confidence_info'].conf_list)
-        for task in tasks
-    ])
+    if not tasks:
+        raise ValueError("DeepConf voting requires at least one sample.")
+    output_token_num = sum(
+        len(task.output_tokens) if task.output_tokens is not None else (
+            task.usage_completion_tokens or 0) for task in tasks)
     for task in tasks:
         task.customized_result_fields[
-            'extracted_answer'] = extract_answer_from_boxed(task.output_str)
-        task.customized_result_fields['confidence_info'].get_statistics()
+            'extracted_answer'] = extract_answer_from_boxed(task.output_str
+                                                            or "")
     valid_tasks = [
         task for task in tasks
         if task.customized_result_fields['extracted_answer']
     ]
 
-    if len(valid_tasks) == 0:
-        print(
-            "Warning: No valid tasks, maybe you should increase max_output_len, a random task will be returned"
-        )
-        return {}, random.choice(tasks)
+    winners = _vote_by_policy(valid_tasks) if valid_tasks else {}
+    if vote_policy == "majority":
+        vote_policy = "basic_majority_vote"
+    # Keep worker extensions such as result and isolate the vote metadata.
+    winner = copy(winners[vote_policy] if winners else random.choice(tasks))
+    winner.customized_result_fields = {
+        **winner.customized_result_fields,
+        "vote_policy_to_voted_task": winners,
+        "vote_policy_to_answer": {
+            policy: task.customized_result_fields["extracted_answer"]
+            for policy, task in winners.items()
+        },
+        "output_token_num": output_token_num,
+    }
+    return winner
+
+
+def _vote_by_policy(
+        valid_tasks: List[GenerationTask]) -> dict[str, GenerationTask]:
 
     answers = [
         task.customized_result_fields['extracted_answer']
@@ -126,12 +149,14 @@ def majority_vote(tasks_list: List[List[Task]], vote_policy: str = 'majority'):
     confidences = [
         task.customized_result_fields['confidence_info'] for task in valid_tasks
     ]
+    for confidence in confidences:
+        confidence.get_statistics()
 
     mean_confs = [conf.mean_conf for conf in confidences]
     tail_confs = [conf.tail_mean_conf for conf in confidences]
     bottom_window_confs = [conf.bottom_window_mean_conf for conf in confidences]
     min_window_confs = [conf.min_window_conf for conf in confidences]
-    vote_policy_to_voted_task = {
+    return {
         'single_vote':
         random.choice(valid_tasks),
         'basic_majority_vote':
@@ -163,8 +188,3 @@ def majority_vote(tasks_list: List[List[Task]], vote_policy: str = 'majority'):
                                confidences=bottom_window_confs,
                                filter_top_percent=0.1),
     }
-
-    voted_task = vote_policy_to_voted_task[vote_policy]
-    voted_task.result.vote_policy_to_voted_task = vote_policy_to_voted_task
-    voted_task.result.output_token_num = output_token_num
-    return voted_task

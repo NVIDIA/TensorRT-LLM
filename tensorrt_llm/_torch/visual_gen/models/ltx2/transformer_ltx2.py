@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 # Architecture ported from LTX-2,
 # with compute-heavy components replaced by TRT-LLM optimized modules:
 #   - Linear projections  → tensorrt_llm._torch.modules.linear.Linear
 #   - RMSNorm (QK norm)   → tensorrt_llm._torch.modules.rms_norm.RMSNorm
 #   - FeedForward (MLP)    → tensorrt_llm._torch.modules.mlp.MLP
-#   - Attention backend    → tensorrt_llm._torch.visual_gen.attention_backend
+#   - Attention backend    → tensorrt_llm._torch.visual_gen.attention.backends
 #
 # Architecture-specific components (RoPE, AdaLN, timestep/text embeddings,
 # modality dataclass, transformer args) are ported from LTX-2 and live
@@ -32,14 +32,11 @@ from tqdm import tqdm
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod, WeightMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, gelu_tanh
-from tensorrt_llm._torch.visual_gen.attention_backend.parallel import (
-    UlyssesAttention,
-    wrap_parallel_attention,
-)
-from tensorrt_llm._torch.visual_gen.attention_backend.utils import create_attention
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
-from tensorrt_llm._torch.visual_gen.modules.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
+from tensorrt_llm._torch.visual_gen.utils import Modality as TokenModality
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -109,6 +106,9 @@ class LTX2Attention(Attention):
         enable_sequence_parallel: bool = False,
         async_ulysses: bool = False,
         stage2_ulysses_group: Optional["torch_dist.ProcessGroup"] = None,
+        *,
+        modality: TokenModality,
+        kv_modality: TokenModality | None = None,
     ):
         from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
@@ -119,6 +119,9 @@ class LTX2Attention(Attention):
         self._context_dim = context_dim if context_dim is not None else query_dim
         self.rope_type = rope_type
         self._is_cross_attn = context_dim is not None
+        self._tag_kwargs = {"token_tags": modality}
+        if kv_modality is not None:
+            self._tag_kwargs["kv_token_tags"] = kv_modality
 
         # Async-Ulysses opt-in: interleaves the Q/K/V GEMMs with the all-to-all on a side
         # stream. Gated on enable_sequence_parallel + async_ulysses + ulysses_size > 1.
@@ -195,8 +198,10 @@ class LTX2Attention(Attention):
         # fresh cp wrapper over the SAME cp group (a shared wrapper would carry the
         # wrong head-count metadata and reallocate its shape-keyed buffers across
         # CUDA-graphed topologies).
-        self._attn_default = self.attn
+        self._attn_default = self._attn
+        self._bf16_attn_default = self._bf16_attn
         self._attn_stage2 = self._attn_default
+        self._bf16_attn_stage2 = self._bf16_attn_default
         if stage2_ulysses_group is not None and enable_sp:
             # Inner backend sized like the default stack (local head counts
             # divided by the ulysses group size).
@@ -209,21 +214,10 @@ class LTX2Attention(Attention):
                     f"num_key_value_heads ({H_kv}) divisible by the stage-2 "
                     f"ulysses group size ({s2})"
                 )
-            inner = create_attention(
-                backend=self.attn_backend,
-                layer_idx=self.layer_idx,
+            self._attn_stage2, self._bf16_attn_stage2 = self._create_attention_backends(
+                config,
                 num_heads=H // s2,
-                head_dim=self.head_dim,
                 num_kv_heads=H_kv // s2,
-                quant_config=self.quant_config,
-                dtype=self.dtype,
-                attention_config=config.attention,
-                attention_metadata_state=config.attention_metadata_state,
-                sparse_params=self.sparse_params,
-            )
-            self._attn_stage2 = wrap_parallel_attention(
-                inner,
-                visual_gen_mapping=vgm,
                 enable_sequence_parallel=enable_sp,
                 use_ulysses=True,
                 async_ulysses=self._use_async_ulysses,
@@ -250,8 +244,8 @@ class LTX2Attention(Attention):
         Called only via ``LTXModel.set_ulysses_topology``. A no-op when the two
         stacks alias one instance (no stage2 group, or cfg_size == 1).
         """
-        self._modules.pop("attn", None)
-        self.attn = self._attn_stage2 if is_stage2 else self._attn_default
+        self._attn = self._attn_stage2 if is_stage2 else self._attn_default
+        self._bf16_attn = self._bf16_attn_stage2 if is_stage2 else self._bf16_attn_default
         self.is_ulysses = isinstance(self.attn, UlyssesAttention)
 
     def _init_qkv_proj(self):
@@ -445,7 +439,10 @@ class LTX2Attention(Attention):
                         q = apply_rotary_emb(q, pe, self.rope_type)
                         k = apply_rotary_emb(k, pe, self.rope_type)
 
-        attn_kwargs = {}
+        else:
+            raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
+
+        attn_kwargs = dict(self._tag_kwargs)
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask
         out = self._attn_impl(q, k, v, timestep=timestep, **attn_kwargs)
@@ -552,8 +549,14 @@ class LTX2Attention(Attention):
             return self.to_v(kv_src).view(Bk, Sk, KV, D)
 
         issue_order = ("v", "q", "k") if self_attn else ("q", "k", "v")
-        out_4d = self.attn.forward_async(
-            compute_q, compute_k, compute_v, issue_order=issue_order, timestep=timestep
+        ulysses: UlyssesAttention = self.attn
+        out_4d = ulysses.forward_async(
+            compute_q,
+            compute_k,
+            compute_v,
+            issue_order=issue_order,
+            timestep=timestep,
+            **self._tag_kwargs,
         )
 
         # LTX-2 gated-attention scaling in 4D before to_out (gate on the Q input).
@@ -700,6 +703,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn1",
+            modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=_async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,
@@ -715,6 +719,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn2",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.ff = self._make_mlp(cfg, model_config, idx)
@@ -750,6 +756,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=audio_self_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn1",
+            modality=TokenModality.AUDIO,
             enable_sequence_parallel=not _LTX2_AUDIO_CONDITIONAL_SHARD,
             stage2_ulysses_group=self._stage2_ulysses_group,
         )
@@ -764,6 +771,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn2",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.audio_ff = self._make_mlp(cfg, model_config, idx)
@@ -781,6 +790,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_to_video_attn",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.AUDIO,
             enable_sequence_parallel=False,
         )
         self.video_to_audio_attn = LTX2Attention(
@@ -794,6 +805,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.video_to_audio_attn",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=self._async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,
@@ -1522,6 +1535,9 @@ class LTXModel(BaseDiffusionModel):
     follows the Lightricks reference implementation.
     """
 
+    _transformer_block_class = BasicAVTransformerBlock
+    _cache_text_kv = True
+
     def __init__(
         self,
         *,
@@ -1915,7 +1931,7 @@ class LTXModel(BaseDiffusionModel):
             else None
         )
         blocks: list[nn.Module] = [
-            BasicAVTransformerBlock(
+            self._transformer_block_class(
                 idx=idx,
                 video=video_config,
                 audio=audio_config,
@@ -2179,13 +2195,15 @@ class LTXModel(BaseDiffusionModel):
             v_ctx, v_mask, v_pe, v_cross_pe = self.video_args_preprocessor.prepare_text_cache(
                 video_context, video_context_mask, video_positions, dtype
             )
-            v_kv = [block.attn2.project_kv(v_ctx) for block in self.transformer_blocks]
+            if self._cache_text_kv:
+                v_kv = [block.attn2.project_kv(v_ctx) for block in self.transformer_blocks]
 
         if audio_context is not None:
             a_ctx, a_mask, a_pe, a_cross_pe = self.audio_args_preprocessor.prepare_text_cache(
                 audio_context, audio_context_mask, audio_positions, dtype
             )
-            a_kv = [block.audio_attn2.project_kv(a_ctx) for block in self.transformer_blocks]
+            if self._cache_text_kv:
+                a_kv = [block.audio_attn2.project_kv(a_ctx) for block in self.transformer_blocks]
             # cos/sin are token-major: token axis is dim 1 for both SPLIT and
             # INTERLEAVED rope, matching `_make_pe_local`'s `cos[:, s:e]` shard.
             if self._audio_pad > 0:

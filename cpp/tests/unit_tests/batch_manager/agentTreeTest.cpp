@@ -58,8 +58,6 @@ protected:
         tensorrt_llm::executor::SamplingConfig samplingConfig(1);
 
         return std::make_shared<tb::LlmRequest>(requestId, maxNewTokens, inputTokens, samplingConfig, false,
-            /*promptEmbeddingTable=*/std::nullopt,
-            /*promptVocabSize=*/std::nullopt,
             /*multimodalHashes=*/std::nullopt,
             /*multimodalPositions=*/std::nullopt,
             /*multimodalLengths=*/std::nullopt,
@@ -68,19 +66,13 @@ protected:
             /*loraWeights=*/std::nullopt,
             /*loraConfig=*/std::nullopt,
             /*kvCacheRetentionConfig=*/std::nullopt,
-            /*returnLogProbs=*/false,
-            /*returnContextLogits=*/false,
-            /*returnGenerationLogits=*/false,
             /*draftTokens=*/std::nullopt,
             /*excludeInputFromOutput=*/false,
-            /*encoderInputTokens=*/std::nullopt,
-            /*returnEncoderOutput=*/false,
-            /*clientId=*/std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
-            /*encoderInputFeatures=*/std::nullopt,
+            /*encoderInputTokens=*/std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+            /*encoderInputLength=*/std::nullopt,
             /*encoderOutputLength=*/std::nullopt, tb::LlmRequestType::LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
             /*inputTokenExtraIds=*/std::nullopt,
             /*returnPerfMetrics=*/false,
-            /*allottedTimeMs=*/std::nullopt,
             /*contextPhaseParams=*/std::nullopt,
             /*arrivalTime=*/std::nullopt, agentHierarchy);
     }

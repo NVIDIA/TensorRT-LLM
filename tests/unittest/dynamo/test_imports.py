@@ -65,6 +65,8 @@ DYNAMO_IMPORTS = [
     # -- executor --
     ("tensorrt_llm.executor.result", "GenerationResult"),
     ("tensorrt_llm.executor.result", "Logprob"),
+    ("tensorrt_llm.llmapi.engine_client.result", "GenerationResult"),
+    ("tensorrt_llm.llmapi.engine_client.result", "Logprob"),
     ("tensorrt_llm.executor.utils", "RequestError"),
     # -- metrics --
     ("tensorrt_llm.metrics", "MetricsCollector"),

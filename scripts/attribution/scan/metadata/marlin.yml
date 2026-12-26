@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: marlin
+description: Marlin GEMM kernel of vLLM (adapted from IST-DASLab/marlin), copied into the sources of a Modeling V2 target
+# The version is the vLLM commit with the content that the copy derives from.
+version: ce96857fdd2bf2390aaa2183561fd1a0f5c464c7
+# tensorrt-llm.yml maps the Modeling V2 source directories. This deeper directory has priority.
+directory_matches:
+- csrc/marlin

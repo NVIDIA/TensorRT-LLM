@@ -16,6 +16,8 @@
  */
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/coldPageCodec.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/remoteMem.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
@@ -24,8 +26,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace
@@ -51,6 +55,34 @@ CudaAllocation allocateCuda(size_t numBytes)
         return CudaAllocation{};
     }
     return CudaAllocation{ptr};
+}
+
+struct PageIndexArray
+{
+    CudaAllocation deviceStorage;
+    PageIndexPair const* data = nullptr;
+};
+
+PageIndexArray preparePageIndices(PageIndexLocation location, PageIndexPair const* indices, size_t count)
+{
+    if (location == PageIndexLocation::kHost)
+    {
+        return {CudaAllocation{}, indices};
+    }
+    EXPECT_EQ(location, PageIndexLocation::kDevice);
+    size_t const bytes = count * sizeof(PageIndexPair);
+    PageIndexArray result{allocateCuda(bytes)};
+    EXPECT_NE(result.deviceStorage, nullptr);
+    if (result.deviceStorage)
+    {
+        auto const status = cudaMemcpy(result.deviceStorage.get(), indices, bytes, cudaMemcpyHostToDevice);
+        EXPECT_EQ(status, cudaSuccess);
+        if (status == cudaSuccess)
+        {
+            result.data = static_cast<PageIndexPair const*>(result.deviceStorage.get());
+        }
+    }
+    return result;
 }
 
 CoalescedBuffer makeCoalescedBuffer(size_t size, LayerId layerId, std::string role)
@@ -92,6 +124,52 @@ std::vector<uint8_t> makePattern(size_t slotBytes, size_t numSlots, uint8_t salt
         }
     }
     return result;
+}
+
+TEST(MappedCopyBatchTest, CopiesFullBatchAndTailOnRegularAndLegacyStreams)
+{
+    // Local device buffers exercise the copy descriptors without requiring a second node or an IMEX channel.
+    constexpr size_t kPages = 1025;
+    constexpr size_t kBytes = 16;
+    auto const input = makePattern(kBytes, kPages, 37);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    auto src = allocateCuda(input.size());
+    auto dst = allocateCuda(input.size());
+    ASSERT_NE(src, nullptr);
+    ASSERT_NE(dst, nullptr);
+    ASSERT_EQ(cudaMemcpy(src.get(), input.data(), input.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    char directory[] = "/tmp/kvcm2-fabric-XXXXXX";
+    ASSERT_NE(::mkdtemp(directory), nullptr);
+    auto const cleanup = FuncGuard([&]() { ::rmdir(directory); });
+    RemoteTransferConfig config;
+    config.transport = RemoteTransport::kFabric;
+    auto client = makeRemoteMemClient(RemoteMemOptions{directory}, config);
+    CUstream stream{};
+    ASSERT_EQ(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+    auto const release = FuncGuard([&]() { cuStreamDestroy(stream); });
+
+    for (CUstream const current : {stream, CU_STREAM_LEGACY})
+    {
+        ASSERT_EQ(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(dst.get()), 0, input.size(), current), CUDA_SUCCESS);
+        MappedCopyBatch batch(*client, current);
+        for (size_t i = 0; i < kPages; ++i)
+        {
+            batch.add(reinterpret_cast<CUdeviceptr>(dst.get()) + (kPages - 1 - i) * kBytes,
+                reinterpret_cast<CUdeviceptr>(src.get()) + i * kBytes, kBytes);
+        }
+        batch.flush();
+        batch.flush(); // An empty flush must leave the stream usable.
+        ASSERT_EQ(cuStreamSynchronize(current), CUDA_SUCCESS);
+        std::vector<uint8_t> result(input.size());
+        ASSERT_EQ(cudaMemcpy(result.data(), dst.get(), result.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+        for (size_t i = 0; i < kPages; ++i)
+        {
+            ASSERT_TRUE(std::equal(
+                input.data() + i * kBytes, input.data() + (i + 1) * kBytes, result.data() + (kPages - 1 - i) * kBytes));
+        }
+    }
 }
 
 TEST(KvCacheManagerV2DefaultColdPageCodecTest, ConfiguresAllPoolGroupsAtomically)
@@ -169,8 +247,9 @@ TEST(KvCacheManagerV2DefaultColdPageCodecTest, ConcatenatesAndRestoresLargeNonCo
     EXPECT_EQ(codec->getBatchingLayerGroupId(LifeCycleId{0}), LifeCycleId{0});
     EXPECT_EQ(codec->getBatchingLayerGroupId(LifeCycleId{1}), LifeCycleId{0});
     EXPECT_EQ(codec->getBatchingLayerGroupId(LifeCycleId{2}), LifeCycleId{-1});
-    EXPECT_EQ(codec->queryPageIndexLocation(LifeCycleId{0}), PageIndexLocation::kHost);
-    EXPECT_EQ(codec->queryPageIndexLocation(LifeCycleId{1}), PageIndexLocation::kHost);
+    auto const indexLocation = codec->queryPageIndexLocation(LifeCycleId{0});
+    ASSERT_TRUE(indexLocation == PageIndexLocation::kHost || indexLocation == PageIndexLocation::kDevice);
+    EXPECT_EQ(codec->queryPageIndexLocation(LifeCycleId{1}), indexLocation);
     EXPECT_EQ(codec->queryPageIndexLocation(LifeCycleId{2}), PageIndexLocation::kBadLocation);
     EXPECT_FALSE(configureOne(*codec, desc));
 
@@ -184,12 +263,16 @@ TEST(KvCacheManagerV2DefaultColdPageCodecTest, ConcatenatesAndRestoresLargeNonCo
         decodePageIndices[index] = PageIndexPair{hotIndex, coldIndex};
     }
 
+    auto encodeIndices = preparePageIndices(indexLocation, encodePageIndices.data(), encodePageIndices.size());
+    auto decodeIndices = preparePageIndices(indexLocation, decodePageIndices.data(), decodePageIndices.size());
+    ASSERT_NE(encodeIndices.data, nullptr);
+    ASSERT_NE(decodeIndices.data, nullptr);
     cudaStream_t stream = nullptr;
     ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
-    ASSERT_TRUE(codec->encode(LifeCycleId{0}, cold.get(), encodePageIndices.data(), kBatchSize, stream));
+    ASSERT_TRUE(codec->encode(LifeCycleId{0}, cold.get(), encodeIndices.data, kBatchSize, stream));
     ASSERT_EQ(cudaMemsetAsync(pool0.get(), 0, kPool0Bytes * kNumSlots, stream), cudaSuccess);
     ASSERT_EQ(cudaMemsetAsync(pool1.get(), 0, kPool1Bytes * kNumSlots, stream), cudaSuccess);
-    ASSERT_TRUE(codec->decode(LifeCycleId{0}, cold.get(), decodePageIndices.data(), kBatchSize, stream));
+    ASSERT_TRUE(codec->decode(LifeCycleId{0}, cold.get(), decodeIndices.data, kBatchSize, stream));
     std::vector<uint8_t> pool0Output(kPool0Bytes * kNumSlots);
     std::vector<uint8_t> pool1Output(kPool1Bytes * kNumSlots);
     ASSERT_EQ(cudaMemcpyAsync(pool0Output.data(), pool0.get(), pool0Output.size(), cudaMemcpyDeviceToHost, stream),
@@ -232,12 +315,15 @@ TEST(KvCacheManagerV2DefaultColdPageCodecTest, RoundTripsBatchedCopies)
     ASSERT_TRUE(configureOne(*codec, makePoolGroupDesc(pool0.get(), kPool0Bytes, pool1.get(), kPool1Bytes, kNumSlots)));
 
     std::array<PageIndexPair, kNumSlots> const indices{{PageIndexPair{0, 1}, PageIndexPair{1, 0}}};
+    auto pageIndices
+        = preparePageIndices(codec->queryPageIndexLocation(LifeCycleId{0}), indices.data(), indices.size());
+    ASSERT_NE(pageIndices.data, nullptr);
     cudaStream_t stream = nullptr;
     ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
-    ASSERT_TRUE(codec->encode(LifeCycleId{0}, cold.get(), indices.data(), kNumSlots, stream));
+    ASSERT_TRUE(codec->encode(LifeCycleId{0}, cold.get(), pageIndices.data, kNumSlots, stream));
     ASSERT_EQ(cudaMemsetAsync(pool0.get(), 0, pool0Input.size(), stream), cudaSuccess);
     ASSERT_EQ(cudaMemsetAsync(pool1.get(), 0, pool1Input.size(), stream), cudaSuccess);
-    ASSERT_TRUE(codec->decode(LifeCycleId{0}, cold.get(), indices.data(), kNumSlots, stream));
+    ASSERT_TRUE(codec->decode(LifeCycleId{0}, cold.get(), pageIndices.data, kNumSlots, stream));
 
     std::vector<uint8_t> pool0Output(pool0Input.size());
     std::vector<uint8_t> pool1Output(pool1Input.size());

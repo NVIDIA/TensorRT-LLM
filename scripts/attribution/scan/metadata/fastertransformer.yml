@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: fastertransformer
+description: Header of a Modeling V2 target with the copyright notices of FasterTransformer (NVIDIA and NAVER CLOVA)
+# The version is the commit of the FasterTransformer tag release/v5.3_tag.
+version: d21dc02bc5f70bc7dc0d18ba5801ae263565e68e
+# tensorrt-llm.yml maps the Modeling V2 source directories. A match on the file name has priority.
+basename_matches:
+- glmNoAuxTcFp4Quant.h

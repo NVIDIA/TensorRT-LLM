@@ -650,7 +650,7 @@ and the two launch shapes differ:
 
 - **Bare `trtllm-serve`** (no `mpirun`, no `srun`): the LLM API creates
   its workers with `MPI.COMM_SELF.Spawn`
-  (`tensorrt_llm/llmapi/mpi_session.py`, `MpiPoolSession`). Spawned
+  (`tensorrt_llm/executor/mpi_session.py`, `MpiPoolSession`). Spawned
   processes are **not** fork-before-exec children, so
   `--trace-fork-before-exec=true` does not follow them and nsys traces
   only the parent — which holds no model rank. Expect a trace with no

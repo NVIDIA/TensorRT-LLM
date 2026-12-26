@@ -40,6 +40,7 @@ from tensorrt_llm.bench.benchmark.visual_gen_utils import (
 )
 from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
 from tensorrt_llm.logger import logger
+from tensorrt_llm.usage.usage_lib import _mark_visual_gen
 
 
 def _parse_size(size_str: str) -> tuple[Optional[int], Optional[int]]:
@@ -195,6 +196,9 @@ def visual_gen_command(
     metric_percentiles: str,
 ) -> None:
     """Benchmark VisualGen (image/video generation) models offline."""
+    # VisualGen reports no startup error category or startup state.
+    _mark_visual_gen()
+
     import yaml
 
     from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
@@ -214,9 +218,9 @@ def visual_gen_command(
         with open(visual_gen_args, "r") as f:
             extra_args = yaml.safe_load(f) or {}
 
-    visual_gen_args = VisualGenArgs(**extra_args) if extra_args else None
+    model_args = VisualGenArgs(**extra_args) if extra_args else None
 
-    n_workers = visual_gen_args.parallel_config.n_workers if visual_gen_args is not None else 1
+    n_workers = model_args.parallel_config.n_workers if model_args is not None else 1
     parallel_config = extra_args.get("parallel_config", {})
     if parallel_config:
         logger.info(f"World size: {n_workers}")
@@ -266,7 +270,7 @@ def visual_gen_command(
     logger.info(f"Initializing VisualGen ({model_path})")
     visual_gen = VisualGen(
         model=model_path,
-        args=visual_gen_args,
+        args=model_args,
     )
 
     try:
@@ -336,9 +340,10 @@ def _run_benchmark(
 
     Each per-request ``latency`` window covers ``generate()`` plus a
     ``save()`` to a per-run temp directory. The save mirrors what the
-    serving path (``openai_video_routes.py`` / ``openai_server.py``) does
-    inside its own ``latency`` window: encode and write to a persisted
-    location. The directory is cleaned up at the end of the run.
+    serving path (``serve/api/visual_gen/serving_videos.py`` /
+    ``serving_images.py``) does inside its own ``latency`` window: encode
+    and write to a persisted location. The directory is cleaned up at the
+    end of the run.
     """
     import asyncio
 

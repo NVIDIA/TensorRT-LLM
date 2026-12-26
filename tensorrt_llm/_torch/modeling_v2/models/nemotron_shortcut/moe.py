@@ -1,0 +1,200 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Expert selection and ungated BF16 or block-scaled routed experts."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+from torch.nn import functional as F
+
+from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import build_active_expert_mask
+
+
+def routing_weights(
+    logits: torch.Tensor, bias: torch.Tensor, topk: int, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select on corrected logits and weight the selected experts by their unbiased scores."""
+    ids = torch.topk(logits + bias, topk, dim=-1, sorted=False).indices
+    weights = torch.sigmoid(logits).gather(1, ids)
+    if topk > 1:
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+    return weights * scale, ids.int()
+
+
+def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
+    limited = (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)
+    return limited.relu().square()
+
+
+def grouped_experts_reference(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Plain-PyTorch FP32 per-expert reference for ungated routed experts."""
+    num_tokens, hidden = x.shape
+    if num_tokens == 0:
+        return x.float()
+    num_local = up.shape[0]
+    topk = expert_ids.shape[1]
+    out = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=x.device)
+    ids_cpu = expert_ids.tolist()
+    base = ep_rank * num_local
+    for tok in range(num_tokens):
+        x_row = x[tok : tok + 1].float()
+        for slot in range(topk):
+            local_e = int(ids_cpu[tok][slot]) - base
+            if 0 <= local_e < num_local:
+                h = (x_row @ up[local_e].float().T).to(x.dtype)
+                h = (clamped_relu2(h, clamp).float() * scores[tok, slot].float()).to(x.dtype)
+                y = (h.float() @ down[local_e].float().T).to(x.dtype)
+                out[tok] += y[0].float()
+    return out
+
+
+def grouped_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+    *,
+    mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+) -> torch.Tensor:
+    """Apply the routing weight before the down projection and sum slots in FP32."""
+    if x.shape[0] == 0:
+        return x.float()
+    num_local = up.shape[0]
+    local = expert_ids.flatten() - ep_rank * num_local
+    # Remote experts sort after the last local group. Keep a fixed number of rows
+    # so graph replay can change every token's routing decision.
+    local = torch.where((local >= 0) & (local < num_local), local, num_local)
+    ordered, perm = local.sort(stable=True)
+    groups = torch.arange(num_local, device=x.device, dtype=ordered.dtype)
+    ends = torch.searchsorted(ordered, groups, right=True, out_int32=True)
+    tokens = perm // expert_ids.shape[1]
+    # grouped_mm permits an unused suffix. Retain one spare row even on EP1.
+    rows = F.pad(x[tokens], (0, 0, 0, 1))
+    hidden = mm_fn(rows, up.transpose(1, 2), offs=ends)
+    scale = F.pad(scores.flatten()[perm], (0, 1))
+    hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+    result = mm_fn(hidden, down.transpose(1, 2), offs=ends)[:-1]
+    result = torch.where((ordered < num_local)[:, None], result, 0)
+    slots = torch.empty_like(result).index_copy_(0, perm, result)
+    return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
+
+
+def grouped_chunked_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    num_local: int,
+    dequant_up: Callable[[int, int, torch.Tensor], torch.Tensor],
+    dequant_down: Callable[[int, int, torch.Tensor], torch.Tensor],
+    ep_rank: int,
+    clamp: float,
+    chunk_size: int = 64,
+    *,
+    mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+) -> torch.Tensor:
+    """Dequantize only active local experts in bounded chunks and run ungated grouped_mm."""
+    if x.shape[0] == 0:
+        return x.float()
+    local = expert_ids - ep_rank * num_local
+    is_local = (local >= 0) & (local < num_local)
+    # Keep active-mask scatter CUDA-graph-safe by routing remote IDs to a trailing sentinel slot.
+    safe_ids = torch.where(is_local, local, num_local)
+    active_mask = build_active_expert_mask(safe_ids, num_local + 1)[:num_local]
+    local_flat = local.flatten()
+    scores_flat = scores.flatten()
+    topk = expert_ids.shape[1]
+    slots: torch.Tensor | None = None
+    for start in range(0, num_local, chunk_size):
+        end = min(start + chunk_size, num_local)
+        chunk = end - start
+        in_chunk = (local_flat >= start) & (local_flat < end)
+        chunk_local = torch.where(in_chunk, local_flat - start, chunk)
+        ordered, perm = chunk_local.sort(stable=True)
+        groups = torch.arange(chunk, device=x.device, dtype=ordered.dtype)
+        ends = torch.searchsorted(ordered, groups, right=True, out_int32=True)
+        tokens = perm // topk
+        rows = F.pad(x[tokens], (0, 0, 0, 1))
+        chunk_active = active_mask[start:end]
+        up_bf16 = dequant_up(start, end, chunk_active)
+        hidden = mm_fn(rows, up_bf16.transpose(1, 2), offs=ends)
+        del up_bf16
+        scale = F.pad(scores_flat[perm], (0, 1))
+        hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+        down_bf16 = dequant_down(start, end, chunk_active)
+        result = mm_fn(hidden, down_bf16.transpose(1, 2), offs=ends)[:-1]
+        del down_bf16
+        result = torch.where((ordered < chunk)[:, None], result, 0)
+        chunk_slots = torch.empty_like(result).index_copy_(0, perm, result)
+        slots = chunk_slots if slots is None else slots.add_(chunk_slots)
+    assert slots is not None
+    return slots.view(x.shape[0], topk, x.shape[1]).float().sum(1)
+
+
+def grouped_quantized_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: Any,
+    down: Any,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Run two block-scaled projections around the slot-weighted expert activation."""
+    ntokens, topk = expert_ids.shape
+    if ntokens == 0:
+        return x.float()
+    num_local = up.weight.shape[0]
+    local = expert_ids.flatten() - ep_rank * num_local
+    local = torch.where((local >= 0) & (local < num_local), local, num_local)
+    ordered, perm = local.sort(stable=True)
+    boundaries = torch.searchsorted(
+        ordered, torch.arange(num_local + 1, device=x.device, dtype=ordered.dtype)
+    )
+    counts = boundaries.diff().to(torch.int32)
+    # Every token chooses distinct experts. No expert can have more than ntokens
+    # assignments. Up to 1024 padded rows fit in the per-pair activation workspace.
+    rows = min(ntokens, 128)
+    # The NVFP4 GEMM requires a 16-byte aligned FP32 alpha pointer at the start
+    # of each consecutive expert batch. Slice at multiples of four experts.
+    per_batch = min(num_local, (1024 // rows // 4) * 4)
+    # For large eager prefill a single count read gives the number of tiles in
+    # each group. Graph replay must permit routes to change after capture.
+    eager_counts = None
+    if ntokens > rows and not torch.cuda.is_current_stream_capturing():
+        eager_counts = counts.tolist()
+
+    sink = ntokens * topk
+    slots = x.new_zeros((sink + 1, x.shape[-1]))
+    row = torch.arange(rows, device=x.device)
+    for first in range(0, num_local, per_batch):
+        last = min(first + per_batch, num_local)
+        max_count = ntokens if eager_counts is None else max(eager_counts[first:last])
+        for base in range(0, max_count, rows):
+            mask = (counts[first:last] - base).clamp(0, rows)
+            indices = (boundaries[first:last, None] + base + row).clamp_max(sink - 1)
+            routed_slots = perm[indices]
+            inputs = x[routed_slots // topk]
+            hidden = up.apply_experts(inputs, mask, first, last)
+            weighted = (
+                clamped_relu2(hidden, clamp).float() * scores.flatten()[routed_slots, None]
+            ).to(x.dtype)
+            result = down.apply_experts(weighted.contiguous(), mask, first, last)
+            # Each active slot has exactly one writer. All padding writes land on
+            # the discarded final row. Non-local slots retain zero for the EP sum.
+            dest = torch.where(row < mask[:, None], routed_slots, sink)
+            slots.index_copy_(0, dest.flatten(), result.reshape(-1, x.shape[-1]))
+    return slots[:sink].view(ntokens, topk, -1).float().sum(1)

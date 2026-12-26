@@ -44,7 +44,7 @@ char const* toString(BounceFailReason reason)
     case BounceFailReason::kNone: return "bounce: none";
     case BounceFailReason::kPlanRejected: return "bounce: plan rejected (request did not fit a transfer plan)";
     case BounceFailReason::kNoProgressTimeout: return "bounce: no GRANT/ACK progress within requestTimeoutMs";
-    case BounceFailReason::kPeerDropped: return "bounce: peer dropped (forgetPeer/invalidateRemoteAgent)";
+    case BounceFailReason::kPeerDropped: return "bounce: peer dropped (not registered, forgotten or re-registered)";
     case BounceFailReason::kGatherFailed: return "bounce: gather kernel failed (CUDA error)";
     case BounceFailReason::kWriteFailed: return "bounce: RDMA write failed";
     case BounceFailReason::kProtocolError: return "bounce: protocol error (GRANT mispair/plan overflow)";
@@ -147,7 +147,8 @@ std::pair<std::string, std::uint64_t> splitKey(std::string const& key)
 // zeroCopy (default on) skips the H2D of the plan arrays — the kernel reads them straight from
 // pinned host via ctx->hostPinnedDev, removing the H2D-then-kernel serialization. Off stages them
 // in device scratch first (faster on machines where mapped-host reads are slow).
-cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
+// Every operation goes to `stream` (ctx->stream, or the receiver's order stream for scatters).
+cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy, cudaStream_t stream)
 {
     if (n == 0)
     {
@@ -179,7 +180,7 @@ cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
             return cudaErrorInvalidValue;
         }
         base = static_cast<std::uint8_t*>(ctx->scratch);
-        cudaError_t const st = cudaMemcpyAsync(base, host, 2 * b64 + b32, cudaMemcpyHostToDevice, ctx->stream);
+        cudaError_t const st = cudaMemcpyAsync(base, host, 2 * b64 + b32, cudaMemcpyHostToDevice, stream);
         if (st != cudaSuccess)
         {
             return st;
@@ -189,7 +190,66 @@ cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy)
     auto* ddsts = reinterpret_cast<std::uint64_t*>(base + b64);
     auto* dsizes = reinterpret_cast<std::uint32_t*>(base + 2 * b64);
     auto const n32 = static_cast<std::uint32_t>(n); // n <= scratchBytes/20, far below u32 max
-    return launchBatchedCopy(dsrcs, ddsts, dsizes, n32, ctx->stream);
+    return launchBatchedCopy(dsrcs, ddsts, dsizes, n32, stream);
+}
+
+// Copy-engine scatter (scatter_copy_engine): one cudaMemcpy3DBatchAsync per chunk with one 2D copy per coalesced
+// run (width = pieceSize, height = count, row lengths = the run's strides; pointer operands count bytes). The copy
+// engines use no SMs, so the scatter cannot take an SM that a running forward's persistent grid is waiting for.
+// Runs whose strides are shorter than the piece (never produced by the sender's coalescer) go piece by piece.
+// Returns the batch-copy error on failure; the caller then re-issues the chunk on the kernel path.
+cudaError_t launchCopyEngineScatter(
+    std::vector<BounceScatterRun> const& runs, std::uint64_t regionBase, cudaStream_t stream)
+{
+    thread_local std::vector<cudaMemcpy3DBatchOp> ops;
+    ops.clear();
+    ops.reserve(runs.size());
+    auto push = [&](std::uint64_t src, std::uint64_t dst, std::size_t width, std::size_t height, std::size_t srcPitch,
+                    std::size_t dstPitch)
+    {
+        cudaMemcpy3DBatchOp op{};
+        op.src.type = cudaMemcpyOperandTypePointer;
+        op.src.op.ptr.ptr = reinterpret_cast<void*>(src);
+        op.src.op.ptr.rowLength = srcPitch;
+        op.src.op.ptr.layerHeight = 0;
+        op.dst.type = cudaMemcpyOperandTypePointer;
+        op.dst.op.ptr.ptr = reinterpret_cast<void*>(dst);
+        op.dst.op.ptr.rowLength = dstPitch;
+        op.dst.op.ptr.layerHeight = 0;
+        op.extent = make_cudaExtent(width, height, 1);
+        op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        op.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+        ops.push_back(op);
+    };
+    for (auto const& e : runs)
+    {
+        if (e.count == 0 || e.pieceSize == 0)
+        {
+            continue;
+        }
+        std::uint64_t const src = regionBase + e.bounceOffset;
+        if (e.count == 1)
+        {
+            push(src, e.dstAddr, e.pieceSize, 1, 0, 0);
+        }
+        else if (e.bounceStride >= e.pieceSize && e.dstStride >= e.pieceSize)
+        {
+            push(src, e.dstAddr, e.pieceSize, e.count, e.bounceStride, e.dstStride);
+        }
+        else
+        {
+            for (std::uint32_t p = 0; p < e.count; ++p)
+            {
+                push(src + static_cast<std::uint64_t>(p) * e.bounceStride,
+                    e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize, 1, 0, 0);
+            }
+        }
+    }
+    if (ops.empty())
+    {
+        return cudaSuccess;
+    }
+    return cudaMemcpy3DBatchAsync(ops.size(), ops.data(), 0, stream);
 }
 } // namespace
 
@@ -203,20 +263,88 @@ void BounceContext::sendGrants(std::vector<Grant> const& grants)
     {
         return;
     }
+
     // grants are keyed by flow id ("peer<sep>rid"); split back to (agent name, rid) to address them.
-    std::unordered_map<std::string, std::vector<BounceCreditEntry>> byFlow;
+    struct FlowGrant
+    {
+        RequestToken requestToken;
+        std::vector<BounceCreditEntry> credits;
+    };
+
+    std::unordered_map<std::string, FlowGrant> byFlow;
     for (auto const& g : grants)
     {
+        auto& flowGrant = byFlow.try_emplace(g.flow, FlowGrant{g.requestToken, {}}).first->second;
         // Carry OUR (receiver) device id so the sender writes the remote desc to the right GPU
         // even if the two agents don't share a device index. `regionHandle` (our arena offset) is
         // echoed back in DATA so we can locate + free the region.
-        byFlow[g.flow].push_back(BounceCreditEntry{g.addr, g.len, static_cast<std::uint32_t>(deviceId), g.offset});
+        flowGrant.credits.push_back(BounceCreditEntry{g.addr, g.len, static_cast<std::uint32_t>(deviceId), g.offset});
     }
-    for (auto const& [flow, creds] : byFlow)
+    for (auto const& [flow, flowGrant] : byFlow)
     {
         auto [peer, rid] = splitKey(flow);
-        channel->sendTo(peer, encodeGrant(rid, creds));
+        sendReply(peer, encodeGrant(rid, flowGrant.requestToken, flowGrant.credits));
     }
+}
+
+void BounceContext::warnUnauthorized(BounceMsgType type, char const* reason)
+{
+    auto const dropped = mUnauthorizedMessages.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((dropped & (dropped - 1)) == 0)
+    {
+        TLLM_LOG_WARNING("BounceTransport(%s): dropped a control message of type %u: %s (%llu dropped so far)",
+            selfName.c_str(), static_cast<unsigned>(type), reason, static_cast<unsigned long long>(dropped));
+    }
+}
+
+bool BounceContext::registerPeer(std::string const& peer, std::string const& endpoint, ReceiveToken const& receiveToken)
+{
+    std::unique_lock<std::shared_mutex> lk(mPeerMu);
+    mPeerReceiveTokens.erase(peer);
+    mChannel->removePeer(peer);
+    if (!mChannel->addPeer(peer, endpoint))
+    {
+        return false;
+    }
+    mPeerReceiveTokens.insert_or_assign(peer, receiveToken);
+    return true;
+}
+
+void BounceContext::unregisterPeer(std::string const& peer)
+{
+    std::unique_lock<std::shared_mutex> lk(mPeerMu);
+    mPeerReceiveTokens.erase(peer);
+    mChannel->removePeer(peer);
+}
+
+bool BounceContext::addReplyRoute(std::string const& peer, std::string const& endpoint)
+{
+    std::unique_lock<std::shared_mutex> lk(mPeerMu);
+    return mChannel->addPeer(peer, endpoint); // idempotent: an existing route is kept
+}
+
+std::optional<ReceiveToken> BounceContext::registeredReceiveToken(std::string const& peer) const
+{
+    std::shared_lock<std::shared_mutex> lk(mPeerMu);
+    auto const it = mPeerReceiveTokens.find(peer);
+    if (it == mPeerReceiveTokens.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+bool BounceContext::sendToRegisteredPeer(
+    std::string const& peer, ReceiveToken const& receiveToken, std::string const& blob)
+{
+    std::shared_lock<std::shared_mutex> lk(mPeerMu);
+    auto const it = mPeerReceiveTokens.find(peer);
+    if (it == mPeerReceiveTokens.end() || it->second != receiveToken)
+    {
+        return false;
+    }
+    mChannel->sendTo(peer, blob);
+    return true;
 }
 
 // ============================================================================
@@ -274,40 +402,18 @@ void BounceReceiver::onWant(std::string const& peer, BounceMsgHeader const& h, s
     {
         return;
     }
-    // Self-bootstrap the reverse control path. Disaggregated serving supports one-directional
-    // metadata exchange: the KV sender may load our agent metadata without us loading the sender's.
-    // In that case we have no reverse route for GRANT/ACK, so register the sender endpoint carried
-    // by WANT here (addPeer is idempotent). A cancel is still honored when registration fails so it
-    // can reclaim any flow state left by an earlier, valid WANT.
-    bool reversePathReady = false;
-    try
-    {
-        reversePathReady = mCtx.channel->addPeer(peer, endpoint);
-    }
-    catch (tensorrt_llm::common::TllmException const& e)
-    {
-        // A malformed WANT is peer input on the reactor thread. Reject it without allowing an
-        // exception to escape the thread (registerPeerHandshake applies the same posture for the
-        // out-of-band endpoint: catch, warn, fall back to NIXL).
-        TLLM_LOG_WARNING(
-            "BounceTransport(%s): rejected WANT from peer %s: %s", mCtx.selfName.c_str(), peer.c_str(), e.what());
-    }
     auto const key = makeKey(peer, h.requestId);
     if (isCancelWant(chunkBytes))
     {
-        // Explicit cancel/abort (the sender failed or retracted): precisely free this flow's
-        // granted-but-unwritten regions now — otherwise they stay held until peer loss and a
-        // long-running receiver leaks up to one request's in-flight allocation cap per failed rid.
-        // Any region whose scatter is still running is deferred (flagged orphaned in mScattering,
-        // freed on completion).
-        // Immediate free (no quarantine) is safe HERE because a cancel is sender-initiated: the
-        // sender defers it until its last in-flight RDMA write reached a terminal state
-        // (mPendingCancel / drainOrphanLocal), so nothing can still be writing these regions.
-        reclaimAndFlagDeferred(
-            [&](auto const& busy, auto& deferred) { return mCtx.scheduler.reclaimFlow(key, busy, deferred); });
+        onCancel(peer, h, key, endpoint);
         return;
     }
-    if (!reversePathReady)
+    // Self-bootstrap the reverse control path. Disaggregated serving supports one-directional
+    // metadata exchange: the KV sender may load our agent metadata without us loading the sender's.
+    // In that case we have no reverse route for GRANT/ACK, so add one to the sender endpoint carried
+    // by WANT here. It never replaces an existing route and never carries `peer`'s receive token
+    // (BounceContext::addReplyRoute).
+    if (!bootstrapReplyRoute(peer, endpoint))
     {
         return;
     }
@@ -318,17 +424,18 @@ void BounceReceiver::onWant(std::string const& peer, BounceMsgHeader const& h, s
     // reclaim path that exists for exactly this state. Drop it, mirroring the duplicate-DATA and
     // stale-ACK handling. (Check-then-act is safe: all flow-state mutation happens on this IO
     // thread; app threads only acquireLocal().) Checked BEFORE the chunk-size gate so a replay of
-    // a live request can never be NACKed.
+    // a live request can never be NACKed. Its request token is not checked: a duplicate is dropped
+    // whatever token it carries, so only a cancel needs the flow's token.
     if (mCtx.scheduler.knowsFlow(key))
     {
         TLLM_LOG_WARNING("BounceTransport(%s): dropped duplicate WANT from peer %s rid=%llu", mCtx.selfName.c_str(),
             peer.c_str(), static_cast<unsigned long long>(h.requestId));
         return;
     }
-    // Defensive range check against a buggy or mis-configured peer (defence in depth, not an
-    // adversary model — see the trust model in ZmqControlChannel.h). The handshake pins both sides to the same
-    // effective maxChunkSizeBytes (already clamped to usable arena capacity in the ctor), so a
-    // compliant sender never emits a chunk of 0 or above that cap. An ungrantable size must not
+    // Range check on input from any holder of this agent's receive token, which dispatch() already
+    // verified: a buggy or mis-configured peer, or one acting in bad faith. The handshake pins both
+    // sides to the same effective maxChunkSizeBytes (already clamped to usable arena capacity in the
+    // ctor), so a compliant sender never emits a chunk of 0 or above that cap. An ungrantable size must not
     // reach the scheduler: BuddyAllocator::alloc() can never satisfy it, the flow would stay
     // blocked forever, and once maybeActivateDrain() latches it as the drain flow every grant to
     // every peer stops — with no reclaim path, because a pending-only flow holds no regions and
@@ -341,11 +448,66 @@ void BounceReceiver::onWant(std::string const& peer, BounceMsgHeader const& h, s
                 mCtx.selfName.c_str(), peer.c_str(), static_cast<unsigned long long>(h.requestId), bytes,
                 static_cast<std::size_t>(mCtx.cfg.maxChunkSizeBytes));
             // Request-level NACK: the sender fails now instead of waiting out requestTimeoutMs.
-            mCtx.channel->sendTo(peer, encodeNack(h.requestId, 0, 0));
+            mCtx.sendReply(peer, encodeNack(h.requestId, h.requestToken, 0, 0));
             return;
         }
     }
-    mCtx.sendGrants(mCtx.scheduler.onWant(key, chunkBytes));
+    mCtx.sendGrants(mCtx.scheduler.onWant(key, chunkBytes, h.requestToken));
+}
+
+void BounceReceiver::onCancel(
+    std::string const& peer, BounceMsgHeader const& h, std::string const& key, std::string const& endpoint)
+{
+    // The token check precedes the route bootstrap: a refused cancel installs no route.
+    if (!carriesFlowToken(key, h))
+    {
+        return;
+    }
+    // Reclaim even without a reply route, so flow state left by an earlier, valid WANT is freed.
+    bool const canReply = bootstrapReplyRoute(peer, endpoint);
+    // Explicit cancel/abort (the sender failed or retracted): precisely free this flow's
+    // granted-but-unwritten regions now — otherwise they stay held until peer loss and a
+    // long-running receiver leaks up to one request's in-flight allocation cap per failed rid.
+    // Any region whose scatter is still running is deferred (flagged orphaned in mScattering,
+    // freed on completion).
+    // Immediate free (no quarantine) is safe HERE because a cancel is sender-initiated: the
+    // sender defers it until its last in-flight RDMA write reached a terminal state
+    // (mPendingCancel / drainOrphanLocal), so nothing can still be writing these regions.
+    reclaimAndFlagDeferred(
+        [&](auto const& busy, auto& deferred) { return mCtx.scheduler.reclaimFlow(key, busy, deferred); });
+    if (canReply)
+    {
+        mDrainAcks.emplace(key, DrainAck{peer, h.requestId, h.requestToken});
+        acknowledgeDrained(key);
+    }
+}
+
+bool BounceReceiver::carriesFlowToken(std::string const& key, BounceMsgHeader const& h)
+{
+    auto const recorded = mCtx.scheduler.requestToken(key);
+    if (!recorded || *recorded == h.requestToken)
+    {
+        return true;
+    }
+    mCtx.warnUnauthorized(static_cast<BounceMsgType>(h.msgType), "the request token is not its flow's");
+    return false;
+}
+
+bool BounceReceiver::bootstrapReplyRoute(std::string const& peer, std::string const& endpoint)
+{
+    try
+    {
+        return mCtx.addReplyRoute(peer, endpoint);
+    }
+    catch (tensorrt_llm::common::TllmException const& e)
+    {
+        // A malformed WANT is peer input on the reactor thread. Reject it without allowing an
+        // exception to escape the thread (registerPeerHandshake applies the same posture for the
+        // out-of-band endpoint: catch, warn, fall back to NIXL).
+        TLLM_LOG_WARNING(
+            "BounceTransport(%s): rejected WANT from peer %s: %s", mCtx.selfName.c_str(), peer.c_str(), e.what());
+        return false;
+    }
 }
 
 void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob)
@@ -360,6 +522,11 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
         return;
     }
     auto const key = makeKey(peer, h.requestId);
+    // Only the flow's sender knows its request token: a DATA without it was not sent for this flow.
+    if (!carriesFlowToken(key, h))
+    {
+        return;
+    }
     // Drop a DATA whose region this flow no longer holds — it was cancelled/reclaimed (e.g. an empty
     // WANT raced ahead of this DATA), and the region may have been re-granted to another flow.
     // Scattering it would read a freed/re-owned region and corrupt that other flow's data.
@@ -372,6 +539,7 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
     job.peer = peer;
     job.rid = h.requestId;
     job.chunkIdx = h.chunkIdx;
+    job.requestToken = h.requestToken;
     job.offset = h.regionHandle;
     // Capture the granted region's byte size HERE (IO thread) — the scatter worker cannot query the
     // IO-thread-only scheduler. Used to bound scatter reads to THIS flow's region (below).
@@ -381,7 +549,7 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
         kNvtxScatterQueue, "scatterQueue rid=%llu chunk=%u", static_cast<unsigned long long>(h.requestId), h.chunkIdx);
     // DATA is not retransmitted by this protocol. An occupied region therefore indicates stale or
     // malformed input; drop it instead of adding replay state or risking two readers of one grant.
-    if (!mScattering.emplace(job.offset, false).second)
+    if (!mScattering.emplace(job.offset, ActiveScatter{key}).second)
     {
         TLLM_LOG_WARNING("BounceTransport(%s): dropping duplicate DATA peer=%s rid=%llu chunk=%u region=%llu",
             mCtx.selfName.c_str(), peer.c_str(), static_cast<unsigned long long>(h.requestId), h.chunkIdx,
@@ -400,7 +568,7 @@ std::unordered_set<std::uint64_t> BounceReceiver::scatteringRegions() const
 {
     std::unordered_set<std::uint64_t> busy;
     busy.reserve(mScattering.size());
-    for (auto const& [off, orphaned] : mScattering)
+    for (auto const& [off, scatter] : mScattering)
     {
         busy.insert(off);
     }
@@ -415,7 +583,7 @@ void BounceReceiver::reclaimAndFlagDeferred(
     mCtx.sendGrants(reclaim(scatteringRegions(), deferred));
     for (auto off : deferred)
     {
-        mScattering[off] = true;
+        mScattering.at(off).orphaned = true;
     }
 }
 
@@ -438,7 +606,7 @@ bool BounceReceiver::drainScatterDone()
         // ackWait critical path); only the region bookkeeping happens here, on the IO thread.
         // Worker finished reading this region. Was its flow reclaimed (peer gone / cancel) mid-scatter?
         auto it = mScattering.find(d.offset);
-        bool const orphaned = (it != mScattering.end()) && it->second;
+        bool const orphaned = (it != mScattering.end()) && it->second.orphaned;
         if (it != mScattering.end())
         {
             mScattering.erase(it);
@@ -453,8 +621,29 @@ bool BounceReceiver::drainScatterDone()
         {
             mCtx.sendGrants(mCtx.scheduler.onScatterDone(d.key, d.offset));
         }
+        mScatterDrainUnproven |= !d.destinationDrained;
+        acknowledgeDrained(d.key);
     }
     return true;
+}
+
+void BounceReceiver::acknowledgeDrained(std::string const& key)
+{
+    auto const [first, last] = mDrainAcks.equal_range(key);
+    if (first == last
+        || std::any_of(
+            mScattering.begin(), mScattering.end(), [&](auto const& entry) { return entry.second.key == key; }))
+    {
+        return;
+    }
+    if (!mScatterDrainUnproven)
+    {
+        for (auto it = first; it != last; ++it)
+        {
+            mCtx.sendReply(it->second.peer, encodeDrainAck(it->second.rid, it->second.requestToken));
+        }
+    }
+    mDrainAcks.erase(first, last);
 }
 
 void BounceReceiver::forget(std::string const& peer)
@@ -478,7 +667,7 @@ void BounceReceiver::forget(std::string const& peer)
                 auto it = mScattering.find(j.offset);
                 if (it != mScattering.end())
                 {
-                    if (it->second)
+                    if (it->second.orphaned)
                     {
                         orphanedOffsets.push_back(j.offset);
                     }
@@ -511,6 +700,7 @@ void BounceReceiver::forget(std::string const& peer)
     {
         mCtx.sendGrants(mCtx.scheduler.freeOrphanRegion(off)); // mirrors drainScatterDone
     }
+    std::erase_if(mDrainAcks, [&](auto const& entry) { return entry.second.peer == peer; });
 }
 
 void BounceReceiver::checkTimeouts()
@@ -573,8 +763,116 @@ void BounceReceiver::checkTimeouts()
     }
 }
 
-void BounceReceiver::recoverScatterJob(
-    ScatterJob const& job, ExecCtx* ctx, bool acked, bool nackSent, bool donePushed, char const* what)
+bool BounceReceiver::setOrderStream(cudaStream_t stream)
+{
+    if (!mCtx.cfg.scatterOnOrderStream)
+    {
+        TLLM_LOG_INFO("BounceTransport(%s): scatter_on_order_stream is off -> scatters stay on private copy streams",
+            mCtx.selfName.c_str());
+        return false;
+    }
+    if (stream != nullptr)
+    {
+        int dev = -1;
+        cudaError_t const err = cudaStreamGetDevice(stream, &dev);
+        if (err != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            TLLM_LOG_WARNING("BounceTransport(%s): cannot query the order stream's device (%s) -> not set",
+                mCtx.selfName.c_str(), cudaGetErrorString(err));
+            return false;
+        }
+        if (dev != mCtx.deviceId)
+        {
+            TLLM_LOG_WARNING("BounceTransport(%s): order stream is on device %d, transport on device %d -> not set",
+                mCtx.selfName.c_str(), dev, mCtx.deviceId);
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mOrderMu);
+        mOrderStream = stream;
+    }
+    TLLM_LOG_INFO("BounceTransport(%s): receive scatters %s", mCtx.selfName.c_str(),
+        stream != nullptr ? "ordered on the registered stream" : "on private copy streams");
+    return true;
+}
+
+cudaError_t BounceReceiver::launchScatter(
+    ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable)
+{
+    eventRecorded = false;
+    launchStream = ctx->stream;
+    std::unique_lock<std::mutex> lk(mOrderMu, std::defer_lock);
+    cudaStream_t order = nullptr;
+    if (mCtx.cfg.scatterOnOrderStream)
+    {
+        lk.lock();
+        order = mOrderStream;
+        if (order != nullptr)
+        {
+            // A copy enqueued on a capturing stream would become part of the captured graph (and be
+            // replayed later with stale plan arrays): keep it on the private stream instead.
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            cudaError_t const capErr = cudaStreamIsCapturing(order, &capture);
+            if (capErr != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+            {
+                (void) cudaGetLastError();
+                if (!mWarnedCaptureFallback.exchange(true))
+                {
+                    TLLM_LOG_WARNING(
+                        "BounceTransport(%s): order stream is capturing (or not queryable: %s) -> this scatter "
+                        "runs on a private copy stream (warned once)",
+                        mCtx.selfName.c_str(), cudaGetErrorString(capErr));
+                }
+                order = nullptr;
+            }
+        }
+        if (order == nullptr)
+        {
+            lk.unlock();
+        }
+    }
+    if (order == nullptr)
+    {
+        if (orderUnavailable != nullptr)
+        {
+            // The caller covers this scatter with the copy engines instead of a kernel on ctx->stream.
+            *orderUnavailable = true;
+            return cudaErrorNotReady;
+        }
+        return launchPrepared(ctx, n, mCtx.cfg.useZeroCopyArguments, ctx->stream);
+    }
+    launchStream = order;
+    cudaError_t err = launchPrepared(ctx, n, mCtx.cfg.useZeroCopyArguments, order);
+    if (err == cudaSuccess)
+    {
+        // Completion is tracked with this context's own event, never by synchronizing the order
+        // stream: that would also wait for work enqueued there after the scatter.
+        err = cudaEventRecord(ctx->event, order);
+        eventRecorded = err == cudaSuccess;
+    }
+    lk.unlock();
+    if (err != cudaSuccess)
+    {
+        // Part of the plan (the H2D of the plan arrays, or the kernel) may already be queued and still
+        // reads the region / pinned plan buffers: drain before the caller releases them.
+        (void) cudaGetLastError();
+        (void) cudaStreamSynchronize(order);
+        (void) cudaGetLastError();
+        return err;
+    }
+    mOrderedScatters.fetch_add(1, std::memory_order_relaxed);
+    return cudaSuccess;
+}
+
+cudaError_t BounceReceiver::waitScatter(ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded)
+{
+    return eventRecorded ? cudaEventSynchronize(ctx->event) : cudaStreamSynchronize(launchStream);
+}
+
+void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream,
+    bool eventRecorded, bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what)
 {
     TLLM_LOG_WARNING(
         "BounceTransport(%s): scatter worker exception rid=%llu chunk=%u: %s (acked=%d nackSent=%d "
@@ -585,7 +883,7 @@ void BounceReceiver::recoverScatterJob(
     {
         // A scatter kernel may still be reading the region: drain the stream before the ScatterDone
         // below lets the scheduler re-grant it. Best effort — the error (if any) is already logged.
-        (void) cudaStreamSynchronize(ctx->stream);
+        destinationDrained = waitScatter(ctx, launchStream, eventRecorded) == cudaSuccess;
         (void) cudaGetLastError();
         mCtx.exec->release(ctx);
     }
@@ -596,7 +894,7 @@ void BounceReceiver::recoverScatterJob(
     {
         try
         {
-            mCtx.channel->sendTo(job.peer, encodeNack(job.rid, job.chunkIdx, job.offset));
+            mCtx.sendReply(job.peer, encodeNack(job.rid, job.requestToken, job.chunkIdx, job.offset));
         }
         catch (std::exception const& sendErr)
         {
@@ -607,7 +905,7 @@ void BounceReceiver::recoverScatterJob(
     if (!donePushed) // donePushed is set only after a successful push, so this never duplicates it
     {
         std::lock_guard<std::mutex> lk(mDoneMu);
-        mDone.push_back(ScatterDone{job.key, job.offset});
+        mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained});
     }
 }
 
@@ -637,9 +935,16 @@ void BounceReceiver::scatterWorkerLoop()
         // Declared outside the try so the handler can return a still-held context and knows which
         // completion steps already happened (no duplicate NACK after an ACK, no duplicate ScatterDone).
         ExecCtx* ctx = nullptr;
+        cudaStream_t launchStream = nullptr; // stream the scatter was enqueued on; ctx->stream once acquired
+        bool eventRecorded = false;          // ctx->event marks the scatter's completion on the order stream
         bool acked = false;      // set BEFORE the ACK send: an attempted ACK must never be followed by a NACK
         bool nackSent = false;   // set BEFORE the NACK send: never NACK twice
         bool donePushed = false; // set AFTER the push: the handler pushes iff the push did not happen
+        bool destinationDrained = true;
+        // Taken once the job has an exec context and held until this iteration ends: after the stream
+        // completed and the reply is queued, on the exception path too (recoverScatterJob synchronizes
+        // the stream first). See NixlTransferAgent::lockRegisteredVram.
+        std::optional<RegisteredVram::ReadGuard> vram;
         // A throw out of a worker thread would std::terminate the process; on any exception the
         // handler below releases the context, NACKs the chunk and still queues the ScatterDone so
         // the region is never leaked.
@@ -665,18 +970,18 @@ void BounceReceiver::scatterWorkerLoop()
             {
                 break; // shutting down
             }
+            // Private stream until a launch moves the scatter to the order stream.
+            launchStream = ctx->stream;
             auto const n = static_cast<std::uint32_t>(job.entries.size());
+            vram.emplace(mCtx.agent.lockRegisteredVram());
             // Validate every scatter SOURCE stays inside THIS flow's granted region before launching.
             // bounceOffset/size come from the peer's DATA message; a buggy/hostile peer (or a reordered
             // GRANT) could point them past the region and, if we only bounded against the whole arena,
             // read from an ADJACENT flow's region and copy its bytes into our KV — silent cross-flow
             // corruption. The region is one buddy block [regionBase, regionBase+regionBytes) owned solely
-            // by this flow, so bounding to it prevents any cross-flow read. dstAddr is NOT bounded here
-            // by decision: it is the receiver's own KV address round-tripped through the control plane;
-            // the standard NIXL path would reject an out-of-region address via covers() (createXferReq
-            // -> populate), so bounce drops that check (accepted cost/benefit; the Python bounce does
-            // not validate it either). Only the SOURCE side is bounded to prevent cross-flow reads.
-            // Any bad entry -> skip launch, NACK, no ACK.
+            // by this flow, so bounding to it prevents any cross-flow read. Every DESTINATION must lie in
+            // VRAM this agent registered through registerMemory, the memory a standard NIXL peer can
+            // already write. Any bad entry -> skip launch, NACK, no ACK.
             // regionBytes==0 means the region wasn't allocated (stale) -> reject the whole job.
             std::uint64_t const arenaLo = mCtx.arena->baseAddr();
             auto const regionBase = arenaLo + job.offset;
@@ -687,6 +992,8 @@ void BounceReceiver::scatterWorkerLoop()
             // instead (the sender fails immediately with kPeerNack) and the done queue still releases
             // the region.
             cudaError_t launchErr = cudaErrorInvalidValue;
+            bool dstInBounds = false; // checked only for a job that passed the source and piece checks
+            bool admitted = false;    // the source, piece-cap and destination checks all passed
             {
                 // Prep leg: bounds-check + plan-array build + kernel launch (host-side cost).
                 BounceNvtxScope prepScope(kNvtxScatterPrep, "scatterPrep rid=%llu chunk=%u n=%u",
@@ -724,9 +1031,65 @@ void BounceReceiver::scatterWorkerLoop()
                         static_cast<unsigned long long>(job.rid), job.chunkIdx);
                     srcInBounds = false;
                 }
+                // covers() may check each piece, so it runs only within the piece cap above.
+                if (srcInBounds)
+                {
+                    auto const deviceId = static_cast<std::uint32_t>(mCtx.deviceId);
+                    dstInBounds = std::all_of(job.entries.begin(), job.entries.end(),
+                        [&](BounceScatterRun const& run) { return vram->covers(run, deviceId); });
+                }
+                if (srcInBounds && !dstInBounds)
+                {
+                    TLLM_LOG_WARNING(
+                        "BounceTransport(%s): peer %s rid=%llu chunk=%u: scatter destination outside the VRAM "
+                        "registered with this agent -> NACK",
+                        mCtx.selfName.c_str(), job.peer.c_str(), static_cast<unsigned long long>(job.rid),
+                        job.chunkIdx);
+                }
+                admitted = srcInBounds && dstInBounds;
+                bool copyEngineDone = false;
+                // A registered order stream keeps the kernel scatter between forwards (no SM sharing, and it
+                // is faster than the copy engines on small pieces); the copy engines cover every receiver
+                // without one, so no scatter ever needs an SM a persistent forward grid is holding.
+                bool orderRegistered = false;
+                if (mCtx.cfg.scatterOnOrderStream)
+                {
+                    std::lock_guard<std::mutex> olk(mOrderMu);
+                    orderRegistered = mOrderStream != nullptr;
+                }
+                // Scatter the job with the copy engines on ctx->stream; false (nothing left reading the
+                // region) when they fail, and the kernel path re-issues the chunk.
+                auto const tryCopyEngine = [&]() -> bool
+                {
+                    cudaError_t const ceErr = launchCopyEngineScatter(job.entries, regionBase, ctx->stream);
+                    if (ceErr == cudaSuccess)
+                    {
+                        launchErr = cudaSuccess;
+                        launchStream = ctx->stream;
+                        eventRecorded = false;
+                        mCopyEngineScatters.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                    // Nothing may still read the region when the kernel path re-issues the chunk.
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize(ctx->stream);
+                    (void) cudaGetLastError();
+                    if (!mWarnedCopyEngineFallback.exchange(true))
+                    {
+                        TLLM_LOG_WARNING(
+                            "BounceTransport(%s): copy-engine scatter failed (%s) -> kernel scatter (warned once)",
+                            mCtx.selfName.c_str(), cudaGetErrorString(ceErr));
+                    }
+                    return false;
+                };
+                if (admitted && mCtx.cfg.scatterCopyEngine && !orderRegistered)
+                {
+                    copyEngineDone = tryCopyEngine();
+                }
+                // After a copy-engine scatter (tryCopyEngine() set launchErr/launchStream) the kernel plan is skipped.
                 std::size_t nTotal = 0;
                 std::uint64_t seen = 0;
-                for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
+                for (std::uint32_t i = 0; i < n && admitted && !copyEngineDone; ++i)
                 {
                     auto const& e = job.entries[i];
                     for (std::uint32_t p = 0; p < e.count; ++p)
@@ -736,7 +1099,7 @@ void BounceReceiver::scatterWorkerLoop()
                             e.pieceSize, splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                     }
                 }
-                if (srcInBounds && nTotal > 0 && nTotal <= maxEntries)
+                if (admitted && nTotal > 0 && nTotal <= maxEntries)
                 {
                     auto const bufs = planBufs(ctx, nTotal);
                     std::size_t idx = 0;
@@ -753,34 +1116,47 @@ void BounceReceiver::scatterWorkerLoop()
                                 splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                         }
                     }
-                    launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                    // With the copy engines on, a scatter routed to the order stream that finds it cleared or
+                    // capturing at launch takes the copy engines, not a kernel on ctx->stream that could wait
+                    // for SMs a persistent forward grid holds; the private kernel remains their fallback.
+                    bool orderUnavailable = false;
+                    bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
+                    launchErr = launchScatter(
+                        ctx, nTotal, launchStream, eventRecorded, copyEngineFallback ? &orderUnavailable : nullptr);
+                    if (orderUnavailable && !tryCopyEngine())
+                    {
+                        launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                    }
                 }
-                else if (srcInBounds && nTotal == 0)
+                else if (admitted && nTotal == 0)
                 {
                     launchErr = cudaSuccess; // empty plan: nothing to scatter (0 runs) -> vacuous success
                 }
             }
             cudaError_t syncErr = cudaSuccess;
-            if (launchErr == cudaSuccess)
             {
-                // Sync leg: the actual GPU wait (kernel queueing + run time on the exec stream).
+                // Sync leg: the actual GPU wait (kernel queueing + run time on the exec stream). It runs
+                // after a reported launch failure too: the error may be a stale one from an earlier call
+                // while the kernel did launch, and the guard must outlive any write to the destinations.
                 BounceNvtxScope syncScope(kNvtxScatterSync, "scatterSync rid=%llu chunk=%u",
                     static_cast<unsigned long long>(job.rid), job.chunkIdx);
-                syncErr = cudaStreamSynchronize(ctx->stream);
+                syncErr = waitScatter(ctx, launchStream, eventRecorded);
             }
-            bool const ok = srcInBounds && launchErr == cudaSuccess && syncErr == cudaSuccess;
+            destinationDrained = syncErr == cudaSuccess;
+            bool const ok = admitted && launchErr == cudaSuccess && syncErr == cudaSuccess;
             if (!ok)
             {
                 // Clear any non-sticky error so the next launch does not inherit it; a sticky
                 // (context-level) error cannot be cleared and will surface on the next CUDA call.
                 (void) cudaGetLastError();
-                // srcInBounds=0 covers both a run outside the granted region and a plan overflow (both
-                // warned above with detail).
+                // srcInBounds=0: a run reads outside its granted region, or the runs exceed the piece cap (warned).
+                // dstInBounds is checked only after those: 0 means a destination outside registered VRAM (warned).
                 TLLM_LOG_WARNING(
-                    "BounceTransport(%s): scatter failed (srcInBounds=%d launch=%d sync=%d) rid=%llu chunk=%u "
-                    "-> NACK, no ACK",
-                    mCtx.selfName.c_str(), static_cast<int>(srcInBounds), static_cast<int>(launchErr),
-                    static_cast<int>(syncErr), static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                    "BounceTransport(%s): scatter failed (srcInBounds=%d dstInBounds=%d launch=%d sync=%d) rid=%llu "
+                    "chunk=%u -> NACK, no ACK",
+                    mCtx.selfName.c_str(), static_cast<int>(srcInBounds), static_cast<int>(dstInBounds),
+                    static_cast<int>(launchErr), static_cast<int>(syncErr), static_cast<unsigned long long>(job.rid),
+                    job.chunkIdx);
             }
             mCtx.exec->release(ctx); // kernel done (or failed) -> return the context
             ctx = nullptr;           // released: the exception handler must not release it again
@@ -796,26 +1172,28 @@ void BounceReceiver::scatterWorkerLoop()
                 BounceNvtxScope ackScope(
                     kNvtxAckSend, "ackSend rid=%llu chunk=%u", static_cast<unsigned long long>(job.rid), job.chunkIdx);
                 acked = true;
-                mCtx.channel->sendTo(job.peer, encodeAck(job.rid, job.chunkIdx, job.offset));
+                mCtx.sendReply(job.peer, encodeAck(job.rid, job.requestToken, job.chunkIdx, job.offset));
             }
             else
             {
                 nackSent = true;
-                mCtx.channel->sendTo(job.peer, encodeNack(job.rid, job.chunkIdx, job.offset));
+                mCtx.sendReply(job.peer, encodeNack(job.rid, job.requestToken, job.chunkIdx, job.offset));
             }
             {
                 std::lock_guard<std::mutex> lk(mDoneMu);
-                mDone.push_back(ScatterDone{job.key, job.offset});
+                mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained});
                 donePushed = true;
             }
         }
         catch (std::exception const& e)
         {
-            recoverScatterJob(job, ctx, acked, nackSent, donePushed, e.what());
+            recoverScatterJob(
+                job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained, e.what());
         }
         catch (...)
         {
-            recoverScatterJob(job, ctx, acked, nackSent, donePushed, "non-std exception");
+            recoverScatterJob(job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained,
+                "non-std exception");
         }
     }
 }
@@ -851,7 +1229,7 @@ std::shared_future<BounceResult> BounceSender::submit(
         // silently absorbed as a slow success. Whether to retry is the caller's decision.
         TLLM_LOG_WARNING(
             "BounceTransport(%s): plan build for peer %s rejected: %s", mCtx.selfName.c_str(), peer.c_str(), e.what());
-        promise->set_value({TransferState::kFAILURE, BounceFailReason::kPlanRejected});
+        promise->set_value({TransferState::kFAILURE, BounceFailReason::kPlanRejected, true});
         return fut;
     }
     auto const numChunks = static_cast<std::uint32_t>(plan.numChunks());
@@ -869,12 +1247,18 @@ std::shared_future<BounceResult> BounceSender::submit(
         chunkBytes[i] = static_cast<std::uint32_t>(plan.chunks()[i].packedBytes);
     }
 
+    // An unregistered peer reads as the zero token, so the WANT below is refused unless `peer` is
+    // registered with exactly the token read here.
+    ReceiveToken const receiveToken = mCtx.registeredReceiveToken(peer).value_or(ReceiveToken{});
+    RequestToken const requestToken = RequestToken::random();
     std::uint64_t const rid = mNextRid.fetch_add(1, std::memory_order_relaxed);
     std::uint64_t const planBytes = plan.totalBytes();
     {
         std::lock_guard<std::mutex> lk(mReqMu);
         Request req;
         req.peer = peer;
+        req.receiveToken = receiveToken;
+        req.requestToken = requestToken;
         req.numChunks = numChunks;
         req.plan = std::move(plan);
         req.promise = promise;
@@ -884,11 +1268,20 @@ std::shared_future<BounceResult> BounceSender::submit(
         // Ends at the FIRST GRANT (onGrant) — the credit-wait leg of the request.
         req.nvtxGrantWait
             = bounceRangeStart(kNvtxGrantWait, "grantWait rid=%llu", static_cast<unsigned long long>(rid));
-        mRequests.emplace(rid, std::move(req));
+        auto const it = mRequests.emplace(rid, std::move(req)).first;
+        // Ask the receiver to grant a region for each chunk of this request flow. The WANT carries our
+        // own control endpoint so the receiver can add a reply route to us (addReplyRoute) and send
+        // GRANT/ACK back (self-bootstrap).
+        // Sent under mReqMu, so the IO thread sees the request only once its WANT went out, and a
+        // refused WANT fails a request with nothing posted.
+        if (!mCtx.sendToRegisteredPeer(
+                peer, receiveToken, encodeWant(rid, receiveToken, requestToken, chunkBytes, mCtx.localEndpoint())))
+        {
+            // `peer` is not registered, or was forgotten or re-registered since its token was read above.
+            failRequest(rid, it->second, BounceFailReason::kPeerDropped);
+            return fut;
+        }
     }
-    // Ask the receiver to grant a region for each chunk of this request flow. The WANT carries our
-    // own control endpoint so the receiver can addPeer us and send GRANT/ACK back (self-bootstrap).
-    mCtx.channel->sendTo(peer, encodeWant(rid, chunkBytes, mCtx.channel->localEndpoint()));
     if (mCtx.cfg.enableEagerGather)
     {
         // Overlap the WANT->GRANT control round-trip with the gather: launch this request's first
@@ -923,12 +1316,10 @@ void BounceSender::onGrant(std::string const& peer, BounceMsgHeader const& h, st
         return; // late grant for a finished/cancelled request
     }
     Request& req = it->second;
-    // A credit contains a peer-owned address. Never let an unrelated peer redirect this request's
-    // RDMA write, even if it guesses the request id.
-    if (peer != req.peer)
+    // A credit contains a peer-owned address. Never let anyone but the request's receiver redirect
+    // this request's RDMA write, even if it guesses the request id.
+    if (!acceptsReply(req.peer, req.requestToken, peer, h))
     {
-        TLLM_LOG_WARNING("BounceTransport(%s): dropping wrong-peer GRANT peer=%s expected=%s rid=%llu",
-            mCtx.selfName.c_str(), peer.c_str(), req.peer.c_str(), static_cast<unsigned long long>(h.requestId));
         return;
     }
     bounceRangeEnd(req.nvtxGrantWait);     // first GRANT ends the credit-wait span (no-op on later GRANTs)
@@ -1125,7 +1516,7 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
                 splitBudget(idx, nDesc - 1 - i, maxEntries));
         }
         // gather into the region (cfg.useZeroCopyArguments selects the H2D-vs-zero-copy plan-argument path)
-        cudaError_t const gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+        cudaError_t const gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments, ctx->stream);
         // Record an event for gather completion and DEFER the write. The gather must finish before
         // NIXL reads the region, but on a shared GPU the gather can be delayed behind model kernels
         // — blocking the IO thread on cudaStreamSynchronize here would stall the whole reactor
@@ -1219,7 +1610,7 @@ bool BounceSender::drainGatherReady()
     {
         for (auto& p : req.posted)
         {
-            if (p.state == PostState::Writing || p.state == PostState::Sent)
+            if (p.state == PostState::Writing || p.state == PostState::Sent || p.state == PostState::DataRefused)
             {
                 continue; // gather already done + write issued
             }
@@ -1293,7 +1684,7 @@ bool BounceSender::pollSenderHandles()
 {
     std::lock_guard<std::mutex> lk(mReqMu);
     bool didWork = false;
-    std::vector<std::uint64_t> toFail;
+    std::vector<std::pair<std::uint64_t, BounceFailReason>> toFail;
     for (auto& [rid, req] : mRequests)
     {
         for (auto& p : req.posted)
@@ -1316,12 +1707,14 @@ bool BounceSender::pollSenderHandles()
                 // same bytes, but typically orders of magnitude fewer entries than the per-desc view
                 // — this message sits on the ACK critical path. Sent as-is, no per-send rebuild.
                 auto const nRuns = static_cast<std::uint32_t>(chunk.scatterRuns.size());
+                bool dataSent = false;
                 {
                     BounceNvtxScope dataScope(kNvtxDataSend, "dataSend rid=%llu chunk=%u n=%u bytes=%zu",
                         static_cast<unsigned long long>(rid), p.chunkIdx, nRuns,
                         static_cast<std::size_t>(nRuns) * sizeof(BounceScatterRun));
-                    mCtx.channel->sendTo(
-                        req.peer, encodeData(rid, p.chunkIdx, req.numChunks, p.remoteHandle, chunk.scatterRuns));
+                    dataSent = mCtx.sendToRegisteredPeer(req.peer, req.receiveToken,
+                        encodeData(rid, req.receiveToken, req.requestToken, p.chunkIdx, req.numChunks, p.remoteHandle,
+                            chunk.scatterRuns));
                 }
                 if (!p.xfer->release())
                 {
@@ -1331,6 +1724,12 @@ bool BounceSender::pollSenderHandles()
                         mCtx.selfName.c_str(), static_cast<unsigned long long>(rid), p.chunkIdx);
                 }
                 p.xfer.reset();
+                if (!dataSent)
+                {
+                    p.state = PostState::DataRefused;
+                    toFail.emplace_back(rid, BounceFailReason::kPeerDropped);
+                    break;
+                }
                 p.state = PostState::Sent;
                 p.nvtxAckWait = bounceRangeStart(
                     kNvtxAckWait, "ackWait rid=%llu chunk=%u", static_cast<unsigned long long>(rid), p.chunkIdx);
@@ -1338,17 +1737,17 @@ bool BounceSender::pollSenderHandles()
             }
             else if (st == TransferState::kFAILURE)
             {
-                toFail.push_back(rid);
+                toFail.emplace_back(rid, BounceFailReason::kWriteFailed);
                 break;
             }
         }
     }
-    for (auto rid : toFail)
+    for (auto const& [rid, reason] : toFail)
     {
         auto it = mRequests.find(rid);
         if (it != mRequests.end())
         {
-            failRequest(rid, it->second, BounceFailReason::kWriteFailed);
+            failRequest(rid, it->second, reason);
             didWork = true;
         }
     }
@@ -1363,21 +1762,36 @@ void BounceSender::onNack(std::string const& peer, BounceMsgHeader const& h)
     {
         // Expected late arrival: the request already failed / was cancelled (e.g. a scatter NACK
         // racing the timeout or a second chunk's NACK after the first one failed it).
-        TLLM_LOG_DEBUG("BounceTransport(%s): dropping NACK for unknown rid=%llu peer=%s chunk=%u",
-            mCtx.selfName.c_str(), static_cast<unsigned long long>(h.requestId), peer.c_str(), h.chunkIdx);
+        TLLM_LOG_DEBUG("BounceTransport(%s): dropping NACK for unknown rid=%llu chunk=%u", mCtx.selfName.c_str(),
+            static_cast<unsigned long long>(h.requestId), h.chunkIdx);
         return;
     }
     Request& req = it->second;
-    if (peer != req.peer)
+    if (!acceptsReply(req.peer, req.requestToken, peer, h))
     {
-        TLLM_LOG_WARNING("BounceTransport(%s): dropping wrong-peer NACK peer=%s expected=%s rid=%llu chunk=%u",
-            mCtx.selfName.c_str(), peer.c_str(), req.peer.c_str(), static_cast<unsigned long long>(h.requestId),
-            h.chunkIdx);
         return;
     }
     // Same terminal path as a failed RDMA write (pollSenderHandles): failRequest resolves the future,
     // recycles/defers the staging regions and sends the cancel that reclaims the receiver's regions.
     failRequest(h.requestId, req, BounceFailReason::kPeerNack);
+}
+
+void BounceSender::onDrainAck(std::string const& peer, BounceMsgHeader const& h)
+{
+    std::lock_guard<std::mutex> lk(mReqMu);
+    auto const pending = mAwaitingDrain.find(h.requestId);
+    if (pending == mAwaitingDrain.end() || !acceptsReply(pending->second.peer, pending->second.requestToken, peer, h))
+    {
+        return;
+    }
+    if (h.payloadBytes == 0 && !mPendingCancel.contains(h.requestId))
+    {
+        if (auto drain = pending->second.drain.lock())
+        {
+            drain->completion.set_value(true);
+        }
+        mAwaitingDrain.erase(pending);
+    }
 }
 
 void BounceSender::onAck(std::string const& peer, BounceMsgHeader const& h)
@@ -1394,11 +1808,8 @@ void BounceSender::onAck(std::string const& peer, BounceMsgHeader const& h)
         return;
     }
     Request& req = it->second;
-    if (peer != req.peer)
+    if (!acceptsReply(req.peer, req.requestToken, peer, h))
     {
-        TLLM_LOG_WARNING("BounceTransport(%s): dropping wrong-peer ACK peer=%s expected=%s rid=%llu chunk=%u",
-            mCtx.selfName.c_str(), peer.c_str(), req.peer.c_str(), static_cast<unsigned long long>(h.requestId),
-            h.chunkIdx);
         return;
     }
     bool found = false;
@@ -1460,6 +1871,7 @@ void BounceSender::checkTimeouts()
     std::vector<std::uint64_t> stuck;
     {
         std::lock_guard<std::mutex> lk(mReqMu);
+        std::erase_if(mAwaitingDrain, [](auto const& entry) { return entry.second.drain.expired(); });
         for (auto& [rid, req] : mRequests)
         {
             if (now - req.lastProgress > limit)
@@ -1535,11 +1947,17 @@ bool BounceSender::drainOrphanLocal()
             ++it;
             continue;
         }
-        mCtx.channel->sendTo(it->second, encodeCancel(rid, mCtx.channel->localEndpoint()));
+        sendCancel(rid, it->second);
         it = mPendingCancel.erase(it);
         didWork = true;
     }
     return didWork;
+}
+
+void BounceSender::sendCancel(std::uint64_t rid, PendingCancel const& cancel)
+{
+    mCtx.sendToRegisteredPeer(cancel.peer, cancel.receiveToken,
+        encodeCancel(rid, cancel.receiveToken, cancel.requestToken, mCtx.localEndpoint()));
 }
 
 bool BounceSender::drainOrphanGather()
@@ -1597,6 +2015,26 @@ bool BounceSender::drainOrphanGather()
     return didWork;
 }
 
+bool BounceSender::acceptsReply(
+    std::string const& requestPeer, RequestToken const& requestToken, std::string const& from, BounceMsgHeader const& h)
+{
+    auto const type = static_cast<BounceMsgType>(h.msgType);
+    // The token first: the wrong-peer warning below is not throttled, so only a holder of the token reaches it.
+    if (h.requestToken != requestToken)
+    {
+        mCtx.warnUnauthorized(type, "the request token is not its request's");
+        return false;
+    }
+    if (from != requestPeer)
+    {
+        TLLM_LOG_WARNING("BounceTransport(%s): dropping wrong-peer reply type=%u peer=%s expected=%s rid=%llu chunk=%u",
+            mCtx.selfName.c_str(), static_cast<unsigned>(type), from.c_str(), requestPeer.c_str(),
+            static_cast<unsigned long long>(h.requestId), h.chunkIdx);
+        return false;
+    }
+    return true;
+}
+
 void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason reason)
 {
     // An abandoned flow (GRANT mispair / plan overflow) reaches here through the timeout path;
@@ -1621,8 +2059,16 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     //     its stream can). Park it in mOrphanGather; drainOrphanGather() returns the ctx + region once
     //     cudaStreamQuery(ctx->stream) reports the stream idle.
     //   - Gathered: gather done (event observed), ctx already returned -> recycle now.
-    //   - Sent: write landed (poll==kDone), xfer already released in pollSenderHandles, NIC done
-    //     reading -> recycle now.
+    //   - Sent / DataRefused: write landed (poll==kDone), xfer already released in pollSenderHandles,
+    //     NIC done reading -> recycle now.
+    auto const mayScatter = std::any_of(
+        req.posted.begin(), req.posted.end(), [](auto const& chunk) { return chunk.state == PostState::Sent; });
+    BounceResult result{TransferState::kFAILURE, reason, !mayScatter};
+    if (mayScatter)
+    {
+        result.remoteDrain = std::make_shared<BounceDrain>();
+        mAwaitingDrain.try_emplace(rid, PendingDrain{req.peer, req.requestToken, result.remoteDrain});
+    }
     bool deferredWrite = false;
     for (auto& p : req.posted)
     {
@@ -1650,13 +2096,14 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     // still in flight it is landing on the receiver's region; sending the cancel NOW would let the
     // receiver reclaim+re-grant that region under the write -> corruption. Defer the cancel until the
     // flow's writes drain (drainOrphanLocal sends it). With no in-flight write, send it immediately.
+    PendingCancel const cancel{req.peer, req.receiveToken, req.requestToken};
     if (deferredWrite)
     {
-        mPendingCancel[rid] = req.peer;
+        mPendingCancel[rid] = cancel;
     }
     else
     {
-        mCtx.channel->sendTo(req.peer, encodeCancel(rid, mCtx.channel->localEndpoint()));
+        sendCancel(rid, cancel);
     }
     bounceRangeEnd(req.nvtxGrantWait);
     bounceRangeEnd(req.nvtxCreditStarved);
@@ -1664,7 +2111,7 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     bounceRangeEnd(req.nvtxReq);
     try
     {
-        req.promise->set_value({TransferState::kFAILURE, reason});
+        req.promise->set_value(std::move(result));
     }
     catch (...)
     {
@@ -1824,6 +2271,14 @@ void BounceSender::failAll()
     // sync (they're NIXL, not CUDA-stream), so a cancel could still race a write. The receiver
     // reclaims those regions via its own teardown / peer-loss path.
     mPendingCancel.clear();
+    for (auto& [rid, pending] : mAwaitingDrain)
+    {
+        if (auto drain = pending.drain.lock())
+        {
+            drain->completion.set_value(false);
+        }
+    }
+    mAwaitingDrain.clear();
 }
 
 // ============================================================================
@@ -1905,14 +2360,9 @@ void BounceTransport::shutdown()
     mSender.failAll();
 }
 
-bool BounceTransport::addPeer(std::string const& peer, std::string const& endpoint)
-{
-    return mCtx.channel->addPeer(peer, endpoint);
-}
-
 std::string BounceTransport::localHandshakeBlob() const
 {
-    auto endpoint = mCtx.channel->localEndpoint();
+    auto endpoint = mCtx.localEndpoint();
     if (endpoint.empty())
     {
         TLLM_THROW("BounceTransport(%s): ZMQ control requires a non-empty local endpoint", mCtx.selfName.c_str());
@@ -1923,38 +2373,33 @@ std::string BounceTransport::localHandshakeBlob() const
     handshake.arenaUsableCapacityBytes = mCtx.scheduler.arenaCapacity();
     handshake.maxChunkSizeBytes = mCtx.cfg.maxChunkSizeBytes; // post-ctor-clamp effective value
     handshake.requestTimeoutMs = mCtx.cfg.requestTimeoutMs;
+    handshake.receiveToken = mReceiveToken;
     handshake.endpoint = std::move(endpoint);
     return encodeHandshake(handshake);
 }
 
-bool BounceTransport::registerPeerHandshake(std::string const& peer, std::string const& blob)
+std::optional<BounceHandshake> BounceTransport::compatibleHandshake(
+    std::string const& peer, std::string const& blob) const
 {
-    // Treat registration as replacement, not an additive update. A peer may be reloaded under the
-    // same name with bounce disabled or with changed settings; clear the previously validated route
-    // first so any missing/malformed/incompatible replacement immediately falls back to NIXL.
-    mCtx.channel->removePeer(peer);
-    {
-        std::lock_guard<std::mutex> lk(mPeerMu);
-        mHandshakedPeers.erase(peer);
-    }
     if (blob.empty())
     {
         TLLM_LOG_WARNING(
-            "BounceTransport(%s): peer %s does not advertise bounce (agent_bounce_buffer_enable off, bounce not "
-            "built, or bounce init failed on that side) -> standard NIXL for this peer; this agent's bounce arena "
-            "stays idle for it",
+            "BounceTransport(%s): peer %s does not advertise bounce, so this agent uses standard NIXL for it and "
+            "its bounce arena stays idle for that peer. Possible causes on the peer: kv_cache_bounce_size_mb is 0, "
+            "the build has no bounce support (libzmq), or bounce init failed",
             mCtx.selfName.c_str(), peer.c_str());
-        return false;
+        return std::nullopt;
     }
 
     BounceHandshake handshake;
     if (!decodeHandshake(blob, handshake))
     {
         TLLM_LOG_WARNING(
-            "BounceTransport(%s): peer %s advertised an unparsable bounce handshake -> bounce disabled for "
+            "BounceTransport(%s): peer %s advertised a bounce handshake this build cannot read (another release, or "
+            "corrupt) -> bounce disabled for "
             "this peer (NIXL fallback)",
             mCtx.selfName.c_str(), peer.c_str());
-        return false;
+        return std::nullopt;
     }
     auto const localControlKind = BounceControlKind::kZMQ;
     // STRICT equality. maxChunkSizeBytes is compared on the effective (post-clamp) values both
@@ -1981,66 +2426,65 @@ bool BounceTransport::registerPeerHandshake(std::string const& peer, std::string
             static_cast<unsigned>(localControlKind), static_cast<unsigned long long>(handshake.maxChunkSizeBytes),
             static_cast<std::size_t>(mCtx.cfg.maxChunkSizeBytes), handshake.requestTimeoutMs, mCtx.cfg.requestTimeoutMs,
             static_cast<unsigned long long>(handshake.arenaUsableCapacityBytes), mCtx.scheduler.arenaCapacity());
-        return false;
+        return std::nullopt;
     }
-    // Peer input must never throw out of the metadata-exchange path (loadRemoteAgent): an empty or
-    // un-connectable endpoint (ZmqControlChannel::addPeer throws) just disables bounce for this peer.
     if (handshake.endpoint.empty())
     {
         TLLM_LOG_WARNING(
             "BounceTransport(%s): peer %s advertised an empty bounce endpoint -> bounce disabled for this "
             "peer (NIXL fallback)",
             mCtx.selfName.c_str(), peer.c_str());
+        return std::nullopt;
+    }
+    return handshake;
+}
+
+bool BounceTransport::registerPeerHandshake(std::string const& peer, std::string const& blob)
+{
+    auto const handshake = compatibleHandshake(peer, blob);
+    if (!handshake)
+    {
+        mCtx.unregisterPeer(peer);
         return false;
     }
-    bool peerAdded = false;
     try
     {
-        peerAdded = mCtx.channel->addPeer(peer, handshake.endpoint);
-    }
-    catch (std::exception const& e)
-    {
-        TLLM_LOG_WARNING(
-            "BounceTransport(%s): peer %s bounce endpoint '%s' rejected: %s -> bounce disabled for "
-            "this peer (NIXL fallback)",
-            mCtx.selfName.c_str(), peer.c_str(), handshake.endpoint.c_str(), e.what());
-        return false;
-    }
-    if (!peerAdded)
-    {
+        if (mCtx.registerPeer(peer, handshake->endpoint, handshake->receiveToken))
+        {
+            return true;
+        }
         TLLM_LOG_WARNING(
             "BounceTransport(%s): peer %s bounce endpoint could not be registered -> bounce disabled for "
             "this peer (NIXL fallback)",
             mCtx.selfName.c_str(), peer.c_str());
-        return false;
     }
-    std::lock_guard<std::mutex> lk(mPeerMu);
-    mHandshakedPeers.insert(peer);
-    return true;
+    catch (std::exception const& e)
+    {
+        // Peer input must never throw out of the metadata-exchange path (loadRemoteAgent).
+        TLLM_LOG_WARNING(
+            "BounceTransport(%s): peer %s bounce endpoint '%s' rejected: %s -> bounce disabled for "
+            "this peer (NIXL fallback)",
+            mCtx.selfName.c_str(), peer.c_str(), handshake->endpoint.c_str(), e.what());
+    }
+    return false;
 }
 
 bool BounceTransport::hasPeerHandshake(std::string const& peer) const
 {
-    std::lock_guard<std::mutex> lk(mPeerMu);
-    return mHandshakedPeers.count(peer) > 0;
+    return mCtx.registeredReceiveToken(peer).has_value();
 }
 
 void BounceTransport::forgetPeer(std::string const& peer)
 {
-    // Drop the control-channel DEALER to this peer SYNCHRONOUSLY here (ControlChannel::removePeer is
-    // thread-safe). Doing it on the caller thread — rather than on the IO thread in drainForgets —
-    // gives a deterministic happens-before for any addPeer() the caller issues after forgetPeer()
-    // returns (e.g. re-establishing a peer that came back): the dealer is already gone, so that
-    // addPeer() rebuilds it instead of racing an async removePeer that would otherwise erase the
-    // freshly re-added dealer. A pending send to the now-removed peer is dropped (it is being
-    // invalidated), which degrades any in-flight request to a FAILURE — never corruption.
-    mCtx.channel->removePeer(peer);
-    {
-        // Also drop it from the bounce-capable set so the fast path stops engaging it immediately;
-        // a fresh loadRemoteAgent must re-validate its handshake.
-        std::lock_guard<std::mutex> lk(mPeerMu);
-        mHandshakedPeers.erase(peer);
-    }
+    // Drop the registration and the control-channel DEALER to this peer SYNCHRONOUSLY here. Doing it
+    // on the caller thread — rather than on the IO thread in drainForgets — gives a deterministic
+    // happens-before for any registration the caller issues after forgetPeer() returns (e.g.
+    // re-establishing a peer that came back): the dealer is already gone, so that registration
+    // rebuilds it instead of racing an async removal that would otherwise erase the fresh dealer.
+    // From here on nothing carrying the peer's receive token is sent (even over a route a later WANT
+    // bootstraps) until a fresh loadRemoteAgent re-validates its handshake; the in-flight requests
+    // degrade to a FAILURE — never corruption.
+    mCtx.unregisterPeer(peer);
     // The scheduler / request-table reclaim still runs on the IO thread (drainForgets) so that state
     // stays owned by a single thread. Safe to call from invalidateRemoteAgent.
     std::lock_guard<std::mutex> lk(mForgetMu);
@@ -2106,7 +2550,7 @@ void BounceTransport::tick(std::string& peer, std::string& blob)
     bool const busy = mSender.busy() || mReceiver.busy();
     int const timeoutMs = busy ? 0 : 1;
     bool work = false;
-    if (mCtx.channel->recv(peer, blob, timeoutMs))
+    if (mCtx.receive(peer, blob, timeoutMs))
     {
         dispatch(peer, blob);
         work = true;
@@ -2149,13 +2593,21 @@ void BounceTransport::dispatch(std::string const& peer, std::string const& blob)
     {
         return;
     }
-    switch (static_cast<BounceMsgType>(h.msgType))
+    auto const type = static_cast<BounceMsgType>(h.msgType);
+    bool const toReceiver = type == BounceMsgType::kWANT || type == BounceMsgType::kDATA;
+    if (toReceiver && h.receiveToken != mReceiveToken)
     {
-    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break; // [R]
-    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break; // [S]
-    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob); break; // [R]
-    case BounceMsgType::kACK: mSender.onAck(peer, h); break;           // [S]
-    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;         // [S]
+        mCtx.warnUnauthorized(type, "the receive token is not this agent's");
+        return;
+    }
+    switch (type)
+    {
+    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break;  // [R]
+    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break;  // [S]
+    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob); break;  // [R]
+    case BounceMsgType::kACK: mSender.onAck(peer, h); break;            // [S]
+    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;          // [S]
+    case BounceMsgType::kDRAIN_ACK: mSender.onDrainAck(peer, h); break; // [S]
     default: break;
     }
 }

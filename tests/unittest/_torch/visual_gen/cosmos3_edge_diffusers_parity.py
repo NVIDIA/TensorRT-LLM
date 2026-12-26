@@ -72,7 +72,6 @@ def main():
     )
     print(f"captured {len(records)} transformer calls")
 
-    del pipe.transformer
     del pipe
     torch.cuda.empty_cache()
 

@@ -30,6 +30,57 @@ The optimization introduces one extra decoding step but significantly improves t
 
 Enabled by default. To disable, set `disable_overlap_scheduler=True` in the configuration.
 
+### Client I/O During GPU Waits
+
+Set `enable_client_io_during_gpu_wait: true` to publish responses and parse new
+requests while the executor waits on the GPU. Either operation can take one
+extra iteration. This prototype requires the overlap scheduler and a pipeline
+parallel size of 1. It defaults to off.
+
+The executor publishes early first tokens before sampling and flushes pending
+responses before a control action. A positive
+`executor_runtime_config.rank0_io_gate_ms` replaces the intake wait but keeps
+response staging active.
+
+### Executor runtime options
+
+Each option defaults to off. Omit `executor_runtime_config` to keep the
+default behavior. The following example uses the MPI worker, attention data
+parallelism (DP) and worker-side IPC postprocessing. Use the default
+`TLLM_ENGINE_PROTO_MODE=off` for this example.
+
+```yaml
+tensor_parallel_size: 4
+enable_attention_dp: true
+num_postprocess_workers: 4
+stream_interval: 20
+executor_runtime_config:
+  stagger_stream_interval: true
+  stage_responses: true
+  rank0_io_gate_ms: 12
+  packed_postproc: true
+```
+
+- `stagger_stream_interval` offsets periodic streaming updates by request ID
+  when `stream_interval` exceeds 1. It changes chunk boundaries and preserves
+  the first-content and final emission rules.
+- `stage_responses` publishes ordinary responses at the next GPU wait. This
+  can add one iteration. It leaves request parsing unchanged. Early first
+  tokens bypass staging. This option requires overlap and pipeline parallel
+  size 1.
+- `rank0_io_gate_ms` lets the rank-zero MPI worker defer authenticated intake
+  and response delivery during forward and sampling launches. Set a limit
+  from 1 to 30 milliseconds per window. Zero disables the gate. This option
+  requires overlap and pipeline parallel size 1. The gate can delay delivery
+  even after the executor publishes a first token.
+- `packed_postproc` lets attention DP peers send eligible stream updates in
+  batches to IPC postprocessing workers. It requires worker-side postprocessing
+  with `num_postprocess_workers` above zero. The `auto` and `strict` protocol
+  modes move postprocessing to the frontend and bypass this path.
+
+The MPI intake gate and packed delivery do not apply to Ray, RPC or
+single-process workers. Check time to first token and inter-token latency
+before enabling these options for production traffic.
 
 ## References
 

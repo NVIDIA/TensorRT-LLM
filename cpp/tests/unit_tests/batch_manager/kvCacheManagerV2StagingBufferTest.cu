@@ -226,7 +226,7 @@ TEST(KvCacheManagerV2StagingBufferTest, EphemeralHostIndicesUploadIntoDeviceRing
         auto device = deviceManager.acquire(sizeof(PageIndexPair), std::min(remainingBytes, kChunkBytes),
             sizeof(PageIndexPair), alignof(PageIndexPair), reinterpret_cast<CUstream>(stream));
         size_t const chunkPairs = std::min(input.size() - offset, device.size() / sizeof(PageIndexPair));
-        detail::copyPageIndicesToDevice(static_cast<CUdeviceptr>(device.address()), input.data() + offset, chunkPairs,
+        copyToDeviceSyncSource(static_cast<CUdeviceptr>(device.address()), input.data() + offset, chunkPairs,
             reinterpret_cast<CUstream>(stream));
 
         // The helper captures the pageable host source before returning.
@@ -459,6 +459,51 @@ TEST(KvCacheManagerV2StagingBufferTest, DestructionWaitsForRetiredEvents)
     ASSERT_EQ(destroyManager.wait_for(30s), std::future_status::ready);
     destroyManager.get();
     EXPECT_TRUE(weakManager.expired());
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(KvCacheManagerV2StagingBufferTest, TryAcquireAndExplicitCompletionEvent)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    using namespace std::chrono_literals;
+
+    constexpr size_t kHalf = 2048;
+    constexpr size_t kTotal = 2 * kHalf;
+    StagingBufferManager manager(kTotal, StagingBufferMemory::kPinnedHost);
+
+    auto first = manager.tryAcquire(kHalf, kHalf, 1, 1, std::nullopt);
+    ASSERT_NE(first, nullptr);
+    auto second = manager.tryAcquire(kHalf, kHalf, 1, 1, std::nullopt);
+    ASSERT_NE(second, nullptr);
+    // Ring is full: tryAcquire returns nullptr immediately instead of throwing.
+    EXPECT_EQ(manager.tryAcquire(1, kHalf, 1, 1, std::nullopt), nullptr);
+
+    // Explicit completion event: even when the buffer is retired later from a host thread, reuse waits for the
+    // event recorded on the GPU stream rather than completing synchronously.
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    HostGate gate;
+    ASSERT_EQ(cudaLaunchHostFunc(stream, HostGate::wait, &gate), cudaSuccess);
+    CachedCudaEvent completionEvent(reinterpret_cast<CudaStream>(stream));
+    first->setCompletionEvent(std::move(completionEvent));
+    first.reset();
+
+    auto reuse = std::async(std::launch::async,
+        [&manager, kHalf]
+        {
+            if (cudaSetDevice(0) != cudaSuccess)
+            {
+                return size_t{0};
+            }
+            auto buf = manager.tryAcquire(kHalf, kHalf, 1, 1, std::nullopt);
+            return buf ? buf->size() : size_t{0};
+        });
+    EXPECT_EQ(reuse.wait_for(100ms), std::future_status::timeout);
+    gate.release();
+    ASSERT_EQ(reuse.wait_for(30s), std::future_status::ready);
+    EXPECT_EQ(reuse.get(), kHalf);
+
+    second.reset();
     ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 

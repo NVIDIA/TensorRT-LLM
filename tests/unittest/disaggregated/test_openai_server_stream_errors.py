@@ -30,8 +30,8 @@ from fastapi.responses import StreamingResponse
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.utils import ErrorResponse
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.serve.openai_protocol import CompletionRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -103,6 +103,7 @@ async def test_a_failed_request_ends_the_completion_stream_with_an_error_event()
     assert isinstance(response, StreamingResponse), getattr(response, "body", response)
     chunks = [chunk async for chunk in response.body_iterator]
     await asyncio.sleep(0)  # let the disconnect watcher task finish
+    assert isinstance(chunks[0], str)
     assert chunks[0].startswith("data: ")
     error = json.loads(chunks[0][len("data: ") :])["error"]
     assert error["message"] == _KV_ERROR

@@ -1,0 +1,72 @@
+diff --git a/src/ucs/sys/netlink.c b/src/ucs/sys/netlink.c
+--- a/src/ucs/sys/netlink.c
++++ b/src/ucs/sys/netlink.c
+@@ -78,22 +78,37 @@ err:
+ 
+ static ucs_status_t
+ ucs_netlink_parse_msg(const void *msg, size_t msg_len,
+-                      ucs_netlink_parse_cb_t parse_cb, void *arg)
++                      ucs_netlink_parse_cb_t parse_cb, void *arg,
++                      int *msg_done_p)
+ {
+-    ucs_status_t status        = UCS_INPROGRESS;
+-    const struct nlmsghdr *nlh = (const struct nlmsghdr *)msg;
++    const struct nlmsghdr *nlh;
++    ucs_status_t status;
++    int err;
++
++    *msg_done_p = 0;
++
++    for (nlh = (const struct nlmsghdr *)msg; NLMSG_OK(nlh, msg_len);
++         nlh = NLMSG_NEXT(nlh, msg_len)) {
++        if (ucs_netlink_is_msg_done(nlh) || (nlh->nlmsg_type == NLMSG_ERROR)) {
++            err = (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(int))) ?
++                          *(const int *)NLMSG_DATA(nlh) :
++                          0;
++            if (ucs_netlink_is_msg_done(nlh)) {
++                *msg_done_p = 1;
++                if (err >= 0) {
++                    break;
++                }
++            }
+ 
+-    while ((status == UCS_INPROGRESS) && NLMSG_OK(nlh, msg_len) &&
+-           !ucs_netlink_is_msg_done(nlh)) {
+-        if (nlh->nlmsg_type == NLMSG_ERROR) {
+-            struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
+             ucs_error("received error response from netlink err=%d: %s\n",
+-                      err->error, strerror(-err->error));
++                      err, strerror(-err));
+             return UCS_ERR_IO_ERROR;
+         }
+ 
+         status = parse_cb(nlh, arg);
+-        nlh    = NLMSG_NEXT(nlh, msg_len);
++        if (status != UCS_INPROGRESS) {
++            return status;
++        }
+     }
+ 
+     return UCS_OK;
+@@ -152,6 +167,7 @@ ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
+         if (recv_msg == NULL) {
+             ucs_error("failed to allocate a buffer for netlink receive message"
+                       " of size %zu", recv_msg_len);
++            status = UCS_ERR_NO_MEMORY;
+             goto out;
+         }
+ 
+@@ -163,10 +179,10 @@ ucs_netlink_send_request(int protocol, unsigned short nlmsg_type,
+             goto out;
+         }
+ 
+-        status   = ucs_netlink_parse_msg(recv_msg, recv_msg_len, parse_cb, arg);
+-        msg_done = ucs_netlink_is_msg_done((const struct nlmsghdr *)recv_msg);
++        status = ucs_netlink_parse_msg(recv_msg, recv_msg_len, parse_cb, arg,
++                                       &msg_done);
+         ucs_free(recv_msg);
+-    } while ((nlmsg_flags & NLM_F_DUMP) && !msg_done);
++    } while ((nlmsg_flags & NLM_F_DUMP) && (status == UCS_OK) && !msg_done);
+ 
+ out:
+     ucs_close_fd(&netlink_fd);

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,9 +15,17 @@
  */
 
 #include "tensorrt_llm/runtime/workerPool.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <gtest/gtest.h>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <random>
+#include <thread>
 
 namespace tensorrt_llm::runtime
 {
@@ -68,6 +76,134 @@ TEST(WorkerPool, voidReturn)
     EXPECT_EQ(returnVal1, 10001);
     EXPECT_EQ(returnVal2, 10002);
     EXPECT_EQ(returnVal3, 10003);
+}
+
+namespace
+{
+constexpr auto kWaitTimeout = std::chrono::seconds(5);
+
+struct MockGilState
+{
+    std::timed_mutex mutex;
+    std::atomic<std::thread::id> owner{};
+    std::atomic<int> releaseCount{0};
+    std::atomic<int> restoreCount{0};
+};
+
+MockGilState* sMockGilState = nullptr;
+
+void* mockReleaseGil() noexcept
+{
+    auto* state = sMockGilState;
+    if (state == nullptr || state->owner.load(std::memory_order_acquire) != std::this_thread::get_id())
+    {
+        return nullptr;
+    }
+    state->releaseCount.fetch_add(1, std::memory_order_relaxed);
+    state->owner.store(std::thread::id{}, std::memory_order_release);
+    state->mutex.unlock();
+    return state;
+}
+
+void mockRestoreGil(void* token) noexcept
+{
+    auto* state = static_cast<MockGilState*>(token);
+    state->mutex.lock();
+    state->owner.store(std::this_thread::get_id(), std::memory_order_release);
+    state->restoreCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+constexpr common::GilHooks kMockGilHooks{&mockReleaseGil, &mockRestoreGil};
+
+class ScopedMockGilHooks
+{
+public:
+    explicit ScopedMockGilHooks(MockGilState& state)
+        : mPreviousHooks(common::gilHooks())
+    {
+        sMockGilState = &state;
+        common::setGilHooks(&kMockGilHooks);
+    }
+
+    ~ScopedMockGilHooks()
+    {
+        common::setGilHooks(mPreviousHooks);
+        sMockGilState = nullptr;
+    }
+
+    ScopedMockGilHooks(ScopedMockGilHooks const&) = delete;
+    ScopedMockGilHooks& operator=(ScopedMockGilHooks const&) = delete;
+
+private:
+    common::GilHooks const* mPreviousHooks;
+};
+
+class ScopedMockGilLock
+{
+public:
+    explicit ScopedMockGilLock(MockGilState& state)
+        : mState(state)
+    {
+        mState.mutex.lock();
+        mState.owner.store(std::this_thread::get_id(), std::memory_order_release);
+    }
+
+    ~ScopedMockGilLock()
+    {
+        mState.owner.store(std::thread::id{}, std::memory_order_release);
+        mState.mutex.unlock();
+    }
+
+    ScopedMockGilLock(ScopedMockGilLock const&) = delete;
+    ScopedMockGilLock& operator=(ScopedMockGilLock const&) = delete;
+
+private:
+    MockGilState& mState;
+};
+} // namespace
+
+TEST(WorkerPool, destructorReleasesGilBeforeJoiningWorkers)
+{
+    MockGilState gilState;
+    ScopedMockGilHooks const hooksGuard(gilState);
+
+    std::atomic<bool> workerAcquiredGil{false};
+    std::promise<void> taskStarted;
+    auto taskStartedFuture = taskStarted.get_future();
+
+    {
+        ScopedMockGilLock const gilLock(gilState);
+        std::optional<WorkerPool> pool(std::in_place, 1);
+
+        pool->enqueue(
+            [&gilState, &workerAcquiredGil, &taskStarted]()
+            {
+                taskStarted.set_value();
+                // Simulate a worker destroying a Python-backed object that requires the GIL.
+                std::unique_lock<std::timed_mutex> workerGilLock(gilState.mutex, kWaitTimeout);
+                if (!workerGilLock.owns_lock())
+                {
+                    return;
+                }
+                gilState.owner.store(std::this_thread::get_id(), std::memory_order_release);
+                workerAcquiredGil.store(true, std::memory_order_release);
+                gilState.owner.store(std::thread::id{}, std::memory_order_release);
+            });
+
+        ASSERT_EQ(taskStartedFuture.wait_for(kWaitTimeout), std::future_status::ready);
+        pool.reset();
+
+        EXPECT_TRUE(workerAcquiredGil.load(std::memory_order_acquire));
+        EXPECT_EQ(gilState.owner.load(std::memory_order_acquire), std::this_thread::get_id());
+        EXPECT_EQ(gilState.releaseCount.load(std::memory_order_relaxed), 1);
+        EXPECT_EQ(gilState.restoreCount.load(std::memory_order_relaxed), 1);
+    }
+
+    {
+        WorkerPool poolWithoutGil(1);
+    }
+    EXPECT_EQ(gilState.releaseCount.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(gilState.restoreCount.load(std::memory_order_relaxed), 1);
 }
 
 class WorkerPoolTest : public ::testing::TestWithParam<std::tuple<int, int>>

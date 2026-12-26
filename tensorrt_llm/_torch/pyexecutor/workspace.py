@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Iterator
 
 import torch
 
+from tensorrt_llm._torch.memory_buffer_utils import release_guard
 from tensorrt_llm.logger import logger
 
 from ..modules.multi_stream_utils import do_multi_stream
@@ -107,9 +108,13 @@ class EagerWorkspaceReclaimer:
                 )
                 if target is not None:
                     device = metadata.workspace.device
-                    # resize_(smaller) retains storage. Release first, then
-                    # allocate; pure scratch has no payload to preserve.
-                    metadata.workspace = None
+                    # Hold release_guard() only while dropping the old storage
+                    # so a concurrent memory-monitor walk cannot pin it across
+                    # the replacement allocation below.
+                    with release_guard():
+                        # resize_(smaller) retains storage. Release first, then
+                        # allocate; pure scratch has no payload to preserve.
+                        metadata.workspace = None
                     metadata.workspace = torch.empty(target, dtype=torch.int8, device=device)
                     logger.debug(
                         f"Shrank eager attention workspace from {capacity} to {target} bytes"

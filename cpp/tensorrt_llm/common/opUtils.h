@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -74,35 +74,6 @@ inline cudaDataType_t trtToCublasDtype(tensorrt_llm::DataType type)
     default: TLLM_THROW("Not supported data type for cuBLAS");
     }
 }
-
-// Like std::unique_ptr, but does not prevent generation of default copy constructor when used as class members.
-// The copy constructor produces nullptr. So the plugin default copy constructor will not really copy this, and
-// your clone() implementation is responsible for initializing such data members.
-// With this we can simplify clone() implementation when there are many data members including at least one unique_ptr.
-template <typename T, typename Del = std::default_delete<T>>
-class UniqPtrWNullCopy : public std::unique_ptr<T, Del>
-{
-public:
-    using std::unique_ptr<T, Del>::unique_ptr;
-
-    // for compatibility with std::make_unique
-    explicit UniqPtrWNullCopy(std::unique_ptr<T, Del>&& src)
-        : std::unique_ptr<T, Del>::unique_ptr{std::move(src)}
-    {
-    }
-
-    // copy constructor produces nullptr
-    UniqPtrWNullCopy(UniqPtrWNullCopy const&)
-        : std::unique_ptr<T, Del>::unique_ptr{}
-    {
-    }
-
-    // copy assignment copies nothing
-    UniqPtrWNullCopy& operator=(UniqPtrWNullCopy const&)
-    {
-        return *this;
-    }
-};
 
 namespace
 {
@@ -182,6 +153,9 @@ void const* getCommSessionHandle();
 std::unordered_map<tensorrt_llm::DataType, ncclDataType_t>* getDtypeMap();
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group);
+//! Creation is collective over group. Zero shares the default communicator;
+//! each other CTA hint has its own cached communicator.
+std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas);
 
 #endif // ENABLE_MULTI_DEVICE
 

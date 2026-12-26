@@ -1,19 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import base64
 import itertools
 import logging
 import os
+import socket
 import threading
+import time
 from typing import Any, Callable, Dict, Optional, Tuple
+from uuid import UUID
 
 import torch
-from torch.multiprocessing import get_sharing_strategy, set_sharing_strategy
-from torch.multiprocessing.reductions import (rebuild_cuda_tensor,
-                                              rebuild_storage_filename,
-                                              rebuild_tensor,
-                                              rebuild_typed_storage,
-                                              reduce_storage, reduce_tensor)
+from torch.multiprocessing import reductions
 
 logger = logging.getLogger(__name__)
+
+
+def _check_handle_host(tensor_info: Dict[str, Any]) -> None:
+    if "host_id" in tensor_info and tensor_info[
+            "host_id"] != socket.gethostname():
+        raise ValueError("External tensor handle belongs to another host")
+
+
+def _cuda_device_uuid(value: object) -> UUID:
+    return UUID(str(value).removeprefix("GPU-").removeprefix("MIG-"))
+
+
+def _cuda_import_device(tensor_info: Dict[str, Any]) -> int:
+    device = tensor_info["storage_device"]
+    device_uuid = tensor_info.get("device_uuid")
+    if device_uuid is None:
+        return device
+    expected = _cuda_device_uuid(device_uuid)
+    for index in range(torch.cuda.device_count()):
+        if _cuda_device_uuid(
+                torch.cuda.get_device_properties(index).uuid) == expected:
+            return index
+    raise ValueError(
+        "External tensor CUDA device UUID is not visible to this process")
 
 
 class _LocalTensorStore:
@@ -45,16 +70,32 @@ class _LocalTensorStore:
 
 
 DTYPE_MAPPING = {
-    'torch.float32': torch.float32,
-    'torch.float64': torch.float64,
-    'torch.int32': torch.int32,
-    'torch.int64': torch.int64,
-    'torch.bool': torch.bool,
-    'torch.uint8': torch.uint8,
-    'torch.int8': torch.int8,
-    'torch.int16': torch.int16,
-    'torch.float16': torch.float16,
-    'torch.bfloat16': torch.bfloat16,
+    'torch.float32':
+    torch.float32,
+    'torch.float64':
+    torch.float64,
+    'torch.int32':
+    torch.int32,
+    'torch.int64':
+    torch.int64,
+    'torch.bool':
+    torch.bool,
+    'torch.uint8':
+    torch.uint8,
+    'torch.int8':
+    torch.int8,
+    'torch.int16':
+    torch.int16,
+    'torch.float16':
+    torch.float16,
+    'torch.bfloat16':
+    torch.bfloat16,
+    **({
+        'torch.float8_e4m3fn': torch.float8_e4m3fn
+    } if hasattr(torch, 'float8_e4m3fn') else {}),
+    **({
+        'torch.float8_e5m2': torch.float8_e5m2
+    } if hasattr(torch, 'float8_e5m2') else {}),
 }
 
 
@@ -88,8 +129,8 @@ class _SharedTensorRebuildMethodRegistry:
     def initialize(cls):
         """Initialize the registry with common rebuild methods."""
         # Register common methods with fixed keys
-        cls._registry[cls.REBUILD_CUDA] = rebuild_cuda_tensor
-        cls._registry[cls.REBUILD_CPU] = rebuild_tensor
+        cls._registry[cls.REBUILD_CUDA] = reductions.rebuild_cuda_tensor
+        cls._registry[cls.REBUILD_CPU] = reductions.rebuild_tensor
 
     @classmethod
     def register(cls, method: Callable) -> int:
@@ -101,9 +142,9 @@ class _SharedTensorRebuildMethodRegistry:
         Returns:
             The numeric key assigned to the method
         """
-        if method == rebuild_cuda_tensor:
+        if method == reductions.rebuild_cuda_tensor:
             return cls.REBUILD_CUDA
-        if method == rebuild_tensor:
+        if method == reductions.rebuild_tensor:
             return cls.REBUILD_CPU
         raise NotImplementedError("Other rebuild methods are not supported yet")
 
@@ -165,6 +206,7 @@ class SharedTensorContainer:
         """
         self.method_key = method_key
         self.tensor_handle = tensor_handle
+        self._device_uuid: Optional[str] = None
 
     @staticmethod
     def cuda_handle_to_dict(tensor_handle) -> Dict[str, Any]:
@@ -289,7 +331,7 @@ class SharedTensorContainer:
                              tensor_info['tensor_offset'],
                              torch.storage.TypedStorage,
                              str_to_torch_dtype(tensor_info['dtype']),
-                             tensor_info['storage_device'], storage_handle,
+                             _cuda_import_device(tensor_info), storage_handle,
                              tensor_info['storage_size_bytes'],
                              tensor_info['storage_offset_bytes'],
                              tensor_info['requires_grad'], ref_counter_handle,
@@ -326,9 +368,9 @@ class SharedTensorContainer:
                                 storage_handle, tensor_info['storage_size'],
                                 str_to_torch_dtype(
                                     tensor_info['storage_dtype']))
-            storage = rebuild_storage_filename(*storage_metadata)
+            storage = reductions.rebuild_storage_filename(*storage_metadata)
             if not isinstance(storage, torch.storage.TypedStorage):
-                storage = rebuild_typed_storage(
+                storage = reductions.rebuild_typed_storage(
                     storage, str_to_torch_dtype(tensor_info['storage_dtype']))
 
             meta_data = (tensor_info['tensor_storage_offset'],
@@ -371,9 +413,15 @@ class SharedTensorContainer:
                 "local_token": token,
                 "producer_pid": os.getpid()
             })
-        rebuild_method, tensor_handle = reduce_tensor(tensor)
+        device_uuid = (str(
+            torch.cuda.get_device_properties(tensor.device).uuid)
+                       if tensor.is_cuda else None)
+        rebuild_method, tensor_handle = reductions.reduce_tensor(tensor)
         method_key = _SharedTensorRebuildMethodRegistry.register(rebuild_method)
-        return cls(method_key, tensor_handle)
+        container = cls(method_key, tensor_handle)
+        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+            container._device_uuid = device_uuid
+        return container
 
     @classmethod
     def from_dict(cls, tensor_info: Dict[str, Any]) -> 'SharedTensorContainer':
@@ -392,6 +440,10 @@ class SharedTensorContainer:
         Raises:
             ValueError: If the method_key is not supported
         """
+        _check_handle_host(tensor_info)
+        expiry = tensor_info.get("expires_at_unix_ms")
+        if expiry is not None and expiry <= time.time_ns() // 1_000_000:
+            raise ValueError("External tensor handle has expired")
         method_key = tensor_info['method_key']
         if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
             return cls(
@@ -433,6 +485,40 @@ class SharedTensorContainer:
             self.method_key)
         return rebuild_method(*self.tensor_handle)
 
+    @classmethod
+    def release_dict(cls, tensor_info: Dict[str, Any]) -> None:
+        """Consume an exported handle that will not be delivered to a consumer."""
+        _check_handle_host(tensor_info)
+        if tensor_info[
+                'method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+            torch.UntypedStorage._release_ipc_counter(
+                base64.b64decode(tensor_info['ref_counter_handle']),
+                tensor_info['ref_counter_offset'],
+                device=tensor_info['storage_device'])
+        elif (tensor_info['method_key']
+              == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+              and tensor_info['storage_dtype'] not in DTYPE_MAPPING):
+            dtype_name = tensor_info['storage_dtype']
+            attr = (dtype_name.removeprefix("torch.")
+                    if isinstance(dtype_name, str)
+                    and dtype_name.startswith("torch.") else "")
+            dtype = getattr(torch, attr, None) if attr.isidentifier() else None
+            if not isinstance(dtype, torch.dtype):
+                raise ValueError(f"Unsupported dtype: {dtype_name}")
+            storage = reductions.rebuild_storage_filename(
+                torch.storage.TypedStorage,
+                base64.b64decode(tensor_info['manager_handle']),
+                base64.b64decode(tensor_info['storage_handle']),
+                tensor_info['storage_size'],
+                dtype,
+            )
+            del storage
+        else:
+            if "expires_at_unix_ms" in tensor_info:
+                tensor_info = dict(tensor_info)
+                tensor_info.pop("expires_at_unix_ms")
+            cls.from_dict(tensor_info).get_local_view()
+
     def dump_to_dict(self) -> Dict[str, Any]:
         """Convert this container to a dictionary for direct IPC (Producer side).
 
@@ -451,19 +537,19 @@ class SharedTensorContainer:
         if self.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             tensor_dict = SharedTensorContainer.cuda_handle_to_dict(
                 self.tensor_handle)
+            if self._device_uuid is not None:
+                tensor_dict["device_uuid"] = self._device_uuid
         elif self.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:
-            sharing_strategy = get_sharing_strategy()
-            # Here we use file_system sharing strategy to make it serializable between two non-python independent processes
-            set_sharing_strategy("file_system")
             storage = self.tensor_handle[1]
             meta_data = self.tensor_handle[2]
-            storage_handle = reduce_storage(storage)
-            # restore the original sharing strategy
-            set_sharing_strategy(sharing_strategy)
-            # exclude the first element which is the type of the storage
-            storage_metadata = storage_handle[-1][1:]
+            # Use filename sharing directly without changing PyTorch's process-wide strategy.
+            storage_metadata = storage._share_filename_cpu_() + (
+                storage.dtype, )
             tensor_dict = SharedTensorContainer.cpu_handle_to_dict(
                 meta_data, storage_metadata)
+            reductions.shared_cache[
+                storage_metadata[1]] = reductions.StorageWeakRef(storage)
+            storage._shared_incref()
         else:
             raise ValueError(f"Unsupported tensor device: {self.method_key}")
 

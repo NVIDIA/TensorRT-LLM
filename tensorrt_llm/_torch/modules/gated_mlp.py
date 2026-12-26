@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from collections.abc import Callable
 from typing import Optional, Union
 
@@ -7,7 +10,6 @@ from torch import nn
 
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
 
 from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..distributed import AllReduceParams
@@ -41,6 +43,7 @@ class GatedMLP(nn.Module):
         swiglu_alpha: Optional[float] = None,
         swiglu_beta: Optional[float] = None,
         split_gate_up: bool = False,
+        enable_locality_domain_bf16_linear: bool = False,
     ):
 
         super().__init__()
@@ -67,28 +70,20 @@ class GatedMLP(nn.Module):
             swiglu_beta) if swiglu_beta is not None else None
 
         config = config or ModelConfig()
+        locality_domain_policy = getattr(config, "locality_domain_policy", None)
         use_cute_dsl_bf16_gemm = getattr(config, "use_cute_dsl_bf16_gemm",
                                          False)
         self.mapping = config.mapping
         if overridden_tp_size is not None:
             assert config.mapping.tp_size % overridden_tp_size == 0
-            tp_size = overridden_tp_size
-            # "Misuse" pp_size here to perform all-reduce within smaller groups
-            pp_size = config.mapping.pp_size * config.mapping.tp_size // overridden_tp_size
-            mapping = Mapping(
-                world_size=tp_size * pp_size,
-                rank=self.mapping.rank,
-                gpus_per_node=self.mapping.gpus_per_node,
-                tp_size=tp_size,
-                pp_size=pp_size,
-                enable_attention_dp=self.mapping.enable_attention_dp,
-            )
+            # All-reduce within smaller groups of ranks.
+            mapping = config.mapping.split_tp(
+                config.mapping.tp_size // overridden_tp_size,
+                enable_attention_dp=self.mapping.enable_attention_dp)
         else:
             mapping = config.mapping
 
         # Calculate local intermediate size after tensor parallel sharding
-        tp_size = mapping.tp_size
-
         local_intermediate_start = Linear._calc_shard(self.intermediate_size,
                                                       mapping.tp_size,
                                                       mapping.tp_rank)
@@ -134,8 +129,12 @@ class GatedMLP(nn.Module):
             use_cute_dsl_nvfp4_swiglu_blackwell=(
                 use_cute_dsl_blockscaling_mm and activation == F.silu
                 and not bias
-                and (swiglu_limit is None or swiglu_limit == float("inf"))),
+                and (swiglu_limit is None or swiglu_limit == float("inf"))
+                and self._is_plain_swiglu()),
             use_cute_dsl_bf16_gemm=use_cute_dsl_bf16_gemm,
+            enable_locality_domain_bf16_linear=(
+                use_cute_dsl_bf16_gemm and enable_locality_domain_bf16_linear),
+            locality_domain_policy=locality_domain_policy,
             disable_deep_gemm=disable_deep_gemm,
             use_custom_cublas_mm=use_custom_cublas_mm,
         )
@@ -186,6 +185,9 @@ class GatedMLP(nn.Module):
             force_dynamic_quantization=config.force_dynamic_quantization,
             use_cute_dsl_blockscaling_mm=use_cute_dsl_blockscaling_mm,
             use_cute_dsl_bf16_gemm=use_cute_dsl_bf16_gemm,
+            enable_locality_domain_bf16_linear=(
+                use_cute_dsl_bf16_gemm and enable_locality_domain_bf16_linear),
+            locality_domain_policy=locality_domain_policy,
             disable_deep_gemm=disable_deep_gemm,
             use_custom_cublas_mm=use_custom_cublas_mm,
         )
@@ -336,7 +338,7 @@ class GatedMLP(nn.Module):
             return
         self._maybe_share_gate_up_quantize = True
 
-    def _can_fuse_gate_up_swiglu(self):
+    def _can_fuse_gate_up_swiglu(self) -> bool:
         """Check if fused GEMM + SwiGLU path is available.
 
         The projection owns the capability predicate because weight loading
@@ -374,6 +376,11 @@ class GatedMLP(nn.Module):
                          or self.down_proj.disable_deep_gemm))
         return (is_sm_100f() and not self.down_proj.use_cute_dsl_blockscaling_mm
                 and not self.down_proj.disable_deep_gemm)
+
+    def _can_fuse_swiglu_nvfp4_quant(self) -> bool:
+        return (get_sm_version() >= 100 and self.activation == F.silu
+                and self._is_plain_swiglu() and self.swiglu_limit is None
+                and is_static_nvfp4_input_eligible(self.down_proj))
 
     def _fused_gate_up_swiglu(self, x, fp4_out=False):
         """Fused FC1 GEMM + SwiGLU using CuteDSL dense kernel.
@@ -488,13 +495,22 @@ class GatedMLP(nn.Module):
             h2 = self._fused_gate_up_swiglu(x)
         else:
             h1 = self.gate_up_proj(x)
-            if self._can_fuse_swiglu_fp8_quant():
+            if self._can_fuse_swiglu_fp8_quant(
+            ) and not self.down_proj.prefers_bf16_swiglu_input(
+                    h1.reshape(-1, h1.shape[-1]), self.swiglu_limit):
                 if h1.dim() > 2:
                     fused_output_shape = h1.shape[:-1]
                     h1 = h1.reshape(-1, h1.shape[-1])
                 use_r128c4_layout = get_sm_version() == 107
                 h2 = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
                     h1, self.swiglu_limit, use_r128c4_layout)
+            elif self._can_fuse_swiglu_nvfp4_quant():
+                if h1.dim() > 2:
+                    fused_output_shape = h1.shape[:-1]
+                    h1 = h1.reshape(-1, h1.shape[-1])
+                h2_fp4, h2_sf = torch.ops.trtllm.swiglu_nvfp4_quantize(
+                    h1, self.down_proj.input_scale)
+                h2 = Fp4QuantizedTensor(h2_fp4.view(torch.uint8), h2_sf)
             else:
                 h2 = self._apply_activation(h1)
 

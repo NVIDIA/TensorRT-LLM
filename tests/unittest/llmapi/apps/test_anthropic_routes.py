@@ -12,23 +12,45 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Route-level tests for the Anthropic Messages compatibility handlers."""
+"""Route-level tests for the Anthropic Messages compatibility handlers.
+
+The servers are built through the real constructors with the fake generator
+from ``tests/test_common/serve/``, so every request goes through the real app:
+its validation handler, its routers and the serving classes. Only the chat core
+(aggregated) or the service entry point (disaggregated) is stubbed.
+"""
 
 import asyncio
 import json
+import re
 import time
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
-from fastapi.testclient import TestClient
+from fastapi.responses import StreamingResponse
+from test_common.serve.app_factory import AggConfig, DisaggConfig, isolated_serve_env
+from test_common.serve.routes import effective_routes
 
+from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
+from tensorrt_llm.serve._base import sse as sse_module
+from tensorrt_llm.serve._base.errors import InvalidRequestError
+from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve.api.anthropic.protocol import (
+    AnthropicCreateBatchRequest,
+    AnthropicMessagesRequest,
+)
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing,
+    AnthropicCountTokensServing,
+    AnthropicMessagesServing,
+)
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
     ChatCompletionStreamResponse,
@@ -37,13 +59,24 @@ from tensorrt_llm.serve.openai_protocol import (
     ToolCall,
     UsageInfo,
 )
-from tensorrt_llm.serve.openai_server import OpenAIServer
+from tensorrt_llm.serve.openai_server import OpenAIServer, _AggregatedChatBackend
+from tensorrt_llm.serve.render import RenderResources
+from tensorrt_llm.serve.render import chat as render_chat_module
 
 # These tests are CPU-only (no GPU, engine or sockets) and run in the
 # CPU-Generic CI stage, which selects with `-m cpu_only`.
 pytestmark = pytest.mark.cpu_only
 
 MODEL = "test-model"
+COUNTER_NAMES = (
+    "total_requests",
+    "stream_requests",
+    "nonstream_requests",
+    "validation_exceptions",
+    "http_exceptions",
+    "internal_errors",
+    "total_responses",
+)
 
 
 def _request(**overrides):
@@ -79,24 +112,21 @@ def _chat_response(*, tool_arguments=None):
     )
 
 
-def _json_chat_response(*, tool_arguments=None, status_code=200):
-    return JSONResponse(
-        content=_chat_response(tool_arguments=tool_arguments).model_dump(),
-        status_code=status_code,
-    )
-
-
-def _streaming_chat_response():
+def _streaming_chat_result(server_kind, chat_id="chatcmpl-route-test"):
+    """The chat pipeline's stream: SSE strings on the aggregated server, the worker's bytes on the disaggregated one."""
     chunks = [
         ChatCompletionStreamResponse(
+            id=chat_id,
             model=MODEL,
             choices=[{"index": 0, "delta": {"role": "assistant"}}],
         ),
         ChatCompletionStreamResponse(
+            id=chat_id,
             model=MODEL,
             choices=[{"index": 0, "delta": {"content": "hello"}}],
         ),
         ChatCompletionStreamResponse(
+            id=chat_id,
             model=MODEL,
             choices=[
                 {
@@ -108,40 +138,46 @@ def _streaming_chat_response():
             usage=UsageInfo(prompt_tokens=3, completion_tokens=2, total_tokens=5),
         ),
     ]
+    frames = [f"data: {chunk.model_dump_json()}\n\n" for chunk in chunks] + ["data: [DONE]\n\n"]
 
     async def source():
-        for chunk in chunks:
-            yield f"data: {chunk.model_dump_json()}\n\n"
-        yield "data: [DONE]\n\n"
+        for frame in frames:
+            yield frame if server_kind == "standard" else frame.encode()
 
-    return StreamingResponse(source(), media_type="text/event-stream")
+    return source()
 
 
-def _make_route_client(server_kind, openai_response):
-    app = FastAPI()
-    # Body validation fails before the route function runs, so without the
-    # server's own handler these tests would see FastAPI's 422 instead of the
-    # 400 + Anthropic envelope a client actually gets.
-    _anthropic_validation_handler(app)
+def _counters():
+    return SimpleNamespace(
+        **{name: SimpleNamespace(inc=Mock()) for name in COUNTER_NAMES},
+        queue_latency_seconds=SimpleNamespace(observe=Mock()),
+    )
+
+
+def _route_client(env, server_kind, result):
+    """A client over the real app of one server, its chat pipeline stubbed to answer ``result``.
+
+    Returns the client and the stub; the stub's first positional argument is
+    the chat request the Anthropic request was converted to.
+    """
+    core = AsyncMock(return_value=result)
     if server_kind == "standard":
-        server = object.__new__(OpenAIServer)
-        server.model = MODEL
-        backend = AsyncMock(return_value=openai_response)
-        server.openai_chat = backend
-    else:
-        server = object.__new__(OpenAIDisaggServer)
-        server._service = SimpleNamespace(openai_chat_completion=object())
-        backend = AsyncMock(return_value=openai_response)
-        server._wrap_entry_point = Mock(return_value=backend)
-    app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
-    return TestClient(app), backend
+        server = env.build_openai_server(AggConfig(model_name=MODEL))
+        server.create_chat_completion = core
+        return env.client(server.app), core
+    server = env.build_disagg_server(DisaggConfig())
+    server._perf_metrics_collector = _counters()
+    server._service = SimpleNamespace(openai_chat_completion=core)
+    # The disaggregated lifespan connects to workers; these tests never run it.
+    return env.client(server.app, lifespan=False), core
 
 
 @pytest.mark.parametrize("server_kind", ["standard", "disagg"])
-def test_messages_route_converts_nonstream_response(server_kind):
-    client, backend = _make_route_client(server_kind, _json_chat_response())
+def test_messages_route_converts_nonstream_response(server_kind, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, server_kind, _chat_response())
 
-    response = client.post("/v1/messages", json=_request())
+        response = client.post("/v1/messages", json=_request())
 
     assert response.status_code == 200
     assert response.json() | {"id": "ignored"} == {
@@ -153,33 +189,49 @@ def test_messages_route_converts_nonstream_response(server_kind):
         "stop_reason": "end_turn",
         "usage": {"input_tokens": 3, "output_tokens": 2},
     }
-    chat_request = backend.await_args.args[0]
+    chat_request = core.await_args.args[0]
     assert chat_request.model == MODEL
     assert chat_request.max_completion_tokens == 64
     assert not chat_request.stream
 
 
 @pytest.mark.parametrize("server_kind", ["standard", "disagg"])
-def test_messages_route_rejects_anthropic_server_tools(server_kind):
-    client, backend = _make_route_client(server_kind, _json_chat_response())
+def test_messages_route_accepts_thinking_display(server_kind, tmp_path):
+    """The thinking config Claude Code sends is served, not answered with a 400."""
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, server_kind, _chat_response())
 
-    response = client.post(
-        "/v1/messages",
-        json=_request(
-            tools=[
-                {
-                    "name": "web_search",
-                    "type": "web_search_20250305",
-                }
-            ]
-        ),
-    )
+        response = client.post(
+            "/v1/messages",
+            json=_request(max_tokens=4096, thinking={"type": "adaptive", "display": "updates"}),
+        )
+
+    assert response.status_code == 200
+    assert core.await_args.args[0].chat_template_kwargs["enable_thinking"] is True
+
+
+@pytest.mark.parametrize("server_kind", ["standard", "disagg"])
+def test_messages_route_rejects_anthropic_server_tools(server_kind, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, server_kind, _chat_response())
+
+        response = client.post(
+            "/v1/messages",
+            json=_request(
+                tools=[
+                    {
+                        "name": "web_search",
+                        "type": "web_search_20250305",
+                    }
+                ]
+            ),
+        )
 
     assert response.status_code == 400
     assert response.json()["type"] == "error"
     assert response.json()["error"]["type"] == "invalid_request_error"
     assert "server tool" in response.json()["error"]["message"]
-    backend.assert_not_awaited()
+    core.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -197,7 +249,7 @@ def test_messages_route_rejects_anthropic_server_tools(server_kind):
         ),
     ],
 )
-def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field):
+def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field, tmp_path):
     """A known type with bad fields must fail as that type, not as the catch-all.
 
     The union is tagged on `type`, so the block is checked against the model the
@@ -206,14 +258,17 @@ def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field):
     the adapter's dispatch on `type`, and raise AttributeError on an attribute
     the block never had -- a 500 for a plain client error.
 
-    Errors carry `loc` as a tuple, so the tag and field appear adjacent.
+    Errors carry `loc` as a tuple, so the tag and field appear adjacent. The
+    400 and the Anthropic envelope come from the server's own validation
+    handler, which the real app carries.
     """
-    client, backend = _make_route_client("standard", _json_chat_response())
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, "standard", _chat_response())
 
-    response = client.post(
-        "/v1/messages",
-        json=_request(messages=[{"role": "user", "content": [block]}]),
-    )
+        response = client.post(
+            "/v1/messages",
+            json=_request(messages=[{"role": "user", "content": [block]}]),
+        )
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
@@ -221,33 +276,37 @@ def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field):
     assert f"'{tag}', '{field}'" in message
     # The catch-all must not have absorbed it; that is the regression itself.
     assert "'unknown'," not in message
-    backend.assert_not_awaited()
+    core.assert_not_awaited()
 
 
-def test_unknown_block_type_still_reaches_the_adapter():
+def test_unknown_block_type_still_reaches_the_adapter(tmp_path):
     """The catch-all exists for types this server does not model; keep it working.
 
     Tagging the union must not close it: an unmodelled type has to validate and
     be named by the adapter, rather than returning a wall of failed members.
     """
-    client, backend = _make_route_client("standard", _json_chat_response())
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, "standard", _chat_response())
 
-    response = client.post(
-        "/v1/messages",
-        json=_request(messages=[{"role": "user", "content": [{"type": "document", "source": {}}]}]),
-    )
+        response = client.post(
+            "/v1/messages",
+            json=_request(
+                messages=[{"role": "user", "content": [{"type": "document", "source": {}}]}]
+            ),
+        )
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
     assert "document" in response.json()["error"]["message"]
-    backend.assert_not_awaited()
+    core.assert_not_awaited()
 
 
 @pytest.mark.parametrize("server_kind", ["standard", "disagg"])
-def test_messages_route_hides_invalid_generated_tool_arguments(server_kind):
-    client, _ = _make_route_client(server_kind, _json_chat_response(tool_arguments="{not-json"))
+def test_messages_route_hides_invalid_generated_tool_arguments(server_kind, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client, _ = _route_client(env, server_kind, _chat_response(tool_arguments="{not-json"))
 
-    response = client.post("/v1/messages", json=_request())
+        response = client.post("/v1/messages", json=_request())
 
     assert response.status_code == 500
     assert response.json() == {
@@ -257,10 +316,11 @@ def test_messages_route_hides_invalid_generated_tool_arguments(server_kind):
 
 
 @pytest.mark.parametrize("server_kind", ["standard", "disagg"])
-def test_messages_route_reframes_streaming_response(server_kind):
-    client, backend = _make_route_client(server_kind, _streaming_chat_response())
+def test_messages_route_reframes_streaming_response(server_kind, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, server_kind, _streaming_chat_result(server_kind))
 
-    response = client.post("/v1/messages", json=_request(stream=True))
+        response = client.post("/v1/messages", json=_request(stream=True))
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -268,47 +328,663 @@ def test_messages_route_reframes_streaming_response(server_kind):
     assert "event: content_block_delta\n" in response.text
     assert '"text":"hello"' in response.text
     assert response.text.rstrip().endswith('event: message_stop\ndata: {"type":"message_stop"}')
-    assert backend.await_args.args[0].stream
+    assert core.await_args.args[0].stream
 
 
-def test_standard_and_disagg_register_messages_route(monkeypatch, tmp_path):
-    # The disagg server's register_routes mounts a prometheus multiprocess
-    # collector, which errors unless PROMETHEUS_MULTIPROC_DIR points at a real
-    # directory. Production sets that up in set_prometheus_multiproc_dir()
-    # during startup; building the server with object.__new__ skips startup
-    # entirely, so the directory has to be supplied here. monkeypatch keeps it
-    # from leaking into any other test in the session.
-    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+def _records_executor_client_id(request_id, *, stream=False):
+    """An openai_chat stand-in that, like the real one, notes the executor client id.
 
-    standard = object.__new__(OpenAIServer)
-    standard.app = FastAPI()
-    standard.generator = SimpleNamespace(
-        _executor=SimpleNamespace(resource_governor_queue=None),
-        args=SimpleNamespace(return_perf_metrics=False),
+    A streamed answer names its chunks ``chatcmpl-5``, which the message must not take.
+    """
+
+    async def answer(chat_request, raw_request):
+        raw_request.state.executor_client_id = request_id
+        if stream:
+            return _streaming_chat_result("standard", chat_id="chatcmpl-5")
+        return _chat_response()
+
+    return answer
+
+
+def _message_id(response, stream):
+    """The id of the message in a /v1/messages response."""
+    if not stream:
+        return response.json()["id"]
+    start = response.text.split("\n\n")[0]
+    assert start.startswith("event: message_start\n")
+    return json.loads(start.split("data: ", 1)[1])["message"]["id"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+def test_message_is_named_after_the_executor_client_id(stream, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client, backend = _route_client(env, "standard", None)
+        backend.side_effect = _records_executor_client_id(42, stream=stream)
+        response = client.post("/v1/messages", json=_request(stream=stream))
+
+    assert response.status_code == 200, response.text
+    assert re.fullmatch(r"msg_42_[0-9a-f]{16}", _message_id(response, stream))
+
+
+def test_batched_message_is_named_after_the_executor_client_id(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(model_name=MODEL))
+        server.create_chat_completion = AsyncMock(side_effect=_records_executor_client_id(7))
+        status, message = asyncio.run(
+            server.app.state.anthropic_serving_messages.run_batched_message(
+                AnthropicMessagesRequest(**_request())
+            )
+        )
+
+    assert status == "succeeded"
+    assert re.fullmatch(r"msg_7_[0-9a-f]{16}", message["id"])
+
+
+class _FixedPromptTokenizer:
+    """Renders every conversation to one fixed prompt."""
+
+    def __init__(self):
+        self.tokenizer = self
+        self.vocab_size = 1024
+        self.name_or_path = None
+
+    def apply_chat_template(self, *args, **kwargs) -> str:
+        return "<rendered>"
+
+    def encode(self, text, **kwargs):
+        return [1, 2, 3]
+
+
+def test_nonstream_message_takes_the_id_the_real_chat_route_notes(tmp_path):
+    """Through the real openai_chat: the chat completion's id has no request id in it."""
+    from .openai_server_stub import make_stub_openai_server
+
+    def generate_async(**kwargs):
+        return SimpleNamespace(request_id=42, prompt_token_ids=[1, 2, 3])
+
+    server = make_stub_openai_server(
+        tmp_path,
+        MODEL,
+        SimpleNamespace(model_type="llama", vocab_size=1024),
+        generate_async,
+        tokenizer=_FixedPromptTokenizer(),
     )
-    standard.use_harmony = False
-    # register_routes() reads this to decide whether to mount the RL
-    # control endpoints. Building the server with object.__new__ skips
-    # __init__, so anything register_routes() touches has to be supplied.
-    standard._enable_rl_control_endpoints = False
-    standard.register_routes()
+    server.await_disconnected = AsyncMock()
+    server._create_chat_response = AsyncMock(return_value=_chat_response())
+    from fastapi.testclient import TestClient
 
-    disagg = object.__new__(OpenAIDisaggServer)
-    disagg.app = FastAPI()
-    disagg._service = SimpleNamespace(
-        openai_completion=AsyncMock(),
-        openai_chat_completion=AsyncMock(),
-        anthropic_count_tokens=AsyncMock(),
+    response = TestClient(server.app).post("/v1/messages", json=_request())
+
+    assert response.status_code == 200, response.text
+    assert _chat_response().id == "chatcmpl-route-test"
+    assert re.fullmatch(r"msg_42_[0-9a-f]{16}", response.json()["id"])
+
+
+@pytest.mark.parametrize("disagg_request_ids", [[17], [16, 17]], ids=["once", "ctx_retried"])
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+def test_disagg_message_is_named_after_the_disagg_request(stream, disagg_request_ids, tmp_path):
+    """Not after the generation worker's id for it: each worker numbers its own.
+
+    The worker names its chat stream ``chatcmpl-<its id for the request>``, and a
+    non-streamed chat completion has a random id. A retried context request gets
+    a new disaggregated request id; the reply takes the one the perf metrics record.
+    """
+
+    async def answer(chat_request, hooks):
+        hooks.on_req_begin(chat_request)
+        for disagg_request_id in disagg_request_ids:
+            hooks.on_disagg_request_id(disagg_request_id)
+        if stream:
+            return _streaming_chat_result("disagg", chat_id="chatcmpl-5")
+        return _chat_response()
+
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, "disagg", None)
+        core.side_effect = answer
+        response = client.post("/v1/messages", json=_request(stream=stream))
+
+    assert response.status_code == 200, response.text
+    assert re.fullmatch(r"msg_17_[0-9a-f]{16}", _message_id(response, stream))
+
+
+class _StreamedGeneration:
+    """A streamed generation whose steps are already post-processed frames.
+
+    After its steps it ends, raises ``then``, or (``hang=True``) waits forever
+    for the next step, as a generation does while the model is still running.
+    """
+
+    request_id = 1
+    prompt_token_ids = [1, 2, 3]
+
+    def __init__(self, steps, *, then=None, hang=False):
+        self._steps = list(steps)
+        self._then = then
+        self._hang = hang
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._steps:
+            frames = self._steps.pop(0)
+            return SimpleNamespace(
+                finished=not self._steps,
+                outputs=[SimpleNamespace(postprocess_result=frames)],
+            )
+        if self._then is not None:
+            raise self._then
+        if self._hang:
+            await asyncio.Event().wait()
+        raise StopAsyncIteration
+
+
+class _ModelConfig:
+    model_type = "llama"
+    vocab_size = 1024
+
+
+def _streaming_chat_server(monkeypatch, generation):
+    """A server whose real chat handlers run over ``generation``.
+
+    The server is built with ``object.__new__``; prompt rendering and the
+    engine are stubbed, and the engine's output is already post-processed into
+    SSE frames.
+    """
+
+    async def render(**kwargs):
+        return "rendered prompt"
+
+    monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render)
+    server = object.__new__(OpenAIServer)
+    server.model = MODEL
+    server.allow_request_chat_template = False
+    server.model_config = _ModelConfig()
+    server.processor = None
+    server.tokenizer = SimpleNamespace(tokenizer=SimpleNamespace(vocab_size=1024))
+    server.chat_template = None
+    server.tool_parser = None
+    server.tool_call_id_type = "random"
+    server.multimodal_server_config = None
+    server._adjusted_steady_clock = SimpleNamespace(now=time.monotonic)
+    server.generator = SimpleNamespace(
+        args=SimpleNamespace(
+            gather_generation_logits=False,
+            reasoning_parser=None,
+            backend="pytorch",
+            guided_decoding_backend=None,
+            num_postprocess_workers=1,
+            memory_monitor_config=None,
+            num_serve_frontends=1,
+        ),
+        generate_async=Mock(return_value=generation),
     )
-    disagg._perf_metrics_collector = SimpleNamespace(get_perf_metrics=AsyncMock())
-    disagg._disagg_cluster_storage = None
-    # register_routes reads this; the server is built with object.__new__ here,
-    # so every attribute it touches has to be stubbed explicitly.
-    disagg._coordinator = None
-    disagg.register_routes()
+    server.await_disconnected = AsyncMock()
+    server._extract_metrics = AsyncMock()
+    return server
 
-    for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+
+async def _chat_stream(monkeypatch, generation):
+    """The body of a streamed /v1/chat/completions response, and the server."""
+    server = _streaming_chat_server(monkeypatch, generation)
+    request = ChatCompletionRequest(
+        model=MODEL, messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+    response = await server.openai_chat(request, raw_request)
+    assert isinstance(response, StreamingResponse), response.body
+    return response.body_iterator, server
+
+
+async def _collect(stream):
+    return [frame async for frame in stream]
+
+
+def test_streamed_message_takes_the_id_the_real_chat_route_notes(monkeypatch):
+    """Through the real openai_chat: the chat stream's own id does not name the message."""
+    chunks = _streaming_chat_result("standard", chat_id="chatcmpl-5")
+    generation = _StreamedGeneration(
+        [[frame] for frame in asyncio.run(_collect(chunks)) if frame != "data: [DONE]\n\n"]
+    )
+    generation.request_id = 42
+
+    async def run():
+        server = _streaming_chat_server(monkeypatch, generation)
+        response = await _messages_response(server, True)
+        assert isinstance(response, StreamingResponse), response.body
+        return await _collect(response.body_iterator)
+
+    frames = asyncio.run(run())
+
+    start = next(frame for frame in frames if frame.startswith("event: message_start\n"))
+    message_id = json.loads(start.split("data: ", 1)[1])["message"]["id"]
+    assert re.fullmatch(r"msg_42_[0-9a-f]{16}", message_id)
+
+
+@pytest.fixture
+def server_logger(monkeypatch):
+    """The logger of the chat SSE generator, which lives in serve/_base/sse.py."""
+    log = Mock()
+    monkeypatch.setattr(sse_module, "logger", log)
+    return log
+
+
+def test_chat_stream_read_to_its_end_records_the_metrics(monkeypatch, server_logger):
+    """Past [DONE] the chat stream records the request's metrics."""
+
+    async def run():
+        generation = _StreamedGeneration([["data: one\n\n"], ["data: two\n\n"]])
+        stream, server = await _chat_stream(monkeypatch, generation)
+        frames = [frame async for frame in stream]
+        return frames, server
+
+    frames, server = asyncio.run(run())
+
+    assert frames == ["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"]
+    server._extract_metrics.assert_awaited_once()
+    server_logger.error.assert_not_called()
+
+
+def test_chat_stream_closed_by_its_consumer_logs_no_error(monkeypatch, server_logger):
+    """A consumer that stops reading (GeneratorExit) is not a stream error."""
+
+    async def run():
+        generation = _StreamedGeneration([["data: one\n\n"], ["data: two\n\n"]])
+        stream, server = await _chat_stream(monkeypatch, generation)
+        assert await stream.__anext__() == "data: one\n\n"
+        await stream.aclose()
+        return server
+
+    server = asyncio.run(run())
+
+    server._extract_metrics.assert_not_awaited()
+    server_logger.error.assert_not_called()
+
+
+def test_chat_stream_cancelled_by_a_disconnect_logs_no_error(monkeypatch, server_logger):
+    """A client that disconnects cancels the stream; that is not a stream error."""
+
+    async def run():
+        generation = _StreamedGeneration([["data: one\n\n"]], hang=True)
+        stream, _ = await _chat_stream(monkeypatch, generation)
+        first_frame = asyncio.Event()
+
+        async def consume():
+            async for _ in stream:
+                first_frame.set()
+
+        consumer = asyncio.create_task(consume())
+        # Bounded, so a stream that fails before its first frame fails the
+        # test instead of hanging it.
+        await asyncio.wait_for(first_frame.wait(), timeout=5.0)
+        # The stream is now waiting on the generation for its next step.
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+
+    asyncio.run(run())
+
+    server_logger.error.assert_not_called()
+
+
+def test_chat_stream_logs_a_failure_and_raises_it(monkeypatch, server_logger):
+    """A failure of the generation itself is still logged and raised."""
+
+    async def run():
+        generation = _StreamedGeneration([["data: one\n\n"]], then=RuntimeError("engine failed"))
+        stream, _ = await _chat_stream(monkeypatch, generation)
+        with pytest.raises(RuntimeError, match="engine failed"):
+            async for _ in stream:
+                pass
+
+    asyncio.run(run())
+
+    server_logger.error.assert_called_once()
+    assert "engine failed" in server_logger.error.call_args.args[0]
+
+
+# ---------------------------------------------------------------------------
+# A prompt longer than the context
+# ---------------------------------------------------------------------------
+
+# The engine's rejection of a 210000-token prompt against a 200000-token context.
+_OVER_LENGTH = context_length_exceeded_message(max_context_length=200000, num_prompt_tokens=210000)
+
+# Anthropic's answer to such a prompt, the one Claude Code compacts its history on.
+_PROMPT_TOO_LONG = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": "prompt is too long: 210000 tokens > 199999 maximum",
+    },
+}
+
+
+class _GatedGeneration(_StreamedGeneration):
+    """A ``_StreamedGeneration`` whose first step waits for ``gate``, like a slow prefill."""
+
+    def __init__(self, steps, gate, **kwargs):
+        super().__init__(steps, **kwargs)
+        self._gate = gate
+
+    async def __anext__(self):
+        await self._gate.wait()
+        return await super().__anext__()
+
+
+def _reply_steps():
+    """A one-word reply as post-processed chat frames, one engine step each."""
+    chunks = [
+        ChatCompletionStreamResponse(
+            model=MODEL,
+            choices=[{"index": 0, "delta": {"role": "assistant", "content": "hello"}}],
+        ),
+        ChatCompletionStreamResponse(
+            model=MODEL,
+            choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            usage=UsageInfo(prompt_tokens=3, completion_tokens=1, total_tokens=4),
+        ),
+    ]
+    return [[f"data: {chunk.model_dump_json()}\n\n"] for chunk in chunks]
+
+
+async def _messages_response(server, stream):
+    """The response of ``server`` to a /v1/messages request, its body not read yet."""
+    serving = AnthropicMessagesServing(_AggregatedChatBackend(server))
+    return await serving.create_message(
+        AnthropicMessagesRequest(**_request(stream=stream)),
+        RequestContext.from_http(SimpleNamespace(state=SimpleNamespace(), headers={})),
+    )
+
+
+async def _read(response):
+    """The body of ``response``, read to its end."""
+    if isinstance(response, StreamingResponse):
+        return "".join([frame async for frame in response.body_iterator])
+    return response.body.decode()
+
+
+async def _messages(server, stream):
+    """The response of ``server`` to a /v1/messages request, and its body."""
+    response = await _messages_response(server, stream)
+    return response, await _read(response)
+
+
+@pytest.fixture
+def short_admission_wait(monkeypatch):
+    """Shorten how long a streamed request waits for a rejection before it starts."""
+    monkeypatch.setattr("tensorrt_llm.serve.api.anthropic.adapter.STREAM_ADMISSION_WAIT_S", 0.01)
+
+
+def _rejecting_engine(where, stream):
+    """``generate_async`` of an engine that rejects the prompt as too long.
+
+    An engine in this process rejects it when the request is submitted; one in
+    a worker process (the default) rejects it as the first result, which a
+    streamed request reads as the failure of its first frame.
+    """
+    error = RequestError(_OVER_LENGTH)
+    if where == "in_process":
+        return Mock(side_effect=error)
+    if stream:
+        return Mock(return_value=_StreamedGeneration([], then=error))
+    return Mock(
+        return_value=SimpleNamespace(
+            request_id=1, prompt_token_ids=[1, 2, 3], aresult=AsyncMock(side_effect=error)
+        )
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("where", ["in_worker", "in_process"])
+def test_over_length_prompt_is_answered_as_anthropic_answers_it(monkeypatch, where, stream):
+    """An HTTP 400 invalid_request_error in Anthropic's wording, with no stream.
+
+    Claude Code compacts its conversation when a request fails that way. A
+    stream that opens and then fails, or OpenAI's wording, reads to it as some
+    other error.
+    """
+    server = _streaming_chat_server(monkeypatch, generation=None)
+    server.generator.generate_async = _rejecting_engine(where, stream)
+
+    response, body = asyncio.run(_messages(server, stream))
+
+    assert not isinstance(response, StreamingResponse)
+    assert response.status_code == 400
+    assert json.loads(body) == _PROMPT_TOO_LONG
+
+
+@pytest.mark.parametrize("immediate", [True, False], ids=["immediate", "delayed"])
+def test_stream_starts_without_waiting_for_a_slow_first_token(
+    monkeypatch, short_admission_wait, immediate
+):
+    """Resume the stream exactly once, whether its first frame is ready or still pending."""
+
+    async def run():
+        gate = asyncio.Event()
+        if immediate:
+            gate.set()
+        server = _streaming_chat_server(monkeypatch, _GatedGeneration(_reply_steps(), gate))
+        response = await _messages_response(server, stream=True)
+        # The delayed case starts while the first token is still pending.
+        assert isinstance(response, StreamingResponse)
+        gate.set()
+        return await _read(response)
+
+    body = asyncio.run(run())
+
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in body.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    text = "".join(
+        event["content_block"]["text"]
+        if event["type"] == "content_block_start"
+        else event["delta"]["text"]
+        for event in events
+        if event["type"] in ("content_block_start", "content_block_delta")
+    )
+    assert text == "hello"
+
+
+def test_rejection_after_the_wait_ends_the_stream_in_the_same_wording(
+    monkeypatch, short_admission_wait
+):
+    """A rejection slower than the wait still says the prompt is too long."""
+
+    async def run():
+        gate = asyncio.Event()
+        generation = _GatedGeneration([], gate, then=RequestError(_OVER_LENGTH))
+        response = await _messages_response(
+            _streaming_chat_server(monkeypatch, generation), stream=True
+        )
+        assert isinstance(response, StreamingResponse)
+        gate.set()
+        return await _read(response)
+
+    body = asyncio.run(run())
+
+    # The stream has started, so the error event has the type every stream failure has.
+    event, data = body.strip().split("\n")
+    assert event == "event: error"
+    assert json.loads(data[len("data: ") :])["error"] == {
+        "type": "api_error",
+        "message": _PROMPT_TOO_LONG["error"]["message"],
+    }
+
+
+def test_other_failures_before_the_first_token_stay_in_the_stream(monkeypatch):
+    """Only an over-length rejection turns into a 400; other failures are reported as before."""
+    generation = _StreamedGeneration([], then=RequestError("engine failed"))
+    server = _streaming_chat_server(monkeypatch, generation)
+
+    response, body = asyncio.run(_messages(server, stream=True))
+
+    assert isinstance(response, StreamingResponse)
+    assert response.status_code == 200
+    assert body == (
+        "event: error\n"
+        'data: {"type":"error","error":{"type":"api_error","message":"Internal server error"}}\n\n'
+    )
+
+
+def test_client_gone_before_the_first_token_leaves_nothing_running(
+    monkeypatch, server_logger, short_admission_wait
+):
+    """A disconnect cancels the read the stream is waiting on, and logs no error."""
+
+    async def run():
+        server = _streaming_chat_server(monkeypatch, _StreamedGeneration([], hang=True))
+        response = await _messages_response(server, stream=True)
+        consumer = asyncio.ensure_future(response.body_iterator.__anext__())
+        await asyncio.sleep(0.05)
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        return [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+
+    assert asyncio.run(run()) == []
+    server_logger.error.assert_not_called()
+
+
+def test_closing_unstarted_resumed_stream_cancels_first_read(
+    monkeypatch, server_logger, short_admission_wait
+):
+    """Failing on http.response.start before body iteration still cancels the first read."""
+    upstream_closed = False
+
+    async def _hanging_chat_stream(*args, **kwargs):
+        async def source():
+            nonlocal upstream_closed
+            try:
+                await asyncio.Event().wait()
+                yield "data: [DONE]\n\n"
+            finally:
+                upstream_closed = True
+
+        return source()
+
+    async def run():
+        server = _streaming_chat_server(monkeypatch, generation=None)
+        server.create_chat_completion = _hanging_chat_stream
+        response = await _messages_response(server, stream=True)
+        assert isinstance(response, StreamingResponse)
+
+        async def receive():
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        async def failing_send(message):
+            if message["type"] == "http.response.start":
+                raise RuntimeError("client disconnected while sending headers")
+
+        with pytest.raises(RuntimeError, match="client disconnected"):
+            await response({"type": "http"}, receive, failing_send)
+        return [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+
+    assert asyncio.run(run()) == []
+    assert upstream_closed
+    server_logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("message", "reply"),
+    [
+        pytest.param(
+            context_length_exceeded_message(8192, 8192),
+            "prompt is too long: 8192 tokens > 8191 maximum",
+            id="prompt_fills_the_context",
+        ),
+        pytest.param(
+            f"Generation failed: {context_length_exceeded_message(8192, 9000)}",
+            "prompt is too long: 9000 tokens > 8191 maximum",
+            id="wrapped_rejection",
+        ),
+    ],
+)
+@pytest.mark.parametrize("server_kind", ["standard", "disagg"])
+def test_prompt_too_long_carries_the_counts(server_kind, message, reply, tmp_path):
+    """N and M are the prompt and the longest prompt the server accepts, so N > M holds."""
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, server_kind, None)
+        core.side_effect = (
+            InvalidRequestError(message)
+            if server_kind == "standard"
+            else _worker_rejection(message, 400)
+        )
+        response = client.post("/v1/messages", json=_request(stream=True))
+
+    assert response.status_code == 400
+    assert response.json()["error"] == {"type": "invalid_request_error", "message": reply}
+
+
+def _worker_rejection(message, status):
+    response = OpenAIServer.create_error_response(message, status_code=HTTPStatus(status))
+    return aiohttp.ClientResponseError(
+        request_info=Mock(),
+        history=(),
+        status=status,
+        message=f"Bad Request: {bytes(response.body).decode()}",
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("message", "status", "error"),
+    [
+        pytest.param(_OVER_LENGTH, 400, _PROMPT_TOO_LONG["error"], id="over_length"),
+        pytest.param(
+            "`max_tokens` (0) must be greater than 0",
+            400,
+            {"type": "invalid_request_error", "message": "`max_tokens` (0) must be greater than 0"},
+            id="other_client_error",
+        ),
+        pytest.param(
+            "engine overloaded",
+            503,
+            {"type": "api_error", "message": "engine overloaded"},
+            id="server_error",
+        ),
+    ],
+)
+def test_disagg_route_answers_a_worker_rejection(stream, message, status, error, tmp_path):
+    """A context worker's rejection reaches the client before any stream, streamed or not.
+
+    The context phase never streams, so the frontend holds the worker's error
+    before it starts a response, as a response for an over-length prompt and
+    as an HTTPException for anything else.
+    """
+    with isolated_serve_env(tmp_path) as env:
+        client, core = _route_client(env, "disagg", None)
+        core.side_effect = _worker_rejection(message, status)
+        response = client.post("/v1/messages", json=_request(stream=stream))
+
+    assert response.status_code == status
+    assert response.json() == {"type": "error", "error": error}
+
+
+def _paths(app) -> set:
+    return {path for path, _ in effective_routes(app)}
+
+
+def test_standard_and_disagg_register_messages_route(tmp_path):
+    # One server per environment: both register collectors in the default
+    # Prometheus registry, which the environment restores on exit.
+    with isolated_serve_env(tmp_path / "standard") as env:
+        standard_paths = _paths(env.build_openai_server(AggConfig()).app)
+    with isolated_serve_env(tmp_path / "disagg") as env:
+        disagg_paths = _paths(env.build_disagg_server(DisaggConfig()).app)
+
+    for paths in (standard_paths, disagg_paths):
         assert "/v1/messages" in paths
 
     # Claude Code calls count_tokens before most turns to size its context.
@@ -316,38 +992,22 @@ def test_standard_and_disagg_register_messages_route(monkeypatch, tmp_path):
     # so registration is asserted separately from /v1/messages -- and on both
     # servers, because a client pointed at a disaggregated deployment cannot
     # tell the difference and must not lose the endpoint.
-    for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+    for paths in (standard_paths, disagg_paths):
         assert "/v1/messages/count_tokens" in paths
 
+    assert "/v1/responses" in disagg_paths
+    assert "/v1/models" in disagg_paths
 
-def _batch_client(runner=None):
-    """A TestClient over just the batch routes, with a stubbed item runner."""
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
+
+def _batch_client(env, runner=None):
+    """A client over the real app, with the batch serving's item runner stubbed."""
 
     async def ok(request):
         return "succeeded", {"type": "message", "role": "assistant", "content": []}
 
-    app = FastAPI()
-    _anthropic_validation_handler(app)
-    server = object.__new__(OpenAIServer)
-    server.model = MODEL
-    server._anthropic_batch_store = AnthropicBatchStore(runner=runner or ok)
-    app.add_api_route("/v1/messages/batches", server.anthropic_create_batch, methods=["POST"])
-    app.add_api_route("/v1/messages/batches", server.anthropic_list_batches, methods=["GET"])
-    app.add_api_route(
-        "/v1/messages/batches/{batch_id}", server.anthropic_get_batch, methods=["GET"]
-    )
-    app.add_api_route(
-        "/v1/messages/batches/{batch_id}", server.anthropic_delete_batch, methods=["DELETE"]
-    )
-    app.add_api_route(
-        "/v1/messages/batches/{batch_id}/cancel", server.anthropic_cancel_batch, methods=["POST"]
-    )
-    app.add_api_route(
-        "/v1/messages/batches/{batch_id}/results", server.anthropic_batch_results, methods=["GET"]
-    )
-    return TestClient(app)
+    server = env.build_openai_server(AggConfig(model_name=MODEL))
+    server.app.state.anthropic_serving_batches = AnthropicBatchesServing(runner=runner or ok)
+    return env.client(server.app)
 
 
 def _batch_body(*custom_ids):
@@ -366,21 +1026,10 @@ def _batch_body(*custom_ids):
     }
 
 
-def test_batch_routes_are_registered_on_the_standard_server():
-    standard = object.__new__(OpenAIServer)
-    standard.app = FastAPI()
-    standard.generator = SimpleNamespace(
-        _executor=SimpleNamespace(resource_governor_queue=None),
-        args=SimpleNamespace(return_perf_metrics=False),
-    )
-    standard.use_harmony = False
-    # register_routes() reads this to decide whether to mount the RL
-    # control endpoints. Building the server with object.__new__ skips
-    # __init__, so anything register_routes() touches has to be supplied.
-    standard._enable_rl_control_endpoints = False
-    standard.register_routes()
+def test_batch_routes_are_registered_on_the_standard_server(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        paths = _paths(env.build_openai_server(AggConfig()).app)
 
-    paths = {route.path for route in standard.app.routes}
     for path in (
         "/v1/messages/batches",
         "/v1/messages/batches/{batch_id}",
@@ -390,9 +1039,10 @@ def test_batch_routes_are_registered_on_the_standard_server():
         assert path in paths, f"{path} not registered"
 
 
-def test_create_batch_returns_an_in_progress_batch():
-    client = _batch_client()
-    response = client.post("/v1/messages/batches", json=_batch_body("a", "b"))
+def test_create_batch_returns_an_in_progress_batch(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _batch_client(env)
+        response = client.post("/v1/messages/batches", json=_batch_body("a", "b"))
 
     assert response.status_code == 200
     body = response.json()
@@ -402,18 +1052,20 @@ def test_create_batch_returns_an_in_progress_batch():
     assert body["request_counts"]["processing"] + body["request_counts"]["succeeded"] == 2
 
 
-def test_create_batch_rejects_duplicate_custom_ids():
-    client = _batch_client()
-    response = client.post("/v1/messages/batches", json=_batch_body("same", "same"))
+def test_create_batch_rejects_duplicate_custom_ids(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _batch_client(env)
+        response = client.post("/v1/messages/batches", json=_batch_body("same", "same"))
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
 
 
-def test_unknown_batch_says_it_is_not_found_and_explains_why():
+def test_unknown_batch_says_it_is_not_found_and_explains_why(tmp_path):
     """The in-memory limitation is the likeliest cause, so name it."""
-    client = _batch_client()
-    response = client.get("/v1/messages/batches/msgbatch_nope")
+    with isolated_serve_env(tmp_path) as env:
+        client = _batch_client(env)
+        response = client.get("/v1/messages/batches/msgbatch_nope")
 
     assert response.status_code == 404
     error = response.json()["error"]
@@ -424,13 +1076,10 @@ def test_unknown_batch_says_it_is_not_found_and_explains_why():
 def test_results_of_an_unfinished_batch_are_400_not_404():
     """404 would tell a polling client the batch never existed.
 
-    Driven directly rather than through TestClient: each TestClient call runs
-    in its own portal, so the batch's background task is not guaranteed to
-    still be in flight by the time the second request arrives, and the batch
-    would have already ended.
+    Driven on the serving class directly rather than through a client, so the
+    batch's background task is still in flight when the results are asked for.
     """
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicBatchRequestItem
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicBatchRequestItem
 
     async def scenario():
         blocked = asyncio.Event()
@@ -439,8 +1088,7 @@ def test_results_of_an_unfinished_batch_are_400_not_404():
             await blocked.wait()
             return "succeeded", {"type": "message"}
 
-        server = object.__new__(OpenAIServer)
-        server._anthropic_batch_store = AnthropicBatchStore(runner=never_finishes)
+        serving = AnthropicBatchesServing(runner=never_finishes)
         item = AnthropicBatchRequestItem(
             custom_id="a",
             params={
@@ -449,15 +1097,15 @@ def test_results_of_an_unfinished_batch_are_400_not_404():
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
-        batch = server._anthropic_batch_store.create([item])
+        batch = serving._batch_store().create([item])
         await asyncio.sleep(0)  # let the worker start and block
 
-        response = await server.anthropic_batch_results(batch.id)
+        response = await serving.anthropic_batch_results(batch.id)
         assert response.status_code == 400
         assert "still processing" in json.loads(response.body)["error"]["message"]
 
         # An id that was never issued is a genuine 404, and must stay distinct.
-        missing = await server.anthropic_batch_results("msgbatch_nope")
+        missing = await serving.anthropic_batch_results("msgbatch_nope")
         assert missing.status_code == 404
 
         blocked.set()
@@ -472,8 +1120,8 @@ def test_interrupted_batch_still_reports_counts_that_sum():
     end the batch with fewer results than requests - and request_counts is the
     number clients use to decide whether every request was accounted for.
     """
-    from tensorrt_llm.serve.anthropic_batches import AnthropicBatchStore
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicBatchRequestItem
+    from tensorrt_llm.serve.api.anthropic.batches import AnthropicBatchStore
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicBatchRequestItem
 
     async def scenario():
         blocked = asyncio.Event()
@@ -513,29 +1161,32 @@ def test_interrupted_batch_still_reports_counts_that_sum():
     asyncio.run(scenario())
 
 
-def test_finished_batch_serves_ndjson_results():
-    client = _batch_client()
-    created = client.post("/v1/messages/batches", json=_batch_body("a", "b")).json()
+def test_finished_batch_serves_ndjson_results(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _batch_client(env)
+        created = client.post("/v1/messages/batches", json=_batch_body("a", "b")).json()
 
-    for _ in range(200):
-        if (
-            client.get(f"/v1/messages/batches/{created['id']}").json()["processing_status"]
-            == "ended"
-        ):
-            break
-        time.sleep(0.01)
+        for _ in range(200):
+            if (
+                client.get(f"/v1/messages/batches/{created['id']}").json()["processing_status"]
+                == "ended"
+            ):
+                break
+            time.sleep(0.01)
 
-    response = client.get(f"/v1/messages/batches/{created['id']}/results")
+        response = client.get(f"/v1/messages/batches/{created['id']}/results")
+
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/x-ndjson")
     lines = [json.loads(line) for line in response.text.splitlines()]
     assert {line["custom_id"] for line in lines} == {"a", "b"}
 
 
-def test_list_batches_returns_a_page():
-    client = _batch_client()
-    client.post("/v1/messages/batches", json=_batch_body("a"))
-    body = client.get("/v1/messages/batches").json()
+def test_list_batches_returns_a_page(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _batch_client(env)
+        client.post("/v1/messages/batches", json=_batch_body("a"))
+        body = client.get("/v1/messages/batches").json()
 
     assert isinstance(body["data"], list) and body["data"]
     assert body["first_id"] == body["data"][0]["id"]
@@ -609,145 +1260,134 @@ def test_handle_exception_maps_status_and_counter(exception, expected_status, ex
     assert incremented == {expected_counter}
 
 
+_FAKE_DEFAULT_TEMPLATE = "FAKE-DEFAULT-TEMPLATE"
+
+
 class _FakeTokenizer:
     """Renders a prompt the way a chat template would, and counts words."""
 
-    def apply_chat_template(self, messages, **kwargs):
+    def get_chat_template(self, chat_template=None, tools=None):
+        return chat_template or _FAKE_DEFAULT_TEMPLATE
+
+    def apply_chat_template(self, messages=None, **kwargs):
+        if messages is None:
+            # The chat pipeline passes the conversation by keyword.
+            messages = kwargs.pop("conversation")
         parts = [str(m.get("content", "")) for m in messages]
         # Tools and the thinking prefix change the real prompt, so reflect them
         # here too - a count that ignored them would not be worth taking.
         for tool in kwargs.get("tools") or []:
             parts.append(str(tool))
         # A real template changes the rendered prompt, so a fake that dropped
-        # it would make any test of template plumbing pass vacuously.
+        # it would make any test of template plumbing pass vacuously. The
+        # tokenizer's own default template is not an override.
         template = kwargs.get("chat_template")
-        if template:
+        if template and template != _FAKE_DEFAULT_TEMPLATE:
             parts.append(str(template))
         return " ".join(parts)
 
-    def encode(self, text):
+    def encode(self, text, add_special_tokens=True, **kwargs):
         return text.split()
 
 
-def _anthropic_validation_handler(app):
-    """Mirror the server's handler so boundary rejections keep the envelope.
+def _count_tokens_client(env, resources):
+    """A client over the real app, counting over ``resources`` (what the renderer reads off a server).
 
-    Model-level validation fails before the route function runs, so without
-    this a bare test app answers with FastAPI's 422 shape while the real
-    server answers 400 with the Anthropic envelope -- the test would pin the
-    fixture's behaviour instead of the product's.
+    Transitional: the resources get built directly once the server assembly
+    stops reading them off the server per request.
     """
-    from fastapi.exceptions import RequestValidationError
-
-    from tensorrt_llm.serve.anthropic_adapter import anthropic_error_response
-
-    @app.exception_handler(RequestValidationError)
-    async def _handler(request, exc):  # noqa: ANN001
-        if request.url.path.startswith("/v1/messages"):
-            return anthropic_error_response(str(exc), "invalid_request_error", 400)
-        raise exc
-
-
-def _count_tokens_client():
-    app = FastAPI()
-    _anthropic_validation_handler(app)
-    server = object.__new__(OpenAIServer)
-    server.model = MODEL
-    server.tokenizer = _FakeTokenizer()
-    app.add_api_route("/v1/messages/count_tokens", server.anthropic_count_tokens, methods=["POST"])
-    return TestClient(app)
-
-
-def test_count_tokens_route_returns_a_count():
-    client = _count_tokens_client()
-
-    response = client.post(
-        "/v1/messages/count_tokens",
-        json={
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "one two three"}],
-        },
+    server = env.build_openai_server(AggConfig(model_name=MODEL))
+    server.app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+        render_resources=lambda: RenderResources.from_server(resources)
     )
+    return env.client(server.app)
+
+
+def _count_resources(chat_template=None):
+    return SimpleNamespace(tokenizer=_FakeTokenizer(), chat_template=chat_template)
+
+
+def test_count_tokens_route_returns_a_count(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _count_tokens_client(env, _count_resources())
+
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "one two three"}],
+            },
+        )
 
     assert response.status_code == 200
     assert response.json() == {"input_tokens": 3}
 
 
-def test_count_tokens_counts_the_rendered_prompt_not_the_raw_messages():
+def test_count_tokens_counts_the_rendered_prompt_not_the_raw_messages(tmp_path):
     """Tools inflate the real prompt, so they have to inflate the count."""
-    client = _count_tokens_client()
     body = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "one two three"}],
     }
+    with isolated_serve_env(tmp_path) as env:
+        client = _count_tokens_client(env, _count_resources())
 
-    bare = client.post("/v1/messages/count_tokens", json=body).json()
-    with_tools = client.post(
-        "/v1/messages/count_tokens",
-        json={
-            **body,
-            "tools": [
-                {
-                    "name": "get_weather",
-                    "input_schema": {"type": "object"},
-                }
-            ],
-        },
-    ).json()
+        bare = client.post("/v1/messages/count_tokens", json=body).json()
+        with_tools = client.post(
+            "/v1/messages/count_tokens",
+            json={
+                **body,
+                "tools": [
+                    {
+                        "name": "get_weather",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
+            },
+        ).json()
 
     assert with_tools["input_tokens"] > bare["input_tokens"]
 
 
-def test_count_tokens_honours_the_server_chat_template():
+def test_count_tokens_honours_the_server_chat_template(tmp_path):
     """A server started with --chat_template must count the prompt it renders.
 
-    The renderer only consults request.chat_template; openai_chat resolves
+    The renderer only consults request.chat_template; the chat route resolves
     `request.chat_template or self.chat_template`. Without the same resolution
     here, count_tokens reports a prompt the server never builds - the exact
     drift this endpoint exists to remove.
     """
-    app = FastAPI()
-    server = object.__new__(OpenAIServer)
-    server.model = MODEL
-    server.tokenizer = _FakeTokenizer()
     # A template that measurably inflates the rendered prompt.
-    server.chat_template = "SERVER-TEMPLATE-MARKER {{ messages }}"
-    app.add_api_route("/v1/messages/count_tokens", server.anthropic_count_tokens, methods=["POST"])
-    client = TestClient(app)
+    resources = _count_resources(chat_template="SERVER-TEMPLATE-MARKER {{ messages }}")
+    body = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "one two three"}],
+    }
+    with isolated_serve_env(tmp_path) as env:
+        client = _count_tokens_client(env, resources)
 
-    with_template = client.post(
-        "/v1/messages/count_tokens",
-        json={
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "one two three"}],
-        },
-    ).json()
+        with_template = client.post("/v1/messages/count_tokens", json=body).json()
 
-    server.chat_template = None
-    without = client.post(
-        "/v1/messages/count_tokens",
-        json={
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "one two three"}],
-        },
-    ).json()
+        resources.chat_template = None
+        without = client.post("/v1/messages/count_tokens", json=body).json()
 
     assert with_template["input_tokens"] != without["input_tokens"], (
         "server chat_template had no effect on the count, so it was ignored"
     )
 
 
-def test_count_tokens_rejects_a_malformed_request():
-    client = _count_tokens_client()
+def test_count_tokens_rejects_a_malformed_request(tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        client = _count_tokens_client(env, _count_resources())
 
-    response = client.post(
-        "/v1/messages/count_tokens",
-        json={
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "hi"}],
-            "thinking": {"type": "bogus"},
-        },
-    )
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "bogus"},
+            },
+        )
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
@@ -772,7 +1412,7 @@ def _disagg_service(servers, post_json=None):
 
 def test_count_tokens_forwards_to_a_context_worker():
     """The disagg server has no tokenizer, so the count must come from a worker."""
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -793,7 +1433,7 @@ def test_count_tokens_forwards_to_a_context_worker():
 
 def test_count_tokens_spreads_over_context_workers():
     """Round-robin: one worker must not absorb every count."""
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -818,7 +1458,7 @@ def test_count_tokens_without_context_workers_is_an_error_not_a_zero():
     Returning 0 would read as an empty prompt and silently skew a client's
     context budgeting.
     """
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicCountTokensRequest
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicCountTokensRequest
 
     service = _disagg_service([])
     request = AnthropicCountTokensRequest(model=MODEL, messages=[{"role": "user", "content": "hi"}])
@@ -874,7 +1514,7 @@ def test_post_json_sends_msgpack_the_worker_can_decode():
     """
     import msgspec
 
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -906,7 +1546,7 @@ def test_post_json_raises_on_an_error_status():
     """
     import aiohttp
 
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         AnthropicCountTokensRequest,
         AnthropicCountTokensResponse,
     )
@@ -979,29 +1619,28 @@ def test_create_batch_at_capacity_is_429_not_400():
     instead of surfacing a hard failure to the user.
 
     This pins the status mapping only. Whether the store actually refuses at
-    capacity is store policy, covered in test_anthropic_batches.py -- driving a
-    real store to its limit through TestClient is not possible anyway, since
-    each request runs in its own event loop and a batch's task does not
-    survive between them.
+    capacity is store policy, covered in test_anthropic_batches.py. Driven on
+    the serving class directly: the mapping needs no server.
     """
-    from tensorrt_llm.serve.anthropic_batches import BatchStoreFullError
+    from tensorrt_llm.serve.api.anthropic.batches import BatchStoreFullError
 
-    app = FastAPI()
-    server = object.__new__(OpenAIServer)
-    server.model = MODEL
+    async def ok(request):
+        return "succeeded", {"type": "message"}
 
     def full(_requests):
         raise BatchStoreFullError(
             "the server is holding 100 unfinished batches (limit 100); retry once one of them ends"
         )
 
-    server._anthropic_batch_store = SimpleNamespace(create=full)
-    app.add_api_route("/v1/messages/batches", server.anthropic_create_batch, methods=["POST"])
+    serving = AnthropicBatchesServing(runner=ok)
+    serving._anthropic_batch_store = SimpleNamespace(create=full)
 
-    response = TestClient(app).post("/v1/messages/batches", json=_batch_body("a"))
+    response = asyncio.run(
+        serving.anthropic_create_batch(AnthropicCreateBatchRequest(**_batch_body("a")))
+    )
 
     assert response.status_code == 429
-    body = response.json()
+    body = json.loads(response.body)
     assert body["type"] == "error"
     assert body["error"]["type"] == "rate_limit_error"
     # The message has to say what to do about it; an "invalid request" shape
@@ -1009,46 +1648,17 @@ def test_create_batch_at_capacity_is_429_not_400():
     assert "retry" in body["error"]["message"].lower()
 
 
-def test_await_disconnected_returns_immediately_for_a_synthetic_request():
-    """A batched request has no socket, so the watchdog must not poll on it.
-
-    is_disconnected() can never become true for a synthesised request, so
-    without an explicit opt-out this coroutine loops at 1Hz for the life of
-    the process -- one live task per batched request, each holding its Request
-    and RequestOutput.
-    """
-    server = object.__new__(OpenAIServer)
-    raw_request = OpenAIServer._synthetic_request(
-        {
-            "model": MODEL,
-            "max_tokens": 8,
-            "messages": [{"role": "user", "content": "hi"}],
-        }
-    )
-    promise = SimpleNamespace(finished=False, request_id="req", abort=Mock())
-
-    async def run():
-        # A real socket-backed request would never let this return; a bounded
-        # wait keeps the failure a clear timeout rather than a hung suite.
-        await asyncio.wait_for(
-            OpenAIServer.await_disconnected(server, raw_request, promise),
-            timeout=5.0,
-        )
-
-    asyncio.run(run())
-    # Returning early must not be mistaken for a disconnect.
-    promise.abort.assert_not_called()
-
-
 @pytest.mark.parametrize("limit", [0, -1, 101])
-def test_list_batches_rejects_out_of_range_limit(limit):
+def test_list_batches_rejects_out_of_range_limit(limit, tmp_path):
     """Clamping hid both a client error and a surprising page size.
 
     limit=0 became 1 rather than an error, and the page was bounded by the
     retention limit -- how many batches are kept, which has nothing to do with
-    how many fit on a page.
+    how many fit on a page. The 400 and the envelope come from the server's own
+    validation handler.
     """
-    response = _batch_client().get(f"/v1/messages/batches?limit={limit}")
+    with isolated_serve_env(tmp_path) as env:
+        response = _batch_client(env).get(f"/v1/messages/batches?limit={limit}")
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["type"] == "invalid_request_error"

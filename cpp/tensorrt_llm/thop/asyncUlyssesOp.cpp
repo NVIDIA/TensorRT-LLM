@@ -18,7 +18,7 @@
 // Async Ulysses A2A — PyTorch _SymmetricMemory CUDA-IPC backend.
 //
 // Pipeline (paired with UlyssesAttention.forward_async in
-// tensorrt_llm/_torch/visual_gen/attention_backend/parallel.py):
+// tensorrt_llm/_torch/visual_gen/attention/backends/parallel.py):
 //
 //   recv, send_h = ulysses_a2a_async_prepare(input, pg)   # default stream
 //   ev.record()
@@ -45,6 +45,7 @@
 //
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/kernels/ulyssesPermuteScatterKernel.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
@@ -112,12 +113,40 @@ public:
     {
     }
 
+    ~AsyncUlyssesOp()
+    {
+        releaseSlots();
+    }
+
+    AsyncUlyssesOp(AsyncUlyssesOp const&) = delete;
+    AsyncUlyssesOp& operator=(AsyncUlyssesOp const&) = delete;
+
     void initialize()
     {
         TLLM_CHECK_WITH_INFO(mPg, "AsyncUlyssesOp requires a torch ProcessGroup");
         TLLM_CHECK_WITH_INFO(mPg->getSize() >= 1, "ProcessGroup size must be >= 1");
         // Register the PG's group_info with PT symm-mem (one-shot per process per group).
         ensureGroupRegistered();
+    }
+
+    // Release all cached and retired slot send buffers and symmetric receive allocations.
+    // Call this only after resetting CUDA graphs and draining streams that used this group.
+    void releaseSlots() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mSlotsMutex);
+        bool const finalizing = c10d::symmetric_memory::is_finalizing();
+        for (auto& slot : mSlots)
+        {
+            freeSlotBuffers(slot, finalizing);
+        }
+        for (auto& slot : mRetiredSlots)
+        {
+            freeSlotBuffers(slot, finalizing);
+        }
+        mRetiredSlots.clear();
+        mHasCapturedGraph = false;
+        std::lock_guard<std::mutex> nextLock(mNextMutex);
+        mNextIdx = 0;
     }
 
     int getPgSize() const
@@ -239,14 +268,28 @@ public:
     // Any allocated slot's handle works — they all belong to the same group.
     void emitBarrier(int64_t timeoutMs)
     {
+        c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> handle;
+        {
+            std::lock_guard<std::mutex> lock(mSlotsMutex);
+            // All ranks allocate slots collectively in order, so the first non-null
+            // slot handle identifies the same PG-level barrier on every rank.
+            for (auto const& slot : mSlots)
+            {
+                if (slot.handle)
+                {
+                    handle = slot.handle;
+                    break;
+                }
+            }
+        }
         TLLM_CHECK_WITH_INFO(
-            mCanonicalHandle, "emitBarrier: no slot allocated yet — _prepare must precede the first _async barrier.");
+            handle, "emitBarrier: no slot allocated yet — _prepare must precede the first _async barrier.");
         // barrier() takes MILLISECONDS (its "microseconds" timeout-error text is mislabeled).
         // Default 60 s absorbs the one-time first-touch warmup barrier stall (~10-20 s on
         // 16-GPU cfg2xuly8) and still traps a real hang with a rank+channel diagnostic before
         // the SLURM wall-clock. channel=0: V/Q/K issues share one per-device side stream and
         // FIFO-serialize, so channel multiplexing (needed only across distinct streams) is moot.
-        mCanonicalHandle->barrier(/*channel=*/0, /*timeout_ms=*/timeoutMs);
+        handle->barrier(/*channel=*/0, /*timeout_ms=*/timeoutMs);
     }
 
 private:
@@ -255,8 +298,9 @@ private:
         // PT _SymmetricMemory-backed recv buffer (peer-writable).
         at::Tensor symm_tensor;
         c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> handle;
-        void* basePtr = nullptr;     // aliases symm_tensor.data_ptr()
+        void* basePtr = nullptr; // aliases symm_tensor.data_ptr()
         size_t size = 0;
+        int device = -1;
         std::vector<void*> peerPtrs; // from handle->get_buffer_ptrs()
 
         // Local-only push source (no symm-mem). cudaMalloc'd eagerly to
@@ -289,9 +333,52 @@ private:
         return idx;
     }
 
-    // Lazy collective allocator. Cached when size is sufficient; reallocates
-    // (releasing the old handle) on size-up. All ranks must reach this in the
-    // same order (collective rendezvous).
+    // Neither buffer comes from the PyTorch caching allocator.
+    static constexpr char const* kSlotMemoryLabel = tensorrt_llm::common::nativeMemoryLabels::kUlyssesA2aSlots;
+
+    // Release a slot's symmetric receive buffer and local send buffer and
+    // record the 2 * size ledger release (1x symmetric recv + 1x local send).
+    static void freeSlotBuffers(Slot& slot, bool finalizing) noexcept
+    {
+        slot.handle.reset();
+        slot.symm_tensor.reset();
+        if (slot.sendBuf != nullptr)
+        {
+            if (!finalizing)
+            {
+                int prevDev = -1;
+                bool const switchDev
+                    = (slot.device >= 0 && cudaGetDevice(&prevDev) == cudaSuccess && prevDev != slot.device);
+                if (switchDev)
+                {
+                    (void) cudaSetDevice(slot.device);
+                }
+                (void) cudaFree(slot.sendBuf);
+                (void) cudaGetLastError();
+                if (switchDev)
+                {
+                    (void) cudaSetDevice(prevDev);
+                    (void) cudaGetLastError();
+                }
+            }
+            if (slot.device >= 0)
+            {
+                auto const slotBytes = static_cast<std::int64_t>(slot.size);
+                tensorrt_llm::common::recordNativeRelease(kSlotMemoryLabel, slot.device, 2 * slotBytes);
+            }
+            slot.sendBuf = nullptr;
+            slot.sendBufBytes = 0;
+        }
+        slot.basePtr = nullptr;
+        slot.size = 0;
+        slot.device = -1;
+        slot.peerPtrs.clear();
+    }
+
+    // Lazy collective allocator. Reuses a slot when size is sufficient; on
+    // size-up, releases the replaced slot eagerly or retires it until
+    // releaseSlots() if a CUDA graph has captured earlier slots. All ranks
+    // must reach this in the same order (collective rendezvous).
     //
     // Commit-on-success: every allocation step writes to local variables
     // first, and the cached `slot` is mutated only after all steps succeed.
@@ -304,8 +391,17 @@ private:
         std::lock_guard<std::mutex> lock(mSlotsMutex);
         Slot& slot = mSlots[slotIdx];
 
+        cudaStream_t const stream = at::cuda::getCurrentCUDAStream().stream();
+        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
+        TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+        bool const isCapturing = (captureStatus != cudaStreamCaptureStatusNone);
+
         if (slot.basePtr != nullptr && slot.size >= requiredSize)
         {
+            if (isCapturing)
+            {
+                mHasCapturedGraph = true;
+            }
             return slot;
         }
 
@@ -313,10 +409,7 @@ private:
         // empty_strided_p2p + rendezvous + cudaMalloc all violate stream
         // capture invariants. Caller must warm up out-of-capture so the slot
         // is allocated and cached before any cuda_graph capture begins.
-        cudaStream_t const stream = at::cuda::getCurrentCUDAStream().stream();
-        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-        TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
-        TORCH_CHECK(captureStatus == cudaStreamCaptureStatusNone,
+        TORCH_CHECK(!isCapturing,
             "async-ulysses: slot allocation (empty_strided_p2p + rendezvous + cudaMalloc) "
             "is not graph-capture-safe. Warm up the model out-of-capture (run one forward "
             "pass before enabling cuda_graph capture) so slots are cached.");
@@ -340,32 +433,43 @@ private:
             static_cast<int>(ptrs.size()) == pSize, "get_buffer_ptrs size %zu != world_size %d", ptrs.size(), pSize);
         std::vector<void*> newPeerPtrs(ptrs.begin(), ptrs.end());
 
+        // Reserve retired-slot capacity before cudaMalloc so the commit path
+        // below cannot throw after raw device memory is allocated.
+        bool const retireOldSlot = (mHasCapturedGraph && slot.sendBuf != nullptr);
+        if (retireOldSlot)
+        {
+            mRetiredSlots.reserve(mRetiredSlots.size() + 1);
+        }
+
         // cudaMalloc last so any throw above is cleaned up by newSymmTensor /
         // newHandle RAII without leaking GPU memory.
         void* newSendBuf = nullptr;
         TLLM_CUDA_CHECK(cudaMalloc(&newSendBuf, requiredSize));
 
-        // All allocations succeeded — commit. Free old sendBuf (the raw void*
-        // isn't owned by any RAII type in Slot); the at::Tensor / intrusive_ptr
-        // fields are released by move-assign.
-        if (slot.sendBuf != nullptr)
+        // All allocations succeeded — commit.
+        // If a CUDA graph captured an earlier generation, keep the replaced
+        // slot alive in mRetiredSlots until releaseSlots() runs after graph
+        // reset so replaying that graph does not touch freed addresses.
+        if (retireOldSlot)
         {
-            (void) cudaFree(slot.sendBuf);
+            mRetiredSlots.push_back(std::move(slot));
+            slot = Slot{};
         }
+        else if (slot.sendBuf != nullptr)
+        {
+            freeSlotBuffers(slot, /*finalizing=*/false);
+        }
+        // Each slot allocates both a symmetric recv buffer and a local send buffer.
+        tensorrt_llm::common::recordNativeAllocation(
+            kSlotMemoryLabel, currentDev, 2 * static_cast<std::int64_t>(requiredSize));
         slot.symm_tensor = std::move(newSymmTensor);
         slot.handle = std::move(newHandle);
         slot.basePtr = slot.symm_tensor.data_ptr();
         slot.size = requiredSize;
+        slot.device = currentDev;
         slot.peerPtrs = std::move(newPeerPtrs);
         slot.sendBuf = newSendBuf;
         slot.sendBufBytes = requiredSize;
-
-        // Cache the first allocated handle for emitBarrier() (any handle from
-        // this PG yields the same channel-N barrier semantics).
-        if (!mCanonicalHandle)
-        {
-            mCanonicalHandle = slot.handle;
-        }
 
         return slot;
     }
@@ -376,32 +480,58 @@ private:
     std::mutex mNextMutex;
 
     std::array<Slot, kNumSlots> mSlots{};
+    std::vector<Slot> mRetiredSlots;
+    bool mHasCapturedGraph{false};
     std::mutex mSlotsMutex;
-
-    // Cached on the first slot allocation. SymmetricMemory::barrier() is a
-    // PG-level sync (any handle from this PG triggers the same channel-N
-    // barrier), so emitBarrier() can use this directly instead of scanning
-    // mSlots for a non-null handle on every call.
-    c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> mCanonicalHandle;
 };
 
-// Process-lifetime cache of AsyncUlyssesOp instances keyed by group_name.
-static std::shared_ptr<AsyncUlyssesOp> getOrCreateOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+struct OpCache
+{
+    std::mutex mutex;
+    std::map<std::string, std::shared_ptr<AsyncUlyssesOp>> ops;
+};
+
+OpCache& opCache()
+{
+    static OpCache sCache;
+    return sCache;
+}
+
+// Per-group cache of AsyncUlyssesOp instances keyed by group_name; entries
+// stay resident until released via ulysses_a2a_async_release or process exit.
+std::shared_ptr<AsyncUlyssesOp> getOrCreateOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
 {
     TLLM_CHECK_WITH_INFO(pg, "ProcessGroup is null");
-    static std::map<std::string, std::shared_ptr<AsyncUlyssesOp>> sCache;
-    static std::mutex sMutex;
+    auto& cache = opCache();
     std::string const& groupName = pg->getGroupName();
-    std::lock_guard<std::mutex> lock(sMutex);
-    auto it = sCache.find(groupName);
-    if (it != sCache.end())
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.ops.find(groupName);
+    if (it != cache.ops.end())
     {
         return it->second;
     }
     auto op = std::make_shared<AsyncUlyssesOp>(pg);
     op->initialize();
-    sCache[groupName] = op;
+    cache.ops[groupName] = op;
     return op;
+}
+
+void releaseOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+{
+    TLLM_CHECK_WITH_INFO(pg, "ProcessGroup is null");
+    std::shared_ptr<AsyncUlyssesOp> removed;
+    {
+        auto& cache = opCache();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        auto it = cache.ops.find(pg->getGroupName());
+        if (it == cache.ops.end())
+        {
+            return;
+        }
+        removed = std::move(it->second);
+        cache.ops.erase(it);
+    }
+    removed->releaseSlots();
 }
 
 // Step 1 (caller's compute stream): acquire slot ring entry + CUDA C
@@ -482,6 +612,14 @@ void ulysses_a2a_async_barrier(c10::intrusive_ptr<c10d::ProcessGroup> const& pg,
     op->emitBarrier(timeout_ms);
 }
 
+// Explicit teardown: drop the cached AsyncUlyssesOp for `pg` and immediately
+// release its send buffers and symmetric receive allocations. Callers must
+// reset any CUDA graphs and synchronize streams that used this group first.
+void ulysses_a2a_async_release(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+{
+    releaseOp(pg);
+}
+
 } // namespace
 
 #endif // ENABLE_MULTI_DEVICE
@@ -502,6 +640,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "ulysses_a2a_async_push(__torch__.torch.classes.trtllm.SendHandle send_h, "
         "__torch__.torch.classes.c10d.ProcessGroup pg) -> ()");
     m.def("ulysses_a2a_async_barrier(__torch__.torch.classes.c10d.ProcessGroup pg, int timeout_ms=60000) -> ()");
+    m.def("ulysses_a2a_async_release(__torch__.torch.classes.c10d.ProcessGroup pg) -> ()");
 }
 
 // Both ops take/return a custom-class handle, not tensors, so the dispatcher
@@ -513,5 +652,6 @@ TORCH_LIBRARY_IMPL(trtllm, CompositeExplicitAutograd, m)
     m.impl("ulysses_a2a_async_prepare", &tensorrt_llm::torch_ext::ulysses_a2a_async_prepare);
     m.impl("ulysses_a2a_async_push", &tensorrt_llm::torch_ext::ulysses_a2a_async_push);
     m.impl("ulysses_a2a_async_barrier", &tensorrt_llm::torch_ext::ulysses_a2a_async_barrier);
+    m.impl("ulysses_a2a_async_release", &tensorrt_llm::torch_ext::ulysses_a2a_async_release);
 #endif
 }

@@ -37,7 +37,7 @@ import argparse
 import pytest
 
 from tensorrt_llm import LLM
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 from tensorrt_llm.sampling_params import SamplingParams
 
 from ..conftest import llm_models_root
@@ -152,11 +152,14 @@ def llm_instance():
     """Share one V2 LLM with a fixed host tier across all eight scenarios."""
     llm = LLM(
         model=MODEL,
+        max_batch_size=8,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 4]),
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True,
             enable_block_reuse=True,
             iteration_stats_interval=1,
             host_cache_size=HOST_CACHE_SIZE,
+            max_tokens=8192,
         ),
         enable_iter_perf_stats=True,
         return_perf_metrics=True,

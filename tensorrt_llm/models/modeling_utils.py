@@ -22,7 +22,8 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Union
+from typing import (TYPE_CHECKING, Dict, Generator, List, Optional, Sequence,
+                    Union)
 
 from pydantic import Field, PrivateAttr
 
@@ -45,6 +46,7 @@ __all__ = [
     'QuantConfig',
     'LayerQuantConfig',
     'QuantAlgo',
+    'module_name_matches',
 ]
 
 
@@ -121,6 +123,34 @@ class SpeculativeDecodingMode(IntFlag):
             return SpeculativeDecodingMode.SAVE_HIDDEN_STATES
         else:
             assert False, "Unknown speculative_decoding_mode " + args.speculative_decoding_mode
+
+
+def module_name_matches(name: str, patterns: Sequence[str]) -> bool:
+    """Check if a module name matches one of the patterns.
+
+    ``QuantConfig.is_module_excluded_from_quantization`` gives the rules.
+
+    Args:
+        name (str): The name of the module.
+        patterns (Sequence[str]): The patterns to match against.
+
+    Returns:
+        bool: True if the name matches a pattern, False otherwise.
+    """
+    candidate = name
+    while True:
+        for pattern in patterns:
+            if pattern.startswith("re:"):
+                if re.fullmatch(pattern[3:], candidate):
+                    return True
+            elif fnmatch.fnmatchcase(candidate, pattern):
+                return True
+            elif pattern.endswith(".*") and fnmatch.fnmatchcase(
+                    candidate, pattern[:-2]):
+                return True
+        if '.' not in candidate:
+            return False
+        candidate = candidate.rsplit('.', 1)[0]
 
 
 class QuantConfig(StrictBaseModel):
@@ -266,20 +296,7 @@ class QuantConfig(StrictBaseModel):
         """
         if self.exclude_modules is None:
             return False
-        candidate = name
-        while True:
-            for exclude_module in self.exclude_modules:
-                if exclude_module.startswith("re:"):
-                    if re.fullmatch(exclude_module[3:], candidate):
-                        return True
-                elif fnmatch.fnmatchcase(candidate, exclude_module):
-                    return True
-                elif exclude_module.endswith(".*") and fnmatch.fnmatchcase(
-                        candidate, exclude_module[:-2]):
-                    return True
-            if '.' not in candidate:
-                return False
-            candidate = candidate.rsplit('.', 1)[0]
+        return module_name_matches(name, self.exclude_modules)
 
     # NOTE: this is kept for backward compatibility with external libraries (e.g., modelopt).
     # For new code, prefer directly using QuantConfig(**config) instead.
@@ -511,9 +528,9 @@ class PretrainedConfig:
             config = json.load(f)
         obj = cls.from_dict(config)
         if obj.quantization.quant_algo == QuantAlgo.MIXED_PRECISION:
+            layer_config_path = str(config_file).replace(
+                'config.json', 'quant_cfg.json')
             try:
-                layer_config_path = str(config_file).replace(
-                    'config.json', 'quant_cfg.json')
                 obj.to_layer_quant_config(layer_config_path)
             except Exception as e:
                 raise RuntimeError(

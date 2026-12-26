@@ -16,7 +16,7 @@
 import os
 import time
 from io import BytesIO
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 
 import diffusers
 import PIL.Image
@@ -26,7 +26,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from diffusers.video_processor import VideoProcessor
 from transformers import AutoTokenizer, UMT5EncoderModel
 
-from tensorrt_llm._torch.visual_gen.attention_backend.sparse.vsa import (
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import (
     VSAMetadataBuilder,
     set_vsa_forward_context,
 )
@@ -39,6 +39,9 @@ from tensorrt_llm._torch.visual_gen.models.wan.defaults import (
     get_wan_extra_param_specs,
 )
 from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan_utils import retrieve_latents
+from tensorrt_llm._torch.visual_gen.modules.vae.parallel_vae_interface import (
+    ParallelVAEResolutionError,
+)
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
@@ -120,6 +123,9 @@ _WAN_TWO_TRANSFORMER_OFFLOAD_STAGES = (
         "nvidia/Wan2.2-T2V-A14B-Diffusers-FP8",
         "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
     ],
+    # enable_fp8_block_fusions: static-FP8 checkpoints fuse each block's GEMM bias/GELU/FP8
+    # outputs and residual + norm + FP8 quantization (opt-in).
+    defaults={"enable_fp8_block_fusions": False},
     doc="Wan 2.1 & 2.2 text-to-video family.",
     supports_nvfp4_vae=True,
 )
@@ -138,14 +144,11 @@ class WanPipeline(BasePipeline):
         # Fixed latent for reproducible benchmarking (e.g. MLPerf).
         # Set TRTLLM_VIDEO_FIXED_LATENT_PATH to a .pt file containing a pre-sampled
         # noise tensor; it will be used in place of freshly sampled random latents for
-        # all T2V requests.  Loaded once at server startup, reused across requests.
+        # all T2V requests. Loaded on first use: torch.load fails under MetaInitMode.
         self._fixed_latent: Optional[torch.Tensor] = None
-        _fixed_latent_path = os.environ.get("TRTLLM_VIDEO_FIXED_LATENT_PATH")
-        if _fixed_latent_path:
-            self._fixed_latent = torch.load(_fixed_latent_path, weights_only=True)
-            logger.warning(
-                f"Loaded fixed latent from {_fixed_latent_path}, shape={self._fixed_latent.shape}"
-            )
+        self._fixed_latent_path: Optional[str] = (
+            os.environ.get("TRTLLM_VIDEO_FIXED_LATENT_PATH") or None
+        )
 
         super().__init__(pipeline_config)
         # CUDA graphs capture the VSA partition/mask tensor addresses. Keep
@@ -159,7 +162,13 @@ class WanPipeline(BasePipeline):
         super().cleanup()
         self._vsa_metadata_builder.clear()
 
-    def _compute_wan_timestep_embedding(self, module, timestep=None, **kwargs):
+    def _compute_wan_timestep_embedding(
+        self,
+        module: WanTransformer3DModel,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
         """Compute timestep embedding for WAN transformer.
 
         WAN uses a condition_embedder with timesteps_proj and time_embedder layers.
@@ -170,14 +179,21 @@ class WanPipeline(BasePipeline):
         # The forward path receives normalized timesteps. TeaCache coefficients
         # were calibrated against WAN's raw scheduler timestep scale.
         timestep_for_embedding = timestep * self.scheduler.config.num_train_timesteps
+        if timestep_for_embedding.ndim == 2:
+            timestep_seq_len = timestep_for_embedding.shape[1]
+            timestep_for_embedding = timestep_for_embedding.flatten()
+        else:
+            timestep_seq_len = None
         t_freq = ce.timesteps_proj(timestep_for_embedding)
+        if timestep_seq_len is not None:
+            t_freq = t_freq.unflatten(0, (-1, timestep_seq_len))
 
         # Cast to embedder's dtype (avoid int8 quantized layers)
         te_dtype = next(iter(ce.time_embedder.parameters())).dtype
         if t_freq.dtype != te_dtype and te_dtype != torch.int8:
             t_freq = t_freq.to(te_dtype)
 
-        t_emb = ce.time_embedder(t_freq)
+        t_emb = ce.time_embedder(t_freq).type_as(encoder_hidden_states)
 
         teacache = self.pipeline_config.teacache
         if teacache is not None and teacache.use_ret_steps:
@@ -325,7 +341,7 @@ class WanPipeline(BasePipeline):
 
         if PipelineComponent.SCHEDULER not in skip_components:
             logger.info("Loading scheduler...")
-            sched_cfg = FlowMatchEulerDiscreteScheduler.load_config(
+            sched_cfg: dict[str, Any] = FlowMatchEulerDiscreteScheduler.load_config(
                 checkpoint_dir, subfolder=PipelineComponent.SCHEDULER
             )
             scheduler_class_name = sched_cfg.get("_class_name", "FlowMatchEulerDiscreteScheduler")
@@ -448,7 +464,7 @@ class WanPipeline(BasePipeline):
                 width=width,
                 num_frames=num_frames,
                 num_inference_steps=steps,
-                guidance_scale=5.0,
+                guidance_scale=self.default_generation_params["guidance_scale"],
                 seed=42,
                 max_sequence_length=512,
             )
@@ -597,14 +613,17 @@ class WanPipeline(BasePipeline):
         # Prepare Latents. Pure noise for T2V. Image-conditioned latent for Wan 2.25B I2V
         i2v_condition = None
         i2v_first_frame_mask = None
+        fixed_latent = None
         if is_i2v:
+            self.validate_parallel_vae_resolution(height, width)
             latents, i2v_condition, i2v_first_frame_mask = self._prepare_latents_wan22_5B_i2v(
                 batch_size, image, height, width, num_frames, generator
             )
-        elif self._fixed_latent is not None:
-            latents = self._fixed_latent.to(device=self.device, dtype=self.dtype)
+        elif (fixed_latent := self._get_fixed_latent()) is not None:
+            latents = fixed_latent.to(device=self.device, dtype=self.dtype)
         else:
             latents = self._prepare_latents(batch_size, height, width, num_frames, generator)
+        self._validate_decode_latent_resolution(latents, fixed_latent=fixed_latent is not None)
         logger.debug(f"Latents shape: {latents.shape}")
 
         self.scheduler.set_timesteps(num_inference_steps, device=self.device)
@@ -671,21 +690,14 @@ class WanPipeline(BasePipeline):
             else:
                 current_model = self.transformer
 
-            # Build the Wan 2.2 TI2V-5B timestep: per-patch 2D for I2V, per-batch 1D for T2V
-            if self.is_wan22_5b:
+            # Wan 2.2 5B I2V uses a distinct timestep for the reference frame.
+            if self.is_wan22_5b and is_i2v:
                 _, ph, pw = self.transformer.config.patch_size
-                if is_i2v:
-                    # I2V: timestep 0 for reference image, current_t for noisy frames
-                    patch_ts = i2v_first_frame_mask[0, 0, :, ::ph, ::pw] * current_t
-                    timestep = patch_ts.flatten().unsqueeze(0).expand(latents.shape[0], -1)
-                else:
-                    # T2V: current_t is uniform across all patches, so keep the
-                    # timestep 1-D per batch. The transformer broadcasts one
-                    # modulation row per batch element instead of embedding
-                    # batch*seq_len identical rows, and a 1-D timestep keeps
-                    # TeaCache's timestep-embedding hook working (diffusers'
-                    # get_timestep_embedding requires a 1-D input).
-                    timestep = current_t.reshape(1).expand(latents.shape[0])
+                patch_ts = i2v_first_frame_mask[0, 0, :, ::ph, ::pw] * current_t
+                timestep = patch_ts.flatten().unsqueeze(0).expand(latents.shape[0], -1)
+            else:
+                # All samples share one scheduler timestep.
+                timestep = current_t.reshape(1)
 
             with self.offloader.context_if_requested(transformer_component_name):
                 if _vsa_active and _vsa_builder is not None:
@@ -803,6 +815,26 @@ class WanPipeline(BasePipeline):
         neg_embeds = get_embeds(neg_prompt)
 
         return prompt_embeds, neg_embeds
+
+    def _get_fixed_latent(self) -> Optional[torch.Tensor]:
+        """Fixed latent, loaded on first use; subclasses must call this."""
+        if self._fixed_latent is None and self._fixed_latent_path is not None:
+            self._fixed_latent = torch.load(self._fixed_latent_path, weights_only=True)
+            logger.warning(
+                f"Loaded fixed latent from {self._fixed_latent_path}, "
+                f"shape={self._fixed_latent.shape}"
+            )
+        return self._fixed_latent
+
+    def _validate_decode_latent_resolution(
+        self, latents: torch.Tensor, *, fixed_latent: bool
+    ) -> None:
+        try:
+            self.validate_parallel_vae_resolution(latents.shape[-2], latents.shape[-1], latent=True)
+        except ParallelVAEResolutionError as exc:
+            if fixed_latent:
+                raise RuntimeError(f"Configured fixed latent cannot be split: {exc}") from exc
+            raise
 
     @nvtx_range("_prepare_latents", color="blue")
     def _prepare_latents(

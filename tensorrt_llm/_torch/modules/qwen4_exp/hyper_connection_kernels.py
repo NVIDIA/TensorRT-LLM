@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.custom_ops.fast_custom_op import fast_custom_op
 from tensorrt_llm._utils import get_sm_version
 
 #: Widest element block ``hc_combine_norm`` will ask for in one tile. 4096
@@ -43,7 +44,7 @@ def _hc_silu_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < width
     if launch_with_pdl:
@@ -63,7 +64,7 @@ def _hc_silu_kernel(
     )
 
 
-@torch.library.custom_op("trtllm::qwen4_exp_hc_silu", mutates_args=())
+@fast_custom_op("trtllm::qwen4_exp_hc_silu", mutates_args=(), device_types=None)
 def hc_silu(input: torch.Tensor, hc_count: int) -> torch.Tensor:
     """Fuse the HC scaling and SiLU applied after the down projection."""
     if input.ndim != 2 or not input.is_cuda or input.stride(1) != 1:
@@ -110,7 +111,7 @@ def _hc_gate_mix_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     offsets_inner = tile * block_size + tl.arange(0, block_size)
     mask = offsets_inner < hidden_size
@@ -141,7 +142,7 @@ def _hc_gate_mix_kernel(
     )
 
 
-@torch.library.custom_op("trtllm::qwen4_exp_hc_gate_mix", mutates_args=())
+@fast_custom_op("trtllm::qwen4_exp_hc_gate_mix", mutates_args=(), device_types=None)
 def hc_gate_mix(
     input: torch.Tensor,
     gate: torch.Tensor,
@@ -206,7 +207,7 @@ def _hc_combine_kernel(
     block_size: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     offsets_inner = tile * block_size + tl.arange(0, block_size)
     mask = offsets_inner < hidden_size
@@ -318,7 +319,7 @@ def _hc_combine_norm_kernel(
     padded_tiles: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
     tile_ids = tl.arange(0, padded_tiles)
     offsets_inner = tile_ids[:, None] * block_size + tl.arange(0, block_size)[None, :]
@@ -360,7 +361,7 @@ def _hc_combine_norm_kernel(
     tl.store(normed_ptr + row * stride_normed + offsets, normed, mask=mask)
 
 
-@torch.library.custom_op("trtllm::qwen4_exp_hc_combine_norm", mutates_args=())
+@fast_custom_op("trtllm::qwen4_exp_hc_combine_norm", mutates_args=(), device_types=None)
 def hc_combine_norm(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -471,7 +472,7 @@ def _hc_moe_finalize_combine_norm_kernel(
     padded_tiles: tl.constexpr,
     launch_with_pdl: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
     tile_ids = tl.arange(0, padded_tiles)
     offsets_inner = tile_ids[:, None] * block_size + tl.arange(0, block_size)[None, :]

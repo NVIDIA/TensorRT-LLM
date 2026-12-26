@@ -9,10 +9,11 @@ unchanged from the retired Triton reference copies.
 
 import pytest
 import torch
-from conftest import launch_split_scores as _launch_split_scores
-from conftest import make_cute_buffers as _make_cute_buffers
-from conftest import stage_score_metadata as _stage_score_metadata
-from conftest import write_block_offsets as _write_block_offsets
+
+from .conftest import launch_split_scores as _launch_split_scores
+from .conftest import make_cute_buffers as _make_cute_buffers
+from .conftest import stage_score_metadata as _stage_score_metadata
+from .conftest import write_block_offsets as _write_block_offsets
 
 _SM100_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
@@ -297,9 +298,9 @@ def test_union_fusion_giant_scratch_unaligned_start(max_requests: int) -> None:
     ref_tri = _make_cute_buffers(eviction_mode="per_head", max_requests=request_count, **common)
     page_ids = torch.arange(num_pages, dtype=torch.int32, device=device)
     for staged in (tri, ref_tri):
-        staged._block_offsets_device.zero_()
-        staged._block_offsets_device[0, :request_count, 0, :num_pages] = 2 * page_ids
-        staged._block_offsets_device[0, :request_count, 1, :num_pages] = 2 * page_ids + 1
+        staged.compaction.block_offsets.zero_()
+        staged.compaction.block_offsets[0, :request_count, 0, :num_pages] = 2 * page_ids
+        staged.compaction.block_offsets[0, :request_count, 1, :num_pages] = 2 * page_ids + 1
 
     source_lengths = torch.zeros(max_requests, dtype=torch.int32, device=device)
     prompt_lengths = torch.zeros(max_requests, dtype=torch.int32, device=device)

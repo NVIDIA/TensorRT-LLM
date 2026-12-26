@@ -16,13 +16,21 @@
  */
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
+
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
+
+//! Philox subsequences from here up hold per-row streams: a row with its own seed/offset draws
+//! from subsequence kPerRowSubsequenceBase | offset. A shared seed/offset makes the row index
+//! the subsequence, which never reaches them. The speculative acceptance kernels follow the
+//! same convention.
+constexpr uint64_t kPerRowSubsequenceBase = 1ULL << 63;
 
 //! \brief Inputs and outputs of the fused sampler.
 //!
@@ -42,9 +50,14 @@ struct FusedSamplingParams
 {
     //! Input [numRows, vocabSize] of type T. Not modified.
     void const* logits{nullptr};
-    //! Input [numRows]. Per-row temperature. The greedy sentinel (a very small value)
-    //! makes the softmax one-hot, which is how a greedy row returns its argmax natively.
+    //! Input [numRows]. Per-row temperature; rows at or below greedyTemperatureThreshold are greedy.
     float const* temperatures{nullptr};
+    //! A row whose temperature is at or below this is greedy: its token is the argmax, the
+    //! lowest index among equal maxima (torch.argmax's rule), and its distribution is the
+    //! one-hot of that token, whatever the row's other parameters say. Exact ties therefore
+    //! cannot be drawn from, which a small temperature alone would do. 0 (the default) makes
+    //! only a non-positive temperature greedy.
+    float greedyTemperatureThreshold{0.0f};
     //! Input [numRows], optional. Per-row k. Any value >= vocabSize (including the
     //! INT32_MAX disable sentinel) or <= 0 disables top-k for that row.
     int32_t const* topKs{nullptr};
@@ -58,7 +71,12 @@ struct FusedSamplingParams
     //! call is legal inside a captured CUDA graph.
     uint64_t const* seed{nullptr};
     uint64_t const* offset{nullptr};
-    //! Whether seed/offset carry one entry per row rather than a single shared entry.
+    //! Whether seed/offset carry one entry per row (a single-row call included) rather
+    //! than one entry shared by several rows. A shared entry makes the row index the
+    //! Philox subsequence, so rows still draw independent streams. A per-row offset
+    //! instead names the row's own subsequence: its draws then depend only on its own
+    //! seed/offset, not on its position in the batch, and rows need only distinct
+    //! offsets, however many values each one draws.
     bool perRowRng{false};
 
     //! Output [numRows], optional. Sampled token ids.
@@ -77,4 +95,5 @@ template <typename T>
 void invokeFusedSampling(FusedSamplingParams const& params, cudaStream_t stream);
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

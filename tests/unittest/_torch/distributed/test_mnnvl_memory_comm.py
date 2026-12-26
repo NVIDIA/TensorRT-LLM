@@ -32,8 +32,12 @@ from collections.abc import Iterator
 import pytest
 import torch
 
-from tensorrt_llm import _mnnvl_utils
-from tensorrt_llm._mnnvl_utils import HelixCpMnnvlMemory, MnnvlMemory, ProcessGroupComm
+from tensorrt_llm._torch.distributed import mnnvl_memory as _mnnvl_utils
+from tensorrt_llm._torch.distributed.mnnvl_memory import (
+    HelixCpMnnvlMemory,
+    MnnvlMemory,
+    ProcessGroupComm,
+)
 from tensorrt_llm._torch.models.modeling_utils import MetaInitException, MetaInitMode
 
 
@@ -163,6 +167,7 @@ def test_get_comm_is_cached(ray_mode: None, monkeypatch: pytest.MonkeyPatch) -> 
     rebuilt = MnnvlMemory.get_comm(changed_mapping)
 
     assert rebuilt is not first
+    assert isinstance(rebuilt, ProcessGroupComm)
     assert rebuilt._pg is changed_mapping.tp_group_pg
 
 

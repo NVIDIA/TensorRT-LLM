@@ -154,7 +154,5 @@ class TestWan22T2V_TeaCache:
     """Wan2.2-T2V-A14B  480x832  dual-stage TeaCache."""
 
     def test_wan22_t2v_teacache_forward_runs(self, wan22_t2v_pipeline):
-        _assert_dual_stage_teacache(wan22_t2v_pipeline, height=480, width=832)
-
-    def test_wan22_t2v_teacache_two_backends_initialized(self, wan22_t2v_pipeline):
         assert len(wan22_t2v_pipeline.cache_accelerator.backends) == 2
+        _assert_dual_stage_teacache(wan22_t2v_pipeline, height=480, width=832)

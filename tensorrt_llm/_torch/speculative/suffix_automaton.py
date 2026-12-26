@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """
 Suffix Automaton Speculative Decoding Module
 
@@ -28,6 +30,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings.internal import suffix_automaton as _sa_native
 from tensorrt_llm.logger import logger as trtllm_logger
 
+from ..host_completion import synchronize_stream
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..pyexecutor.scheduler import ScheduledRequests
@@ -193,6 +196,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         self._gpu_match_len: Optional[torch.Tensor] = None
         self._gpu_draft_tokens: Optional[torch.Tensor] = None
         self._gpu_batch_indices: Optional[torch.Tensor] = None
+        self._gpu_nondummy_mask: Optional[torch.Tensor] = None
 
         # Global pool buffers (allocated lazily in _ensure_workspace)
         self._gpu_active_slot_mask: Optional[torch.Tensor] = None
@@ -423,7 +427,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         # Stream-ordered: the non_blocking copies above are on the current
         # stream, so any kernel launched on the same stream afterwards will
         # see the updated values. No device-wide sync needed.
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
 
     def extend(
         self,
@@ -703,6 +707,9 @@ class SuffixAutomatonManager(BaseResourceManager):
         self._gpu_match_len = None
         self._gpu_draft_tokens = None
         self._gpu_batch_indices = None
+        self._gpu_nondummy_mask = None
+        self._cpu_batch_indices = None
+        self._cpu_nondummy_mask = None
         self._gpu_active_slot_mask = None
         self._gpu_match_slot = None
         self._pending_mask_updates.clear()

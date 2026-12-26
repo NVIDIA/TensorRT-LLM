@@ -13,10 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ipaddress
+import os
 import socket
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
+
+_RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
 
 # Try to import the transfer agent binding module
 try:
@@ -30,6 +36,32 @@ except ImportError:
     HAS_TRANSFER_AGENT = False
     HAS_NIXL = False
     HAS_MOONCAKE = False
+
+
+def _run_in_ucx_subprocess(script: str, env_overrides: dict[str, str] | None = None) -> None:
+    """Run a UCX-specific NIXL test in an isolated child process.
+
+    Keeps the native backend selector's std::call_once cache and UCX_TLS overrides from leaking
+    into the parent pytest process (which may run under TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC or
+    IB transports). Deliberately does NOT clear UCX_NET_DEVICES (cluster images pin it to a
+    bindable NIC).
+    """
+    env = dict(os.environ)
+    env["TRTLLM_NIXL_KVCACHE_BACKEND"] = "UCX"
+    env["UCX_TLS"] = "^ib,gdr_copy"
+    if env_overrides:
+        env.update(env_overrides)
+    res = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, (
+        f"UCX subprocess failed (rc={res.returncode}):\n"
+        f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+    )
 
 
 def _host_has_routable_ipv4():
@@ -312,6 +344,10 @@ def test_base_agent_config_default():
     assert config is not None
     assert config.rank is None
     assert config.world_size is None
+    assert config.progress_thread_delay_us == 0
+    assert config.num_workers == 0
+    assert config.enable_numa_affinity is False
+    assert config.numa_node is None
 
 
 @pytest.mark.cpu_only
@@ -325,6 +361,10 @@ def test_base_agent_config_custom():
     backend_params = {"key1": "value1", "key2": "value2"}
     rank = 2
     world_size = 4
+    progress_thread_delay_us = 2000
+    num_workers = 4
+    enable_numa_affinity = True
+    numa_node = 1
 
     config = tab.BaseAgentConfig(
         name=name,
@@ -335,6 +375,10 @@ def test_base_agent_config_custom():
         backend_params=backend_params,
         rank=rank,
         world_size=world_size,
+        progress_thread_delay_us=progress_thread_delay_us,
+        num_workers=num_workers,
+        enable_numa_affinity=enable_numa_affinity,
+        numa_node=numa_node,
     )
 
     assert config.name == name
@@ -345,6 +389,10 @@ def test_base_agent_config_custom():
     assert config.backend_params == backend_params
     assert config.rank == rank
     assert config.world_size == world_size
+    assert config.progress_thread_delay_us == progress_thread_delay_us
+    assert config.num_workers == num_workers
+    assert config.enable_numa_affinity == enable_numa_affinity
+    assert config.numa_node == numa_node
 
 
 @pytest.mark.cpu_only
@@ -375,6 +423,18 @@ def test_base_agent_config_readwrite():
 
     config.world_size = 2
     assert config.world_size == 2
+
+    config.progress_thread_delay_us = 1500
+    assert config.progress_thread_delay_us == 1500
+
+    config.num_workers = 3
+    assert config.num_workers == 3
+
+    config.enable_numa_affinity = True
+    assert config.enable_numa_affinity is True
+
+    config.numa_node = 0
+    assert config.numa_node == 0
 
 
 @pytest.mark.cpu_only
@@ -493,6 +553,232 @@ class TestNixlTransferAgent:
         host = connection_info.rsplit(":", 1)[0]
         assert not host.startswith("["), f"expected an IPv4 address, got IPv6 {connection_info!r}"
         ipaddress.IPv4Address(host)
+
+    def test_parse_cpu_list(self) -> None:
+        """Test Linux sysfs cpulist parser used for NUMA affinity."""
+        assert tab.NixlTransferAgent.parse_cpu_list("0-3,8,10-12\n") == [0, 1, 2, 3, 8, 10, 11, 12]
+        assert tab.NixlTransferAgent.parse_cpu_list(" 4 ") == [4]
+        assert tab.NixlTransferAgent.parse_cpu_list("2-4,3-5") == [2, 3, 4, 5]
+        for bad in ("", "   ", "5-2", "-1", "0,", ",0", "0-1-2", "abc", "0,abc"):
+            assert tab.NixlTransferAgent.parse_cpu_list(bad) == []
+
+    def test_role_isolated_delay_workers_and_numa_affinity(self) -> None:
+        """Agents in one process keep isolated progress delays, worker counts, and NUMA affinity."""
+        _run_in_ucx_subprocess(
+            """
+            import contextlib
+            import glob
+            import os
+            import tensorrt_llm.tensorrt_llm_transfer_agent_binding as tab
+
+            # Values above INT_MAX would turn negative when NIXL/UCX casts to int for poll().
+            try:
+                tab.NixlTransferAgent(
+                    tab.BaseAgentConfig(
+                        name="agent_overflow_delay",
+                        use_prog_thread=True,
+                        progress_thread_delay_us=(1 << 31),
+                    )
+                )
+            except RuntimeError as exc:
+                assert "progressThreadDelayUs" in str(exc), str(exc)
+            else:
+                raise AssertionError("Expected RuntimeError for progressThreadDelayUs > INT_MAX")
+
+            caller_affinity_before = (
+                os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+            )
+
+            # Pick a NUMA node that overlaps but strictly narrows the caller's CPU mask so
+            # affinity narrowing, spawned-thread inheritance, and caller restoration are exercised.
+            narrowing_node = None
+            narrowing_overlap = set()
+            if caller_affinity_before:
+                for path in sorted(glob.glob("/sys/devices/system/node/node*/cpulist")):
+                    node_name = os.path.basename(os.path.dirname(path))
+                    if not node_name.startswith("node") or not node_name[4:].isdigit():
+                        continue
+                    try:
+                        with open(path) as f:
+                            node_cpus = set(tab.NixlTransferAgent.parse_cpu_list(f.read()))
+                    except OSError:
+                        continue
+                    overlap = caller_affinity_before & node_cpus
+                    if overlap and len(overlap) < len(caller_affinity_before):
+                        narrowing_node = int(node_name[4:])
+                        narrowing_overlap = overlap
+                        break
+
+            disagg_cfg = tab.BaseAgentConfig(
+                name="agent_disagg_role",
+                use_prog_thread=True,
+                use_listen_thread=False,
+                progress_thread_delay_us=2000,
+                num_workers=10,
+                backend_params={"num_threads": "8"},
+                enable_numa_affinity=True,
+                numa_node=narrowing_node,
+            )
+            remote_kv_cfg = tab.BaseAgentConfig(
+                name="agent_remote_kv_role",
+                use_prog_thread=True,
+                use_listen_thread=False,
+                progress_thread_delay_us=0,
+                backend_params={"num_workers": "invalid", "num_threads": "8"},
+                enable_numa_affinity=False,
+            )
+
+            with contextlib.ExitStack() as stack:
+                tids_before = (
+                    set(os.listdir("/proc/self/task")) if os.path.isdir("/proc/self/task") else set()
+                )
+                disagg_agent = tab.NixlTransferAgent(disagg_cfg)
+                stack.callback(disagg_agent.shutdown)
+
+                if narrowing_node is not None:
+                    assert disagg_agent.numa_node == narrowing_node
+                    assert os.sched_getaffinity(0) == caller_affinity_before
+                    if os.path.isdir("/proc/self/task"):
+                        new_tids = [
+                            int(t)
+                            for t in (set(os.listdir("/proc/self/task")) - tids_before)
+                            if t.isdigit()
+                        ]
+                        assert new_tids, "expected NIXL progress/worker threads to be spawned"
+                        observed_tids = 0
+                        for tid in new_tids:
+                            try:
+                                assert os.sched_getaffinity(tid) <= narrowing_overlap
+                                observed_tids += 1
+                            except ProcessLookupError:
+                                pass
+                        assert observed_tids >= 1, "expected at least one live NIXL thread to observe"
+
+                remote_kv_agent = tab.NixlTransferAgent(remote_kv_cfg)
+                stack.callback(remote_kv_agent.shutdown)
+
+                assert disagg_agent.progress_thread_delay_us == 2000
+                # 10 total workers - 8 dedicated num_threads workers = 2 effective shared UCX workers.
+                assert disagg_agent.num_workers == 2
+                assert remote_kv_agent.progress_thread_delay_us == 0
+                # Invalid num_workers falls back to 1 shared worker (9 total - 8 dedicated).
+                assert remote_kv_agent.num_workers == 1
+                assert remote_kv_agent.numa_node is None
+            """
+        )
+
+    def test_dram_coalesced_transfer(self) -> None:
+        """Contiguous multi-page DRAM transfers coalesce safely and honor peer reload replacement."""
+        if not HAS_TORCH:
+            pytest.skip("PyTorch required for DRAM tensor allocation")
+
+        _run_in_ucx_subprocess(
+            """
+            import contextlib
+            import torch
+            import tensorrt_llm.tensorrt_llm_transfer_agent_binding as tab
+
+            num_pages = 16
+            page_elems = 1024
+            src = torch.arange(num_pages * page_elems, dtype=torch.int32)
+            dst = torch.zeros_like(src)
+            page_bytes = page_elems * src.element_size()
+
+            cfg_a = tab.BaseAgentConfig(
+                name="dram_coal_a", use_prog_thread=True, progress_thread_delay_us=0, num_workers=1
+            )
+            cfg_b = tab.BaseAgentConfig(
+                name="dram_coal_b",
+                use_prog_thread=True,
+                progress_thread_delay_us=2000,
+                num_workers=2,
+            )
+            src_reg = tab.MemoryDescs(
+                tab.MemoryType.DRAM, [tab.MemoryDesc(src.data_ptr(), src.nbytes, 0)]
+            )
+            dst_reg = tab.MemoryDescs(
+                tab.MemoryType.DRAM, [tab.MemoryDesc(dst.data_ptr(), dst.nbytes, 0)]
+            )
+
+            transfer_in_flight = False
+            body_ok = False
+
+            def _deregister_memory(agent, reg):
+                if transfer_in_flight:
+                    return
+                if body_ok:
+                    agent.deregister_memory(reg)
+                    return
+                try:
+                    agent.deregister_memory(reg)
+                except RuntimeError:
+                    pass
+
+            with contextlib.ExitStack() as stack:
+                agent_a = tab.NixlTransferAgent(cfg_a)
+                stack.callback(agent_a.shutdown)
+                agent_b = tab.NixlTransferAgent(cfg_b)
+                stack.callback(agent_b.shutdown)
+
+                agent_a.register_memory(src_reg)
+                stack.callback(_deregister_memory, agent_a, src_reg)
+                agent_b.register_memory(dst_reg)
+                stack.callback(_deregister_memory, agent_b, dst_reg)
+
+                # Exercise the full wire serialization/deserialization path for the optional DRAM table.
+                peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
+                agent_a.load_remote_agent("dram_coal_b", peer_desc)
+
+                order = list(range(num_pages - 1, -1, -1))
+                src_descs = tab.MemoryDescs(
+                    tab.MemoryType.DRAM,
+                    [tab.MemoryDesc(src.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+                )
+                dst_descs = tab.MemoryDescs(
+                    tab.MemoryType.DRAM,
+                    [tab.MemoryDesc(dst.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+                )
+                req = tab.TransferRequest(tab.TransferOp.WRITE, src_descs, dst_descs, "dram_coal_b")
+                transfer_in_flight = True
+                status = agent_a.submit_transfer_requests(req)
+                state = status.wait(timeout_ms=5000)
+                if state != tab.TransferState.IN_PROGRESS:
+                    transfer_in_flight = False
+                    status.release()
+                assert state == tab.TransferState.SUCCESS
+                assert agent_a.last_submitted_desc_count == 1
+                assert torch.equal(src, dst)
+
+                # Reload the same peer with a backend-only descriptor (no DRAM region table):
+                # stale DRAM bounds must be erased so the transfer falls back to uncoalesced spans.
+                dst.zero_()
+                agent_a.load_remote_agent(
+                    "dram_coal_b", tab.AgentDesc(peer_desc.backend_agent_desc)
+                )
+                src_descs_2 = tab.MemoryDescs(
+                    tab.MemoryType.DRAM,
+                    [tab.MemoryDesc(src.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+                )
+                dst_descs_2 = tab.MemoryDescs(
+                    tab.MemoryType.DRAM,
+                    [tab.MemoryDesc(dst.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+                )
+                req_2 = tab.TransferRequest(
+                    tab.TransferOp.WRITE, src_descs_2, dst_descs_2, "dram_coal_b"
+                )
+                transfer_in_flight = True
+                status_2 = agent_a.submit_transfer_requests(req_2)
+                state_2 = status_2.wait(timeout_ms=5000)
+                if state_2 != tab.TransferState.IN_PROGRESS:
+                    transfer_in_flight = False
+                    status_2.release()
+                assert state_2 == tab.TransferState.SUCCESS
+                assert agent_a.last_submitted_desc_count == num_pages
+                assert torch.equal(src, dst)
+                body_ok = True
+            """,
+            env_overrides={"TRTLLM_NIXL_DISABLE_COALESCE": "0"},
+        )
 
 
 # =============================================================================
@@ -764,6 +1050,98 @@ class TestNixlFunctionalTransfer:
 
         agent_a.deregister_memory(src_descs)
         agent_b.deregister_memory(dst_descs)
+
+    def test_nixl_write_succeeds_after_invalidate_and_reload_same_descriptor(self):
+        """Test that invalidating and reloading the same peer descriptor restores WRITE."""
+        device = torch.device("cuda:0")
+
+        src_tensor = torch.arange(1024, dtype=torch.float32, device=device)
+        dst_tensor = torch.zeros(1024, dtype=torch.float32, device=device)
+
+        config_a = tab.BaseAgentConfig(
+            name="agent_a_reload", use_prog_thread=True, use_listen_thread=False
+        )
+        config_b = tab.BaseAgentConfig(
+            name="agent_b_reload", use_prog_thread=True, use_listen_thread=False
+        )
+
+        agent_a = tab.NixlTransferAgent(config_a)
+        agent_b = tab.NixlTransferAgent(config_b)
+
+        src_descs = _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM)
+        dst_descs = _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM)
+        active_statuses = []
+        try:
+            agent_a.register_memory(src_descs)
+            agent_b.register_memory(dst_descs)
+
+            peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            req1 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            torch.cuda.synchronize()
+            status1 = agent_a.submit_transfer_requests(req1)
+            active_statuses.append(status1)
+            assert status1.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status1.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+
+            agent_a.invalidate_remote_agent("agent_b_reload")
+            agent_a.load_remote_agent("agent_b_reload", peer_desc)
+
+            src_tensor.add_(100.0)
+            dst_tensor.zero_()
+            torch.cuda.synchronize()
+
+            req2 = tab.TransferRequest(
+                tab.TransferOp.WRITE,
+                _create_memory_descs_from_tensor(src_tensor, tab.MemoryType.VRAM),
+                _create_memory_descs_from_tensor(dst_tensor, tab.MemoryType.VRAM),
+                "agent_b_reload",
+            )
+            status2 = agent_a.submit_transfer_requests(req2)
+            active_statuses.append(status2)
+            assert status2.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            assert status2.release()
+            active_statuses.pop()
+            torch.cuda.synchronize()
+            assert torch.equal(src_tensor, dst_tensor)
+        finally:
+            all_retired = True
+            for status in active_statuses:
+                try:
+                    if status.wait(timeout_ms=5000) == tab.TransferState.IN_PROGRESS:
+                        all_retired = False
+                    elif not status.release():
+                        all_retired = False
+                except RuntimeError:
+                    all_retired = False
+            if all_retired:
+                agent_a.deregister_memory(src_descs)
+                agent_b.deregister_memory(dst_descs)
+                agent_a.shutdown()
+                agent_b.shutdown()
+            else:
+                _RETAINED_IN_PROGRESS_TRANSFER_ROOTS.append(
+                    (
+                        agent_a,
+                        agent_b,
+                        src_tensor,
+                        dst_tensor,
+                        src_descs,
+                        dst_descs,
+                        list(active_statuses),
+                    )
+                )
+                if sys.exc_info()[0] is None:
+                    pytest.fail("NIXL transfer failed to retire during cleanup")
 
 
 @pytest.mark.skipif(

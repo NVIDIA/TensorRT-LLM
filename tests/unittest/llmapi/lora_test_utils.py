@@ -34,7 +34,7 @@ from tensorrt_llm._torch.peft.lora.layer import (GroupedGemmParamsInput,
                                                  LoraLayer)
 from tensorrt_llm.llmapi.llm_args import CudaGraphConfig
 
-from .test_utils import DelayedAssert
+from .assert_utils import DelayedAssert
 
 QWEN3_MODEL_DIR = Path(llm_models_root()) / "Qwen3" / "Qwen3-0.6B"
 
@@ -146,7 +146,7 @@ def create_mock_nemo_lora_checkpoint(
 
         # NOTE:
         # for seed=42, and coefficient=0.02, the expected outputs are hardcoded
-        # in the test `test_llm_pytorch.py::test_gqa_nemo_lora`.
+        # in the test `test_llm_pytorch_lora.py::test_gqa_nemo_lora`.
         # Therefore changing "WEIGHTS_COEFFICIENT" or the seed will break the test.
         WEIGHTS_COEFFICIENT = 0.02
         for layer_idx in range(num_layers):
@@ -342,14 +342,12 @@ def compare_grouped_gemm_params(
     params_dict = asdict(params)
     ref_dict = asdict(ref)
 
-    if not params_to_store_msg:
-        params_to_store_msg = set(params_dict.keys())
+    message_fields = set(params_to_store_msg or params_dict)
     if params_exclude_msg:
-        for name in params_exclude_msg:
-            params_to_store_msg.discard(name)
+        message_fields.difference_update(params_exclude_msg)
 
     def get_msg(name: str, v: torch.Tensor, ref_v: torch.Tensor):
-        is_get_msg = any(p in name or name in p for p in params_to_store_msg)
+        is_get_msg = any(p in name or name in p for p in message_fields)
         header = f"\n\n{name=}\n"
         return f"{header} {v=}\n {ref_v=}\n diff:\n{v - ref_v}" if is_get_msg else header
 

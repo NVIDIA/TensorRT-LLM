@@ -41,10 +41,12 @@ class DummyTaskCollection(TaskCollection):
 
     def before_yield(self, tasks: List[Task]):
         for task in tasks:
+            assert isinstance(task, DummyTask)
             task.before_flag = True
 
     def after_yield(self, tasks: List[Task]):
         for task in tasks:
+            assert isinstance(task, DummyTask)
             task.after_flag = True
             self.task_count += 1
 
@@ -81,6 +83,7 @@ class DummyController(DummyControllerBase):
         yield tasks
 
         for task in tasks:
+            assert isinstance(task, DummyTask)
             task.verify()
 
         self.verify()
@@ -106,6 +109,7 @@ class DummyParallelController(DummyControllerBase):
 
         for tasks in tasks_list:
             for task in tasks:
+                assert isinstance(task, DummyTask)
                 task.verify()
 
         tasks = tasks_list[0]
@@ -137,7 +141,7 @@ class DummyWorker(Worker):
 
     async def dummy_drop_kv_cache_handler(self, task: DropKVCacheTask):
         print('Drop the mseeage:')
-        for message in task.messages:
+        for message in task.chat_task.messages:
             print(str(message))
         print('--------------------------------')
         '''
@@ -186,6 +190,7 @@ class DummyMultiConersation(Controller):
 
     def process(self, tasks: List[Task], **kwargs):
         chat_task = tasks[0]
+        assert isinstance(chat_task, ChatTask)
         chat_task.worker_tag = self.WorkerTag.CHAT
         for _ in range(3):
             chat_task.add_message(UserMessage("Hi~"))

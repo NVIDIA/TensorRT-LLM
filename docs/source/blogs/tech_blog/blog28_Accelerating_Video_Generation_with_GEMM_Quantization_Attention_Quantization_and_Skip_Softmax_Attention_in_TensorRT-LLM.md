@@ -1,6 +1,6 @@
-# Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT-LLM
+# Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM
 
-By NVIDIA TensorRT-LLM Team
+By NVIDIA TensorRT LLM Team
 
 ## Introduction
 
@@ -13,7 +13,7 @@ Figure 1 breaks down pipeline-forward time for Wan 2.2 T2V-A14B on a single NVID
 </p>
 <p align="center"><sub><em>Figure 1. Diffusion pipeline-forward breakdown for Wan 2.2 T2V-A14B in BF16 on B200.</em></sub></p>
 
-Our earlier post, [Scaling Video Generation Across NVL72 Rack with TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md), showed how to accelerate video generation with multiple GPUs. This post focuses on three complementary techniques within one GPU: GEMM quantization, quantized attention, and sparse attention. The central question is how to reduce latency without giving up more visual quality than the application can tolerate.
+Our earlier post, [Scaling Video Generation Across NVL72 Rack with TensorRT LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md), showed how to accelerate video generation with multiple GPUs. This post focuses on three complementary techniques within one GPU: GEMM quantization, quantized attention, and sparse attention. The central question is how to reduce latency without giving up more visual quality than the application can tolerate.
 
 ## Table of Contents
 
@@ -26,7 +26,7 @@ Our earlier post, [Scaling Video Generation Across NVL72 Rack with TensorRT-LLM]
 
 ## GEMM Quantization
 
-GEMM quantization reduces the numerical precision of weights and activations so linear-layer GEMMs can use higher-throughput, low-precision Tensor Core paths. TensorRT-LLM VisualGen supports the following GEMM quantization paths:
+GEMM quantization reduces the numerical precision of weights and activations so linear-layer GEMMs can use higher-throughput, low-precision Tensor Core paths. TensorRT LLM VisualGen supports the following GEMM quantization paths:
 
 | `quant_algo` | Weight precision | Weight scaling | Activation precision | Activation scaling |
 | :--- | :--- | :--- | :--- | :--- |
@@ -52,13 +52,14 @@ There are two orthogonal directions for accelerating attention: quantized attent
 
 An attention OP performs two matrix multiplications around softmax: `QKᵀ` produces attention scores, and `PV` linearly combines the V vectors with weights given by the softmax probabilities P. SAGE Attention quantizes the operands of both operations, allowing `QKᵀ` and `PV` to use 8-bit paths. `TRTLLM` SAGE recipe follows the [SageAttention2](https://arxiv.org/abs/2411.10958) line of work, using INT8 or FP8 for `QKᵀ` and FP8 for `PV`.
 
-A quantization block is a group of values that shares one scale. The five fields in `quant_attention_config` define the low-precision formats and scaling granularity used by SAGE Attention:
+A quantization block is a group of values that shares one scale. The SAGE Attention recipe uses the following formats and scaling granularities:
 
+- `algorithm: sage_attention` selects SAGE Attention. Omitting `algorithm` selects the default recipe, which uses per-tensor scales on `TRTLLM` and accepts no block-size fields.
 - `qk_dtype` selects the low-precision format for `QKᵀ`. The `TRTLLM` SAGE attention kernels support `int8` and `fp8`; this post uses `int8`.
 - `v_dtype` selects the low-precision format for `PV`. The `TRTLLM` SAGE attention kernels currently only support `fp8` (E4M3).
 - `q_block_size` is the number of consecutive query tokens that share a Q scale. A value of `1` gives each query token its own scale.
 - `k_block_size` is the number of consecutive key tokens that share a K scale. A value of `16` shares one scale across 16 key tokens.
-- `v_block_size` controls scaling along the hidden dimension of V. The value `1` gives each V channel within an attention head its own scale, computed across the tokens.
+- V uses one scale per channel within each attention head, computed across the tokens. TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5 use `v_block_size: 1` to select this granularity.
 
 ### Sparse Attention with Skip Softmax
 
@@ -91,7 +92,7 @@ We evaluate the three techniques on a fixed Wan 2.2 workload while varying GEMM 
 | GPU | NVIDIA B200 |
 | Generated video | 1280×720, 81 frames at 16 FPS |
 | Denoising | 40 steps; guidance 4.0 for the high-noise expert and 3.0 for the low-noise expert |
-| Attention paths | Dense, or SAGE with INT8 `QKᵀ`, FP8 `PV`, and Q/K/V block sizes of 1/16/1 |
+| Attention paths | Dense, or SAGE with INT8 `QKᵀ`, FP8 `PV`, and Q/K block sizes of 1/16 with per-channel V scales |
 
 The ModelOpt checkpoints have already included calibrated Skip Softmax metadata. For the BF16 Skip Softmax rows, the same metadata is added to the BF16 checkpoint.
 
@@ -212,21 +213,21 @@ Figure 5 expands the first-frame comparison to all seven prompts. Each row compa
 
 ## Reproduction
 
-The commands below target TensorRT-LLM 1.3.0rc26. The ModelOpt [static FP8 per-tensor checkpoint](https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-FP8) or the [static NVFP4 checkpoint](https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4) has contained the Skip Softmax calibration config, and you may need to manually copy the configs into the official BF16 checkpoint for reproduction.
+The measurements use TensorRT LLM 1.3.0rc26. The ModelOpt [static FP8 per-tensor checkpoint](https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-FP8) or the [static NVFP4 checkpoint](https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4) has contained the Skip Softmax calibration config, and you may need to manually copy the configs into the official BF16 checkpoint for reproduction.
 
 ### VisualGen configuration
 
-Save the following configuration as `visual_gen.yaml`. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:
+For TensorRT LLM builds that include the quantized attention format introduced in [PR #23019](https://github.com/NVIDIA/TensorRT-LLM/pull/23019) after 1.4.0rc5, save the following configuration as `visual_gen.yaml`. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:
 
 ```yaml
 attention_config:
   backend: TRTLLM
   quant_attention_config:
+    algorithm: sage_attention
     qk_dtype: int8
     v_dtype: fp8
     q_block_size: 1
     k_block_size: 16
-    v_block_size: 1
   sparse_attention_config:
     algorithm: skip_softmax
     target_sparsity: 0.75
@@ -236,6 +237,8 @@ torch_compile_config:
   enable: true
   enable_autotune: false
 ```
+
+For TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5, remove `algorithm: sage_attention` and add `v_block_size: 1` under `quant_attention_config`. The [VisualGen Quantized Attention guide](../../features/visualgen-quantized-attention.md) describes the current configuration fields.
 
 SAGE Attention and Skip Softmax can be disabled independently by removing the `quant_attention_config` and `sparse_attention_config` blocks, respectively. See [Attention Optimizations](#attention-optimizations) for the meaning of each option.
 
@@ -300,15 +303,15 @@ For the reported latency, the pipeline forward is bracketed by CUDA synchronizat
 
 ## Conclusion
 
-Accelerating video diffusion is a process of trading off between the desired accuracy and speedup. TensorRT-LLM exposes GEMM quantization, quantized attention, and Skip Softmax as composable controls, so deployments can choose an operating point that matches their own quality bar instead of inheriting one fixed recipe.
+Accelerating video diffusion is a process of trading off between the desired accuracy and speedup. TensorRT LLM exposes GEMM quantization, quantized attention, and Skip Softmax as composable controls, so deployments can choose an operating point that matches their own quality bar instead of inheriting one fixed recipe.
 
 That operating point is model-, prompt-, and hardware-dependent. A useful optimization workflow therefore combines representative prompts, deployment-relevant latency, aggregate quality metrics, and direct inspection of generated videos. In the future, we will explore agentic search to automate these experiments and navigate the speed-quality tradeoff.
 
-These single-GPU techniques complement the multi-GPU methods described in [Scaling Video Generation Across NVL72 Rack with TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md) and can be combined with multi-GPU parallelism when the deployment requires higher throughput or larger workloads.
+These single-GPU techniques complement the multi-GPU methods described in [Scaling Video Generation Across NVL72 Rack with TensorRT LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md) and can be combined with multi-GPU parallelism when the deployment requires higher throughput or larger workloads.
 
 ## References
 
-1. [Scaling Video Generation Across NVL72 Rack with TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md)
+1. [Scaling Video Generation Across NVL72 Rack with TensorRT LLM](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/blogs/tech_blog/blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md)
 2. [SageAttention: Accurate 8-Bit Attention for Plug-and-play Inference Acceleration](https://arxiv.org/abs/2410.02367)
 3. [SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization](https://arxiv.org/abs/2411.10958)
 4. [NVIDIA Model Optimizer Diffusers Quantization Example](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/diffusers)

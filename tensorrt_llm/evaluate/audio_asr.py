@@ -397,10 +397,9 @@ def _normalize_asr_text(text: str) -> str:
     """Lightweight ASR text normalizer.
 
     Casefolds, strips chat/special-token markers (`<|...|>`, `<...>`, `[...]`, parenthesized asides
-    ), removes a small set of common English fillers, and drops combining / symbol / punctuation
-    Unicode categories so that WER reflects word-level differences. This is intentionally simpler
-    than the whisper-normalizer; it is meant as a deliberately conservative in-house normalizer that
-    does not depend on third-party packages.
+    ), removes a small set of common English fillers, drops Unicode combining marks, and treats
+    symbols and punctuation as word separators. This is intentionally simpler than the
+    whisper-normalizer and does not depend on third-party packages.
     """
     text = text.casefold()
     text = re.sub(r"<\|.*?\|>", " ", text)
@@ -408,13 +407,13 @@ def _normalize_asr_text(text: str) -> str:
     text = re.sub(r"\(([^)]+?)\)", " ", text)
     text = re.sub(r"\b(hmm|mm|mhm|mmm|uh|um)\b", " ", text)
     text = unicodedata.normalize("NFKD", text)
-    text = "".join(
-        char
-        if unicodedata.category(char)[0] not in "MSP" and unicodedata.category(char) != "Mn"
-        else " "
-        for char in text
-    )
-    return re.sub(r"\s+", " ", text).strip()
+    normalized = []
+    for char in text:
+        category = unicodedata.category(char)[0]
+        if category == "M":
+            continue
+        normalized.append(" " if category in "SP" else char)
+    return re.sub(r"\s+", " ", "".join(normalized)).strip()
 
 
 def _levenshtein_distance(reference: list[str], hypothesis: list[str]) -> int:

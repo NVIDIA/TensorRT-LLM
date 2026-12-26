@@ -21,11 +21,58 @@
 #include "tensorrt_llm/common/tllmException.h"
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <map>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
 
 TRTLLM_NAMESPACE_BEGIN
 
 namespace common
 {
+
+namespace
+{
+
+// getLogger() returns a thread-local Logger, so the log-once registry is shared by all Logger
+// instances. Keys are grouped by module (the top-level source directory) so equal key texts from
+// different modules stay independent, while keys must be unique within a module. The registry is
+// intentionally leaked: log-once calls from static destructors at exit must not touch an
+// already-destroyed container.
+struct LogOnceRegistry
+{
+    std::shared_mutex mutex;
+    std::map<std::string, std::set<std::string, std::less<>>, std::less<>> keys;
+};
+
+LogOnceRegistry& logOnceRegistry()
+{
+    static auto* registry = new LogOnceRegistry();
+    return *registry;
+}
+
+thread_local Logger::ThreadInitConfig const* tNoCudaInitConfig = nullptr;
+thread_local bool tNoCudaInitialized = false;
+
+} // namespace
+
+bool Logger::consumeLogOnceKey(std::string_view module, std::string_view key)
+{
+    auto& registry = logOnceRegistry();
+    // Fast path: an already recorded pair only needs a shared (read) lock.
+    {
+        std::shared_lock<std::shared_mutex> lock(registry.mutex);
+        auto const moduleIt = registry.keys.find(module);
+        if (moduleIt != registry.keys.end() && moduleIt->second.find(key) != moduleIt->second.end())
+        {
+            return false;
+        }
+    }
+    // First occurrence (or a concurrent race): take the exclusive lock and re-check.
+    std::unique_lock<std::shared_mutex> lock(registry.mutex);
+    auto const moduleIt = registry.keys.try_emplace(std::string(module)).first;
+    return moduleIt->second.emplace(key).second;
+}
 
 int Logger::detectRank()
 {
@@ -144,6 +191,14 @@ std::map<std::string, Logger::Level, std::less<>> Logger::parseModuleLevels(char
 
 Logger::Logger()
 {
+    if (tNoCudaInitConfig != nullptr)
+    {
+        level_ = tNoCudaInitConfig->level;
+        rank_ = tNoCudaInitConfig->rank;
+        moduleLevels_ = tNoCudaInitConfig->moduleLevels;
+        return;
+    }
+
     rank_ = detectRank();
 
     // Parse per-module log level overrides.
@@ -186,6 +241,43 @@ Logger* Logger::getLogger()
 {
     thread_local Logger instance;
     return &instance;
+}
+
+Logger::ThreadInitConfig Logger::captureCurrentThreadConfig()
+{
+    auto const* const logger = getLogger();
+    char const* const isFirstRankOnlyChar = std::getenv("TLLM_LOG_FIRST_RANK_ONLY");
+    bool const isFirstRankOnly = (isFirstRankOnlyChar != nullptr && std::string_view(isFirstRankOnlyChar) == "ON");
+    return ThreadInitConfig{logger->level_, logger->rank_, logger->moduleLevels_, isFirstRankOnly};
+}
+
+void Logger::initCurrentThreadWithoutCuda(ThreadInitConfig const& config)
+{
+    struct ResetGuard
+    {
+        ThreadInitConfig const* prev;
+
+        ~ResetGuard() noexcept
+        {
+            tNoCudaInitConfig = prev;
+        }
+    } const guard{tNoCudaInitConfig};
+
+    tNoCudaInitConfig = &config;
+    auto* const logger = getLogger();
+    logger->level_ = config.level;
+    logger->rank_ = config.rank;
+    logger->moduleLevels_ = config.moduleLevels;
+    tNoCudaInitialized = true;
+}
+
+void Logger::ensureCurrentThreadInitializedWithoutCuda(ThreadInitConfig const& config)
+{
+    if (tNoCudaInitialized)
+    {
+        return;
+    }
+    initCurrentThreadWithoutCuda(config);
 }
 } // namespace common
 

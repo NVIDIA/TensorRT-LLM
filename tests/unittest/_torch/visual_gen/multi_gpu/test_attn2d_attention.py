@@ -14,11 +14,12 @@
 # limitations under the License.
 """Multi-GPU tests for Attention2DAttention.
 
-These tests use torch.multiprocessing.spawn to launch multiple processes internally.
+Multi-GPU tests run their logic on the rank pool in _worker_pool.py.
 Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py -v
 """
 
+import contextlib
 import math
 import os
 
@@ -29,15 +30,23 @@ from typing import Callable
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
-from tensorrt_llm._torch.visual_gen.attention_backend import Attention2DAttention
-from tensorrt_llm._torch.visual_gen.attention_backend.flash_attn4 import FlashAttn4Attention
-from tensorrt_llm._torch.visual_gen.attention_backend.flash_attn4 import _flash_attn_fwd as _fa4_fwd
-from tensorrt_llm._torch.visual_gen.attention_backend.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends import Attention2DAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import deco
+from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import FlashAttn4Attention
+from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
+    _flash_attn_fwd as _fa4_fwd,
+)
+from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
+from tensorrt_llm._torch.visual_gen.utils import Modality
+from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig
+
+from ._worker_pool import run_distributed
 
 # FA4 kernel availability (separate from the combine kernel used by Attention2DAttention)
 _flash_attn4_available = _fa4_fwd is not None
@@ -52,6 +61,16 @@ def _cleanup_mpi_env():
 # =============================================================================
 # Test-only inner backend: VanillaAttention with LSE output
 # =============================================================================
+
+
+@contextlib.contextmanager
+def _ieee_fp32_matmul():
+    saved = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved
 
 
 class _LSEVanillaAttention(nn.Module):
@@ -119,14 +138,17 @@ class _LSEVanillaAttention(nn.Module):
         k_t = k.transpose(1, 2).float()  # [B, H_kv, S_k, D]
         v_t = v.transpose(1, 2).float()  # [B, H_kv, S_k, D]
         k_t, v_t = self._expand_kv_heads(k_t, v_t)
-        scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * self.scale  # [B, H, S_q, S_k]
         key_padding_mask = kwargs.get("key_padding_mask")
         self.saw_key_padding_mask = self.saw_key_padding_mask or key_padding_mask is not None
-        if key_padding_mask is not None:
-            scores = scores.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
-        lse = torch.logsumexp(scores, dim=-1)  # [B, H, S_q]
-        attn = torch.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v_t)  # [B, H, S_q, D]
+        # NGC PyTorch images set TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1. This stub must be exact
+        # fp32 attention so the comparison isolates the gather/all_to_all/combine path.
+        with _ieee_fp32_matmul():
+            scores = torch.matmul(q_t, k_t.transpose(-2, -1)) * self.scale  # [B, H, S_q, S_k]
+            if key_padding_mask is not None:
+                scores = scores.masked_fill(~key_padding_mask[:, None, None, :], float("-inf"))
+            lse = torch.logsumexp(scores, dim=-1)  # [B, H, S_q]
+            attn = torch.softmax(scores, dim=-1)
+            out = torch.matmul(attn, v_t)  # [B, H, S_q, D]
         return out.to(q.dtype).transpose(1, 2).contiguous(), lse
 
 
@@ -135,48 +157,11 @@ class _LSEVanillaAttention(nn.Module):
 # =============================================================================
 
 
-def _init_worker(rank: int, world_size: int, backend: str, port: int):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    if backend == "nccl" and torch.cuda.is_available():
-        torch.cuda.set_device(rank % torch.cuda.device_count())
-        dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    else:
-        dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-
-
-def _cleanup():
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def _distributed_worker(rank, world_size, backend, test_fn, port):
-    try:
-        _init_worker(rank, world_size, backend, port)
-        test_fn(rank, world_size)
-    except Exception as e:
-        print(f"Rank {rank} failed: {e}")
-        raise
-    finally:
-        _cleanup()
-
-
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True):
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-
-    backend = "nccl" if use_cuda else "gloo"
-    # Spawn distributed workers via a helper that retries with a fresh master
-    # port when the c10d rendezvous TCPStore loses the bind race (EADDRINUSE).
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _distributed_worker,
-            args=(world_size, backend, test_fn, port),
-            nprocs=world_size,
-            join=True,
-        )
+    run_distributed(
+        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
     )
 
 
@@ -207,7 +192,7 @@ def _make_process_groups(rank, world_size, row_size, col_size):
 
 
 # =============================================================================
-# Test logic (module-level for mp.spawn pickling)
+# Test logic (module-level so the pool can pickle it by reference)
 # =============================================================================
 
 
@@ -350,6 +335,7 @@ def _logic_attn2d_replicated_kv_unequal_lengths_impl(
             expected_kv_seq_lens = [5] if rank == 0 else [2, 5]
         else:
             expected_kv_seq_lens = [7, 10]
+        assert isinstance(inner, _LSEVanillaAttention)
         assert inner.kv_seq_lens == expected_kv_seq_lens
         assert not inner.saw_key_padding_mask
 
@@ -432,7 +418,7 @@ def _logic_attn2d_fa4_replicated_kv_unequal_lengths(rank, world_size):
 
 
 def _logic_attn2d_invalid_mask(rank, world_size):
-    """Attention2DAttention raises ValueError for non-FULL attention mask."""
+    """Attention2DAttention raises ValueError for non-FULL attention mask or key_padding_mask."""
     row_size, col_size = 2, 2
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
 
@@ -450,6 +436,14 @@ def _logic_attn2d_invalid_mask(rank, world_size):
 
     with pytest.raises(ValueError, match="FULL"):
         attn(q, k, v, batch_size=2, attention_mask=PredefinedAttentionMask.CAUSAL)
+    with pytest.raises(ValueError, match="key_padding_mask"):
+        attn(
+            q,
+            k,
+            v,
+            batch_size=2,
+            key_padding_mask=torch.ones(2, 8, dtype=torch.bool, device=device),
+        )
 
 
 def _logic_attn2d_asymmetric_mesh_1x4(rank, world_size):
@@ -688,7 +682,7 @@ class TestAttn2DAttention:
         )
 
     def test_attn2d_invalid_mask_raises(self):
-        """CAUSAL mask raises ValueError (only FULL is supported)."""
+        """CAUSAL mask or key_padding_mask raises ValueError."""
         run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_invalid_mask, use_cuda=True)
 
 
@@ -924,6 +918,176 @@ class TestFlashAttn4Forward:
         out = inner.forward(q=q, k=k, v=v)
         assert out.shape == q.shape, f"Expected {q.shape}, got {out.shape}"
         assert torch.isfinite(out).all(), "Output contains non-finite values"
+
+
+def _logic_attn2d_cudnn_vs_standard(rank, world_size, *, row_size, col_size):
+    """Attention2D with the BF16 cuDNN inner backend matches SDPA.
+
+    The row merge reads cuDNN's LSE as [B, H, S]; peaked logits make each partial output
+    differ, so a mis-laid-out LSE gives a visibly wrong merge.
+    """
+    batch, num_heads, head_dim = 2, 8, 128
+    seq_per_rank = 128
+    seq_full = seq_per_rank * world_size
+    device = torch.device(f"cuda:{rank}")
+    row_pg, col_pg = _make_process_groups(rank, world_size, row_size, col_size)
+    attn = Attention2DAttention(
+        CuDNNAttention(num_heads=num_heads, head_dim=head_dim), row_pg, col_pg
+    )
+
+    g = torch.Generator(device=device).manual_seed(42)
+
+    def randn(scale=1.0):
+        """Seeded [B, S, H, D] BF16 tensor, equal on every rank."""
+        shape = (batch, seq_full, num_heads, head_dim)
+        return (torch.randn(shape, device=device, generator=g) * scale).bfloat16()
+
+    q_full, k_full, v_full = randn(3.0), randn(), randn()
+    rows = slice(rank * seq_per_rank, (rank + 1) * seq_per_rank)
+    output = attn(
+        q_full[:, rows].contiguous(),
+        k_full[:, rows].contiguous(),
+        v_full[:, rows].contiguous(),
+        batch_size=batch,
+    )
+    ref = F.scaled_dot_product_attention(
+        q_full.transpose(1, 2).float(),
+        k_full.transpose(1, 2).float(),
+        v_full.transpose(1, 2).float(),
+    ).transpose(1, 2)
+    torch.testing.assert_close(
+        output.float(),
+        ref[:, rows],
+        rtol=2e-2,
+        atol=2e-2,
+        msg=f"Rank {rank}: cuDNN Attention2D output differs from standard attention",
+    )
+
+
+def _logic_attn2d_cudnn_2x2(rank, world_size):
+    _logic_attn2d_cudnn_vs_standard(rank, world_size, row_size=2, col_size=2)
+
+
+def _logic_attn2d_cudnn_4x1(rank, world_size):
+    _logic_attn2d_cudnn_vs_standard(rank, world_size, row_size=4, col_size=1)
+
+
+class TestAttn2DAttentionCuDNN:
+    """Attention2DAttention with the BF16 cuDNN inner backend."""
+
+    def test_attn2d_cudnn_2x2_mesh(self):
+        """cuDNN inner backend, 2x2 mesh: the LSE row merge of 2 partials matches SDPA."""
+        run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_cudnn_2x2, use_cuda=True)
+
+    def test_attn2d_cudnn_4x1_mesh(self):
+        """cuDNN inner backend, 4x1 mesh: the LSE row merge of 4 partials matches SDPA."""
+        run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_cudnn_4x1, use_cuda=True)
+
+
+def _logic_attn2d_deco_1x2(rank: int, world_size: int) -> None:
+    """Attention2D (1x2 mesh) with the DeCo-Attention inner backend matches single-call DeCo error."""
+    batch, num_heads, head_dim, seq_per_rank = 1, 4, 128, 1024
+    seq_full = seq_per_rank * world_size
+    device = torch.device(f"cuda:{rank}")
+    row_pg, col_pg = _make_process_groups(rank, world_size, 1, 2)
+    assert deco._deco_import_error is None, deco._deco_import_error
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8", qk_smoothing=True)
+    inner = create_attention(
+        backend="CUTEDSL",
+        layer_idx=0,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        attention_config=AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe),
+    )
+
+    g = torch.Generator(device=device).manual_seed(42)
+    shape = (batch, seq_full, num_heads, head_dim)
+    q, k, v = (torch.randn(shape, device=device, generator=g) for _ in range(3))
+    offsets = torch.randn((world_size, num_heads, head_dim), device=device, generator=g)
+    k = k + 2.0 * offsets.repeat_interleave(seq_per_rank, dim=0).unsqueeze(0)
+    q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
+    rows = slice(rank * seq_per_rank, (rank + 1) * seq_per_rank)
+
+    # On the 1x2 mesh, inner calls take 2048 queries and 1024 keys, so the cross-attention threshold applies.
+    saved = deco.MIN_SEQ_LEN, deco.MIN_CROSS_SEQ_LEN
+    orig_prepare = deco.deco_attention.prepare
+    prep_calls = 0
+
+    def counting_prepare(*args, **kwargs):
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prepare(*args, **kwargs)
+
+    deco.MIN_SEQ_LEN = deco.MIN_CROSS_SEQ_LEN = 1
+    deco.deco_attention.prepare = counting_prepare
+    try:
+        attn = Attention2DAttention(inner, row_pg, col_pg)
+        output = attn(
+            q[:, rows].contiguous(),
+            k[:, rows].contiguous(),
+            v[:, rows].contiguous(),
+            batch_size=batch,
+            token_tags=Modality.VISUAL,
+        )
+        assert prep_calls >= 1, f"Rank {rank}: DeCo prepare did not run"
+        whole = inner.forward(q, k, v, token_tags=Modality.VISUAL)[:, rows]
+
+        # 1-D modality tags (per-shard or full mesh) follow row (Q) and col (K/V) gathers.
+        full_tags = (torch.arange(seq_full, device=device, dtype=torch.int32) < 64).int()
+        seen_tags: list[tuple[object, object]] = []
+        orig_lse = inner.forward_with_lse
+
+        def recording_lse(*args, **kwargs):
+            seen_tags.append((kwargs.get("token_tags"), kwargs.get("kv_token_tags")))
+            return orig_lse(*args, **kwargs)
+
+        inner.forward_with_lse = recording_lse
+        try:
+            tagged_out = attn(
+                q[:, rows].contiguous(),
+                k[:, rows].contiguous(),
+                v[:, rows].contiguous(),
+                batch_size=batch,
+                token_tags=full_tags[rows].contiguous(),
+            )
+            full_tag_out = attn(
+                q[:, rows].contiguous(),
+                k[:, rows].contiguous(),
+                v[:, rows].contiguous(),
+                batch_size=batch,
+                token_tags=full_tags,
+            )
+        finally:
+            inner.forward_with_lse = orig_lse
+
+        assert len(seen_tags) == 2
+        for q_t, kv_t in seen_tags:
+            assert torch.equal(q_t, full_tags)
+            assert torch.equal(kv_t, full_tags[rows])
+        assert torch.equal(tagged_out, full_tag_out)
+    finally:
+        deco.deco_attention.prepare = orig_prepare
+        deco.MIN_SEQ_LEN, deco.MIN_CROSS_SEQ_LEN = saved
+
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float()
+    ).transpose(1, 2)[:, rows]
+    error = float((output.float() - ref).norm() / ref.norm())
+    whole_error = float((whole.float() - ref).norm() / ref.norm())
+    assert error < 1.5 * whole_error, f"Rank {rank}: error {error}, one call {whole_error}"
+    tagged_error = float((tagged_out.float() - ref).norm() / ref.norm())
+    assert tagged_error < 1.5 * whole_error, (
+        f"Rank {rank}: tagged error {tagged_error}, one call {whole_error}"
+    )
+
+
+class TestAttn2DAttentionDeCo:
+    """Attention2DAttention with the DeCo-Attention inner backend."""
+
+    def test_attn2d_deco_1x2_mesh(self, require_deco_kernels) -> None:
+        """DeCo inner backend, 1x2 mesh: the LSE row merge of 2 partials."""
+        require_deco_kernels("fp8")
+        run_test_in_distributed(world_size=2, test_fn=_logic_attn2d_deco_1x2, use_cuda=True)
 
 
 class TestAttn2DAttentionFlashAttn4:

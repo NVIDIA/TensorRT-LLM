@@ -12,24 +12,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The two pieces of a Mooncake pool that are not any one engine's to run.
+"""The part of a Mooncake pool that is not any engine's to own.
 
-`mooncake_master` owns a pool for as long as the command runs, and with
-`--config` also writes the client config its workers read into `--run_dir`.
-Pointing every server at that directory with `$TRTLLM_MOONCAKE_RUN_DIR`, or at
-the file with `$MOONCAKE_CONFIG_PATH`, is how a pool is described today.
+A master runs per deployment rather than per engine, which is what lets several
+servers share a pool and keeps the pool's own settings stated once. It
+publishes them as a manifest that each server's
+`kv_connector_config.mooncake_store.pool` names.
 
-`mooncake_donor` lends a node's host memory to a pool it does not otherwise
-use, which is how capacity comes from nodes whose engines have no connector.
+Capacity mostly needs no command: every rank that joins the pool lends the
+memory its own config asks for. `mooncake_donor` is for a node whose servers run
+no connector, and so lend nothing on their own.
 """
 
 import contextlib
-import json
+import math
 import os
 import signal
 import tempfile
 import time
-from typing import Optional
+from typing import Iterator, List, Optional, Sequence, Tuple
 
 import click
 
@@ -38,12 +39,8 @@ from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.logger import logger
 from tensorrt_llm.usage.config import UsageContext
 
-#: How long a donor with heartbeats turned off sleeps between wakeups. Only
-#: the signal that ends the command interrupts it, so the value is arbitrary.
-_IDLE_POLL_SECONDS = 60.0
-
-#: Both commands sit in the telemetry-aware `trtllm-serve` group, so they have
-#: to offer the same opt-out the group documents.
+#: These commands sit in the telemetry-aware `trtllm-serve` group, so they offer
+#: the same opt-out the group documents.
 _telemetry_option = click.option(
     "--telemetry/--no-telemetry",
     default=True,
@@ -54,8 +51,9 @@ _telemetry_option = click.option(
 def _apply_cli_telemetry(telemetry: bool) -> None:
     """Honor --no-telemetry for a command that reads no config of its own.
 
-    The group already applies the flag it finds in argv, so this matters when
-    the command is reached through its callback rather than through the CLI.
+    The group already applies the flag it finds in argv, so this matters only
+    when the command is reached through its callback rather than through the
+    CLI.
     """
     if telemetry:
         return
@@ -71,58 +69,52 @@ def _apply_cli_telemetry(telemetry: bool) -> None:
 def _signal_handoff():
     """Turn SIGINT and SIGTERM into the exit the telemetry boundary expects.
 
-    Both commands hold a resource, a child process or a mounted segment, whose
-    release is in a `finally`. Default SIGTERM handling would skip it, leaving
-    the master unreaped or the pool advertising memory that has gone.
+    The master's reaping and the manifest's retraction sit in a `finally` that
+    default SIGTERM handling would skip, leaving an address on disk for the
+    next run to dial. `raise_signal_exit` unwinds those context managers and
+    carries the signal number out to `trtllm-serve`, which reports the exit as
+    a signal rather than as a clean one.
 
-    `raise_signal_exit` unwinds those context managers and carries the signal
-    number out to `trtllm-serve`, which is what reports the exit as a signal
-    rather than as a clean one.
-
-    Wrap this around the resource so the log below follows the release.
+    It raises rather than recording because a handler shares its thread with
+    whatever it interrupted and so can take no lock: setting a
+    `threading.Event` or logging here deadlocks against the wait the signal
+    interrupted. Wrap this around the resource so the log below follows the
+    release.
     """
     for received in (signal.SIGINT, signal.SIGTERM):
         signal.signal(received, _command_telemetry.raise_signal_exit)
     try:
         yield
     except _command_telemetry.SignalExit as stopping:
-        # Logged here rather than in the handler, which must not take the
-        # logging lock.
         logger.info(f"mooncake-store: signal {stopping.signal_number} received, shut down")
         raise
 
 
-@contextlib.contextmanager
-def _announce_ready(ready_file: Optional[str], host: str, segment_size: int):
-    """Hold a readiness file for exactly as long as the segment is mounted.
+def _finite(value: Optional[float], name: str) -> Optional[float]:
+    """Refuse a NaN, which click's range check lets through."""
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter(f"{name} must be a finite number, got {value}")
+    return value
 
-    Launchers gate prefill on this file existing, so it has to go when the
-    capacity does. Left behind, it would clear that gate for a pool the donor
-    no longer contributes to, and prefill would start writing into a pool
-    short of the memory the launcher waited for.
-    """
-    if ready_file is None:
-        yield
-        return
 
-    with open(ready_file, "w") as handle:
-        handle.write(f"{host} {segment_size}\n")
-    logger.info(
-        f"mooncake-store: announced this segment in {ready_file}, so a "
-        "launcher waiting on the pool's capacity can proceed"
-    )
-    try:
-        yield
-    finally:
-        # A launcher that consumes the file by removing it has already had the
-        # signal, so its absence here is a success and not worth failing the
-        # shutdown over.
-        with contextlib.suppress(OSError):
-            os.unlink(ready_file)
-        logger.info(
-            f"mooncake-store: withdrew the announcement in {ready_file}; a "
-            "launcher waiting on this pool's capacity will wait again"
-        )
+def _master_flags(
+    eviction_high_watermark_ratio: Optional[float],
+    default_kv_lease_ttl: Optional[int],
+    allocation_strategy: Optional[str],
+    master_args: Sequence[str],
+) -> List[str]:
+    """The master flags the options name, in the order they are passed."""
+    flags = []
+    if eviction_high_watermark_ratio is not None:
+        flags += [
+            f"--eviction_high_watermark_ratio={eviction_high_watermark_ratio}",
+            f"--tenant_eviction_high_watermark_ratio={eviction_high_watermark_ratio}",
+        ]
+    if default_kv_lease_ttl is not None:
+        flags.append(f"--default_kv_lease_ttl={default_kv_lease_ttl}")
+    if allocation_strategy:
+        flags.append(f"--allocation_strategy={allocation_strategy}")
+    return flags + list(master_args)
 
 
 @click.command("mooncake_master")
@@ -146,33 +138,98 @@ def _announce_ready(ready_file: Optional[str], host: str, segment_size: int):
     type=float,
     default=0.05,
     show_default=True,
-    help="Fraction of the pool freed per eviction pass.",
+    help="Fraction of the pool freed per eviction pass. A --eviction_ratio "
+    "in $TRTLLM_MOONCAKE_MASTER_ARGS or --master_arg overrides this one.",
 )
 @click.option(
-    "--address_file",
+    "--pool_file",
     type=str,
     default=None,
-    help="File to publish 'host:port' to once the master answers. "
-    "Workers name it as master_server_address: file://<path>, which "
-    "is how they reach a master whose host the scheduler chose. "
-    "Removed on exit so a stale address is never dialed.",
+    help="File to publish the pool manifest to once the master "
+    "answers. Servers name it as mooncake_store.pool: "
+    "file://<path>, which is how they reach a master whose host "
+    "the scheduler chose. Removed on exit so a stale address is "
+    "never dialed. One is written to --run_dir regardless.",
+)
+@click.option(
+    "--protocol",
+    type=str,
+    default="rdma",
+    show_default=True,
+    help="Transport every participant will use: 'rdma' or 'tcp'. "
+    "Recorded in the manifest so the servers need not restate it. "
+    "TCP is for bring-up only; it invalidates performance conclusions.",
+)
+@click.option(
+    "--metadata_server",
+    type=str,
+    default="P2PHANDSHAKE",
+    show_default=True,
+    help="Mooncake metadata service, recorded in the manifest. "
+    "P2PHANDSHAKE keeps a separate metadata process out of the deployment.",
+)
+@click.option(
+    "--namespace",
+    type=str,
+    default="trtllm",
+    show_default=True,
+    help="Default key namespace for this pool, recorded in the manifest. A server may override it.",
 )
 @click.option(
     "--run_dir",
     type=str,
     default=None,
-    help="Where to keep the master's log. Defaults to "
-    "$TRTLLM_MOONCAKE_RUN_DIR, else a temporary directory.",
+    help="Where to keep the master's log and a copy of the "
+    "manifest. Defaults to a temporary directory.",
 )
 @click.option(
-    "--config",
+    "--binary",
     type=str,
+    default="mooncake_master",
+    show_default=True,
+    help="The master executable to run, looked up on PATH. It "
+    "ships with the Mooncake runtime that "
+    "docker/common/install_mooncake.sh installs.",
+)
+@click.option(
+    "--eviction_high_watermark_ratio",
+    type=click.FloatRange(0.0, 1.0, min_open=True),
     default=None,
-    help="Mooncake JSON config describing the pool. When given, a copy "
-    "naming this master is written to --run_dir as the client config "
-    "every worker reads, so no external script has to render one. "
-    "Workers find it by setting $TRTLLM_MOONCAKE_RUN_DIR to that "
-    "directory, or $MOONCAKE_CONFIG_PATH to the file.",
+    callback=lambda _ctx, _param, value: _finite(value, "--eviction_high_watermark_ratio"),
+    help="Pool occupancy at which the master starts evicting, applied to the "
+    "global watermark and, on a master that has one, the tenant watermark. "
+    "Unset keeps the master's default.",
+)
+@click.option(
+    "--default_kv_lease_ttl",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Milliseconds a read lease keeps an object from eviction. Unset "
+    "keeps the master's default.",
+)
+@click.option(
+    "--allocation_strategy",
+    type=click.Choice(["random", "free_ratio_first", "cxl", "ssd_free_ratio_first", "local_first"]),
+    default=None,
+    help="The master's segment allocation strategy; a master without the "
+    "flag refuses to start. Unset keeps the master's default; --master_arg "
+    "reaches strategies newer masters add.",
+)
+@click.option(
+    "--master_arg",
+    "master_args",
+    type=str,
+    multiple=True,
+    help="Another --name=value flag for the master binary (booleans as "
+    "--flag=true); repeatable. Appended after $TRTLLM_MOONCAKE_MASTER_ARGS and "
+    "the options above, so it wins where they overlap.",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="Seconds to wait for the master to accept connections before giving up on it.",
 )
 @click.option(
     "--heartbeat_seconds",
@@ -186,48 +243,56 @@ def mooncake_master(
     rpc_port: int,
     metrics_port: int,
     eviction_ratio: float,
-    address_file: Optional[str],
+    pool_file: Optional[str],
+    protocol: str,
+    metadata_server: str,
+    namespace: str,
     run_dir: Optional[str],
-    config: Optional[str],
+    binary: str,
+    timeout: float,
+    eviction_high_watermark_ratio: Optional[float],
+    default_kv_lease_ttl: Optional[int],
+    allocation_strategy: Optional[str],
+    master_args: Tuple[str, ...],
     heartbeat_seconds: int,
     telemetry: bool,
 ):
-    """Run a mooncake_master for as long as this command runs."""
+    """Own a Mooncake pool for as long as this command runs.
+
+    Start this before the servers that join the pool. They wait for the
+    manifest, so the order within a job is not delicate, but nothing can hold
+    capacity or serve a lookup until this is up.
+    """
     _apply_cli_telemetry(telemetry)
 
     # Imported lazily so other subcommands and --help do not pay for the
     # connector package.
-    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import (
-        PoolSpec,
-        running_master,
-        write_client_config,
-    )
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import running_master
 
-    raw = {}
-    if config:
-        with open(config) as handle:
-            raw = json.load(handle)
-        # This command is the master, so whichever one the config names is not
-        # the one being described here.
-        raw.pop("master_server_address", None)
+    run_dir = run_dir or tempfile.mkdtemp(prefix="trtllm-mooncake-master-")
 
-    pool = PoolSpec.from_json(
-        raw,
-        launch_master=True,
-        master_port=rpc_port,
-        master_metrics_port=metrics_port,
-        master_eviction_ratio=eviction_ratio,
-    )
-    run_dir = (
-        run_dir
-        or os.getenv("TRTLLM_MOONCAKE_RUN_DIR")
-        or tempfile.mkdtemp(prefix="trtllm-mooncake-master-")
-    )
-
-    with _signal_handoff(), running_master(pool, run_dir, address_file=address_file) as master:
-        if config:
-            write_client_config(pool, master.address, run_dir)
-        logger.info(
+    with (
+        _signal_handoff(),
+        running_master(
+            run_dir,
+            pool_file=pool_file,
+            rpc_port=rpc_port,
+            metrics_port=metrics_port,
+            eviction_ratio=eviction_ratio,
+            metadata_server=metadata_server,
+            protocol=protocol,
+            namespace=namespace,
+            binary=binary,
+            timeout=timeout,
+            extra_args=_master_flags(
+                eviction_high_watermark_ratio,
+                default_kv_lease_ttl,
+                allocation_strategy,
+                master_args,
+            ),
+        ) as master,
+    ):
+        logger.warning(
             f"mooncake-store: this master owns the pool until this command "
             f"stops; address {master.address}, log {master.log_path}, metrics "
             f"http://{master.address.rsplit(':', 1)[0]}:{metrics_port}/metrics"
@@ -241,6 +306,7 @@ def mooncake_master(
                 raise click.ClickException(
                     f"mooncake_master exited with code {code}. See {master.log_path}"
                 )
+            # The handler raises, so a signal ends this wait rather than resuming it.
             time.sleep(1.0)
             now = time.monotonic()
             # Distinguishes a dead master from a dead fabric.
@@ -252,66 +318,88 @@ def mooncake_master(
                 )
 
 
+@contextlib.contextmanager
+def _announced(path: Optional[str], content: str) -> Iterator[None]:
+    """Hold `content` at `path` for the life of the context, if a path is given.
+
+    Renamed into place so a launcher polling for it never reads half of it,
+    and removed on the way out so it never announces capacity that is gone.
+    """
+    if not path:
+        yield
+        return
+    staging = f"{path}.partial"
+    with open(staging, "w") as handle:
+        handle.write(content)
+    try:
+        os.replace(staging, path)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 @click.command("mooncake_donor")
+@click.option(
+    "--pool_file",
+    type=str,
+    default=None,
+    help="The pool manifest 'trtllm-serve mooncake_master --pool_file' "
+    "publishes, as a path or file://<path>. The donor waits for it to "
+    "appear, as a server does.",
+)
 @click.option(
     "--master_server_address",
     type=str,
     default=None,
-    help="Master to join, as host:port or file://<path> naming a "
-    "file that holds one. Defaults to the master_server_address in "
-    "--config.",
+    help="A master's host:port, for a pool with no manifest to read. "
+    "Pool-wide settings then take their defaults: rdma, P2PHANDSHAKE. "
+    "Give this or --pool_file, not both.",
 )
 @click.option(
     "--segment_size",
     type=str,
-    default="32GiB",
-    show_default=True,
-    help="Host memory to contribute from this node. Deliberately "
-    "separate from a config's global_segment_size, which is sized "
-    "for an engine worker rather than a node lending what it can "
-    "spare.",
-)
-@click.option(
-    "--config",
-    type=str,
-    default=None,
-    help="Mooncake JSON config describing the pool, for the "
-    "settings not given here. Defaults to $MOONCAKE_CONFIG_PATH.",
-)
-@click.option(
-    "--protocol",
-    type=str,
-    default=None,
-    help="Transport, 'rdma' or 'tcp'. Defaults to --config's, else rdma.",
+    required=True,
+    help="Host memory to lend from this node, as a binary size ('768GiB') "
+    "or a byte count. Ambiguous units such as 'GB' are refused.",
 )
 @click.option(
     "--device_name",
     type=str,
-    default=None,
-    help="RDMA device, from ibv_devinfo. Defaults to --config's.",
+    default="",
+    help="Comma-separated RDMA devices to register the segment on. Empty "
+    "picks the fastest active InfiniBand devices. Mooncake's own discovery "
+    "('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are refused, since "
+    "they can register the segment over tcp.",
 )
 @click.option(
-    "--metadata_server",
+    "--local_hostname",
     type=str,
     default=None,
-    help="Mooncake metadata service. Defaults to --config's, else P2PHANDSHAKE.",
-)
-@click.option(
-    "--local_buffer_size",
-    type=str,
-    default=None,
-    help="Mooncake transfer buffer for this process. Deliberately "
-    "separate from a config's local_buffer_size, which is sized for "
-    "an engine worker: a donor never transfers, and only needs one "
-    "because setup rejects a zero-sized buffer. Defaults to 64MiB.",
+    help="Address to register the segment under. Defaults to the "
+    "interface that routes to the master.",
 )
 @click.option(
     "--ready_file",
     type=str,
     default=None,
-    help="File to create once the segment is mounted, for launchers "
-    "that must not let prefill start writing before the pool has "
-    "this capacity.",
+    help="File holding '<host> <bytes>' while the segment is mounted, "
+    "for a launcher that must not let servers rely on the capacity "
+    "before it exists. Removed on exit.",
+)
+@click.option(
+    "--run_dir",
+    type=str,
+    default=None,
+    help="Directory to record the segment in. One under the pool's run "
+    "directory counts toward 'trtllm-serve mooncake_pool_report'.",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="Seconds to wait for the manifest and for the master to accept connections.",
 )
 @click.option(
     "--heartbeat_seconds",
@@ -322,94 +410,126 @@ def mooncake_master(
 )
 @_telemetry_option
 def mooncake_donor(
+    pool_file: Optional[str],
     master_server_address: Optional[str],
     segment_size: str,
-    config: Optional[str],
-    protocol: Optional[str],
-    device_name: Optional[str],
-    metadata_server: Optional[str],
-    local_buffer_size: Optional[str],
+    device_name: str,
+    local_hostname: Optional[str],
     ready_file: Optional[str],
+    run_dir: Optional[str],
+    timeout: float,
     heartbeat_seconds: int,
     telemetry: bool,
 ):
-    """Lend this node's host memory to a Mooncake pool, for as long as it runs.
+    """Lend this node's host memory to a Mooncake pool while this command runs.
 
-    Running this on the generation nodes puts their memory into the pool while
-    leaving those engines connector-free.
+    For a node whose servers run no KV connector, such as a disaggregated
+    generation node: its memory joins the pool while its engines stay
+    connector-free. Start it once the master is up.
+
+    Its room check counts the host's memory, which every donor on the host
+    shares, so set TLLM_STORE_HOST_DONOR_LOCK_DIR to a directory all of them
+    open (a host mount shared by their containers): each takes a lock there
+    from its room check until its segment is registered.
     """
     _apply_cli_telemetry(telemetry)
 
-    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import (
-        DEFAULT_DONOR_LOCAL_BUFFER_SIZE,
-        donate_segment,
-        master_timeout,
-        parse_size,
-        resolve_master_address,
-        wait_for_master,
-    )
-    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import (
-        CONFIG_PATH_ENV,
-        DEFAULT_METADATA_SERVER,
-    )
-
-    raw = {}
-    config = config or os.getenv(CONFIG_PATH_ENV)
-    if config:
-        with open(config) as handle:
-            raw = json.load(handle)
-
-    master = master_server_address or raw.get("master_server_address", "")
-    if not master:
+    if (pool_file is None) == (master_server_address is None):
         raise click.UsageError(
-            "No master to join. Pass --master_server_address, or a --config "
-            f"naming one (or set {CONFIG_PATH_ENV})."
+            "Name the pool with exactly one of --pool_file and --master_server_address."
         )
 
-    def size_option(name: str, value: str) -> int:
-        """Parse a size option, reporting a bad one as a usage error."""
-        try:
-            return parse_size(value)
-        except ValueError as exc:
-            raise click.UsageError(f"{name}: {exc}") from exc
+    # Imported lazily so other subcommands and --help do not pay for the
+    # connector package.
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import donate_segment
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import parse_size
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.master import POOL_FILE_SCHEME
+    from tensorrt_llm._torch.pyexecutor.store_host_donor import require_shared_node_lock
 
-    donating = size_option("--segment_size", segment_size)
-    # None means the option was left off. An empty string was passed, so it goes
-    # to parse_size and is rejected rather than silently taking the default.
-    buffer_size = (
-        DEFAULT_DONOR_LOCAL_BUFFER_SIZE
-        if local_buffer_size is None
-        else size_option("--local_buffer_size", local_buffer_size)
-    )
-    resolved = resolve_master_address(master, master_timeout())
-    wait_for_master(resolved)
+    try:
+        require_shared_node_lock("this donor's budget (the host's available memory)")
+    except RuntimeError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    try:
+        lending = parse_size(segment_size, strict_units=True)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--segment_size") from exc
+    if lending <= 0:
+        raise click.BadParameter(
+            f"{segment_size!r} lends nothing; a donor exists to lend memory.",
+            param_hint="--segment_size",
+        )
+    if pool_file is None:
+        pool = master_server_address
+    elif pool_file.startswith(POOL_FILE_SCHEME):
+        pool = pool_file
+    else:
+        pool = f"{POOL_FILE_SCHEME}{pool_file}"
+    if ready_file:
+        # A file left by a donor that was killed would announce capacity
+        # before this one has mounted any.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(ready_file)
 
     with (
         _signal_handoff(),
         donate_segment(
-            resolved,
-            donating,
-            protocol=protocol or raw.get("protocol") or "rdma",
-            device_name=device_name or raw.get("device_name", "") or "",
-            metadata_server=(
-                metadata_server or raw.get("metadata_server") or DEFAULT_METADATA_SERVER
-            ),
-            local_buffer_size=buffer_size,
-        ) as host,
-        # After `as host`, so the announcement names the segment that mounted
-        # and is withdrawn before the segment is.
-        _announce_ready(ready_file, host, donating),
+            pool,
+            lending,
+            device_name=device_name,
+            local_hostname=local_hostname,
+            timeout=timeout,
+            run_dir=run_dir,
+        ) as segment,
+        _announced(ready_file, f"{segment.host} {segment.segment_size}\n"),
     ):
+        master = segment.manifest.master_server_address
+        logger.warning(
+            f"mooncake-store: this donor lends {segment.host}'s memory to the pool "
+            f"at {master} until this command stops"
+        )
         # Idle by design: a put or get here would make this node a traffic
-        # client, which is what donation exists to avoid.
+        # client, which is what a donor exists to avoid.
         started = time.monotonic()
+        announced = started
         while True:
-            if heartbeat_seconds <= 0:
-                time.sleep(_IDLE_POLL_SECONDS)
-                continue
-            time.sleep(heartbeat_seconds)
-            logger.info(
-                f"mooncake-store: {host} still lending "
-                f"{donating / 1024**3:.1f}GiB to the pool at {master} "
-                f"after {(time.monotonic() - started) / 60:.0f}m"
-            )
+            # The handler raises, so a signal ends this wait rather than resuming it.
+            time.sleep(1.0)
+            now = time.monotonic()
+            if heartbeat_seconds > 0 and now - announced >= heartbeat_seconds:
+                announced = now
+                logger.info(
+                    f"mooncake-store: {segment.host} still lending "
+                    f"{segment.segment_size / (1 << 30):.1f} GiB to the pool at "
+                    f"{master} after {(now - started) / 60:.0f}m"
+                )
+
+
+@click.command("mooncake_pool_report")
+@click.option(
+    "--run_dir",
+    type=str,
+    required=True,
+    help="Directory holding the pool manifest and the segments/ "
+    "records each participating rank wrote.",
+)
+@click.option(
+    "--master_log",
+    type=str,
+    default=None,
+    help="The master's log, for the block-placement table. "
+    "Defaults to mooncake_master.log in --run_dir.",
+)
+@_telemetry_option
+def mooncake_pool_report(run_dir: str, master_log: Optional[str], telemetry: bool):
+    """Report the capacity a run's pool actually had, and where blocks landed.
+
+    Safe to run after the job, since the records outlive the processes that
+    wrote them.
+    """
+    _apply_cli_telemetry(telemetry)
+
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import format_pool_report
+
+    click.echo(format_pool_report(run_dir, master_log))

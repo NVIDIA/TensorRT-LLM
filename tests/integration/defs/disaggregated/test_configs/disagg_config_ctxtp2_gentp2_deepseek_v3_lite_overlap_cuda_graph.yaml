@@ -2,8 +2,11 @@ hostname: localhost
 model: DeepSeek-V3-Lite/fp8
 free_gpu_memory_fraction: 0.25
 backend: pytorch
+enable_autotuner: false
 context_servers:
   num_instances: 1
+  # A context server never runs generation steps, so it replays no CUDA graph.
+  cuda_graph_config: null
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   disable_overlap_scheduler: true
@@ -16,6 +19,7 @@ generation_servers:
   pipeline_parallel_size: 1
   cuda_graph_config:
     enable_padding: false
+    max_batch_size: 8
   disable_overlap_scheduler: false
   cache_transceiver_config:
     backend: NIXL

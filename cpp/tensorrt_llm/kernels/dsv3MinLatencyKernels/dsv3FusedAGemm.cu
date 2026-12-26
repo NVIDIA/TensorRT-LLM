@@ -469,7 +469,10 @@ public:
                     }
                 }
             }
-            ::arrive_barrier(smem_barrier + 1 + stage_idx * 2);
+            // This file's arrive_barrier, which converts the generic pointer to a shared-window address. A qualified
+            // ::arrive_barrier resolves to tensorrt_llm::common::arrive_barrier (via the using-directive), which passes
+            // the generic address to mbarrier.arrive.shared.
+            arrive_barrier(smem_barrier + 1 + stage_idx * 2);
             stage_idx += 1;
             phase_bit = stage_idx == stage_cnt ? phase_bit ^ 1 : phase_bit;
             stage_idx = stage_idx == stage_cnt ? 0 : stage_idx;
@@ -609,7 +612,8 @@ __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
 
     int warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
 
-    if (warp_idx == 4)
+    // Initialize each mbarrier once: re-initializing a valid mbarrier is undefined (PTX ISA, mbarrier.init).
+    if (warp_idx == 4 && threadIdx.x % 32 == 0)
     {
         for (int i = 0; i < stage_cnt; i++)
         {

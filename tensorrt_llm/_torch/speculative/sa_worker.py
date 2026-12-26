@@ -29,13 +29,16 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.mapping import Mapping
 
-from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from ..pyexecutor.resource_manager import SpeculativeAcceptance
 from .interface import SpecMetadata, SpecWorkerBase
 from .suffix_automaton import SuffixAutomatonManager
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import SADecodingConfig
+
+    from ..model_config import ModelConfig
 
 
 @dataclass
@@ -107,9 +110,18 @@ class SAWorker(SpecWorkerBase):
     pattern matching on previously generated tokens.
     """
 
-    def __init__(self, spec_config: "SADecodingConfig", model_config=None):
+    verifies_on_target_shard = True
+
+    def __init__(
+        self,
+        spec_config: "SADecodingConfig",
+        model_config: Optional["ModelConfig"] = None,
+        mapping: Optional[Mapping] = None,
+    ) -> None:
         super().__init__()
         self.spec_config = spec_config
+        # The TP group SpecWorkerBase.forward agrees on non-finite verify rows over.
+        self.mapping = mapping
         self._max_draft_len = spec_config.max_draft_len
         self._max_matching_ngram_size = spec_config.max_matching_ngram_size
 
@@ -182,15 +194,16 @@ class SAWorker(SpecWorkerBase):
         # recurrent state from the verification scratch buffers into the
         # live pools — verification never writes the pools in place (a
         # rejected draft would corrupt them). Same call site as the other
-        # one-engine workers (dflash/eagle3); no-op for pure-attention
-        # models via the isinstance gate.
-        num_gens = batch_size - num_contexts
-        if num_gens > 0 and isinstance(attn_metadata.kv_cache_manager, MambaHybridCacheManager):
-            attn_metadata.kv_cache_manager.update_mamba_states(
+        # one-engine workers (dflash/eagle3); a cache without recurrent
+        # state ignores it.
+        self._commit_accepted_base_state(
+            SpeculativeAcceptance(
                 attn_metadata=attn_metadata,
                 num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
+                num_contexts=num_contexts,
+                num_gens=batch_size - num_contexts,
             )
+        )
 
         # Step 3-4: Extend SA and generate next draft tokens using GPU kernel
         next_draft_tokens = self._generate_draft_tokens(

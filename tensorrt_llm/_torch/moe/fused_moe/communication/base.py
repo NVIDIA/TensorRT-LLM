@@ -53,6 +53,22 @@ class CheckpointableCommunication(Protocol):
         ...
 
 
+@runtime_checkable
+class CheckpointBlockable(Protocol):
+    """Optional veto on sleep/wakeup, asked once before the engine serves.
+
+    Implementing CheckpointableCommunication is a property of the class;
+    whether a given instance may actually use it can depend on how that
+    instance was configured. Not implementing this protocol means nothing
+    blocks checkpointing.
+    """
+
+    def checkpoint_blocked_reason(self) -> Optional[str]:
+        """Return why this instance's current configuration blocks
+        checkpointing, or None when it can proceed."""
+        ...
+
+
 class Communication(ABC):
     """
     Abstract base class for MoE communication methods
@@ -64,10 +80,27 @@ class Communication(ABC):
     The communication method declares which mode(s) it supports via supports_post_quant_dispatch()
     """
 
+    supports_graph_padding_trim = False
+
+    @staticmethod
+    def validate_mapping(mapping: Mapping) -> None:
+        """Reject incompatible groups before strategy selection or direct construction."""
+        if mapping.has_cp_helix():
+            raise ValueError(
+                "MoE communication does not support Helix context parallelism directly. "
+                "Call Mapping.repurpose_helix_cp_to_tp() before strategy selection."
+            )
+        if mapping.has_cp_ulysses():
+            raise ValueError(
+                "MoE communication does not support Ulysses context parallelism because "
+                "the TP communicator excludes expert ranks with a different CP rank."
+            )
+
     def __init__(
         self,
         mapping: Mapping,
     ):
+        self.validate_mapping(mapping)
         self.mapping = mapping
         self.ep_size = mapping.moe_ep_size
         self.ep_rank = mapping.moe_ep_rank
@@ -79,6 +112,15 @@ class Communication(ABC):
                 f"is not supported on this platform."
             )
         self._is_platform_supported = True
+
+    def checkpoint_blocked_reason(self) -> Optional[str]:
+        """Return why this instance's current configuration blocks
+        checkpointing, or None when it can proceed.
+
+        Defined here so every strategy answers the question, and only those
+        whose configuration can block checkpointing need to override it.
+        """
+        return None
 
     @staticmethod
     @abstractmethod
@@ -134,6 +176,20 @@ class Communication(ABC):
         and the incompatibility is rejected at construction.
         """
         return True
+
+    def combine_fuses_addend(self, runtime_max_tokens_per_rank: int, rows: int) -> bool:
+        """Whether this forward's ``combine`` can add an ``addend`` (``[rows, hidden]``, ready
+        after ``addend_ready``) to its output with the rounding of a separate add."""
+        return False
+
+    def carries_unrouted_rows(self) -> bool:
+        """Whether dispatch carries a row whose expert ids are the invalid id (-1) to no expert:
+        every backend's sort skips it, as an unused receive row."""
+        return False
+
+    def dispatch_output_is_compact(self) -> bool:
+        """Whether dispatch avoids worst-case all-to-all row padding (e.g. eager DeepEP with num_worst_tokens=0)."""
+        return False
 
     def uses_internal_dispatch_quantization(self) -> bool:
         """Return whether dispatch itself quantizes BF16 activations.

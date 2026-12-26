@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -108,6 +108,22 @@ protected:
         pageConfig2.setMemoryType(runtime::MemoryType::kGPU);
         mLoraCache = std::make_unique<LoraCache>(pageConfig, *mModelConfig, *mWorldConfig, *mManager);
         mLoraCache2 = std::make_unique<LoraCache>(pageConfig2, *mModelConfig, *mWorldConfig, *mManager);
+    }
+
+    void putSyntheticTask(LoraCache& cache, LoraCache::TaskIdType taskId, SizeType32 numPages)
+    {
+        // One rank-one module per page in a cache with one 64-element slot per page.
+        SizeType32 constexpr kWeightWidth = 64;
+        std::vector<int32_t> config;
+        for (SizeType32 i = 0; i < numPages; ++i)
+        {
+            config.insert(config.end(), {mModelConfig->getLoraModules().at(i).value(), 0, 1});
+        }
+        TensorPtr keys = ITensor::wrap(config, ITensor::makeShape({numPages, 3}));
+        TensorPtr weights = mManager->cpu(ITensor::makeShape({numPages, kWeightWidth}), tensorrt_llm::DataType::kFLOAT);
+        mManager->setZero(*weights);
+        ASSERT_EQ(cache.determineNumPages(keys), numPages);
+        cache.put(taskId, weights, keys);
     }
 
     std::shared_ptr<BufferManager> mManager;
@@ -323,7 +339,7 @@ TEST_F(LoraCacheTest, basicPutGet)
     auto const tpSize = mWorldConfig->getTensorParallelism();
     for (size_t i = 0; i < values.size(); ++i)
     {
-        auto const configRowPtr = bufferCast<int32_t>(*ITensor::slice(loraReqKeys, i, 1));
+        auto const configRowPtr = ITensor::slice(loraReqKeys, i, 1)->getBufferPtr<int32_t>();
         auto const modId = configRowPtr[lora::kLORA_CONFIG_MODULE_OFF];
         auto const adapterSize = configRowPtr[lora::kLORA_CONFIG_ADAPTER_SIZE_OFF];
         auto modIt = std::find_if(mModelConfig->getLoraModules().begin(), mModelConfig->getLoraModules().end(),
@@ -339,8 +355,8 @@ TEST_F(LoraCacheTest, basicPutGet)
         TensorPtr rowFlatView = ITensor::view(row, ITensor::makeShape({rowSize}));
         TensorPtr expectedIn = ITensor::slice(rowFlatView, 0, inSize);
         TensorPtr expectedOut = ITensor::slice(rowFlatView, inSize, outSize);
-        auto const expectedInPtr = bufferCast<float>(*expectedIn);
-        auto const expectedOutPtr = bufferCast<float>(*expectedOut);
+        auto const expectedInPtr = expectedIn->getBufferPtr<float>();
+        auto const expectedOutPtr = expectedOut->getBufferPtr<float>();
         for (size_t j = 0; j < values.at(i).inSize; ++j)
         {
             EXPECT_FLOAT_EQ(weightsInPtr[j], expectedInPtr[j]);
@@ -363,13 +379,75 @@ TEST_F(LoraCacheTest, basicPutGet)
         auto hostPage2 = mManager->copyFrom(*page2, runtime::MemoryType::kCPU);
         ASSERT_TRUE(ITensor::shapeEquals(page1->getShape(), page2->getShape()));
         auto const pageSize = page1->getSize();
-        auto const p1 = bufferCast<float>(*page1);
-        auto const p2 = bufferCast<float>(*hostPage2);
+        auto const p1 = page1->getBufferPtr<float>();
+        auto const p2 = hostPage2->getBufferPtr<float>();
         for (size_t i = 0; i < static_cast<size_t>(pageSize); ++i)
         {
             ASSERT_FLOAT_EQ(p1[i], p2[i]);
         }
     }
+}
+
+TEST_F(LoraCacheTest, evictionPreservesCacheOnFailure)
+{
+    LoraCachePageManagerConfig pageConfig(MemoryType::kCPU, tensorrt_llm::DataType::kFLOAT, 4, 4, 1, 64, 1);
+    LoraCache cache(pageConfig, *mModelConfig, *mWorldConfig, *mManager);
+    putSyntheticTask(cache, 1, 2);
+    putSyntheticTask(cache, 2, 1);
+    cache.markTaskDone(2);
+
+    // One free page plus one evictable page cannot satisfy three pages.
+    EXPECT_THROW(putSyntheticTask(cache, 3, 3), LoraCacheFullException);
+    EXPECT_FALSE(cache.has(3));
+    EXPECT_TRUE(cache.isLoaded(1));
+    EXPECT_TRUE(cache.isLoaded(2));
+    EXPECT_TRUE(cache.isDone(2));
+    EXPECT_EQ(cache.determineNumPages(1), 2);
+    EXPECT_EQ(cache.determineNumPages(2), 1);
+
+    // One page remains available: a 1-page task fits exactly, a 2-page task does not.
+    std::vector<int32_t> onePageConfig{mModelConfig->getLoraModules().at(0).value(), 0, 1};
+    TensorPtr onePageKeys = ITensor::wrap(onePageConfig, ITensor::makeShape({1, 3}));
+    std::vector<int32_t> twoPageConfig{
+        mModelConfig->getLoraModules().at(0).value(), 0, 1, mModelConfig->getLoraModules().at(1).value(), 0, 1};
+    TensorPtr twoPageKeys = ITensor::wrap(twoPageConfig, ITensor::makeShape({2, 3}));
+    EXPECT_TRUE(cache.fits(onePageKeys));
+    EXPECT_FALSE(cache.fits(twoPageKeys));
+
+    // Retry the same task ID: the last candidate now supplies exactly enough pages.
+    putSyntheticTask(cache, 3, 2);
+    EXPECT_TRUE(cache.isLoaded(3));
+    EXPECT_EQ(cache.determineNumPages(3), 2);
+    EXPECT_TRUE(cache.isLoaded(1));
+    EXPECT_FALSE(cache.has(2));
+    EXPECT_FALSE(cache.fits(onePageKeys));
+
+    // Failing copyTask into an undersized device cache restores host task loaded=true and removes
+    // the incomplete device entry (concurrency/TSan coverage is verified out-of-tree).
+    LoraCachePageManagerConfig smallDevConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 1, 1, 1, 64, 1);
+    LoraCache smallDevCache(smallDevConfig, *mModelConfig, *mWorldConfig, *mManager);
+    EXPECT_THAT([&] { cache.copyTask(1, smallDevCache, /*markDone=*/false); },
+        testing::Throws<std::runtime_error>(
+            testing::Property(&std::runtime_error::what, testing::HasSubstr("Couldn't claim pages during copyTask"))));
+    EXPECT_TRUE(cache.isLoaded(1));
+    EXPECT_FALSE(smallDevCache.has(1));
+
+    // copyTask with markDone=true transitions the device task to done via moveTaskToDoneLocked,
+    // and markAllDone() moves every remaining loaded in-progress host task to done.
+    LoraCachePageManagerConfig devConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 2, 2, 1, 64, 1);
+    LoraCache devCache(devConfig, *mModelConfig, *mWorldConfig, *mManager);
+    cache.copyTask(1, devCache, /*markDone=*/true);
+    EXPECT_TRUE(devCache.isLoaded(1));
+    EXPECT_TRUE(devCache.isDone(1));
+
+    cache.markAllDone();
+    EXPECT_TRUE(cache.isDone(1));
+    EXPECT_TRUE(cache.isDone(3));
+    // Both tasks in the 4-page host cache are now evictable, so a 4-page task can reclaim them.
+    putSyntheticTask(cache, 4, 4);
+    EXPECT_TRUE(cache.isLoaded(4));
+    EXPECT_FALSE(cache.has(1));
+    EXPECT_FALSE(cache.has(3));
 }
 
 TEST_F(LoraCacheTest, splitTransposeCpu)
@@ -396,8 +474,8 @@ TEST_F(LoraCacheTest, splitTransposeCpu)
         mManager->setZero(*outputTensorRank0);
         mManager->setZero(*outputTensorRank1);
 
-        auto outputPtrRank0 = bufferCast<SizeType32>(*outputTensorRank0);
-        auto outputPtrRank1 = bufferCast<SizeType32>(*outputTensorRank1);
+        auto outputPtrRank0 = outputTensorRank0->getBufferPtr<SizeType32>();
+        auto outputPtrRank1 = outputTensorRank1->getBufferPtr<SizeType32>();
 
         LoraCache::splitTransposeCpu(*outputTensorRank0, *inputTensor, split, 0);
         LoraCache::splitTransposeCpu(*outputTensorRank1, *inputTensor, split, 1);
@@ -424,8 +502,8 @@ TEST_F(LoraCacheTest, splitTransposeCpu)
         LoraCache::splitTransposeCpu(*outputTensorRank0, *inputTensor, split, 0);
         LoraCache::splitTransposeCpu(*outputTensorRank1, *inputTensor, split, 1);
 
-        auto outputPtrRank0 = bufferCast<SizeType32>(*outputTensorRank0);
-        auto outputPtrRank1 = bufferCast<SizeType32>(*outputTensorRank1);
+        auto outputPtrRank0 = outputTensorRank0->getBufferPtr<SizeType32>();
+        auto outputPtrRank1 = outputTensorRank1->getBufferPtr<SizeType32>();
 
         for (SizeType32 i = 0; i < static_cast<SizeType32>(outputRank0.size()); ++i)
         {
@@ -489,8 +567,8 @@ TEST_P(LoraCacheTest, copyToPages_tp1)
     auto locations = LoraCache::copyToPages(
         loraReqWeights, loraReqKeys, modelConfig, worldConfig, moduleIdToModule, *mManager, pages, pageIds);
 
-    auto pagePtr = bufferCast<float>(*pageBlock);
-    auto targetPtr = bufferCast<float>(*targetPageBlock);
+    auto pagePtr = pageBlock->getBufferPtr<float>();
+    auto targetPtr = targetPageBlock->getBufferPtr<float>();
 
     for (SizeType32 i = 0; i < pageBlock->getSize(); ++i)
     {
@@ -550,8 +628,8 @@ TEST_P(LoraCacheTest, copyToPages_tp2_rank0)
     auto locations = LoraCache::copyToPages(
         loraReqWeights, loraReqKeys, modelConfig, worldConfig, moduleIdToModule, *mManager, pages, pageIds);
 
-    auto pagePtr = bufferCast<float>(*pageBlock);
-    auto targetPtr = bufferCast<float>(*targetPageBlock);
+    auto pagePtr = pageBlock->getBufferPtr<float>();
+    auto targetPtr = targetPageBlock->getBufferPtr<float>();
 
     for (SizeType32 i = 0; i < pageBlock->getSize(); ++i)
     {
@@ -611,8 +689,8 @@ TEST_P(LoraCacheTest, copyToPages_tp2_rank1)
     auto locations = LoraCache::copyToPages(
         loraReqWeights, loraReqKeys, modelConfig, worldConfig, moduleIdToModule, *mManager, pages, pageIds);
 
-    auto pagePtr = bufferCast<float>(*pageBlock);
-    auto targetPtr = bufferCast<float>(*targetPageBlock);
+    auto pagePtr = pageBlock->getBufferPtr<float>();
+    auto targetPtr = targetPageBlock->getBufferPtr<float>();
 
     for (SizeType32 i = 0; i < pageBlock->getSize(); ++i)
     {

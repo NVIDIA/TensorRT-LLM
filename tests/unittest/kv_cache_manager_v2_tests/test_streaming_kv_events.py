@@ -16,6 +16,7 @@
 import socket
 
 import pytest
+import zmq
 
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
     KVEventBatch,
@@ -25,6 +26,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
     validate_streaming_support,
 )
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _unused_tcp_port() -> int:
@@ -59,6 +62,29 @@ def test_dropped_batches_leave_a_sequence_gap() -> None:
         publisher.shutdown()
 
 
+def test_slow_replay_cannot_hold_the_live_publisher_thread() -> None:
+    publisher = ZmqEventPublisher(data_parallel_rank=0, endpoint="inproc://kv-replay-bounds-test")
+
+    class SlowReplay:
+        sends = 0
+
+        def send_multipart(self, frames, flags=0):
+            assert flags == zmq.DONTWAIT
+            self.sends += 1
+            if self.sends > publisher.REPLAY_BATCHES_PER_TICK:
+                raise zmq.Again()
+
+    replay = SlowReplay()
+    publisher._replay = replay
+    publisher._replay_client_id = b"client"
+    publisher._replay_entries = iter((rank, b"event") for rank in range(100))
+    publisher._service_replay_chunk()
+    assert replay.sends == publisher.REPLAY_BATCHES_PER_TICK
+    assert publisher.publish(KVEventBatch(ts=0.0, events=[]))
+    publisher._service_replay_chunk()
+    assert publisher._replay_entries is None
+
+
 def test_construction_binds_nothing_until_start() -> None:
     """A constructed-but-unstarted publisher must hold no socket and no thread."""
     port = _unused_tcp_port()
@@ -71,6 +97,7 @@ def test_construction_binds_nothing_until_start() -> None:
     )
     try:
         publisher = manager._publisher
+        assert isinstance(publisher, ZmqEventPublisher)
         assert publisher._pub is None
         assert publisher._thread is None
 
@@ -105,6 +132,13 @@ def test_validate_streaming_support_rejects_unsupported_parallelism() -> None:
         validate_streaming_support(config, **{**supported, "pp_size": 2})
     with pytest.raises(ValueError, match="context parallelism"):
         validate_streaming_support(config, **{**supported, "cp_size": 2})
+
+    ulysses = {**supported, "cp_size": 8, "has_cp_ulysses": True}
+    validate_streaming_support(config, **ulysses)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **ulysses, enable_attention_dp=True)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **{**ulysses, "data_parallel_size": 2})
 
 
 @pytest.mark.parametrize(

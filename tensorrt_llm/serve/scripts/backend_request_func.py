@@ -440,11 +440,24 @@ def get_tokenizer(
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
-    return AutoTokenizer.from_pretrained(
+    if tokenizer_mode == "slow":
+        # AutoTokenizer's own result or error: for a checkpoint config that
+        # AutoTokenizer rejects, the server's loader falls back to the fast
+        # tokenizer, which slow mode excludes.
+        return AutoTokenizer.from_pretrained(
+            pretrained_model_name_or_path,
+            trust_remote_code=trust_remote_code,
+            **kwargs,
+        )
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    # The server's loader, so prompts are tokenized as the server tokenizes
+    # them, including checkpoints AutoTokenizer alone cannot load.
+    return TransformersTokenizer.from_pretrained(
         pretrained_model_name_or_path,
         trust_remote_code=trust_remote_code,
         **kwargs,
-    )
+    ).tokenizer
 
 
 ASYNC_REQUEST_FUNCS = {

@@ -17,6 +17,12 @@ import json
 
 import jsonschema
 import pytest
+from test_common.moe_tactics import (
+    cutedsl_grouped_gemm_moe_tactic,
+    fp8_block_scales_moe_config,
+    fp8_block_scales_moe_tactic,
+    sm100f_moe_tactic_or_cutlass,
+)
 
 from tensorrt_llm import LLM
 from tensorrt_llm.evaluate import JsonModeEval as JsonModeEvaluator
@@ -72,8 +78,8 @@ class TestGLM5FP8(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=False,
             cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
-            moe_config=MoeConfig(backend="DEEPGEMM"),
-            speculative_config=MTPDecodingConfig(),
+            moe_config=fp8_block_scales_moe_config(),
+            speculative_config=MTPDecodingConfig(moe_tactic=fp8_block_scales_moe_tactic()),
             enable_chunked_prefill=True,
         )
 
@@ -88,6 +94,52 @@ class TestGLM5FP8(LlmapiAccuracyTestHarness):
         ) as llm:
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+
+
+@skip_pre_blackwell
+class TestGLM53FP8(LlmapiAccuracyTestHarness):
+    """GLM-5.3: the GLM-5.2 architecture with FP8 block-scale weights.
+
+    The architecture is MLA plus DSA with cross-layer indexer sharing.
+    """
+
+    MODEL_NAME = "zai-org/GLM-5.3"
+    MODEL_PATH = f"{llm_models_root()}/GLM-5.3"
+
+    @skip_ray
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @parametrize_with_ids("tp_size,ep_size", [(8, 8)])
+    def test_dep_mtp(self, tp_size, ep_size):
+        """Attention DP + expert parallelism with MTP, the deployment configuration."""
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.7)
+
+        pytorch_config = dict(
+            disable_overlap_scheduler=False,
+            cuda_graph_config=CudaGraphConfig(
+                batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True
+            ),
+            moe_config=fp8_block_scales_moe_config(),
+            speculative_config=MTPDecodingConfig(moe_tactic=fp8_block_scales_moe_tactic()),
+            enable_chunked_prefill=True,
+        )
+
+        with LLM(
+            self.MODEL_PATH,
+            tensor_parallel_size=tp_size,
+            pipeline_parallel_size=1,
+            moe_expert_parallel_size=ep_size,
+            enable_attention_dp=True,
+            kv_cache_config=kv_cache_config,
+            max_seq_len=8192,
+            max_stats_len=-1,
+            enable_iter_perf_stats=True,
+            **pytorch_config,
+        ) as llm:
+            assert llm.args.enable_attention_dp is True
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestGLM53FP8::test_dep_mtp", llm)
 
 
 class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
@@ -108,7 +160,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=False,
             cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
-            moe_config=MoeConfig(backend="CUTEDSL"),
+            moe_config=MoeConfig(tactic=sm100f_moe_tactic_or_cutlass("cutedsl.grouped_gemm")),
             speculative_config=MTPDecodingConfig(max_draft_len=1),
             enable_chunked_prefill=True,
         )
@@ -140,7 +192,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=False,
             cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
-            moe_config=MoeConfig(backend="CUTEDSL"),
+            moe_config=MoeConfig(tactic=sm100f_moe_tactic_or_cutlass("cutedsl.grouped_gemm")),
             speculative_config=MTPDecodingConfig(max_draft_len=1),
             enable_chunked_prefill=True,
         )
@@ -180,7 +232,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=False,
             cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
-            moe_config=MoeConfig(backend="CUTEDSL"),
+            moe_config=MoeConfig(tactic=sm100f_moe_tactic_or_cutlass("cutedsl.grouped_gemm")),
             enable_chunked_prefill=True,
         )
 
@@ -240,7 +292,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
                 skip_indexer_for_short_seqs=False,
             ),
             moe_config=MoeConfig(
-                backend="CUTEDSL",
+                tactic=cutedsl_grouped_gemm_moe_tactic(fused_finalize=False),
                 disable_finalize_fusion=True,
             ),
             guided_decoding_backend="xgrammar",
@@ -402,7 +454,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=False,
             cuda_graph_config=CudaGraphConfig(max_batch_size=128, enable_padding=True),
-            moe_config=MoeConfig(backend="CUTEDSL"),
+            moe_config=MoeConfig(tactic=sm100f_moe_tactic_or_cutlass("cutedsl.grouped_gemm")),
             speculative_config=MTPDecodingConfig(max_draft_len=3),
             enable_chunked_prefill=True,
         )

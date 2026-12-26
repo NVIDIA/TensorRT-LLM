@@ -14,60 +14,73 @@
 # limitations under the License.
 """Configuration for the Mooncake store KV cache connector.
 
-Topology settings are read from the JSON file named by `MOONCAKE_CONFIG_PATH`,
-the same file and environment variable the vLLM Mooncake store connector uses,
-so one deployment can point both engines at the same pool.
+Read from the JSON file named by `MOONCAKE_CONFIG_PATH`, the same file and
+environment variable the vLLM Mooncake store connector uses, so one deployment
+can point both engines at the same pool.
 
-`KvCacheConnectorConfig` carries no free-form dictionary, so the two settings
-that are TensorRT-LLM's rather than Mooncake's, the read/write role and the key
-prefix, are also taken from the environment.
+Pool-wide settings come from the manifest its master publishes; what stays per
+server is the traffic it drives and the memory it lends. `master.provision_pool`
+merges the two into the file this reads back.
 """
 
 import json
+import math
 import os
 import re
+import socket
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig, TorchLlmArgs
 
 __all__ = [
     "CLIENT_CONFIG_NAME",
     "CONFIG_PATH_ENV",
+    "DEFAULT_STAGING_BUFFER_BYTES",
     "MooncakeStoreConnectorConfig",
-    "ROLE_ENV",
-    "RUN_DIR_ENV",
-    "STAGE_THROUGH_HOST_ENV",
+    "SEGMENTS_DIR_NAME",
     "StoreRole",
+    "local_address",
+    "local_reuse_backoff",
+    "parse_size",
+    "pool_config",
     "provisioned_config_path",
+    "split_address",
 ]
 
+#: Mooncake's own variable for the client config path, read by the vLLM
+#: connector too. `master.provision_pool` exports it for the ranks the LLM
+#: constructor spawns.
 CONFIG_PATH_ENV = "MOONCAKE_CONFIG_PATH"
-#: Where a server keeps the client config it renders and the master's log. Set
-#: it to keep them after shutdown; otherwise they live in a temporary directory.
-RUN_DIR_ENV = "TRTLLM_MOONCAKE_RUN_DIR"
 #: Name the rendered client config takes in the run directory.
 CLIENT_CONFIG_NAME = "mooncake.json"
-ROLE_ENV = "TRTLLM_MOONCAKE_STORE_ROLE"
-CACHE_PREFIX_ENV = "TRTLLM_MOONCAKE_STORE_PREFIX"
-MODEL_KEY_ENV = "TRTLLM_MOONCAKE_STORE_MODEL_KEY"
-STAGE_THROUGH_HOST_ENV = "TRTLLM_MOONCAKE_STORE_STAGE_THROUGH_HOST"
+#: Records which server rendered the client config in a run directory; see
+#: `master.claim_run_dir`.
+RUN_DIR_OWNER_NAME = "owner.json"
+#: Subdirectory of the run directory where each rank records the segment it
+#: mounted; see `ledger.py`.
+SEGMENTS_DIR_NAME = "segments"
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 3355443200
+#: Per-process Mooncake transfer buffer, not pool capacity. Written into the
+#: rendered config so a vLLM reader of the same file sees the same value.
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824
-DEFAULT_CACHE_PREFIX = "trtllm"
-DEFAULT_STAGING_BUFFER_SIZE = 536870912
-#: Mooncake's own peer-to-peer handshake, which keeps a separate metadata
-#: process out of the deployment. Nothing else is a sensible fallback: an empty
-#: connstring is not one of the forms `store.setup` accepts, so a config that
-#: leaves the field out means this rather than meaning no metadata service.
+#: Pinned host memory per transfer direction under `stage_through_host`. Must
+#: equal `parse_size` of the `MooncakeStoreConfig.staging_buffer_bytes` default,
+#: so a client config without the key stages exactly what an unset field asks.
+DEFAULT_STAGING_BUFFER_BYTES = 1 << 30
+DEFAULT_NAMESPACE = "trtllm"
+#: Mooncake's peer-to-peer handshake, which keeps a separate metadata process
+#: out of the deployment. An empty connstring is not a form `store.setup`
+#: accepts, so this is the only sensible fallback.
 DEFAULT_METADATA_SERVER = "P2PHANDSHAKE"
 
-_TRUE = {"1", "true", "yes", "on"}
-_FALSE = {"0", "false", "no", "off"}
-
-_SIZE_UNITS = {
-    "": 1,
-    "b": 1,
+#: Suffixes this parser reads as powers of 1000. vLLM's Mooncake config parser
+#: reads the same spellings as powers of 1024, so `strict_units` rejects them
+#: in a file both engines may open.
+_DECIMAL_UNITS = {
     "k": 1000,
     "kb": 1000,
     "m": 1000**2,
@@ -76,39 +89,138 @@ _SIZE_UNITS = {
     "gb": 1000**3,
     "t": 1000**4,
     "tb": 1000**4,
+}
+_BINARY_UNITS = {
+    "": 1,
+    "b": 1,
     "kib": 1024,
     "mib": 1024**2,
     "gib": 1024**3,
     "tib": 1024**4,
 }
+_SIZE_UNITS = {**_BINARY_UNITS, **_DECIMAL_UNITS}
+#: The binary spelling to recommend for each rejected decimal one.
+_BINARY_SPELLING = {
+    "k": "KiB",
+    "kb": "KiB",
+    "m": "MiB",
+    "mb": "MiB",
+    "g": "GiB",
+    "gb": "GiB",
+    "t": "TiB",
+    "tb": "TiB",
+}
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
+
+#: Stands in for "somewhere off this host" when there is no peer to route to.
+#: RFC 5737 reserves it for documentation, so it names no real destination.
+#: That costs nothing: connecting a datagram socket consults the routing table
+#: without sending a packet.
+_ROUTE_PROBE_ENDPOINT = ("192.0.2.1", 9)
+
+
+def split_address(address: str) -> Optional[Tuple[str, int]]:
+    """Split `host:port`, or return `None` if it is not in that form."""
+    host, separator, port = address.rpartition(":")
+    if not separator or not port.isdigit():
+        return None
+    return host.strip("[]"), int(port)
+
+
+def local_address(peer: Optional[str] = None) -> str:
+    """This host's address as something else on the pool's network reaches it.
+
+    Every segment is registered under this address and the pool manifest names
+    the master by it, so peers dial whatever comes back here. That rules out
+    `gethostbyname(gethostname())`, which answers `127.0.1.1` on a host whose
+    `/etc/hosts` maps its own name to loopback, as Ubuntu's default does. Such
+    an answer leaves a multi-node pool unreachable while a single-node run
+    keeps working.
+
+    Args:
+        peer: `host:port` of something this address has to be reachable from,
+            usually the master. The route to it names the interface to report.
+            The master itself has no peer to measure against and passes
+            nothing, which falls back to the route off this host.
+
+    Returns:
+        A dotted-quad address, or the hostname lookup when there is no route
+        at all. A deployment whose address cannot be derived this way pins it
+        with `mooncake_store.local_hostname`.
+    """
+    endpoints = []
+    if peer:
+        endpoint = split_address(peer)
+        if endpoint is not None:
+            endpoints.append(endpoint)
+    endpoints.append(_ROUTE_PROBE_ENDPOINT)
+    for endpoint in endpoints:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(endpoint)
+                address = probe.getsockname()[0]
+        except OSError:
+            # No route to it, or it is not an IPv4 address: try the next.
+            continue
+        if address and not address.startswith("127."):
+            return address
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
 
 
 class StoreRole(Enum):
     """Which directions of traffic this engine is allowed to drive.
 
+    Traffic is separate from capacity: every role mounts the segment its config
+    asks for, and the role says only what the engine then does with the pool.
+
     A disaggregated deployment typically runs context servers as `both` and
-    leaves generation servers unconfigured: generated tokens are rarely a reused
-    prefix, so writing them costs bandwidth for no hit rate.
+    generation servers as `capacity`: generated tokens are rarely a reused
+    prefix, and prompt KV reaches decode over the cache transceiver rather than
+    through the pool, so decode-side traffic would cost bandwidth for no hits.
     """
 
     PRODUCER = "producer"
     CONSUMER = "consumer"
     BOTH = "both"
+    #: Mounts a segment and transfers nothing.
+    CAPACITY = "capacity"
 
     @property
     def loads(self) -> bool:
         """Whether this role reads previously stored KV back onto the GPU."""
-        return self is not StoreRole.PRODUCER
+        return self in (StoreRole.CONSUMER, StoreRole.BOTH)
 
     @property
     def saves(self) -> bool:
         """Whether this role writes newly computed KV into the store."""
-        return self is not StoreRole.CONSUMER
+        return self in (StoreRole.PRODUCER, StoreRole.BOTH)
+
+    @property
+    def transfers(self) -> bool:
+        """Whether this role moves KV at all.
+
+        False only for `CAPACITY`, which short-circuits every transfer path
+        including KV registration.
+        """
+        return self.loads or self.saves
 
 
-def parse_size(value: Any) -> int:
-    """Accept either a byte count or a suffixed string such as `"4GiB"`."""
+def parse_size(value: Any, *, strict_units: bool = False) -> int:
+    """Accept either a byte count or a suffixed string such as `"4GiB"`.
+
+    Args:
+        value: A byte count, or a magnitude with a unit suffix.
+        strict_units: Reject `GB`/`MB`/`KB`/`TB` and their one-letter forms.
+            Set this wherever the value comes from, or goes into, a file the
+            vLLM connector may also read, since it scales those suffixes by
+            1024 rather than 1000.
+
+    Returns:
+        The size in bytes.
+    """
     if isinstance(value, bool):
         raise ValueError(f"expected a size, got {value!r}")
     if isinstance(value, int):
@@ -119,24 +231,98 @@ def parse_size(value: Any) -> int:
     if match is None:
         raise ValueError(f"cannot parse size {value!r}")
     magnitude, unit = match.groups()
-    scale = _SIZE_UNITS.get(unit.lower())
+    normalized = unit.lower()
+    if strict_units and normalized in _DECIMAL_UNITS:
+        raise ValueError(
+            f"size {value!r} uses the ambiguous unit {unit!r}, which this "
+            f"parser reads as a power of 1000 and vLLM's Mooncake parser reads "
+            f"as a power of 1024. Write "
+            f"{magnitude}{_BINARY_SPELLING[normalized]} for the binary size, "
+            f"or a plain byte count; both mean the same thing to either engine."
+        )
+    scale = _SIZE_UNITS.get(normalized)
     if scale is None:
         raise ValueError(f"unknown size unit {unit!r} in {value!r}")
     return int(float(magnitude) * scale)
 
 
-def provisioned_config_path() -> Optional[str]:
-    """The client config a server on this node rendered, if there is one.
+def _json_bool(raw: Dict[str, Any], name: str, default: bool, path: str) -> bool:
+    """A JSON boolean setting, refusing anything else.
 
-    `provision_pool` writes one and exports `MOONCAKE_CONFIG_PATH`, which the
-    ranks the LLM constructor spawns inherit. Ranks an external launcher
-    started, one task per rank, were already running by then and never see it,
-    so they read the config back from the run directory instead.
-
-    Only possible when the deployment named that directory, since it otherwise
-    defaults to a per-process temporary one that no other rank could read.
+    `bool("false")` is True, so coercing a quoted value would silently turn on
+    what the file meant to turn off.
     """
-    run_dir = os.getenv(RUN_DIR_ENV)
+    value = raw.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name}={value!r} in {path} must be true or false")
+    return value
+
+
+def _json_int(
+    raw: Dict[str, Any], name: str, default: Optional[int], path: str, *, optional: bool = False
+) -> Optional[int]:
+    """A JSON integer setting, refusing anything else.
+
+    `int(true)` is 1 and `int(2.7)` is 2, so coercing would silently turn
+    `soft_pin_ttl_ms: true` into a 1 ms TTL. A missing or null optional
+    setting stays None.
+    """
+    value = raw.get(name, default)
+    if value is None and optional:
+        return None
+    # `bool` is a subclass of `int`, so test the exact type.
+    if type(value) is not int:
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON integer")
+    return value
+
+
+def _json_number(raw: Dict[str, Any], name: str, path: str) -> Optional[float]:
+    """An optional JSON number setting (integer or float, never a boolean)."""
+    value = raw.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON number")
+    return float(value)
+
+
+def pool_config(llm_args: "TorchLlmArgs") -> Optional["MooncakeStoreConfig"]:
+    """The `mooncake_store` block of `llm_args`, if the deployment set one.
+
+    Every rank parses the same worker config, so this is how a rank reaches
+    settings the process that rendered the client config could not pass it.
+    """
+    connector = llm_args.kv_connector_config
+    return connector.mooncake_store if connector is not None else None
+
+
+def local_reuse_backoff(llm_args: "TorchLlmArgs") -> Literal["off", "align"]:
+    """How a local prefix match is handled ahead of the pool under a one-model draft.
+
+    See `MooncakeStoreConfig.local_reuse_backoff`. It is an engine setting read
+    from `llm_args` on every rank, not part of the rendered client config, so a
+    deployment that inherits `MOONCAKE_CONFIG_PATH` without a `mooncake_store`
+    block gets the field's default.
+
+    Args:
+        llm_args: The engine arguments every rank parses.
+
+    Returns:
+        `"off"` to drop the draft's reuse-match backoff, or `"align"` to keep it
+        and align local matches down to a block boundary.
+    """
+    pool = pool_config(llm_args)
+    return pool.local_reuse_backoff if pool is not None else "off"
+
+
+def provisioned_config_path(run_dir: Optional[str]) -> Optional[str]:
+    """The client config a server rendered into `run_dir`, if there is one.
+
+    Ranks an external launcher started were already running when
+    `provision_pool` exported `MOONCAKE_CONFIG_PATH`, so they read the config
+    back from the run directory instead. That needs the config to have named
+    the directory, since it otherwise defaults to a per-process temporary one.
+    """
     if not run_dir:
         return None
     path = os.path.join(run_dir, CLIENT_CONFIG_NAME)
@@ -156,10 +342,11 @@ class MooncakeStoreConnectorConfig:
     local_hostname: Optional[str] = None
     tenant_id: Optional[str] = None
     role: StoreRole = StoreRole.BOTH
-    cache_prefix: str = DEFAULT_CACHE_PREFIX
-    #: Identity the keys are namespaced by. Two engines share cache only when
-    #: they agree on this, and two that disagree about what it names read each
-    #: other's pages, so it is required rather than defaulted. See
+    #: Key namespace for the pool. Two deployments that should not share cache
+    #: set different values; bump it after any change to page layout or
+    #: contents.
+    namespace: str = DEFAULT_NAMESPACE
+    #: Checkpoint identity the keys are namespaced by; see
     #: :meth:`resolve_model_key`.
     model_key: Optional[str] = None
     #: How many page keys go into one store call. Bounds the size of a single
@@ -169,10 +356,32 @@ class MooncakeStoreConnectorConfig:
     #: pools with Mooncake. Costs a copy each way, but works without GPUDirect
     #: RDMA, which registering device memory requires.
     stage_through_host: bool = False
-    #: Ceiling on the pinned allocation per direction when staging. Slots are
-    #: sized from the layout's largest page, so this caps how many pages may be
-    #: in flight rather than how large one may be.
-    staging_buffer_bytes: int = DEFAULT_STAGING_BUFFER_SIZE
+    #: Pinned host memory per transfer direction under `stage_through_host`.
+    #: It bounds how many pages one store call stages, not how large a page may
+    #: be. With `async_load` the load direction's share is split evenly across
+    #: the load workers.
+    staging_buffer_bytes: int = DEFAULT_STAGING_BUFFER_BYTES
+    #: Load a prefix the pool serves on background threads while the request
+    #: waits outside the batch, instead of inside the executor iteration.
+    #: Ignored unless the role reads the pool.
+    async_load: bool = False
+    #: Background load threads per rank when `async_load` is set, each with its
+    #: own CUDA stream and, under `stage_through_host`, an equal share of
+    #: `staging_buffer_bytes`.
+    async_load_workers: int = 1
+    #: Soft-pin every page this server writes for this many milliseconds, or
+    #: `None` to leave pages unpinned. Mooncake's first eviction pass refills a
+    #: shortfall in shard order rather than by age, which punches holes into
+    #: prefixes still in use; soft-pinned pages are evicted only by the second,
+    #: age-ordered pass. Must not exceed the master's `--max_kv_soft_pin_ttl`,
+    #: or the master refuses every put.
+    soft_pin_ttl_ms: Optional[int] = None
+    #: Put every page of a block, across layer groups and attention shards,
+    #: into one eviction group, so the master evicts a block whole.
+    group_blocks: bool = False
+    #: Seconds between each rank's prefix-hole and load statistics lines, or
+    #: `None` to count nothing.
+    stats_interval: Optional[float] = None
 
     def __post_init__(self) -> None:
         """Reject settings that would fail later, inside a transfer."""
@@ -184,99 +393,105 @@ class MooncakeStoreConnectorConfig:
             raise ValueError("global_segment_size must be >= 0")
         if self.transfer_batch_size <= 0:
             raise ValueError("transfer_batch_size must be > 0")
-        if self.stage_through_host and self.staging_buffer_bytes <= 0:
-            raise ValueError("staging_buffer_bytes must be > 0 when staging is on")
+        if self.staging_buffer_bytes <= 0:
+            raise ValueError("staging_buffer_bytes must be > 0")
+        if self.async_load_workers < 1:
+            raise ValueError("async_load_workers must be >= 1")
+        if self.soft_pin_ttl_ms is not None and self.soft_pin_ttl_ms <= 0:
+            raise ValueError(
+                f"soft_pin_ttl_ms must be > 0, or absent to leave pages unpinned; "
+                f"got {self.soft_pin_ttl_ms}"
+            )
+        if self.stats_interval is not None and not 0 < self.stats_interval < math.inf:
+            raise ValueError(
+                f"stats_interval must be a finite number of seconds > 0, or absent "
+                f"to count nothing; got {self.stats_interval}"
+            )
+
+    @property
+    def capacity_only(self) -> bool:
+        """Whether this rank lends memory without transferring any KV."""
+        return not self.role.transfers
 
     @staticmethod
     def from_file(path: str) -> "MooncakeStoreConnectorConfig":
         """Read the topology from a vLLM-compatible Mooncake JSON config."""
         with open(path) as handle:
             raw = json.load(handle)
+        role = str(raw.get("role", StoreRole.BOTH.value)).strip().lower()
+        try:
+            parsed_role = StoreRole(role)
+        except ValueError as exc:
+            known = ", ".join(member.value for member in StoreRole)
+            raise ValueError(f"role={role!r} in {path} is not one of: {known}") from exc
         return MooncakeStoreConnectorConfig(
             master_server_address=raw.get("master_server_address", ""),
             metadata_server=raw.get("metadata_server") or DEFAULT_METADATA_SERVER,
             protocol=raw.get("protocol", "rdma"),
             device_name=raw.get("device_name", ""),
             global_segment_size=parse_size(
-                raw.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
+                raw.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE), strict_units=True
             ),
-            local_buffer_size=parse_size(raw.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)),
+            local_buffer_size=parse_size(
+                raw.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE), strict_units=True
+            ),
             local_hostname=raw.get("local_hostname") or None,
             tenant_id=raw.get("tenant_id") or None,
-            role=StoreRole(str(raw.get("role", StoreRole.BOTH.value)).strip().lower()),
-            cache_prefix=str(raw.get("cache_prefix", DEFAULT_CACHE_PREFIX)),
+            role=parsed_role,
+            namespace=str(raw.get("namespace", DEFAULT_NAMESPACE)),
             model_key=raw.get("model_key") or None,
             transfer_batch_size=int(raw.get("transfer_batch_size", 64)),
-            stage_through_host=bool(raw.get("stage_through_host", False)),
+            stage_through_host=_json_bool(raw, "stage_through_host", False, path),
+            # A config provisioned for vLLM carries none of the staging and
+            # asynchronous-load settings below, and gets synchronous loads
+            # through 1 GiB of staging.
             staging_buffer_bytes=parse_size(
-                raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_SIZE)
+                raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
             ),
+            async_load=_json_bool(raw, "async_load", False, path),
+            async_load_workers=_json_int(raw, "async_load_workers", 1, path),
+            soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
+            group_blocks=_json_bool(raw, "group_blocks", False, path),
+            stats_interval=_json_number(raw, "stats_interval", path),
         )
 
     @staticmethod
-    def from_env() -> "MooncakeStoreConnectorConfig":
-        """Load the JSON config, then apply the TensorRT-LLM env overrides."""
-        path = os.getenv(CONFIG_PATH_ENV) or provisioned_config_path()
+    def resolve(llm_args: "TorchLlmArgs") -> "MooncakeStoreConnectorConfig":
+        """The client config this rank should open, read from wherever it is.
+
+        An inherited `MOONCAKE_CONFIG_PATH` wins, since it names a pool the
+        deployment provisioned itself. Otherwise the config is the one this
+        server rendered into `mooncake_store.run_dir`.
+        """
+        pool = pool_config(llm_args)
+        run_dir = pool.run_dir if pool is not None else None
+        path = os.getenv(CONFIG_PATH_ENV) or provisioned_config_path(run_dir)
         if not path:
             raise ValueError(
                 f"The mooncake-store connector needs {CONFIG_PATH_ENV} set to a "
                 "Mooncake JSON config (metadata_server, master_server_address, "
                 "protocol, device_name, global_segment_size, local_buffer_size), "
                 "or kv_connector_config.mooncake_store set so the server renders "
-                f"one, into ${RUN_DIR_ENV} if this rank was started by the "
-                "launcher rather than spawned by the server."
+                "one. Set mooncake_store.run_dir as well if this rank was "
+                "started by the launcher rather than spawned by the server, "
+                "since it cannot inherit the path."
             )
-        config = MooncakeStoreConnectorConfig.from_file(path)
-        return config.with_env_overrides()
-
-    def with_env_overrides(self) -> "MooncakeStoreConnectorConfig":
-        """Apply `TRTLLM_MOONCAKE_STORE_*` on top of the file's settings."""
-        import dataclasses
-
-        updates: dict[str, Any] = {}
-        role = os.getenv(ROLE_ENV)
-        if role:
-            try:
-                updates["role"] = StoreRole(role.strip().lower())
-            except ValueError as exc:
-                known = ", ".join(member.value for member in StoreRole)
-                raise ValueError(f"{ROLE_ENV}={role!r} is not one of: {known}") from exc
-        prefix = os.getenv(CACHE_PREFIX_ENV)
-        if prefix:
-            updates["cache_prefix"] = prefix
-        model_key = os.getenv(MODEL_KEY_ENV)
-        if model_key:
-            updates["model_key"] = model_key
-        staging = os.getenv(STAGE_THROUGH_HOST_ENV)
-        if staging:
-            normalized = staging.strip().lower()
-            if normalized in _TRUE:
-                updates["stage_through_host"] = True
-            elif normalized in _FALSE:
-                updates["stage_through_host"] = False
-            else:
-                known = ", ".join(sorted(_TRUE | _FALSE))
-                raise ValueError(
-                    f"{STAGE_THROUGH_HOST_ENV}={staging!r} is not a boolean; use one of: {known}"
-                )
-        return dataclasses.replace(self, **updates) if updates else self
+        return MooncakeStoreConnectorConfig.from_file(path)
 
     def resolve_model_key(self, model: Any) -> str:
         """The model identity to namespace keys by.
 
-        Deliberately has no default. Deriving one from the model path would
-        make two checkpoints that happen to share a directory name, such as
-        `org-a/model` and `org-b/model` or two revisions mounted alike, agree
-        on a namespace while disagreeing on what the pages mean, and each would
-        read the other's KV as its own.
+        Deliberately has no default. Deriving one from the model path would let
+        two checkpoints that share a directory name, such as `org-a/model` and
+        `org-b/model`, agree on a namespace while disagreeing on what the pages
+        mean, and each would read the other's KV as its own.
         """
         if self.model_key:
             return self.model_key
         raise ValueError(
             f"The mooncake-store connector needs a model key to namespace its "
-            f"pool keys by, and there is no safe default: set "
-            f"kv_connector_config.mooncake_store.model_key, the model_key field "
-            f"of the Mooncake JSON config, or ${MODEL_KEY_ENV}. Give it a value "
-            f"that separates this checkpoint from any other an engine sharing "
-            f"the pool might load, rather than one derived from {model!r}."
+            f"pool keys by, and there is no safe default: set the model_key "
+            f"field of the Mooncake JSON config. Give it a value that "
+            f"separates this checkpoint from any other an engine sharing the "
+            f"pool might load, rather than one derived from {model!r}."
         )

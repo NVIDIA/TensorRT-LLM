@@ -28,12 +28,14 @@ regenerated for any modified members so `pip install` stays consistent.
   apply_bolt.py --tarball TensorRT-LLM-GH200.tar.gz \
                 --profiles /path/to/_merged \
                 --output bolt-TensorRT-LLM-GH200.tar.gz \
+                [--output-wheel published-wheel/tensorrt_llm-<ver>-<tags>.whl] \
                 [--manifest manifest.json] [--strip] [--dry-run]
 
-`--wheel` is the same operation on a standalone .whl. The released SBSA
-manylinux wheel is built and uploaded on its own rather than packed into a
-tarball, so it needs an entry point that does not go through the release
-layout:
+`--output-wheel` also copies the tarball's optimized release wheel to the given
+path, preserving its filename and bytes. This uses the wheel already processed
+for the tarball and does not apply BOLT or repack it again.
+
+`--wheel` is the same operation on a standalone .whl, without a release layout:
 
   apply_bolt.py --wheel tensorrt_llm-<ver>-cp312-cp312-manylinux_2_39_aarch64.whl \
                 --profiles /path/to/_merged \
@@ -57,6 +59,12 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+# Appended rather than prepended: internal/ is a directory of helper scripts,
+# and putting it ahead of the stdlib would let any future file in there shadow
+# a module this script already depends on.
+sys.path.append(str(Path(__file__).resolve().parent / "internal"))
+from check_a53_veneers import find_veneers  # noqa: E402
 
 # Keep in sync with bolt_lib.sh::optimize_libraries.
 DEFAULT_BOLT_FLAGS = [
@@ -119,6 +127,34 @@ def is_elf(path: Path) -> bool:
         return False
 
 
+def is_bolt_applicable(path: Path) -> bool:
+    """Whether this ELF carries the relocations BOLT needs to rewrite it.
+
+    Only an ENABLE_BOLT_COMPATIBLE=ON build emits .rela.text (via
+    -Wl,--emit-relocs). Without it llvm-bolt has to guess at the control flow it
+    is reordering, and it will do so and exit 0 rather than refuse -- so this is
+    the difference between "optimized" and "rewritten on bad information", not
+    between "optimized" and "error". bolt_lib.sh has enforced this on the tarball
+    path since the beginning; the wheel path here did not, which meant a build
+    that lost the flag would still be BOLTed and still be published.
+    """
+    try:
+        proc = subprocess.run(["readelf", "-S", str(path)], capture_output=True, text=True)
+    except OSError:
+        # No readelf in this image. Not a reason to refuse to optimize.
+        return True
+    if proc.returncode != 0:
+        # readelf ran but could not read the sections, so there is no verdict
+        # here. Saying False would report "this build lost ENABLE_BOLT_COMPATIBLE",
+        # which is a different and misleading claim.
+        err(
+            f"readelf -S failed for {path.name} (rc={proc.returncode}); "
+            "cannot check .rela.text, continuing"
+        )
+        return True
+    return ".rela.text" in proc.stdout
+
+
 class BoltApplyError(RuntimeError):
     """An in-scope ELF did not optimize.
 
@@ -139,6 +175,15 @@ def bolt_elf(elf: Path, profile: Path, flags: list[str], strip: bool, dry_run: b
         log(f"  would bolt {rel}  <-  {profile.name}")
         return
 
+    # Must happen before llvm-bolt runs: BOLT turns these veneers into an x16
+    # trampoline planted mid-function and exits 0, so there is nothing to
+    # detect afterwards short of running the result. See check_a53_veneers.py.
+    veneers = find_veneers(str(elf))
+    if veneers:
+        err(f"{rel} carries {len(veneers)} cortex-a53-843419 veneers; BOLT would miscompile it")
+        err("    rebuild with ENABLE_BOLT_COMPATIBLE=ON (passes -mno-fix-cortex-a53-843419)")
+        raise BoltApplyError(f"{rel} has cortex-a53-843419 veneers")
+
     out = elf.with_suffix(elf.suffix + ".bolted")
     cmd = ["llvm-bolt", str(elf), "-o", str(out), f"-data={profile}"] + flags
     log(f"  bolting {rel}  <-  {profile.name}")
@@ -149,6 +194,20 @@ def bolt_elf(elf: Path, profile: Path, flags: list[str], strip: bool, dry_run: b
             err(f"    {line}")
         out.unlink(missing_ok=True)
         raise BoltApplyError(f"llvm-bolt failed for {rel} (rc={rc})")
+
+    # llvm-bolt reports how much of the profile it could actually use, and how
+    # much it had to infer, on stdout -- then exits 0 either way. Dropping that
+    # on success left no way to tell a clean apply from one that matched almost
+    # nothing, which is exactly the distinction wanted when a bolted binary turns
+    # out to be broken. Warnings always; the stats lines because "N functions
+    # with valid profile" is the one number that says whether this bundle still
+    # belongs to this binary.
+    for line in output.splitlines():
+        s = line.strip()
+        if s.startswith("BOLT-WARNING") or s.startswith("BOLT-ERROR"):
+            log(f"    {s}")
+        elif s.startswith("BOLT-INFO") and ("profile" in s or "stale" in s or "function" in s):
+            log(f"    {s}")
 
     if strip:
         rc_s, _ = run(["llvm-strip", "--strip-all", str(out)])
@@ -177,6 +236,9 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
     wheel ships. So carry the source archive's external_attr (mode) and timestamp
     across for every member, bolted or not; only the content differs. Members
     absent from `original_infos` were created here and have no mode to preserve.
+
+    Each member also keeps its compression, so a wheel built without compression
+    is not deflated here, which on a multi-GB wheel takes minutes on one core.
     """
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(root.rglob("*")):
@@ -191,7 +253,7 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
             info.external_attr = src_info.external_attr
             info.internal_attr = src_info.internal_attr
             info.create_system = src_info.create_system
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = src_info.compress_type
             # Stream rather than read the member into memory: the bolted
             # members include multi-hundred-MB shared objects.
             with zf.open(info, "w", force_zip64=True) as dst, f.open("rb") as src:
@@ -199,9 +261,19 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
 
 
 def process_wheel(
-    wheel: Path, profiles_dir: Path, flags: list[str], strip: bool, dry_run: bool
+    wheel: Path,
+    profiles_dir: Path,
+    flags: list[str],
+    strip: bool,
+    dry_run: bool,
+    manifest: Path | None = None,
+    strict: bool = False,
 ) -> int:
     """Bolt matching libs inside a wheel and regenerate its RECORD.
+
+    `manifest` is for the standalone-wheel path only: the tarball path verifies
+    the whole extracted tree once, before it gets here. Passing it says "check
+    these libs against the binaries the profiles were recorded from".
 
     Returns the number of bolted members.
     """
@@ -215,6 +287,9 @@ def process_wheel(
             original_infos = {info.filename: info for info in zf.infolist()}
             zf.extractall(wd)
 
+        if manifest is not None:
+            verify_manifest(manifest, wd, strict, subset=True)
+
         bolted = 0
         changed: list[Path] = []
         for f in sorted(wd.rglob("*")):
@@ -223,6 +298,12 @@ def process_wheel(
             prof = profile_for(f.name, profiles_dir)
             if prof is None:
                 continue
+            if not is_bolt_applicable(f):
+                raise BoltApplyError(
+                    f"{f.relative_to(wd)} has a profile but no .rela.text, so it was "
+                    "not built with ENABLE_BOLT_COMPATIBLE=ON. Optimizing it anyway "
+                    "produces a binary BOLT cannot reason about."
+                )
             bolt_elf(f, prof, flags, strip, dry_run)
             bolted += 1
             changed.append(f)
@@ -252,7 +333,13 @@ def process_wheel(
 
 
 def bolt_standalone_wheel(
-    wheel: Path, output: Path, profiles_dir: Path, strip: bool, dry_run: bool
+    wheel: Path,
+    output: Path,
+    profiles_dir: Path,
+    strip: bool,
+    dry_run: bool,
+    manifest: Path | None = None,
+    strict: bool = False,
 ) -> int:
     """BOLT a .whl that is not packed inside a release tarball.
 
@@ -261,7 +348,9 @@ def bolt_standalone_wheel(
     """
     log(f"Standalone wheel: {wheel.name}")
     if dry_run:
-        bolted = process_wheel(wheel, profiles_dir, DEFAULT_BOLT_FLAGS, strip, True)
+        bolted = process_wheel(
+            wheel, profiles_dir, DEFAULT_BOLT_FLAGS, strip, True, manifest, strict
+        )
         log(f"dry-run: {bolted} member(s) would be bolted; skipping repack.")
         return 0
 
@@ -278,10 +367,13 @@ def bolt_standalone_wheel(
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(wheel, output)
     try:
-        bolted = process_wheel(output, profiles_dir, DEFAULT_BOLT_FLAGS, strip, False)
-    except BoltApplyError:
+        bolted = process_wheel(
+            output, profiles_dir, DEFAULT_BOLT_FLAGS, strip, False, manifest, strict
+        )
+    except (BoltApplyError, SystemExit):
         # Partially bolted: drop it rather than leave something uploadable that
-        # looks finished.
+        # looks finished. SystemExit covers --strict manifest verification,
+        # which rejects the wheel after the copy above has already been made.
         output.unlink(missing_ok=True)
         raise
     if bolted == 0:
@@ -312,7 +404,7 @@ def _rewrite_record(record_path: Path, wheel_root: Path, changed: list[Path]) ->
 # ---------------------------------------------------------------------------
 # Manifest verification (optional)
 # ---------------------------------------------------------------------------
-def verify_manifest(manifest_path: Path, tree: Path, strict: bool) -> None:
+def verify_manifest(manifest_path: Path, tree: Path, strict: bool, subset: bool = False) -> None:
     manifest = json.loads(manifest_path.read_text())
     want = manifest.get("original_elf_sha256", {})
     if not want:
@@ -327,7 +419,10 @@ def verify_manifest(manifest_path: Path, tree: Path, strict: bool) -> None:
     for name, h in want.items():
         got = found.get(name)
         if got is None:
-            mismatches.append(f"missing in tarball: {name}")
+            # A wheel ships a subset of what profilegen recorded, so an entry
+            # with nothing to compare against is not a defect on that path.
+            if not subset:
+                mismatches.append(f"missing in tarball: {name}")
         elif got != h:
             mismatches.append(f"hash mismatch (rebuilt since profiling?): {name}")
     if mismatches:
@@ -338,7 +433,7 @@ def verify_manifest(manifest_path: Path, tree: Path, strict: bool) -> None:
         log("WARNING: " + msg)
         log("(continuing; -infer-stale-profile will absorb drift. Use --strict to fail.)")
     else:
-        log(f"manifest verify OK ({len(want)} ELF hashes matched)")
+        log(f"manifest verify OK ({len(found)} of {len(want)} ELF hashes matched)")
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +445,8 @@ def resolve_profiles(profiles: Path, workdir: Path) -> Path:
         return profiles
     if profiles.is_file() and profiles.name.endswith((".tar.zst", ".tar.gz", ".tgz")):
         dest = workdir / "profiles"
+        if dest.exists():
+            shutil.rmtree(dest)
         dest.mkdir(parents=True, exist_ok=True)
         log(f"Extracting profile bundle {profiles.name}")
         flag = "--zstd" if profiles.name.endswith(".tar.zst") else "-z"
@@ -389,6 +486,11 @@ def main() -> int:
     )
     ap.add_argument("--output", required=True, type=Path, help="path for the new bolted tarball")
     ap.add_argument(
+        "--output-wheel",
+        type=Path,
+        help="also export the optimized release wheel from a tarball; retain its filename",
+    )
+    ap.add_argument(
         "--manifest",
         type=Path,
         default=None,
@@ -407,6 +509,9 @@ def main() -> int:
         help="list which ELFs would be bolted; no llvm-bolt, no repack",
     )
     args = ap.parse_args()
+
+    if args.wheel and args.output_wheel:
+        ap.error("--output-wheel requires --tarball and cannot be combined with --wheel")
 
     if not args.dry_run and shutil.which("llvm-bolt") is None:
         err("llvm-bolt not on PATH")
@@ -432,64 +537,133 @@ def main() -> int:
 
 
 def _apply(args: argparse.Namespace, workdir: Path) -> int:
-    profiles_dir = resolve_profiles(args.profiles, workdir)
-    log(
-        f"Profiles: {profiles_dir} "
-        f"({len(list(profiles_dir.glob('*.yaml')))} yaml, "
-        f"{len(list(profiles_dir.glob('*.fdata')))} fdata)"
-    )
+    output_wheel = getattr(args, "output_wheel", None)
+    if output_wheel is not None:
+        if args.wheel:
+            err("--output-wheel requires --tarball and cannot be combined with --wheel")
+            return 2
+        if output_wheel.suffix != ".whl" or output_wheel.resolve() in (
+            args.tarball.resolve(),
+            args.output.resolve(),
+        ):
+            err("--output-wheel must be a separate .whl output path")
+            return 2
 
-    if args.wheel:
-        return bolt_standalone_wheel(
-            args.wheel, args.output, profiles_dir, args.strip, args.dry_run
+    workdir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="profiles-", dir=workdir) as profiles_work:
+        profiles_dir = resolve_profiles(args.profiles, Path(profiles_work))
+        log(
+            f"Profiles: {profiles_dir} "
+            f"({len(list(profiles_dir.glob('*.yaml')))} yaml, "
+            f"{len(list(profiles_dir.glob('*.fdata')))} fdata)"
         )
 
-    # Extract the tarball.
-    extract = workdir / "extract"
-    extract.mkdir(parents=True, exist_ok=True)
-    log(f"Extracting {args.tarball.name}")
-    rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
-    if rc != 0:
-        err(f"failed to extract tarball: {out}")
-        return 2
-    roots = [p for p in extract.iterdir() if p.is_dir()]
-    tree = roots[0] if len(roots) == 1 else extract
-    log(f"Tarball root: {tree.name}")
+        # Every promoted bundle ships its manifest.json next to the profiles, so the
+        # check that says "these profiles came from a different build than the one
+        # you are optimizing" is available without the caller having to pass a path.
+        # It was opt-in, and nothing opted in, so the drift it exists to report has
+        # never actually been reported.
+        manifest = args.manifest
+        if manifest is None and (profiles_dir / "manifest.json").is_file():
+            manifest = profiles_dir / "manifest.json"
 
-    if args.manifest:
-        verify_manifest(args.manifest, tree, args.strict)
+        if args.wheel:
+            return bolt_standalone_wheel(
+                args.wheel,
+                args.output,
+                profiles_dir,
+                args.strip,
+                args.dry_run,
+                manifest,
+                args.strict,
+            )
 
-    total = 0
-    # 1) Loose ELFs in the layout (benchmarks/cpp, triton_backend, etc.).
-    for f in sorted(tree.rglob("*")):
-        if f.suffix == ".whl" or not f.is_file() or not is_elf(f):
-            continue
-        prof = profile_for(f.name, profiles_dir)
-        if prof is None:
-            continue
-        bolt_elf(f, prof, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
-        total += 1
+        # Extract the tarball into a fresh directory so a reused --workdir cannot leak old wheels
+        # and does not accumulate extracted trees across invocations.
+        with tempfile.TemporaryDirectory(prefix="extract-", dir=workdir) as extract_dir:
+            extract = Path(extract_dir)
+            log(f"Extracting {args.tarball.name}")
+            rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
+            if rc != 0:
+                err(f"failed to extract tarball: {out}")
+                return 2
+            roots = [p for p in extract.iterdir() if p.is_dir()]
+            tree = roots[0] if len(roots) == 1 else extract
+            log(f"Tarball root: {tree.name}")
 
-    # 2) Wheel(s).
-    for wheel in sorted(tree.rglob("tensorrt_llm-*.whl")):
-        total += process_wheel(wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
+            release_wheel = None
+            if output_wheel is not None:
+                release_wheels = sorted(tree.glob("tensorrt_llm-*.whl"))
+                if len(release_wheels) != 1 or not release_wheels[0].is_file():
+                    err("--output-wheel requires exactly one release wheel at the tarball root")
+                    return 2
+                release_wheel = release_wheels[0]
+                if output_wheel.name != release_wheel.name:
+                    err("--output-wheel filename must match the release wheel; tags are preserved")
+                    return 2
+                if not args.dry_run:
+                    output_wheel.unlink(missing_ok=True)
 
-    if total == 0:
-        err("no ELFs matched a profile -- nothing bolted. Check --profiles names.")
-        return 2
-    log(f"Bolted {total} ELF(s) total (loose + wheel).")
+            if manifest:
+                verify_manifest(manifest, tree, args.strict)
 
-    if args.dry_run:
-        log("dry-run: skipping repack.")
-        return 0
+            total = 0
+            # 1) Loose ELFs in the layout (benchmarks/cpp, triton_backend, etc.).
+            for f in sorted(tree.rglob("*")):
+                if f.suffix == ".whl" or not f.is_file() or not is_elf(f):
+                    continue
+                prof = profile_for(f.name, profiles_dir)
+                if prof is None:
+                    continue
+                if not is_bolt_applicable(f):
+                    raise BoltApplyError(
+                        f"{f.relative_to(tree)} has a profile but no .rela.text, so it was "
+                        "not built with ENABLE_BOLT_COMPATIBLE=ON. Optimizing it anyway "
+                        "produces a binary BOLT cannot reason about."
+                    )
+                bolt_elf(f, prof, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
+                total += 1
 
-    # Repack the tarball under the new name.
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    log(f"Repacking -> {args.output}")
-    rc, out = run(["tar", "-C", str(extract), "-czf", str(args.output), tree.name])
-    if rc != 0:
-        err(f"repack failed: {out}")
-        return 2
+            # 2) Wheel(s).
+            for wheel in sorted(tree.rglob("tensorrt_llm-*.whl")):
+                bolted = process_wheel(
+                    wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run
+                )
+                if wheel == release_wheel and bolted <= 0:
+                    err("release wheel matched no profiles; refusing to export an un-BOLTed wheel")
+                    return 2
+                total += bolted
+
+            if total == 0:
+                err("no ELFs matched a profile -- nothing bolted. Check --profiles names.")
+                return 2
+            log(f"Bolted {total} ELF(s) total (loose + wheel).")
+
+            if args.dry_run:
+                log("dry-run: skipping repack.")
+                return 0
+
+            # Repack the tarball under the new name. pigz writes the same gzip format as
+            # tar's own -z, using every core.
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            log(f"Repacking -> {args.output}")
+            compress = "--use-compress-program=pigz" if shutil.which("pigz") else "--gzip"
+            rc, out = run(["tar", "-C", str(extract), compress, "-cf", str(args.output), tree.name])
+            if rc != 0:
+                err(f"repack failed: {out}")
+                return 2
+            if output_wheel is not None:
+                output_wheel.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=output_wheel.parent, delete=False
+                ) as temporary:
+                    temporary_wheel = Path(temporary.name)
+                try:
+                    shutil.copy2(release_wheel, temporary_wheel)
+                    os.replace(temporary_wheel, output_wheel)
+                finally:
+                    temporary_wheel.unlink(missing_ok=True)
+                log(f"Exported bolted wheel: {output_wheel}")
     log(f"Done. Bolted tarball: {args.output}")
     return 0
 

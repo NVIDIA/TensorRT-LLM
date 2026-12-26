@@ -13,144 +13,113 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import os
-import tempfile
 import unittest
+from pathlib import Path
 
 import pytest
 import torch
-from utils.llm_data import llm_models_root
+from transformers import LlamaConfig
 
 from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SaveHiddenStatesDecodingConfig
+from tensorrt_llm.llmapi import KvCacheConfig, SaveHiddenStatesDecodingConfig
 
-QWEN3_5_HIDDEN_SIZE = 2560
+TINY_HIDDEN_SIZE = 512
+# Default SaveHiddenStates capture requires num_hidden_layers > 5.
+TINY_NUM_LAYERS = 6
 
 
-def test_multi_save_state():
-    use_cuda_graph = True
-    attn_backend = "TRTLLM"
-    disable_overlap_scheduler = False
-    enable_block_reuse = False
-    enable_chunked_prefill = False
-    layers_to_capture = {10, 11, 12}
+def _build_tiny_target_dir(tmp_path: Path) -> Path:
+    target_dir = tmp_path / "target"
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=TINY_HIDDEN_SIZE,
+        intermediate_size=1024,
+        num_hidden_layers=TINY_NUM_LAYERS,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=128,
+        vocab_size=256,
+        max_position_embeddings=128,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+        torch_dtype="bfloat16",
+    )
+    config.save_pretrained(target_dir)
+    return target_dir
 
-    total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    if total_mem_gb < 20:
-        pytest.skip("Not enough memory to load target model")
 
-    models_path = llm_models_root()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        target_model_dir = f"{models_path}/Qwen3.5-4B"
+def _run_save_state(tmp_path: Path, layers_to_capture: set[int] | None) -> tuple[dict, list[int]]:
+    target_model_dir = _build_tiny_target_dir(tmp_path)
+    output_dir = tmp_path / "saved"
+    output_dir.mkdir()
+    tok_ids = [1, 3, 5, 7, 9]
 
-        max_batch_size = 16
-        kv_cache_config = KvCacheConfig(
-            enable_block_reuse=enable_block_reuse, free_gpu_memory_fraction=0.5
-        )
-        cuda_graph_config = CudaGraphConfig(batch_sizes=[1, 2, 4]) if use_cuda_graph else None
+    spec_config = SaveHiddenStatesDecodingConfig(
+        output_directory=str(output_dir),
+        write_interval=1,
+        file_prefix="data",
+        eagle3_layers_to_capture=layers_to_capture,
+    )
 
-        llm_common_config = dict(
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm_spec = LLM(
             model=target_model_dir,
-            attn_backend=attn_backend,
-            disable_overlap_scheduler=disable_overlap_scheduler,
-            cuda_graph_config=cuda_graph_config,
-            max_batch_size=max_batch_size,
-            kv_cache_config=kv_cache_config,
-            enable_chunked_prefill=enable_chunked_prefill,
+            attn_backend="TRTLLM",
+            disable_overlap_scheduler=True,
+            cuda_graph_config=None,
+            max_batch_size=1,
+            max_seq_len=128,
+            max_num_tokens=128,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=512),
+            enable_chunked_prefill=False,
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            speculative_config=spec_config,
         )
-        spec_config = SaveHiddenStatesDecodingConfig(
-            output_directory=temp_dir,
-            write_interval=1,
-            file_prefix="data",
-            eagle3_layers_to_capture=layers_to_capture,
-        )
+        try:
+            sampling_params = SamplingParams(max_tokens=4, temperature=0, end_id=-1)
+            for _ in llm_spec.generate_async(tok_ids, sampling_params, streaming=True):
+                pass
+        finally:
+            llm_spec.shutdown()
+            del llm_spec
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
-        llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
+    saved_path = output_dir / "data_1.pt"
+    assert os.path.exists(saved_path)
+    return torch.load(saved_path)[0], tok_ids
 
-        tok_ids = llm_spec.tokenizer.encode("The future of AI is")
 
-        sampling_params = SamplingParams(max_tokens=32, temperature=0)
-        for output in llm_spec.generate_async(tok_ids, sampling_params, streaming=True):
-            pass
-        llm_spec.shutdown()
-        assert os.path.exists(os.path.join(temp_dir, "data_1.pt"))
-        # Read in .pt file
-        saved_data = torch.load(os.path.join(temp_dir, "data_1.pt"))[0]
+def test_multi_save_state(tmp_path: Path):
+    layers_to_capture = {1, 2, 3}
+    saved_data, tok_ids = _run_save_state(tmp_path, layers_to_capture)
 
-        assert saved_data["aux_hidden_states"].shape == (
-            len(tok_ids),
-            QWEN3_5_HIDDEN_SIZE * len(layers_to_capture),
-        )
-        assert saved_data["hidden_state"].shape == (len(tok_ids), QWEN3_5_HIDDEN_SIZE)
-        assert saved_data["input_ids"].tolist() == tok_ids
+    assert saved_data["aux_hidden_states"].shape == (
+        len(tok_ids),
+        TINY_HIDDEN_SIZE * len(layers_to_capture),
+    )
+    assert saved_data["hidden_state"].shape == (len(tok_ids), TINY_HIDDEN_SIZE)
+    assert saved_data["input_ids"].tolist() == tok_ids
 
 
 @pytest.mark.parametrize("layers_to_capture", [{-1}, None])
-def test_save_state(layers_to_capture):
-    use_cuda_graph = True
-    attn_backend = "TRTLLM"
-    disable_overlap_scheduler = False
-    enable_block_reuse = False
-    enable_chunked_prefill = False
+def test_save_state(tmp_path: Path, layers_to_capture: set[int] | None):
+    saved_data, tok_ids = _run_save_state(tmp_path, layers_to_capture)
 
-    total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    if total_mem_gb < 20:
-        pytest.skip("Not enough memory to load target model")
-
-    models_path = llm_models_root()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        target_model_dir = f"{models_path}/Qwen3.5-4B"
-
-        max_batch_size = 16
-        kv_cache_config = KvCacheConfig(
-            enable_block_reuse=enable_block_reuse, free_gpu_memory_fraction=0.5
+    if layers_to_capture is None:
+        assert saved_data["aux_hidden_states"].shape == (
+            len(tok_ids),
+            TINY_HIDDEN_SIZE * 3,
         )
-        cuda_graph_config = CudaGraphConfig(batch_sizes=[1, 2, 4]) if use_cuda_graph else None
-
-        llm_common_config = dict(
-            model=target_model_dir,
-            attn_backend=attn_backend,
-            disable_overlap_scheduler=disable_overlap_scheduler,
-            cuda_graph_config=cuda_graph_config,
-            max_batch_size=max_batch_size,
-            kv_cache_config=kv_cache_config,
-            enable_chunked_prefill=enable_chunked_prefill,
-        )
-        spec_config = SaveHiddenStatesDecodingConfig(
-            output_directory=temp_dir,
-            write_interval=1,
-            file_prefix="data",
-            eagle3_layers_to_capture=layers_to_capture,
-        )
-
-        llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-
-        tok_ids = llm_spec.tokenizer.encode("The future of AI is")
-
-        sampling_params = SamplingParams(max_tokens=32, temperature=0)
-        for output in llm_spec.generate_async(tok_ids, sampling_params, streaming=True):
-            pass
-        llm_spec.shutdown()
-        assert os.path.exists(os.path.join(temp_dir, "data_1.pt"))
-        # Read in .pt file
-        saved_data = torch.load(os.path.join(temp_dir, "data_1.pt"))[0]
-        if layers_to_capture is None:
-            assert saved_data["aux_hidden_states"].shape == (
-                len(tok_ids),
-                QWEN3_5_HIDDEN_SIZE * 3,
-            )
-            assert saved_data["hidden_state"].shape == (
-                len(tok_ids),
-                QWEN3_5_HIDDEN_SIZE,
-            )
-            assert saved_data["input_ids"].tolist() == tok_ids
-        else:
-            assert "aux_hidden_states" not in saved_data
-            assert saved_data["hidden_state"].shape == (
-                len(tok_ids),
-                QWEN3_5_HIDDEN_SIZE,
-            )
-            assert saved_data["input_ids"].tolist() == tok_ids
+    else:
+        assert "aux_hidden_states" not in saved_data
+    assert saved_data["hidden_state"].shape == (len(tok_ids), TINY_HIDDEN_SIZE)
+    assert saved_data["input_ids"].tolist() == tok_ids
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceMessage.h"
 
 #include <gtest/gtest.h>
+#include <zmq.hpp>
 
 #include <chrono>
 #include <future>
@@ -30,6 +31,10 @@ namespace b = tensorrt_llm::executor::kv_cache::bounce;
 
 namespace
 {
+// The channel does not read message tokens.
+constexpr b::ReceiveToken kReceiveToken{};
+constexpr b::RequestToken kRequestToken{};
+
 // recv with a few retries to absorb zmq connection-establishment latency.
 bool recvRetry(b::ZmqControlChannel& ch, std::string& peer, std::string& blob, int totalMs)
 {
@@ -54,7 +59,9 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
     bch.addPeer("agentA", a.localEndpoint());
 
     // A -> B : WANT(rid=42, chunk sizes [4096, 8192, 1024])
-    a.sendTo("agentB", b::encodeWant(42, std::vector<std::uint32_t>{4096, 8192, 1024}, a.localEndpoint()));
+    a.sendTo("agentB",
+        b::encodeWant(
+            42, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{4096, 8192, 1024}, a.localEndpoint()));
     std::string from, blob;
     ASSERT_TRUE(recvRetry(bch, from, blob, 4000)) << "B never received A's WANT";
     EXPECT_EQ(from, "agentA");
@@ -69,7 +76,7 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
     EXPECT_EQ(ep, a.localEndpoint());
 
     // B -> A : GRANT(rid=42, {region handle 3 @ 0x3000, len 4096}) -- {addr, len, devId, regionHandle}
-    bch.sendTo("agentA", b::encodeGrant(42, {{0x3000, 4096, 0, 3}}));
+    bch.sendTo("agentA", b::encodeGrant(42, kRequestToken, {{0x3000, 4096, 0, 3}}));
     ASSERT_TRUE(recvRetry(a, from, blob, 4000)) << "A never received B's GRANT";
     EXPECT_EQ(from, "agentB");
     ASSERT_TRUE(b::decodeHeader(blob, h));
@@ -79,6 +86,73 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
     ASSERT_EQ(credits.size(), 1u);
     EXPECT_EQ(credits[0].regionHandle, 3u);
     EXPECT_EQ(credits[0].addr, 0x3000u);
+}
+
+TEST(ZmqControlChannel, AnotherConnectionCannotTakeOverAPeersConnection)
+{
+    b::ZmqControlChannel a("takeoverA");
+    b::ZmqControlChannel peer("takeoverPeer");
+    peer.addPeer("takeoverA", a.localEndpoint());
+    std::string from, blob;
+    peer.sendTo("takeoverA", "before");
+    ASSERT_TRUE(recvRetry(a, from, blob, 4000)) << "A never received the peer's first message";
+
+    // Connects with the peer's name as its routing id. A's ROUTER would hand the peer's connection over
+    // (router_handover) to a connection presenting its routing id, but the peer's DEALER presents its
+    // name plus a random suffix, so the bare name matches no connection.
+    zmq::context_t ctx;
+    zmq::socket_t impostor(ctx, zmq::socket_type::dealer);
+    impostor.set(zmq::sockopt::routing_id, "takeoverPeer");
+    impostor.set(zmq::sockopt::linger, 0);
+    impostor.connect(a.localEndpoint());
+    ASSERT_TRUE(impostor.send(zmq::str_buffer("impostor"), zmq::send_flags::none));
+    ASSERT_TRUE(recvRetry(a, from, blob, 4000)) << "A never received the impostor's message";
+    ASSERT_EQ(blob, "impostor");
+
+    peer.sendTo("takeoverA", "after");
+    ASSERT_TRUE(recvRetry(a, from, blob, 4000)) << "the impostor took the peer's connection over";
+    EXPECT_EQ(from, "takeoverPeer");
+    EXPECT_EQ(blob, "after");
+}
+
+// A peer learns the routing id of the DEALER connected to it, so it must not be able to present that
+// routing id to another agent: each DEALER draws its own.
+TEST(ZmqControlChannel, EachDealerPresentsItsOwnRoutingId)
+{
+    zmq::context_t ctx;
+    zmq::socket_t router(ctx, zmq::socket_type::router);
+    router.set(zmq::sockopt::rcvtimeo, 4000);
+    router.bind("tcp://127.0.0.1:*");
+    auto const endpoint = router.get(zmq::sockopt::last_endpoint);
+
+    b::ZmqControlChannel a("agentA");
+    auto const routingIdOfANewDealer = [&]
+    {
+        a.removePeer("peer");
+        a.addPeer("peer", endpoint);
+        a.sendTo("peer", "ping");
+        zmq::message_t routingId;
+        zmq::message_t body;
+        EXPECT_TRUE(router.recv(routingId) && router.recv(body)) << "the router received nothing";
+        return routingId.to_string();
+    };
+    auto const first = routingIdOfANewDealer();
+    EXPECT_NE(first, routingIdOfANewDealer());
+}
+
+// A DEALER's routing id is the agent name plus a 33-byte suffix, and ZMQ caps routing ids at 255 bytes.
+TEST(ZmqControlChannel, NameLeavesRoomForTheRoutingIdSuffix)
+{
+    constexpr std::size_t kLongestName = 255 - 33;
+    EXPECT_ANY_THROW(b::ZmqControlChannel const tooLong{std::string(kLongestName + 1, 'n')});
+
+    b::ZmqControlChannel longest(std::string(kLongestName, 'n'));
+    b::ZmqControlChannel peer("longestNamePeer");
+    longest.addPeer("longestNamePeer", peer.localEndpoint());
+    longest.sendTo("longestNamePeer", "hello");
+    std::string from, blob;
+    ASSERT_TRUE(recvRetry(peer, from, blob, 4000)) << "the peer never received the message";
+    EXPECT_EQ(from, std::string(kLongestName, 'n'));
 }
 
 TEST(ZmqControlChannel, RecvTimesOutWhenIdle)
@@ -107,7 +181,8 @@ TEST(ZmqControlChannel, ManyMessagesPreserveOrderAndContent)
     constexpr int kN = 50;
     for (int i = 0; i < kN; ++i)
     {
-        a.sendTo("ordB", b::encodeAck(/*rid=*/static_cast<std::uint64_t>(i), /*chunk=*/i, /*regionHandle=*/i));
+        a.sendTo("ordB",
+            b::encodeAck(/*rid=*/static_cast<std::uint64_t>(i), kRequestToken, /*chunk=*/i, /*regionHandle=*/i));
     }
     // Per-peer FIFO: messages from a single DEALER arrive in order.
     for (int i = 0; i < kN; ++i)
@@ -140,7 +215,7 @@ TEST(ZmqControlChannel, SendToDoesNotBlockWhenPeerQueueFull)
         {
             for (int i = 0; i < 200000; ++i)
             {
-                a->sendTo("floodB", b::encodeAck(static_cast<std::uint64_t>(i), i, i));
+                a->sendTo("floodB", b::encodeAck(static_cast<std::uint64_t>(i), kRequestToken, i, i));
             }
             done.set_value();
         });
@@ -176,7 +251,8 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverIPv6)
     ASSERT_NE(a->localEndpoint().find('['), std::string::npos) << "expected IPv6 endpoint, got " << a->localEndpoint();
     a->addPeer("v6B", bch->localEndpoint());
 
-    a->sendTo("v6B", b::encodeWant(7, std::vector<std::uint32_t>{2048}, a->localEndpoint()));
+    a->sendTo(
+        "v6B", b::encodeWant(7, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{2048}, a->localEndpoint()));
     std::string from, blob;
     ASSERT_TRUE(recvRetry(*bch, from, blob, 4000)) << "B never received A's WANT over IPv6";
     EXPECT_EQ(from, "v6A");
