@@ -183,8 +183,16 @@ def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed, native)
             assert got.state == want.state, label
             assert reasons.get(id(got)) == reasons.get(id(want)), label
             if native:
-                got_v = {k: v for k, v in vars(got).items() if k != "py_result"}
-                py_v = {k: v for k, v in vars(py_got).items() if k != "py_result"}
+                got_v = {
+                    name: value
+                    for name, value in vars(got).items()
+                    if name not in ("py_result", "py_arrival_seq")
+                }
+                py_v = {
+                    name: value
+                    for name, value in vars(py_got).items()
+                    if name not in ("py_result", "py_arrival_seq")
+                }
                 assert got_v == py_v, label
 
     # The workload reaches every finish reason; the long runners are still running.
@@ -580,7 +588,14 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
             list(st.draft_lens),
             scattered_slots[-1],
             [
-                (r.get_tokens(0), {k: v for k, v in vars(r).items() if k != "py_result"})
+                (
+                    r.get_tokens(0),
+                    {
+                        name: value
+                        for name, value in vars(r).items()
+                        if name not in ("py_result", "py_arrival_seq")
+                    },
+                )
                 for r in (ctx_r, gen1, gen2)
             ],
         )
