@@ -103,8 +103,11 @@ def compile_paged_read(
     pdl: bool,
     heads_per_kv: int = HEADS,
     compensate_pv: bool = False,
+    boundary_merge: bool = False,
 ) -> Callable:
-    """Compile the SM103 read kernel for a fixed launch geometry and dependency mode."""
+    """Compile the SM103 read kernel for a fixed launch geometry and dependency mode.
+    With `boundary_merge`, a unit's last contributor that continues into the next unit merges
+    none of its rows."""
     import cutlass
     import cutlass.cute as cute
 
@@ -134,10 +137,16 @@ def compile_paged_read(
 
         if compensate_pv:
             raise ValueError("Transposed verification requires a single BF16 probability pass")
-        kernel = TransposedVerifyKernel(kv_heads, ctas, pdl=pdl)
+        kernel = TransposedVerifyKernel(kv_heads, ctas, pdl=pdl, boundary_merge=boundary_merge)
     else:
         kernel = PagedGlobalAttentionKernel(
-            width, kv_heads, ctas, pdl=pdl, heads_per_kv=heads_per_kv, compensate_pv=compensate_pv
+            width,
+            kv_heads,
+            ctas,
+            pdl=pdl,
+            heads_per_kv=heads_per_kv,
+            compensate_pv=compensate_pv,
+            boundary_merge=boundary_merge,
         )
     return cute.compile(kernel, *args)
 
@@ -231,7 +240,8 @@ class VerifyPlan:
 
     @classmethod
     def prepare(cls, device: torch.device, max_batch: int, *, enable_pdl: bool) -> VerifyPlan:
-        """Compile both decode widths. Ordered launches share one FP32 workspace."""
+        """Compile both decode widths. Ordered launches share one FP32 workspace, and a request's
+        merge does not wait for a contributor that continues into the next request."""
         from cuda.bindings import driver
 
         with torch.cuda.device(device):
@@ -243,8 +253,12 @@ class VerifyPlan:
             shape = workspace_shape(ctas, max_batch)
             stream = driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
             return cls(
-                compile_paged_read(1, ctas, stream, kv_heads=1, pdl=enable_pdl),
-                compile_paged_read(QUERY_ROWS, ctas, stream, kv_heads=1, pdl=enable_pdl),
+                compile_paged_read(
+                    1, ctas, stream, kv_heads=1, pdl=enable_pdl, boundary_merge=True
+                ),
+                compile_paged_read(
+                    QUERY_ROWS, ctas, stream, kv_heads=1, pdl=enable_pdl, boundary_merge=True
+                ),
                 torch.empty(shape, dtype=torch.float32, device=device),
                 torch.zeros(2 * max_batch, dtype=torch.int32, device=device),
                 max_batch,

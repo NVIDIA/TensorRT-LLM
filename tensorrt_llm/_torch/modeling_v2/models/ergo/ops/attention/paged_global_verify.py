@@ -33,6 +33,22 @@ class PagedGlobalVerify(OpWrapper):
         Cell(why="two requests cross different physical pages", spec={"lengths": (35, 65)}),
         Cell(why="inactive graph lane beside a full verify block", spec={"lengths": (0, 9)}),
         Cell(why="all TP8 verification lanes are padding", spec={"lengths": (0, 0, 0)}),
+        Cell(
+            why="the first and fourth requests' last contributors continue into the next request",
+            spec={"lengths": (100000, 0, 9, 80000, 120000)},
+        ),
+        Cell(
+            why="continuing contributors with the longest request first",
+            spec={"lengths": (120000, 0, 9, 90000, 60000)},
+        ),
+        Cell(
+            why="sixteen requests at a TEP8 generation capacity of 16: eight of them continue",
+            spec={"lengths": (40000,) * 16},
+        ),
+        Cell(
+            why="every CTA ends within the next request's setup charge",
+            spec={"lengths": (6000, 0, 9, 3100, 5000)},
+        ),
     )
 
     def __call__(

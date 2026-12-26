@@ -56,6 +56,8 @@ NEG_INF = float("-inf")
 HALF_BYTES = TILE * 128
 PAGE_HALF = PAGE * 128
 MERGE_UNROLL = 16
+# Pages a nonempty unit is charged before its first page for the per-unit setup.
+UNIT_OVERHEAD = 24
 BAR_TMEM = 1
 BAR_SOFTMAX = 2
 BAR_MERGE = 3
@@ -81,6 +83,7 @@ class PagedGlobalAttentionKernel:
         pdl: bool,
         compensate_pv: bool = False,
         heads_per_kv: int = HEADS,
+        boundary_merge: bool = False,
     ) -> None:
         if ctas < 1 or kv_heads not in self.supported_kv_heads or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
@@ -97,6 +100,9 @@ class PagedGlobalAttentionKernel:
         # A second grid merges the partials without inter-CTA polling or persistent counters.
         self.four_heads = heads_per_kv == 4
         self.decode_merge = kv_heads == 1 and not self.four_heads
+        # A unit's last contributor merges none of its rows when its range continues into the
+        # next unit, whose tiles delay its merge phase.
+        self.boundary_merge = boundary_merge and not self.four_heads
         self.q_rows = query_rows * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
         self.softmax_threads = 32 * self.softmax_warps
@@ -177,7 +183,7 @@ class PagedGlobalAttentionKernel:
             # Charge nonempty ranges for the per-unit setup before balancing flat pages.
             ov = Int32(0)
             if const_expr(not self.four_heads):
-                ov = cutlass.select_(n > Int32(0), Int32(24), Int32(0))
+                ov = cutlass.select_(n > Int32(0), Int32(UNIT_OVERHEAD), Int32(0))
             nv = n + ov
             incl = nv
             for k in cutlass.range_constexpr(5):
@@ -1077,8 +1083,17 @@ class PagedGlobalAttentionKernel:
         if nc > Int32(1):
             j = cta - c0
             R = self.q_rows
-            r0 = R * j // nc
-            r1 = R * (j + 1) // nc
+            if const_expr(self.boundary_merge):
+                # The last contributor continues if its range reaches the next nonempty unit. It is
+                # left out only while the others still merge the unit's rows in one round each.
+                late = (c0 + nc) * pt // na > first + n + Int32(UNIT_OVERHEAD)
+                late = late & ((nc - 1) * Int32(MERGE_WARPS) >= Int32(R))
+                mergers = nc - cutlass.select_(late, Int32(1), Int32(0))
+                r0 = R * j // mergers
+                r1 = cutlass.select_(j < mergers, R * (j + 1) // mergers, r0)
+            else:
+                r0 = R * j // nc
+                r1 = R * (j + 1) // nc
             nrows = r1 - r0
             req = u // self.kv_heads
             hk = u % self.kv_heads

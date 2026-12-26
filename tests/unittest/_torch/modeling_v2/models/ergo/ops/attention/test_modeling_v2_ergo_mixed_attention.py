@@ -60,7 +60,8 @@ def plans(
     context = ContextReadPlan.prepare(device)
     pdl = get_env_enable_pdl()
     return context, {
-        1: VerifyPlan.prepare(device, 3, enable_pdl=pdl),
+        # Up to sixteen requests, as at a TEP8 generation capacity of 16.
+        1: VerifyPlan.prepare(device, 16, enable_pdl=pdl),
         2: GenerationReadPlan.prepare(context, enable_pdl=pdl),
     }
 
