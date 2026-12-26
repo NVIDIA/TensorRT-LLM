@@ -35,6 +35,7 @@ _DESCRIPTOR = ("slice_id", "receiver_slice_id", "peer_rank")
 # stay ambiguous rather than being matched by arrival order.
 _PAIRS = (
     ("gen_admission_wait", "gen_ingress", "gen_kv_admission_result", ()),
+    ("gen_admission_to_receive", "gen_kv_admission_result", "gen_receive_start", ()),
     ("gen_receive_lifetime", "gen_receive_start", "gen_transfer_settled", ()),
     ("ctx_queue_wait", "ctx_transfer_queued", "ctx_worker_dequeued", _DESCRIPTOR),
     ("ctx_preparation", "ctx_worker_dequeued", "ctx_backend_submit_start", _DESCRIPTOR),

@@ -378,13 +378,18 @@ def test_gen_admission_retries_require_final_admission(admitted: bool, cancelled
         )
     if cancelled:
         lines.append(_event("transfer_cancel_requested", 8_000_000, side="gen"))
+    elif admitted:
+        lines.append(_event("gen_receive_start", 10_000_000, side="gen"))
+        lines.append(_event("gen_transfer_settled", 15_000_000, side="gen", outcome="completed"))
 
     result = analyze_lines(lines)
 
     participant = result["requests"][0]["participants"][0]
     if admitted:
-        assert [item["phase"] for item in _timings(result)] == ["gen_admission_wait"]
-        assert [item["duration_ms"] for item in _timings(result)] == [6.0]
+        expected = [("gen_admission_wait", 6.0)]
+        if not cancelled:
+            expected.extend([("gen_admission_to_receive", 3.0), ("gen_receive_lifetime", 5.0)])
+        assert [(item["phase"], item["duration_ms"]) for item in _timings(result)] == expected
         final_event = next(
             event for event in participant["events"] if event.get("outcome") == "admitted"
         )
@@ -393,9 +398,11 @@ def test_gen_admission_retries_require_final_admission(admitted: bool, cancelled
         assert final_event["pp_reconciliation_rollback_count"] == 1
     else:
         assert not _timings(result)
+
+    if not admitted or cancelled:
         assert participant["unmeasured"] == [
             {
-                "phase": "gen_admission_wait",
+                "phase": "gen_admission_to_receive" if admitted else "gen_admission_wait",
                 "correlation": {},
                 "reason": "unmatched_observed_boundary",
                 "start_count": 1,
@@ -412,16 +419,19 @@ def test_repeated_admission_records_remain_explicitly_ambiguous() -> None:
             _event("gen_ingress", side="gen"),
             _event("gen_kv_admission_result", 2_000_000, side="gen", outcome="admitted"),
             _event("gen_kv_admission_result", 4_000_000, side="gen", outcome="admitted"),
+            _event("gen_receive_start", 10_000_000, side="gen"),
         ]
     )
     assert not _timings(result)
-    assert result["requests"][0]["participants"][0]["unmeasured"][0] == {
-        "phase": "gen_admission_wait",
-        "correlation": {},
-        "reason": "ambiguous_repeated_boundary",
-        "start_count": 1,
-        "end_count": 2,
-    }
+    gaps = {item["phase"]: item for item in result["requests"][0]["participants"][0]["unmeasured"]}
+    for phase, starts, ends in (("gen_admission_wait", 1, 2), ("gen_admission_to_receive", 2, 1)):
+        assert gaps[phase] == {
+            "phase": phase,
+            "correlation": {},
+            "reason": "ambiguous_repeated_boundary",
+            "start_count": starts,
+            "end_count": ends,
+        }
 
 
 @pytest.mark.parametrize(
