@@ -4,7 +4,10 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.dsa.kernels import triton_gather_k_cache
+from tensorrt_llm._torch.attention.backends.sparse.dsa.kernels import (
+    deterministic_indexer_projection,
+    triton_gather_k_cache,
+)
 
 
 def reference_gather_k_cache(
@@ -152,3 +155,24 @@ def test_triton_gather_k_cache_empty():
     assert k_scale.shape == (0, 1)
     assert k_fp8.dtype == torch.float8_e4m3fn
     assert k_scale.dtype == torch.float32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for triton kernels")
+@pytest.mark.no_xdist
+def test_deterministic_indexer_projection_rows_past_int32():
+    """Last-row offset 262144 * 8192 = 2**31 passes INT32_MAX: the row offset
+    into a strided hidden view must be computed in int64, not wrap negative."""
+    free, _ = torch.cuda.mem_get_info()
+    if free < 6e9:
+        pytest.skip(f"needs 6 GB of free GPU memory, {free / 1e9:.1f} GB free")
+
+    # packed is ~4.3 GB of bf16; the [:, :128] view keeps stride(0) == 8192
+    # while the projection itself stays tiny (hidden 128, 8 outputs).
+    packed = torch.ones((262145, 8192), dtype=torch.bfloat16, device="cuda")
+    hidden = packed[:, :128]
+    hidden[-4:] = 2.0
+    weight = torch.ones((8, 128), dtype=torch.bfloat16, device="cuda")
+
+    out = deterministic_indexer_projection(hidden, weight)
+    assert torch.equal(out[0], torch.full((8,), 128.0, dtype=torch.bfloat16, device="cuda"))
+    assert torch.equal(out[-4:], deterministic_indexer_projection(hidden[-4:].contiguous(), weight))
