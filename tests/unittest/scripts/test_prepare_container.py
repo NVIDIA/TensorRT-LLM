@@ -565,7 +565,9 @@ def test_lock_timeout_adopts_a_peer(tmp_path: Path, submit_only: bool) -> None:
 def test_image_published_while_waiting_for_lock(tmp_path: Path, lock_rc: int) -> None:
     stage = _Stage(tmp_path)
     stage._executable(
-        "flock", f'[[ "$*" == "-w 60 9" ]] || exit 2\ntouch "$FAT_SQSH_PATH"\nexit {lock_rc}\n'
+        "flock",
+        "[[ $# == 3 && $1 == -w && $2 == 60 && $3 =~ ^[0-9]+$ ]] || exit 2\n"
+        f'touch "$FAT_SQSH_PATH"\nexit {lock_rc}\n',
     )
     run = stage.run(submit_only=True)
     _assert_submit_only(run, "cached")
@@ -630,7 +632,7 @@ def test_concurrent_stages_share_one_builder(tmp_path: Path, first: str, second:
         r"""
         PATH="${PATH#*:}"
         [[ ! -s "$SLURM_STUB_LOG" ]] || exit 1
-        flock -w 0 9
+        flock -w 0 "$3"
         [[ $? == 1 ]] || exit 1
         echo ready >&0
         exec flock "$@"
@@ -655,7 +657,7 @@ def test_different_images_can_submit_in_the_same_cache(tmp_path: Path) -> None:
     peer = _Stage(tmp_path / "peer")
     other = owner.fat_sqsh.with_name("fat-other.sqsh")
     # Fail immediately if both image paths use one directory-wide lock.
-    peer._executable("flock", 'PATH="${PATH#*:}" exec flock -w 0 9\n')
+    peer._executable("flock", 'PATH="${PATH#*:}" exec flock -w 0 "$3"\n')
     with _hold_submission(owner, submit_only=True) as (gate, pending):
         run = peer.run(submit_only=True, fat_sqsh_path=other)
         _assert_submit_only(run, "submitted", "555")
@@ -669,8 +671,7 @@ def test_builder_lock_released_before_polling(tmp_path: Path) -> None:
     stage = _Stage(tmp_path)
     stage._executable(
         "sacct",
-        'exec 9>"$FAT_SQSH_PATH.lock"\n'
-        "if flock -w 0 9; then echo COMPLETED; else echo FAILED; fi\n",
+        'if flock -w 0 "$FAT_SQSH_PATH.lock" true; then echo COMPLETED; else echo FAILED; fi\n',
     )
     run = stage.run(submit_only=False)
     assert "final_status=COMPLETED" in run.stdout
