@@ -267,7 +267,71 @@ class RepositoryReferenceIndex:
         self._module_cache[text] = modules
         return modules
 
-    def static_importer_paths(self, defining_path: str) -> set[str]:
+    def test_importers(
+        self, defining_paths: set[str], *, include_helpers: bool = False
+    ) -> set[str]:
+        """Find direct test imports in one pass, including modules absent from the checkout."""
+        targets = {_module_name(path)[0] for path in defining_paths}
+        targets.update(
+            name.removeprefix("tests.") for name in tuple(targets) if name.startswith("tests.")
+        )
+        if not targets:
+            return set()
+        # A vendor update can change hundreds of modules. Parse each candidate only once.
+        prefixes = {name.rpartition(".")[0] or name for name in targets}
+        importers: set[str] = set()
+        for path in (self.repo_root / "tests").rglob("*.py"):
+            if not include_helpers and not path.name.startswith(("test_", "_test_")):
+                continue
+            relative = path.relative_to(self.repo_root).as_posix()
+            try:
+                source = path.read_text(encoding="utf-8")
+                if not any(prefix in source for prefix in prefixes):
+                    continue
+                tree = ast.parse(source)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            name, is_package = _module_name(relative)
+            module = _ParsedModule(relative, name, is_package, source, tree)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    if self._imported_modules(node, module) & targets:
+                        importers.add(relative)
+                        break
+                elif isinstance(node, ast.Call) and self._is_dynamic_import(node) and node.args:
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Constant) and arg.value in targets:
+                        importers.add(relative)
+                        break
+        return importers
+
+    @staticmethod
+    def _script_name(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value.rsplit("/", 1)[-1]
+        return None
+
+    def test_launchers(self, scripts: set[str]) -> set[str]:
+        """Find tests and helpers that name a candidate script in a string literal."""
+        names = {Path(path).name for path in scripts}
+        launchers: set[str] = set()
+        if not names:
+            return launchers
+        for path in (self.repo_root / "tests").rglob("*.py"):
+            try:
+                source = path.read_text(encoding="utf-8")
+                if ".py" not in source or not any(name in source for name in names):
+                    continue
+                tree = ast.parse(source)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            if any(self._script_name(node) in names for node in ast.walk(tree)):
+                launchers.add(path.relative_to(self.repo_root).as_posix())
+        return launchers
+
+    def static_importer_paths(
+        self, defining_path: str, *, include_launchers: bool = False
+    ) -> set[str]:
         """Find explicit imports of a test module for additive test selection."""
         target_module, _ = _module_name(defining_path)
         target_parent, _, target_leaf = target_module.rpartition(".")
@@ -275,6 +339,11 @@ class RepositoryReferenceIndex:
         for prefix in self._module_prefixes:
             if target_module.startswith(f"{prefix}."):
                 targets.add(target_module.removeprefix(f"{prefix}."))
+
+        if include_launchers:
+            for prefix in ("tests.unittest.", "tests.integration.defs."):
+                if target_module.startswith(prefix):
+                    targets.add(target_module.removeprefix(prefix))
 
         importers: set[str] = set()
         for module in self._modules_containing(target_leaf):
@@ -289,6 +358,10 @@ class RepositoryReferenceIndex:
             else:
                 module_targets = targets
             for node in ast.walk(tree):
+                # Some tests pass a sibling script to a multi-process launcher.
+                if include_launchers and self._script_name(node) == target_leaf + ".py":
+                    importers.add(module.path)
+                    break
                 if isinstance(node, (ast.Import, ast.ImportFrom)) and (
                     self._imported_modules(node, module) & module_targets
                 ):

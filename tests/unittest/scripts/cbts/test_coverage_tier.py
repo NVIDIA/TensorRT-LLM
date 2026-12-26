@@ -61,7 +61,7 @@ def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_pa
             untrusted_families=lambda: {f"{family}/{untrusted}"},
         ),
     )
-    db = SimpleNamespace(known_by_family=lambda: known)
+    db = SimpleNamespace(known_by_family=lambda: known, file_has_touch_rows=lambda _: True)
     result, _ = tier.apply_coverage_tier(
         PRInputs(["tensorrt_llm/example.py"], {}),
         [],
