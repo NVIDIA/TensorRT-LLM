@@ -93,6 +93,8 @@ _RESULT = re.compile(r"^RESULT (.*)$", re.MULTILINE)
 def _start(script, cache_dir, scale=3.0):
     """Start a child running the kernel with ``scale``; ``cache_dir=None`` turns the cache off."""
     env = dict(os.environ, TLLM_LOG_LEVEL="DEBUG")
+    # TRTLLM_KERNEL_CACHE_DIR would set the child's TRTLLM_CUTE_DSL_CACHE_DIR too.
+    env.pop("TRTLLM_KERNEL_CACHE_DIR", None)
     env.pop("TRTLLM_CUTE_DSL_CACHE_DIR", None)
     if cache_dir is not None:
         env["TRTLLM_CUTE_DSL_CACHE_DIR"] = str(cache_dir)

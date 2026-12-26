@@ -63,6 +63,9 @@ fi
 # spliced in above this draft by submit.py. No-op unless ctPrecheckEnabled=1.
 run_cache_transceiver_precheck
 
+# The processes that wait for the server steps, which end shortly after the benchmark.
+serverPids=()
+
 # Start gen servers
 echo "Starting gen servers..."
 for i in $(seq 0 $((numGenServers - 1))); do
@@ -91,6 +94,7 @@ for i in $(seq 0 $((numGenServers - 1))); do
             $runScript &> $testOutputDir/gen_server_$i.log
         touch "$testOutputDir/gen_server_$i.done"
     ) &
+    serverPids+=($!)
     echo "Started gen server $i on ${genNodeLists[$i]}"
     sleep 5  # Wait for pyxis container namespace initialization to avoid race condition
 done
@@ -109,6 +113,7 @@ if [ "${TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:-0}" != "1" ] && [ "${dwdpCtxSize:-0}" 
         --ntasks=$numCtxServers \
         --ntasks-per-node=$gpusPerNode \
         $runScript &> $testOutputDir/ctx_server_mpi.log &
+    serverPids+=($!)
     echo "Started DWDP ctx servers on $dwdpCtxNodeList"
     sleep 5  # Wait for pyxis container namespace initialization to avoid race condition
 elif [ "${TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:-0}" != "1" ]; then
@@ -123,6 +128,7 @@ elif [ "${TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:-0}" != "1" ]; then
         --ntasks=$ctx_world_size \
         --ntasks-per-node=$gpusPerNodePerCtxServer \
             $runScript &> $testOutputDir/ctx_server_$i.log &
+        serverPids+=($!)
         echo "Started ctx server $i on ${ctxNodeLists[$i]}"
         sleep 5  # Wait for pyxis container namespace initialization to avoid race condition
     done
@@ -141,6 +147,7 @@ srun "${srunArgs[@]}" --kill-on-bad-exit=1 --overlap \
     --ntasks=1 \
     --ntasks-per-node=1 \
     $runScript &> $testOutputDir/disagg_server.log &
+serverPids+=($!)
 echo "Started disagg server"
 sleep 5  # Wait for pyxis container namespace initialization to avoid race condition
 
@@ -168,4 +175,34 @@ fi
 kill $heartbeatPid 2>/dev/null || true
 
 echo "Disagg server and benchmark completed successfully"
+
+# A post-merge run adds the kernels that its servers built to the kernel cache store
+# (jenkins/scripts/slurm_kernel_cache.sh), on one task of each node. A server can still be writing
+# a kernel until its step ends, so the store waits for every server step to end, 15 minutes at
+# most, and without that adds nothing.
+if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ]; then
+    kernelCacheDeadline=$((SECONDS + 900))
+    serversRunning=1
+    while [ "$serversRunning" -eq 1 ] && [ "$SECONDS" -lt "$kernelCacheDeadline" ]; do
+        serversRunning=0
+        for serverPid in "${serverPids[@]}"; do
+            if kill -0 "$serverPid" 2>/dev/null; then
+                serversRunning=1
+            fi
+        done
+        if [ "$serversRunning" -eq 1 ]; then
+            sleep 5
+        fi
+    done
+    if [ "$serversRunning" -eq 0 ]; then
+        srun "${srunArgs[@]}" --overlap \
+            -N "$SLURM_JOB_NUM_NODES" \
+            --ntasks="$SLURM_JOB_NUM_NODES" \
+            --ntasks-per-node=1 \
+            bash -c 'source "$llmSrcNode/jenkins/scripts/slurm_kernel_cache.sh" && kernel_cache_store_node' ||
+            echo "Storing the kernels failed"
+    else
+        echo "Not storing the kernels: a server step still runs 15 minutes after the benchmark"
+    fi
+fi
 echo "Total runtime: $SECONDS seconds"
