@@ -115,6 +115,22 @@ repository authorization. No GitHub App, repository-admin access, webhook
 server, or systemd unit is required merely to run the monitor. Repository rules,
 SSO/token policies, CI-bot authorization, and required owner reviews still apply.
 
+For `NVIDIA/TensorRT-LLM`, the publishing monitor uses `curl` to request an initial
+review of each new promotion PR. It sends the follow-up PR number and uses
+`INFERENCE_API_KEY` as the bearer token for the
+[TensorRT-LLM review agent](https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/).
+Export only an NVIDIA inference hub token authorized for this service.
+Unset `INFERENCE_API_KEY` before launch if it contains another provider's key
+or you do not want automatic reviews.
+
+The monitor makes **at most one attempt** when it creates the PR. It logs a
+warning if curl is unavailable, the request fails, or the ten-second deadline
+expires. CI skip and auto-merge continue. Dry runs, manual promotions, and
+resumed PRs do not request reviews. If the monitor stops after PR creation but
+before the request, recovery does not submit it. Check for an existing review
+before requesting a missed one. Comment `@trtllm-review-agent please help review it`
+on the promotion PR to request one manually.
+
 Run only one **publishing** monitor per consumer repository/base/vendor. If
 multiple monitors share a canonical source branch, serialize their publications
 as well. The workdir lock prevents duplicate processes using the same directory;
@@ -257,12 +273,24 @@ The bot requests a squash merge when publishing. On a base branch with a
 squash merge queue, it enqueues the reviewed head if eligible or enables
 auto-merge while checks and owner reviews are pending. GitHub chooses the
 queued squash message. The follow-up head retains the signed-off provenance.
-When a publishing retry rejects an open follow-up, or the head or queue policy
-changes during admission, the bot checks both queue membership and pending
-auto-merge. It cancels the active request and reads the state again to catch a
-request entering the queue. If GitHub cannot confirm cancellation after bounded
-attempts, the error identifies the follow-up for operator inspection. Dry runs
-report verification failures without changing either state.
+The publisher cancels a pending merge only if it previously verified that PR's
+identity and signed promotion commit on the planned base in this session.
+It can then cancel a rejected promotion even if its head or base changes.
+It checks both queue membership and pending auto-merge, including a request
+that enters the queue during cancellation. Dry runs never cancel requests.
+
+The fork and branch alone do not authorize cancellation. After a restart,
+the publisher cannot assume that an off-base PR was a verified promotion.
+It stops and reports the PR number and merge state, or says the state is unknown.
+Inspect the PR and cancel the pending merge manually if necessary.
+
+**Unattended publishing without a merge queue:** Require server-side rules that
+let the publishing identity merge only into the planned destination branch.
+Rules on the planned branch alone do not restrict other destinations.
+GitHub checks the expected head SHA, but its merge mutation cannot bind the base branch.
+A retarget after the final check can therefore send a merge to another branch.
+The monitor cannot undo a completed merge. If you cannot enforce this restriction,
+leave the monitor in dry-run mode and publish manually without `--auto-merge`.
 
 ```bash
 python scripts/vendor/bot.py status --workdir /path/to/private/vendor-bot-state
@@ -473,7 +501,19 @@ even if SQLite is missing. It preserves those artifacts and refuses unrelated
 files and symlinks. A new empty workdir also works; existing registered Git
 worktrees are validated and reused, or recreated when their directories are gone.
 
-Recovery checks the deterministic promotion PR/branch and its signed-off commit
+Recovery checks all pages of PRs for the promotion head across all states and
+target branches. It verifies the exact publishing fork and branch. If someone
+retargets the PR, recovery stops instead of creating a second PR. Multiple
+matches require operator inspection, with one read-only exception: exactly one PR
+merged into the planned base, and all others closed unmerged against other bases.
+Recovery rechecks the selected PR and verifies its landed commit before reporting completion.
+On an ambiguous publishing retry, the publisher attempts to cancel the pending
+merge only for the open PR it verified in this session, then stops. This can
+cost a valid PR its queue position. Stop the monitor before intervening manually:
+it can request a merge again once the ambiguity clears. A concurrent merge can
+finish before cancellation. Verified completion clears the saved PR identity.
+
+Recovery checks the promotion PR and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
 the recorded operation. Completed promotions are verified against their squash
@@ -601,6 +641,11 @@ python scripts/vendor/promote.py promote \
   --from-pr-description \
   --publish --auto-merge
 ```
+
+Manual publication also removes `INFERENCE_API_KEY` from the environments of
+Git, `gh`, and Git hooks. Configure a separate credential setting for any
+local hook that requires one. Without a merge queue, apply the server-side
+destination restrictions above before using `--auto-merge` unattended.
 
 Omit the final flags for a dry run. Alternatively supply repeated `--upstream-pr`
 with `--auto-match`, or an explicit `--unpaired-reason`. The existing
