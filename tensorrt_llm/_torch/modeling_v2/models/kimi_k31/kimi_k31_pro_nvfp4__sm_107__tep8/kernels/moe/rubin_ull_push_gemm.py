@@ -41,12 +41,15 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass import Int32, Int64
 from cutlass.cute import experimental as cute_ext
+from cutlass.experimental import primitives as prims
 from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     OWNER_RANK,
     SplitKTactic,
     _from_dlpack_dynamic,
     _store_shared_remote_v4,
 )
+
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_relaxed_cluster
 
 from ....kernels.comm import rubin_lamport_ar as lamport
 from ....kernels.moe.rubin_fused_router import sort_buffer_sizes
@@ -173,9 +176,11 @@ class UllPushGemmKernel(SplitKArPushGemmKernel):
         rD = cute_ext.allocate(c_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
-        cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        mbarrier_wait_relaxed_cluster(bar_mma_epilog, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
         if cutlass.const_expr(self.split_k > 1):

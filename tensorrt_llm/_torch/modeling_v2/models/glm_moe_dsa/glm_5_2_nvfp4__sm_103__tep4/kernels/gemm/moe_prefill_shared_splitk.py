@@ -319,6 +319,7 @@ def shared_splitk_kernel(
     prims.barrier_cta_sync(0)
     while not prims.mbarrier_try_wait_parity(acc_mbar, 0, time_limit=10_000_000):
         pass
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
     # ---- drain TMEM -------------------------------------------------------
     # Four epilogue warps drain the physical TMEM subpartitions. Each owns

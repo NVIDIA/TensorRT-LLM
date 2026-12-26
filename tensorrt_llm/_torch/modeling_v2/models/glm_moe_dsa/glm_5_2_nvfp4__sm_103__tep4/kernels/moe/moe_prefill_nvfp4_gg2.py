@@ -1186,6 +1186,7 @@ def moe_grouped_gemm_finalize_fusion_kernel(
                 time_limit=10_000_000,
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # SFB tmem offset within an SF atom (depends on tile_coord_n)
             sfb_tmem_col_offset = 0
@@ -1544,6 +1545,7 @@ def moe_grouped_gemm_finalize_fusion_kernel(
                 acc_full_mbar_ptr.subview(acc_stage_idx), acc_full_phase_bit
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # TMEM column base for this acc_stage
             if cutlass.const_expr(use_blkred and defer_bulk_wait):
@@ -1632,7 +1634,8 @@ def moe_grouped_gemm_finalize_fusion_kernel(
                 # continues processing the remaining (non-overlapping) subtiles.
                 if cutlass.const_expr(overlapping_accum):
                     if subtile_idx == _early_release_subtile:
-                        cute.arch.fence_view_async_tmem_load()
+                        prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         prims.mbarrier_arrive(acc_empty_mbar_ptr.subview(acc_stage_idx))
 
                 if cutlass.const_expr(not use_bias_smem):
@@ -1799,6 +1802,8 @@ def moe_grouped_gemm_finalize_fusion_kernel(
             # stage as soon as T2R is complete.
             # For overlapping accum, early release was already sent inside loop.
             if cutlass.const_expr(not overlapping_accum):
+                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 prims.mbarrier_arrive(acc_empty_mbar_ptr.subview(acc_stage_idx))
 
             if cutlass.const_expr(use_blkred and not defer_bulk_wait):

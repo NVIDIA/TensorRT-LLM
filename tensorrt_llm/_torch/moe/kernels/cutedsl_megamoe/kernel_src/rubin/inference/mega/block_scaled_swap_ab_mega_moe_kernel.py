@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Fused pull-dispatch MegaMoE kernel composition for Rubin."""
 
 import hashlib
@@ -58,7 +60,6 @@ from .shared_expert_helper import (
     shared_kernel_problem_requirements,
 )
 from .....helpers.topk_reduce_dedup import TopkReduceDedup
-
 
 _aot_symbol_prefix = "rubin_mega_moe_aot"
 
@@ -2092,6 +2093,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 peer_rank_ptr_mapper,
                 optional_epilogue_args,
                 shared=shared_epilogue_bindings,
+                metadata_router=self.token_comm._router,
+                device_workspace=self._device_workspace,
             )
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
@@ -2438,6 +2441,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                     fc2_output_sf,
                     peer_rank_ptr_mapper,
                     optional_epilogue_args,
+                    metadata_router=self.token_comm._router,
+                    device_workspace=self._device_workspace,
                 )
                 tmem_allocator.relinquish_alloc_permit()
                 tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
@@ -2464,3 +2469,13 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         self.token_comm.remove_device_members()
         workspace.remove_device_members()
+
+
+BlockScaledSwapAbMegaMoeKernel._kernel.set_name_prefix(
+    BlockScaledSwapAbMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+BlockScaledSwapAbMegaMoeKernel._kernel_cta_specialized.set_name_prefix(
+    BlockScaledSwapAbMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

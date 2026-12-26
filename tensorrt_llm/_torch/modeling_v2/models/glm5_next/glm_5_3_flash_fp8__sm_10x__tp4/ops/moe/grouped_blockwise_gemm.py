@@ -4,7 +4,7 @@
 # The kernel body is adapted from tensorrt_llm/_torch/kernels/blackwell/blockwise_gemm/
 # blockwise_gemm.py, itself derived from the CUTLASS CuTe DSL blockwise GEMM example:
 #
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Redistribution and use in source and binary forms, with or without
@@ -81,10 +81,17 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.kernels.blackwell.blockwise_gemm.blockwise_gemm import (
     Sm100BlockwiseGemmKernel,
+)
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator,
+    release_accumulator_warp,
 )
 
 
@@ -437,7 +444,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -470,7 +477,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1089,7 +1096,9 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                             cute.copy(atom_copy, sfa_src, sfa_dst)
                     else:
                         cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
+                    # SFB broadcasts across lanes. Each scale needs a single writer.
+                    if lane_idx == 0:
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
 
                     scale_pipeline.producer_commit(scale_producer_state)
 
@@ -1458,8 +1467,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     #
                     # Async arrive accumulator buffer empty
                     #
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                     peek_acc_full_status = cutlass.Boolean(1)
@@ -1473,10 +1481,12 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 # Wait for epilogue buffer empty
                 #
                 epi_pipeline.producer_acquire(epi_producer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 # copy the accumulator to tensor memory buffer
                 cute.copy(tiled_copy_r2t, tTR_rAcc_final, tRT_tAcc)
                 cute.arch.fence_view_async_tmem_store()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
                 #
                 # Async arrive epilogue buffer full
@@ -1627,6 +1637,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 # Wait for accumulator buffer full
                 #
                 epi_pipeline.consumer_wait(epi_consumer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -1683,7 +1694,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Async arrive accumulator buffer empty
                 #
-                epi_pipeline.consumer_release(epi_consumer_state)
+                release_accumulator(epi_pipeline, epi_consumer_state)
                 epi_consumer_state.advance()
 
                 #
@@ -1892,6 +1903,13 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             max_active_clusters,
             stream,
         )
+
+
+Sm100GroupedBlockwiseGemmKernel.kernel.set_name_prefix(
+    Sm100GroupedBlockwiseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 GROUP_ROW_ALIGNMENT = 128

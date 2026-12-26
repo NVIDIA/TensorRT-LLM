@@ -60,6 +60,7 @@ from cutlass import Int32, Int64
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from ..k3r_comm import k3_lamport_ar
 from . import k3_fp8w_lowm_gemm as lowm
@@ -1072,6 +1073,7 @@ class K3Fp8wLowMMxGemmKernel:
                 store_cols = Int32(0)
 
         cute.arch.mbarrier_wait(storage.acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         if cutlass.const_expr(S > 1):
             # Every CTA's weight ring is dead once its MMAs completed: it becomes the mailbox.
             cute.arch.cluster_wait()
@@ -1126,6 +1128,7 @@ class K3Fp8wLowMMxGemmKernel:
                                 mbar_addr,
                                 c % S,
                             )
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(storage.tmem_free)
@@ -1231,6 +1234,13 @@ class K3Fp8wLowMMxGemmKernel:
                 peer_ptrs, mc_base, cur, nbytes, t, ar_rank, elem, self.ar_world, self.n, one_shot
             )
             k3_lamport_ar.push_v4(dst, w[0], w[1], w[2], w[3], one_shot)
+
+
+K3Fp8wLowMMxGemmKernel.kernel.set_name_prefix(
+    K3Fp8wLowMMxGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------

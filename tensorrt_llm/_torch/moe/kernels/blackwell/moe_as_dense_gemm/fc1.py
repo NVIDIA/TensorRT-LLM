@@ -25,6 +25,11 @@ from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from tensorrt_llm._torch.kernels.blackwell.utils import fmin, silu_f32
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator_warp,
+)
 
 """
 This example provides an experimental implementation of the SM100 batched dense blockscaled
@@ -96,7 +101,7 @@ To collect performance with NCU profiler:
 
 Constraints:
 * Supported input data types: mxf8, mxf4, nvf4
-  see detailed valid dtype combinations in below Sm100BlockScaledPersistentDenseGemmKernel class documentation
+  see detailed valid dtype combinations in below Sm100MoeDenseFc1Kernel class documentation
 * A/B tensor must have the same data type, mixed data type is not supported (e.g., mxf8 x mxf4)
 * Mma tiler M must be 128 or 256(use_2cta_instrs)
 * Mma tiler N must be 128 or 256
@@ -107,7 +112,7 @@ Constraints:
 """
 
 
-class Sm100BlockScaledPersistentDenseGemmKernel:
+class Sm100MoeDenseFc1Kernel:
     """This class implements batched matrix multiplication (C = A x SFA x B x SFB) with support for various data types
     and architectural features specific to Blackwell GPUs with persistent tile scheduling and warp specialization.
 
@@ -146,7 +151,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         - Also, Cluster shape M/N must be <= 4 for scale factor multicasts due to limited size of scale factors
 
     Example:
-        >>> gemm = Sm100BlockScaledPersistentDenseGemmKernel(
+        >>> gemm = Sm100MoeDenseFc1Kernel(
         ...     sf_vec_size=16, mma_tiler_mn=(256, 128), cluster_shape_mn=(2, 1)
         ... )
         >>> gemm(a_tensor, b_tensor, sfa_tensor, sfb_tensor, c_tensor, max_active_clusters, stream)
@@ -763,7 +768,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -778,7 +783,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1529,9 +1534,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     if cutlass.const_expr(self.overlapping_accum):
                         if subtile_idx // 2 == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            with cute.arch.elect_one():
-                                acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator_warp(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     acc_vec_up = tTR_rAcc_up.load()
@@ -1793,8 +1796,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
@@ -2447,22 +2449,22 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         """
         can_implement = True
         # Skip unsupported types
-        if not Sm100BlockScaledPersistentDenseGemmKernel.is_valid_dtypes_and_scale_factor_vec_size(
+        if not Sm100MoeDenseFc1Kernel.is_valid_dtypes_and_scale_factor_vec_size(
             ab_dtype, sf_dtype, sf_vec_size, c_dtype
         ):
             can_implement = False
         # Skip unsupported layouts
-        if not Sm100BlockScaledPersistentDenseGemmKernel.is_valid_layouts(
+        if not Sm100MoeDenseFc1Kernel.is_valid_layouts(
             ab_dtype, c_dtype, a_major, b_major, c_major
         ):
             can_implement = False
         # Skip invalid mma tile shape and cluster shape
-        if not Sm100BlockScaledPersistentDenseGemmKernel.is_valid_mma_tiler_and_cluster_shape(
+        if not Sm100MoeDenseFc1Kernel.is_valid_mma_tiler_and_cluster_shape(
             mma_tiler_mn, cluster_shape_mn
         ):
             can_implement = False
         # Skip illegal problem shape for load/store alignment
-        if not Sm100BlockScaledPersistentDenseGemmKernel.is_valid_tensor_alignment(
+        if not Sm100MoeDenseFc1Kernel.is_valid_tensor_alignment(
             m, n, k, l, ab_dtype, c_dtype, a_major, b_major, c_major
         ):
             can_implement = False
@@ -2624,6 +2626,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         )
 
 
+Sm100MoeDenseFc1Kernel.kernel.set_name_prefix(
+    Sm100MoeDenseFc1Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def cvt_sf_MKL_to_M32x4xrm_K4xrk_L(
     sf_ref_tensor: cute.Tensor,
@@ -2652,3 +2661,6 @@ def cvt_sf_M32x4xrm_K4xrk_L_to_MKL(
     for i in cutlass.range(cute.size(sf_ref_tensor)):
         mkl_coord = sf_ref_tensor.layout.get_hier_coord(i)
         sf_ref_tensor[mkl_coord] = sf_mma_tensor[mkl_coord]
+
+
+Sm100BlockScaledPersistentDenseGemmKernel = Sm100MoeDenseFc1Kernel

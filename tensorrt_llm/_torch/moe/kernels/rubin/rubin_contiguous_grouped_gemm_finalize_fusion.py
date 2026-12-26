@@ -71,6 +71,11 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    release_accumulator_warp,
+)
+
 # ============================================================================
 # Inline utility functions
 # ============================================================================
@@ -589,7 +594,7 @@ class Sm107ContiguousGroupedGemmFinalizeFusionKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1061,8 +1066,7 @@ class Sm107ContiguousGroupedGemmFinalizeFusionKernel:
 
                             cute.arch.fence_proxy("async.shared", space="cta")
 
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                     # Block reduce
@@ -1119,8 +1123,7 @@ class Sm107ContiguousGroupedGemmFinalizeFusionKernel:
 
                     self.epilog_sync_barrier.arrive_and_wait()
 
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                     for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -1417,6 +1420,13 @@ class Sm107ContiguousGroupedGemmFinalizeFusionKernel:
             token_final_scales=token_final_scales,
             epilogue_op=epilogue_op,
         )
+
+
+Sm107ContiguousGroupedGemmFinalizeFusionKernel.kernel.set_name_prefix(
+    Sm107ContiguousGroupedGemmFinalizeFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ============================================================================

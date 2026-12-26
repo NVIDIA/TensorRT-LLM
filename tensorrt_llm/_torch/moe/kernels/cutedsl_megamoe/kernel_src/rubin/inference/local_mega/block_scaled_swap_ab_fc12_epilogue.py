@@ -191,6 +191,8 @@ class SwapABGatedActEpilogue(_SharedSwapABGatedActEpilogue):
         routing_metadata: cute.Tensor,
         optional_epi_args: Optional[GatedActEpilogueArgs] = None,
         ring_retire_counter: Optional[cute.Tensor] = None,  # ring workspace: the per-block retire counter
+        metadata_router=None,
+        device_workspace=None,
     ):
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
@@ -245,6 +247,8 @@ class SwapABGatedActEpilogue(_SharedSwapABGatedActEpilogue):
             thread_idx=tidx % (self._EpilogueWarpCnt * 32),
         )
 
+        if work_tile_info.is_valid_tile:
+            metadata_router.wait_for_metadata_ready(device_workspace)
         while work_tile_info.is_valid_tile:
             tmem_acc_current = tmem_acc[None, None, acc_consumer_state.index]
             if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):

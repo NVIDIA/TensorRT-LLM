@@ -1326,6 +1326,7 @@ def moe_gather_grouped_gemm_act_fusion_kernel(
                 acc_stage_mma = acc_empty_phase_bit ^ 1
                 while not prims.mbarrier_try_wait_parity(acc_empty_mbar_ptr, acc_empty_phase_bit):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 # ACC TMEM: overlapping stride; SF at fixed offset
                 base_col_id = tmem_base_col + acc_stage_mma * acc_stage_stride
                 sfa_col_id = tmem_base_col + num_acc_tmem_cols
@@ -1337,6 +1338,7 @@ def moe_gather_grouped_gemm_act_fusion_kernel(
                     time_limit=10_000_000,
                 ):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 # Per-stage TMEM addresses (acc_stages=2: stage 0 and stage 1 interleaved)
                 acc_stage_col_offset = acc_stage_idx * cols_per_acc_stage
                 base_col_id = tmem_base_col + acc_stage_col_offset
@@ -1607,6 +1609,7 @@ def moe_gather_grouped_gemm_act_fusion_kernel(
                 acc_full_mbar_ptr.subview(acc_stage_idx), acc_full_phase_bit
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # Per-stage TMEM col offset for T2R reads
             if cutlass.const_expr(mma_tiler_mnk[1] >= 256):
@@ -1645,6 +1648,8 @@ def moe_gather_grouped_gemm_act_fusion_kernel(
                 # last pair for non-overlap).
                 if pair_idx == release_idx:
                     prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                    prims.bar_warp_sync(0xFFFFFFFF)
                     if prims.elect_sync():
                         prims.mbarrier_arrive(acc_empty_mbar_ptr.subview(acc_stage_idx))
 

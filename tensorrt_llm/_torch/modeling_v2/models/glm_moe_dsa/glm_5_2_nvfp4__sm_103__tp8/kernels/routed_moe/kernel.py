@@ -61,6 +61,12 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
+from cutlass.experimental import primitives as prims
+
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    release_accumulator_warp,
+)
 
 from . import ptx
 
@@ -527,7 +533,7 @@ class RoutedMoeKernel:
             tx_count=self.num_tma_load_bytes,
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        acc_pipe = pipeline.PipelineUmmaAsync.create(
+        acc_pipe = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar.data_ptr(),
             num_stages=self.acc_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -1764,6 +1770,8 @@ class RoutedMoeKernel:
             cute.arch.fence_view_async_tmem_load()
             if tidx == 0:
                 _stamp(tl, tl_s, TL_EPI_T_TMEM)
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+            cute.arch.sync_warp()
             with cute.arch.elect_one():
                 acc_pipe.consumer_release(acc_state)
             acc_state.advance()
@@ -1827,9 +1835,7 @@ class RoutedMoeKernel:
                     Int32(tCtAcc_base[(None, None, None, acc_state.index)].iterator.toint())
                     + lane_off
                 )
-                cute.arch.fence_view_async_tmem_load()
-                with cute.arch.elect_one():
-                    acc_pipe.consumer_release(acc_state)
+                release_accumulator_warp(acc_pipe, acc_state)
                 acc_state.advance()
                 for n in cutlass.range_constexpr(NTOK):
                     y = ptx.bf16_round(vals[n] * a2)
@@ -1981,3 +1987,10 @@ class RoutedMoeKernel:
             if tidx == 0:
                 ptx.fence_acq_rel_gpu()
                 ptx.st_relaxed_gpu_u32(hflag_addr + (slot * FC1_MT + mt) * 4, epoch_next)
+
+
+RoutedMoeKernel.kernel.set_name_prefix(
+    RoutedMoeKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

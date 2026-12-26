@@ -225,6 +225,8 @@ class DepGatedActEpilogue(SwapABGatedActEpilogue):
         ] = None,  # (slot, message, k, hidden) BF16 landing on the rail peer (internode)
         fc2_done_fanout=None,  # internode: fans the fc2_done increments out to the node peers' mirrors (make_tracker)
         shared_args: Optional[dict] = None,
+        metadata_router=None,
+        device_workspace=None,
     ):
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
@@ -332,19 +334,14 @@ class DepGatedActEpilogue(SwapABGatedActEpilogue):
         wait_only_named_barrier = self.epilogue_sync_barrier()
         is_odd_turn = cutlass.Int32(1)
         work_tile_info = sched_consumer.consume_work()
-        # With per-token scales the epilogue runs one work tile ahead on the scheduler ring: the
-        # next tile's scale loads are issued before the current tile is processed, so their
-        # latency hides behind a whole tile instead of sitting in front of the activation. A
-        # prefetch may only be issued once at least one acc wait lies behind it: in the EP kernel
-        # that wait is what orders the pool reads after every rank's router pushes. So the CTA's
-        # first FC1 tile loads its own scales after its acc wait (the one exposed load per CTA) and
-        # prefetches the next tile from there; every other tile is prefetched at the loop top.
+        # Prefetch one tile ahead only after acquiring the router's global writes.
+        # A shared-to-routed transition loads its first scales in the FC1 epilogue.
+        routed_ready = cutlass.Int32(0)
         prefetch_act_scales = cutlass.const_expr(
             optional_epi_args.fc1_activation_per_token_scale is not None
         )
         # Whether the CURRENT tile's first-half scales sit in the prefetch registers.
         act_scales_prefetched = cutlass.Int32(0)
-        loop_iteration = cutlass.Int32(0)
 
         if cutlass.const_expr(fc2_done_fanout is not None):
             # Internode: the tracker also increments the node peers' fc2_done mirrors (component-defined).
@@ -372,6 +369,13 @@ class DepGatedActEpilogue(SwapABGatedActEpilogue):
             )
 
         while work_tile_info.is_valid_tile:
+            if routed_ready == cutlass.Int32(0):
+                if (work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)) | (
+                    work_tile_info.phase == cutlass.Int32(BlockPhase.Linear2)
+                ):
+                    if cutlass.const_expr(metadata_router is not None):
+                        metadata_router.wait_for_metadata_ready(device_workspace)
+                    routed_ready = cutlass.Int32(1)
             if cutlass.const_expr(prefetch_act_scales):
                 # The current tile is valid, so the scheduler publishes at least a terminal tile
                 # after it: consuming here cannot block forever. Stage the current tile's scales
@@ -386,7 +390,7 @@ class DepGatedActEpilogue(SwapABGatedActEpilogue):
                     # else: fc1_epi loads + stages this tile after its acc wait, then prefetches
                     # the next one itself (the registers are busy until then).
                     next_act_scales_prefetched = cutlass.Int32(1)
-                elif loop_iteration > cutlass.Int32(0):
+                elif routed_ready == cutlass.Int32(1):
                     fc1_epi.prefetch_act_scales(next_work_tile_info)
                     next_act_scales_prefetched = cutlass.Int32(1)
             if cutlass.const_expr(self.overlapping_accum):
@@ -440,7 +444,6 @@ class DepGatedActEpilogue(SwapABGatedActEpilogue):
                 )
             if cutlass.const_expr(prefetch_act_scales):
                 act_scales_prefetched = next_act_scales_prefetched
-                loop_iteration = loop_iteration + cutlass.Int32(1)
             prev_work_tile_info = work_tile_info
             cur_was_linear1 = prev_work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
             cur_was_shared = is_shared

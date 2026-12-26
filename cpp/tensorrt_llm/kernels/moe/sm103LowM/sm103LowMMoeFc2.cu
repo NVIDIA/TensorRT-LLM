@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
                 if (kt == 0 && accStep >= kNumAcc)
                 {
                     uint32_t const aph = ((accStep >> 1) - 1) & 1U;
-                    detail::mbarWait(&sm.accEmpty[aidx], aph);
+                    detail::waitAccumulator(&sm.accEmpty[aidx], aph);
                 }
 
                 detail::mbarWait(&sm.bFull[sidx], sph);
@@ -457,12 +457,12 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            detail::mbarWait(&sm.accEmpty[last & 1], (last >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            detail::mbarWait(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
         detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -519,12 +519,11 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1U;
-            detail::mbarWait(&sm.accFull[aidx], aph);
+            detail::waitAccumulator(&sm.accFull[aidx], aph);
 
             float rAcc[8];
             detail::tcgen05LdX8(tmemBase + tmemRowOff + aidx * kTileN, rAcc);
-            detail::tcgen05WaitLd();
-            detail::mbarArrive(&sm.accEmpty[aidx]);
+            detail::releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 
             fc2EpilogueStore<kZeroTail>(rAcc, s, y, mt, rows, wq, lane, hiddenSize, outBf16);

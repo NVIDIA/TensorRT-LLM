@@ -46,6 +46,11 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_wait,
     is_power_of_2,
 )
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator,
+)
 
 # TMA cache hint (CUTLASS copy_sm90_desc.hpp): L2 evict-first.
 _TMA_L2_EVICT_FIRST = 0x12F0000000000000
@@ -969,7 +974,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -986,7 +991,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1944,8 +1949,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     if cutlass.const_expr(self.overlapping_accum):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     # Get vectorized accumulator and apply the combined finalize scale
@@ -1972,8 +1976,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    cute.arch.fence_view_async_tmem_load()
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 # Whole-row async bulk reduce (smem -> global scatter-add).
