@@ -2027,9 +2027,11 @@ class CSA2SparseAttentionConfig(BaseSparseAttentionConfig):
         default=8192,
         status="prototype",
         description=
-        "From this many query tokens, a prefill indexer call splits its "
-        "queries evenly across the tensor-parallel ranks (not under attention "
-        "DP). A negative value never splits.")
+        "Minimum query tokens for tensor-parallel prefill indexer splitting. "
+        "Eligible eager CSA2 ratio-2 batches within the chunk limit use the "
+        "total prefill query count before local logits tiling. Other paths "
+        "apply the threshold per call. Attention DP or a negative value disables splitting."
+    )
     enable_heuristic_topk: bool = Field(
         default=False,
         status="prototype",

@@ -1543,6 +1543,19 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
             expected = run()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    # Each local scoring tile needs its own row bounds. Reuse both schedules across layers.
+    group = metadata.csa2_indexer_groups[0][0]
+    group.fallback_rows = 320
+    metadata._csa2_packed_group_schedules = None
+    built.clear()
+    with monkeypatch.context() as context:
+        context.setattr(csa2_indexer, "get_mqa_logits_metadata", counted)
+        tiled = run()
+        again = run()
+    assert built == [(group.keys, 32)] * 2
+    torch.testing.assert_close(tiled, grid_stride, atol=0, rtol=0)
+    torch.testing.assert_close(again, grid_stride, atol=0, rtol=0)
+
 
 def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
@@ -1597,6 +1610,65 @@ def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
         index_weights=torch.full((1, heads), 1.0 / heads, device="cuda"),
     )
     return layout, manager, metadata, state
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_packed_prefill_direct_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the two contributions to an equal TP gather and check the output slice."""
+    from types import SimpleNamespace
+
+    if not _sparse_kernels_available():
+        pytest.skip("Packed FP4 prefill MQA requires SM100-family DeepGEMM")
+    torch.manual_seed(4311)
+    # Exceed Top-K so the all-visible shortcut cannot bypass the gather.
+    count, prefix = 4, 180
+    layout, _, metadata, state = _single_request_state(heads=32, max_num_tokens=count)
+    keys = torch.randn(512, 128, device="cuda", dtype=torch.bfloat16)
+    metadata.kv_cache_manager = _StridedOwner(layout, pack_rows(keys, "index"))
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_query_ranges = [(0, count)]
+    metadata.csa2_request_start_positions = [prefix]
+    metadata.csa2_request_lengths = [count]
+    metadata.csa2_visible_lengths = {
+        0: (torch.arange(1, count + 1, device="cuda", dtype=torch.int32) + prefix) // 2
+    }
+    metadata.csa2_token_requests = torch.zeros(count, device="cuda", dtype=torch.int64)
+    state.swa_kv = state.swa_kv.expand(count, -1).contiguous()
+    state.index_q, _, state.index_weights = _projected(count)
+    indexer = CSA2Indexer(layout, 0, 32, 128)
+    _plan_indexer(metadata)
+    expected = indexer(state, 0, count).clone()
+    metadata.indexer_q_split_threshold = 0
+    destinations = []
+
+    def gather(
+        source: torch.Tensor, destination: torch.Tensor, group: list[int], name: str | None
+    ) -> None:
+        assert source.shape == (2, 32)
+        assert destination.shape == expected.shape
+        assert source.data_ptr() != destination[2 * rank :].data_ptr()
+        assert group == [0, 1]
+        destinations.append(destination.data_ptr())
+        destination.copy_(expected)
+        destination[2 * rank : 2 * rank + 2].copy_(source)
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_into_tensor", gather)
+    for rank in range(2):
+        metadata.mapping = SimpleNamespace(
+            tp_size=2,
+            tp_rank=rank,
+            cp_size=1,
+            enable_attention_dp=False,
+            tp_group=[0, 1],
+            tp_group_name="tp",
+        )
+        metadata.csa2_indices = {}
+        _plan_indexer(metadata)
+        actual = indexer(state, 0, count)
+        assert destinations == [actual.data_ptr()]
+        destinations.clear()
+        torch.testing.assert_close(_canonical(actual), _canonical(expected), atol=0, rtol=0)
 
 
 def _assert_state_selection(output, state, owner):

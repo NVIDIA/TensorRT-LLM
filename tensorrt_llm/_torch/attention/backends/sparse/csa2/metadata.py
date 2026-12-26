@@ -24,7 +24,7 @@ from tensorrt_llm._utils import (
     is_sm_100f,
     maybe_pin_memory,
 )
-from tensorrt_llm.math_utils import ceil_div
+from tensorrt_llm.math_utils import ceil_div, pad_up
 
 from ..params import mqa_logits_tile_rows
 from . import host_prep
@@ -321,6 +321,32 @@ def full_prefill_worthwhile(rows: int, keys: int) -> bool:
     )
 
 
+def _prefill_tp_sizes(pieces: list[tuple[int, int, int, int]], tp_size: int) -> list[int]:
+    """Split contiguous queries by estimated score count. All ranks use the same prefix widths."""
+    first, last = pieces[0][0], pieces[-1][1]
+    count = last - first
+    if len(pieces) == 1:
+        return [(r + 1) * count // tp_size - r * count // tp_size for r in range(tp_size)]
+
+    total = sum((end - start) * width for start, end, width, _ in pieces)
+    bounds = [first]
+    piece = done = 0
+    for rank in range(1, tp_size):
+        target = total * rank // tp_size
+        start, end, width, _ = pieces[piece]
+        while done + (end - start) * width < target:
+            done += (end - start) * width
+            piece += 1
+            start, end, width, _ = pieces[piece]
+        cut = start + (target - done) // width
+        # Give every rank a row when possible. Empty ranks still join the gather.
+        if count >= tp_size:
+            cut = min(max(cut, bounds[-1] + 1), last - (tp_size - rank))
+        bounds.append(cut)
+    bounds.append(last)
+    return [hi - lo for lo, hi in itertools.pairwise(bounds)]
+
+
 @dataclass
 class CSA2IndexerGroup:
     """One packed indexer group over query rows ``[first, last)``.
@@ -343,7 +369,36 @@ class CSA2IndexerGroup:
     descriptors: torch.Tensor | None
     # The fused selector needs a dense prefix in original token units.
     throwaway_prefix_len: int | None = None
+    # Local scoring limit for a whole prefix or a TP shard. It never sets gather boundaries.
     fallback_rows: int | None = None
+    # Only mixed prefixes that need several local MQA calls use explicit tile bounds.
+    score_tiles: list[tuple[int, int, int]] | None = None
+
+
+def _prefill_score_tiles(
+    rows: list[tuple[int, int, int, int, int]],
+    hi: int,
+    budget: int,
+    alignment: int,
+) -> list[tuple[int, int, int]]:
+    """Extend each local scoring tile while its widest prefix still fits."""
+    tiles = []
+    first, width = rows[0][3], 0
+    for i, (_, columns, _, start, _) in enumerate(rows):
+        end = rows[i + 1][3] if i + 1 < len(rows) else hi
+        while start < end:
+            merged = max(width, columns)
+            limit = first + mqa_logits_tile_rows(pad_up(merged, 256), budget, alignment)
+            if limit <= start:
+                tiles.append((first, start, width))
+                first, width = start, 0
+                continue
+            start = min(end, limit)
+            width = merged
+            if start < end or start == hi:
+                tiles.append((first, start, width))
+                first, width = start, 0
+    return tiles
 
 
 class _CoalescedUploads:
@@ -895,7 +950,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
-        Pack adjacent requests within the query and logits limits. Keep eligible
+        Split eligible prefill batches across TP before applying local logits limits. Keep eligible
         full-layer prefixes whole across query tiles. Only single-request groups
         can use the fused runner. Decode joins these groups only when the native
         paged indexer cannot serve it. Decode and captured rows span the admitted
@@ -943,6 +998,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 and not torch.cuda.is_current_stream_capturing()
             )
             raw = []
+            prefill = []
+            has_whole = False
             for request in range(requests):
                 begin, end = ranges[request]
                 is_prefill = request < contexts
@@ -951,6 +1008,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 widest = (
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
+                if is_prefill:
+                    prefill.append((begin, end, widest, request))
                 step = min(chunk_size, tile_rows(widest))
                 # Keep eligible requests whole. Preserve packing when several requests fit one tile.
                 whole = None
@@ -965,6 +1024,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         end - begin, self.mapping, self.indexer_q_split_threshold
                     )
                     if full_prefill_worthwhile(min(sizes) if sizes else end - begin, widest):
+                        has_whole = True
                         whole = (prefix, step)
                         step = end - begin
                 for start in range(begin, end, step):
@@ -982,6 +1042,38 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                             group.append(piece)
                             continue
                     raw.append((is_prefill, [piece], whole))
+
+            # Only query ranges and shared model settings can determine the TP collective.
+            # Native paged decode runs separately and does not contribute prefill rows.
+            tp_sizes = None
+            local_budget = budget
+            threshold = self.indexer_q_split_threshold
+            if (
+                prefill
+                and contexts == requests
+                and not self.is_cuda_graph
+                and not decoded
+                and ratio == 2
+                and self.mapping is not None
+                and self.mapping.cp_size == 1
+                and not self.mapping.enable_attention_dp
+                and self.mapping.tp_size > 1
+                and 0 <= threshold <= prefill[-1][1] - prefill[0][0] <= chunk_size
+                and all(width > 0 for _, _, width, _ in prefill)
+                and not has_whole
+            ):
+                tp = self.mapping.tp_size
+                tp_sizes = _prefill_tp_sizes(prefill, tp)
+                # Preserve the largest padded logits allocation of the packed plan.
+                peak = 0
+                for _, blocks, _ in raw:
+                    count = blocks[-1][1] - blocks[0][0]
+                    shard = ceil_div(count, tp) if count >= threshold else count
+                    columns = max(block[2] for block in blocks)
+                    peak = max(peak, pad_up(shard, alignment) * pad_up(columns, 256))
+                local_budget = min(budget, peak)
+                raw = [(True, prefill, None)]
+
             groups = self.csa2_indexer_groups[owner] = []
             for is_prefill, pieces, whole in raw:
                 first, last = pieces[0][0], pieces[-1][1]
@@ -990,9 +1082,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         CSA2IndexerGroup(is_prefill, first, last, first, last, None, 0, 0, None)
                     )
                     continue
-                local_start, local_end, sizes = _split_prefill_queries(
-                    last - first, self.mapping, self.indexer_q_split_threshold if is_prefill else -1
-                )
+                if tp_sizes is not None:
+                    rank = self.mapping.tp_rank
+                    sizes = tp_sizes
+                    local_start = sum(sizes[:rank])
+                    local_end = local_start + sizes[rank]
+                else:
+                    local_start, local_end, sizes = _split_prefill_queries(
+                        last - first, self.mapping, threshold if is_prefill else -1
+                    )
                 lo, hi = first + local_start, first + local_end
                 offset, keys, width = len(rows), 0, 0
                 for start, stop, piece_width, request in pieces:
@@ -1002,6 +1100,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         keys += piece_width
                         width = max(width, piece_width)
                 group = CSA2IndexerGroup(is_prefill, first, last, lo, hi, sizes, width, keys, None)
+                if tp_sizes is not None:
+                    group.fallback_rows = mqa_logits_tile_rows(
+                        pad_up(width, 256), local_budget, alignment
+                    )
+                    if (
+                        hi - lo > group.fallback_rows
+                        and len(rows) - offset > 1
+                        and any(row[1] != width for row in rows[offset:])
+                    ):
+                        group.score_tiles = _prefill_score_tiles(
+                            rows[offset:], hi, local_budget, alignment
+                        )
                 # Only a single request can own the runner's K storage.
                 if whole is not None and len(pieces) == 1:
                     prefix, step = whole
