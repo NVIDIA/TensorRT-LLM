@@ -53,6 +53,11 @@ cost.
   - Single-GPU tests → the target GPU list (e.g., `l0_b200.yml`).
   - Multi-GPU tests → a matching multi-GPU list (e.g., `l0_dgx_b200.yml`,
     `l0_gb300_multi_gpus.yml`).
+- **Test deprecated components in post-merge.** Mark a case `post_merge` when it
+  only covers a deprecated component: KV cache manager V1, or NGram or
+  User_Provided speculative decoding. Give each such case a post-merge entry on
+  a GPU where it runs. The CPU stages run only in pre-merge, so keep `cpu_only`
+  cases unmarked.
 
 ## Minimize runtime and hardware use
 

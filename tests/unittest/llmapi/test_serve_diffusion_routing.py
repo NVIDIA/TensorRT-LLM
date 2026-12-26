@@ -23,7 +23,11 @@ must route to the regular model path rather than VisualGen.
 
 import json
 
+import pytest
+
 from tensorrt_llm.commands.utils import get_is_diffusion_only_model
+
+pytestmark = pytest.mark.cpu_only
 
 # `is_diffusers_model_path` only checks for `_diffusers_version`, and
 # `has_registered_llm_architecture` only reads `architectures`, so the minimal

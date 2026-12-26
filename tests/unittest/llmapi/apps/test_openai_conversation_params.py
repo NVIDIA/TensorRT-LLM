@@ -21,6 +21,8 @@ from pydantic import ValidationError
 from tensorrt_llm.serve.conversation_id import resolve_request_conversation_id
 from tensorrt_llm.serve.openai_protocol import ConversationParams
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_openai_conversation_params_requires_conversation_id():
     with pytest.raises(ValidationError):

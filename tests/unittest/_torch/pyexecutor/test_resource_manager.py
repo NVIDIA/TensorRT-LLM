@@ -223,6 +223,7 @@ class TestMergeKVCachePoolPointers(unittest.TestCase):
 
 class TestKVCacheManagerPoolPointers(unittest.TestCase):
 
+    @pytest.mark.post_merge
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_default_nvfp4_pool_configuration_merges_scale_pointers(self):
         manager = KVCacheManager(
@@ -717,6 +718,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             faulthandler.cancel_dump_traceback_later()
 
+    @pytest.mark.post_merge
     def test_adjust_window_sizes_for_vswa(self):
         window_size_to_layers = {
             100: [0, 1, 2, 3],
@@ -887,6 +889,7 @@ class TestResourceManager(unittest.TestCase):
         """
         return KvCacheConfig(**params)
 
+    @pytest.mark.post_merge
     def test_calculate_max_num_blocks_for_vswa(self):
         # Construct a minimal mapping (single-rank, no TP/PP)
         mapping = Mapping(world_size=1, tp_size=1, pp_size=1)
@@ -1007,6 +1010,7 @@ class TestResourceManager(unittest.TestCase):
                          is_streaming=False)
         return req
 
+    @pytest.mark.post_merge
     def test_kv_cache_reset_reuse_state(self):
 
         global_kvcache_config = KvCacheConfig(free_gpu_memory_fraction=0.4,
@@ -1072,6 +1076,7 @@ class TestResourceManager(unittest.TestCase):
         simulate_prefill_completion_only_use_for_testing(req3)
         kv_cache_manager.free_resources(req3)
 
+    @pytest.mark.post_merge
     def test_free_resources_poisoned_request_skips_reuse_store(self):
         """A py_kv_reuse_poisoned release must not publish reuse blocks.
 
@@ -1131,6 +1136,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_batch_cache_indices_honor_requested_blocks_for_beam0(self):
         """V1 returns and truncates only beam 0's cache indices."""
         kv_cache_manager = KVCacheManager(
@@ -1166,6 +1172,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_add_dummy_requests_failure_frees_partial_allocation(self):
         """A partial add_dummy_requests failure must free every block it
         allocated (TRTLLM-14903): leaked blocks on the minimal pool built for
@@ -1207,6 +1214,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_kv_cache_manager_with_execution_stream(self):
         """
         Test that KVCacheManager uses the provided execution_stream.
@@ -1242,6 +1250,7 @@ class TestResourceManager(unittest.TestCase):
 
         kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_kv_cache_manager_without_execution_stream(self):
         """Test that KVCacheManager creates its own stream when no execution_stream is provided.
 

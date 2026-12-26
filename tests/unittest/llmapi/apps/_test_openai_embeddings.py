@@ -215,7 +215,8 @@ async def test_concurrent_requests_are_batched(async_client: openai.AsyncOpenAI)
 # whole family: 0.6B (small/fast) and 8B (the large variant downstream users
 # actually serve). Each variant is (model id, hidden_size); they must stay
 # paired since the L2-norm assertion checks the embedding width. The 8B param
-# is memory-gated so it skips on small GPUs. To add 4B, append
+# is memory-gated so it skips on small GPUs, and it runs only in post-merge CI.
+# To add 4B, append
 # ("Qwen3/Qwen3-Embedding-4B", 2560).
 # --------------------------------------------------------------------------- #
 
@@ -224,7 +225,10 @@ QWEN3_EMB_VARIANTS = [
     pytest.param(
         ("Qwen3/Qwen3-Embedding-8B", 4096),
         id="8b",
-        marks=skip_gpu_memory_less_than(32 * 1000 * 1000 * 1000),
+        marks=[
+            skip_gpu_memory_less_than(32 * 1000 * 1000 * 1000),
+            pytest.mark.post_merge,
+        ],
     ),
 ]
 

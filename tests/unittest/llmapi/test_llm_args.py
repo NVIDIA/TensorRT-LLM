@@ -1607,6 +1607,7 @@ class TestEncoderRuntimeSizes:
             llm_args_cls(model=llama_model_path, **{field_name: invalid_value})
 
 
+@pytest.mark.cpu_only
 class TestEagerEncoderSchedulingCompatibility:
     """Args parsing defers capability-dependent EAGER checks until model load."""
 
@@ -3190,12 +3191,14 @@ def test_KvCacheConfig_requires_v2_for_additional_snapshot_offsets(
     assert getattr(config.mamba_state_config, field) == offsets
 
 
+@pytest.mark.cpu_only
 def test_MambaStateConfig_branch_snapshot_defaults_off():
     assert MambaStateConfig().enable_branch_snapshot is False
     assert MambaStateConfig(
         enable_branch_snapshot=True).enable_branch_snapshot is True
 
 
+@pytest.mark.cpu_only
 def test_KvCacheConfig_requires_v2_for_branch_snapshots():
     state_config = MambaStateConfig(enable_branch_snapshot=True)
 
@@ -3212,6 +3215,7 @@ def test_KvCacheConfig_requires_v2_for_branch_snapshots():
     assert config.mamba_state_config.enable_branch_snapshot is True
 
 
+@pytest.mark.cpu_only
 def test_KvCacheConfig_keeps_branch_snapshots_under_per_conversation():
     """per_conversation preserves both branch snapshots and periodic intervals for model-level resolution."""
     config = KvCacheConfig(
@@ -3224,6 +3228,7 @@ def test_KvCacheConfig_keeps_branch_snapshots_under_per_conversation():
     assert config.block_reuse_config.enable_branch_snapshot is True
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("interval", [0, 64])
 @pytest.mark.parametrize("enable_branch_snapshot", [False, True])
 def test_MambaStateConfig_branch_snapshot_is_orthogonal_to_periodic_interval(
@@ -7452,6 +7457,7 @@ class TestDeepSeekV4SparseAttentionConfig:
             DeepSeekV4SparseAttentionConfig(compress_ratios=compress_ratios)
 
 
+@pytest.mark.cpu_only
 class TestEnableLowLatencyHostDispatch:
 
     def test_default_is_false(self):
@@ -7515,6 +7521,7 @@ class _NoModelDefaults:
         return {}
 
 
+@pytest.mark.cpu_only
 class TestMambaSnapshotConfigResolution:
 
     @staticmethod
@@ -8111,6 +8118,7 @@ class TestTransceiverRuntimeAutoResolution:
             backend="UCX")._resolve_default_backend() == ("UCX", None)
 
 
+@pytest.mark.cpu_only
 class TestDeepseekRuntimePreferences:
     """DeepSeek KV-cache manager and transceiver preferences.
 
@@ -8173,6 +8181,7 @@ class TestDeepseekRuntimePreferences:
         assert args.cache_transceiver_config.transceiver_runtime == "PYTHON"
 
 
+@pytest.mark.cpu_only
 class TestDSparkConfidenceScheduling:
     """Config surface for DSpark confidence-scheduled verification."""
 

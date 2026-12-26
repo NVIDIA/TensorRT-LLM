@@ -251,7 +251,9 @@ class _KVCacheManagerV2WithColdGpu(KVCacheManagerV2):
 
 
 @pytest.mark.parametrize("manager_cls,restore_mode", [
-    (KVCacheManager, virtual_memory.RestoreMode.NONE),
+    pytest.param(KVCacheManager,
+                 virtual_memory.RestoreMode.NONE,
+                 marks=pytest.mark.post_merge),
     (KVCacheManagerV2, virtual_memory.RestoreMode.NONE),
     (KVCacheManagerV2, virtual_memory.RestoreMode.MEMSET),
     (KVCacheManagerV2, virtual_memory.RestoreMode.CPU),

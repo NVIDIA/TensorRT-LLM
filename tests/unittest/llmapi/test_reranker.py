@@ -27,6 +27,8 @@ from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.openai_protocol import RerankDocument, RerankRequest, RerankV2Request
 from tensorrt_llm.serve.reranker import build_qwen3_rerank_input, format_qwen3_rerank_prompt
 
+pytestmark = pytest.mark.cpu_only
+
 _DEFAULT_QWEN3_RERANK_INSTRUCTION = (
     "Given a web search query, retrieve relevant passages that answer the query"
 )
