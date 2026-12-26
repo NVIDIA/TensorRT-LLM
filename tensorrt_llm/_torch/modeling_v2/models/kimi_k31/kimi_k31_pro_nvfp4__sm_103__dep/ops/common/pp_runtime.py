@@ -1429,14 +1429,6 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 return orig_check(self, at_least_request_num, mark_complete=mark_complete)
             recovery = bool(getattr(self, "_agent_recovery", False))
             teardown_local = bool(getattr(self, "_k31_pp_teardown_local", False))
-            had_send = bool(getattr(self, "_ever_had_send_session", False))
-            if not had_send:
-                # Preserve the native never-sent stale peer-info sweep that clearing
-                # `_ctx_need_pp_sync` would otherwise suppress under ADP.
-                tw = getattr(self, "_transfer_worker", None)
-                sweep = getattr(tw, "sweep_stale_req_infos", None)
-                if callable(sweep):
-                    sweep()
             prev_ctx_ready = getattr(self, "_ctx_agent_ready", True)
             saved = self._ctx_need_pp_sync
             self._ctx_need_pp_sync = False
