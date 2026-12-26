@@ -796,6 +796,8 @@ KV cache manager V1 can reuse an unreferenced leaf directly, even with `copy_on_
 
 Property ```max_attention_window``` specifies the maximum attention window size for each layer in the model as a list of integer values. If the length of this list is less than number of layers, the list is repeated as many times as necessary. For instance, if the model has only full attention layers and maximum sequence length is 4096, you can specify this as ```max_attention_window = [4096]```. If the first layer is full attention, the second layer is limited attention with window size 256 and then this repeats for the remaining layers, you specify this as ```max_attention_window = [4096,256]```. This means first layer is full attention, second layer is limited attention, third layer is full attention, fourth layer is limited attention and so on.
 
+In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger `max_attention_window` does not widen the model's window. The executor rejects a value below `min(2047, max_seq_len)` in any layer at startup.
+
 ### Debugging Aids
 
 Two opt-in environment variables help when a result looks like it came from KV

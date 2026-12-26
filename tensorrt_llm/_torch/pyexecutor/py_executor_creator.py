@@ -851,8 +851,10 @@ def _validate_phi3_cache_window(config, kv_cache_config: KvCacheConfig,
     architectures = getattr(config, "architectures", None) or ()
     if not windows or "Phi3ForCausalLM" not in architectures:
         return
-    window = getattr(config, "sliding_window", None)
-    if window is None or not 0 < window < config.max_position_embeddings:
+    from tensorrt_llm._torch.models.modeling_phi3 import phi3_attention_window
+
+    window = phi3_attention_window(config)
+    if window is None:
         return
 
     # Phi3 passes an explicit window to attention, so the cache must not

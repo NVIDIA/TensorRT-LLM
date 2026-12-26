@@ -35,6 +35,13 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 
 
+def phi3_attention_window(config: Phi3Config) -> Optional[int]:
+    window = getattr(config, "sliding_window", None)
+    if window is not None and 0 < window < config.max_position_embeddings:
+        return window
+    return None
+
+
 class Phi3Attention(Attention):
 
     def __init__(
@@ -61,10 +68,7 @@ class Phi3Attention(Attention):
             config=model_config,
         )
 
-        window = getattr(config, "sliding_window", None)
-        self.attention_window_size = (
-            window if window is not None
-            and 0 < window < config.max_position_embeddings else None)
+        self.attention_window_size = phi3_attention_window(config)
 
 
 class Phi3DecoderLayer(DecoderLayer):
