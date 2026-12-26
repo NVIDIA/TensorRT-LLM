@@ -52,6 +52,7 @@ from .render_helpers import (
     REQUEST_TEMPLATE,
     SERVER_TEMPLATE,
     WEATHER_TOOL,
+    byte_level_tokenizer,
     chat_request,
     checkpoint_dir,
     copy_of,
@@ -196,6 +197,43 @@ class TestRenderChat:
         )
 
         assert "{not json" in rendered.text
+
+    def test_an_empty_tool_calls_list_renders_like_a_plain_reply(self) -> None:
+        # Like the Llama 3.x template: a message with a `tool_calls` key is a tool-call turn,
+        # and it must hold exactly one call.
+        template = (
+            "{% for m in messages %}"
+            "{% if 'tool_calls' in m %}"
+            "{% if m.tool_calls | length != 1 %}"
+            "{{ raise_exception('one tool call per turn') }}"
+            "{% endif %}"
+            "call:{{ m.tool_calls[0].function.name }}|"
+            "{% else %}{{ m.role }}:{{ m.content }}|{% endif %}"
+            "{% endfor %}"
+        )
+        res = resources(byte_level_tokenizer(template))
+
+        def render(**reply_fields) -> str:
+            messages = [
+                {"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", **reply_fields},
+                {"role": "user", "content": "3+3?"},
+            ]
+            return render_chat(chat_request(messages=messages), res, tokenize=False).text
+
+        plain = "user:2+2?|assistant:4|user:3+3?|"
+        assert render() == plain
+        # A plain reply as the OpenAI SDK sends it back in the next turn. The reasoning fields
+        # change which message type validates it, so these cases reach both parse branches.
+        assert render(tool_calls=[]) == plain
+        assert render(tool_calls=[], reasoning_content="", reasoning=None) == plain
+        assert render(tool_calls=[], reasoning_content="") == plain
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{}"},
+        }
+        assert render(tool_calls=[call]) == "user:2+2?|call:get_weather|user:3+3?|"
 
     def test_a_pre_tokenized_request_renders_to_its_own_ids(self, tokenizer) -> None:
         result = render_chat(chat_request(prompt_token_ids=[4, 5, 6]), resources(tokenizer))
