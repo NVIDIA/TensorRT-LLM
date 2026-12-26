@@ -264,7 +264,6 @@ def test_wrapper_encodes_image_spans_and_tracks_active_positions(
         multimodal_params=params,
         mm_token_indices=torch.arange(1, 9),
     )
-    assert kwargs["orig_input_ids"] is ids
     assert kwargs["image_mask"].tolist() == [False] + [True] * 8 + [False]
     decode = wrapper.get_language_model_extra_forward_kwargs(
         raw_input_ids=ids[:1],
@@ -281,7 +280,10 @@ def test_wrapper_encodes_image_spans_and_tracks_active_positions(
             input_ids=ids,
             **({"context_requests": requests} if requests is not None else {}),
         )
-        assert wrapper.llm.forward.call_args.kwargs["context_requests"] is requests
+        call = wrapper.llm.forward.call_args.kwargs
+        assert call["context_requests"] is requests
+        # The mixin passes the prompt's token IDs on as `orig_input_ids`.
+        assert call["orig_input_ids"] is ids
 
 
 @pytest.mark.parametrize(

@@ -1706,7 +1706,9 @@ class MultimodalModelMixin:
     ) -> dict[str, Any]:
         """Return model-specific arguments for the inner language-model forward.
 
-        The attention metadata identifies context and generation requests in this batch.
+        `get_language_model_forward_kwargs` already passes the common, speculative-decoding and
+        LoRA arguments. An entry returned here replaces the entry that it built. The attention
+        metadata identifies the context and generation requests in this batch.
         """
         return {}
 
@@ -1722,14 +1724,36 @@ class MultimodalModelMixin:
         return_context_logits: bool,
         **forward_kwargs: Any,
     ) -> dict[str, Any]:
-        """Build common and model-specific inner language-model forward arguments."""
+        """Build common and model-specific inner language-model forward arguments.
+
+        The language model also gets the arguments that speculative decoding and LoRA need:
+
+        - `spec_metadata`, as the engine passed it.
+        - `resource_manager`. A one-engine drafter uses it to find the KV cache manager that it
+          shares with the target.
+        - `orig_input_ids`, the token IDs of the step, media placeholder IDs included. On a step
+          with media, fused `inputs_embeds` replace `input_ids`. The drafter and token-dependent
+          decoder paths then read these IDs, for example the DeepSeek-V4 Engram and the
+          Qwen4-exp PLE. If the caller gave no `input_ids`, this method passes on the
+          `orig_input_ids` that the caller gave.
+        - `lora_params`, only when the engine passed them. The engine passes them only while
+          LoRA is active.
+        """
+        orig_input_ids = (
+            raw_input_ids if raw_input_ids is not None else forward_kwargs.get("orig_input_ids")
+        )
         llm_kwargs = {
             "attn_metadata": attn_metadata,
             "input_ids": input_ids,
             "position_ids": position_ids,
             "inputs_embeds": inputs_embeds,
             "return_context_logits": return_context_logits,
+            "spec_metadata": forward_kwargs.get("spec_metadata"),
+            "resource_manager": forward_kwargs.get("resource_manager"),
+            "orig_input_ids": orig_input_ids,
         }
+        if forward_kwargs.get("lora_params") is not None:
+            llm_kwargs["lora_params"] = forward_kwargs["lora_params"]
         llm_kwargs.update(
             self.get_language_model_extra_forward_kwargs(
                 attn_metadata=attn_metadata,
