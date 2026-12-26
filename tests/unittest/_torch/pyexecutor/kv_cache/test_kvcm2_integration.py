@@ -4567,14 +4567,14 @@ def test_adp_dummy_holds_paired_draft_kv(path: str, draft_len: int) -> None:
 
 @pytest.mark.parametrize("path", ["plain", "transactional", "empty_batch"])
 def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
-    """An unpaired draft pool sizes the attention-DP dummy's mirror in prepare_resources.
+    """An unpaired draft pool sizes the attention-DP dummy's mirror by one generation step.
 
     The dummy is created in the target pool only. The scheduler admits the
-    draft mirror while it schedules the dummy but leaves it empty, and the
-    empty-batch path leaves no mirror at all, so the draft manager has to grow
-    it by one generation step. An empty mirror cannot take the history of the
-    previous iteration's finished dummy, which shares its ID and which the
-    overlap loop applies once this iteration is prepared.
+    draft mirror while it schedules the dummy and grows it there; the
+    empty-batch path leaves no mirror at all, so the draft manager grows it in
+    prepare_resources. An empty mirror cannot take the history of the previous
+    iteration's finished dummy, which shares its ID and which the overlap loop
+    applies once this iteration is prepared.
     """
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -4601,8 +4601,10 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
                 scheduled = executor.scheduler.schedule_request(executor.active_requests, set())
                 assert scheduled.generation_requests == [dummy]
                 batch.generation_requests.append(dummy)
-                # Admitted by the scheduler, not sized.
-                assert draft.kv_cache_map[dummy.py_request_id].capacity == 0
+                # Admitted and grown by the scheduler, where a shortage rolls back.
+                assert draft.kv_cache_map[
+                    dummy.py_request_id
+                ].capacity == draft._required_gen_capacity(dummy, 0)
             executor._finalize_adp_dummy_allocation(True)
 
             executor.resource_manager.prepare_resources(batch)

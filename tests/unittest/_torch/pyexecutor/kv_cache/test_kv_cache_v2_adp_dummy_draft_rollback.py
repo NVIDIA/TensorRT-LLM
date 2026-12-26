@@ -72,6 +72,8 @@ def _executor(**kwargs: object) -> SimpleNamespace:
         _num_reverted_ctx_tokens=0,
     )
     defaults.update(kwargs)
+    # As PyExecutor.__init__: a V2 executor reverts the draft pool with the target.
+    defaults.setdefault("_v2_draft_kv_cache_manager", defaults.get("draft_kv_cache_manager"))
     return SimpleNamespace(**defaults)
 
 
