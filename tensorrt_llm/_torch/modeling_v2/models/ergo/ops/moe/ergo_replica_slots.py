@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ...kernels.replica_router import BalancedSlotPlan, ReplicaRouterPlan
 
 MAX_REPLICA_ROWS = 36
-BALANCED_ROWS = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
+BALANCED_ROWS = range(5 * QUERY_ROWS, 16 * QUERY_ROWS + 1, QUERY_ROWS)
 
 
 def replica_slots_reference(
@@ -195,6 +195,8 @@ class ErgoBalancedSlots(OpWrapper):
         Cell(why="discard moves that would leave the peak unchanged", spec=dict(tokens=72)),
         Cell(why="full verification batch", spec=dict(tokens=90)),
         Cell(why="online replicas at capacity", spec=dict(tokens=90, replicas=16)),
+        Cell(why="routes past one per thread", spec=dict(tokens=108)),
+        Cell(why="online replicas of sixteen blocks", spec=dict(tokens=144, replicas=16)),
         Cell(
             why="online replicas of one block on eight-row tiles",
             spec=dict(tokens=9, replicas=16),

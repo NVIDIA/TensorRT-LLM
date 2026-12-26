@@ -938,6 +938,13 @@ def _load_id(addr, *, loc=None, ip=None) -> Int32:
     )
 
 
+#: Threads of the balanced slot assignment; each thread holds up to `_BALANCE_ROUNDS` routes.
+_BALANCE_THREADS = 768
+_BALANCE_ROUNDS = 2
+#: The most routes one balanced slot assignment takes (192 tokens).
+BALANCE_ROUTES = _BALANCE_THREADS * _BALANCE_ROUNDS
+
+
 class _BalancedSlots:
     """One CTA per verification batch. Every rank computes the same eight transfer masks."""
 
@@ -960,7 +967,7 @@ class _BalancedSlots:
     ) -> None:
         self.kernel(ids, out, table, stats, routes, rank, tile).launch(
             grid=(1, 1, 1),
-            block=(768, 1, 1),
+            block=(_BALANCE_THREADS, 1, 1),
             smem=max(SMEM_BYTES, 4 * self.words + 128),
             stream=stream,
             use_pdl=True,
@@ -997,11 +1004,16 @@ class _BalancedSlots:
         griddep_wait()
         griddep_launch()
         cute.arch.sync_threads()
-        expert = zero
-        if tid < routes:
-            expert = _load_id(ids + Int64(tid) * 4)
-            if (expert >= 0) & (expert < EXPERTS):
-                red_add_shared(counts + 4 * expert, 1)
+        # Thread t holds routes t, t + 768, ...
+        experts = []
+        for k in cutlass.range_constexpr(_BALANCE_ROUNDS):
+            route = tid + Int32(k * _BALANCE_THREADS)
+            expert = zero
+            if route < routes:
+                expert = _load_id(ids + Int64(route) * 4)
+                if (expert >= 0) & (expert < EXPERTS):
+                    red_add_shared(counts + 4 * expert, 1)
+            experts.append(expert)
         cute.arch.sync_threads()
 
         # Warp r owns 32 experts. Round each expert's route count up to whole tiles.
@@ -1071,17 +1083,20 @@ class _BalancedSlots:
                     red_add_global(stats + Int64(4 * STATS_STEPS), Int32(1))
         cute.arch.sync_threads()
 
-        if tid < routes:
-            slot = Int32(SENTINEL)
-            if (expert >= 0) & (expert < EXPERTS):
-                owner, local = expert // 32, expert % 32
-                transfer = shr_s32(ld_s_s32(masks + 4 * owner), local) & 1
-                if (owner + transfer) % 8 == rank:
-                    if const_expr(self.dynamic):
-                        slot = sel_i32(transfer, ld_s_s32(tab + 4 * expert), local)
-                    else:
-                        slot = local + transfer * 32
-            st_g_s32(out + Int64(tid) * 4, slot)
+        for k in cutlass.range_constexpr(_BALANCE_ROUNDS):
+            route = tid + Int32(k * _BALANCE_THREADS)
+            expert = experts[k]
+            if route < routes:
+                slot = Int32(SENTINEL)
+                if (expert >= 0) & (expert < EXPERTS):
+                    owner, local = expert // 32, expert % 32
+                    transfer = shr_s32(ld_s_s32(masks + 4 * owner), local) & 1
+                    if (owner + transfer) % 8 == rank:
+                        if const_expr(self.dynamic):
+                            slot = sel_i32(transfer, ld_s_s32(tab + 4 * expert), local)
+                        else:
+                            slot = local + transfer * 32
+                st_g_s32(out + Int64(route) * 4, slot)
 
 
 _BalancedSlots.kernel.set_name_prefix(
@@ -1118,6 +1133,8 @@ class BalancedSlotPlan:
         tile: int = 16,
     ) -> torch.Tensor:
         _check_table(table, stats, self.dynamic)
+        if ids.numel() > BALANCE_ROUTES:
+            raise ValueError(f"Balanced slot assignment takes up to {BALANCE_ROUTES} routes")
         slots = torch.empty_like(ids)
         self.launch(
             Int64(ids.data_ptr()),

@@ -380,8 +380,8 @@ verification. Batch sizes count requests per rank after graph padding.
   expert's up projection. It serves 1–10 requests without replicas or with
   online replicas, and 5–10 requests with static replicas.
   One launch then projects the shared expert down and routes the tokens.
-  Static replicas can balance expert tiles for 5–10 requests, and online
-  replicas for 1–10 requests. SM103 kernels project QKV for 2–4 requests
+  Static replicas can balance expert tiles for 5–16 requests, and online
+  replicas for 1–16 requests. SM103 kernels project QKV for 2–4 requests
   and the attention output for 2–10 requests.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
@@ -575,7 +575,7 @@ match this order.
 Aggregate decode selects a copy of each expert for steps of up to 36 rows.
 On paged TP8 generation workers with CUDA graphs and PDL enabled, decode
 steps of up to 36 rows select a copy by counting eight-row tiles. Captured
-verification batches of five to ten requests use 16-row tiles. For these
+verification batches of five to sixteen requests use 16-row tiles. For these
 batches, the router moves experts only if it decreases the maximum tile count.
 Each rank uses the same route counts to choose between the owner and its
 neighbor's copy. Other steps, including prefill, use the original owners.
@@ -626,7 +626,7 @@ The balancers move only replicated experts, so routing does not change, and each
 computes the same rows as its owner. A route on another rank can change the BF16 rounding
 of the partial sums, as with static replicas. On TP8, steps of one to four requests route
 from the joint shared and router projection, then assign replicas by counting eight-row
-tiles. Steps of five to ten requests count 16-row tiles, as with static replicas. On TP16,
+tiles. Steps of five to sixteen requests count 16-row tiles, as with static replicas. On TP16,
 the replica router assigns replicas by counting eight-row tiles for steps of up to 36 rows.
 Larger steps and prefill use the owners.
 

@@ -39,6 +39,16 @@ if TYPE_CHECKING:
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
 
+# Verification steps of up to 16 requests (144 rows) take the tuned decode plans.
+_MAX_VERIFY = 16
+
+
+def _verify_requests(capacity: int | None) -> int:
+    """Requests of the largest verification step the decode plans cover: ten, or the worker's
+    capacity up to `_MAX_VERIFY`."""
+    return max(10, min(_MAX_VERIFY, capacity or 10))
+
+
 class ModelingV2ErgoTep8(ErgoModel):
     """TEP8 with native attention on both trays."""
 
@@ -88,7 +98,6 @@ class DecodeTarget(PagedTarget):
     _pdl_qk_norm = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
-    _balance_rows = BALANCED_ROWS
     # Up to three requests the expert units are few and unequal, so CTAs claim them dynamically.
     _short_expert_rows = 3 * QUERY_ROWS
 
@@ -100,6 +109,9 @@ class DecodeTarget(PagedTarget):
         *,
         bind_attention: Callable,
     ) -> None:
+        last = QUERY_ROWS * _verify_requests(core.model_config.max_batch_size)
+        # Balanced slots and online replicas serve the verification steps from five requests up.
+        self._balance_rows = range(BALANCED_ROWS.start, last + 1, QUERY_ROWS)
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
         self._sliding: dict[int, SlidingAttention] = {}
 

@@ -496,6 +496,21 @@ class ErgoMxfp4Experts(OpWrapper):
             ),
         ),
         Cell(
+            why="balanced TEP8 at sixteen requests appends the shared rows",
+            spec=dict(
+                tokens=144,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=64,
+                top_k=8,
+                rank=0,
+                append=True,
+                fused=True,
+                balanced_rows=144,
+            ),
+        ),
+        Cell(
             why="a TP16 owner appends shared rows after nine speculative rows",
             spec=dict(
                 tokens=9,
