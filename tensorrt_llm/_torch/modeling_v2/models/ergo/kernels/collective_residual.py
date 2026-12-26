@@ -160,6 +160,20 @@ def ld_cg_v4(addr: Int64, *, loc=None, ip=None) -> tuple[Int32, Int32, Int32, In
 
 
 @dsl_user_op
+def shfl_idx(x: Float32, src: int, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip), Int32(src).ir_value(loc=loc, ip=ip)],
+            "shfl.sync.idx.b32 $0, $1, $2, 31, -1;",
+            "=f,f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def globaltimer(*, loc=None, ip=None) -> Int64:
     return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc=loc, ip=ip))
 
@@ -295,7 +309,8 @@ class ErgoCollectiveResidualKernel:
     def smem_bytes(self) -> int:
         if self.whole_rows:
             fold = 4 * (ROW_THREADS + _FOLD_WARPS + 16 + 2 * TOPK) + 64 if self.fold else 0
-            return 4 * (self.nph * self.warps + ROW_THREADS) + 64 + fold
+            totals = 4 * self.nph * CTAS + 16
+            return 4 * (self.nph * self.warps + ROW_THREADS) + 64 + fold + totals
 
         def up16(n: int) -> int:
             return (n + 15) // 16 * 16
@@ -439,10 +454,19 @@ class ErgoCollectiveResidualKernel:
             _st_shared_f32(red_addr + Int32(4) * warp, v)
         cute.arch.sync_threads()
         if const_expr(self.whole_rows):
-            # Each group of four warps has the same tree as one CTA of the cluster join.
-            out = Float32(0.0)
-            for p in cutlass.range_constexpr(CTAS):
-                out = _add(out, _tree_sum_smem(red_addr + Int32(4 * WARPS * p), WARPS))
+            # Each group of four warps has the same tree as one CTA of the cluster join. Lane p
+            # of warp 0 builds group p's tree and lane 0 adds the trees in group order.
+            if warp == Int32(0):
+                tree = Float32(0.0)
+                if lane < Int32(CTAS):
+                    tree = _tree_sum_smem(red_addr + Int32(4 * WARPS) * lane, WARPS)
+                total = Float32(0.0)
+                for p in cutlass.range_constexpr(CTAS):
+                    total = _add(total, shfl_idx(tree, p))
+                if lane == Int32(0):
+                    _st_shared_f32(csum_addr, total)
+            cute.arch.sync_threads()
+            out = _ld_shared_f32(csum_addr)
         else:
             total = _tree_sum_smem(red_addr, WARPS)
             if tidx < Int32(CTAS):
@@ -600,6 +624,10 @@ class ErgoCollectiveResidualKernel:
             Float32, cute.make_layout((self.nph * self.warps,)), byte_alignment=16
         )
         flags = smem.allocate_tensor(Int32, cute.make_layout((8 + ROW_THREADS,)), byte_alignment=16)
+        totals = smem.allocate_tensor(
+            Float32, cute.make_layout((self.nph * CTAS,)), byte_alignment=16
+        )
+        totals_s = _smem_addr(totals.iterator)
         fold_s = Int32(0)
         if const_expr(self.fold):
             # The fold's scratch, then the token's routing ids and weights.
@@ -713,7 +741,7 @@ class ErgoCollectiveResidualKernel:
                     sumw,
                     timeout_ns,
                 )
-                scaled = self._scaled_shared(sumw, red_s, Int32(0), Int32(0), Int32(0), tid)
+                scaled = self._scaled_shared(sumw, red_s, totals_s, Int32(0), Int32(0), tid)
                 self.poll(
                     own + broadcast + Int64(bid * Int32(nr)) * row_bytes,
                     row_bytes,
@@ -745,7 +773,7 @@ class ErgoCollectiveResidualKernel:
                 bid,
                 tid,
                 red_s,
-                Int32(0),
+                totals_s,
                 Int32(0),
                 Int32(0),
                 tid,
