@@ -6776,11 +6776,11 @@ def enumerate_kernels():
     if 'ENABLE_SM89_QMMA' in os.environ:
         enumerate_qmma_kernels(specs, sm=89)
         enumerate_qmma_flash_kernels(specs, sm=89, dtype='e4m3_fp32')
-        # Add bf16 output MLA kernels.
+        # Add bf16 output kernels for e4m3 input (paged context over an FP8 KV cache).
         enumerate_qmma_flash_kernels(specs,
                                      sm=89,
                                      dtype='e4m3_fp32',
-                                     head_sizes=[192, 576],
+                                     head_sizes=[128, 192, 576],
                                      output_dtype="bf16")
 
     enumerate_imma_kernels(specs, sm=89)
