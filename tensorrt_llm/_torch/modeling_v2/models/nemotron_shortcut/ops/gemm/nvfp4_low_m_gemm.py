@@ -47,7 +47,7 @@ class Nvfp4LowMGemm(OpWrapper):
     - the tuned kernel is not yet compiled during CUDA graph capture
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="single decode token M=1 with K=512 (no K-split)",

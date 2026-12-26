@@ -24,8 +24,9 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SmallMExpertEngine requires Blackwell SM100/SM103",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SmallMExpertEngine requires Blackwell SM100/SM103/SM107",
 )
 
 CLAMP = 7.0

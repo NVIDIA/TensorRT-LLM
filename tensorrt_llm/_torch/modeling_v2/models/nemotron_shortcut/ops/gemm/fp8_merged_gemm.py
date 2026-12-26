@@ -74,7 +74,7 @@ class Fp8MergedGemm(OpWrapper):
     - the required low-M CuTe DSL kernel is not yet compiled during CUDA graph capture
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch M=1 through low-M warp-MMA merged FP8 kernel",

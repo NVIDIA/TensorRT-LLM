@@ -16,7 +16,7 @@ from ...kernels.comm.dep_lamport import dep_lamport_allgather_nvfp4 as _launch
 
 
 class DepLamportAllgatherNvfp4(OpWrapper):
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="single-token DEP decode NVFP4 AG", spec=dict(rows=1, latent=128, topk=6)),
         Cell(why="batched DEP decode NVFP4 AG", spec=dict(rows=8, latent=256, topk=8)),

@@ -20,7 +20,7 @@ class ClampedRelu2Fp8(OpWrapper):
     before E4M3 rounding (``code = e4m3(y / fp8_scale)``).
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch producing BF16 and FP8 outputs",

@@ -29,7 +29,7 @@ _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 class SmallMNvfp4Moe(OpWrapper):
     """Quantize BF16 tokens to NVFP4 and run persistent swap-AB routed experts up to 256 rows."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="single-token decode",

@@ -15,9 +15,10 @@ in registers and can write quantized outputs explicitly for the downstream proje
 
 from typing import Optional, Sequence
 
+import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int8, Int16, Int32
+from cutlass import Float32, Int8, Int16, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -190,6 +191,42 @@ def store_codes(kind: int, data: cute.Tensor, row, vector, code):
 
 def store_scale(scales: cute.Tensor, row, vector, padded_cols: int, byte):
     scales[sf_offset(row, vector // 4, padded_cols)] = Int8(byte)
+
+
+@dsl_user_op
+def _st_global_u32(addr, val, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def zero_scale_pad(
+    scales: cute.Tensor,
+    rows,
+    padded_cols: cutlass.Constexpr[int],
+    global_tid,
+    total_threads,
+):
+    """Zero NVFP4 128x4-swizzled scale padding rows >= ``rows`` via coalesced 32-bit stores."""
+    rem = Int32(rows) & Int32(127)
+    if rem != Int32(0):
+        base = Int64(scales.iterator.toint()) + Int64(Int32(rows) >> Int32(7)) * Int64(
+            128 * padded_cols
+        )
+        tile_words = Int32(32 * padded_cols)
+        for w in cutlass.range(Int32(global_tid), tile_words, Int32(total_threads), unroll=1):
+            r_in_tile = ((w & Int32(3)) << Int32(5)) | ((w >> Int32(2)) & Int32(31))
+            if r_in_tile >= rem:
+                _st_global_u32(base + Int64(w) * Int64(4), Int32(0))
 
 
 def sf_offset(row, block, padded_cols: int):

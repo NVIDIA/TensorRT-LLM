@@ -43,7 +43,7 @@ class WideResidualReads(OpWrapper):
     (``streams.stride(1) != 0``), the kernel overwrites ``streams`` in place.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="single decode token with broadcast streams, no pending write, single read",

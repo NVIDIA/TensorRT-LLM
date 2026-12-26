@@ -41,7 +41,7 @@ class Nvfp4PreqLowMGemm(OpWrapper):
     - the tuned kernel is not yet compiled during CUDA graph capture
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch M=8 with pre-quantized NVFP4 activations",

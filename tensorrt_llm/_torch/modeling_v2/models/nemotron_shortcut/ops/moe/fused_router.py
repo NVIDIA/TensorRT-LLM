@@ -15,7 +15,7 @@ from .routing_tail import routing_tail
 class FusedRouter(OpWrapper):
     """Compute MoE router logits, top-k expert ids, and ATen-ordered normalized sigmoid weights."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="single-token decode GEMV path", spec=dict(rows=1, hidden=1024, experts=128, topk=6)

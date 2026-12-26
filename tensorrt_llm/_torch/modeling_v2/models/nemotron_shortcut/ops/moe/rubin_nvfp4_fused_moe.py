@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Stateless OpWrapper for Rubin SM107 fused NVFP4 routed experts on BF16 tokens."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import torch
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from ...kernels.moe.fused_experts import fused_experts_supported, fused_grouped_experts
+from .nvfp4_fused_moe import nvfp4_fused_moe
+
+
+class RubinNvfp4FusedMoe(OpWrapper):
+    """Run Rubin SM107 dual-die K=128 tcgen05 NVFP4 routed experts on BF16 tokens."""
+
+    ARCHS = frozenset({Arch.SM_107})
+    CELLS = (
+        Cell(
+            why="decode batch on SM107 with fc1_mma_n=128 and inter != hidden",
+            spec=dict(
+                tokens=520, local_experts=4, hidden=256, inter=512, topk=2, ep_rank=0, num_slots=4
+            ),
+        ),
+        Cell(
+            why="large mixed batch on SM107 with M-major rasterization and padded out_features",
+            spec=dict(
+                tokens=1344,
+                local_experts=4,
+                hidden=256,
+                inter=512,
+                out_features=192,
+                topk=2,
+                ep_rank=1,
+                num_slots=8,
+            ),
+        ),
+    )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        scores: torch.Tensor,
+        up_weight: torch.Tensor,
+        up_scales: torch.Tensor,
+        up_inv_input_scale: torch.Tensor,
+        up_alpha: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_scales: torch.Tensor,
+        down_inv_input_scale: torch.Tensor,
+        down_alpha: torch.Tensor,
+        out_features: int,
+        num_slots: int,
+        ep_rank: int,
+        clamp: float,
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x.new_empty((0, out_features), dtype=torch.float32)
+        up = SimpleNamespace(
+            weight=up_weight,
+            block_scales=up_scales,
+            inverse_input_scale=up_inv_input_scale,
+            alpha=up_alpha,
+            out_features=up_weight.shape[1],
+            uniform_input_scale=True,
+            live_scales=None,
+        )
+        down = SimpleNamespace(
+            weight=down_weight,
+            block_scales=down_scales,
+            inverse_input_scale=(
+                down_inv_input_scale.expand(up_weight.shape[0]).contiguous()
+                if down_inv_input_scale.numel() == 1
+                else down_inv_input_scale
+            ),
+            alpha=down_alpha,
+            out_features=out_features,
+            uniform_input_scale=True,
+            live_scales=None,
+        )
+        assert fused_experts_supported(x, up, down)
+        return fused_grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp, num_slots)
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        scores: torch.Tensor,
+        up_weight: torch.Tensor,
+        up_scales: torch.Tensor,
+        up_inv_input_scale: torch.Tensor,
+        up_alpha: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_scales: torch.Tensor,
+        down_inv_input_scale: torch.Tensor,
+        down_alpha: torch.Tensor,
+        out_features: int,
+        num_slots: int,
+        ep_rank: int,
+        clamp: float,
+    ) -> torch.Tensor:
+        return nvfp4_fused_moe.reference(
+            x,
+            expert_ids,
+            scores,
+            up_weight,
+            up_scales,
+            up_inv_input_scale,
+            up_alpha,
+            down_weight,
+            down_scales,
+            down_inv_input_scale,
+            down_alpha,
+            out_features,
+            num_slots,
+            ep_rank,
+            clamp,
+        )
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        scores: torch.Tensor,
+        up_weight: torch.Tensor,
+        up_scales: torch.Tensor,
+        up_inv_input_scale: torch.Tensor,
+        up_alpha: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_scales: torch.Tensor,
+        down_inv_input_scale: torch.Tensor,
+        down_alpha: torch.Tensor,
+        out_features: int,
+        num_slots: int,
+        ep_rank: int,
+        clamp: float,
+    ) -> None:
+        nvfp4_fused_moe.is_valid(
+            x,
+            expert_ids,
+            scores,
+            up_weight,
+            up_scales,
+            up_inv_input_scale,
+            up_alpha,
+            down_weight,
+            down_scales,
+            down_inv_input_scale,
+            down_alpha,
+            out_features,
+            num_slots,
+            ep_rank,
+            clamp,
+        )
+
+
+rubin_nvfp4_fused_moe = RubinNvfp4FusedMoe()

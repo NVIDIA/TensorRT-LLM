@@ -21,6 +21,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from ..dense.ptx_math import ENABLE_PDL
+from ..rubin_tcgen05 import is_sm107, tuned_fp8_gemm_sm107
 
 #: The most rows of one launch here; larger steps keep one projection per launch.
 MAX_ROWS = 32
@@ -150,20 +151,26 @@ def _cublas_rescale_split(
     )
     rows = packed.shape[0]
     n_tot = weight.shape[0]
-    raw = torch.ops.trtllm.cublas_scaled_mm(
-        packed,
-        weight.t(),
-        scale_a=input_scale.reshape(1),
-        scale_b=ws0.reshape(1),
-        bias=None,
-        out_dtype=out_dtype,
-        output_buffer_kind=0,
-        group=None,
-    )
+    if is_sm107(packed.device):
+        raw = tuned_fp8_gemm_sm107(
+            packed, weight, input_scale.reshape(1), ws0.reshape(1), out_dtype
+        )
+    else:
+        raw = torch.ops.trtllm.cublas_scaled_mm(
+            packed,
+            weight.t(),
+            scale_a=input_scale.reshape(1),
+            scale_b=ws0.reshape(1),
+            bias=None,
+            out_dtype=out_dtype,
+            output_buffer_kind=0,
+            group=None,
+        )
     out0 = torch.empty((rows, split_out), dtype=out_dtype, device=packed.device)
     out1 = torch.empty((rows, n_tot - split_out), dtype=out_dtype, device=packed.device)
     pdl = ENABLE_PDL
-    _seg_rescale_split_kernel[(rows, triton.cdiv(n_tot, 256))](
+    block_n = 1024 if n_tot >= 1024 else 256
+    _seg_rescale_split_kernel[(rows, triton.cdiv(n_tot, block_n))](
         raw,
         out0,
         out1,
@@ -171,9 +178,9 @@ def _cublas_rescale_split(
         rows,
         SPLIT_OUT=split_out,
         N_TOT=n_tot,
-        BLOCK_N=256,
+        BLOCK_N=block_n,
         USE_PDL=pdl,
-        num_warps=4,
+        num_warps=8 if block_n == 1024 else 4,
         launch_pdl=pdl,
     )
     return out0, out1
@@ -728,7 +735,8 @@ def run_merged_fp8(
     ):
         return None
     if x_fp8 is not None:
-        if rows <= CUBLAS_RESCALE_MAX_ROWS:
+        max_r = (4096 if n_tot <= 4096 else 2048) if is_sm107(x.device) else CUBLAS_RESCALE_MAX_ROWS
+        if rows <= max_r:
             return _cublas_rescale_split(
                 x_fp8, weight, input_scale, ws0, scales_rel, split_out, x.dtype
             )
