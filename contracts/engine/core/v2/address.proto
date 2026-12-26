@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Endpoint Addresses]
+//
+// Strongly typed TCP/UDP socket addresses, Unix domain socket pipes, RFC 3986 transport URIs, and
+// fabric-specific endpoint descriptors.
+
+syntax = "proto3";
+
+package trtllm.engine.core.v2;
+
+import "engine/core/v2/extension.proto";
+
+// IPv4, IPv6, or DNS host address paired with an explicit numeric port.
+message SocketAddress {
+  // Layer-4 transport protocol of a `SocketAddress`.
+  enum Protocol {
+    // Unspecified socket protocol.
+    UNSPECIFIED = 0;
+
+    // Transmission Control Protocol (TCP).
+    TCP = 1;
+
+    // User Datagram Protocol (UDP).
+    UDP = 2;
+  }
+
+  // Transport protocol (`SocketAddress.TCP` or `SocketAddress.UDP`).
+  Protocol protocol = 1;
+
+  // IPv4 literal, IPv6 literal, or DNS hostname in standard IETF syntax (never includes a `:port`
+  // suffix).
+  string address = 2;
+
+  // Numeric transport port in `[0, 65535]`.
+  uint32 port_value = 3;
+}
+
+// Unix domain socket (local IPC pipe) address.
+message PipeAddress {
+  // Filesystem socket path, or Linux abstract socket identifier prefixed with `@`.
+  string path = 1;
+
+  // Optional POSIX file permission mode bits (for example `0600`) applied when binding a
+  // filesystem socket; `0` uses the runtime default.
+  uint32 mode = 2;
+}
+
+// Transport endpoint address used by KV cache transceivers, disaggregated rendezvous tickets, and
+// KV event side channels.
+message EndpointAddress {
+  // Concrete endpoint representation; exactly one branch must be populated.
+  oneof address {
+    // Explicit IP/DNS host and numeric port.
+    SocketAddress socket_address = 1;
+
+    // Local Unix domain socket path.
+    PipeAddress pipe = 2;
+
+    // RFC 3986 URI consumed natively by an external transport library (for example ZeroMQ
+    // `tcp://...` or `ipc://...`).
+    string uri = 3;
+
+    // [#extension-category: trtllm.engine.core.address]
+    // Fabric-specific endpoint descriptor (for example RDMA GID/QP, UCX worker address, or NIXL
+    // agent metadata).
+    TypedExtensionConfig custom_address = 4;
+  }
+}

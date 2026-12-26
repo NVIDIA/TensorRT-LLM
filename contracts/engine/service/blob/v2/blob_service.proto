@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Blob Service]
+//
+// Cross-machine large-object streaming, upload, and lifecycle service (`BlobService`).
+//
+// Isolates multi-megabyte tensor, media, and diagnostic transfers onto dedicated gRPC/HTTP2
+// streams so large payloads never head-of-line block latency-sensitive `SessionService.Stream`
+// iteration frames.
+
+syntax = "proto3";
+
+package trtllm.engine.service.blob.v2;
+
+import "engine/type/v2/tensor.proto";
+
+// Request to stream bytes `[byte_offset, byte_offset + byte_length)` from a host-managed blob.
+message FetchBlobRequest {
+  // Owning `SessionAccepted.session_id` (or ephemeral `MemoryReportBlob.blob_session_id` lease)
+  // authorized to read `blob_id`.
+  uint64 session_id = 1;
+
+  // Target `BlobReference.blob_id` minted by this host.
+  uint64 blob_id = 2;
+
+  // Zero-based starting byte offset within the blob (supports incremental reads of streaming
+  // output tensor segments).
+  uint64 byte_offset = 3;
+
+  // Number of bytes to read; `0` reads from `byte_offset` to the current end of the blob.
+  uint64 byte_length = 4;
+}
+
+// Single streamed byte chunk returned by `BlobService.FetchBlob`.
+message BlobChunk {
+  // Raw payload bytes for this chunk.
+  bytes data = 1;
+
+  // Starting byte offset of `data` within the blob (for continuity verification).
+  uint64 byte_offset = 2;
+
+  // `true` on the final chunk of the requested byte range.
+  bool eof = 3;
+
+  // Optional 32-byte SHA-256 digest of the complete requested range, populated on the `eof` chunk.
+  bytes sha256_digest = 4;
+}
+
+// Initial metadata frame sent as the first message of an `UploadBlob` client stream.
+message UploadBlobHeader {
+  // Required non-zero owning `SessionAccepted.session_id` binding blob ownership, access
+  // isolation, and `SessionLimits.session_blob_quota_bytes` accounting (`0` or unknown session IDs
+  // are rejected with gRPC `INVALID_ARGUMENT` / `NOT_FOUND`).
+  uint64 session_id = 1;
+
+  // Exact total byte length to be uploaded across subsequent `chunk` messages (checked up front
+  // against session and host blob quotas).
+  uint64 total_byte_length = 2;
+
+  // Optional 32-byte SHA-256 digest of the complete blob verified by the host upon stream
+  // completion.
+  bytes sha256_digest = 3;
+}
+
+// Client-streaming upload frame: the first frame must populate `header`, and all subsequent frames
+// must populate `chunk`.
+message UploadBlobRequest {
+  // Header-then-chunks upload stream frame.
+  oneof frame {
+    // Upload metadata header (first message only).
+    UploadBlobHeader header = 1;
+
+    // Contiguous payload byte chunk (subsequent messages).
+    bytes chunk = 2;
+  }
+}
+
+// Response returned once `BlobService.UploadBlob` completes and verifies the uploaded object.
+message UploadBlobResponse {
+  // Assigned `BlobReference` ready for inclusion in `MediaItem.blob` or `TensorReference.blob`.
+  trtllm.engine.type.v2.BlobReference blob = 1;
+}
+
+// Idempotent request to release individual blobs, host-produced `CudaIpcSlice` exports, or all
+// output artifacts bound to completed request handles.
+//
+// For output `CudaIpcSlice` tensors, callers must synchronize their consuming CUDA stream before
+// calling `ReleaseBlobs`.
+message ReleaseBlobsRequest {
+  // Owning `session_id` (or ephemeral `blob_session_id`).
+  uint64 session_id = 1;
+
+  // Explicit `BlobReference.blob_id` or `CudaIpcSlice.export_id` values to release.
+  repeated uint64 blob_ids = 2;
+
+  // Completed request `handle` values whose associated output blobs, streaming segments, and
+  // `CudaIpcSlice` exports should all be released at once.
+  repeated uint64 handles = 3;
+}
+
+// Response confirming blob reclamation.
+message ReleaseBlobsResponse {
+  // Number of live blob objects reclaimed by this call (for logging and monitoring).
+  uint32 released_count = 1;
+}
+
+// Cross-machine large-object fetch, upload, and reclamation service.
+service BlobService {
+  // Stream a blob (or byte sub-range `[byte_offset, byte_offset + byte_length)`) from the host.
+  rpc FetchBlob(FetchBlobRequest) returns (stream BlobChunk);
+
+  // Upload an input blob (raw media, preprocessed multimodal tensors, or precomputed embeddings)
+  // in chunks.
+  rpc UploadBlob(stream UploadBlobRequest) returns (UploadBlobResponse);
+
+  // Explicitly release blobs by ID or by owning request handle.
+  rpc ReleaseBlobs(ReleaseBlobsRequest) returns (ReleaseBlobsResponse);
+}

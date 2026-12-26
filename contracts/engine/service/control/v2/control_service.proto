@@ -1,0 +1,377 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Control Service]
+//
+// Session-independent control-plane service (`ControlService`) for capability discovery, health
+// checks, load snapshots, iteration telemetry, prefix KV cache events, disaggregated handoff
+// release, and LoRA preload management.
+
+syntax = "proto3";
+
+package trtllm.engine.service.control.v2;
+
+import "engine/capability/v2/capability.proto";
+import "engine/config/lora/v2/lora.proto";
+import "engine/core/v2/build.proto";
+import "engine/core/v2/extension.proto";
+import "engine/disagg/v2/handoff.proto";
+import "engine/telemetry/v2/iteration_stats.proto";
+import "engine/telemetry/v2/kv_events.proto";
+import "engine/telemetry/v2/load.proto";
+import "engine/type/v2/version.proto";
+import "google/protobuf/timestamp.proto";
+
+// Request querying host runtime metadata and full `EngineCapabilities`.
+message GetInfoRequest {}
+
+// Single named timing measurement recorded during engine initialization.
+message StartupTimingEntry {
+  // Atomic metric name (for example `"model_load_ms"`).
+  string metric_name = 1;
+
+  // Measured duration, in milliseconds.
+  double duration_ms = 2;
+}
+
+// Flat scalar metadata attribute attached to a `StartupStageReport`.
+message StartupAttribute {
+  // Atomic attribute name.
+  string name = 1;
+
+  // Scalar attribute value.
+  oneof value {
+    // Boolean value.
+    bool bool_value = 2;
+
+    // 64-bit signed integer value.
+    int64 int64_value = 3;
+
+    // 64-bit IEEE-754 floating-point value.
+    double float64_value = 4;
+
+    // Atomic UTF-8 string value.
+    string string_value = 5;
+  }
+}
+
+// Startup timings and metadata grouped by initialization subsystem (for example `"py_executor"`,
+// `"model_loader"`, or `"draft_model_loader"`).
+message StartupStageReport {
+  // Atomic initialization stage or subsystem name.
+  string stage_name = 1;
+
+  // Timing measurements recorded within this stage.
+  repeated StartupTimingEntry timings = 2;
+
+  // Additional scalar startup metadata attributes for this stage.
+  repeated StartupAttribute attributes = 3;
+}
+
+// Host process runtime identity, version, and startup telemetry.
+message ServerRuntimeInfo {
+  // Highest wire `ProtocolVersion` (`major.minor`) supported by this host.
+  trtllm.engine.type.v2.ProtocolVersion highest_supported_version = 1;
+
+  // Structured release version and build provenance of the host process.
+  trtllm.engine.core.v2.BuildVersion host_version = 2;
+
+  // UTC wall-clock timestamp when the host process started.
+  google.protobuf.Timestamp started_at = 3;
+
+  // Host monotonic steady-clock reading at response generation time (nanoseconds; same-machine
+  // correlation only).
+  uint64 host_monotonic_ns = 4;
+
+  // Structured engine initialization timings and stage metadata.
+  repeated StartupStageReport startup_stages = 5;
+}
+
+// Response returned by `ControlService.GetInfo`.
+message GetInfoResponse {
+  // Complete current `EngineCapabilities` snapshot.
+  trtllm.engine.capability.v2.EngineCapabilities capabilities = 1;
+
+  // Host process version, clocks, and startup metrics.
+  ServerRuntimeInfo server = 2;
+
+  // [#extension-category: trtllm.engine.diagnostics]
+  // Optional operator-facing diagnostic payloads; clients must not rely on diagnostic payloads for
+  // programmatic behavior.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig diagnostics = 3;
+}
+
+// Outcome of an individual subsystem check in `HealthResponse.checks`.
+message HealthCheckResult {
+  // Built-in host/engine subsystem evaluated during a health check.
+  enum Subsystem {
+    // Unspecified subsystem.
+    UNSPECIFIED = 0;
+
+    // Host/executor main event and scheduling loop.
+    EXECUTOR_LOOP = 1;
+
+    // Engine adapter bridge.
+    ENGINE_ADAPTER = 2;
+
+    // Disaggregated KV cache transceiver.
+    KV_TRANSCEIVER = 3;
+
+    // KV cache manager and memory pools.
+    KV_CACHE = 4;
+  }
+
+  // Checked subsystem identifier (built-in category or atomic custom subsystem name).
+  oneof target {
+    // Built-in subsystem category.
+    Subsystem subsystem = 1;
+
+    // Atomic custom subsystem check name.
+    string custom_name = 2;
+  }
+
+  // `true` when the subsystem check passed.
+  bool healthy = 3;
+
+  // Optional human-readable diagnostic status message.
+  string message = 4;
+
+  // [#extension-category: trtllm.engine.diagnostics]
+  // Optional structured check details.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig details = 5;
+}
+
+// Health check request.
+message HealthRequest {
+  // When `true`, executes an internal 1-token end-to-end execution probe through the engine before
+  // reporting health.
+  bool execute_probe = 1;
+}
+
+// Health check response.
+message HealthResponse {
+  // Aggregate serving health state of the host and engine.
+  enum State {
+    // Unspecified health state.
+    UNSPECIFIED = 0;
+
+    // Engine initialization in progress; not yet serving traffic.
+    STARTING = 1;
+
+    // Healthy and accepting inference traffic normally.
+    SERVING = 2;
+
+    // Serving in a degraded state (non-fatal check warning or draining active traffic).
+    DEGRADED = 3;
+
+    // Temporarily unavailable for new traffic (for example draining, sleeping, or not ready).
+    NOT_SERVING = 4;
+
+    // Terminal unrecoverable engine failure (corresponds to `ERROR_CODE_ENGINE_DEAD` and
+    // `EngineDeadNotice`).
+    DEAD = 5;
+  }
+
+  // Aggregate host/engine serving state.
+  State state = 1;
+
+  // Per-subsystem check outcomes.
+  repeated HealthCheckResult checks = 2;
+
+  // Number of live disaggregated KV handoffs remaining while draining (`0` otherwise).
+  uint32 active_handoffs = 3;
+}
+
+// Request querying instantaneous host and engine load.
+message GetLoadRequest {}
+
+// Response carrying an `EngineLoadSnapshot`.
+message GetLoadResponse {
+  // Point-in-time load and disaggregated handoff state-machine snapshot.
+  trtllm.engine.telemetry.v2.EngineLoadSnapshot load = 1;
+}
+
+// Request querying current runtime KV cache block capacity (separate from static `GetInfo` because
+// KV pools may be resized dynamically at runtime).
+message GetKvCapacityRequest {}
+
+// Current runtime KV cache block and token capacity.
+message GetKvCapacityResponse {
+  // Total primary GPU KV cache blocks currently configured.
+  uint32 max_blocks = 1;
+
+  // Number of tokens per KV cache block.
+  uint32 tokens_per_block = 2;
+
+  // Total primary GPU token capacity (`max_blocks * tokens_per_block`).
+  uint64 max_tokens = 3;
+
+  // Total secondary host DRAM KV cache blocks currently configured.
+  uint32 host_blocks = 4;
+
+  // `true` when the runtime currently publishes streaming KV cache lifecycle events.
+  bool kv_events_enabled = 5;
+}
+
+// Request polling buffered `IterationStats` records.
+message GetIterationStatsRequest {
+  // Return only records with `iter > since_iter`; unset starts from the oldest retained record in
+  // the ring buffer.
+  optional uint64 since_iter = 1;
+
+  // Maximum records to return (`0` returns all available records up to
+  // `MetricsCapabilities.iteration_stats_max_records`).
+  uint32 max_count = 2;
+
+  // When `true`, drains unread records from the native executor statistics queue; when `false`,
+  // reads non-destructively from the retained history ring buffer.
+  bool consume = 3;
+}
+
+// Response carrying polled `IterationStats` records.
+message GetIterationStatsResponse {
+  // Iteration statistics in ascending `iter` order.
+  repeated trtllm.engine.telemetry.v2.IterationStats stats = 1;
+}
+
+// Request opening a server-pushed `KvEventBatch` stream (requires `KvEventsCapabilities.mode`
+// to be `KvEventsCapabilities.PUSH` or `KvEventsCapabilities.BOTH`).
+message SubscribeKvEventsRequest {
+  // Resume cursor: emit events with `event_id > from_event_id`; unset streams live events starting
+  // from subscription time.
+  optional uint64 from_event_id = 1;
+}
+
+// Request polling buffered `KvEventBatch` records (requires `KvEventsCapabilities.mode` to be
+// `KvEventsCapabilities.PULL` or `KvEventsCapabilities.BOTH`).
+message GetKvEventsRequest {
+  // Maximum events to drain (`0` returns all currently buffered events).
+  uint32 max_count = 1;
+}
+
+// Per-item outcome inside `ReleaseHandoffsResponse.results`.
+message ReleaseHandoffResult {
+  // Outcome of releasing a single disaggregated KV handoff reservation.
+  enum Status {
+    // Unspecified status.
+    UNSPECIFIED = 0;
+
+    // Context KV blocks freed and handoff entry removed.
+    RELEASED = 1;
+
+    // Handoff was not present (already consumed, expired, or previously released); treated as
+    // idempotent success.
+    NOT_FOUND = 2;
+
+    // Handoff is actively transferring; KV blocks will be reclaimed automatically as soon as the
+    // active transfer finishes without interrupting it.
+    IN_TRANSFER = 3;
+
+    // Context request with this `disagg_request_id` is still running prefill: a cancellation
+    // tombstone was recorded so the request terminates with `FINISH_REASON_CANCELLED`
+    // (`CANCEL_REASON_HANDOFF_RELEASED`) without publishing a handoff.
+    PENDING_CANCELLED = 4;
+  }
+
+  // Target handoff identifier.
+  trtllm.engine.disagg.v2.HandoffKey key = 1;
+
+  // Release outcome for `key`.
+  Status status = 2;
+}
+
+// Idempotent batch request releasing context-side KV handoffs.
+//
+// Every `key.ctx_instance_id` must match this host's `DisaggCapabilities.instance_id`; mismatches
+// fail the RPC with gRPC `INVALID_ARGUMENT`.
+message ReleaseHandoffsRequest {
+  // Handoff keys to release.
+  repeated trtllm.engine.disagg.v2.HandoffKey keys = 1;
+}
+
+// Response reporting per-key release outcomes.
+message ReleaseHandoffsResponse {
+  // Results aligned with `ReleaseHandoffsRequest.keys`.
+  repeated ReleaseHandoffResult results = 1;
+}
+
+// Request querying serialized KV transceiver peer-discovery state.
+message GetTransceiverStateRequest {}
+
+// Response carrying transceiver peer-discovery state.
+message GetTransceiverStateResponse {
+  // Opaque binary transceiver state consumed directly by external orchestrators.
+  bytes state = 1;
+}
+
+// Request preloading a LoRA adapter into engine memory.
+//
+// On success, all open sessions receive a non-barrier `LoraSetDelta`. Conflicting `adapter_id`
+// registrations with a different `checkpoint_path` fail with gRPC `ALREADY_EXISTS`.
+message LoraLoadRequest {
+  // Adapter descriptor (`adapter_id`, `name`, and `checkpoint_path` are required).
+  trtllm.engine.config.lora.v2.LoraAdapterDescriptor adapter = 1;
+}
+
+// Response confirming LoRA adapter preload.
+message LoraLoadResponse {
+  // Loaded adapter descriptor.
+  trtllm.engine.config.lora.v2.LoraAdapterDescriptor adapter = 1;
+}
+
+// Idempotent request unloading a resident LoRA adapter by `adapter_id`.
+message LoraUnloadRequest {
+  // Target `LoraAdapterDescriptor.adapter_id` to unload.
+  uint64 adapter_id = 1;
+}
+
+// Response confirming LoRA adapter unload.
+message LoraUnloadResponse {}
+
+// Request listing all currently resident LoRA adapters.
+message LoraListRequest {}
+
+// Response listing all currently resident LoRA adapters.
+message LoraListResponse {
+  // Resident LoRA adapters.
+  repeated trtllm.engine.config.lora.v2.LoraAdapterDescriptor adapters = 1;
+}
+
+// Session-independent discovery, health, telemetry, disaggregation, and LoRA management service.
+service ControlService {
+  // Query full `EngineCapabilities`, server build/version info, and startup stage timings.
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+
+  // Check host and engine serving health (optionally running a 1-token execution probe).
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Query instantaneous request load, KV block occupancy, and disaggregated handoff counters.
+  rpc GetLoad(GetLoadRequest) returns (GetLoadResponse);
+
+  // Query current runtime KV cache block and token capacity.
+  rpc GetKvCapacity(GetKvCapacityRequest) returns (GetKvCapacityResponse);
+
+  // Poll retained per-iteration telemetry records.
+  rpc GetIterationStats(GetIterationStatsRequest) returns (GetIterationStatsResponse);
+
+  // Subscribe to a continuous server-pushed stream of prefix KV cache events.
+  rpc SubscribeKvEvents(SubscribeKvEventsRequest) returns (stream trtllm.engine.telemetry.v2.KvEventBatch);
+
+  // Poll buffered prefix KV cache events.
+  rpc GetKvEvents(GetKvEventsRequest) returns (trtllm.engine.telemetry.v2.KvEventBatch);
+
+  // Idempotently release context-side disaggregated KV handoff reservations in a batch.
+  rpc ReleaseHandoffs(ReleaseHandoffsRequest) returns (ReleaseHandoffsResponse);
+
+  // Query opaque KV cache transceiver peer-discovery state.
+  rpc GetTransceiverState(GetTransceiverStateRequest) returns (GetTransceiverStateResponse);
+
+  // Preload a LoRA adapter into engine memory (`LoraCapabilities.explicit_preload`).
+  rpc LoraLoad(LoraLoadRequest) returns (LoraLoadResponse);
+
+  // Unload a resident LoRA adapter from engine memory (`LoraCapabilities.explicit_preload`).
+  rpc LoraUnload(LoraUnloadRequest) returns (LoraUnloadResponse);
+
+  // List all currently resident LoRA adapters.
+  rpc LoraList(LoraListRequest) returns (LoraListResponse);
+}

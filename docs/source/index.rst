@@ -56,9 +56,11 @@ Welcome to TensorRT LLM's Documentation!
 .. toctree::
    :maxdepth: 2
    :caption: API Reference
+   :name: API Reference
 
    llm-api/index.md
    llm-api/reference.rst
+   contracts/engine/index.rst
 
 
 .. toctree::

@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Logits Processors]
+//
+// Per-request logits processor invocation (`NamedLogitsProcessor`) and optional capability
+// descriptor (`ProcessorCapabilities`).
+
+syntax = "proto3";
+
+package trtllm.engine.config.logits_processor.v2;
+
+// [#extension: trtllm.engine.logits_processor]
+// Invocation payload for a runtime-registered named batched logits processor that does not define
+// its own dedicated protobuf schema.
+//
+// Packed into `InferenceRequest.logits_processors` via `TypedExtensionConfig`. Compiled processors
+// with dedicated protobuf schemas pack their own message directly into
+// `TypedExtensionConfig.typed_config`.
+message NamedLogitsProcessor {
+  // Registered processor identifier; must appear in `ProcessorCapabilities.registered_names`.
+  string name = 1;
+
+  // Optional UTF-8 encoded RFC 8259 JSON object bytes (finite numbers only) carrying dynamic
+  // parameters for parameterized runtime-registered processors; empty for parameterless
+  // processors.
+  bytes parameters_json = 2;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` when one or
+// more named batched logits processors are registered on the engine.
+message ProcessorCapabilities {
+  // Names of logits processors registered on the engine for invocation via `NamedLogitsProcessor`.
+  // Compiled processor schemas are advertised in `EngineCapabilities.supported_extensions` under
+  // `trtllm.engine.logits_processor`.
+  repeated string registered_names = 1;
+}

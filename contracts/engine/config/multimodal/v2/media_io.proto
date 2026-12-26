@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Multimodal Media I/O]
+//
+// Typed multimodal media-loading configurations (`ImageIoConfig`, `VideoIoConfig`,
+// `AudioIoConfig`, `DynamicParametersConfig`).
+//
+// Attached to `MediaModeInput.io_options` via `TypedExtensionConfig`
+// (`trtllm.engine.multimodal.media_io`) to configure image, video, and audio decoding.
+
+syntax = "proto3";
+
+package trtllm.engine.config.multimodal.v2;
+
+import "engine/config/multimodal/v2/multimodal.proto";
+
+// [#extension: trtllm.engine.multimodal.media_io]
+// Image decoding options (`MODALITY_IMAGE`).
+message ImageIoConfig {
+  // Color channel conversion mode applied when decoding still images.
+  enum ColorMode {
+    // Unspecified color mode (uses the model processor default).
+    UNSPECIFIED = 0;
+
+    // 3-channel red/green/blue (`RGB`).
+    RGB = 1;
+
+    // 4-channel red/green/blue/alpha (`RGBA`).
+    RGBA = 2;
+
+    // Single-channel luminance (`L` / grayscale).
+    GRAYSCALE = 3;
+  }
+
+  // Target color channel conversion mode.
+  ColorMode color_mode = 1;
+
+  // Optional maximum pixel area ceiling (`width * height`) applied during decode downsampling.
+  optional uint64 max_pixels = 2;
+
+  // Optional minimum pixel area floor (`width * height`) applied during decode upsampling.
+  optional uint64 min_pixels = 3;
+}
+
+// [#extension: trtllm.engine.multimodal.media_io]
+// Video frame extraction and decoding options (`MODALITY_VIDEO`).
+message VideoIoConfig {
+  // Temporal frame extraction strategy when decoding video clips.
+  enum SamplingStrategy {
+    // Unspecified strategy (uses the model/decoder default).
+    UNSPECIFIED = 0;
+
+    // Sample `num_frames` uniformly spaced across the clip duration.
+    UNIFORM = 1;
+
+    // Sample frames at a fixed target `fps` rate.
+    CONSTANT_FPS = 2;
+
+    // Decode explicit frame indices given in `VideoIoConfig.frame_indices`.
+    EXPLICIT_INDICES = 3;
+  }
+
+  // Temporal frame sampling strategy.
+  SamplingStrategy sampling_strategy = 1;
+
+  // Target number of frames to extract when using `VideoIoConfig.UNIFORM`.
+  optional uint32 num_frames = 2;
+
+  // Target frames per second when using `VideoIoConfig.CONSTANT_FPS`.
+  optional double fps = 3;
+
+  // Minimum frames extracted per video clip.
+  optional uint32 min_frames = 4;
+
+  // Maximum frames extracted per video clip.
+  optional uint32 max_frames = 5;
+
+  // Explicit zero-based frame indices when using `VideoIoConfig.EXPLICIT_INDICES`.
+  repeated uint32 frame_indices = 6;
+
+  // Optional clip start timestamp in seconds (inclusive).
+  optional double clip_start_sec = 7;
+
+  // Optional clip end timestamp in seconds (exclusive).
+  optional double clip_end_sec = 8;
+}
+
+// [#extension: trtllm.engine.multimodal.media_io]
+// Audio waveform decoding and resampling options (`MODALITY_AUDIO`).
+message AudioIoConfig {
+  // Target audio sampling rate in Hz (for example `16000`); unset uses the model processor default.
+  optional uint32 target_sample_rate_hz = 1;
+
+  // Downmix multi-channel audio to mono when `true`.
+  optional bool mono = 2;
+
+  // Optional clip start timestamp in seconds (inclusive).
+  optional double clip_start_sec = 3;
+
+  // Optional clip end timestamp in seconds (exclusive).
+  optional double clip_end_sec = 4;
+}
+
+// [#extension: trtllm.engine.multimodal.media_io]
+// Dynamic parameter bundle extension for out-of-tree media loaders scoped to one `Modality`.
+message DynamicParametersConfig {
+  // Target modality (`MODALITY_IMAGE`, `MODALITY_VIDEO`, or `MODALITY_AUDIO`) matching
+  // `ModalityParameterSpec.modality`.
+  Modality modality = 1;
+
+  // UTF-8 encoded RFC 8259 JSON object bytes (finite numbers only) carrying top-level keyword
+  // arguments whose keys are registered in `MediaModeCapabilities.registered_io_parameters` for
+  // `modality`.
+  bytes parameters_json = 2;
+}

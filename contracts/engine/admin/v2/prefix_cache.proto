@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Prefix Cache Truncation]
+//
+// Radix-tree KV prefix truncation directives used by `AdminService.TruncateKvCache`.
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+// Prefix truncation directive pruning radix-tree KV blocks beyond a retained prefix length.
+//
+// Scope: targets plain-text, unsalted, base-model prefix branches (matching `UniqueToken` entries
+// with `extra_id == 0`, no `cache_salt`, and no LoRA adapter binding).
+message KvPrefixTruncation {
+  // Full token sequence identifying the cached prefix branch.
+  repeated sfixed32 prefix_tokens = 1;
+
+  // Number of leading tokens from `prefix_tokens` to retain; cached blocks beyond this offset are
+  // invalidated.
+  uint32 num_tokens_to_keep = 2;
+}

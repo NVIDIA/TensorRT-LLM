@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Profiling]
+//
+// Profiler backend configurations (`TorchProfilerConfig`, `CudaProfilerConfig`) attached to
+// `StartProfileRequest.profilers`.
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+// [#extension: trtllm.engine.admin.profiler]
+// In-process PyTorch profiler (`torch.profiler`) capture backend configuration for
+// `StartProfileRequest.profilers`.
+message TorchProfilerConfig {
+  // Hardware or runtime activity traced by `torch.profiler`.
+  enum Activity {
+    // Unspecified profiling activity.
+    UNSPECIFIED = 0;
+
+    // Host CPU execution scopes and framework operators.
+    CPU = 1;
+
+    // Device GPU kernels and memory copies.
+    GPU = 2;
+  }
+
+  // Filesystem directory path where trace artifacts are written, treated as an atomic path
+  // (subject to host root-containment rules when configured); unset uses the engine's configured
+  // default directory.
+  optional string output_directory = 1;
+
+  // Optional atomic filename prefix prepended to generated trace filenames (must be non-empty,
+  // contain no path separators `/`, `\`, `..`, or NUL bytes, and keep the resulting trace basename
+  // within 240 UTF-8 bytes); unset uses the engine default naming.
+  optional string profile_prefix = 2;
+
+  // Activities to trace; empty uses the engine's default activity set
+  // (`[TorchProfilerConfig.CPU, TorchProfilerConfig.GPU]`).
+  repeated Activity activities = 3;
+
+  // Capture Python call stack traces in the profile; unset uses engine default (`false`).
+  optional bool with_stack = 4;
+
+  // Record operator input tensor shapes; unset uses engine default (`true`).
+  optional bool record_shapes = 5;
+
+  // Track tensor memory allocations and deallocations; unset uses engine default (`false`).
+  optional bool profile_memory = 6;
+}
+
+// [#extension: trtllm.engine.admin.profiler]
+// External CUDA Profiler API capture gate (`cudaProfilerStart` / `cudaProfilerStop`, for example
+// for Nsight Systems / Nsight Compute) for `StartProfileRequest.profilers`.
+message CudaProfilerConfig {}

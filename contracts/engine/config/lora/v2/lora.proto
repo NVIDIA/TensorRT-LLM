@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: LoRA]
+//
+// LoRA adapter descriptors, per-request adapter references, runtime residency deltas, and optional
+// `LoraCapabilities` extension.
+
+syntax = "proto3";
+
+package trtllm.engine.config.lora.v2;
+
+import "engine/core/v2/extension.proto";
+
+// Checkpoint directory layout format of a LoRA adapter.
+enum LoraCheckpointFormat {
+  // Unspecified; defaults to `LORA_CHECKPOINT_FORMAT_HUGGING_FACE`.
+  LORA_CHECKPOINT_FORMAT_UNSPECIFIED = 0;
+
+  // HuggingFace PEFT LoRA checkpoint layout.
+  LORA_CHECKPOINT_FORMAT_HUGGING_FACE = 1;
+
+  // NVIDIA NeMo LoRA checkpoint layout.
+  LORA_CHECKPOINT_FORMAT_NEMO = 2;
+}
+
+// Identity and storage location of a LoRA adapter.
+message LoraAdapterDescriptor {
+  // Unique numeric adapter identifier assigned by the operator or frontend. Registering the same
+  // `adapter_id` with a conflicting `checkpoint_path` fails with `ERROR_CODE_LORA_CONFLICT`.
+  uint64 adapter_id = 1;
+
+  // Human-readable adapter model name exposed in logs and model listings, treated as an atomic
+  // string.
+  string name = 2;
+
+  // Filesystem directory path to the adapter checkpoint, treated as an atomic path. Required for
+  // `ControlService.LoraLoad`; optional when referencing a preloaded adapter.
+  optional string checkpoint_path = 3;
+
+  // Checkpoint directory format.
+  LoraCheckpointFormat format = 4;
+
+  // [#extension-category: trtllm.engine.lora.adapter]
+  // Optional adapter-specific extension metadata.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 5;
+}
+
+// Per-request LoRA adapter selection (`InferenceRequest.lora`).
+//
+// Requires `LoraCapabilities` (`supported = true`) in `EngineCapabilities.custom_capabilities`.
+message LoraReference {
+  // Unique numeric adapter identifier. Reusing an `adapter_id` with a different `checkpoint_path`
+  // fails with `ERROR_CODE_LORA_CONFLICT`.
+  uint64 adapter_id = 1;
+
+  // Human-readable adapter name for logging and metrics, treated as an atomic string.
+  string name = 2;
+
+  // Optional filesystem directory path to load on first use (requires
+  // `LoraCapabilities.on_demand_path_loading`). When unset, `adapter_id` must already be resident
+  // (`ERROR_CODE_LORA_NOT_LOADED` otherwise).
+  optional string checkpoint_path = 3;
+
+  // Adapter checkpoint directory format (`LORA_CHECKPOINT_FORMAT_UNSPECIFIED` defaults to
+  // `LORA_CHECKPOINT_FORMAT_HUGGING_FACE`).
+  LoraCheckpointFormat format = 4;
+}
+
+// Incremental runtime update to the set of resident LoRA adapters on the engine.
+//
+// Emitted asynchronously (piggybacked on `Frame.lora_set_deltas` or sent standalone as
+// `ServerMessage.lora_set_delta`) without acting as a frame-merging barrier.
+message LoraSetDelta {
+  // Adapters newly loaded into engine memory.
+  repeated LoraAdapterDescriptor added = 1;
+
+  // `adapter_id` values of adapters unloaded or evicted from engine memory.
+  repeated uint64 removed_adapter_ids = 2;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by engines
+// that support LoRA adapters.
+message LoraCapabilities {
+  // Whether LoRA adapters are supported.
+  bool supported = 1;
+
+  // Maximum number of LoRA adapters simultaneously resident in engine memory.
+  uint32 max_resident_adapters = 2;
+
+  // Whether `LoraReference.checkpoint_path` may trigger on-demand loading on first request use.
+  bool on_demand_path_loading = 3;
+
+  // Whether explicit `ControlService.LoraLoad` and `ControlService.LoraUnload` RPCs are supported.
+  bool explicit_preload = 4;
+
+  // Supported LoRA checkpoint directory layouts.
+  repeated LoraCheckpointFormat supported_formats = 5;
+
+  // Snapshot of currently resident LoRA adapters at capability publication time (subsequent
+  // runtime additions and evictions arrive via `LoraSetDelta`).
+  repeated LoraAdapterDescriptor loaded_adapters = 6;
+}

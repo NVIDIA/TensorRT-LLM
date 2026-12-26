@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Errors]
+//
+// Canonical error codes, phase-aware retry scopes, structured field-path locators, and error
+// detail envelopes shared by pre-admission rejections and post-admission sequence failures.
+
+syntax = "proto3";
+
+package trtllm.engine.core.v2;
+
+import "google/protobuf/any.proto";
+
+// Canonical error classification for request rejections (`SubmitAck.rejected`) and post-admission
+// sequence failures (`RowExtra.error`).
+//
+// Lifecycle annotations used in value descriptions:
+//
+// * **Pre-admission**: reported in `SubmitAck.rejected` before engine execution starts.
+// * **Post-admission**: reported in `RowExtra.error` on a terminal `FINISH_REASON_ERROR` row.
+// * **HTTP status**: recommended status code surfaced by HTTP serving frontends.
+enum ErrorCode {
+  // Unset; receivers must treat `ERROR_CODE_UNSPECIFIED` as `ERROR_CODE_INTERNAL`.
+  ERROR_CODE_UNSPECIFIED = 0;
+
+  // Protocol-invalid parameter (such as empty `prompt_tokens`, `temperature < 0`, `top_p <= 0` or
+  // `> 1`, `min_p < 0` or `> 1`, `num_return_beams == 0`, duplicate singleton extension `type_url`,
+  // or grammar compilation failure) regardless of engine capabilities. Emitted pre-admission (or
+  // post-admission for asynchronous grammar compilation). Maps to HTTP `400`.
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+
+  // Protocol-valid request using a feature, enum branch, extension `type_url`, or parameter value
+  // outside the domains advertised in `EngineCapabilities` or negotiated `ProtocolVersion`. Emitted
+  // pre-admission with `ErrorDetail.offending_field` populated. Maps to HTTP `400`.
+  ERROR_CODE_UNSUPPORTED = 2;
+
+  // Prompt length exceeds `ModelCapabilities.max_seq_len` (or `ModelCapabilities.max_num_tokens`
+  // scaled by active attention sequence/context parallelism when `ModelCapabilities.chunked_prefill`
+  // is `false`). Emitted pre-admission for text-only and `PreprocessedModeInput` requests, or
+  // post-admission for `MediaModeInput` when placeholder expansion exceeds limits. Maps to HTTP
+  // `400`.
+  ERROR_CODE_CONTEXT_TOO_LONG = 3;
+
+  // `InferenceRequest.handle` duplicates an active or previously used handle in the session, or
+  // repeats within the same `SubmitBatch`. Emitted pre-admission; indicates a client bug. Maps to
+  // HTTP `500`.
+  ERROR_CODE_DUPLICATE_HANDLE = 4;
+
+  // Session in-flight request cap, soft unconsumed-byte watermark, or blob byte quota exceeded.
+  // Emitted pre-admission for admission checks, or post-admission if runtime output tensor
+  // allocation exceeds the blob quota. Maps to HTTP `503`.
+  ERROR_CODE_OVERLOADED = 5;
+
+  // Host is draining and accepts no new requests. Emitted pre-admission. Maps to HTTP `503`.
+  ERROR_CODE_DRAINING = 6;
+
+  // `LoraReference` omits `checkpoint_path` for an `adapter_id` that is not currently preloaded.
+  // Emitted pre-admission. Maps to HTTP `400`.
+  ERROR_CODE_LORA_NOT_LOADED = 7;
+
+  // `LoraReference` specifies an `adapter_id` already registered with a different
+  // `checkpoint_path`. Emitted pre-admission. Maps to HTTP `400`.
+  ERROR_CODE_LORA_CONFLICT = 8;
+
+  // On-demand loading of a LoRA checkpoint path failed during execution. Emitted post-admission.
+  // Maps to HTTP `400`.
+  ERROR_CODE_LORA_LOAD_FAILED = 9;
+
+  // Underlying inference engine terminated fatally. Emitted pre-admission or synthesized
+  // post-admission for all in-flight requests. Maps to HTTP `503`.
+  ERROR_CODE_ENGINE_DEAD = 10;
+
+  // Session exceeded `SessionLimits.hard_unconsumed_bytes` or `SessionLimits.stall_timeout`.
+  // Delivered by the host as an `ErrorDetail` inside the gRPC `RESOURCE_EXHAUSTED` trailing status
+  // details when terminating the `SessionService.Stream` RPC (distinguishing slow-consumer
+  // eviction from transport drops or server restarts). Maps to HTTP `503`.
+  ERROR_CODE_SLOW_CONSUMER = 11;
+
+  // Referenced input blob does not exist, belongs to another session, or expired. Emitted
+  // pre-admission. Maps to HTTP `400`.
+  ERROR_CODE_BLOB_UNAVAILABLE = 12;
+
+  // Unexpected internal host or engine failure. Emitted post-admission. Maps to HTTP `500`.
+  ERROR_CODE_INTERNAL = 13;
+
+  // Requested control or administrative operation conflicts with the current engine state. Maps to
+  // HTTP `409`.
+  ERROR_CODE_FAILED_PRECONDITION = 14;
+
+  // Disaggregated request arrived at an instance with KV cache transfer disabled. Emitted
+  // pre-admission with `RETRY_SCOPE_NONE`. Maps to HTTP `503`.
+  ERROR_CODE_DISAGG_UNAVAILABLE = 100;
+
+  // Requested `ExecutionPhase` is not listed in `DisaggCapabilities.accepted_phases`. Emitted
+  // pre-admission with `RETRY_SCOPE_NONE`. Maps to HTTP `400`.
+  ERROR_CODE_PHASE_NOT_SUPPORTED = 101;
+
+  // `SignedHandoff` or `SignedRendezvousTicket` has missing required fields, mismatched identifiers,
+  // failed `request_digest` verification, or invalid/expired HMAC. Emitted pre-admission with
+  // `RETRY_SCOPE_NONE`. Maps to HTTP `400`.
+  ERROR_CODE_HANDOFF_INVALID = 102;
+
+  // Feature combination unsupported under disaggregation (`num_sequences > 1`, beam width above
+  // `DisaggCapabilities.max_beam_width`, undeclared feature flag in `DisaggFeatureSupport`, handoff
+  // exceeding `max_handoff_bytes`, `MediaModeInput` under `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST`,
+  // or generation-first beams without first-token logprobs). Emitted pre-admission with
+  // `RETRY_SCOPE_NONE`. Maps to HTTP `400`.
+  ERROR_CODE_UNSUPPORTED_IN_DISAGG = 103;
+
+  // `ContextDisaggParams.request_id` already exists on the target context instance. Emitted
+  // pre-admission with `RETRY_SCOPE_NEW_DISAGG_ID`. Maps to HTTP `409`.
+  ERROR_CODE_ALREADY_EXISTS = 104;
+
+  // Transfer backend, `KvLayoutFingerprint`, `digest_version`, or `EffectiveMaxTokens` is
+  // incompatible between context and generation peers. Emitted pre- or post-admission with
+  // `RETRY_SCOPE_NONE`. Maps to HTTP `500`.
+  ERROR_CODE_PEER_INCOMPATIBLE = 105;
+
+  // Context instance no longer holds the referenced handoff at transfer time (expired, explicitly
+  // released, or already consumed). Emitted post-admission with `RETRY_SCOPE_FROM_PREFILL`. Maps to
+  // HTTP `503`.
+  ERROR_CODE_HANDOFF_NOT_FOUND = 106;
+
+  // Context peer rendezvous endpoint could not be reached in time. Emitted post-admission with
+  // `RETRY_SCOPE_FROM_PREFILL`. Maps to HTTP `503`.
+  ERROR_CODE_PEER_UNREACHABLE = 107;
+
+  // KV cache data transfer failed. Emitted post-admission with `RETRY_SCOPE_FROM_PREFILL`. Maps to
+  // HTTP `503`.
+  ERROR_CODE_KV_TRANSFER_FAILED = 108;
+
+  // KV cache data transfer exceeded `DisaggCapabilities.kv_transfer_timeout` or
+  // `DisaggCapabilities.gen_max_wait`. Emitted post-admission with `RETRY_SCOPE_FROM_PREFILL`. Maps
+  // to HTTP `504`.
+  ERROR_CODE_KV_TRANSFER_TIMEOUT = 109;
+}
+
+// Phase-aware retry guidance attached to an `ErrorDetail`.
+//
+// Phase rules:
+//
+// * Any retryable failure of an accepted `EXECUTION_PHASE_GENERATION_ONLY` request uses
+//   `RETRY_SCOPE_FROM_PREFILL` because the single-use KV handoff may already have been claimed;
+//   non-retryable configuration or peer-compatibility errors (such as
+//   `ERROR_CODE_PEER_INCOMPATIBLE`) carry `RETRY_SCOPE_NONE`.
+// * Any retryable failure of an `EXECUTION_PHASE_CONTEXT_ONLY` request uses
+//   `RETRY_SCOPE_NEW_DISAGG_ID`, never `RETRY_SCOPE_SAME_REQUEST`.
+// * If a session disconnects before `SubmitAck` arrives, clients must treat unacknowledged requests
+//   as potentially accepted (`RETRY_SCOPE_FROM_PREFILL` for generation legs;
+//   `RETRY_SCOPE_NEW_DISAGG_ID` for context legs, calling `ControlService.ReleaseHandoffs` on the
+//   old ID only when `ContextDisaggParams.request_id` was client-assigned — server-assigned IDs
+//   rely on `DisaggCapabilities.handoff_ttl` reclamation).
+enum RetryScope {
+  // Do not retry the request automatically.
+  RETRY_SCOPE_NONE = 0;
+
+  // Safe to resend the identical request payload with a newly allocated session `handle`.
+  RETRY_SCOPE_SAME_REQUEST = 1;
+
+  // Safe to retry the disaggregated context leg after minting a fresh
+  // `ContextDisaggParams.request_id`. Call `ControlService.ReleaseHandoffs` on the previous
+  // client-assigned ID only if the previous submission may have been admitted (post-admission
+  // failure or disconnect before `SubmitAck`) — never on pre-admission rejections such as
+  // `ERROR_CODE_ALREADY_EXISTS`, where the colliding ID may belong to another request.
+  RETRY_SCOPE_NEW_DISAGG_ID = 2;
+
+  // Safe to retry the full disaggregated workflow starting from a new context leg.
+  RETRY_SCOPE_FROM_PREFILL = 3;
+}
+
+// Single step in a structured `FieldPath` locating an offending request field or nested element.
+message FieldPathSegment {
+  // Selector kind for one hierarchy level. Each string branch holds a single atomic identifier and
+  // is never split on `.` or `/`.
+  oneof selector {
+    // Protobuf field name or atomic parameter name (for example `"sampling"` or `"top_k"`).
+    string field_name = 1;
+
+    // Zero-based element index within a repeated field.
+    uint64 list_index = 2;
+
+    // Atomic key within a map or JSON object.
+    string map_key = 3;
+
+    // Full `google.protobuf.Any.type_url` identifying an unpacked extension message.
+    string extension_type_url = 4;
+  }
+}
+
+// Structured path from the root `InferenceRequest` message to an invalid or unsupported element.
+//
+// For example, `sampling.logit_bias[3].token_id` is represented as four segments:
+// `[field_name="sampling", field_name="logit_bias", list_index=3, field_name="token_id"]`.
+message FieldPath {
+  // Ordered path segments from outer message to inner element.
+  repeated FieldPathSegment segments = 1;
+}
+
+// Structured error descriptor carried by `RejectedRequest.error` and terminal `RowExtra.error`.
+message ErrorDetail {
+  // Machine-readable error classification.
+  ErrorCode code = 1;
+
+  // Retry guidance computed by the host for this failure and execution phase.
+  RetryScope retry_scope = 2;
+
+  // Structured location of the offending request field; required when `code` is
+  // `ERROR_CODE_UNSUPPORTED`.
+  FieldPath offending_field = 3;
+
+  // Human-readable diagnostic explanation intended solely for logs and operator error surfaces.
+  // Clients must never parse this string programmatically.
+  string message = 4;
+
+  // `true` when this error indicates the engine has entered an unrecoverable
+  // `ERROR_CODE_ENGINE_DEAD` / `HealthResponse.DEAD` state.
+  bool engine_fatal = 5;
+
+  // Optional strongly typed supplemental error details.
+  repeated google.protobuf.Any details = 6;
+}

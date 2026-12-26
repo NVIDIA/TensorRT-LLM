@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: GPU Memory Reports]
+//
+// Structured per-rank GPU memory diagnostic reports (`RankMemoryReport`, `MemoryReportArchive`)
+// returned by `AdminService.GetMemoryReport`.
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+import "engine/admin/v2/memory_status.proto";
+import "engine/core/v2/extension.proto";
+import "google/protobuf/timestamp.proto";
+
+// High-level summary group for device memory accounting.
+enum MemoryGroup {
+  // Unspecified summary group.
+  MEMORY_GROUP_UNSPECIFIED = 0;
+
+  // KV cache pools and auxiliary tables.
+  MEMORY_GROUP_KV_CACHE = 1;
+
+  // Model weights and expert pages.
+  MEMORY_GROUP_WEIGHTS = 2;
+
+  // Runtime workspaces, sampler, speculative, and guided-decoder buffers.
+  MEMORY_GROUP_WORKSPACE = 3;
+
+  // Live caching-allocator bytes without component tags.
+  MEMORY_GROUP_ALLOCATOR_UNATTRIBUTED = 4;
+
+  // Free cached blocks held inside the engine's caching allocator.
+  MEMORY_GROUP_ALLOCATOR_CACHE = 5;
+
+  // Private memory pools owned by captured CUDA graphs.
+  MEMORY_GROUP_CUDA_GRAPHS = 6;
+
+  // Collective and inter-rank communication buffers.
+  MEMORY_GROUP_COMMUNICATION = 7;
+
+  // CUDA context, cuBLAS, NCCL internal, and module code overhead.
+  MEMORY_GROUP_OVERHEAD = 8;
+
+  // Other explicitly tagged allocations.
+  MEMORY_GROUP_OTHER = 9;
+}
+
+// Detailed subsystem category of a `MemoryEntry`.
+enum MemoryCategory {
+  // Unspecified memory category.
+  MEMORY_CATEGORY_UNSPECIFIED = 0;
+
+  // Model parameter and buffer weights.
+  MEMORY_CATEGORY_WEIGHTS = 1;
+
+  // Primary KV cache block pools.
+  MEMORY_CATEGORY_KV_CACHE_POOL = 2;
+
+  // Auxiliary KV cache indexing/metadata buffers.
+  MEMORY_CATEGORY_KV_CACHE_AUX = 3;
+
+  // Token sampler buffers.
+  MEMORY_CATEGORY_SAMPLER = 4;
+
+  // Speculative decoding buffers.
+  MEMORY_CATEGORY_SPECULATIVE = 5;
+
+  // Multi-node NVLink (MNNVL) communication memory.
+  MEMORY_CATEGORY_COMM_MNNVL = 6;
+
+  // Symmetric collective memory.
+  MEMORY_CATEGORY_COMM_SYMM_MEM = 7;
+
+  // DeepEP expert-parallel communication buffers.
+  MEMORY_CATEGORY_COMM_DEEPEP = 8;
+
+  // NVLink SHARP (NVLS) multicast buffers.
+  MEMORY_CATEGORY_COMM_NVLS = 9;
+
+  // NCCL RMA window registrations.
+  MEMORY_CATEGORY_COMM_NCCL_WINDOW = 10;
+
+  // NCCL communicator buffers.
+  MEMORY_CATEGORY_COMM_NCCL = 11;
+
+  // Peer-shared CUDA IPC buffers (for example custom all-reduce workspaces).
+  MEMORY_CATEGORY_COMM_IPC = 12;
+
+  // Ulysses context-parallel communication buffers.
+  MEMORY_CATEGORY_COMM_ULYSSES = 13;
+
+  // Native C++ runtime workspace buffers.
+  MEMORY_CATEGORY_NATIVE_WORKSPACE = 14;
+
+  // Expert-parallel load balancer (EPLB) slots.
+  MEMORY_CATEGORY_EPLB = 15;
+
+  // Dynamic weight data-parallel page pools.
+  MEMORY_CATEGORY_DWDP_PAGES = 16;
+
+  // Native C++ tensor buffers.
+  MEMORY_CATEGORY_CPP_BUFFERS = 17;
+
+  // Model construction workspaces and caches.
+  MEMORY_CATEGORY_MODEL_RUNTIME = 18;
+
+  // Executor runtime, warmup, and capture resources.
+  MEMORY_CATEGORY_EXECUTOR_RUNTIME = 19;
+
+  // Guided decoding masks and state.
+  MEMORY_CATEGORY_GUIDED_DECODER = 20;
+
+  // Captured CUDA graph private pool blocks.
+  MEMORY_CATEGORY_CUDA_GRAPHS = 21;
+
+  // Unrecognized allocator tag preserved via `MemoryEntry.owner`.
+  MEMORY_CATEGORY_TAGGED_OTHER = 22;
+
+  // Live caching-allocator memory not covered by any explicit tag.
+  MEMORY_CATEGORY_UNATTRIBUTED_LIVE = 23;
+
+  // Process device memory outside the engine's primary caching allocator.
+  MEMORY_CATEGORY_EXTERNAL_RESIDUAL = 24;
+}
+
+// Provenance of a `MemoryEntry` byte measurement.
+enum MemoryMeasurementSource {
+  // Unspecified measurement source.
+  MEMORY_MEASUREMENT_SOURCE_UNSPECIFIED = 0;
+
+  // Claimed module parameters/buffers or allocator metadata tag.
+  MEMORY_MEASUREMENT_SOURCE_TAG = 1;
+
+  // Self-reported directly by a runtime component provider.
+  MEMORY_MEASUREMENT_SOURCE_COMPONENT = 2;
+
+  // Derived algebraically from other readings.
+  MEMORY_MEASUREMENT_SOURCE_DERIVED = 3;
+
+  // Top-level unattributed remainder.
+  MEMORY_MEASUREMENT_SOURCE_RESIDUAL = 4;
+}
+
+// Allocator pool family holding a `MemoryEntry`.
+enum MemoryPlacement {
+  // Unspecified placement.
+  MEMORY_PLACEMENT_UNSPECIFIED = 0;
+
+  // Default PyTorch CUDA caching allocator pool.
+  MEMORY_PLACEMENT_TORCH_DEFAULT = 1;
+
+  // Private PyTorch CUDA graph memory pool.
+  MEMORY_PLACEMENT_TORCH_GRAPH_POOL = 2;
+
+  // Direct CUDA driver/runtime allocation outside PyTorch.
+  MEMORY_PLACEMENT_NON_TORCH = 3;
+}
+
+// Physical vs. logical measurement basis of a `MemoryEntry`.
+enum MemoryBasis {
+  // Unspecified measurement basis.
+  MEMORY_BASIS_UNSPECIFIED = 0;
+
+  // Device memory currently backed by physical GPU pages.
+  MEMORY_BASIS_PHYSICAL_BACKING = 1;
+
+  // Byte size requested by the component (actual reservation may be rounded up).
+  MEMORY_BASIS_REQUESTED = 2;
+
+  // Virtual-address or logical view (may exceed physical backing when pages are released).
+  MEMORY_BASIS_LOGICAL = 3;
+}
+
+// Device-level GPU memory readings from CUDA/NVML for one worker rank.
+message DeviceMemoryReading {
+  // Total physical GPU memory capacity, in bytes.
+  uint64 total_bytes = 1;
+
+  // Currently free device-wide GPU memory, in bytes.
+  uint64 free_bytes = 2;
+
+  // Per-process NVML GPU memory reading or diagnostic explanation when unavailable (for example
+  // inside restricted container PID namespaces).
+  oneof process_usage {
+    // GPU memory attributed to this OS process by NVML, in bytes.
+    uint64 process_used_bytes = 3;
+
+    // Diagnostic explanation when per-process NVML attribution is unavailable.
+    string process_missing_reason = 4;
+  }
+}
+
+// Two-word PyTorch CUDA caching allocator `MemPool` identifier.
+message TorchPoolId {
+  // High 64-bit word of the `MemPool` identifier.
+  uint64 hi = 1;
+
+  // Low 64-bit word of the `MemPool` identifier.
+  uint64 lo = 2;
+}
+
+// Utilization snapshot of one PyTorch CUDA caching allocator `MemPool`.
+message TorchPoolUsage {
+  // PyTorch CUDA `MemPool` identifier; unset when unavailable.
+  TorchPoolId pool_id = 1;
+
+  // Allocator pool category name.
+  string kind = 2;
+
+  // Human-readable pool label.
+  string label = 3;
+
+  // Bytes reserved from the CUDA driver by this pool.
+  uint64 reserved_bytes = 4;
+
+  // Live tensor bytes currently allocated within this pool.
+  uint64 allocated_bytes = 5;
+
+  // `true` if physical backing pages of this pool are currently released by sleep mode.
+  bool released_by_sleep = 6;
+
+  // Associated sleep subsystem tag if this pool belongs to a sleepable scope.
+  optional ExecutorMemoryTag sleep_tag = 7;
+}
+
+// [#extension: trtllm.engine.admin.memory_allocator]
+// Aggregate PyTorch CUDA caching allocator readings and pool breakdown for
+// `RankMemoryReport.allocator`.
+message TorchMemoryReading {
+  // Total bytes reserved from CUDA across PyTorch pools.
+  uint64 reserved_bytes = 1;
+
+  // Total live tensor bytes allocated across PyTorch pools.
+  uint64 live_bytes = 2;
+
+  // Per-pool breakdown when pool introspection is available.
+  repeated TorchPoolUsage pools = 3;
+}
+
+// Named byte-accounting item (for group member breakdowns or allocation call sites).
+message MemoryNamedBytes {
+  // Atomic member or call-site identifier.
+  string name = 1;
+
+  // Accounted size, in bytes.
+  int64 size_bytes = 2;
+}
+
+// Summary byte total and member breakdown for one `MemoryGroup`.
+message MemoryGroupBreakdown {
+  // High-level accounting group.
+  MemoryGroup group = 1;
+
+  // Total bytes attributed to `group`.
+  int64 total_bytes = 2;
+
+  // Optional startup baseline bytes for `group` when captured.
+  optional int64 baseline_bytes = 3;
+
+  // Per-member byte attributions within `group`.
+  repeated MemoryNamedBytes members = 4;
+}
+
+// Individual attributed memory line item in `RankMemoryReport.entries`.
+message MemoryEntry {
+  // Subsystem category.
+  MemoryCategory category = 1;
+
+  // Measured byte size; unset when the component's size could not be measured (distinct from `0`).
+  optional int64 size_bytes = 2;
+
+  // How `size_bytes` was obtained.
+  MemoryMeasurementSource source = 3;
+
+  // Allocator pool placement.
+  MemoryPlacement placement = 4;
+
+  // Physical vs. logical measurement basis.
+  MemoryBasis basis = 5;
+
+  // Owning module, pool, or custom tag identifier when applicable.
+  optional string owner = 6;
+
+  // Optional human-readable diagnostic note.
+  optional string note = 7;
+
+  // `true` if `size_bytes` contributes to `RankMemoryReport.accounted_bytes` (`false` for virtual
+  // reservations or imported peer mappings).
+  bool counts_toward_total = 8;
+
+  // `true` if physical backing memory is currently released by sleep mode.
+  bool released_by_sleep = 9;
+}
+
+// Result of one automated memory consistency or health check on a worker rank.
+message MemoryCheckResult {
+  // Check identifier.
+  string name = 1;
+
+  // `true` when the check passed without anomaly.
+  bool passed = 2;
+
+  // Human-readable diagnostic summary.
+  string message = 3;
+}
+
+// Hardware and driver introspection capabilities of the rank's memory monitor.
+message MemoryMonitorCapability {
+  // Whether per-process device memory accounting is available (for example via NVML).
+  bool process_memory = 1;
+
+  // Whether per-pool caching-allocator snapshots are available.
+  bool allocator_pool_snapshot = 2;
+
+  // Whether virtual-memory sleep pool tracking is active.
+  bool virtual_memory_pools = 3;
+}
+
+// Recorded memory observation at one executor startup stage.
+message MemoryStartupStep {
+  // Startup stage tag.
+  ExecutorMemoryTag stage_tag = 1;
+
+  // Human-readable stage label when outside `ExecutorMemoryTag`.
+  string stage_label = 2;
+
+  // Monotonic timestamp in nanoseconds when the stage completed.
+  uint64 timestamp_monotonic_ns = 3;
+
+  // Device free bytes at stage completion.
+  uint64 device_free_bytes = 4;
+
+  // Process used bytes at stage completion, if available.
+  optional uint64 process_used_bytes = 5;
+
+  // Live bytes in the engine's primary caching allocator at stage completion.
+  uint64 allocator_live_bytes = 6;
+
+  // Reserved bytes in the engine's primary caching allocator at stage completion.
+  uint64 allocator_reserved_bytes = 7;
+}
+
+// Planned memory budget computed during executor initialization.
+message MemoryStartupPlan {
+  // Target GPU memory fraction configured for the engine.
+  double free_gpu_memory_fraction = 1;
+
+  // Planned KV cache byte budget.
+  uint64 planned_kv_cache_bytes = 2;
+
+  // Planned model weights byte budget.
+  uint64 planned_weights_bytes = 3;
+
+  // Planned activation/workspace byte budget.
+  uint64 planned_activation_bytes = 4;
+}
+
+// Aggregate memory accounting totals and bound flags (`RankMemoryReport.accounting`).
+message MemoryAccountingSummary {
+  // Total bytes accounted across tracked providers.
+  int64 accounted_bytes = 1;
+
+  // `true` if `accounted_bytes` includes upper-bound estimates.
+  bool accounted_bytes_is_upper_bound = 2;
+
+  // `true` if computed unattributed residual memory is negative (overlapping upper bounds).
+  bool residual_is_negative = 3;
+
+  // `true` if unattributed residual memory is an upper bound.
+  bool residual_is_upper_bound = 4;
+}
+
+// Startup budget plan, chronological stage observations, and failure state
+// (`RankMemoryReport.startup`).
+message MemoryStartupTrace {
+  // Whether startup stage tagging was active during initialization.
+  bool tagging_supported = 1;
+
+  // Planned startup memory budget (omitted while memory is parked in sleep mode).
+  MemoryStartupPlan plan = 2;
+
+  // Chronological startup stage readings.
+  repeated MemoryStartupStep steps = 3;
+
+  // Failed startup stage reading, when initialization aborted with OOM.
+  MemoryStartupStep failed_stage = 4;
+}
+
+// Complete structured GPU memory diagnostic report for a single worker rank.
+message RankMemoryReport {
+  // --- Capture identity ---
+
+  // Worker rank index (`0`-based).
+  uint32 rank = 1;
+
+  // OS process identifier of the worker.
+  uint32 pid = 2;
+
+  // CUDA device ordinal bound to this worker.
+  int32 device_ordinal = 3;
+
+  // Host monotonic steady-clock capture timestamp (nanoseconds).
+  uint64 capture_monotonic_ns = 4;
+
+  // Optional UTC wall-clock capture timestamp.
+  google.protobuf.Timestamp captured_at = 5;
+
+  // Capture trigger label (for example `"on_demand"`, `"oom"`, or `"startup"`).
+  string trigger_tag = 6;
+
+  // `true` if capture succeeded; `false` if the rank was unreachable or failed to report.
+  bool available = 7;
+
+  // --- Device & allocator readings ---
+
+  // Device-level memory readings.
+  DeviceMemoryReading device = 8;
+
+  // [#extension-category: trtllm.engine.admin.memory_allocator]
+  // Optional runtime caching-allocator readings and pool breakdown (such as `TorchMemoryReading`).
+  trtllm.engine.core.v2.TypedExtensionConfig allocator = 9;
+
+  // Aggregate accounted byte totals and bound flags.
+  MemoryAccountingSummary accounting = 10;
+
+  // Per-group byte totals, optional startup baselines, and member breakdowns.
+  repeated MemoryGroupBreakdown groups = 11;
+
+  // Detailed attributed memory entries.
+  repeated MemoryEntry entries = 12;
+
+  // Categories whose sizes could not be measured on this rank.
+  repeated MemoryCategory unmeasured_categories = 13;
+
+  // Unattributed allocation call sites and byte counts, when stack tracing is active.
+  repeated MemoryNamedBytes unattributed_sites = 14;
+
+  // --- Startup trace & diagnostics ---
+
+  // Startup budget plan, stage trace, and failure state.
+  MemoryStartupTrace startup = 15;
+
+  // Automated consistency check results.
+  repeated MemoryCheckResult checks = 16;
+
+  // Monitor introspection capability flags.
+  MemoryMonitorCapability capability = 17;
+
+  // Concise one-line diagnostic summary for operators.
+  string headline = 18;
+
+  // Actionable remediation hint when an anomaly or OOM is detected.
+  string suggestion = 19;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.diagnostics]
+  // Provider-specific diagnostic extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 20;
+}
+
+// Multi-rank collection of `RankMemoryReport` records (serialized into out-of-band storage when the
+// combined report exceeds single-RPC inline limits).
+message MemoryReportArchive {
+  // Per-rank reports ordered by ascending `rank` (`rank 0` first).
+  repeated RankMemoryReport reports = 1;
+}

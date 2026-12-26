@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Speculative Decoding]
+//
+// Speculative decoding capability summary advertised via `EngineCapabilities.custom_capabilities`.
+
+syntax = "proto3";
+
+package trtllm.engine.config.decoding.v2;
+
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` when
+// speculative decoding is active on the engine.
+message SpeculativeCapabilities {
+  // Speculative decoding architecture category.
+  //
+  // Note: This enum is informational; exact sampling parameter restrictions imposed by speculative
+  // decoding are expressed directly in `SamplingCapabilities`.
+  enum Mode {
+    // Speculative decoding disabled.
+    NONE = 0;
+
+    // Single-model speculative decoding (for example MTP, EAGLE, or NGram integrated into the main
+    // model execution step).
+    ONE_MODEL = 1;
+
+    // Separate draft-model and target-model speculative decoding.
+    TWO_MODEL = 2;
+  }
+
+  // Active speculative decoding mode.
+  Mode mode = 1;
+
+  // Maximum draft tokens proposed per verification step (`0` when `mode` is
+  // `SpeculativeCapabilities.NONE`).
+  uint32 max_draft_len = 2;
+}

@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: XGrammar]
+//
+// XGrammar-specific guided decoding constraints (`XGrammarConstraint`).
+//
+// Packed into `InferenceRequest.guided` via `TypedExtensionConfig`
+// (`trtllm.engine.guided_decoding.constraint`) when targeting engines that advertise this
+// message's `type_url` in `GuidedDecodingCapabilities.supported_constraint_type_urls`.
+
+syntax = "proto3";
+
+package trtllm.engine.extensions.guided_decoding.xgrammar.v2;
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// XGrammar-specific guided decoding constraint packed into `InferenceRequest.guided`.
+message XGrammarConstraint {
+  // Active XGrammar-specific constraint variant.
+  oneof constraint {
+    // RFC 8259 UTF-8 JSON object bytes describing an XGrammar structural tag specification
+    // (`{"type": "structural_tag", "format": ...}` or legacy `{"triggers": ..., "tags": ...}`).
+    // Passed opaquely to XGrammar so new format combinators and model-specific JSON Schema styles
+    // work without wire schema updates.
+    bytes structural_tag = 1;
+  }
+}

@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Sampling]
+//
+// Per-request token sampling and logit-penalty parameters (`SamplingConfig`) alongside their
+// baseline capability declaration (`SamplingCapabilities`).
+
+syntax = "proto3";
+
+package trtllm.engine.config.decoding.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/domain.proto";
+
+// Sparse additive logit bias applied to a single vocabulary token prior to sampling.
+message LogitBiasEntry {
+  // Target vocabulary token identifier. Token IDs must not repeat within `SamplingConfig.logit_bias`.
+  sfixed32 token_id = 1;
+
+  // Additive logit adjustment in `[-100.0, 100.0]`.
+  float bias = 2;
+}
+
+// Per-request token sampling and penalty parameters (`InferenceRequest.sampling`).
+//
+// Defaulting semantics: leaving an `optional` scalar unset instructs the engine to apply the
+// `default_value` advertised in the matching `SamplingCapabilities` domain. Every populated field
+// is validated against its capability domain prior to admission.
+message SamplingConfig {
+  // --- Core sampling ---
+
+  // Number of independent sequences generated in random sampling mode (`0` or `1` generates a
+  // single sequence; values `> 1` enable multi-sequence / best-of sampling). Bounded by
+  // `SamplingCapabilities.max_num_sequences`. Must not exceed `1` when `BeamSearchConfig` is
+  // attached or under disaggregated serving.
+  uint32 num_sequences = 1;
+
+  // Softmax temperature (`>= 0.0`; `0.0` selects greedy argmax decoding). Validated against
+  // `SamplingCapabilities.temperature`.
+  optional float temperature = 2;
+
+  // Top-k candidate filter (`0` disables top-k filtering). Validated against
+  // `SamplingCapabilities.top_k`.
+  optional uint32 top_k = 3;
+
+  // Nucleus sampling cumulative probability threshold in `(0.0, 1.0]`. Validated against
+  // `SamplingCapabilities.top_p`.
+  optional float top_p = 4;
+
+  // Minimum token probability relative to the highest-probability candidate, in `[0.0, 1.0]`.
+  // Validated against `SamplingCapabilities.min_p`.
+  optional float min_p = 5;
+
+  // Pseudo-random generator seed; reproducibility scope is declared by
+  // `SamplingCapabilities.seed_scope` and value bounds by `SamplingCapabilities.seed`.
+  optional uint64 seed = 6;
+
+  // --- Repetition & logit penalties ---
+
+  // Multiplicative repetition penalty (`1.0` applies no penalty). Validated against
+  // `SamplingCapabilities.repetition_penalty`.
+  optional float repetition_penalty = 7;
+
+  // Additive presence penalty (`0.0` applies no penalty). Validated against
+  // `SamplingCapabilities.presence_penalty`.
+  optional float presence_penalty = 8;
+
+  // Additive frequency penalty (`0.0` applies no penalty). Validated against
+  // `SamplingCapabilities.frequency_penalty`.
+  optional float frequency_penalty = 9;
+
+  // Number of leading prompt tokens excluded from penalty token counts. Validated against
+  // `SamplingCapabilities.prompt_ignore_length`.
+  optional uint32 prompt_ignore_length = 10;
+
+  // N-gram window size prohibited from repeating (`0` disables n-gram blocking). Validated against
+  // `SamplingCapabilities.no_repeat_ngram_size`.
+  optional uint32 no_repeat_ngram_size = 11;
+
+  // Sparse per-token logit adjustments, bounded in length by
+  // `SamplingCapabilities.logit_bias.max_entries`.
+  repeated LogitBiasEntry logit_bias = 12;
+
+  // --- Adaptive & optional controls ---
+
+  // Multiplicative per-step decay factor applied to `top_p`. Validated against
+  // `SamplingCapabilities.top_p_decay`.
+  optional float top_p_decay = 13;
+
+  // Floor below which `top_p` will not decay. Validated against `SamplingCapabilities.top_p_min`.
+  optional float top_p_min = 14;
+
+  // Token ID whose sampling resets `top_p` back to its initial value. Validated against
+  // `SamplingCapabilities.top_p_reset_token_id`.
+  optional sfixed32 top_p_reset_token_id = 15;
+
+  // Output watermarking toggle: unset uses engine default, `true` requests watermarking, and
+  // `false` opts out. Gated by `SamplingCapabilities.watermarking`.
+  optional bool watermarking = 16;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.sampling]
+  // Optional sampling mode or transform extensions (such as `BeamSearchConfig` or
+  // `DecoderOutputPrefix`; at most one entry per `typed_config.type_url`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 17;
+}
+
+// [#extension: trtllm.engine.sampling]
+// Optional `SamplingConfig.extensions` payload specifying decoder output tokens already present in
+// the decoder input prefix (for example when resuming a cancelled or thinking-budgeted request).
+message DecoderOutputPrefix {
+  // Decoder output token IDs already included in the decoder input prefix.
+  repeated sfixed32 tokens = 1;
+}
+
+// Support and size bounds for `SamplingConfig.logit_bias`.
+message LogitBiasCapability {
+  // Whether sparse `logit_bias` entries are accepted.
+  bool supported = 1;
+
+  // Maximum number of `LogitBiasEntry` items per request (`0` means bounded only by
+  // `SessionLimits.max_request_bytes`).
+  uint32 max_entries = 2;
+}
+
+// Accepted parameter domains for `SamplingConfig` fields (`EngineCapabilities.sampling`).
+message SamplingCapabilities {
+  // Reproducibility guarantee of `SamplingConfig.seed`.
+  enum SeedScope {
+    // Seeded reproducibility is unsupported or not guaranteed.
+    NONE = 0;
+
+    // Outputs are reproducible only under identical batch composition.
+    BATCH_DEPENDENT = 1;
+
+    // Outputs are reproducible per request regardless of co-scheduled batch peers.
+    PER_REQUEST = 2;
+  }
+  // --- Core sampling ---
+
+  // Upper bound on `SamplingConfig.num_sequences` (`1` indicates `n > 1` / `best_of > 1` is
+  // unsupported).
+  uint32 max_num_sequences = 1;
+
+  // Accepted domain of `SamplingConfig.temperature`.
+  trtllm.engine.type.v2.FloatDomain temperature = 2;
+
+  // Accepted domain of `SamplingConfig.top_k`.
+  trtllm.engine.type.v2.Uint32Domain top_k = 3;
+
+  // Accepted domain of `SamplingConfig.top_p`.
+  trtllm.engine.type.v2.FloatDomain top_p = 4;
+
+  // Accepted domain of `SamplingConfig.min_p`.
+  trtllm.engine.type.v2.FloatDomain min_p = 5;
+
+  // Accepted domain of `SamplingConfig.seed`.
+  trtllm.engine.type.v2.Uint64Domain seed = 6;
+
+  // Determinism scope when `SamplingConfig.seed` is populated.
+  SeedScope seed_scope = 7;
+
+  // --- Repetition & logit penalties ---
+
+  // Accepted domain of `SamplingConfig.repetition_penalty`.
+  trtllm.engine.type.v2.FloatDomain repetition_penalty = 8;
+
+  // Accepted domain of `SamplingConfig.presence_penalty`.
+  trtllm.engine.type.v2.FloatDomain presence_penalty = 9;
+
+  // Accepted domain of `SamplingConfig.frequency_penalty`.
+  trtllm.engine.type.v2.FloatDomain frequency_penalty = 10;
+
+  // Accepted domain of `SamplingConfig.prompt_ignore_length`.
+  trtllm.engine.type.v2.Uint32Domain prompt_ignore_length = 11;
+
+  // Accepted domain of `SamplingConfig.no_repeat_ngram_size`.
+  trtllm.engine.type.v2.Uint32Domain no_repeat_ngram_size = 12;
+
+  // Sparse logit bias support and entry limits.
+  LogitBiasCapability logit_bias = 13;
+
+  // --- Adaptive & optional controls ---
+
+  // Accepted domain of `SamplingConfig.top_p_decay`.
+  trtllm.engine.type.v2.FloatDomain top_p_decay = 14;
+
+  // Accepted domain of `SamplingConfig.top_p_min`.
+  trtllm.engine.type.v2.FloatDomain top_p_min = 15;
+
+  // Accepted domain of `SamplingConfig.top_p_reset_token_id`.
+  trtllm.engine.type.v2.Int32Domain top_p_reset_token_id = 16;
+
+  // Whether per-request `SamplingConfig.watermarking` overrides are supported.
+  bool watermarking = 17;
+}

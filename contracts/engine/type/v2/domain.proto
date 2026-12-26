@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Parameter Domains]
+//
+// Typed parameter-domain constraints used across capability declarations and request validation.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+import "google/protobuf/empty.proto";
+
+// Marker indicating that any finite value permitted by a field's protocol definition is accepted.
+message DomainAny {}
+
+// Continuous interval over 32-bit IEEE-754 floating-point values.
+//
+// Omitting `min` leaves the lower bound unconstrained beyond the parameter's protocol definition;
+// omitting `max` leaves the upper bound unconstrained.
+message FloatInterval {
+  // Lower bound of the interval; unset imposes no additional lower bound.
+  optional float min = 1;
+
+  // Upper bound of the interval; unset imposes no additional upper bound.
+  optional float max = 2;
+
+  // When `true`, the lower bound is open (`value > min`); when `false`, closed (`value >= min`).
+  bool min_exclusive = 3;
+
+  // When `true`, the upper bound is open (`value < max`); when `false`, closed (`value <= max`).
+  bool max_exclusive = 4;
+}
+
+// Explicit discrete set of 32-bit floating-point values.
+message FloatValueSet {
+  // Permitted finite `float` values.
+  repeated float values = 1;
+}
+
+// Accepted value domain for an optional `float` request parameter.
+//
+// Presence and validation semantics:
+//
+// * Enclosing capability field unset: the peer does not recognize this parameter.
+// * `domain` unset or set to `unsupported`: the parameter is explicitly unsupported. Setting it on
+//   a request fails admission with `ERROR_CODE_UNSUPPORTED`.
+message FloatDomain {
+  // Constraint governing which values the engine accepts when the parameter is populated.
+  oneof domain {
+    // The parameter cannot be set on requests.
+    google.protobuf.Empty unsupported = 1;
+
+    // Any finite value valid for the field's protocol definition is accepted.
+    DomainAny any = 2;
+
+    // Values within the continuous interval `range` are accepted.
+    FloatInterval range = 3;
+
+    // Only values listed in `allowed_values` are accepted.
+    FloatValueSet allowed_values = 4;
+
+    // Only identity/no-op values equivalent to leaving the parameter unset (for example `1.0` for
+    // multiplicative penalties or `0.0` for additive penalties) are accepted.
+    FloatValueSet no_effect_values = 5;
+  }
+
+  // Effective value applied by the engine when a request leaves the parameter unset.
+  optional float default_value = 6;
+}
+
+// Closed interval `[min, max]` over unsigned 32-bit integers.
+message Uint32Interval {
+  // Inclusive lower bound; unset defaults to `0` (or the field's protocol minimum).
+  optional uint32 min = 1;
+
+  // Inclusive upper bound; unset imposes no additional upper bound.
+  optional uint32 max = 2;
+}
+
+// Explicit discrete set of unsigned 32-bit integers.
+message Uint32ValueSet {
+  // Permitted `uint32` values.
+  repeated uint32 values = 1;
+}
+
+// Accepted value domain for an optional `uint32` request parameter.
+message Uint32Domain {
+  // Constraint governing which values the engine accepts when the parameter is populated.
+  oneof domain {
+    // The parameter cannot be set on requests.
+    google.protobuf.Empty unsupported = 1;
+
+    // Any `uint32` value valid for the field's protocol definition is accepted.
+    DomainAny any = 2;
+
+    // Values within the closed interval `range` are accepted.
+    Uint32Interval range = 3;
+
+    // Only values listed in `allowed_values` are accepted.
+    Uint32ValueSet allowed_values = 4;
+
+    // Only identity/no-op values equivalent to leaving the parameter unset are accepted.
+    Uint32ValueSet no_effect_values = 5;
+  }
+
+  // Effective value applied by the engine when a request leaves the parameter unset.
+  optional uint32 default_value = 6;
+}
+
+// Closed interval `[min, max]` over signed 32-bit integers.
+message Int32Interval {
+  // Inclusive lower bound; unset imposes no additional lower bound.
+  optional int32 min = 1;
+
+  // Inclusive upper bound; unset imposes no additional upper bound.
+  optional int32 max = 2;
+}
+
+// Explicit discrete set of signed 32-bit integers.
+message Int32ValueSet {
+  // Permitted `int32` values.
+  repeated int32 values = 1;
+}
+
+// Accepted value domain for an optional `int32` or `sfixed32` request parameter.
+message Int32Domain {
+  // Constraint governing which values the engine accepts when the parameter is populated.
+  oneof domain {
+    // The parameter cannot be set on requests.
+    google.protobuf.Empty unsupported = 1;
+
+    // Any `int32` value valid for the field's protocol definition is accepted.
+    DomainAny any = 2;
+
+    // Values within the closed interval `range` are accepted.
+    Int32Interval range = 3;
+
+    // Only values listed in `allowed_values` are accepted.
+    Int32ValueSet allowed_values = 4;
+
+    // Only identity/no-op values equivalent to leaving the parameter unset are accepted.
+    Int32ValueSet no_effect_values = 5;
+  }
+
+  // Effective value applied by the engine when a request leaves the parameter unset.
+  optional int32 default_value = 6;
+}
+
+// Closed interval `[min, max]` over unsigned 64-bit integers.
+message Uint64Interval {
+  // Inclusive lower bound; unset defaults to `0`.
+  optional uint64 min = 1;
+
+  // Inclusive upper bound; unset imposes no additional upper bound.
+  optional uint64 max = 2;
+}
+
+// Explicit discrete set of unsigned 64-bit integers.
+message Uint64ValueSet {
+  // Permitted `uint64` values.
+  repeated uint64 values = 1;
+}
+
+// Accepted value domain for an optional `uint64` request parameter.
+message Uint64Domain {
+  // Constraint governing which values the engine accepts when the parameter is populated.
+  oneof domain {
+    // The parameter cannot be set on requests.
+    google.protobuf.Empty unsupported = 1;
+
+    // Any `uint64` value valid for the field's protocol definition is accepted.
+    DomainAny any = 2;
+
+    // Values within the closed interval `range` are accepted.
+    Uint64Interval range = 3;
+
+    // Only values listed in `allowed_values` are accepted.
+    Uint64ValueSet allowed_values = 4;
+
+    // Only identity/no-op values equivalent to leaving the parameter unset are accepted.
+    Uint64ValueSet no_effect_values = 5;
+  }
+
+  // Effective value applied by the engine when a request leaves the parameter unset.
+  optional uint64 default_value = 6;
+}
