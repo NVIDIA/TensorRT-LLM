@@ -444,9 +444,7 @@ def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
     )
 
     early = stage.run(submit_only=True)
-    _assert_submit_only(
-        early, "failed" if lose_reply else "submitted", "none" if lose_reply else "555"
-    )
+    _assert_submit_only(early, "submitted", "555")
     assert len(early.called("sbatch")) == 1
     assert stage.netrc.exists()
 

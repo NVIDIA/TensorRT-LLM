@@ -186,12 +186,11 @@ else
     # output is a line "<jobid>" or "<jobid>;<cluster>". Extract the numeric job id only.
     BUILDER_ID=$(printf '%s\n' "$BUILDER_OUT" | grep -oE '^[0-9]+' | tail -1 || true)
 
-    # A lost reply can hide an accepted job. Only adopt this stage's exact
-    # wrapper here. Early submission leaves the wait to Prepare Container.
+    # Both modes can recover a lost reply by matching this stage's exact wrapper.
     if [ -z "$BUILDER_ID" ] && lookupFatBuilders; then
         if [ -z "$OWN_BUILDER_ID" ]; then
             removeUnusedNetrc
-        elif [ "$SUBMIT_ONLY" != "1" ]; then
+        else
             echo "Recovered fat sqsh builder $OWN_BUILDER_ID from the queue (sbatch rc=$BUILDER_RC)"
             BUILDER_ID="$OWN_BUILDER_ID"
             BUILDER_RC=0
