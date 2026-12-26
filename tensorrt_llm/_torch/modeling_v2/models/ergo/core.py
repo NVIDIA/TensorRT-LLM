@@ -865,6 +865,8 @@ class LayerTarget:
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
         self._expert_ranks = mapping.moe_ep_size
+        # TEP8 expert launches load every route id in one round before building their tile tables.
+        self._preload_expert_ids = mapping.world_size == 8
         if (
             specialized
             and decode
@@ -881,6 +883,7 @@ class LayerTarget:
                 d.local_experts,
                 enable_pdl=self._enable_pdl,
                 short_rows=self._short_expert_rows,
+                preload_ids=self._preload_expert_ids,
             )
             short_replicas = d.replica_offset is not None and (
                 not self._balance_rows or (self._enable_pdl and core.model_config.use_cuda_graph)
@@ -979,6 +982,7 @@ class LayerTarget:
             self.core.dims.local_slots,
             enable_pdl=self._enable_pdl,
             short_rows=self._short_expert_rows,
+            preload_ids=self._preload_expert_ids,
         )
         self._router_plan = ReplicaRouterPlan.build(
             device, self._expert_ranks, self._enable_pdl, self.core.dims.online_replicas

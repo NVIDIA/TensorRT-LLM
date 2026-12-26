@@ -216,13 +216,20 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def expert_plans() -> Callable[[int, int | None, int], DecodeExpertPlan]:
+def expert_plans() -> Callable[..., DecodeExpertPlan]:
     device = torch.device("cuda", torch.cuda.current_device())
 
     @cache
-    def plan(local: int, balanced_rows: int | None, short_rows: int) -> DecodeExpertPlan:
+    def plan(
+        local: int, balanced_rows: int | None, short_rows: int, preload_ids: bool = False
+    ) -> DecodeExpertPlan:
         return DecodeExpertPlan.build(
-            device, local, enable_pdl=PDL, balanced_rows=balanced_rows, short_rows=short_rows
+            device,
+            local,
+            enable_pdl=PDL,
+            balanced_rows=balanced_rows,
+            short_rows=short_rows,
+            preload_ids=preload_ids,
         )
 
     return plan
@@ -273,6 +280,29 @@ def test_certified_cells(
         assert torch.equal(out[tokens:], behind), "the appended rows are copied as they are"
         assert torch.equal(ref[tokens:], behind)
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
+
+
+@pytest.mark.parametrize("tokens", [9, 27, 36, 45, 72, 90])
+def test_preloaded_route_ids_match(
+    tokens: int, expert_weights, expert_plans: Callable[..., DecodeExpertPlan]
+) -> None:
+    """Launches that load every route id in one round before the tile tables return the same sums
+    bit for bit on the balanced, short and small launchers."""
+    spec = dict(MODEL, tokens=tokens, local=48)
+    call_args, _ = _args(
+        spec, _seed(f"preload {tokens}"), expert_weights, rank=0, local_routes=(5, 2, 7, 1, 6, 3)
+    )
+    balanced = 90 if tokens > 36 else None
+    short = 27 if tokens <= 27 else 0
+    outs = []
+    for preload in (False, True):
+        plan = expert_plans(48, balanced, short, preload)
+        with torch.inference_mode():
+            outs.append(op(*call_args, decode_plan=plan))
+        torch.cuda.synchronize()
+        assert not plan.counters.any()
+        assert plan.queue is None or not plan.queue.any()
+    assert torch.equal(outs[0], outs[1])
 
 
 def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:

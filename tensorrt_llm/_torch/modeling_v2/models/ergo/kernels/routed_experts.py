@@ -60,6 +60,8 @@ _QUEUE_READERS = 2 + _EPI_WARPS
 _STATIC_ROUNDS = 3
 # K blocks per pipeline slot of the short launcher: each slot costs one barrier round trip per warp.
 _SHORT_GROUP = 2
+# Largest launch whose ranking warps hold every route id of their slots in registers (five per lane).
+_PRELOAD_ROWS = 160
 
 
 # ---------------------------------------------------------------------- inline PTX
@@ -447,6 +449,8 @@ class ErgoRoutedExpertsKernel:
             finish early take the remaining work instead of a fixed share of it. Launches of at most
             ``_STATIC_ROUNDS`` units per CTA keep the fixed assignment.
         group: K blocks per pipeline slot; the warps wait, signal and fence once per slot.
+        preload_ids: each ranking warp loads all of its slots' routes in one round after the PDL
+            wait and builds the histogram from them in launches of up to ``_PRELOAD_ROWS`` tokens.
     """
 
     def __init__(
@@ -463,6 +467,7 @@ class ErgoRoutedExpertsKernel:
         early_tma: bool = False,
         dynamic: bool = False,
         group: int = 1,
+        preload_ids: bool = False,
     ) -> None:
         assert n_tile in SUPPORTED_N_TILES, n_tile
         assert group in (1, 2) and hidden % (KBLK * group) == 0 and inter % (KBLK * group) == 0
@@ -475,6 +480,9 @@ class ErgoRoutedExpertsKernel:
         self.early_tma = early_tma
         self.dynamic = dynamic
         self.rank_warps = _THREADS // 32 - int(early_tma)
+        self.preload_ids = preload_ids and max_rows <= _PRELOAD_ROWS
+        # 32-token groups of a slot, each one route id a lane in the ranking warps' registers.
+        self.id_groups = (max_rows + 31) // 32
         self.n_tile = n_tile
         self.local = local_experts
         self.max_rows = max_rows
@@ -764,6 +772,13 @@ class ErgoRoutedExpertsKernel:
         toks = rbase + lay["toks"]
         tid = Int32(tidx)
         lane = tid % 32
+        # Ranking warps' slots: every route id of a slot, one per lane and 32-token group.
+        idv = cute.make_rmem_tensor((2 * self.id_groups,), Int32)
+        worker = warp
+        if const_expr(self.early_tma):
+            worker = cutlass.select_(warp > _TMA_WARP, warp - Int32(1), warp)
+        if const_expr(self.preload_ids):
+            self._load_ids(idv, ids_addr, num_tokens, local_offset, lane, warp, worker)
         # 1. zero the per-(slot, expert) counts
         i = tid
         while i < TOP_K * L:
@@ -771,13 +786,16 @@ class ErgoRoutedExpertsKernel:
             i += _THREADS
         _bar_sync(0, _THREADS)
         # 2. histogram of the local routes per (slot, expert)
-        nslots = num_tokens * TOP_K
-        s = tid
-        while s < nslots:
-            e = _ldg_b32(ids_addr + Int64(s) * 4) - local_offset
-            if (e >= 0) & (e < L):
-                _red_shared_add(cnt + 4 * ((s % TOP_K) * L + e), Int32(1))
-            s += _THREADS
+        if const_expr(self.preload_ids):
+            self._count_ids(idv, cnt, worker)
+        else:
+            nslots = num_tokens * TOP_K
+            s = tid
+            while s < nslots:
+                e = _ldg_b32(ids_addr + Int64(s) * 4) - local_offset
+                if (e >= 0) & (e < L):
+                    _red_shared_add(cnt + 4 * ((s % TOP_K) * L + e), Int32(1))
+                s += _THREADS
         _bar_sync(0, _THREADS)
         # 3. one warp: per expert, the slot bases (exclusive over k), the route and tile starts (scans
         #    over the experts, two a lane), the tile entries
@@ -836,7 +854,6 @@ class ErgoRoutedExpertsKernel:
         # Weight TMA only reads the tile table. The remaining warps rank the eight slots.
         if const_expr(self.early_tma):
             if warp != _TMA_WARP:
-                worker = cutlass.select_(warp > _TMA_WARP, warp - Int32(1), warp)
                 self._rank(
                     cnt,
                     estart,
@@ -848,52 +865,111 @@ class ErgoRoutedExpertsKernel:
                     bid,
                     lane,
                     worker,
+                    idv,
                 )
                 _bar_sync(_RANK_BAR, _THREADS - 32)
         else:
             self._rank(
-                cnt, estart, toks, ids_addr, e2p_addr, num_tokens, local_offset, bid, lane, warp
+                cnt,
+                estart,
+                toks,
+                ids_addr,
+                e2p_addr,
+                num_tokens,
+                local_offset,
+                bid,
+                lane,
+                warp,
+                idv,
             )
             _bar_sync(0, _THREADS)
 
     @cute.jit
-    def _rank(
-        self, cnt, estart, toks, ids_addr, e2p_addr, num_tokens, local_offset, bid, lane, warp
-    ):
+    def _load_ids(self, idv, ids_addr, num_tokens, local_offset, lane, warp, worker):
+        """Every route id of the ranking warp's slots, -1 past the launch's tokens. All loads issue
+        before the first use: one L2 round trip instead of one per 32-token group."""
+        for kk in cutlass.range_constexpr(2):
+            slot = worker + self.rank_warps * kk
+            for gi in cutlass.range_constexpr(self.id_groups):
+                tok = Int32(32 * gi) + lane
+                take = (slot < TOP_K) & (tok < num_tokens)
+                if const_expr(self.early_tma):
+                    take = take & (warp != _TMA_WARP)
+                pid = Int32(-1)
+                if take:
+                    pid = _ldg_b32(ids_addr + (Int64(tok) * TOP_K + Int64(slot)) * 4) - local_offset
+                idv[kk * self.id_groups + gi] = pid
+
+    @cute.jit
+    def _count_ids(self, idv, cnt, worker):
+        """The per-(slot, expert) histogram from the ranking warps' route ids."""
         L = self.local
+        for kk in cutlass.range_constexpr(2):
+            slot = worker + self.rank_warps * kk
+            for gi in cutlass.range_constexpr(self.id_groups):
+                cid = idv[kk * self.id_groups + gi]
+                # The weight warp's ids, slots past eight and tokens past the launch stay -1.
+                if (slot < TOP_K) & (cid >= 0) & (cid < L):
+                    _red_shared_add(cnt + 4 * (slot * L + cid), Int32(1))
+
+    @cute.jit
+    def _rank(
+        self, cnt, estart, toks, ids_addr, e2p_addr, num_tokens, local_offset, bid, lane, warp, idv
+    ):
         lt = _lanemask_lt()
         for kk in cutlass.range_constexpr(2):
             k = warp + self.rank_warps * kk
             if k < TOP_K:
-                g0 = Int32(0)
-                while g0 < num_tokens:
-                    t = g0 + lane
-                    valid = t < num_tokens
-                    e = Int32(-1)
-                    if valid:
-                        e = _ldg_b32(ids_addr + (Int64(t) * TOP_K + Int64(k)) * 4) - local_offset
-                    loc = valid & (e >= 0) & (e < L)
-                    key = Int32(4096) + lane
-                    if loc:
-                        key = e
-                    peers = _match_any(key)
-                    rank = _popc(peers & lt)
-                    cur = Int32(0)
-                    if loc:
-                        cur = _lds_b32(cnt + 4 * (k * L + e))
-                    _syncwarp()
-                    if loc & (rank == 0):
-                        _sts_b32(cnt + 4 * (k * L + e), cur + _popc(peers))
-                    _syncwarp()
-                    if loc:
-                        pos = _lds_b32(estart + 4 * e) + cur + rank
-                        _sts_b16(toks + 2 * pos, t)
-                        if bid == 0:
-                            _stg_b32(e2p_addr + (Int64(t) * TOP_K + Int64(k)) * 4, pos)
-                    else:
-                        if valid & (bid == 0):
-                            _stg_b32(e2p_addr + (Int64(t) * TOP_K + Int64(k)) * 4, Int32(-1))
-                    g0 += 32
+                if const_expr(self.preload_ids):
+                    for gi in cutlass.range_constexpr(self.id_groups):
+                        gp = Int32(32 * gi)
+                        if gp < num_tokens:
+                            self._rank_group(
+                                cnt, estart, toks, e2p_addr, num_tokens, bid, lane, lt, k, gp,
+                                idv[kk * self.id_groups + gi],
+                            )  # fmt: skip
+                else:
+                    g0 = Int32(0)
+                    while g0 < num_tokens:
+                        t = g0 + lane
+                        e = Int32(-1)
+                        if t < num_tokens:
+                            e = (
+                                _ldg_b32(ids_addr + (Int64(t) * TOP_K + Int64(k)) * 4)
+                                - local_offset
+                            )
+                        self._rank_group(
+                            cnt, estart, toks, e2p_addr, num_tokens, bid, lane, lt, k, g0, e
+                        )
+                        g0 += 32
+
+    @cute.jit
+    def _rank_group(self, cnt, estart, toks, e2p_addr, num_tokens, bid, lane, lt, k, g0, e):
+        """Positions of slot ``k``'s routes of tokens ``g0`` to ``g0 + 31`` (``e``: this lane's local id)."""
+        L = self.local
+        t = g0 + lane
+        valid = t < num_tokens
+        loc = valid & (e >= 0) & (e < L)
+        key = Int32(4096) + lane
+        if loc:
+            key = e
+        peers = _match_any(key)
+        rank = _popc(peers & lt)
+        cur = Int32(0)
+        if loc:
+            cur = _lds_b32(cnt + 4 * (k * L + e))
+        _syncwarp()
+        if loc & (rank == 0):
+            _sts_b32(cnt + 4 * (k * L + e), cur + _popc(peers))
+        _syncwarp()
+        if loc:
+            pos = _lds_b32(estart + 4 * e) + cur + rank
+            _sts_b16(toks + 2 * pos, t)
+            if bid == 0:
+                _stg_b32(e2p_addr + (Int64(t) * TOP_K + Int64(k)) * 4, pos)
+        else:
+            if valid & (bid == 0):
+                _stg_b32(e2p_addr + (Int64(t) * TOP_K + Int64(k)) * 4, Int32(-1))
 
     @cute.jit
     def _tile(self, rbase: Int32, c: Int32):
@@ -1383,6 +1459,7 @@ def _compile_routed_experts(
     early_tma: bool = False,
     dynamic: bool = False,
     group: int = 1,
+    preload_ids: bool = False,
 ) -> Callable:
     """Compile the launcher for one load-time shape bucket."""
     from cutlass.cute.runtime import make_fake_stream
@@ -1395,6 +1472,7 @@ def _compile_routed_experts(
         early_tma=early_tma,
         dynamic=dynamic,
         group=group,
+        preload_ids=preload_ids,
     )
     a = Int64(1 << 20)
     return cute.compile(
@@ -1454,6 +1532,7 @@ class DecodeExpertPlan:
         prefill: bool = False,
         balanced_rows: int | None = None,
         short_rows: int = 0,
+        preload_ids: bool = False,
     ) -> DecodeExpertPlan:
         """Balanced verification always uses the same 16-row tile as its slot assignment. Its
         launches, and those of at most `short_rows` tokens, claim their units dynamically."""
@@ -1468,7 +1547,9 @@ class DecodeExpertPlan:
             return cls(
                 None
                 if balanced
-                else _compile_routed_experts(_SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl),
+                else _compile_routed_experts(
+                    _SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl, preload_ids=preload_ids
+                ),
                 # A balanced launch hands each CTA many units of two sizes: claiming evens out
                 # the last round.
                 _compile_routed_experts(
@@ -1478,6 +1559,7 @@ class DecodeExpertPlan:
                     enable_pdl,
                     early_tma=balanced,
                     dynamic=balanced,
+                    preload_ids=preload_ids,
                 ),
                 torch.cuda.get_device_properties(device).multi_processor_count,
                 local_experts,
@@ -1491,6 +1573,7 @@ class DecodeExpertPlan:
                     enable_pdl,
                     dynamic=True,
                     group=_SHORT_GROUP,
+                    preload_ids=preload_ids,
                 )
                 if short_rows
                 else None,

@@ -223,6 +223,7 @@ class DecodeTarget(PagedTarget):
                             d.local_slots,
                             enable_pdl=True,
                             balanced_rows=self._balance_rows[-1],
+                            preload_ids=self._preload_expert_ids,
                         ),
                     )
             ready = True
