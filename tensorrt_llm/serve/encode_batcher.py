@@ -55,6 +55,8 @@ class EncodeBatcher:
     caller by input index. `encode_fn` runs in the default executor so the event
     loop is never blocked.
 
+    A zero hold window batches inputs already queued without waiting for arrivals.
+
     There is exactly one worker by design (no `num_workers` knob). It is both
     sufficient and required: the GPU serializes forwards anyway, and the underlying
     `EncoderExecutor` runs `encode()` on the calling thread over shared,
@@ -185,13 +187,16 @@ class EncodeBatcher:
         deadline = loop.time() + self._max_queue_delay
         carry_over: Optional[_QueuedRequest] = None
         while len(batch) < self._max_batch_size:
-            timeout = deadline - loop.time()
-            if timeout <= 0:
-                break
             try:
-                request = await asyncio.wait_for(self._queue.get(), timeout)
-            except asyncio.TimeoutError:
-                break
+                request = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                timeout = deadline - loop.time()
+                if timeout <= 0:
+                    break
+                try:
+                    request = await asyncio.wait_for(self._queue.get(), timeout)
+                except asyncio.TimeoutError:
+                    break
             if request.future.done():
                 continue
             if (
