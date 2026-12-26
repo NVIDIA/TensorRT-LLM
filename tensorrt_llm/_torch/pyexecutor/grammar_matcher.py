@@ -136,6 +136,11 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
         self.max_num_draft_tokens = max_num_draft_tokens
         self._batch_matchers: Dict[int, xgrammar.BatchGrammarMatcher] = {}
 
+    @property
+    def compiler(self) -> xgrammar.GrammarCompiler:
+        """The grammar compiler, which holds the tokenizer vocabulary."""
+        return self._xgrammar_compiler
+
     def fill_next_token_bitmask_batch(self, matchers: List[GrammarMatcher],
                                       next_token_bitmask: torch.Tensor,
                                       indices: List[int],
