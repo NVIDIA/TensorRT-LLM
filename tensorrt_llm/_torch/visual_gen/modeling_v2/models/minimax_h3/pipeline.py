@@ -17,12 +17,15 @@
 
 """TRT-LLM VisualGen pipeline for MiniMax-H3 FL2VA and Ref2VA checkpoints."""
 
+import base64
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import torch
@@ -571,6 +574,29 @@ class H3PipelineBase(BasePipeline):
                         keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
                 elif isinstance(content, Image.Image):
                     keyframes.append(ImageOps.exif_transpose(content).convert("RGB"))
+                elif isinstance(content, (str, Path)):
+                    raw_uri = str(content)
+                    parsed = urlparse(raw_uri)
+                    if parsed.scheme in ("", "file"):
+                        local_path = Path(
+                            unquote(parsed.path) if parsed.scheme == "file" else raw_uri
+                        )
+                        if local_path.is_file():
+                            with Image.open(local_path) as image:
+                                keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                        else:
+                            keyframes.append(
+                                ImageOps.exif_transpose(load_image(raw_uri)).convert("RGB")
+                            )
+                    elif parsed.scheme == "data" and ";base64," in parsed.path:
+                        _, encoded = parsed.path.split(";base64,", 1)
+                        raw = base64.b64decode(encoded)
+                        with Image.open(BytesIO(raw)) as image:
+                            keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                    else:
+                        keyframes.append(
+                            ImageOps.exif_transpose(load_image(raw_uri)).convert("RGB")
+                        )
                 else:
                     keyframes.append(ImageOps.exif_transpose(load_image(content)).convert("RGB"))
                 keyframe_anchors.append(anchor)
