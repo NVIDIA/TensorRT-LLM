@@ -65,8 +65,14 @@ from tensorrt_llm._torch.weight_sharing import (
 WORKER_PATH = Path(__file__).with_name("mx_e2e_worker.py")
 WEIGHT_SUFFIXES = frozenset({".bin", ".ckpt", ".gguf", ".pt", ".pth", ".safetensors"})
 SAFETENSORS_INDEX = "model.safetensors.index.json"
-# The decoder-layer number in a checkpoint tensor name such as `model.layers.3.mlp.gate.weight`.
-_DECODER_LAYER_PATTERN = re.compile(r"^model\.layers\.(\d+)\.")
+# The decoder-layer number in a checkpoint tensor name: `model.layers.3.mlp.gate.weight` in the
+# Hugging Face layout, `model.language_model.layers.3.mlp.gate.weight` in a composite
+# vision-language checkpoint, or `layers.3.ffn.gate.weight` in DeepSeek's own layout.
+_DECODER_LAYER_PATTERN = re.compile(r"^(?:model\.(?:language_model\.)?)?layers\.(\d+)\.")
+# The tensors of the MTP (next-n prediction) layers: `mtp.0.attn.wq_a.weight` in DeepSeek's own
+# layout, or `mtp.layers.0.mlp.gate.weight` and `mtp.fc_embedding.weight` in a Qwen4Exp
+# checkpoint. A target-only load builds none of them.
+_MTP_PATTERN = re.compile(r"^mtp\.")
 # A numbered layer of any stack, such as a vision encoder's `vision_tower.encoder.layers.20.`.
 _ANY_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.\d+\.")
 MINIMUM_MODELEXPRESS_VERSION = Version("0.5.1")
@@ -130,7 +136,9 @@ class MxE2ECase:
 
     `probe` selects the worker's behavioral probe: `text` sends token-ID
     prompts, and `image` sends image prompts so that vision-language rows also
-    exercise the vision encoder on every role.
+    exercise the vision encoder on every role. `long_prompt_tokens` adds one
+    token-ID prompt of that many tokens to the text probe, for layers that act
+    only on longer sequences.
 
     `moe_ep_size` selects the MoE expert-parallel size of a MoE row; MoE TP
     takes the rest of TP. `moe_disable_finalize_fusion` disables the CUTLASS
@@ -140,7 +148,9 @@ class MxE2ECase:
 
     `model_kwargs` overrides checkpoint config values in every role, through
     `LLM(model_kwargs=...)`. `{"num_hidden_layers": N}` loads only the first
-    `N` decoder layers of a checkpoint too large for the row's GPUs.
+    `N` decoder layers of a checkpoint too large for the row's GPUs. A
+    vision-language checkpoint takes it under `text_config`, together with
+    the matching `layer_types`.
     """
 
     model_env: str
@@ -152,11 +162,14 @@ class MxE2ECase:
     moe_ep_size: int = 1
     moe_disable_finalize_fusion: bool = False
     model_kwargs: Mapping[str, object] = field(default_factory=dict)
+    long_prompt_tokens: int | None = None
 
     def __post_init__(self) -> None:
         """Reject a probe that `mx_e2e_worker.py` does not implement, or an impossible MoE split."""
         if self.probe not in PROBES:
             raise ValueError(f"Unknown MX E2E probe {self.probe!r}; expected one of {PROBES}")
+        if self.long_prompt_tokens is not None and self.probe != "text":
+            raise ValueError("A long prompt needs the text probe")
         if self.moe_ep_size < 1 or self.tp_size % self.moe_ep_size != 0:
             raise ValueError(
                 f"MoE EP size {self.moe_ep_size} does not divide TP size {self.tp_size}"
@@ -240,7 +253,9 @@ def probe_worker_args(case: MxE2ECase) -> tuple[str, ...]:
     prompts and engine limits.
     """
     if case.probe == "text":
-        return ()
+        if case.long_prompt_tokens is None:
+            return ()
+        return ("--long-prompt-tokens", str(case.long_prompt_tokens))
     args = ["--probe", case.probe]
     test_data = models_root() / "multimodals" / "test_data"
     for file_name in IMAGE_PROBE_FILES:
@@ -358,11 +373,13 @@ def first_layers_checkpoint_files(
 ) -> tuple[tuple[Path, ...], bytes]:
     """Select the files of a sharded SafeTensors checkpoint that its first decoder layers need.
 
-    A load with `model_kwargs={"num_hidden_layers": N}` reads the tensors of
-    the decoder layers below `N` and every tensor outside the decoder layers.
-    The decoder layers are the tensors under `model.layers.`. The weight shards
-    that hold none of these are left out; a kept shard can still hold tensors
-    of later layers, which the load ignores.
+    A load with `num_hidden_layers=N` reads the tensors of the decoder layers
+    below `N` and every tensor outside the decoder layers. The decoder layers
+    are the tensors under `model.layers.`, `model.language_model.layers.`, or
+    `layers.` in DeepSeek's own layout. The MTP tensors under `mtp.` do not
+    count, because a target-only load does not build them. The weight shards
+    that hold none of the counted tensors are left out. A kept shard can still
+    hold tensors that the load ignores.
 
     Args:
         model_path: Checkpoint directory with a `model.safetensors.index.json`.
@@ -374,8 +391,8 @@ def first_layers_checkpoint_files(
         restricted to the kept shards.
 
     Raises:
-        ValueError: If a tensor belongs to a numbered layer outside
-            `model.layers.`. Whether `num_hidden_layers` limits that stack is
+        ValueError: If a tensor belongs to a numbered layer outside the
+            decoder layers. Whether `num_hidden_layers` limits that stack is
             not known here, so its shards cannot be selected safely.
     """
     index_path = model_path / SAFETENSORS_INDEX
@@ -383,12 +400,14 @@ def first_layers_checkpoint_files(
     weight_map = index["weight_map"]
     kept_shards = set()
     for tensor_name, shard in weight_map.items():
+        if _MTP_PATTERN.match(tensor_name):
+            continue
         layer = _DECODER_LAYER_PATTERN.match(tensor_name)
         if layer is None and _ANY_LAYER_PATTERN.search(tensor_name):
             raise ValueError(
-                f"{index_path} maps {tensor_name!r}, a layer outside the `model.layers.` decoder "
-                "stack, so the first decoder layers' shards cannot be selected; load the full "
-                "checkpoint or teach `first_layers_checkpoint_files` that stack"
+                f"{index_path} maps {tensor_name!r}, a layer outside the decoder stack, so the "
+                "first decoder layers' shards cannot be selected; load the full checkpoint or "
+                "teach `first_layers_checkpoint_files` that stack"
             )
         if layer is None or int(layer.group(1)) < num_hidden_layers:
             kept_shards.add(shard)
@@ -410,11 +429,20 @@ def first_layers_checkpoint_files(
     return kept_files, (json.dumps(restricted_index, indent=2) + "\n").encode()
 
 
+def _overridden_num_hidden_layers(model_kwargs: Mapping[str, object]) -> int | None:
+    """Return the decoder-layer count that `model_kwargs` sets, at the top or under `text_config`."""
+    text_config = model_kwargs.get("text_config")
+    if isinstance(text_config, Mapping) and "num_hidden_layers" in text_config:
+        return int(text_config["num_hidden_layers"])
+    num_hidden_layers = model_kwargs.get("num_hidden_layers")
+    return None if num_hidden_layers is None else int(num_hidden_layers)
+
+
 def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -> Path:
     """Symlink the checkpoint into an HF-cache-shaped snapshot keyed by its `ArtifactIdentity`.
 
-    When the row's `model_kwargs` limit `num_hidden_layers` and the checkpoint
-    has a SafeTensors index, the snapshot holds only the files that those
+    When the row's `model_kwargs` limit `num_hidden_layers`, at the top or under
+    `text_config`, and the checkpoint has a SafeTensors index, the snapshot holds only the files that those
     layers need (see `first_layers_checkpoint_files`), so neither the identity
     hash nor any role reads the other shards.
     """
@@ -425,7 +453,7 @@ def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -
         pytest.fail(f"MX E2E donor checkpoint contains no recognized weight files: {model_path}")
 
     generated_files: dict[str, bytes] = {}
-    num_hidden_layers = case.model_kwargs.get("num_hidden_layers")
+    num_hidden_layers = _overridden_num_hidden_layers(case.model_kwargs)
     if num_hidden_layers is not None and (model_path / SAFETENSORS_INDEX).is_file():
         files, generated_files[SAFETENSORS_INDEX] = first_layers_checkpoint_files(
             model_path, files, num_hidden_layers
@@ -1143,10 +1171,14 @@ def assert_weight_manifests(
             pytest.fail("\n".join(failing) + _final_tier_disagreement(diffs, roles, rank))
 
 
-# Routed-expert weights of the CUTLASS MoE backend: unquantized, or FP8 block-scale
-# on SM90, the MoE layouts that `assert_moe_partition` knows. Both are
-# `[experts, rows, columns]`; the FP8 block scales beside them are not checked.
+# Routed-expert weights of the CUTLASS MoE backend: unquantized, FP8 block-scale
+# on SM90, or W4A16 MXFP4 on SM90, the MoE layouts that `assert_moe_partition`
+# knows. All are `[experts, rows, columns]`; the scales beside them are not
+# checked.
 _ROUTED_EXPERT_SUFFIXES = (".w3_w1_weight", ".w2_weight")
+# The manifest dtype of an MXFP4 expert weight, which packs two FP4 values per
+# byte and so holds half of its logical columns.
+_PACKED_FP4_DTYPE = "torch.uint8"
 # Config keys that name the routed-expert count: Qwen MoE configs use
 # `num_experts`, and DeepSeek-style configs use `n_routed_experts`.
 _ROUTED_EXPERT_COUNT_KEYS = ("num_experts", "n_routed_experts")
@@ -1181,8 +1213,10 @@ def assert_moe_partition(
     pass them. With MoE EP size `ep` and MoE TP size `tp_size // ep`, each rank
     holds `num_experts // ep` routed experts; `w3_w1_weight` stacks
     `2 * moe_intermediate_size // (tp_size // ep)` rows of `hidden_size`, and
-    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. These
-    keys come from the config section that names the routed-expert count:
+    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. An
+    MXFP4 weight packs two values per uint8, so its last dimension counts
+    twice. These keys come from the config section that names the
+    routed-expert count:
     `num_experts` or DeepSeek's `n_routed_experts`, at the top level or in a
     nested `text_config`. A checkpoint whose config names no routed-expert
     count and whose manifests hold no routed-expert tensors is dense and needs
@@ -1192,7 +1226,11 @@ def assert_moe_partition(
     roles = _validated_roles(roles)
     realized = {
         (role, rank): {
-            fqn: entry.shape
+            fqn: (
+                (*entry.shape[:-1], 2 * entry.shape[-1])
+                if entry.dtype == _PACKED_FP4_DTYPE and entry.shape
+                else entry.shape
+            )
             for fqn, entry in manifests[("final", role, rank)].entries_by_fqn().items()
             if fqn.endswith(_ROUTED_EXPERT_SUFFIXES)
         }

@@ -1532,6 +1532,74 @@ def test_pipeline_mapper_drops_nonlocal_layer_weights() -> None:
     assert set(mapped) == {"model.layers.0.marker.weight", "lm_head.weight"}
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mtp_enabled", [False, True], ids=["target-only", "mtp"])
+def test_mapper_skips_checkpoint_layers_that_the_model_does_not_build(mtp_enabled: bool) -> None:
+    """A model with fewer decoder layers than the checkpoint loads only its own layers.
+
+    Checkpoint layer 1 has the index that the appended MTP layer takes in a
+    one-layer model. Its tensors must not reach that layer or the
+    Hyper-Connection packing.
+    """
+    from tensorrt_llm._torch.models.checkpoints.hf.qwen4_exp_weight_mapper import (
+        Qwen4ExpHfWeightMapper,
+    )
+
+    layer = nn.Module()
+    layer.attn_hyper_connection = nn.Module()
+    layer.attn_hyper_connection.input_mix_weight_down_block_inject = nn.Linear(4, 16, bias=False)
+    layer.attn_hyper_connection.input_mix_injection_offset = 6
+    layer.attn_hyper_connection.hc_count = 2
+    fake_model = nn.Module()
+    fake_model.model = nn.Module()
+    fake_model.model.layers = nn.ModuleList((layer,))
+    mapper = Qwen4ExpHfWeightMapper()
+    mapper._model = fake_model
+    mtp_spec_config = SimpleNamespace(spec_dec_mode=SimpleNamespace(is_mtp_one_model=lambda: True))
+    mapper._config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            num_hidden_layers=1,
+            linear_key_head_dim=4,
+            linear_num_key_heads=1,
+            linear_value_head_dim=4,
+            linear_num_value_heads=1,
+        ),
+        mapping=SimpleNamespace(
+            enable_attention_dp=False,
+            tp_size=1,
+            tp_rank=0,
+            has_pp=lambda: False,
+        ),
+        spec_config=mtp_spec_config if mtp_enabled else None,
+    )
+    down = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    inject = torch.arange(8, dtype=torch.float32).reshape(2, 4) + 100
+    hc_prefix = "attn_hyper_connection"
+    weights = {
+        f"model.language_model.layers.0.{hc_prefix}.input_mix_weight_down.weight": down,
+        f"model.language_model.layers.0.{hc_prefix}.block_inject_weight.weight": inject,
+        "mtp.layers.0.marker.weight": torch.full((1,), 5.0),
+        f"model.language_model.layers.1.{hc_prefix}.input_mix_weight_down.weight": down + 1,
+        f"model.language_model.layers.1.{hc_prefix}.block_inject_weight.weight": inject + 1,
+        "model.language_model.layers.1.linear_attn.in_proj_qkv.weight": torch.ones(12, 4),
+        "model.language_model.layers.1.marker.weight": torch.full((1,), 2.0),
+        "lm_head.weight": torch.full((1,), 3.0),
+    }
+
+    mapped = mapper.preprocess_weights(weights)
+
+    packed_name = f"model.layers.0.{hc_prefix}.input_mix_weight_down_block_inject.weight"
+    mtp_marker = "model.layers.1.marker.weight"
+    expected_names = {packed_name, "lm_head.weight"}
+    if mtp_enabled:
+        expected_names.add(mtp_marker)
+    assert set(mapped) == expected_names
+    torch.testing.assert_close(mapped[packed_name][:6], down)
+    torch.testing.assert_close(mapped[packed_name][6:8], inject)
+    if mtp_enabled:
+        torch.testing.assert_close(mapped[mtp_marker], torch.full((1,), 5.0))
+
+
 def test_mapper_packs_hc_down_and_injection_with_alignment() -> None:
     from tensorrt_llm._torch.models.checkpoints.hf.qwen4_exp_weight_mapper import (
         Qwen4ExpHfWeightMapper,
