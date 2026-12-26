@@ -477,6 +477,12 @@ from ..ops.moe.moe_head_shard import k31_moe_head_shard, k31_moe_head_shard_rout
 from ..ops.moe.moe_head_shard import shard_config as _k31_head_shard_config
 from ..ops.moe.moe_head_shard import shard_serves as _k31_head_shard_serves
 from ..ops.moe.moe_head_shard import shard_views as _k31_head_shard_views
+from ..ops.moe.wave_moe_tail import (
+    WAVE_MOE_MAX_ROWS,
+    K31WaveMoETail,
+    published_routed_experts,
+    published_serves,
+)
 from ..ops.norm.attn_res_mailbox_add_rmsnorm import k31_attn_res_mailbox_add_rmsnorm
 from ..ops.norm.oproj_push_attn_res_add_rmsnorm import k31_oproj_push_attn_res_add_rmsnorm
 from ..ops.spec.rubin_dflash2_worker import agree_draft_tokens
@@ -2916,9 +2922,10 @@ _K31_W4A8_PREFETCH_VALID_INTER = 192
 _K31_W4A8_PREFETCH_MAX_ROWS = 16
 _CUTE_MOE_TOP_K = 16
 _K31_FRONT_FOLD_WORKSPACES: Dict[Tuple[Optional[int], int, int, int], torch.Tensor] = {}
-# TP sizes whose MoE front also computes this rank's shared-expert gate_up columns and SiTU (<= 16 rows).
+# TP sizes whose MoE front also computes this rank's shared-expert gate_up columns and SiTU: up to 16 rows on
+# TP16 and TP32, up to ``WAVE_MOE_MAX_ROWS`` rows (the steps of the one-kernel tail) on TP8.
 # On TP16 (shared_cols=384, st=6), ht+st=9 (and half_geometry hh+st=11) fits in 1 single round beside role CTAs.
-_K31_FRONT_SHARED_TP = (16, 32)
+_K31_FRONT_SHARED_TP = (8, 16, 32)
 # Attention TP 32 above the one-shot tail's 32 rows (up to 384): a second fused tail instance, two-shot with the
 # MNNVL all-reduce RMSNorm's numerics, bitwise to the unfused MoE forward those rows took before (routed all-reduce +
 # RMSNorm, cuBLAS latent up projection, shared all-reduce, add).
@@ -3116,6 +3123,8 @@ class K31MoE(nn.Module):
         device memory, so they are built in ``post_load_weights`` (every rank, outside capture and meta
         initialization), with the front's packed weight."""
         self._front_ws = self._front_w = self._tail = self._front_fold = None
+        # The one-kernel tail for the steps of up to ``WAVE_MOE_MAX_ROWS`` rows; ``_tail`` serves the larger ones.
+        self._wave_tail = None
         # The two-shot-only tail above the default tail's rows (``fused_tail_twoshot_only_rows``: TP32).
         self._tail_wide = None
         self._head_weight = None
@@ -3140,6 +3149,12 @@ class K31MoE(nn.Module):
         at TP32 this rank's shared gate_up rows), after the load."""
         self._front_ws = _k31_front.front_workspace(self._front_mapping)
         self._tail = KimiK3LatentMoETail.get(
+            self._front_mapping,
+            hidden_size=7168,
+            latent_size=3584,
+            rms_eps=float(self.routed_expert_norm.variance_epsilon),
+        )
+        self._wave_tail = K31WaveMoETail.get(
             self._front_mapping,
             hidden_size=7168,
             latent_size=3584,
@@ -3323,7 +3338,11 @@ class K31MoE(nn.Module):
         if w1 is None or w1.dim() != 3 or w1.shape[0] != local or w1.shape[1] % 256:
             return None
         inter = w1.shape[1] // 2
-        cap = max(t.max_num_tokens for t in (self._tail, self._tail_wide) if t is not None)
+        cap = max(
+            t.max_num_tokens
+            for t in (self._tail, self._tail_wide, self._wave_tail)
+            if t is not None
+        )
         key = (w1.device.index, inter, local, cap)
         ws = _K31_FRONT_FOLD_WORKSPACES.get(key)
         if ws is None:
@@ -3342,8 +3361,10 @@ class K31MoE(nn.Module):
         return ws
 
     def _tail_for(self, m: int) -> Optional[KimiK3LatentMoETail]:
-        """The fused tail instance that serves a call of ``m`` rows (the default tail, else the two-shot-only one
-        above its rows), or None."""
+        """The fused tail instance that serves a call of ``m`` rows (the one-kernel tail up to ``WAVE_MOE_MAX_ROWS``
+        rows, else the default tail, else the two-shot-only one above its rows), or None."""
+        if self._wave_tail is not None and self._wave_tail.can_run(m):
+            return self._wave_tail
         if self._tail.can_run(m):
             return self._tail
         if self._tail_wide is not None and self._tail_wide.can_run(m):
@@ -3379,7 +3400,8 @@ class K31MoE(nn.Module):
                 critical.wait_stream(caller)
                 torch.cuda.set_stream(critical)
             if m <= 32:
-                cols = self._front_shared_cols if m <= 16 else 0
+                shared_rows = 16 if self._front_tp in (16, 32) else WAVE_MOE_MAX_ROWS
+                cols = self._front_shared_cols if m <= shared_rows else 0
                 capturing = torch.cuda.is_current_stream_capturing()
                 local = self.routed_experts.expert_size_per_partition
                 if (
@@ -3406,6 +3428,7 @@ class K31MoE(nn.Module):
                         self._front_tp == 8
                         and local == 896
                         and m >= 6
+                        and not cols
                         and capturing
                         and do_multi_stream()
                         and not torch.compiler.is_compiling()
@@ -3434,6 +3457,10 @@ class K31MoE(nn.Module):
                             shared_partial = self.shared_experts.low_m_forward(
                                 hidden_states, reduce=False
                             )
+                            if published_serves(fused_tail, m):
+                                # A published step's tail polls for this partial: send it here, behind the
+                                # shared expert, because this path does not call ``_shared_output``.
+                                fused_tail.push_shared(shared_partial)
                             self.moe_shared_event.record()
                 else:
                     self_sorted = self._front_fold is not None and not _k31_front.runner_sort_fits(
@@ -3484,8 +3511,28 @@ class K31MoE(nn.Module):
             if m > 32 and not early_routing and not shard:
                 router_logits, routed_in = self._replicated_head(hidden_states)
 
+            published = published_serves(fused_tail, m) and (
+                folded is not None or front_routed is not None
+            )
+
             def _routed_output():
                 f, logits, latent = folded, router_logits, routed_in
+                if published:
+                    src = folded if folded is not None else front_routed
+                    y = published_routed_experts(
+                        self.routed_experts,
+                        src[0],
+                        src[1],
+                        src[2],
+                        src[3],
+                        fused_tail,
+                        *self._front_caps,
+                    )
+                    if y is None:
+                        raise RuntimeError(
+                            "Kimi K3.1 helix8: the publishing routed experts did not launch for a planned step"
+                        )
+                    return y
                 if early_routing:
                     # issued here, after the shared expert's fork: the shared expert runs beside the router /
                     # latent GEMMs
@@ -3525,6 +3572,8 @@ class K31MoE(nn.Module):
                     out = self.shared_experts.low_m_forward(hidden_states, reduce=False)
                 if push_shared:
                     k31_latent_moe_tail_push_shared(out, fused_tail)
+                elif published:
+                    fused_tail.push_shared(out)
                 return out
 
             shared_stream = self.shared_expert_stream
