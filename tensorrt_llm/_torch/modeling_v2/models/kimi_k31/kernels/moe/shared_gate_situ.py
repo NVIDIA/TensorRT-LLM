@@ -18,7 +18,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
+from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma
 from tensorrt_llm._torch.kernels.blackwell.dense_gemm_persistent import (
     PersistentDenseGemmKernel,
     _compute_stages,
@@ -28,6 +28,10 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
+)
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    release_accumulator_warp,
 )
 
 HIDDEN = 7168
@@ -312,12 +316,13 @@ class _SharedGemm(PersistentDenseGemmKernel):
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
             consumer_group=acc_pipeline_consumer_group,
             cta_layout_vmnk=cluster_layout_vmnk,
+            defer_sync=True,
         )
 
         tmem_alloc_barrier = pipeline.NamedBarrier(
@@ -601,8 +606,7 @@ class _SharedGemm(PersistentDenseGemmKernel):
                         number_of_threads=epilog_threads,
                     )
 
-                with cute.arch.elect_one():
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator_warp(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
             c_pipeline.producer_tail()

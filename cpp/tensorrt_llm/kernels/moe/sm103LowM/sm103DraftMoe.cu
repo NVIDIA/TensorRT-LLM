@@ -92,25 +92,11 @@ __device__ __forceinline__ void tcgen05MmaMxf8f6f4(uint32_t dTmem, uint64_t aDes
         : "memory");
 }
 
-// A cross-warp accumulator handoff orders both MMA-to-load and load-to-MMA reuse.
-__device__ __forceinline__ void waitAccumulator(uint64_t* bar, uint32_t phase)
-{
-    detail::mbarWait(bar, phase);
-    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-}
-
 // cp.async.ca stages activations and scales through the generic proxy.
 __device__ __forceinline__ void waitActivations(uint64_t* bar, uint32_t phase)
 {
     detail::mbarWait(bar, phase);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-}
-
-__device__ __forceinline__ void releaseAccumulator(uint64_t* empty)
-{
-    detail::tcgen05WaitLd();
-    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
-    detail::mbarArrive(empty);
 }
 
 template <int TileN>
@@ -397,7 +383,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(CUtensorMap cons
             if (accStep >= kNumAcc)
             {
                 uint32_t const aph = ((accStep >> 1) - 1) & 1U;
-                waitAccumulator(&sm.accEmpty[aidx], aph);
+                detail::waitAccumulator(&sm.accEmpty[aidx], aph);
             }
 
 #pragma unroll
@@ -441,12 +427,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(CUtensorMap cons
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
         detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -473,12 +459,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(CUtensorMap cons
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1U;
-            waitAccumulator(&sm.accFull[aidx], aph);
+            detail::waitAccumulator(&sm.accFull[aidx], aph);
 
             int const col = mt * kTileM + hcol;
             float rAcc[8];
             detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
-            releaseAccumulator(&sm.accEmpty[aidx]);
+            detail::releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
             // Keep the accumulator index constant for each live row.
 #pragma unroll
@@ -698,7 +684,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             if (accStep >= kNumAcc)
             {
                 uint32_t const aph = ((accStep >> 1) - 1) & 1U;
-                waitAccumulator(&sm.accEmpty[aidx], aph);
+                detail::waitAccumulator(&sm.accEmpty[aidx], aph);
             }
             uint32_t const tmemAcc = tmemBase + static_cast<uint32_t>(aidx * TileN);
 
@@ -731,12 +717,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
         detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -771,11 +757,11 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1U;
-            waitAccumulator(&sm.accFull[aidx], aph);
+            detail::waitAccumulator(&sm.accFull[aidx], aph);
 
             float rAcc[8];
             detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
-            releaseAccumulator(&sm.accEmpty[aidx]);
+            detail::releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 
             // A pair of warps shares one scale per row. Publish all row maxima before the four warps synchronize.

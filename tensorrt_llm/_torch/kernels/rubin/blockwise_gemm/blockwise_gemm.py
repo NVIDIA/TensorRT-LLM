@@ -45,8 +45,15 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.cutlass_dsl import Int32, T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
+
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator,
+)
 
 from ...blackwell.blockwise_gemm.blockwise_gemm import Sm100BlockwiseGemmKernel
 from ...blackwell.utils import wait_for_tmem_alloc
@@ -880,7 +887,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -909,12 +916,15 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
         # Initialize acc_pipeline (barrier) and states
         acc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-        # One elected thread per accumulator-update warp (of both CTAs for 2CTA)
-        num_acc_consumer_threads = self.num_acc_update_warps * (2 if use_2cta_instrs else 1)
+        # Each lane signals after its own TMEM loads drain. Both CTAs
+        # contribute to the leader's empty barrier for a two-CTA MMA.
+        num_acc_consumer_threads = (
+            self.threads_per_warp * self.num_acc_update_warps * (2 if use_2cta_instrs else 1)
+        )
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -940,11 +950,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             defer_sync=True,
         )
 
-        # Initialize tile info pipeline (barrier) and states
-        tile_info_pipeline_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            self.threads_per_warp * 1,
-        )
+        # The elected lane writes and publishes sInfo. Only generic shared
+        # memory accesses touch it, so the pipeline orders all readers.
+        tile_info_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         tile_info_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
             self.threads_wo_sched,
@@ -1185,15 +1193,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
                         work_tile.is_valid_tile
                     )
-
-                # fence view async shared
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
-                self.sched_sync_barrier.arrive_and_wait()
-                # commit tile info pipeline
-                tile_info_pipeline.producer_commit(tile_info_producer_state)
+                    tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1295,10 +1295,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 for idx in cutlass.range(4, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
@@ -1466,10 +1462,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 for idx in cutlass.range(4, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
@@ -1528,18 +1520,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             is_valid_tile = tile_info[3] == 1
 
             while is_valid_tile:
-                # Peek (try_wait) AB buffer full for k_tile = 0
-                ab_consumer_state.reset_count()
-                peek_ab_full_status = cutlass.Boolean(1)
-                if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
-                    peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-
-                # Peek (try_wait) Acc buffer empty for k_tile = 0
-                acc_producer_state.reset_count()
-                peek_acc_empty_status = cutlass.Boolean(1)
-                if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
-                    peek_acc_empty_status = acc_pipeline.producer_try_acquire(acc_producer_state)
-
                 #
                 # Mma mainloop with SM107 Bkeep-Breuse pattern
                 #
@@ -1548,15 +1528,11 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     # (MMA, MMA_M, MMA_N)
                     tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
 
-                    #
-                    # Wait for accumulator buffer empty
-                    #
+                    # Wait directly so the next stage's probes do not delay
+                    # publication of the current accumulator.
                     if is_leader_cta:
-                        acc_pipeline.producer_acquire(acc_producer_state, peek_acc_empty_status)
-
-                    if is_leader_cta:
-                        # Conditionally wait for AB buffer full
-                        ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+                        acc_pipeline.producer_acquire(acc_producer_state)
+                        ab_pipeline.consumer_wait(ab_consumer_state)
 
                         # tCtAcc += tCrA * tCrB
                         tile_crd = (None, None, None, ab_consumer_state.index)
@@ -1624,29 +1600,11 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                                 tCtAcc,
                             )
 
-                        # Async arrive AB buffer empty
                         ab_pipeline.consumer_release(ab_consumer_state)
-
-                    # Peek (try_wait) AB buffer full for k_tile = k_tile + 1
-                    ab_consumer_state.advance()
-                    peek_ab_full_status = cutlass.Boolean(1)
-                    if ab_consumer_state.count < k_tile_cnt:
-                        if is_leader_cta:
-                            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-
-                    #
-                    # Async arrive accumulator buffer full(each kblock)
-                    #
-                    if is_leader_cta:
                         acc_pipeline.producer_commit(acc_producer_state)
 
-                    # Peek (try_wait) Acc buffer empty for k_tile = k_tile + 1
+                    ab_consumer_state.advance()
                     acc_producer_state.advance()
-                    if acc_producer_state.count < k_tile_cnt:
-                        if is_leader_cta:
-                            peek_acc_empty_status = acc_pipeline.producer_try_acquire(
-                                acc_producer_state
-                            )
 
                 #
                 # Advance to next tile
@@ -1655,10 +1613,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 for idx in cutlass.range(4, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
@@ -1803,11 +1757,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                             scale_consumer_state
                         )
 
-                    acc_consumer_state.reset_count()
-                    peek_acc_full_status = cutlass.Boolean(1)
-                    if acc_consumer_state.count < k_tile_cnt:
-                        peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
-
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Set tensor memory buffer for current tile
                         # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
@@ -1840,11 +1789,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                         cute.copy(scale_atom_copy, tTR_sSFA_slice, tTR_rSFA_)
                         cute.copy(scale_atom_copy, tTR_sSFB_slice, tTR_rSFB_)
 
-                        #
-                        # Wait for accumulator buffer full
-                        #
-
-                        acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                        acc_pipeline.consumer_wait(acc_consumer_state)
 
                         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
@@ -1888,15 +1833,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                         #
                         # Async arrive accumulator buffer empty
                         #
-                        with cute.arch.elect_one():
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                        release_accumulator(acc_pipeline, acc_consumer_state)
                         acc_consumer_state.advance()
-
-                        peek_acc_full_status = cutlass.Boolean(1)
-                        if acc_consumer_state.count < k_tile_cnt:
-                            peek_acc_full_status = acc_pipeline.consumer_try_wait(
-                                acc_consumer_state
-                            )
 
                     tRT_tAcc = tRT_tAcc_base[(None, None, None, None, None, 0)]
                     tRT_tAcc = cute.group_modes(tRT_tAcc, 3, cute.rank(tRT_tAcc))
@@ -1905,10 +1843,12 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     # Wait for epilogue buffer empty
                     #
                     epi_pipeline.producer_acquire(epi_producer_state)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     # copy the accumulator to tensor memory buffer
                     cute.copy(tiled_copy_r2t, tTR_rAcc_final, tRT_tAcc)
                     cute.arch.fence_view_async_tmem_store()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
                     #
                     # Async arrive epilogue buffer full
@@ -1923,10 +1863,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     for idx in cutlass.range(4, unroll_full=True):
                         tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                     is_valid_tile = tile_info[3] == 1
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
                     tile_info_pipeline.consumer_release(tile_info_consumer_state)
                     tile_info_consumer_state.advance()
 
@@ -2068,6 +2004,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     # Wait for accumulator buffer full
                     #
                     epi_pipeline.consumer_wait(epi_consumer_state)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                     tTR_cC_tile = None
@@ -2098,7 +2035,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                         )
                     else:
                         subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-                        for subtile_idx in cutlass.range(subtile_cnt):
+                        for subtile_idx in cutlass.range_constexpr(subtile_cnt):
                             # Load accumulator from tensor memory buffer to register.
                             tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
                             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
@@ -2139,7 +2076,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     # Async arrive accumulator buffer empty
                     #
                     if cutlass.const_expr(not self.fp8_quantize_1x128):
-                        epi_pipeline.consumer_release(epi_consumer_state)
+                        release_accumulator(epi_pipeline, epi_consumer_state)
                         epi_consumer_state.advance()
 
                     #
@@ -2149,10 +2086,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     for idx in cutlass.range(4, unroll_full=True):
                         tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                     is_valid_tile = tile_info[3] == 1
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
                     tile_info_pipeline.consumer_release(tile_info_consumer_state)
                     tile_info_consumer_state.advance()
 
@@ -2312,11 +2245,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             if scale_consumer_state.count < k_tile_cnt:
                 peek_scale_full_status = scale_pipeline.consumer_try_wait(scale_consumer_state)
 
-            acc_consumer_state.reset_count()
-            peek_acc_full_status = cutlass.Boolean(1)
-            if acc_consumer_state.count < k_tile_cnt:
-                peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
-
             for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                 #
                 # Wait for scale buffer full
@@ -2333,7 +2261,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Wait for accumulator buffer full
                 #
-                acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                acc_pipeline.consumer_wait(acc_consumer_state)
 
                 #
                 # Update this half's accumulator by the scale factor in subtiles
@@ -2368,13 +2296,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Async arrive accumulator buffer empty
                 #
-                with cute.arch.elect_one():
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
-
-                peek_acc_full_status = cutlass.Boolean(1)
-                if acc_consumer_state.count < k_tile_cnt:
-                    peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
 
             #
             # Store this half in subtiles
@@ -2422,10 +2345,6 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             for idx in cutlass.range(4, unroll_full=True):
                 tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -2505,8 +2424,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         # The complete row is now independent of TMEM. Release it before the
         # quantization and global stores so accumulator-update warps can begin
         # publishing the next persistent tile.
-        cute.arch.fence_view_async_tmem_load()
-        epi_pipeline.consumer_release(epi_consumer_state)
+        release_accumulator(epi_pipeline, epi_consumer_state)
         epi_consumer_state.advance()
 
         block_absmax = cute.arch.fmax(local_absmax, cutlass.Float32(1e-10))
@@ -2613,12 +2531,14 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 self.acc_dtype,
             )
         else:
+            # Keep load and store partitions aligned for the same register accumulator.
+            repetition = tcgen05.copy.Repetition(16)
             tmem_load_atom = cute.make_copy_atom(
-                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)),
+                tcgen05.copy.Ld32x32bOp(repetition),
                 self.acc_dtype,
             )
             tmem_store_atom = cute.make_copy_atom(
-                tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(32)),
+                tcgen05.copy.St32x32bOp(repetition),
                 self.acc_dtype,
             )
 

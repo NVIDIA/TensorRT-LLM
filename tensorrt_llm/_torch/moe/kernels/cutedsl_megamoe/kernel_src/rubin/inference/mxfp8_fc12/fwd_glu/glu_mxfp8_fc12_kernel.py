@@ -23,6 +23,7 @@ from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 
 from ......api import ImplDesc, ProblemDesc
 from ......communication.nvlink_domain.token_comm import TokenCommArgs
+from ......helpers.cluster_pipeline import make_accumulator_pipeline
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.dsl_helpers import spin_wait, tma_multicast_mask
 from ......helpers.iket_compat import iket
@@ -2467,7 +2468,7 @@ class Sm107Mxfp8GluFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_pipeline_stages,
             producer_group=acc_pipeline_producer_group,
@@ -3667,3 +3668,10 @@ class Sm107Mxfp8GluFc12Kernel:
                 lane_idx=lane_idx,
                 tidx=tidx,
             )
+
+
+Sm107Mxfp8GluFc12Kernel.kernel.set_name_prefix(
+    Sm107Mxfp8GluFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

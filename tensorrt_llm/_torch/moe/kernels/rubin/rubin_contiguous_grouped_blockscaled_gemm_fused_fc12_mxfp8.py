@@ -75,6 +75,8 @@ from cutlass.pipeline import (
 from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
+
 from ..cutedsl_megamoe.helpers.cluster_pipeline import (
     consumer_release_cluster,
     consumer_wait_cluster,
@@ -855,7 +857,7 @@ by scheduler metadata rather than mapping values.
 """
 
 
-class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
+class Sm107Mxfp8FusedFc12Kernel:
     """Rubin (SM107) fused FC1+FC2 persistent MoE kernel.
 
     The initial executable skeleton retains the proven 128dp FC1 data path.
@@ -2357,7 +2359,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -4552,7 +4554,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -4624,8 +4626,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             )
                         cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -4969,7 +4970,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
         # SFA SMEM is plain linear (M, row_bytes) with the row pitch padded to
         # the 16-byte Cp128x128b lane width (see _fc1_sfa_row_bytes).
-        sf_bytes_per_row = Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel._fc1_sfa_row_bytes(
+        sf_bytes_per_row = Sm107Mxfp8FusedFc12Kernel._fc1_sfa_row_bytes(
             cta_tile_shape_mnk[2], sf_vec_size, sf_dtype
         )
         fc1_sfa_bytes_per_stage_one = cta_tile_shape_mnk[0] * sf_bytes_per_row
@@ -5331,3 +5332,12 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_c_major,
             fc2_c_major,
         )
+
+
+Sm107Mxfp8FusedFc12Kernel.kernel.set_name_prefix(
+    Sm107Mxfp8FusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel = Sm107Mxfp8FusedFc12Kernel

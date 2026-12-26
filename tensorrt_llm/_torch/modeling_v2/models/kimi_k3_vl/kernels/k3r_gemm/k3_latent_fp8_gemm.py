@@ -57,6 +57,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 #: K extent of one pipeline stage; also the activation / weight scale block length.
 CTA_K = 128
@@ -1187,6 +1188,7 @@ class K3Fp8LatentGemmKernel:
             buf = ti % self.acc_bufs
             if ti >= self.acc_bufs:
                 cute.arch.mbarrier_wait(acc_empty + buf, ((ti // self.acc_bufs) & 1) ^ 1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tCtAcc = cute.make_tensor(acc_tmem_ptr + buf * self.bn, acc_layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for _kt in cutlass.range(self.kt_total, unroll=1):
@@ -1276,6 +1278,7 @@ class K3Fp8LatentGemmKernel:
                         aux0_ptr, aux1_ptr, m_tile, col0 + j * blk, m, q
                     )
             cute.arch.mbarrier_wait(acc_full + buf, (ti // self.acc_bufs) & 1)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             cute.copy(
                 tiled_t2r, thr_t2r.partition_S(cute.local_tile(tAcc, (BM, blk), (0, 0))), rBuf[0]
             )
@@ -1303,6 +1306,7 @@ class K3Fp8LatentGemmKernel:
                     )
             # Every TMEM load of this buffer has completed (fence above); release it.
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.sync_warp()
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(acc_empty + buf)
@@ -1374,6 +1378,13 @@ class K3Fp8LatentGemmKernel:
                 _stg_v4_b32(out_ptr.toint() + (Int64(r) * self.n + Int64(c)) * 2, *o)
         # The staging rows are rewritten by the next block.
         cute.arch.sync_warp()
+
+
+K3Fp8LatentGemmKernel.kernel.set_name_prefix(
+    K3Fp8LatentGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _s2t_partition_sf(sSF: cute.Tensor, tSF: cute.Tensor):

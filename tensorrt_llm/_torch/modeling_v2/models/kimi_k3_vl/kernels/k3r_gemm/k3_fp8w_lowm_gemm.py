@@ -100,6 +100,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from ..k3r_comm import k3_lamport_ar
 from .k3_latent_fp8_gemm import (
@@ -1690,8 +1691,10 @@ class K3Fp8wLowMGemmKernel(_FusedStoreMixin):
         rAcc = cute.make_rmem_tensor(tTR_cAcc.shape, cutlass.Float32)
 
         cute.arch.mbarrier_wait(acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute.copy(tiled_t2r, tTR_tAcc, rAcc)
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(tmem_free)
@@ -1951,6 +1954,13 @@ class K3Fp8wLowMGemmKernel(_FusedStoreMixin):
                     one_shot,
                 )
                 k3_lamport_ar.push_v4(dst, *w, one_shot)
+
+
+K3Fp8wLowMGemmKernel.kernel.set_name_prefix(
+    K3Fp8wLowMGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2831,6 +2841,7 @@ class K3Fp8wMidMGemmKernel(_FusedStoreMixin):
                 store_cols = Int32(0)
 
         cute.arch.mbarrier_wait(storage.acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         if cutlass.const_expr(S > 1):
             # Every CTA's rings are dead once its MMAs completed: the weight ring becomes
             # the mailbox. Tell the peers, then wait for theirs before pushing partials.
@@ -2888,6 +2899,7 @@ class K3Fp8wMidMGemmKernel(_FusedStoreMixin):
                                 mbar_addr,
                                 c % S,
                             )
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(storage.tmem_free)
@@ -3020,6 +3032,13 @@ class K3Fp8wMidMGemmKernel(_FusedStoreMixin):
                     one_shot,
                 )
                 k3_lamport_ar.push_v4(dst, w0, w1, w2, w3, one_shot)
+
+
+K3Fp8wMidMGemmKernel.kernel.set_name_prefix(
+    K3Fp8wMidMGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------

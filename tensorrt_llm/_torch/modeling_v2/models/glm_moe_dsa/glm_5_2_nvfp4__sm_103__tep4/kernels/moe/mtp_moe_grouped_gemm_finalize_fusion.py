@@ -910,6 +910,7 @@ def mtp_moe_grouped_gemm_finalize_fusion_kernel(
                 time_limit=10_000_000,
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # TMEM column base for the accumulator write region.
             cur_base_col_id = base_col_id + acc_stage_idx * cols_per_acc_stage
@@ -1094,6 +1095,7 @@ def mtp_moe_grouped_gemm_finalize_fusion_kernel(
                 acc_full_mbar_ptr.subview(acc_stage_idx), acc_full_phase_bit
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # TMEM column base for this acc_stage
             cur_base_col_id = base_col_id + acc_stage_idx * cols_per_acc_stage
@@ -1220,6 +1222,8 @@ def mtp_moe_grouped_gemm_finalize_fusion_kernel(
             # Signal acc_empty: all T2R reads done, MMA can reuse this acc_stage.
             # Finalize writes only depend on RMEM / scratch, so release the acc
             # stage as soon as T2R is complete.
+            prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             prims.mbarrier_arrive(acc_empty_mbar_ptr.subview(acc_stage_idx))
 
             if cutlass.const_expr(use_blkred):

@@ -10,14 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from tensorrt_llm._torch.moe import live_rows
-
 pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[6]
 
 
 def test_kernel_rule_is_the_engine_rule():
+    from tensorrt_llm._torch.moe import live_rows
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.live_rows import (
         live_row_count_host,
     )
@@ -158,3 +157,149 @@ def test_role_join_precedes_tail_reset() -> None:
         ast.literal_eval(call.args[0]) for call in _calls(helper, "workspace.reset_tail_space")
     }
     assert spans == {"shared", "local"}
+
+
+def test_accumulator_release_elects_after_warp_sync() -> None:
+    """An elected arrival must cover the loads issued by the entire warp."""
+    path = ROOT / "tensorrt_llm/_torch/kernels/tmem_pipeline.py"
+    release = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "release_accumulator_warp"
+    )
+    drain, fence, sync, election = release.body[-4:]
+    assert _calls(drain, "cute.arch.fence_view_async_tmem_load")
+    (fence_call,) = _calls(fence, "prims.tcgen05_fence")
+    assert ast.unparse(fence_call.args[0]) == "prims.Tcgen05Fence.BEFORE_THREAD_SYNC"
+    assert _calls(sync, "cute.arch.sync_warp")
+    assert isinstance(election, ast.With) and _calls(election, "cute.arch.elect_one")
+    assert _calls(election, "pipe.consumer_release")
+
+
+@pytest.mark.parametrize("arch", ["blackwell", "rubin"])
+def test_megamoe_tmem_handoffs(arch: str) -> None:
+    """Check the FC1, FC2 and deduplicated FC2 paths, including early releases."""
+    directory = _MEGA.parents[2] / arch / "inference/mega"
+    for suffix in ("", "_dedup"):
+        tree = ast.parse((directory / f"{_EPI.stem}{suffix}.py").read_text())
+        events = []
+        for node in sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.Call)), key=lambda n: n.lineno
+        ):
+            name = ast.unparse(node.func)
+            if name == "prims.tcgen05_fence":
+                events.append(ast.unparse(node.args[0]).split(".")[-1])
+            elif name in (
+                "acc_pipeline.consumer_wait",
+                "acc_pipeline.consumer_release",
+                "cute.arch.fence_view_async_tmem_load",
+            ):
+                events.append(name.split(".")[-1])
+        assert "consumer_wait" in events
+        if not suffix:
+            assert events.count("consumer_release") >= 2
+        for i, event in enumerate(events):
+            if event == "consumer_release":
+                assert events[i - 2 : i] == ["fence_view_async_tmem_load", "BEFORE_THREAD_SYNC"]
+
+
+def test_two_cta_accumulator_scope() -> None:
+    """Keep full-barrier acquires on probe hits and return the stage to the peer at cluster scope."""
+    helpers = _MEGA.parents[3] / "helpers/cluster_pipeline.py"
+    tree = ast.parse(helpers.read_text())
+    assert not any(
+        isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tensorrt_llm")
+        for node in ast.walk(tree)
+    )
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    base = classes["_AccumulatorPipeline"]
+    peer = classes["_TwoCtaUmmaPipeline"]
+    assert ast.unparse(peer.bases[0]) == base.name
+    base_methods = {n.name: n for n in base.body if isinstance(n, ast.FunctionDef)}
+    peer_methods = {n.name: n for n in peer.body if isinstance(n, ast.FunctionDef)}
+    for methods in (base_methods, peer_methods):
+        assert "consumer_try_wait" not in methods
+        assert "AFTER_THREAD_SYNC" in ast.unparse(methods["producer_acquire"].body[-1])
+    assert "consumer_wait" not in peer_methods
+    wait = base_methods["consumer_wait"]
+    assert _calls(wait.body[-2], "super().consumer_wait")
+    assert "AFTER_THREAD_SYNC" in ast.unparse(wait.body[-1])
+    (arrive,) = _calls(peer_methods["consumer_release"], "cute.arch.mbarrier_arrive")
+    assert any(
+        kw.arg == "scope" and ast.unparse(kw.value).endswith(".CLUSTER") for kw in arrive.keywords
+    )
+
+
+def test_shared_accumulator_handoffs() -> None:
+    """Guard both helper entry points and check their use in the kernel call sites."""
+    root = ROOT / "tensorrt_llm/_torch"
+    tree = ast.parse((root / "kernels/tmem_pipeline.py").read_text())
+    pipe = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AccumulatorPipeline"
+    )
+    methods = {n.name: n for n in pipe.body if isinstance(n, ast.FunctionDef)}
+    for method in ("consumer_wait", "producer_acquire"):
+        wait, fence = methods[method].body[-2:]
+        assert _calls(wait, f"super().{method}")
+        assert "AFTER_THREAD_SYNC" in ast.unparse(fence)
+    release = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "release_accumulator"
+    )
+    drain, fence, arrive = release.body[-3:]
+    assert _calls(drain, "cute.arch.fence_view_async_tmem_load")
+    assert "BEFORE_THREAD_SYNC" in ast.unparse(fence)
+    assert _calls(arrive, "pipe.consumer_release")
+
+    checked = set()
+    for path in root.rglob("*.py"):
+        source = path.read_text()
+        if "tmem_pipeline import" not in source or "consumer_wait(" not in source:
+            continue
+        tree = ast.parse(source)
+        calls = sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.Call)), key=lambda n: n.lineno
+        )
+        names = [ast.unparse(call.func) for call in calls]
+        releases = {
+            ast.unparse(call.args[0])
+            for call, name in zip(calls, names, strict=True)
+            if name in ("release_accumulator", "release_accumulator_warp")
+        }
+        for i, name in enumerate(names):
+            obj, _, op = name.rpartition(".")
+            if obj not in ("acc_pipeline", "acc_pipe", "fc2_acc_pipeline"):
+                continue
+            if op in ("producer_acquire", "consumer_wait"):
+                checked.add(path.name)
+                if op == "consumer_wait":
+                    assert obj in releases or f"{obj}.consumer_release" in names, path
+                if "make_accumulator_pipeline" not in names:
+                    assert "AFTER_THREAD_SYNC" in ast.unparse(calls[i + 1]), path
+            elif op == "consumer_release":
+                assert "BEFORE_THREAD_SYNC" in ast.unparse(calls[i - 3]), path
+                assert names[i - 2 : i] == ["cute.arch.sync_warp", "cute.arch.elect_one"], path
+    assert {"fc1.py", "fc2.py", "blockwise_gemm.py", "dense_gemm_persistent.py"} <= checked
+
+
+@pytest.mark.parametrize(
+    "kernel, acquires",
+    [
+        ("moe/moe_prefill_router_partials", 2),
+        ("moe/moe_decode_router_partials", 1),
+        ("gemm/moe_prefill_shared", 2),
+        ("gemm/moe_prefill_shared_splitk", 1),
+        ("gemm/_projection_tcgen05_template", 1),
+    ],
+)
+def test_glm_accumulator_handoffs(kernel: str, acquires: int) -> None:
+    """These direct TCGEN05 users bypass the shared accumulator pipeline."""
+    glm = ROOT / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4"
+    tree = ast.parse((glm / f"kernels/{kernel}.py").read_text())
+    fences = sorted(_calls(tree, "prims.tcgen05_fence"), key=lambda n: n.lineno)
+    assert [ast.unparse(call.args[0]).split(".")[-1] for call in fences] == [
+        *(["AFTER_THREAD_SYNC"] * acquires),
+        "BEFORE_THREAD_SYNC",
+    ]
+    (load,) = _calls(tree, "prims.tcgen05_ld")
+    (drain,) = _calls(tree, "prims.tcgen05_wait")
+    assert fences[-2].lineno < load.lineno < drain.lineno < fences[-1].lineno

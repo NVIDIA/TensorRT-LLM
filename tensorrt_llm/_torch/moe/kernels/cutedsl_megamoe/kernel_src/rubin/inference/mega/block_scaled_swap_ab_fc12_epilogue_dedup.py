@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Dedup FC2 epilogue: SMEM-staged subtiles pushed with one ``cp.async.bulk`` per token. ``dst_token_cnt == 1``
 rows go straight to the source rank's ``pre_reduced[src_token][my_rank]``, others into the local order buffer
 ``[T, R, chunks_per_row, K, chunk]`` for the combine warps. Top-k scores are applied at FC1 only."""
@@ -15,7 +16,6 @@ from cutlass.cutlass_dsl import Int32, Int64
 from .....api import ImplDesc, ProblemDesc
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
 from .....communication.token_protocol import TokenSrcMetadata
-from .....helpers.iket_compat import iket
 from .....helpers.ptx_helpers import cp_async_bulk_s2g, cp_reduce_async_bulk_add_bf16_s2g
 from ....function_mapping import FunctionMapping
 from ....schedulers.fc12_mapping import SwapAbFc12WorkTileInfo
@@ -258,7 +258,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
             tmem_acc_tensor, (self._EpilogueFc2HiddenTileSize, self._EpilogueTokenTileSize)
         )[None, None, 0, None]
         acc_pipeline.consumer_wait(acc_consumer_state, acc_ready)
-        # Read the metadata only after the accumulator wait: under PDL the router may still be pushing records.
+        # The epilogue acquired the router metadata before processing its first routed tile.
         router = router.prefetch()
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):

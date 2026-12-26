@@ -97,6 +97,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from ... import cute_dsl_utils
 from ...build_pool import process_built
@@ -1576,8 +1577,10 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
         rAcc = cute.make_rmem_tensor(tTR_cAcc.shape, cutlass.Float32)
 
         cute.arch.mbarrier_wait(acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute.copy(tiled_t2r, tTR_tAcc, rAcc)
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(tmem_free)
@@ -1690,6 +1693,13 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
             if q == 0:
                 # The staging buffer must stay valid until the copies have read it.
                 _bulk_wait_read()
+
+
+Fp8BlockScaleLowMGemmKernel.kernel.set_name_prefix(
+    Fp8BlockScaleLowMGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2709,6 +2719,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                 store_cols = Int32(0)
 
         cute.arch.mbarrier_wait(storage.acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         if cutlass.const_expr(S > 1):
             # Every CTA's rings are dead once its MMAs completed: the weight ring becomes
             # the mailbox. Tell the peers, then wait for theirs before pushing partials.
@@ -2766,6 +2777,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                                 mbar_addr,
                                 c % S,
                             )
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(storage.tmem_free)
@@ -2822,6 +2834,13 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                             col = (p & 15) * 16
                             w0, w1, w2, w3 = _lds_v4_b32(out_base + t * (MMA_M * 2) + col)
                             _stg_v4_b32(out_gmem + Int64(t) * row_stride + col, w0, w1, w2, w3)
+
+
+Fp8BlockScaleMidMGemmKernel.kernel.set_name_prefix(
+    Fp8BlockScaleMidMGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------

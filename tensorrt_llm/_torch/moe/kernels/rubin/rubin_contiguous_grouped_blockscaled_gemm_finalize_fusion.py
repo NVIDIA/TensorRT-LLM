@@ -76,6 +76,11 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    release_accumulator_warp,
+)
+
 # ============================================================================
 # Inline utility functions
 # ============================================================================
@@ -963,7 +968,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1617,9 +1622,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         cute.arch.fence_proxy("async.shared", space="cta")
 
                 # Async arrive accumulator buffer empty
-                cute.arch.fence_view_async_tmem_load()
-                with cute.arch.elect_one():
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator_warp(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
@@ -1980,6 +1983,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             return False
 
         return True
+
+
+Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ============================================================================

@@ -74,6 +74,8 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline
+
 from ..hop_routing import routed_moe as hop_routed_mod
 from ..routed_moe import ptx
 from ..routed_moe.kernel_xc import (
@@ -441,7 +443,7 @@ class SharedPrefetchExpertClusterKernel(hop_routed_mod._kernel_class()):
             tx_count=A_STAGE_BYTES + SFA_STAGE_BYTES,
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        acc_pipe = pipeline.PipelineUmmaAsync.create(
+        acc_pipe = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar.data_ptr(),
             num_stages=self.acc_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -743,3 +745,10 @@ class SharedPrefetchExpertClusterKernel(hop_routed_mod._kernel_class()):
                     Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
                 )
                 cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+
+
+SharedPrefetchExpertClusterKernel.kernel.set_name_prefix(
+    SharedPrefetchExpertClusterKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

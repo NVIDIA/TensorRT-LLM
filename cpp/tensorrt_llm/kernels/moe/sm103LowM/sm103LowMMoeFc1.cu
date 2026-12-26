@@ -540,7 +540,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
             if (accStep >= kNumAcc)
             {
                 uint32_t const aph = ((accStep >> 1) - 1) & 1U;
-                detail::mbarWait(&sm.accEmpty[aidx], aph);
+                detail::waitAccumulator(&sm.accEmpty[aidx], aph);
             }
             uint32_t const tmemAcc = tmemBase + aidx * kTileN;
 
@@ -581,12 +581,12 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            detail::mbarWait(&sm.accEmpty[last & 1], (last >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            detail::mbarWait(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
+            detail::waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
         detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -610,7 +610,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1U;
-            detail::mbarWait(&sm.accFull[aidx], aph);
+            detail::waitAccumulator(&sm.accFull[aidx], aph);
 
             float const a1V = __ldg(alpha1 + ex);
             float const cV = __ldg(scaleC + ex);
@@ -622,8 +622,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
                 float v0 = 0.0F;
                 float v1 = 0.0F;
                 detail::tcgen05LdX2(tmemBase + tmemRowOff + aidx * kTileN, v0, v1);
-                detail::tcgen05WaitLd();
-                detail::mbarArrive(&sm.accEmpty[aidx]);
+                detail::releaseAccumulator(&sm.accEmpty[aidx]);
                 ++accStep;
 
                 if (rows >= 1)
@@ -641,8 +640,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
             {
                 float rAcc[8];
                 detail::tcgen05LdX8(tmemBase + tmemRowOff + aidx * kTileN, rAcc);
-                detail::tcgen05WaitLd();
-                detail::mbarArrive(&sm.accEmpty[aidx]);
+                detail::releaseAccumulator(&sm.accEmpty[aidx]);
                 ++accStep;
 
                 int const effRows = (rows > kTileN) ? kTileN : rows;

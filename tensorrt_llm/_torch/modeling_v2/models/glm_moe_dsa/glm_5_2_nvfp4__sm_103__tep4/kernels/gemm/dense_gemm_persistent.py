@@ -41,6 +41,11 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Constexpr, Int32, const_expr
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    release_accumulator_warp,
+)
+
 from ..common import cvt_ptx
 from ..common import self_attn_prefill_act_quant_mxf8 as _mxf8
 
@@ -188,7 +193,7 @@ def _compute_stages(
 
 
 # ---------------------------------------------------------------------------
-# GLM-owned TMA-store epilogue: library path for every C dtype, exact
+# GLM-owned TMA-store epilogue: single-round path with optional side outputs, exact
 # FP32 -> BF16 -> E4M3 word-packed path for Float8E4M3FN (FP8 q-base), and the
 # BF16 store plus an MXF8 side output for a kernel carrying ``glm_mxf8_side``
 # (decode V-B writing o_proj's MXF8 operand next to its BF16 output): once the
@@ -225,9 +230,9 @@ def epilogue_tma_store(
     tCcC: Optional[cute.Tensor] = None,
 ) -> pipeline.PipelineState:
     """Dispatch: exact double-round for FP8 C (unless ``glm_fp8_single_round``), the BF16 store
-    plus an MXF8 side output for a kernel carrying ``glm_mxf8_side``, the BF16 store plus the
+    with optional MXF8 side output for ``glm_mxf8_side``, the BF16 store plus the
     indexer columns' side output for a kernel carrying ``glm_ix_side`` (``tCcC``: the C
-    coordinate partition), else the library epilogue."""
+    coordinate partition), else the fenced single-round store."""
     if const_expr(getattr(gemm_kernel, "glm_ix_side", None) is not None):
         return epilogue_tma_store_ix_side(
             gemm_kernel,
@@ -238,23 +243,6 @@ def epilogue_tma_store(
             sC,
             tCgC_base,
             tCcC,
-            epi_tile,
-            num_tiles_executed,
-            epilogue_op,
-            mma_tile_coord_mnl,
-            acc_consumer_state,
-            acc_pipeline,
-            c_pipeline,
-        )
-    if const_expr(getattr(gemm_kernel, "glm_mxf8_side", None) is not None):
-        return epilogue_tma_store_mxf8_side(
-            gemm_kernel,
-            epi_tidx,
-            warp_idx,
-            tma_atom_c,
-            tCtAcc_base,
-            sC,
-            tCgC_base,
             epi_tile,
             num_tiles_executed,
             epilogue_op,
@@ -284,7 +272,7 @@ def epilogue_tma_store(
             c_pipeline,
         )
     else:
-        return sm100_epilogue.epilogue_tma_store(
+        return epilogue_tma_store_fenced(
             gemm_kernel,
             epi_tidx,
             warp_idx,
@@ -445,8 +433,7 @@ def epilogue_tma_store_fp8_word_packed(
     #
     # Async arrive accumulator buffer empty
     #
-    with cute.arch.elect_one():
-        acc_pipeline.consumer_release(acc_consumer_state)
+    release_accumulator_warp(acc_pipeline, acc_consumer_state)
     acc_consumer_state.advance()
     return acc_consumer_state
 
@@ -527,7 +514,7 @@ def _mxf8_side_store_subtile(
 
 
 @cute.jit
-def epilogue_tma_store_mxf8_side(
+def epilogue_tma_store_fenced(
     gemm_kernel: Any,
     epi_tidx: Int32,
     warp_idx: Int32,
@@ -543,11 +530,11 @@ def epilogue_tma_store_mxf8_side(
     acc_pipeline: pipeline.PipelineAsync,
     c_pipeline: pipeline.PipelineTmaStore,
 ) -> pipeline.PipelineState:
-    """Library ``epilogue_tma_store`` body (BF16 C, no SFD) plus the MXF8 side output of
-    every subtile (``_mxf8_side_store_subtile``) between its smem store and its TMA store."""
+    """Store FP32, BF16 or single-round FP8 subtiles with an optional BF16-to-MXF8 side output."""
     side = gemm_kernel.glm_mxf8_side
-    assert not gemm_kernel.use_2cta_instrs, "MXF8 side output: 1-CTA MMA only"
-    assert gemm_kernel.c_dtype is cutlass.BFloat16, "MXF8 side output: BF16 C only"
+    if const_expr(side is not None):
+        assert gemm_kernel.c_dtype is cutlass.BFloat16
+        assert not gemm_kernel.use_2cta_instrs, "MXF8 side output: 1-CTA MMA only"
     tCgC = sm100_epilogue.transform_partitioned_tensor_layout(tCgC_base)
     tCtAcc = sm100_epilogue.transform_partitioned_tensor_layout(tCtAcc_base)
 
@@ -608,17 +595,18 @@ def epilogue_tma_store_mxf8_side(
         )
         epilog_sync_barrier.arrive_and_wait()
 
-        # MXF8 side output of this subtile from the BF16 smem copy every thread now sees;
-        # the reads finish before the barrier below, so the buffer is not yet reused.
-        _mxf8_side_store_subtile(
-            sC[(None, None, c_buffer)],
-            epi_tidx,
-            (mma_tile_coord_mnl[0] * epi_m_cnt + subtile_idx % epi_m_cnt) * epi_tile_m,
-            (mma_tile_coord_mnl[1] * epi_n_cnt + subtile_idx // epi_m_cnt) * epi_tile_n,
-            mma_tile_coord_mnl[2],
-            side,
-            num_epi_threads,
-        )
+        if const_expr(side is not None):
+            # MXF8 side output of this subtile from the BF16 smem copy every thread now sees;
+            # the reads finish before the barrier below, so the buffer is not yet reused.
+            _mxf8_side_store_subtile(
+                sC[(None, None, c_buffer)],
+                epi_tidx,
+                (mma_tile_coord_mnl[0] * epi_m_cnt + subtile_idx % epi_m_cnt) * epi_tile_m,
+                (mma_tile_coord_mnl[1] * epi_n_cnt + subtile_idx // epi_m_cnt) * epi_tile_n,
+                mma_tile_coord_mnl[2],
+                side,
+                num_epi_threads,
+            )
 
         if warp_idx == gemm_kernel.epilogue_warp_id[0]:
             cute.copy(
@@ -632,8 +620,7 @@ def epilogue_tma_store_mxf8_side(
 
     epilog_sync_barrier.arrive_and_wait()
 
-    with cute.arch.elect_one():
-        acc_pipeline.consumer_release(acc_consumer_state)
+    release_accumulator_warp(acc_pipeline, acc_consumer_state)
     acc_consumer_state.advance()
     return acc_consumer_state
 
@@ -749,7 +736,7 @@ def epilogue_tma_store_ix_side(
     acc_pipeline: pipeline.PipelineAsync,
     c_pipeline: pipeline.PipelineTmaStore,
 ) -> pipeline.PipelineState:
-    """Library ``epilogue_tma_store`` body (BF16 C, no SFD; as ``epilogue_tma_store_mxf8_side``)
+    """Library ``epilogue_tma_store`` body (BF16 C, no SFD; as ``epilogue_tma_store_fenced``)
     with the tile's accumulators first summed into registers: one accumulator for a C tile,
     ``k_parts`` (in chain order, fp32) for an indexer tile.  Each accumulator is released as
     soon as it is read.  Then per subtile: the indexer tiles' side stores, and for every tile
@@ -815,9 +802,7 @@ def epilogue_tma_store_ix_side(
         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
         for i in cutlass.range_constexpr(nfrag):
             tTR_rSum[i, s] = tTR_rAcc[i]
-    cute.arch.fence_view_async_tmem_load()
-    with cute.arch.elect_one():
-        acc_pipeline.consumer_release(acc_consumer_state)
+    release_accumulator_warp(acc_pipeline, acc_consumer_state)
     acc_consumer_state.advance()
     for _chain in cutlass.range(1, n_acc, 1, unroll=1):
         acc_pipeline.consumer_wait(acc_consumer_state)
@@ -827,9 +812,7 @@ def epilogue_tma_store_ix_side(
             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
             for i in cutlass.range_constexpr(nfrag):
                 tTR_rSum[i, s] = tTR_rSum[i, s] + tTR_rAcc[i]
-        cute.arch.fence_view_async_tmem_load()
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_consumer_state)
+        release_accumulator_warp(acc_pipeline, acc_consumer_state)
         acc_consumer_state.advance()
 
     num_prev_subtiles = num_tiles_executed * subtile_cnt
@@ -986,9 +969,9 @@ class PersistentDenseGemmKernel:
         if signal_after_wait_pdl and not (wait_for_prior_pdl and signal_next_pdl):
             raise ValueError("signal_after_wait_pdl needs a wait-and-signal role")
         # decode act-quant fusion: the epilogue also writes the output as MXF8
-        # (``epilogue_tma_store_mxf8_side``); set by the PDL-chain factory
+        # (``epilogue_tma_store_fenced``); set by the PDL-chain factory
         self.glm_mxf8_side = None
-        # FP8 C rounded once (FP32 -> E4M3 RN satfinite, the library epilogue) instead of the
+        # FP8 C rounded once (FP32 -> E4M3 RN satfinite) instead of the
         # FP32 -> BF16 -> E4M3 double round; set by callers whose FP8 C is defined that way
         self.glm_fp8_single_round = False
         # wide decode qkva with the DSA indexer's key / head-weight rows folded in: the tile
@@ -1350,7 +1333,7 @@ class PersistentDenseGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -2074,6 +2057,8 @@ class PersistentDenseGemmKernel:
             self.mma_tiler_mn[1],
         )
         if not self.use_tma_store:
+            if self.use_2cta_instrs:
+                raise testing.CantImplementError("2-CTA MMA requires the fenced TMA store epilogue")
             if not (m % cta_tile_shape_mn[0] == 0 and n % cta_tile_shape_mn[1] == 0):
                 raise testing.CantImplementError(
                     f"Problem shape {m}, {n} must be divisible by cta tile shape {cta_tile_shape_mn} for non TMA store"
@@ -2132,6 +2117,13 @@ class PersistentDenseGemmKernel:
         except testing.CantImplementError:
             return False
         return True
+
+
+PersistentDenseGemmKernel.kernel.set_name_prefix(
+    PersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

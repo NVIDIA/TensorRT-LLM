@@ -22,7 +22,8 @@ The GEMM's TMA-store epilogue writes a ``Float8E4M3FN`` C (the k_b batched
 GEMM writing the FP8 q-base, ``emit_fp8_q_base=True``) through an exact
 FP32 -> BF16 -> E4M3 word-packed path; a kernel carrying ``glm_mxf8_side`` (decode
 V-B writing o_proj's MXF8 operand next to its BF16 output) also writes the MXF8 side
-output; every other C dtype takes the library epilogue.  Callers must opt into one explicit :class:`PersistentPdlRole`.
+output. Other C dtypes use the fenced single-round store.
+Callers must opt into one explicit :class:`PersistentPdlRole`.
 """
 
 from dataclasses import dataclass

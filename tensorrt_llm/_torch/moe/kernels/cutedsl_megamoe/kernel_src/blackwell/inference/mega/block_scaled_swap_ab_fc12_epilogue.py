@@ -15,6 +15,7 @@ from typing import Any, Callable, ClassVar, List, Literal, Optional, Tuple, Type
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass.cutlass_dsl import Int64, T
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import AddressSpace
@@ -1478,6 +1479,8 @@ class SwapABGatedActEpilogue(KernelComponent):
         relay_landing: Optional[cute.Tensor] = None,  # (slot, message, k, hidden) BF16 landing on the rail peer (internode)
         fc2_done_fanout=None,  # internode: fans the fc2_done increments out to the node peers' mirrors (make_tracker)
         shared_args: Optional[dict] = None,
+        metadata_router=None,
+        device_workspace=None,
     ):
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
@@ -1578,17 +1581,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         wait_only_named_barrier = self.epilogue_sync_barrier()
         is_odd_turn = cutlass.Int32(1)
         work_tile_info = sched_consumer.consume_work()
-        # With per-token scales the epilogue runs one work tile ahead on the scheduler ring: the
-        # next tile's scale loads are issued before the current tile is processed, so their
-        # latency hides behind a whole tile instead of sitting in front of the activation. A
-        # prefetch may only be issued once at least one acc wait lies behind it: in the EP kernel
-        # that wait is what orders the pool reads after every rank's router pushes. So the CTA's
-        # first FC1 tile loads its own scales after its acc wait (the one exposed load per CTA) and
-        # prefetches the next tile from there; every other tile is prefetched at the loop top.
+        # Prefetch one tile ahead only after acquiring the router's global writes.
+        # A shared-to-routed transition loads its first scales in the FC1 epilogue.
+        routed_ready = cutlass.Int32(0)
         prefetch_act_scales = cutlass.const_expr(optional_epi_args.fc1_activation_per_token_scale is not None)
         # Whether the CURRENT tile's first-half scales sit in the prefetch registers.
         act_scales_prefetched = cutlass.Int32(0)
-        loop_iteration = cutlass.Int32(0)
 
         if cutlass.const_expr(fc2_done_fanout is not None):
             # Internode: the tracker also increments the node peers' fc2_done mirrors (component-defined).
@@ -1616,6 +1614,13 @@ class SwapABGatedActEpilogue(KernelComponent):
             )
 
         while work_tile_info.is_valid_tile:
+            if routed_ready == cutlass.Int32(0):
+                if (work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)) | (
+                    work_tile_info.phase == cutlass.Int32(BlockPhase.Linear2)
+                ):
+                    if cutlass.const_expr(metadata_router is not None):
+                        metadata_router.wait_for_metadata_ready(device_workspace)
+                    routed_ready = cutlass.Int32(1)
             if cutlass.const_expr(prefetch_act_scales):
                 # The current tile is valid, so the scheduler publishes at least a terminal tile
                 # after it: consuming here cannot block forever. Stage the current tile's scales
@@ -1630,7 +1635,7 @@ class SwapABGatedActEpilogue(KernelComponent):
                     # else: fc1_epi loads + stages this tile after its acc wait, then prefetches
                     # the next one itself (the registers are busy until then).
                     next_act_scales_prefetched = cutlass.Int32(1)
-                elif loop_iteration > cutlass.Int32(0):
+                elif routed_ready == cutlass.Int32(1):
                     fc1_epi.prefetch_act_scales(next_work_tile_info)
                     next_act_scales_prefetched = cutlass.Int32(1)
             if cutlass.const_expr(self.overlapping_accum):
@@ -1682,7 +1687,6 @@ class SwapABGatedActEpilogue(KernelComponent):
                 )
             if cutlass.const_expr(prefetch_act_scales):
                 act_scales_prefetched = next_act_scales_prefetched
-                loop_iteration = loop_iteration + cutlass.Int32(1)
             prev_work_tile_info = work_tile_info
             cur_was_linear1 = prev_work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
             cur_was_shared = is_shared
@@ -1945,9 +1949,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
         acc_pipeline.consumer_wait(acc_consumer_state)
         if cutlass.const_expr(act_scale_tensor is not None):
-            # The acc wait orders these pool reads after the router's writes (dispatch pulled these
-            # tokens only after metadata_ready). Exposed once per CTA: the next tile's prefetch is
-            # issued right here, so every later FC1 tile finds its scales already in registers.
+            # Metadata is acquired in run before the first routed tile.
             if act_scales_staged == cutlass.Int32(0):
                 self.prefetch_act_scales(work_tile_info)
                 self.stage_act_scales(work_tile_info)
@@ -1979,6 +1981,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
             # Release acc to next MMA unconditionally.
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
             # preload_subtile_second: same 128 tmem_dp x 64 tmem_col footprint, but for
@@ -2030,6 +2033,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # Non-overlap-path release: at the natural task-tile boundary.
         if cutlass.const_expr(not self.overlapping_accum):
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
@@ -2769,6 +2773,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
 
             # Release acc to next MMA unconditionally.
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
             # Same two-half mapping for the other token subtile. Both preloaded
@@ -2825,6 +2830,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         # Non-overlap-path release: at the natural task-tile boundary.
         if cutlass.const_expr(not self.overlapping_accum):
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
@@ -2847,6 +2853,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             loaded = process_pipeline.tmem_acc_load(tmem_subtile_tensor=tmem_subtile_tensor, epi=self)
             if release_after_ldtm:
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 acc_pipeline.consumer_release(acc_consumer_state)
         else:
             loaded = preload_acc

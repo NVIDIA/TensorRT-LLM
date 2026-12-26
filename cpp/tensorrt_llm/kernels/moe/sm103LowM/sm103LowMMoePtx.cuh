@@ -332,6 +332,21 @@ __device__ __forceinline__ void tcgen05WaitLd()
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 
+//! Wait for the MMA phase and order subsequent TMEM loads.
+__device__ __forceinline__ void waitAccumulator(uint64_t* bar, uint32_t phase)
+{
+    mbarWait(bar, phase);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+}
+
+//! Drain and order TMEM loads before allowing the MMA warp to reuse the stage.
+__device__ __forceinline__ void releaseAccumulator(uint64_t* empty)
+{
+    tcgen05WaitLd();
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    mbarArrive(empty);
+}
+
 __device__ __forceinline__ void stGlobalV2B32(void* ptr, uint32_t w0, uint32_t w1)
 {
     asm volatile("st.global.v2.b32 [%0], {%1, %2};" ::"l"(ptr), "r"(w0), "r"(w1) : "memory");
