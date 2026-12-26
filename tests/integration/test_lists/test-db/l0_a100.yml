@@ -183,6 +183,7 @@ l0_a100:
     - unittest/_torch/visual_gen/test_profiler.py
     - unittest/_torch/visual_gen/test_sleep_gpu.py
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
+    - unittest/_torch/visual_gen/test_output_slots.py
     - unittest/visual_gen/test_media_encoding.py
     - unittest/_torch/visual_gen/test_qwen_image_pipeline_config.py
     # llmapi

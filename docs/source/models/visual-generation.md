@@ -651,6 +651,8 @@ Key components:
 
 VisualGen is a parallel inference subsystem within TensorRT-LLM. It shares low-level primitives (`Mapping`, `QuantConfig`, `Linear`, `RMSNorm`, `ZeroMqQueue`, `TrtllmAttention`) but has its own executor, scheduler (diffusers-based), request types, and pipeline architecture separate from the LLM autoregressive decode path.
 
+By default, rank 0 of the worker group shares the media of each response through new CUDA IPC handles. The client opens and closes these handles for each response. Set `TLLM_VISUAL_GEN_OUTPUT_SLOTS=K` (K > 0) to deliver the media through K fixed device buffers on rank 0 instead. The client maps each buffer one time. A response uses its own handles when no buffer is free. Each slot keeps device memory for the largest media that it delivered. The variable has no effect when rank 0 runs in the client process.
+
 ### Implementing a New Diffusion Model
 
 Adding a new model (e.g., a hypothetical "MyDiT") requires four steps. The framework handles weight loading, parallelism, quantization, and serving automatically once the pipeline is registered.
