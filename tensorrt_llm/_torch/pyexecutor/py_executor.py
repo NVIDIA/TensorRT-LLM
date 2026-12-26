@@ -6145,7 +6145,15 @@ class PyExecutor:
                         and self._agreed_need_adjustment()):
                     self._start_pp_rebalance_drain()
 
-                self.disagg.handle_errors_synced()
+                flush_transfer_errors = self.disagg.handle_errors_synced()
+                if flush_transfer_errors and (not self.gather_all_responses
+                                              or self.dist.tp_size
+                                              == self.dist.world_size):
+                    # Error cleanup can remove the last live request. Publish
+                    # its response before the next fetch can block on an idle
+                    # queue. A TP-uniform vote cannot trigger a wider-world
+                    # response gather; that keeps the existing aligned flush.
+                    self._flush_pending_transfer_responses()
 
                 # Fetch new requests from request queue
                 new_requests = self._fetch_and_activate_new_requests()
@@ -7081,7 +7089,13 @@ class PyExecutor:
         # ``executed_batch is not None`` branch.  handle_executed_batches
         # invokes this helper the same number of times on every rank
         # (broadcast count), so the flushes are rank-symmetric.
-        self.disagg.handle_timeouts_synced()
+        if self.disagg.handle_timeouts_synced() is True and (
+                not self.gather_all_responses
+                or self.dist.tp_size == self.dist.world_size):
+            # Timeout cleanup runs after the batch's response flush and can
+            # remove the last live request. Publish its response before the
+            # next iteration's fetch can block on an idle queue.
+            self._flush_pending_transfer_responses()
         self._flush_iter_stats_synced()
 
     @nvtx_range("wait_on_pp_send_handles")
@@ -9097,13 +9111,15 @@ class PyExecutor:
         today's routing inputs. Otherwise the states are stashed for it. On a
         timeout vote the coordinator fails this rank's drained buffer (an
         empty list on ranks without a timeout, like handle_timeouts_synced).
-        Returns the coordinator's flush-before-idle-fetch flag.
+        Returns True when either an error vote or a packed timeout vote
+        requires flushing buffered transfer responses before an idle fetch.
         """
         flush_transfer_errors = False
         if result.any_error:
             flush_transfer_errors = self.disagg.handle_errors_synced()
         if result.any_timeout:
             self.disagg.fail_timed_out_synced(result.timed_out_requests)
+            flush_transfer_errors = True
         if result.any_error or result.any_timeout:
             self._prefetched_rank_states = None
         else:
@@ -10927,7 +10943,10 @@ class PyExecutor:
                 # enable_packed_sync the timeout buffer is reported and
                 # drained by the next loop-head exchange instead.
                 if not self._packed_sync_enabled:
-                    self.disagg.handle_timeouts_synced()
+                    if self.disagg.handle_timeouts_synced() is True and (
+                            not self.gather_all_responses
+                            or self.dist.tp_size == self.dist.world_size):
+                        self._flush_pending_transfer_responses()
                 # A previous batch deferred on this rank records them instead,
                 # in iteration order.
                 if not can_queue and (self.previous_batch is None
@@ -11660,23 +11679,29 @@ class PyExecutor:
                 self._pending_rank_observations.update(changed)
 
     def _idle_kv_transfer_poll_timeout(self) -> Optional[datetime.timedelta]:
-        """Idle request-queue wait bound while context KV transfers are tracked.
+        """Initial idle request-queue wait bound while disagg work needs polling.
 
-        Returns the KV-transfer poll interval to use as the idle wait when
-        any rank of this engine still tracks a context-only request in the
-        AsyncTransferManager, else None. Under attention DP the ranks own
-        different requests, so the per-rank flags are combined with a TP-wide
-        max; every rank calls this on the (rank-consistent) idle path, so the
-        collective is symmetric. Without attention DP all TP ranks track the
-        same requests and the local flag is authoritative.
+        Returns the KV-transfer poll interval to bound the initial empty-queue
+        read when any rank in this TP group still tracks a context-only request
+        in the AsyncTransferManager, has pending agent recovery, or has pending
+        PP-ring terminations in DisaggPPTerminationHandler, else None. A
+        configured batch_wait_timeout_ms batch-fill wait can add a further
+        delay before the next iteration. Under attention DP the ranks own
+        different requests, so per-rank flags are combined within each TP group
+        via a TP-wide max; every rank in the TP group enters the collective in
+        lockstep and agrees on the decision (rank 0's TP group owns the queue
+        read). Without attention DP all TP ranks track the same requests and
+        the local flag is authoritative.
         """
         transceiver = getattr(self, "kv_cache_transceiver", None)
         transfer_manager = getattr(self, "async_transfer_manager", None)
         if transceiver is None or transfer_manager is None:
             return None
-        local_inflight = bool(
-            transfer_manager.has_any_inflight_requests()) or (getattr(
-                transceiver, "has_pending_agent_recovery", False) is True)
+        handler = getattr(self, "_disagg_pp_termination_handler", None)
+        local_inflight = (
+            bool(transfer_manager.has_any_inflight_requests()) or
+            (getattr(transceiver, "has_pending_agent_recovery", False) is True)
+            or bool(getattr(handler, "_pending_termination", None)))
         tp_size = getattr(self.dist, "tp_size", 1)
         if getattr(self, "enable_attention_dp", False) and tp_size > 1:
             any_inflight = bool(
@@ -11816,9 +11841,12 @@ class PyExecutor:
             # (its KV blocks and recurrent-state snapshot stay pinned) and
             # kv_transfer_timeout_ms then measures idle time instead of
             # transfer time, firing a spurious timeout on the next wake-up.
-            # Keep iterating at the transfer poll interval until the
-            # transfer set is empty. The decision is identical on every
-            # rank (see _idle_kv_transfer_poll_timeout).
+            # The same bounded poll also keeps the idle loop advancing while
+            # agent recovery or PP-ring terminations are pending. Bound the
+            # initial queue read by the transfer poll interval until all three
+            # clear (a configured batch_wait_timeout_ms batch-fill wait can add
+            # a further delay before the next iteration). Ranks within each TP
+            # group agree on the decision (see _idle_kv_transfer_poll_timeout).
             poll_timeout = self._idle_kv_transfer_poll_timeout()
             if poll_timeout is not None:
                 timeout = (poll_timeout if timeout is None else min(
