@@ -12,6 +12,12 @@ from torch import nn
 
 pytest.importorskip("fla")
 
+from _torch.modeling.test_kimi_k3_checkpoint import (  # noqa: E402
+    assert_same_weights,
+    model_streamer_load,
+    zero_storage,
+)
+
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_kimi_k3_loader import (  # noqa: E402
     _helix_cp_v_b_shard,
@@ -376,11 +382,25 @@ def test_kda_construction_follows_each_projection_config(quantized):
 
 @_requires_fp8_gpu
 @pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1), (4, 3)])
-def test_kda_load_preserves_checkpoint_shards_and_fused_outputs(tp_size, tp_rank):
+def test_kda_load_preserves_checkpoint_shards_and_fused_outputs(monkeypatch, tp_size, tp_rank):
     checkpoint = _checkpoint(_model(kda=True))
     model = _model(kda=True, tp_size=tp_size, tp_rank=tp_rank)
+    zero_storage(model)
     model.load_weights(checkpoint)
     attention = model.model.layers[0].linear_attn
+
+    # A Model Streamer load of the same checkpoint gives the same weights.
+    streamed = _model(kda=True, tp_size=tp_size, tp_rank=tp_rank)
+    zero_storage(streamed)
+    model_streamer_load(monkeypatch, streamed, checkpoint)
+    assert_same_weights(streamed, model)
+    streamed_attention = streamed.model.layers[0].linear_attn
+    assert torch.equal(streamed_attention._bfa_proj_weight, attention._bfa_proj_weight)
+    assert (
+        streamed_attention._qkvg_takes_prequantized
+        == streamed_attention.qkvg_proj.takes_prequantized_input
+    )
+
     for name in _KDA_PROJECTIONS[:5]:
         module = getattr(attention, name)
         assert isinstance(module, Fp8BlockScaleWeightReadLinear)
