@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import math
 import os
 import platform
@@ -22,6 +23,7 @@ from typing import (Dict, List, Optional, Protocol, Tuple, TypedDict, Union,
 
 import torch
 from torch import nn
+from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm._torch.distributed.allreduce_helper import \
     CustomAllReduceHelper
@@ -32,7 +34,8 @@ from tensorrt_llm._torch.distributed.symm_mem_allreduce import \
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._torch.utils import get_model_extra_attrs
-from tensorrt_llm._utils import mpi_comm, mpi_disabled, torch_pybind11_abi
+from tensorrt_llm._utils import (mpi_comm, mpi_disabled, mpi_world_size,
+                                 torch_pybind11_abi)
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 from tensorrt_llm.bindings.internal.thop import BufferKind
@@ -68,6 +71,7 @@ if _MNNVL_ONE_SHOT_THRESHOLD_BYTES < 0:
 _allreduce_workspaces: Dict[Mapping, Tuple[list, torch.Tensor]] = {}
 _lowprecision_allreduce_workspaces: Dict[Mapping, Tuple[list,
                                                         torch.Tensor]] = {}
+_tp_nvlink_support: Dict[Mapping, bool] = {}
 _allreduce_workspace_locks: Dict[Mapping, threading.Lock] = {}
 _allreduce_workspace_locks_guard = threading.Lock()
 
@@ -160,6 +164,85 @@ def warmup_named_allreduce_topologies(model: nn.Module) -> None:
     with monitor_startup.region(monitor_names.REGION_TORCH_DISTRIBUTED_NCCL):
         for group_name in sorted(mappings):
             _warmup_named_allreduce_topology(mappings[group_name], group_name)
+
+
+@functools.lru_cache(maxsize=None)
+def _local_devices_support_nvlink(local_devices: Tuple[int, ...]) -> bool:
+    """Return whether every pair of local CUDA devices has NVLink P2P access.
+
+    Falls back to True when CUDA or NVML cannot answer so callers keep
+    existing workspace behavior in restricted environments.
+    """
+    if len(local_devices) <= 1 or not torch.cuda.is_available():
+        return True
+    try:
+        import pynvml
+    except ImportError:
+        return True
+    try:
+        MnnvlMemory._ensure_nvml_initialized()
+        handles = [
+            MnnvlMemory._nvml_device_handle(dev_id) for dev_id in local_devices
+        ]
+        for i in range(len(handles)):
+            for j in range(i + 1, len(handles)):
+                status = pynvml.nvmlDeviceGetP2PStatus(
+                    handles[i],
+                    handles[j],
+                    pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+                )
+                if status not in (pynvml.NVML_P2P_STATUS_OK,
+                                  pynvml.NVML_P2P_STATUS_UNKNOWN):
+                    logger.info_once(
+                        "Skipping custom AllReduce IPC workspace: TP devices "
+                        f"{list(local_devices)} do not have full NVLink P2P "
+                        f"(NVML status={status}); AllReduce uses NCCL.",
+                        key=("allreduce_no_nvlink_workspace", local_devices),
+                    )
+                    return False
+    except (pynvml.NVMLError, RuntimeError, OSError, ValueError,
+            AssertionError):
+        return True
+    return True
+
+
+def _agree_tp_nvlink_support(mapping: Mapping, local_support: bool) -> bool:
+    """Coordinate the NVLink workspace decision across mapping.tp_group."""
+    if mpi_disabled():
+        if (not torch.distributed.is_initialized()
+                or torch.distributed.get_world_size() < mapping.world_size):
+            return local_support
+    elif mpi_world_size() < mapping.world_size:
+        return local_support
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    # Model construction can run under MetaInitMode; suspend active dispatch
+    # modes so TorchDist staging tensors do not become meta tensors.
+    with _disable_current_modes():
+        gathered = Distributed.get(mapping).tp_allgather(local_support,
+                                                         small_payload=True)
+    return all(bool(flag) for flag in gathered)
+
+
+def _tp_group_supports_nvlink(mapping: Mapping) -> bool:
+    """Return whether intra-node NVLink P2P is available across mapping.tp_group."""
+    if mapping.tp_size <= 1:
+        return False
+    if any(
+            mapping.get_node_rank(rank) != mapping.node_rank
+            for rank in mapping.tp_group):
+        return False
+    with _get_allreduce_workspace_lock(mapping):
+        cached = _tp_nvlink_support.get(mapping)
+        if cached is not None:
+            return cached
+        local_devices = tuple(
+            sorted({mapping.get_local_rank(rank)
+                    for rank in mapping.tp_group}))
+        supported = _agree_tp_nvlink_support(
+            mapping, _local_devices_support_nvlink(local_devices))
+        _tp_nvlink_support[mapping] = supported
+        return supported
 
 
 def get_allreduce_workspace(mapping: Mapping) -> torch.LongTensor:
@@ -1504,9 +1587,10 @@ class AllReduce(nn.Module):
             if self.strategy != AllReduceStrategy.UB:
                 if self.strategy == AllReduceStrategy.LOWPRECISION:
                     allocate_low_presicion_allreduce_workspace(self.mapping)
-                if self.strategy not in (AllReduceStrategy.UB,
-                                         AllReduceStrategy.NCCL,
-                                         AllReduceStrategy.NCCL_SYMMETRIC):
+                if (self.strategy
+                        not in (AllReduceStrategy.UB, AllReduceStrategy.NCCL,
+                                AllReduceStrategy.NCCL_SYMMETRIC)
+                        and _tp_group_supports_nvlink(self.mapping)):
                     self.workspace = get_allreduce_workspace(self.mapping)
 
             # Initialize MNNVL if using AUTO or MNNVL strategy
@@ -1711,6 +1795,10 @@ class AllReduce(nn.Module):
         if allreduce_strategy in (AllReduceStrategy.MNNVL,
                                   AllReduceStrategy.SYMM_MEM):
             allreduce_strategy = AllReduceStrategy.AUTO
+        if (self.workspace is None and allreduce_strategy
+                in (AllReduceStrategy.ONESHOT, AllReduceStrategy.TWOSHOT,
+                    AllReduceStrategy.MIN_LATENCY)):
+            allreduce_strategy = AllReduceStrategy.NCCL
         # Without NCCL_SYMMETRIC, an explicit NCCL_SYMMETRIC runs NCCL, and AUTO keeps the Python tactic
         # selection, whose cache-miss fallback is NCCL rather than the native lookup's NCCL_SYMMETRIC.
         exclude_nccl_symmetric = self._exclude_nccl_symmetric
