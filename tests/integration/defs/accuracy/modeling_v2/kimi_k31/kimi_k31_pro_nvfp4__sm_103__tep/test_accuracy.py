@@ -66,6 +66,7 @@ def _tep8_kwargs(speculative_config=None) -> dict:
 
 
 @skip_not_sm103
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2KimiK31ProNvfp4Sm103Tep(LlmapiAccuracyTestHarness):
     """``kimi_k31_pro_nvfp4__sm_103__tep``: GB300 attention-TP over 8 ranks."""
 

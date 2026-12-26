@@ -66,6 +66,7 @@ def _dep16_kwargs(speculative_config=None) -> dict:
 
 
 @skip_not_sm103
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2KimiK31ProNvfp4Sm103Dep(LlmapiAccuracyTestHarness):
     """``kimi_k31_pro_nvfp4__sm_103__dep``: GB300 attention-DP and MoE-EP over 16 ranks."""
 

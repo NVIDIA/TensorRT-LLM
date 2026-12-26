@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 # The job spawns 4 ranks over the visible devices; under xdist several workers would fight for
 # the same GPUs.
+@pytest.mark.usefixtures("require_multicast")
 @pytest.mark.no_xdist
 def test_mnnvl_moe_finalize_hop_op_matrix() -> None:
     _rank_job.run("mnnvl_moe_finalize_hop", directory=Path(__file__).resolve().parent)
