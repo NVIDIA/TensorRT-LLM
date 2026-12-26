@@ -44,7 +44,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     RoleSpec,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm.inputs.utils import load_image
+from tensorrt_llm.inputs.utils import convert_image_mode, load_image
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import SeaCacheConfig, VCQuantAttentionConfig
 
@@ -571,9 +571,11 @@ class H3PipelineBase(BasePipeline):
             if content is not None:
                 if isinstance(content, (bytes, bytearray, memoryview)):
                     with Image.open(BytesIO(bytes(content))) as image:
-                        keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                        keyframes.append(
+                            convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                        )
                 elif isinstance(content, Image.Image):
-                    keyframes.append(ImageOps.exif_transpose(content).convert("RGB"))
+                    keyframes.append(convert_image_mode(ImageOps.exif_transpose(content), "RGB"))
                 elif isinstance(content, (str, Path)):
                     raw_uri = str(content)
                     parsed = urlparse(raw_uri)
@@ -583,22 +585,30 @@ class H3PipelineBase(BasePipeline):
                         )
                         if local_path.is_file():
                             with Image.open(local_path) as image:
-                                keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                                keyframes.append(
+                                    convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                                )
                         else:
                             keyframes.append(
-                                ImageOps.exif_transpose(load_image(raw_uri)).convert("RGB")
+                                convert_image_mode(
+                                    ImageOps.exif_transpose(load_image(raw_uri)), "RGB"
+                                )
                             )
                     elif parsed.scheme == "data" and ";base64," in parsed.path:
                         _, encoded = parsed.path.split(";base64,", 1)
                         raw = base64.b64decode(encoded)
                         with Image.open(BytesIO(raw)) as image:
-                            keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                            keyframes.append(
+                                convert_image_mode(ImageOps.exif_transpose(image), "RGB")
+                            )
                     else:
                         keyframes.append(
-                            ImageOps.exif_transpose(load_image(raw_uri)).convert("RGB")
+                            convert_image_mode(ImageOps.exif_transpose(load_image(raw_uri)), "RGB")
                         )
                 else:
-                    keyframes.append(ImageOps.exif_transpose(load_image(content)).convert("RGB"))
+                    keyframes.append(
+                        convert_image_mode(ImageOps.exif_transpose(load_image(content)), "RGB")
+                    )
                 keyframe_anchors.append(anchor)
         return keyframes, tuple(keyframe_anchors)
 
