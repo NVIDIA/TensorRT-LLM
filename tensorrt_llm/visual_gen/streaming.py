@@ -52,10 +52,14 @@ Each call has an async form: ``open_session_async()``, ``advance_async()``,
 import asyncio
 import secrets
 import threading
+import time
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
-from typing import Callable, List, Optional, Union
+from typing import AsyncIterator, Callable, Iterator, List, Literal, Optional, Union, overload
 
-from tensorrt_llm._torch.visual_gen import DiffusionRequest
+from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.output import to_visual_gen_output
+from tensorrt_llm._torch.visual_gen.output_stream import OutputChunk, OutputInbox, StreamRequest
 from tensorrt_llm._torch.visual_gen.streaming_executor import StreamingDiffusionRemoteClient
 from tensorrt_llm.llmapi.utils import set_api_status
 from tensorrt_llm.logger import logger
@@ -73,6 +77,7 @@ from tensorrt_llm.visual_gen.visual_gen import VisualGen, VisualGenResult
 
 __all__ = [
     "StreamingVisualGen",
+    "VisualGenOutputStream",
 ]
 
 
@@ -133,6 +138,109 @@ class _StreamingVisualGenResult(VisualGenResult):
         return super()._resolved_value()
 
 
+@set_api_status("prototype")
+class VisualGenOutputStream(_StreamingVisualGenResult):
+    """Read the chunks of one request in order. Use one reader at a time.
+
+    Iterate with ``for`` or ``async for``. Use ``result()`` or ``await stream``
+    to get the final metrics. Waiting for the final result consumes unread
+    chunks. A failure also raises on subsequent calls to ``result()``.
+
+    Use ``cancel()`` if you stop reading early. It stops client delivery.
+    The worker can still finish the request. More than eight unread chunks
+    cause a terminal error to bound memory use on the client. Finishing
+    without any output chunks also raises an error.
+    """
+
+    def __init__(self, executor: StreamingDiffusionRemoteClient, inbox: OutputInbox):
+        super().__init__(inbox.request_id, executor)
+        self._inbox = inbox
+        self._reading = threading.Lock()
+
+    def cancel(self) -> None:
+        """Discard pending and future output on this client."""
+        self._inbox.stop("Output stream cancelled")
+
+    def _consume(self, response: DiffusionResponse) -> Optional[VisualGenOutput]:
+        if isinstance(response, OutputChunk):
+            return to_visual_gen_output(response)
+        self._resolved = self._build_resolved(response)
+        self._finished = True
+        self._resolved_value()
+        return None
+
+    def _begin_read(self) -> None:
+        if not self._reading.acquire(blocking=False):
+            raise RuntimeError("An output stream supports only one reader at a time")
+
+    def __iter__(self) -> Iterator[VisualGenOutput]:
+        while not self._finished:
+            self._begin_read()
+            try:
+                part = self._consume(self._inbox.read().result())
+            finally:
+                self._reading.release()
+            if part is not None:
+                yield part
+        self._resolved_value()
+
+    async def __aiter__(self) -> AsyncIterator[VisualGenOutput]:
+        while not self._finished:
+            self._begin_read()
+            try:
+                part = self._consume(await asyncio.shield(asyncio.wrap_future(self._inbox.read())))
+            except asyncio.CancelledError:
+                self.cancel()
+                raise
+            finally:
+                self._reading.release()
+            if part is not None:
+                yield part
+        self._resolved_value()
+
+    def result(self, timeout: Optional[float] = None) -> VisualGenOutput:
+        """Wait for completion and return the final metrics without media."""
+        self._begin_read()
+        try:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self._finished:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                try:
+                    response = self._inbox.read().result(remaining)
+                except FutureTimeout:
+                    self._inbox.stop("Generation timed out")
+                    response = self._inbox.read().result()
+                self._consume(response)
+            return self._resolved_value()
+        finally:
+            self._reading.release()
+
+    async def aresult(self, timeout: Optional[float] = None) -> VisualGenOutput:
+        """Wait for completion without blocking the caller's event loop."""
+        self._begin_read()
+        try:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self._finished:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                pending = self._inbox.read()
+                if pending.done():
+                    self._consume(pending.result())
+                    continue
+                future = asyncio.wrap_future(pending)
+                try:
+                    response = await asyncio.wait_for(asyncio.shield(future), remaining)
+                except asyncio.TimeoutError:
+                    self._inbox.stop("Generation timed out")
+                    response = self._inbox.read().result()
+                self._consume(response)
+            return self._resolved_value()
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
+        finally:
+            self._reading.release()
+
+
 class StreamingVisualGen(VisualGen):
     """``VisualGen`` plus streaming sessions on the same loaded model.
 
@@ -158,19 +266,60 @@ class StreamingVisualGen(VisualGen):
         """
         super().__init__(model, args if args is not None else StreamingVisualGenArgs())
 
+    @overload
+    def generate_async(
+        self, inputs: str, params: Optional[VisualGenParams] = None, *, streaming: Literal[True]
+    ) -> VisualGenOutputStream: ...
+
+    @overload
+    def generate_async(
+        self,
+        inputs: Union[str, List[str]],
+        params: Optional[VisualGenParams] = None,
+        *,
+        streaming: bool = False,
+    ) -> VisualGenResult: ...
+
     @set_api_status("prototype")
     def generate_async(
         self,
         inputs: Union[str, List[str]],
         params: Optional[VisualGenParams] = None,
+        *,
+        streaming: bool = False,
     ) -> VisualGenResult:
-        """Asynchronous generation, as ``VisualGen.generate_async``.
+        """Generate once from the supplied inputs.
+
+        With ``streaming=True``, supply one prompt and all controls up front.
+        Iterate over the returned ``VisualGenOutputStream`` to receive each
+        completed chunk. The pipeline must support streaming output::
+
+            job = engine.generate_async(prompt, params, streaming=True)
+            for part in job:
+                display(part.video)
+            metrics = job.result().metrics
+
+        The stream owns each returned chunk. The final result holds metrics.
+        Use ``open_session()`` to supply new inputs during generation.
 
         Also raises ``EngineBusy`` while a streaming session holds this model
         instance and ``RuntimeError`` when the engine has shut down or is
         shutting down.
         """
-        self._live_executor()
+        executor = self._live_executor()
+        if streaming:
+            if not isinstance(inputs, str):
+                raise ValueError("Streaming output requires a single prompt string")
+            if isinstance(params, list):
+                raise ValueError("Streaming output requires a single parameter set")
+            request = StreamRequest(
+                request_id=next(self._req_counter),
+                prompt=[inputs],
+                params=self._prepare_params(params),
+                _batching_finalized=True,
+            )
+            request.refs_to_shm()
+            return VisualGenOutputStream(executor, executor.enqueue_stream(request))
         result = super().generate_async(inputs=inputs, params=params)
         return _StreamingVisualGenResult(result.request_id, result.executor, result._batch_size)
 
@@ -185,10 +334,7 @@ class StreamingVisualGen(VisualGen):
             raise RuntimeError("the engine shut down")
         return executor
 
-    def _session_request(self, prompt: str, params: Optional[VisualGenParams]) -> DiffusionRequest:
-        if not isinstance(prompt, str):
-            raise ValueError("a session takes one prompt string")
-        req_id = next(self._req_counter)
+    def _prepare_params(self, params: Optional[VisualGenParams]) -> VisualGenParams:
         if params is not None:
             resolved_params = params.model_copy(deep=True)
             validate_visual_gen_params(
@@ -202,6 +348,13 @@ class StreamingVisualGen(VisualGen):
         if resolved_params.seed is None:
             resolved_params.seed = secrets.randbits(63)
         prepare_reference_slots(resolved_params)
+        return resolved_params
+
+    def _session_request(self, prompt: str, params: Optional[VisualGenParams]) -> DiffusionRequest:
+        if not isinstance(prompt, str):
+            raise ValueError("a session takes one prompt string")
+        req_id = next(self._req_counter)
+        resolved_params = self._prepare_params(params)
         request = DiffusionRequest(request_id=req_id, prompt=[prompt], params=resolved_params)
         request.refs_to_shm()
         return request

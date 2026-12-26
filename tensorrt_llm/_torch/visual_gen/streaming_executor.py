@@ -32,6 +32,8 @@ from tensorrt_llm._torch.visual_gen.executor import (
     _reap_worker_process,
     find_free_port,
 )
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.output_stream import OutputChunk, OutputInbox, StreamRequest
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
@@ -101,6 +103,34 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
         payload = super()._ready_payload()
         payload["supports_sessions"] = bool(getattr(self.pipeline, "supports_sessions", False))
         return payload
+
+    def process_request(self, req: DiffusionRequest) -> None:
+        if isinstance(req, StreamRequest):
+            if not getattr(self.pipeline, "supports_streaming", False):
+                if self.rank == 0:
+                    self.response_queue.put(
+                        DiffusionResponse(
+                            request_id=req.request_id,
+                            error_type="client",
+                            error_msg="This pipeline does not support streaming output",
+                        )
+                    )
+                return
+            if self.rank == 0:
+                req.partial_output_callback = functools.partial(self._send_chunk, req.request_id)
+        try:
+            super().process_request(req)
+        finally:
+            if isinstance(req, StreamRequest):
+                req.partial_output_callback = None
+
+    def _send_chunk(self, request_id: int, output: PipelineOutput) -> None:
+        try:
+            output.to_handle(local=self.in_client_process)
+            self.response_queue.put(OutputChunk(request_id=request_id, output=output))
+        except Exception:
+            output.release_handles()
+            raise
 
     def _broadcast_request(self, req: Any) -> Any:
         """Send one request, or one ``SessionOpen`` with its request, from rank0
@@ -339,6 +369,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         )
         self._controls_lock = threading.Lock()
         self._sessions: Dict[int, SessionChannel] = {}
+        self._output_streams: Dict[int, OutputInbox] = {}
         self._sessions_lock = threading.Lock()
         # Why the client takes no new request or session any more, once it
         # takes none: set when shutdown begins or the open sessions are failed.
@@ -365,6 +396,19 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
             control_queue_addr=connect_addr,
             ctl_hmac_key=self.ctl_hmac_key,
         )
+
+    def enqueue_stream(self, request: StreamRequest) -> OutputInbox:
+        """Register the inbox before the worker can publish the first chunk."""
+        inbox = OutputInbox(request.request_id)
+        with self._sessions_lock:
+            self._output_streams[request.request_id] = inbox
+        try:
+            self.enqueue_requests([request])
+        except BaseException:
+            with self._sessions_lock:
+                self._output_streams.pop(request.request_id, None)
+            raise
+        return inbox
 
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
         """Enqueue requests and return their IDs.
@@ -497,7 +541,13 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
             self._request_to_send = None
             logger.error(f"DiffusionClient: Error sending request: {e}")
             logger.error(traceback.format_exc())
-            self._session_send_failed(req, e)
+            if isinstance(req, StreamRequest):
+                self._discard_unsent_request(req)
+                self._deliver_stream_response(
+                    DiffusionResponse(request_id=req.request_id, error_msg=str(e))
+                )
+            else:
+                self._session_send_failed(req, e)
 
     def _retire_unsent(self, session_id: int) -> None:
         """The session is closed on the worker: a submit of it still unsent (parked
@@ -593,6 +643,44 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                 ValueError(f"Session open failed: request cannot be serialized: {exc}")
             )
 
+    def _deliver_stream_response(self, response: DiffusionResponse) -> bool:
+        """Consume every chunk, including late parts after cancellation or a failed handoff."""
+        part = isinstance(response, OutputChunk)
+        with self._sessions_lock:
+            inbox = self._output_streams.get(response.request_id)
+            if inbox is None and not part:
+                return False
+            if not part:
+                del self._output_streams[response.request_id]
+        try:
+            if part:
+                # Only the final response can retire the producer's pending request.
+                if response.output is None:
+                    raise RuntimeError("Missing output chunk")
+                try:
+                    response.output.to_tensor()
+                finally:
+                    if response.request_id in self._ce_pending_response_ids:
+                        self._synchronize_ce_output_clones(response.output)
+            else:
+                self._materialize_response(response)
+        except Exception as exc:
+            if inbox is not None:
+                inbox.deliver(
+                    DiffusionResponse(
+                        request_id=response.request_id, error_msg=f"Output delivery failed: {exc}"
+                    )
+                )
+            self._response_processing_failed(exc)
+        else:
+            if inbox is not None:
+                inbox.deliver(response)
+        if not part:
+            self._iter_stats.record_request_completed(
+                response.request_id, self._queued_request_count()
+            )
+        return True
+
     def _process_responses(self, max_responses: int = 1) -> bool:
         """Drain a bounded burst of already-ready responses. Returns whether the
         burst ended at its bound, with more responses possibly ready."""
@@ -611,6 +699,8 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                                 response.output.get("supports_sessions", False)
                             )
 
+                    if self._deliver_stream_response(response):
+                        continue
                     self._materialize_response(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
@@ -897,6 +987,10 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
             self._closed_reason = str(error)
             channels = list(self._sessions.values())
             self._sessions.clear()
+            streams = list(self._output_streams.values())
+            self._output_streams.clear()
+        for stream in streams:
+            stream.stop(str(error))
         for channel in channels:
             try:
                 channel.fail(error)
