@@ -83,10 +83,8 @@ void runPostTopKPipeline(DataType const& data, uint32_t /*numThreadsHist*/, void
     // the post-topK 512-thread cluster variant (see launchClusterKernel) is ~4.3 us at 17 tokens and
     // nearly flat -> crossover ~12 tokens (dyn-block 4.7 us vs cluster 4.3 us already at 16-17).
     // smem = tokens * MaxNumExperts * 3 B (int8 k-idx + int16 offset) = 36 KB at 12 x 1024.
-    static constexpr int PostTopKDynBlockMaxNumTokens = 12;
-    static constexpr int PostTopKDynBlockMaxNumExperts = 1024;
-    bool const useDynBlock = !useStaticBlock && data.mNumTokens <= PostTopKDynBlockMaxNumTokens
-        && dispatchedMaxExperts <= PostTopKDynBlockMaxNumExperts;
+    bool const useDynBlock = !useStaticBlock && data.mNumTokens <= routingCustom::PostTopKDynBlockMaxNumTokens
+        && dispatchedMaxExperts <= routingCustom::PostTopKDynBlockMaxNumExperts;
 
     // runPostTopKPipeline only handles pre-computed topK (mPtrTopKIds or mPtrTopKPacked),
     // never raw scores. The cluster kernel's routingPermutation uses thread-per-expanded-index

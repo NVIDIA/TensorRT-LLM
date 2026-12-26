@@ -14,5 +14,5 @@
  * limitations under the License.
  */
 
-#define TRTLLM_ROUTING_CUSTOM_BLOCK_GROUP
+#define TRTLLM_ROUTING_CUSTOM_BLOCK
 #include "RoutingCustomKernels.cuh"
