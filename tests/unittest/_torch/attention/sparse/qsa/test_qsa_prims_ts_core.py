@@ -141,9 +141,10 @@ def _sparse_gqa(q, k_cache, v_cache, block_table, block_ids, request_indices, po
     ("query_lens", "is_decode"),
     [
         ([37, 91], False),
+        ([1, 3], False),
         ([1] * 8, True),
     ],
-    ids=["packed_prefill", "fixed_decode"],
+    ids=["packed_prefill", "packed_ragged_generation", "fixed_decode"],
 )
 def test_prims_ts_sparse_gqa_matches_reference(query_lens, is_decode) -> None:
     _requires_prims_ts()
@@ -1105,37 +1106,51 @@ def test_dsa_mqa_logits_pools_register_with_memory_monitor(monkeypatch: pytest.M
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("context_rows", "num_seqs", "rows"),
+    ("context_rows", "num_seqs", "rows", "expected_tiling"),
     [
-        (True, 1, 512),
-        (True, 2, 1024),
-        (False, 32, 32),
+        (True, 1, 512, (32, False)),
+        (True, 2, 1024, (32, False)),
+        (False, 32, 32, (4, True)),
     ],
+    ids=["prefill_1_seq", "prefill_2_seqs", "decode_32_seqs"],
 )
 def test_select_qsa_paged_tokens_slices_block_table_for_prims_ts_indexer(
     monkeypatch: pytest.MonkeyPatch,
     context_rows: bool,
     num_seqs: int,
     rows: int,
+    expected_tiling: tuple[int, bool],
 ) -> None:
     """select_qsa_paged_tokens slices qsa_block_table to [:num_seqs] for PrimTS indexing."""
     from tensorrt_llm._torch.attention.backends.sparse.qsa import module as qsa_module
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_indexer
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_indexer import (
+        api as indexer_api,
+    )
 
     seen_tables: list[torch.Tensor] = []
+    seen_tilings: list[tuple[int, bool]] = []
 
     def fake_prims_ts_scores(
-        q,
-        index_cache,
-        block_table,
-        query_positions,
-        request_indices,
+        q: torch.Tensor,
+        index_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        query_positions: torch.Tensor,
+        request_indices: torch.Tensor,
         *,
-        tokens_per_block,
-        compress_ratio,
-        only_visible_blocks,
-    ):
+        tokens_per_block: int,
+        compress_ratio: int,
+        only_visible_blocks: bool = False,
+    ) -> torch.Tensor:
+        del index_cache, query_positions, only_visible_blocks
+        assert int(request_indices.max()) < block_table.shape[0]
         seen_tables.append(block_table)
+        seen_tilings.append(
+            (
+                indexer_api._rows_per_tile(q.shape[0], block_table.shape[0]),
+                q.shape[0] == block_table.shape[0],
+            )
+        )
         max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
         return torch.zeros((q.shape[0], max_blocks), dtype=torch.float32)
 
@@ -1155,14 +1170,14 @@ def test_select_qsa_paged_tokens_slices_block_table_for_prims_ts_indexer(
     q = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
     index_cache = torch.zeros((4, PAGE_SIZE, 1, 128), dtype=torch.bfloat16)
     positions = torch.full((rows,), 64, dtype=torch.int64)
-    seq_lens = torch.full((rows,), 65, dtype=torch.int64)
-    req_idx = torch.zeros((rows,), dtype=torch.int32)
+    sequence_lengths = torch.full((rows,), 65, dtype=torch.int64)
+    req_idx = torch.arange(num_seqs, dtype=torch.int32).repeat_interleave(rows // num_seqs)
 
     out = qsa_module.select_qsa_paged_tokens(
         q,
         index_cache,
         positions,
-        seq_lens,
+        sequence_lengths,
         req_idx,
         metadata,
         _params(token_topk=8),
@@ -1173,6 +1188,7 @@ def test_select_qsa_paged_tokens_slices_block_table_for_prims_ts_indexer(
     assert len(seen_tables) == 1
     assert seen_tables[0].shape == (num_seqs, max_pages)
     assert torch.equal(seen_tables[0], block_table[:num_seqs])
+    assert seen_tilings == [expected_tiling]
 
 
 @pytest.mark.cpu_only
@@ -1184,14 +1200,15 @@ def test_select_qsa_paged_tokens_slices_block_table_for_prims_ts_indexer(
         ([1, 2], False, (0, 1, 3)),
         ([1, 3], False, (0, 1, 4)),
     ],
+    ids=["uniform_1tok", "uniform_2tok", "ragged_1_2", "ragged_1_3"],
 )
-def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
+def test_qsa_hooks_routes_generation_prims_ts_by_row_uniformity(
     monkeypatch: pytest.MonkeyPatch,
     seq_lens: list[int],
     expected_is_decode: bool,
     expected_boundaries: tuple[int, ...] | None,
 ) -> None:
-    """Ragged generation batches use packed PrimTS routing instead of fixed decode view."""
+    """Uniform generation batches use fixed decode view; ragged batches use packed PrimTS."""
     from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
     from tensorrt_llm._torch.attention.backends.sparse.qsa import module as qsa_module
     from tensorrt_llm._torch.attention.backends.sparse.qsa.metadata import QSAAttentionMetadata
@@ -1199,22 +1216,23 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
     calls: list[dict[str, object]] = []
 
     def fake_prims_ts_sparse_gqa(
-        q,
-        k_cache,
-        v_cache,
-        block_table,
-        selected,
-        request_indices=None,
-        query_positions=None,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        block_ids: torch.Tensor,
+        request_indices: torch.Tensor | None = None,
+        query_positions: torch.Tensor | None = None,
         *,
-        page_size,
-        max_seq_len_kv,
-        softmax_scale,
-        is_decode,
-        seq_lens=None,
-        request_boundaries=None,
-        out=None,
-    ):
+        page_size: int,
+        max_seq_len_kv: int,
+        softmax_scale: float,
+        is_decode: bool,
+        seq_lens: torch.Tensor | None = None,
+        request_boundaries: tuple[int, ...] | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del k_cache, v_cache, block_ids, page_size, max_seq_len_kv, softmax_scale, out
         calls.append(
             {
                 "block_table_rows": block_table.shape[0],
@@ -1242,41 +1260,33 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
     num_heads = 2
     num_kv_heads = 1
 
-    class _FakeMetadata(QSAAttentionMetadata):
-        @property
-        def num_tokens(self) -> int:
-            return num_tokens
+    from tensorrt_llm.bindings import DataType
 
-        @property
-        def num_seqs(self) -> int:
-            return num_seqs
-
-        def __init__(self) -> None:
-            self.num_contexts = 0
-            self._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
-            kv_lens = torch.tensor([64 + 8 * i for i in range(num_seqs)], dtype=torch.int32)
-            self.kv_lens_runtime = kv_lens.clone()
-            self.kv_lens_cuda_runtime = kv_lens.clone()
-            self.qsa_block_table = torch.zeros((8, 4), dtype=torch.int32)
-            self.qsa_req_idx_per_token = torch.repeat_interleave(
-                torch.arange(num_seqs, dtype=torch.int32), self._seq_lens
-            )
-            self.qsa_logical_positions = torch.arange(num_tokens, dtype=torch.int64)
-            self.qsa_sequence_lengths = torch.full((num_tokens,), 64, dtype=torch.int64)
-            self.qsa_topk_indices = torch.zeros((num_tokens, 2), dtype=torch.int32)
-            self.qsa_topk_row_starts = torch.zeros((num_tokens,), dtype=torch.int32)
-            self.qsa_visible_blocks = torch.full((num_tokens,), 16, dtype=torch.int32)
-            self.qsa_in_mtp_draft_loop = False
-            from tensorrt_llm.bindings import DataType
-
-            kv_pool = torch.zeros((2, 2, num_kv_heads, PAGE_SIZE, head_dim), dtype=torch.bfloat16)
-            index_cache = torch.zeros((2, PAGE_SIZE, 1, 128), dtype=torch.bfloat16)
-            self.kv_cache_manager = SimpleNamespace(
-                dtype=DataType.BF16,
-                tokens_per_block=PAGE_SIZE,
-                get_buffers=lambda layer_idx, kv_layout: kv_pool,
-                get_index_k_buffer=lambda layer_idx: index_cache,
-            )
+    metadata = object.__new__(QSAAttentionMetadata)
+    metadata._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+    metadata._seq_lens_kv = None
+    metadata.num_contexts = 0
+    kv_lens = torch.tensor([64 + 8 * i for i in range(num_seqs)], dtype=torch.int32)
+    metadata.kv_lens_runtime = kv_lens.clone()
+    metadata.kv_lens_cuda_runtime = kv_lens.clone()
+    metadata.qsa_block_table = torch.zeros((8, 4), dtype=torch.int32)
+    metadata.qsa_req_idx_per_token = torch.repeat_interleave(
+        torch.arange(num_seqs, dtype=torch.int32), metadata._seq_lens
+    )
+    metadata.qsa_logical_positions = torch.arange(num_tokens, dtype=torch.int64)
+    metadata.qsa_sequence_lengths = torch.full((num_tokens,), 64, dtype=torch.int64)
+    metadata.qsa_topk_indices = torch.zeros((num_tokens, 2), dtype=torch.int32)
+    metadata.qsa_topk_row_starts = torch.zeros((num_tokens,), dtype=torch.int32)
+    metadata.qsa_visible_blocks = torch.full((num_tokens,), 16, dtype=torch.int32)
+    metadata.qsa_in_mtp_draft_loop = False
+    kv_pool = torch.zeros((2, 2, num_kv_heads, PAGE_SIZE, head_dim), dtype=torch.bfloat16)
+    index_cache = torch.zeros((2, PAGE_SIZE, 1, 128), dtype=torch.bfloat16)
+    metadata.kv_cache_manager = SimpleNamespace(
+        dtype=DataType.BF16,
+        tokens_per_block=PAGE_SIZE,
+        get_buffers=lambda layer_idx, kv_layout: kv_pool,
+        get_index_k_buffer=lambda layer_idx: index_cache,
+    )
 
     q_tensor = torch.zeros((num_tokens, num_heads * head_dim), dtype=torch.bfloat16)
     kv_tensor = torch.zeros((num_tokens, num_kv_heads * head_dim), dtype=torch.bfloat16)
@@ -1296,7 +1306,6 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
         split_qkv=lambda q, k, v: (q, k, v),
     )
 
-    metadata = _FakeMetadata()
     hooks = qsa_module.QSASparseHooks()
     out = hooks.forward(
         attention,
@@ -1305,21 +1314,22 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
         kv_tensor,
         metadata,
         PredefinedAttentionMask.CAUSAL,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        False,
-        None,
+        attention_window_size=None,
+        attention_mask_data=None,
+        mrope_config=None,
+        attention_sinks=None,
+        relative_attention_bias=None,
+        relative_attention_max_distance=0,
+        has_lora=False,
+        output_gate=None,
         qsa_index_hidden_states=torch.zeros((num_tokens, 16), dtype=torch.bfloat16),
         qsa_position_ids=torch.arange(num_tokens, dtype=torch.int64),
     )
     assert out is not None and out.shape == (num_tokens, num_heads * head_dim)
     assert len(calls) == 1
     call = calls[0]
-    assert call["block_table_rows"] == num_seqs
+    expected_rows = num_seqs if expected_is_decode else metadata.qsa_block_table.shape[0]
+    assert call["block_table_rows"] == expected_rows
     assert call["is_decode"] is expected_is_decode
     if expected_is_decode:
         assert isinstance(call["seq_lens"], torch.Tensor)

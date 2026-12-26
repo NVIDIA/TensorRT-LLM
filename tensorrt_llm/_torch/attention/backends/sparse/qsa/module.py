@@ -11,6 +11,7 @@ import torch
 from tensorrt_llm._torch.modules.top_k import TopK
 from tensorrt_llm.logger import logger
 
+from ...fmha.combined import generation_rows_uniform
 from ...interface import AttentionMask, PredefinedAttentionMask
 from ..hooks import AttentionSparseHooks, register_attention_sparse_hooks
 from .constants import (
@@ -29,21 +30,6 @@ if TYPE_CHECKING:
 
 _DEFAULT_SCORE_WORKSPACE_BYTES = 128 * 1024 * 1024
 _FP32_BYTES = torch.empty((), dtype=torch.float32).element_size()
-
-
-def _has_uniform_decode_rows(attn_metadata: QSAAttentionMetadata) -> bool:
-    """Return whether every generation request has the same query row count."""
-    num_seqs = attn_metadata.num_seqs
-    num_tokens = attn_metadata.num_tokens
-    if num_seqs <= 0 or num_tokens % num_seqs != 0:
-        return False
-    if num_seqs == 1 or num_tokens == num_seqs:
-        return True
-    seq_lens = getattr(attn_metadata, "seq_lens", None)
-    if seq_lens is None:
-        return True
-    rows_per_req = num_tokens // num_seqs
-    return bool((seq_lens[:num_seqs] == rows_per_req).all())
 
 
 def _query_chunk_size(query_len: int, score_columns: int) -> int:
@@ -450,16 +436,10 @@ def select_qsa_paged_tokens(
     ):
         from .prims_ts_indexer import prims_ts_qsa_index_scores
 
-        num_seqs = getattr(metadata, "num_seqs", None)
-        block_table = (
-            metadata.qsa_block_table[:num_seqs]
-            if num_seqs is not None
-            else metadata.qsa_block_table
-        )
         logits = prims_ts_qsa_index_scores(
             q,
             index_cache,
-            block_table,
+            metadata.qsa_block_table[: metadata.num_seqs],
             query_positions,
             request_indices,
             tokens_per_block=metadata.kv_cache_manager.tokens_per_block,
@@ -754,7 +734,7 @@ class QSASparseHooks(AttentionSparseHooks):
                 num_seqs = attn_metadata.num_seqs
                 assert prims_core is not None
                 prims_ts_sparse_gqa, max_seq_len_kv = prims_core
-                if _has_uniform_decode_rows(attn_metadata):
+                if generation_rows_uniform(q, attn_metadata, num_tokens):
                     output = prims_ts_sparse_gqa(
                         q,
                         k_cache,
@@ -777,7 +757,7 @@ class QSASparseHooks(AttentionSparseHooks):
                         q,
                         k_cache,
                         v_cache,
-                        attn_metadata.qsa_block_table[:num_seqs],
+                        attn_metadata.qsa_block_table,
                         selected,
                         req_idx,
                         logical,
