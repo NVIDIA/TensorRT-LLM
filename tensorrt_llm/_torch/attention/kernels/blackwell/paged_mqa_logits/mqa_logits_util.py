@@ -13,7 +13,22 @@ import torch
 from cutlass import Int32, testing
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.memory import SmemAllocator
+from cutlass.pipeline import NamedBarrier
+
+
+@dsl_user_op
+def sync_tmem_users(barrier: NamedBarrier, *, loc=None, ip=None) -> None:
+    """Only the math and MMA warps participate in the TMEM handoff."""
+    prims.barrier_cta_sync(barrier.barrier_id, thread_count=barrier.num_threads, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def fence_tma_readers(*, loc=None, ip=None) -> None:
+    """Order every lane's shared loads before the signaling lane releases a TMA slot."""
+    cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+    cute.arch.sync_warp(loc=loc, ip=ip)
 
 
 @dataclass(frozen=True)
