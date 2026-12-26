@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import gc
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from typing import Any
 
 import torch
@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionBackend,
     AttentionMetadata,
     AttentionRuntimeFeatures,
+    MultiItemCudaGraphMetadata,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
@@ -30,11 +31,16 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancerIterContext,
 )
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    _ENCODER_SOURCE_SEQ_LENS,
     EncoderCUDAGraphRunner,
     EncoderCUDAGraphRunnerConfig,
     EncoderKeyType,
+    MultiItemCaptureSkip,
+    MultiItemEncoderKey,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.utils import torch_multi_arange, with_model_extra_attrs
 from tensorrt_llm._utils import maybe_pin_memory, nvtx_range, prefer_pinned
@@ -51,6 +57,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from ...config_utils import is_mla
 from ..cuda_graph import (
     cuda_graph_capture,
     cuda_graph_disabled,
@@ -90,6 +97,7 @@ class EncoderConfig(RunnerConfig):
     # Tensor kwargs the caller declared via EncodeCudaGraphConfig.extra_model_inputs
     # and will pass to LLM.encode(**model_kwargs).
     extra_model_inputs: list[EncodeExtraInputSpec] = field(default_factory=list)
+    multi_item_seq_lens: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
     def create(
@@ -112,12 +120,43 @@ class EncoderConfig(RunnerConfig):
         num_tokens = list(graph_config.num_tokens or []) if graph_config is not None else []
         seq_lens = list(graph_config.seq_lens or []) if graph_config is not None else []
         enable_padding = graph_config.enable_padding if graph_config is not None else False
+        requested_layouts = graph_config.multi_item_seq_lens if graph_config else None
+        multi_item_layouts = tuple(dict.fromkeys(map(tuple, requested_layouts or ())))
 
         unwrapped_model = getattr(model, "_orig_mod", model)
         graph_spec_fn = getattr(unwrapped_model, "encoder_graph_spec", None)
         model_graph_spec = graph_spec_fn() if graph_spec_fn is not None else None
 
-        if graph_config is not None and model_graph_spec is None:
+        if multi_item_layouts:
+            if (
+                is_encoder_decoder
+                or model_graph_spec is not None
+                or mapping.world_size != 1
+                or not attention_backend.support_multi_item_scoring()
+                or not issubclass(attention_backend.Metadata, MultiItemCudaGraphMetadata)
+                or is_mla(model.model_config.pretrained_config)
+            ):
+                logger.warning(
+                    "Multi-item encoder CUDA graphs require a backend with fixed-layout "
+                    "support and a single-device token encoder with logits, without MLA. "
+                    "Multi-item capture is disabled."
+                )
+                multi_item_layouts = ()
+            elif any(
+                len(layout) > max_batch_size
+                or max(layout) > max_seq_len
+                or sum(layout) > max_num_tokens
+                for layout in multi_item_layouts
+            ):
+                raise ValueError(
+                    "multi_item_seq_lens exceed the encoder's batch, sequence or token limits"
+                )
+
+        if (
+            graph_config is not None
+            and model_graph_spec is None
+            and (not multi_item_layouts or num_tokens)
+        ):
             config_error = validate_token_encoder_bucket_config(
                 num_tokens,
                 seq_lens,
@@ -128,6 +167,16 @@ class EncoderConfig(RunnerConfig):
                     logger.warning(config_error)
                 else:
                     raise ValueError(config_error)
+
+        if multi_item_layouts:
+            # torch.compile runs the scorer's own forward. Other wrappers must opt in themselves.
+            scorer = model._orig_mod if type(model) is torch._dynamo.OptimizedModule else model
+            if vars(type(scorer)).get("supports_multi_item_padding") is not True:
+                logger.warning(
+                    f"{type(scorer).__name__} does not declare supports_multi_item_padding. "
+                    "Multi-item capture is disabled. Multi-item requests will run eagerly."
+                )
+                multi_item_layouts = ()
 
         feature_shape = None
         feature_dtype = None
@@ -190,7 +239,9 @@ class EncoderConfig(RunnerConfig):
         else:
             graph_shapes_available = bool(filtered_num_tokens and filtered_seq_lens)
 
-        cuda_graph_enabled = bool(graph_config is not None and graph_shapes_available)
+        cuda_graph_enabled = graph_config is not None and (
+            graph_shapes_available or bool(multi_item_layouts)
+        )
         max_graph_batch_size = filtered_batch_sizes[-1] if filtered_batch_sizes else 0
         max_graph_num_tokens = (
             max_graph_batch_size * fixed_seq_len
@@ -226,6 +277,7 @@ class EncoderConfig(RunnerConfig):
             extra_model_inputs=(
                 list(graph_config.extra_model_inputs) if graph_config is not None else []
             ),
+            multi_item_seq_lens=multi_item_layouts,
         )
 
 
@@ -235,6 +287,7 @@ class EncoderPreparedInputs(PreparedInputs):
 
     sequence_lengths: list[int]
     graph_key: EncoderKeyType | None = None
+    multi_item_graph_key: MultiItemEncoderKey | None = None
 
 
 class EncoderMixin:
@@ -284,6 +337,13 @@ class EncoderMixin:
                 feature_dtype=config.feature_dtype,
                 fixed_seq_len=config.fixed_seq_len,
                 cuda_graph_extra_inputs=config.extra_model_inputs,
+                multi_item_seq_lens=config.multi_item_seq_lens,
+                supports_token_graphs=(
+                    not config.multi_item_seq_lens
+                    or EncoderCUDAGraphRunner.supports_metadata_type(
+                        config.attention_backend.Metadata
+                    )
+                ),
             )
         )
         if config.feature_shape is not None:
@@ -315,11 +375,19 @@ class EncoderMixin:
         cache_indirection: torch.Tensor | None = None,
         enable_context_mla_with_cached_kv: bool | None = None,
         max_num_heads_per_kv: int | None = None,
+        multi_item_workspace: torch.Tensor | None = None,
+        multi_item_layout: tuple[int, ...] | None = None,
     ) -> AttentionMetadata:
+        if multi_item_layout is None:
+            max_batch_size = self._config.max_batch_size
+            max_num_tokens = self._config.max_num_tokens
+        else:
+            max_batch_size = len(multi_item_layout)
+            max_num_tokens = sum(multi_item_layout)
         metadata = build_attention_metadata(
             self._model.model_config,
-            max_batch_size=self._config.max_batch_size,
-            max_num_tokens=self._config.max_num_tokens,
+            max_batch_size=max_batch_size,
+            max_num_tokens=max_num_tokens,
             max_beam_width=self._config.max_beam_width,
             attention_backend=self._config.attention_backend,
             attention_runtime_features=self._attention_runtime_features,
@@ -328,6 +396,7 @@ class EncoderMixin:
             kv_cache_manager=None,
             enable_context_mla_with_cached_kv=enable_context_mla_with_cached_kv,
             max_num_heads_per_kv=max_num_heads_per_kv,
+            multi_item_workspace=multi_item_workspace,
         )
         metadata.block_ids_per_seq = None
         metadata.kv_block_ids_per_seq = None
@@ -516,7 +585,7 @@ class EncoderMixin:
     ) -> object:
         """Capture or replay a prepared encoder graph; the caller owns output semantics."""
         runner = self._encoder_cuda_graph_runner
-        key = prepared.graph_key
+        key = prepared.multi_item_graph_key or prepared.graph_key
         assert key is not None
         # Only token encoder graphs participate in MoE load-balancer iterations.
         moe_load_balancer = None if runner.feature_mode else self._moe_load_balancer
@@ -659,28 +728,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
     ) -> PreparedInputs:
         """Prepare one collected EncoderOnly batch for model execution."""
         model_inputs = model_inputs or {}
-        actual_num_tokens = len(input_ids)
         batch_size = len(sequence_lengths)
-
-        input_ids_cpu = torch.tensor(
-            input_ids,
-            dtype=torch.int,
-            pin_memory=prefer_pinned(),
-        )
-        if position_ids is None:
-            position_ids_cpu = self._build_position_ids(
-                sequence_lengths,
-                actual_num_tokens,
-                multi_item_part_lens,
-            )
-        elif isinstance(position_ids, torch.Tensor):
-            position_ids_cpu = position_ids
-        else:
-            position_ids_cpu = torch.tensor(
-                position_ids,
-                dtype=torch.int,
-                pin_memory=prefer_pinned(),
-            )
 
         metadata = self._setup_attention_metadata()
         metadata.seq_lens = torch.tensor(sequence_lengths, dtype=torch.int)
@@ -695,18 +743,49 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         metadata.multi_item_part_lens = multi_item_part_lens
         metadata.prepare_encoder_only()
 
-        self._buffers.input_ids_cuda[:actual_num_tokens].copy_(input_ids_cpu, non_blocking=True)
-        self._buffers.position_ids_cuda[:actual_num_tokens].copy_(
-            position_ids_cpu, non_blocking=True
+        staged = self._stage_encoder_tokens(
+            input_ids, sequence_lengths, multi_item_part_lens, position_ids=position_ids
         )
         return PreparedInputs(
             {
                 **self._model_inputs_to_device(model_inputs),
+                **staged,
                 "attn_metadata": metadata,
-                "input_ids": self._buffers.input_ids_cuda[:actual_num_tokens],
-                "position_ids": self._buffers.position_ids_cuda[:actual_num_tokens].unsqueeze(0),
             }
         )
+
+    def _stage_encoder_tokens(
+        self,
+        input_ids: list[int] | torch.Tensor,
+        seq_lens: Sequence[int],
+        multi_item_part_lens: list[list[int]] | None,
+        *,
+        position_ids: list[int] | torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Stage model tokens and positions in the encoder's stable device inputs."""
+        actual_num_tokens = len(input_ids)
+        if position_ids is None:
+            position_ids = self._build_position_ids(
+                seq_lens, actual_num_tokens, multi_item_part_lens
+            )
+        elif not isinstance(position_ids, torch.Tensor):
+            position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+
+        input_ids_cpu = torch.tensor(
+            input_ids,
+            dtype=torch.int,
+            pin_memory=prefer_pinned(),
+        )
+        input_ids_cuda = self._buffers.input_ids_cuda[:actual_num_tokens]
+        position_ids_cuda = self._buffers.position_ids_cuda[:actual_num_tokens]
+        device_copy.copy(CopySite.ENCODER_INPUT_IDS, input_ids_cuda, input_ids_cpu)
+        position_site = (
+            CopySite.ENCODER_POSITION_IDS_D2D
+            if position_ids.is_cuda
+            else CopySite.ENCODER_POSITION_IDS
+        )
+        device_copy.copy(position_site, position_ids_cuda, position_ids)
+        return {"input_ids": input_ids_cuda, "position_ids": position_ids_cuda.unsqueeze(0)}
 
     def _reject_unsupported_model_inputs(self, model_inputs: dict[str, Any]) -> None:
         reserved_inputs = model_inputs.keys() & ENCODER_RUNNER_MANAGED_INPUTS
@@ -715,16 +794,14 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 f"Model inputs cannot override runner-managed fields: {sorted(reserved_inputs)}"
             )
 
-    def _call_can_use_cuda_graph(self, multi_item_part_lens: list[list[int]] | None) -> bool:
+    def _call_can_use_cuda_graph(self) -> bool:
         """Whether this call could replay an encoder CUDA graph at all.
 
-        Multi-item batches and attention backends that cannot replay encoder
-        graphs always run eagerly, so their model inputs are not checked
-        against the declared specs. Shape only decides which bucket is used,
-        not whether the specs apply.
+        This check applies to ordinary encoder graphs. Multi-item layouts
+        validate their declared inputs separately before graph lookup.
         """
         runner = self._encoder_cuda_graph_runner
-        if not runner.enabled or multi_item_part_lens is not None:
+        if not runner.enabled:
             return False
         if not runner.supports_metadata_type(self._config.attention_backend.Metadata):
             logger.warning_once(
@@ -782,6 +859,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
         # Declared specs form a tensor contract that is enforced regardless of
         # whether this particular call ends up using the graph.
+        can_stage = True
         for name, spec in specs_by_name.items():
             value = model_inputs[name]
             if not isinstance(value, torch.Tensor):
@@ -796,6 +874,21 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                     f"{expected_dtype} per EncodeExtraInputSpec.dtype={spec.dtype!r}, "
                     f"got {value.dtype}."
                 )
+            # Nested tensors can lack a global shape. Check each row without densifying.
+            if value.is_nested:
+                expected = spec.resolve_shape(num_tokens=num_packed_tokens, batch_size=batch_size)
+                if (
+                    value.dim() != len(expected)
+                    or value.size(0) != expected[0]
+                    or any(tuple(row.shape) != expected[1:] for row in value.unbind())
+                ):
+                    raise ValueError(
+                        f"Encoder model_kwarg {name!r} nested shape mismatch: expected {expected}."
+                    )
+                can_stage = False
+                continue
+            if value.layout != torch.strided:
+                can_stage = False
             if value.dim() != len(spec.shape):
                 raise ValueError(
                     f"Encoder model_kwarg {name!r} rank mismatch: expected "
@@ -827,6 +920,10 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                         f"expected {int(dim)} per spec, got {value.shape[axis]}."
                     )
 
+        # Validate every field before falling back for nested or sparse inputs.
+        if not can_stage:
+            return False
+
         undeclared_non_tensor = sorted(undeclared_names - set(undeclared_tensor))
         if undeclared_non_tensor:
             logger.warning_once(
@@ -857,17 +954,39 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 raise ValueError(
                     '"multi_item_part_lens" must either be provided for all requests or for none.'
                 )
-            if any(not part_lens for part_lens in multi_item_part_lens):
-                raise ValueError('"multi_item_part_lens" entries must not be empty.')
-        # Calls that can never use a graph skip spec validation. For the rest,
-        # declared tensor inputs are validated against their specs, and a
-        # non-tensor input, which cannot be captured, keeps the call eager.
-        allow_cuda_graph = self._call_can_use_cuda_graph(
-            multi_item_part_lens
-        ) and self._check_cuda_graph_model_inputs(
-            model_inputs,
-            num_packed_tokens=len(input_ids),
-            batch_size=len(sequence_lengths),
+            for length, parts in zip(sequence_lengths, multi_item_part_lens, strict=True):
+                if len(parts) < 2:
+                    raise ValueError('"multi_item_part_lens" must have at least two elements.')
+                if min(parts) < 0:
+                    raise ValueError('"multi_item_part_lens" lengths must not be negative.')
+                if sum(parts) + len(parts) != length:
+                    raise ValueError('"multi_item_part_lens" inconsistent with prompt length.')
+            runner = self._encoder_cuda_graph_runner
+            declared_names = {spec.name for spec in runner.extra_input_specs}
+            # Check configured fields even on a capture miss or a batch-indexed call.
+            # Unrelated kwargs still pass through to the eager scorer.
+            can_replay = runner.enabled and bool(runner.config.multi_item_seq_lens)
+            if can_replay and declared_names:
+                can_replay = self._check_cuda_graph_model_inputs(
+                    {name: model_inputs[name] for name in declared_names if name in model_inputs},
+                    num_packed_tokens=len(input_ids),
+                    batch_size=len(sequence_lengths),
+                )
+            if can_replay and batch.gather_context_logits and model_inputs.keys() == declared_names:
+                graph_inputs = self._prepare_multi_item_graph_inputs(
+                    input_ids, sequence_lengths, multi_item_part_lens, model_inputs
+                )
+                if graph_inputs is not None:
+                    return graph_inputs
+        # A regular encoder graph would drop the multi-item attention mask.
+        allow_cuda_graph = (
+            multi_item_part_lens is None
+            and self._call_can_use_cuda_graph()
+            and self._check_cuda_graph_model_inputs(
+                model_inputs,
+                num_packed_tokens=len(input_ids),
+                batch_size=len(sequence_lengths),
+            )
         )
         return self._prepare_encoder_batch(
             input_ids,
@@ -912,9 +1031,88 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             sequence_lengths=sequence_lengths,
         )
 
+    @cached_property
+    def _has_dynamic_per_tensor_scales(self) -> bool:
+        """Check the loaded linear layers once, on the first padded graph hit."""
+        from tensorrt_llm._torch.modules.linear import (
+            FP8QDQLinearMethod,
+            NVFP4LinearMethod,
+            W4A8MXFP4FP8LinearMethod,
+            W4A8NVFP4FP8LinearMethod,
+        )
+
+        for layer in self._model.modules():
+            method = getattr(layer, "quant_method", None)
+            # Weight-only and block-scaled subclasses use different activation paths.
+            if type(method) is FP8QDQLinearMethod:
+                if method.get_static_input_scale(layer) is None:
+                    return True
+            elif type(method) in (NVFP4LinearMethod, W4A8NVFP4FP8LinearMethod):
+                if layer.input_scale is None or layer.force_dynamic_quantization:
+                    return True
+            elif type(method) is W4A8MXFP4FP8LinearMethod:
+                return True
+        return False
+
+    def _prepare_multi_item_graph_inputs(
+        self,
+        input_ids: list[int],
+        seq_lens: list[int],
+        multi_item_part_lens: list[list[int]],
+        model_inputs: dict[str, Any],
+    ) -> EncoderPreparedInputs | None:
+        runner = self._encoder_cuda_graph_runner
+        metadata, key = runner.multi_item_graph_metadata(seq_lens)
+        if key is None:
+            return None
+        assert metadata is not None
+
+        needs_padding = tuple(seq_lens) != key.seq_lens
+        # Dummy tokens can change the activation maximum used to quantize real tokens.
+        if needs_padding and self._has_dynamic_per_tensor_scales:
+            return None
+        # The ordinary extra-input buffer only pads the end of a tensor.
+        if needs_padding and any(
+            spec.symbolic_dim()[0] == "num_tokens" for spec in runner.extra_input_specs
+        ):
+            return None
+
+        padded_input_ids = input_ids
+        padded_parts = multi_item_part_lens
+        if needs_padding:
+            padded_input_ids = []
+            padded_parts = []
+            offset = 0
+            for width, length, parts in zip(
+                key.seq_lens, seq_lens, multi_item_part_lens, strict=True
+            ):
+                padding = width - length
+                padded_input_ids.extend(input_ids[offset : offset + length])
+                padded_input_ids.extend([0] * padding)
+                # Append whole dummy items after the original final delimiter.
+                # Keep the maximum item length unchanged for the FlashInfer mask.
+                dummy_width = max(parts[1:]) + 1
+                full, tail = divmod(padding, dummy_width)
+                padded_parts.append(
+                    [*parts, *([dummy_width - 1] * full), *([tail - 1] if tail else [])]
+                )
+                offset += length
+
+        metadata.update_multi_item_cuda_graph(padded_parts)
+        return EncoderPreparedInputs(
+            {
+                **self._stage_encoder_tokens(padded_input_ids, key.seq_lens, padded_parts),
+                "attn_metadata": metadata,
+                _ENCODER_SOURCE_SEQ_LENS: seq_lens,
+                "model_inputs": model_inputs,
+            },
+            sequence_lengths=seq_lens,
+            multi_item_graph_key=key,
+        )
+
     def _build_position_ids(
         self,
-        seq_lens: list[int],
+        seq_lens: Sequence[int],
         actual_num_tokens: int,
         multi_item_part_lens: list[list[int]] | None,
     ) -> torch.Tensor:
@@ -983,6 +1181,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             self._prepare_capture_inputs,
             self._execute_prepared,
         )
+        self._capture_multi_item_cuda_graphs()
+        graph_runner.release_unused_extra_inputs()
         self._run_warmup_shapes(
             [
                 (
@@ -992,6 +1192,35 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 )
             ]
         )
+
+    def _capture_multi_item_cuda_graphs(self) -> None:
+        runner = self._encoder_cuda_graph_runner
+        if not runner.enabled or not runner.config.multi_item_seq_lens:
+            return
+
+        forward = partial(self._forward_step, gather_context_logits=True)
+        # Layouts replay serially. Only the scratch workspace can be shared across plans.
+        workspace = None
+        for layout in runner.config.multi_item_seq_lens:
+            metadata = self._create_attention_metadata(
+                multi_item_workspace=workspace, multi_item_layout=layout
+            )
+            assert isinstance(metadata, MultiItemCudaGraphMetadata)
+            workspace = metadata.workspace_buffer
+            metadata.max_seq_len = self._config.max_seq_len
+            parts = [[1, width - 3] for width in layout]
+            metadata.prepare_multi_item_cuda_graph(list(layout), parts)
+            inputs = self._stage_encoder_tokens([0] * sum(layout), layout, parts)
+            capture_inputs = {
+                **inputs,
+                "attn_metadata": metadata,
+                "seq_lens": list(layout),
+                "multi_item_part_lens": parts,
+            }
+            with with_shared_pool(runner.get_graph_pool()):
+                captured = runner.capture(MultiItemEncoderKey(layout), forward, capture_inputs)
+            if captured is MultiItemCaptureSkip.NO_TOKEN_LOGITS:
+                return
 
     def _prepare_capture_inputs(self, sequence_lengths: list[int]) -> EncoderPreparedInputs:
         num_tokens = sum(sequence_lengths)
@@ -1079,6 +1308,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         prepared: EncoderPreparedInputs,
         *,
         gather_context_logits: bool = False,
+        host_logits_inference_mode: bool | None = None,
     ) -> dict[str, Any]:
         forward = partial(
             self._forward_step,
@@ -1086,7 +1316,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         )
         graph_runner = self._encoder_cuda_graph_runner
         with with_shared_pool(graph_runner.get_graph_pool()):
-            if prepared.graph_key is None:
+            if prepared.graph_key is None and prepared.multi_item_graph_key is None:
                 with MoeLoadBalancerIterContext(self._moe_load_balancer):
                     return forward(prepared.kwargs)
             graph_outputs = self._execute_encoder_cuda_graph(prepared, forward)
@@ -1101,7 +1331,24 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                         "nested tensor; remove cuda_graph_config for this model."
                     )
                 if name == "logits":
-                    value = value[: len(prepared.sequence_lengths)]
+                    if prepared.multi_item_graph_key is not None:
+                        layout = prepared.multi_item_graph_key.seq_lens
+                        if tuple(prepared.sequence_lengths) != layout:
+                            rows = [
+                                slot[:length]
+                                for slot, length in zip(
+                                    value.split(layout), prepared.sequence_lengths, strict=True
+                                )
+                            ]
+                            outputs[name] = torch.cat(rows, dim=0)
+                            continue
+                        if host_logits_inference_mode is not None:
+                            # Finish the copy before another replay can overwrite the graph buffer.
+                            with torch.inference_mode(host_logits_inference_mode):
+                                outputs[name] = value.to("cpu", copy=True)
+                            continue
+                    else:
+                        value = value[: len(prepared.sequence_lengths)]
                 outputs[name] = value.clone()
             else:
                 outputs[name] = value
@@ -1122,13 +1369,15 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             inputs_staged: Recorded on the current stream once the host staging memory
                 this runner reuses across calls has been consumed.
         """
-        prepared = self._prepare_inputs(inputs)
-        if inputs_staged is not None:
-            inputs_staged.record()
-        return self._execute_prepared(
-            prepared,
-            gather_context_logits=inputs.gather_context_logits,
-        )
+        with torch.cuda.device(self._buffers.input_ids_cuda.device):
+            prepared = self._prepare_inputs(inputs)
+            if inputs_staged is not None:
+                inputs_staged.record()
+            return self._execute_prepared(
+                prepared,
+                gather_context_logits=inputs.gather_context_logits,
+                host_logits_inference_mode=inputs.host_logits_inference_mode,
+            )
 
     def forward(
         self,
@@ -1200,6 +1449,8 @@ def resolve_scheduled_encoder_args(llm_args: TorchLlmArgs) -> TorchLlmArgs:
             "cuda_graph_config.extra_model_inputs can only be supplied through LLM.encode(); "
             "scheduled requests to a non-generation model cannot provide them."
         )
+    if isinstance(graph_config, EncodeCudaGraphConfig) and graph_config.multi_item_seq_lens:
+        raise ValueError("Multi-item encoder CUDA graphs require LLM.encode().")
     if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED:
         return llm_args
     update: dict[str, Any] = {"prefill_cuda_graph_backend": PrefillCudaGraphBackend.DISABLED}

@@ -516,6 +516,13 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         llm = LLM(model, encode_only=True, cuda_graph_config=cuda_graph_config)
         # token_type_ids: one value per token, prompts packed in order.
         outputs = llm.encode(prompts, token_type_ids=token_type_ids)
+
+    The bucket rules above apply to ordinary token encoder graphs. FlashInfer
+    multi-item graphs capture the ordered packed request widths in
+    ``multi_item_seq_lens``. The scorer must declare
+    ``supports_multi_item_padding = True`` for multi-item capture.
+    With ``enable_padding``, the runner rounds up each request width before
+    looking for a matching layout.
     """
 
     mode: Literal["encode"] = Field(
@@ -529,7 +536,8 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "in a batch) to create encoder CUDA graphs for. Required for an "
         "encoder that packs a variable number of tokens per request; ignored "
         "by an encoder whose input is a fixed-shape per-request feature "
-        "tensor, which derives this from the model.")
+        "tensor, which derives this from the model. Multi-item graphs use "
+        "`multi_item_seq_lens` for their capture widths.")
 
     max_num_token: NonNegativeInt = Field(
         default=0,
@@ -546,7 +554,8 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "graphs for. Required for an encoder that packs a variable number of "
         "tokens per request; ignored by an encoder whose input is a "
         "fixed-shape per-request feature tensor, which derives this from the "
-        "model.")
+        "model. For multi-item graphs, this list is optional and supplies "
+        "per-request padding buckets.")
 
     max_seq_len: NonNegativeInt = Field(
         default=0,
@@ -555,6 +564,19 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "`seq_lens` is provided, must equal max(seq_lens); otherwise "
         "`seq_lens` is generated from this value. Ignored by a fixed-shape "
         "feature encoder.")
+
+    multi_item_seq_lens: Optional[List[Annotated[
+        List[Annotated[int, Field(ge=4, le=65535)]],
+        Field(min_length=1)]]] = Field(
+            default=None,
+            min_length=1,
+            status="prototype",
+            telemetry=False,
+            description="Ordered per-request token widths for startup graphs "
+            "for FlashInfer multi-item encode with per-token logits. "
+            "Use enable_padding to pad shorter requests to the slot widths. "
+            "Give each worker the same layouts to share the warmup configuration."
+        )
 
     extra_model_inputs: List[EncodeExtraInputSpec] = Field(
         default_factory=list,
@@ -732,6 +754,27 @@ CudaGraphConfigType: TypeAlias = Annotated[
     CudaGraphConfigInput,
     Field(discriminator="mode"),
 ]
+
+
+def _infer_cuda_graph_config_mode(config: dict, *, encode_only: bool) -> dict:
+    """Infer the graph mode before strict validation of a serving config."""
+    if "mode" in config:
+        return config
+    encoder_keys = {
+        "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
+        "extra_model_inputs"
+    }
+    if "multi_item_seq_lens" in config:
+        # A null layout alone must not switch a decoder to encoder graphs.
+        is_encoder = (config["multi_item_seq_lens"] is not None or encode_only
+                      or not encoder_keys.isdisjoint(config))
+        if not is_encoder:
+            config = config.copy()
+            del config["multi_item_seq_lens"]
+    else:
+        is_encoder = any(
+            config.get(key) not in (None, 0) for key in encoder_keys)
+    return dict(config, mode="encode" if is_encoder else "decode")
 
 
 class MultimodalEncoderCudaGraphConfig(StrictBaseModel):
@@ -9965,6 +10008,18 @@ class TorchLlmArgs(BaseLlmArgs):
         "Lower values trigger more frequent garbage collection.",
         status="beta")
 
+    # Graph mode inference needs the validated encode_only value.
+    encode_only: bool = Field(
+        default=False,
+        description=
+        "Set to True to use the batch-forward encode() path, which runs a "
+        "single forward pass and returns the model output directly, bypassing "
+        "the scheduler and autoregressive loop. Works for encoder-only "
+        "models (BERT, RoBERTa, reward models) and decoder models used in "
+        "single-prefill mode (e.g., extracting embeddings). When False "
+        "(default), uses the standard generate() path.",
+        status="prototype")
+
     cuda_graph_config: Optional[CudaGraphConfigType] = Field(
         default_factory=CudaGraphConfig,
         description="CUDA graph config. If true, use CUDA graphs for decoding. \
@@ -9998,14 +10053,10 @@ class TorchLlmArgs(BaseLlmArgs):
                      mode='before',
                      json_schema_input_type=Optional[CudaGraphConfigInput])
     @classmethod
-    def infer_cuda_graph_config_mode(cls, v):
-        if isinstance(v, dict) and "mode" not in v:
-            encoder_keys = {
-                "num_tokens", "max_num_token", "seq_lens", "max_seq_len"
-            }
-            v = dict(v)
-            v["mode"] = "encode" if any(k in v and v[k] not in (None, 0)
-                                        for k in encoder_keys) else "decode"
+    def infer_cuda_graph_config_mode(cls, v, info: ValidationInfo):
+        if isinstance(v, dict):
+            encode_only = info.data.get("encode_only", False)
+            return _infer_cuda_graph_config_mode(v, encode_only=encode_only)
         return v
 
     multimodal_config: MultimodalConfig = Field(
@@ -10578,17 +10629,6 @@ class TorchLlmArgs(BaseLlmArgs):
         "which saves its GPU memory for the KV cache pool. "
         "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
         "the encoder worker (mm_encoder_only). Defaults to False.",
-        status="prototype")
-
-    encode_only: bool = Field(
-        default=False,
-        description=
-        "Set to True to use the batch-forward encode() path, which runs a "
-        "single forward pass and returns the model output directly, bypassing "
-        "the scheduler and autoregressive loop. Works for encoder-only "
-        "models (BERT, RoBERTa, reward models) and decoder models used in "
-        "single-prefill mode (e.g., extracting embeddings). When False "
-        "(default), uses the standard generate() path.",
         status="prototype")
 
     ray_worker_extension_cls: Optional[str] = Field(

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
-from typing import Generator, Optional, TypeVar, cast
+from typing import Generator, Literal, Optional, TypeVar, cast
 
 import pytest
 import torch
@@ -24,8 +24,11 @@ import tensorrt_llm._torch.attention.backends.flashinfer as trtllm_flashinfer
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceParams
-from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Model
+from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM, Qwen3Model
+from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import cuda_graph_disabled
 from tensorrt_llm._torch.speculative import SpecMetadata
+from tensorrt_llm.inputs.data import TokensPrompt
+from tensorrt_llm.llmapi import EncodeCudaGraphConfig, EncodeExtraInputSpec
 from tensorrt_llm.llmapi.llm import EncoderOutput, PromptInputs
 
 from .model_paths import get_model_path
@@ -195,7 +198,7 @@ def force_fa2() -> Generator[None, None, None]:
 _QWEN3_PATH = get_model_path("Qwen3/Qwen3-0.6B")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def llm(force_fa2: None) -> Generator[LLM, None, None]:
     llm = LLM(model=_QWEN3_PATH, encode_only=True, attn_backend="FLASHINFER")
     with llm:
@@ -316,6 +319,200 @@ def test_multi_item_and_single_item_agreement(
                 rtol=1e-2,
                 atol=1e-3,
             )
+
+
+@pytest.mark.parametrize("extra_dim", [None, "batch_size", "num_tokens"])
+def test_multi_item_cuda_graph_replays_and_falls_back(
+    force_fa2: None,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_dim: Literal["batch_size", "num_tokens"] | None,
+):
+    inputs: list[TokensPrompt] = [
+        {"prompt_token_ids": list(range(100, 119)), "multi_item_part_lens": [3, 5, 8]},
+        {"prompt_token_ids": list(range(200, 220)), "multi_item_part_lens": [6, 12]},
+    ]
+    padded_inputs: list[TokensPrompt] = [
+        {"prompt_token_ids": list(range(300, 318)), "multi_item_part_lens": [4, 6, 5]},
+        inputs[1],
+    ]
+    extra_specs = []
+    eager_lengths = None
+    if extra_dim is not None:
+        extra_specs = [EncodeExtraInputSpec(name="score_bias", shape=(extra_dim,), dtype="float32")]
+        forward = Qwen3ForCausalLM.forward
+
+        def forward_with_bias(self, attn_metadata, *, seq_lens, score_bias=None, **kwargs):
+            nonlocal eager_lengths
+            logits = forward(self, attn_metadata, seq_lens=seq_lens, **kwargs)
+            if score_bias is None or not kwargs.get("return_context_logits", False):
+                return logits
+            if extra_dim == "batch_size":
+                assert seq_lens == attn_metadata.seq_lens.tolist()
+                score_bias = torch.repeat_interleave(
+                    score_bias,
+                    attn_metadata.seq_lens_cuda,
+                    output_size=logits.shape[0],
+                )
+            else:
+                eager_lengths = attn_metadata.seq_lens.tolist()
+            return logits + score_bias[:, None]
+
+        monkeypatch.setattr(Qwen3ForCausalLM, "forward", forward_with_bias)
+
+    config = EncodeCudaGraphConfig(
+        multi_item_seq_lens=[[19, 20], [20, 19]] if extra_dim is None else [[19, 20]],
+        enable_padding=True,
+        extra_model_inputs=extra_specs,
+    )
+    with LLM(
+        model=_QWEN3_PATH,
+        encode_only=True,
+        attn_backend="FLASHINFER",
+        max_batch_size=2,
+        max_num_tokens=39,
+        cuda_graph_config=config,
+    ) as graph_llm:
+        replay = torch.cuda.CUDAGraph.replay
+        replays = 0
+
+        def count_replay(graph: torch.cuda.CUDAGraph) -> None:
+            nonlocal replays
+            replays += 1
+            replay(graph)
+
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
+        runner = graph_llm._encoder_executor._runner._encoder_cuda_graph_runner
+        cases = [(inputs, True)]
+        if extra_dim is None:
+            first, second = (entry["attn_metadata"] for entry in runner.graph_metadata.values())
+            assert first.workspace_buffer is not None
+            assert first.workspace_buffer is second.workspace_buffer
+            assert first._plan_params_to_wrappers is not second._plan_params_to_wrappers
+            assert first._multi_item_params is not second._multi_item_params
+            # A, B, A have the same token count but different offsets and masks.
+            changed: list[TokensPrompt] = [
+                {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [12, 1, 3]},
+                {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [13, 1, 3]},
+            ]
+            # Restore the original capture boundaries after a replay changed the device mask.
+            restored: list[TokensPrompt] = [
+                {"prompt_token_ids": list(range(600, 619)), "multi_item_part_lens": [1, 16]},
+                {"prompt_token_ids": list(range(700, 720)), "multi_item_part_lens": [1, 17]},
+            ]
+            cases.extend(
+                [
+                    (inputs[::-1], True),
+                    (changed, True),
+                    (restored, True),
+                    ([inputs[0], changed[0]], False),
+                ]
+            )
+        if extra_dim is not None:
+            cases.append((inputs, True))
+        if extra_dim == "num_tokens":
+            with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
+                graph_llm.encode(
+                    padded_inputs,
+                    batch_indexed_model_output=False,
+                    score_bias=torch.zeros(38, dtype=torch.int32),
+                )
+        if extra_dim == "batch_size":
+            cases.append((inputs, True))  # Reuse the host shadow after a device-only replay.
+        cases.append((padded_inputs, extra_dim != "num_tokens"))
+        # Finish eager host copies and device transfers before issuing back-to-back replays.
+        prepared = []
+        for index, (prompts, should_replay) in enumerate(cases):
+            model_inputs = {}
+            lengths = [len(prompt["prompt_token_ids"]) for prompt in prompts]
+            if extra_dim is not None:
+                bias_size = len(lengths) if extra_dim == "batch_size" else sum(lengths)
+                bias = torch.arange(bias_size, dtype=torch.float32) + 4 * (index + 1)
+                model_inputs["score_bias"] = bias.cuda() if index == 1 else bias
+            # Use the same weights for the eager reference without retaining a second model.
+            with cuda_graph_disabled(runner):
+                expected = cast(
+                    torch.Tensor,
+                    graph_llm.encode(
+                        prompts,
+                        batch_indexed_model_output=False,
+                        return_raw_logits=True,
+                        **model_inputs,
+                    ),
+                )
+            prepared.append((prompts, should_replay, lengths, model_inputs, expected))
+        assert replays == 0
+
+        results = []
+        if extra_dim is None:
+            # A host return must own its storage without cloning the captured CUDA logits.
+            changed_prompts, _, changed_lengths, _, changed_expected = prepared[2]
+            previous_replays = replays
+            with monkeypatch.context() as guard:
+                for output in runner.graph_outputs.values():
+                    guard.setattr(output["logits"], "clone", lambda: pytest.fail("CUDA clone"))
+                with torch.inference_mode(False):
+                    raw = cast(
+                        torch.Tensor,
+                        graph_llm.encode(
+                            inputs, batch_indexed_model_output=False, return_raw_logits=True
+                        ),
+                    )
+                with torch.inference_mode():
+                    packaged = cast(
+                        list[EncoderOutput],
+                        graph_llm.encode(changed_prompts, batch_indexed_model_output=False),
+                    )
+            assert replays == previous_replays + 2
+            assert raw.device.type == "cpu" and not raw.is_inference()
+            assert all(
+                item.logits.device.type == "cpu" and item.logits.is_inference() for item in packaged
+            )
+            assert raw.data_ptr() != packaged[0].logits.data_ptr()
+            results.append((raw, prepared[0][-1]))
+            results.extend(
+                zip(
+                    (item.logits for item in packaged),
+                    changed_expected.split(changed_lengths),
+                    strict=True,
+                )
+            )
+
+        for prompts, should_replay, lengths, model_inputs, expected in prepared:
+            previous_replays = replays
+            eager_lengths = None
+            actual = cast(
+                torch.Tensor,
+                graph_llm.encode(
+                    prompts,
+                    batch_indexed_model_output=False,
+                    copy_logits_to_host=False,
+                    return_raw_logits=True,
+                    **model_inputs,
+                ),
+            )
+            assert replays == previous_replays + should_replay
+            if extra_dim == "num_tokens" and not should_replay:
+                assert eager_lengths == lengths
+            assert actual.is_cuda
+            results.append((actual, expected))
+
+        if extra_dim == "batch_size":
+            bias = torch.ones(2, device="cuda")
+            previous_replays = replays
+            with assert_no_cuda_sync():
+                for _ in range(2):
+                    graph_llm.encode(
+                        inputs,
+                        batch_indexed_model_output=False,
+                        copy_logits_to_host=False,
+                        return_raw_logits=True,
+                        score_bias=bias,
+                    )
+            assert replays == previous_replays + 2
+
+        # Retain host and device results across replays of the same graph.
+        for actual, expected in results:
+            torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=0.125)
 
 
 @pytest.mark.parametrize("batch_size", [1])

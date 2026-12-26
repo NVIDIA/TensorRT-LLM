@@ -216,9 +216,8 @@ such as one larger than the largest bucket, runs eagerly: the result is the same
 not accelerated. More buckets cover more traffic at the cost of startup time and graph
 memory.
 
-Encoder CUDA graphs require the `TRTLLM` attention backend; with other backends every
-batch runs eagerly. Multi-item scoring batches also run eagerly. For encoder-decoder
-models, see `encoder_cuda_graph_config` in
+These buckets require the `TRTLLM` attention backend. For encoder-decoder models,
+see `encoder_cuda_graph_config` in
 [Use encoder-decoder models with the PyTorch backend](../models/encoder-decoder.md).
 
 The same `cuda_graph_config=EncodeCudaGraphConfig(...)` also enables encoder CUDA
@@ -227,6 +226,44 @@ graphs for encoder-only models served without `encode_only=True`, such as throug
 `extra_model_inputs` applies only to `llm.encode()`. Models whose output is a nested
 tensor, such as `Qwen2ForProcessRewardModel`, cannot be captured; they run eagerly with
 a warning.
+
+### Multi-item scoring
+
+Multi-item CUDA graphs require a single-GPU FlashInfer token encoder without
+MLA and a scorer that declares `supports_multi_item_padding = True`.
+`Qwen3ForCausalLM` declares this flag. For example, set
+`EncodeCudaGraphConfig(multi_item_seq_lens=[[19, 20]])` to capture a batch of two
+packed requests in that order. Call `llm.encode(..., batch_indexed_model_output=False)`
+for per-token logits. With `enable_padding=True`, each request width rounds up to
+the next bucket. Batches without a matching ordered layout run eagerly.
+
+The runner pools widths from all layouts and explicit `seq_lens` buckets.
+Adding a layout can therefore turn a graph hit into an eager call. For example,
+with only `[[20, 32]]` configured, widths `[19, 31]` round to `[20, 32]`.
+Adding the single-request layout `[19]` changes the rounded widths to
+`[19, 32]`. That pair has no captured graph. Exact matches are unaffected.
+
+Padding is available for `Qwen3ForCausalLM` with padding-safe activation scales.
+The runner checks only the exact types `FP8QDQLinearMethod`, `NVFP4LinearMethod`,
+`W4A8NVFP4FP8LinearMethod`, and `W4A8MXFP4FP8LinearMethod`.
+Padded requests run eagerly when these methods compute a per-tensor
+activation scale across tokens.
+
+For a custom scorer, declare `supports_multi_item_padding = True` on the
+concrete model class only if the full forward pass satisfies both conditions.
+
+- The scorer reads changing item boundaries from device buffers.
+- Trailing items leave real-token logits unchanged with every supported quantizer.
+
+For example, `TritonFP8QDQLinearMethod` without a static input scale can
+change real-token logits when padding changes the input maximum. Leave the
+flag unset in this case. Without the declaration, the runner warns at startup
+and skips multi-item capture. All multi-item requests then run eagerly,
+including requests that match the configured widths exactly.
+
+Even layouts within the encoder's shape limits can exhaust GPU memory during
+capture and prevent the worker from starting. Restart with fewer or smaller
+layouts, or omit `multi_item_seq_lens` to run multi-item scoring eagerly.
 
 ### Extra model inputs
 
@@ -283,9 +320,8 @@ Rules:
   raises `ValueError`. A non-tensor argument is allowed but runs that call eagerly.
 - Every declared input must be passed on every call, with the declared dtype and shape.
   To omit one, pass zeros.
-- These checks apply only to calls that can use a graph. Multi-item scoring batches
-  and non-`TRTLLM` attention backends always run eagerly, so their arguments pass
-  through unchecked.
+- On a captured multi-item layout, declared inputs must match their specs even
+  when extra arguments or per-token padding cause the call to run eagerly.
 - Pass tensors where they already live, on the host or on the device.
 - `input_ids`, `position_ids`, `seq_lens`, `multi_item_part_lens`, `attn_metadata` and
   `return_context_logits` are managed by the runtime and cannot be declared.

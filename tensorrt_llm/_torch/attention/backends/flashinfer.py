@@ -42,11 +42,14 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ...memory_buffer_utils import Buffers
 from ...metadata import KVCacheParams
+from ...pyexecutor import device_copy
+from ...pyexecutor.device_copy import CopySite
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import get_global_attrs, get_model_extra_attrs, torch_multi_arange
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
-                        CustomAttentionMask, MLAParams, PredefinedAttentionMask,
+                        CustomAttentionMask, MLAParams,
+                        MultiItemCudaGraphMetadata, PredefinedAttentionMask,
                         merge_attention_forward_args)
 from .utils import check_page_table, log_attention_failure_context
 
@@ -226,6 +229,17 @@ def decode_tensor_cores_override() -> Optional[bool]:
     return _TENSOR_CORE_OVERRIDES[value]
 
 
+def _multi_item_position_stride(raw_lens: list[int],
+                                graph_stride: int | None) -> int:
+    stride = int(max(raw_lens) if graph_stride is None else graph_stride)
+    # FA2 and FA3 compute each row's offset in elements with uint32 arithmetic.
+    if (len(raw_lens) - 1) * stride > 0xFFFFFFFF:
+        raise ValueError(
+            "FlashInfer multi-item mask row offset exceeds uint32 for "
+            f"{len(raw_lens)} requests with stride {stride}.")
+    return stride
+
+
 @dataclass(kw_only=True, frozen=True)
 class FlashInferMultiItemParams:
     """Multi-item scoring related parameters for FlashInfer APIs.
@@ -349,13 +363,11 @@ class _XqaTargetInputs:
 
 
 @dataclass(kw_only=True)
-class FlashInferAttentionMetadata(AttentionMetadata):
+class FlashInferAttentionMetadata(MultiItemCudaGraphMetadata):
     # Report budget for the page-table check. A class attribute, because it
     # bounds a run's log rather than a batch's, and deliberately unannotated so
     # that @dataclass does not turn it into a field.
     _page_table_check_budget = _PAGE_TABLE_CHECK_REPORTS
-
-    workspace_buffer: Optional[torch.Tensor] = None
 
     paged_kv_indptr_decode: torch.Tensor = field(init=False)
     paged_kv_indptr_prefill: torch.Tensor = field(init=False)
@@ -396,6 +408,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
     _multi_item_params: Optional[FlashInferMultiItemParams] = field(
         init=False, default=None)
+    _multi_item_cuda_graph_stride: Optional[int] = field(init=False,
+                                                         default=None,
+                                                         repr=False)
     _draft_metadata: Optional["FlashInferAttentionMetadata"] = field(
         init=False, default=None, repr=False)
     _draft_kv_runtime_lens: torch.Tensor = field(init=False, repr=False)
@@ -1676,11 +1691,51 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             **plan_kwargs,
         )
 
+    def prepare_multi_item_cuda_graph(
+        self,
+        seq_lens: list[int],
+        multi_item_part_lens: list[list[int]],
+    ) -> None:
+        """Prepare fresh metadata for one fixed, padded encoder layout."""
+        if (self.seq_lens is not None or self.kv_cache_manager is not None
+                or self.has_cross_sub_metadata or self.is_cuda_graph):
+            raise ValueError("Expected fresh no-KV encoder metadata.")
+        if (not 0 < len(seq_lens) <= self.max_num_requests
+                or sum(seq_lens) > self.max_num_tokens):
+            raise ValueError("Multi-item CUDA graph layout exceeds capacity.")
+
+        # Fixed geometry lets the ordinary page-size-one wrapper keep its plan.
+        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+        self.num_contexts = len(seq_lens)
+        self.request_ids = list(range(self.num_contexts))
+        self.multi_item_part_lens = multi_item_part_lens
+        self._multi_item_cuda_graph_stride = max(seq_lens)
+        self.prepare_encoder_only()
+
+    def can_capture_multi_item_cuda_graph(self) -> bool:
+        """A fresh custom mask changes the plan key during capture."""
+        return all(plan.attention_mask_data is None
+                   for plan in self._plan_params_to_wrappers)
+
+    def update_multi_item_cuda_graph(
+        self,
+        multi_item_part_lens: list[list[int]],
+    ) -> None:
+        """Stage the current padded boundaries outside capture."""
+        params = self._multi_item_params
+        if self._multi_item_cuda_graph_stride is None or params is None:
+            raise ValueError("Multi-item CUDA graph metadata is uninitialized.")
+
+        self._process_multi_item_part_lens(multi_item_part_lens,
+                                           device=params.prefix_len_ptr.device,
+                                           out=params)
+
     def _process_multi_item_part_lens(
         self,
         multi_item_part_lens: list[list[int]],
         *,
         device: torch.device,
+        out: FlashInferMultiItemParams | None = None,
     ) -> FlashInferMultiItemParams:
         if self.num_generations > 0:
             raise ValueError(
@@ -1694,21 +1749,48 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             raise ValueError(
                 "\"multi_item_part_lens\" must have at least two elements")
 
-        prefix_len_ptr = torch.tensor(
-            [req_part_lens[0] for req_part_lens in multi_item_part_lens],
-            pin_memory=prefer_pinned(),
-            dtype=torch.uint32,
-        ).to(device=device, non_blocking=True)
         token_pos_in_items_raw_lens = [  # 'raw' lengths before padding
             sum(req_part_lens[1:]) + len(req_part_lens)
             for req_part_lens in multi_item_part_lens
         ]
-        token_pos_in_items_len = max(token_pos_in_items_raw_lens)
+        token_pos_in_items_len = _multi_item_position_stride(
+            token_pos_in_items_raw_lens, self._multi_item_cuda_graph_stride)
+        if self._multi_item_cuda_graph_stride is not None:
+            assert self.seq_lens is not None
+            padded_seq_lens = [
+                parts[0] + raw_len
+                for parts, raw_len in zip(multi_item_part_lens,
+                                          token_pos_in_items_raw_lens,
+                                          strict=True)
+            ]
+            if padded_seq_lens != self.seq_lens.tolist():
+                raise ValueError(
+                    "Multi-item part lengths must match the CUDA graph layout.")
+            if out is not None:
+                # A strided copy adds overhead for dense rows. Use it only
+                # when staging the live suffix at least halves the table.
+                live_width = max(token_pos_in_items_raw_lens)
+                if 2 * live_width <= token_pos_in_items_len:
+                    token_pos_in_items_len = live_width
+        prefix_len_ptr = torch.tensor(
+            [req_part_lens[0] for req_part_lens in multi_item_part_lens],
+            pin_memory=prefer_pinned(),
+            dtype=torch.uint32,
+        )
         max_item_len_ptr = torch.tensor(
             [max(req_part_lens[1:]) for req_part_lens in multi_item_part_lens],
             pin_memory=prefer_pinned(),
             dtype=torch.uint16,
-        ).to(device=device, non_blocking=True)
+        )
+        if out is None:
+            prefix_len_ptr = prefix_len_ptr.to(device=device, non_blocking=True)
+            max_item_len_ptr = max_item_len_ptr.to(device=device,
+                                                   non_blocking=True)
+        else:
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_PREFIX_LENS,
+                             out.prefix_len_ptr, prefix_len_ptr)
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MAX_LENS,
+                             out.max_item_len_ptr, max_item_len_ptr)
 
         # token_pos_in_items_ptr is obtained by concatenating range(item_len + 1) for each item in
         # every request, followed by [0] (final delimiter) which is fused with padding for simplicity.
@@ -1755,6 +1837,18 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         token_pos_in_items_ptr.masked_fill_(padding_mask, 0)
         token_pos_in_items_ptr = token_pos_in_items_ptr.to(dtype=torch.uint16,
                                                            non_blocking=True)
+
+        if out is not None:
+            dst = out.token_pos_in_items_ptr
+            if token_pos_in_items_len < out.token_pos_in_items_len:
+                # FlashInfer reads only the live suffix of each fixed-stride row.
+                dst = dst.view(-1, out.token_pos_in_items_len)
+                dst = dst[:, :token_pos_in_items_len]
+                token_pos_in_items_ptr = token_pos_in_items_ptr.view(
+                    -1, token_pos_in_items_len)
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MASK, dst,
+                             token_pos_in_items_ptr)
+            return out
 
         return FlashInferMultiItemParams(
             prefix_len_ptr=prefix_len_ptr,
@@ -1899,6 +1993,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 self._plan_with_params(plan_params)
 
     def prepare(self) -> None:
+        if (self._multi_item_cuda_graph_stride is not None
+                and self._multi_item_params is not None):
+            raise RuntimeError("Use update_multi_item_cuda_graph() for replay.")
 
         def _to_int32_tensor(arr: np.ndarray) -> torch.Tensor:
             """Host int32 staging tensor for async H2D copies; pinned when
@@ -2440,7 +2537,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if not self.needs_plan(plan_params):
             return plan_params
 
-        if self.is_cuda_graph and torch.cuda.is_current_stream_capturing():
+        if ((self.is_cuda_graph
+             or self._multi_item_cuda_graph_stride is not None)
+                and torch.cuda.is_current_stream_capturing()):
             raise ValueError(
                 "Cannot plan() for flashinfer kernels while stream is capturing. "
                 "Make sure you run a few warmup runs before capturing the graph!"
@@ -2456,6 +2555,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     raise NotImplementedError(
                         "FlashInfer multi-item masking without a KV cache manager "
                         "does not support CUDA graph capture.")
+                # FlashInfer ignores custom masks when it receives prefix lengths.
+                # The fixed-layout probe discards this result and skips capture.
+                if (plan_params.attention_mask_data is not None
+                        and self._multi_item_cuda_graph_stride is None):
+                    raise ValueError(
+                        "FlashInfer cannot combine multi-item and custom attention masks."
+                    )
                 ragged_flashinfer_backend = flashinfer_backend
                 # BatchPrefillWithRaggedKVCacheWrapper silently ignores multi-item scoring arguments,
                 # using flashinfer.BatchPrefillWithPagedKVCacheWrapper with page_size=1 instead.

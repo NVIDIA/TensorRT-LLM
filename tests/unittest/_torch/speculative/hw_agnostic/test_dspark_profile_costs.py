@@ -13,6 +13,7 @@ from tensorrt_llm.tools.dspark_profile_costs import (
     compact_budgets,
     main,
     plan_grid,
+    resolve_ladder,
     short_cells,
     with_graph_ladder,
     with_profile_environment,
@@ -20,6 +21,23 @@ from tensorrt_llm.tools.dspark_profile_costs import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_resolve_ladder_ignores_null_layout_only_for_inferred_decode() -> None:
+    graph = {
+        "enable_padding": True,
+        "batch_sizes": [8],
+        "sampling_variants": None,
+        "multi_item_seq_lens": None,
+    }
+    assert resolve_ladder({"cuda_graph_config": graph}, None) == [8]
+    assert graph["multi_item_seq_lens"] is None
+    assert "mode" not in graph
+
+    explicit = {"cuda_graph_config": dict(graph, mode="decode")}
+    with pytest.raises(ValueError, match="multi_item_seq_lens"):
+        resolve_ladder(explicit, None)
+    assert resolve_ladder(explicit, [16]) == [16]
 
 
 def test_default_tiers_reproduce_the_measured_k5_grid():

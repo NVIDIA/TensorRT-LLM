@@ -114,6 +114,10 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
+    # Encoder positions can come from the host or the multi-item position kernel.
+    ENCODER_INPUT_IDS = ("encoder.input_ids", Direction.H2D)
+    ENCODER_POSITION_IDS = ("encoder.position_ids", Direction.H2D)
+    ENCODER_POSITION_IDS_D2D = ("encoder.position_ids_d2d", Direction.D2D)
     # Decoder inputs: host input ids, draft tokens, and position ids.
     INPUT_IDS = ("inputs.input_ids", Direction.H2D)
     INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
@@ -129,6 +133,10 @@ class CopySite(CopySiteEnum):
     ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)
     ATTN_HELIX_GLOBAL_KV_LENS = ("attn.helix_global_kv_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
+    # FlashInferAttentionMetadata.
+    ATTN_MULTI_ITEM_PREFIX_LENS = ("attn.multi_item_prefix_lens", Direction.H2D)
+    ATTN_MULTI_ITEM_MAX_LENS = ("attn.multi_item_max_lens", Direction.H2D)
+    ATTN_MULTI_ITEM_MASK = ("attn.multi_item_mask", Direction.D2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
     RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
