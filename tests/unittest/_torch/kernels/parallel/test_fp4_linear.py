@@ -608,6 +608,50 @@ def test_fp4_linear_cuda_core(mnk: Tuple[int, int, int]):
 
 
 @pytest.mark.skipif(
+    get_sm_version() < 100,
+    reason="CUDA Core backend requires SM >= 100 (Blackwell or newer)",
+)
+def test_nvfp4_gemm_fallback_skips_unsupported_backend(
+        monkeypatch: pytest.MonkeyPatch):
+    """Without a cached tactic, nvfp4_gemm must not fall back to a backend
+    that cannot run the inputs (CUDA Core with M > MAX_M_DIMENSION)."""
+    from tensorrt_llm._torch.cublaslt_utils import IS_CUBLASLT_AVAILABLE
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops
+
+    dtype = torch.bfloat16
+    m = torch_custom_ops.CudaCoreNVFP4Runner.MAX_M_DIMENSION + 1
+    x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor = (
+        _quantize_nvfp4_operands(m, 2048, 2048, dtype))
+    isolate_autotuner_cache(monkeypatch)
+
+    def gemm(allowed_backends: str) -> torch.Tensor:
+        return torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
+                                           weight=w_fp4,
+                                           act_sf=x_sf_block,
+                                           weight_scale=w_sf_block,
+                                           alpha=alpha_tensor,
+                                           output_dtype=dtype,
+                                           output_buffer_kind=0,
+                                           allowed_backends=allowed_backends)
+
+    with torch.inference_mode():
+        # Forcing only cuda_core gives the same error as the tuning path,
+        # not a kernel dispatch failure.
+        with pytest.raises(ValueError, match="CUDA Core backend requires"):
+            gemm("cuda_core")
+
+        if IS_CUBLASLT_AVAILABLE:
+            output_ref = gemm("cutlass")
+            # cuda_core is listed first but cannot run M rows: use cuBLASLt.
+            output = gemm("cuda_core,cublaslt")
+            torch.cuda.synchronize()
+            torch.testing.assert_close(output,
+                                       output_ref,
+                                       rtol=1e-2,
+                                       atol=0.15)
+
+
+@pytest.mark.skipif(
     not (89 <= get_sm_version() < 100 or is_sm_120f()),
     reason="Dense Marlin NVFP4 runs on SM89-99 and SM12x family",
 )
