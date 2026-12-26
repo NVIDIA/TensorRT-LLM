@@ -1030,18 +1030,25 @@ their own non-evicting lifecycle with the FP4 MLA page size, and
 `fmha/cute_dsl_mla.py` serves their generation phase, including in mixed
 batches.
 
-##### 3.2.2.8 Opt-in SM90 and SM100 generation libraries
+##### 3.2.2.8 Opt-in generation libraries
 
-Two libraries are off by default and enabled together with
-`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`; see
+Two libraries are off by default. `TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
+attention on every supported GPU; on SM90 and SM100, add `+flash_attn4_generation` to run the
+remaining decode batches through FlashAttention-4 as well
+(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`). See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
 
 - `flash_attn4_generation` (`fmha/flash_attn4_generation.py`): FlashAttention-4
   decode and linear speculative verification, with the kernels in
   `fmha/flash_attn4_kernels.py`.
-- `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`,
-  `fmha/shared_prefix_fa4.py`): plans each step (`plan_step`) by grouping rows
-  that share leading KV pages, and attends each group's shared pages once.
+- `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`): plans each step (`plan_step`)
+  by grouping rows that share leading KV pages, and attends each group's shared pages once.
+  `_kernel_backend` picks the kernels from the GPU, head size and data type:
+  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90 and SM100) where they run, otherwise
+  `fmha/shared_prefix_triton.py` (Triton paged attention for GPUs with bf16 tensor cores,
+  validated on SM120; split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
+  plan the one-model EAGLE-3 draft layer (`_plan_draft_buffers`, from the draft KV cache
+  manager's own block table).
 
 #### 3.2.3 MLA cached-context semantics
 
