@@ -622,11 +622,16 @@ class RequestBroadcaster:
         self.rank0_now: Optional[float] = None
         self.aux: Optional[float] = None
         self.rank0_aux: Optional[float] = None
+        self._prefer_cpu_next = True
         if prompts_to_owners or gen_skip_min_bytes is not None:
             # Every rank fails here at startup, rather than rank 0 alone mid-broadcast.
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
         self._gen_skip_min_bytes = gen_skip_min_bytes
+
+    @property
+    def prefer_cpu_next(self) -> bool:
+        return self._prefer_cpu_next
 
     def broadcast(
         self,
@@ -634,6 +639,8 @@ class RequestBroadcaster:
         *,
         known_nonempty: bool = False,
         prefer_cpu: bool = False,
+        coordinate_idle: bool = False,
+        idle_after_fetch: bool = False,
     ) -> list["RequestQueueItem"]:
         """Broadcast self-contained request envelopes across ranks.
 
@@ -653,12 +660,16 @@ class RequestBroadcaster:
                 probe broadcast is skipped and every rank enters the payload
                 broadcast directly. Must be passed with the same value on all
                 ranks.
+            coordinate_idle: Keep Ray's transport choice identical across
+                ranks, including passes where their local idle states differ.
+            idle_after_fetch: Rank zero's intent to block on the next idle
+                fetch; an empty GPU envelope conveys this transition.
         """
         if self._gen_skip_min_bytes is not None and self.dist.rank == 0 and new_requests:
             new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
         if not known_nonempty:
             if self._single_round(prefer_cpu):
-                return self._broadcast_single_round(new_requests)
+                return self._broadcast_single_round(new_requests, coordinate_idle, idle_after_fetch)
             request_count = len(new_requests) if self.dist.rank == 0 else 0
             # Idle non-root ranks can wait here while rank 0 blocks in the
             # pause-wrapped request queue fetch, so keep the probe pause-wrapped too.
@@ -673,6 +684,8 @@ class RequestBroadcaster:
         else:
             with self.hang_detector.pause():
                 new_requests = self._broadcast_requests(new_requests)
+        if coordinate_idle:
+            self._prefer_cpu_next = False
         return new_requests
 
     def _single_round(self, prefer_cpu: bool) -> bool:
@@ -693,7 +706,10 @@ class RequestBroadcaster:
 
     @nvtx_range("broadcast_requests")
     def _broadcast_single_round(
-        self, new_requests: list["RequestQueueItem"]
+        self,
+        new_requests: list["RequestQueueItem"],
+        coordinate_idle: bool = False,
+        idle_after_fetch: bool = False,
     ) -> list["RequestQueueItem"]:
         """One collective: rank 0 sends request envelopes or "nothing".
 
@@ -711,7 +727,7 @@ class RequestBroadcaster:
         """
         payloads = None
         is_root = self.dist.rank == 0
-        if is_root and new_requests:
+        if is_root and (new_requests or (coordinate_idle and idle_after_fetch)):
             payloads = self._root_payloads(new_requests)
         if self.sync_clock:
             # Same microsecond encoding as the probe (_broadcast_request_count), so the clock never steps back
@@ -729,6 +745,8 @@ class RequestBroadcaster:
         else:
             with self.hang_detector.pause():
                 received = self.dist.broadcast_or_none(payloads, root=0)
+        if coordinate_idle:
+            self._prefer_cpu_next = received is not None and len(received) == 0
         if received is None:
             return []
         if self.dist.rank == 0:

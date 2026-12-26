@@ -14,7 +14,7 @@
 # limitations under the License.
 """Tests for disaggregated request-id handling.
 
-Covers ExecutorRequestQueue._get_request_id and the Receiver's sender_req_id
+Covers ExecutorRequestQueue.enqueue_request and the Receiver's sender_req_id
 fallback in the native KV transceiver (nvbugs/6482576).
 """
 
@@ -47,8 +47,10 @@ def test_get_request_id_with_disagg_id():
     q = _make_queue()
     mock_request = MagicMock()
     mock_request.disagg_request_id = 42
+    mock_request.sampling_config.beam_width = 1
+    mock_request.sampling_config.num_return_sequences = 1
 
-    rid = q._get_request_id(mock_request)
+    rid = q.enqueue_request(mock_request)
     assert rid == 42
 
 
@@ -57,8 +59,10 @@ def test_get_request_id_without_disagg_id():
     q = _make_queue(max_batch_size=128)
     mock_request = MagicMock()
     mock_request.disagg_request_id = None
+    mock_request.sampling_config.beam_width = 1
+    mock_request.sampling_config.num_return_sequences = 1
 
-    rid = q._get_request_id(mock_request)
+    rid = q.enqueue_request(mock_request)
     # Should return next_request_id which starts at max_batch_size
     assert rid == 128
 
@@ -73,8 +77,10 @@ def test_get_request_id_zero_bug():
     q = _make_queue(max_batch_size=128)
     mock_request = MagicMock()
     mock_request.disagg_request_id = 0
+    mock_request.sampling_config.beam_width = 1
+    mock_request.sampling_config.num_return_sequences = 1
 
-    rid = q._get_request_id(mock_request)
+    rid = q.enqueue_request(mock_request)
     # BUG: should return 0, but returns auto-incremented id instead
     assert rid != 0, "If this fails, the bug has been fixed — update this test"
     assert rid == 128  # falls through to auto-increment

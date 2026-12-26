@@ -28,6 +28,10 @@ class DisaggPPTerminationHandler:
     def terminate(self, request: LlmRequest):
         self._pending_termination[request.py_request_id] = request
 
+    @property
+    def has_pending_termination(self) -> bool:
+        return bool(self._pending_termination)
+
     @nvtx_range("_disagg_pp_termination_handler_sync")
     def terminate_pending_requests(self):
         """

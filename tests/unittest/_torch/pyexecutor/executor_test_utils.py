@@ -19,7 +19,7 @@ def make_partial_executor(**attrs: Any) -> PyExecutor:
     state = dict(
         device_id=0,
         global_rank=0,
-        dist=SimpleNamespace(rank=0, tp_size=1, pp_size=1, world_size=1),
+        dist=SimpleNamespace(rank=0, tp_size=1, cp_size=1, pp_size=1, world_size=1),
         enable_attention_dp=False,
         model_engine=None,
         _num_embeddings=None,
@@ -41,6 +41,8 @@ def make_partial_executor(**attrs: Any) -> PyExecutor:
         _pending_transfer_responses=[],
         _pending_response_terminations=[],
         _prefetched_request_ids=set(),
+        _overlap_request_id_holds={},
+        _overlap_deferred_request_id_releases={},
         _response_channel=ResponseChannel(),
         gather_all_responses=False,
         is_benchmark_disagg=False,

@@ -523,15 +523,25 @@ class K31DeltaRequestBroadcaster(RequestBroadcaster):
         *,
         known_nonempty: bool = False,
         prefer_cpu: bool = False,
+        coordinate_idle: bool = False,
+        idle_after_fetch: bool = False,
     ) -> list["RequestQueueItem"]:
         cache = self._prompt_delta_cache
         if cache is None:
             return super().broadcast(
-                new_requests, known_nonempty=known_nonempty, prefer_cpu=prefer_cpu
+                new_requests,
+                known_nonempty=known_nonempty,
+                prefer_cpu=prefer_cpu,
+                coordinate_idle=coordinate_idle,
+                idle_after_fetch=idle_after_fetch,
             )
         is_root = self.dist.rank == 0
         received = super().broadcast(
-            new_requests, known_nonempty=known_nonempty, prefer_cpu=prefer_cpu
+            new_requests,
+            known_nonempty=known_nonempty,
+            prefer_cpu=prefer_cpu,
+            coordinate_idle=coordinate_idle,
+            idle_after_fetch=idle_after_fetch,
         )
         if not received:
             return []
