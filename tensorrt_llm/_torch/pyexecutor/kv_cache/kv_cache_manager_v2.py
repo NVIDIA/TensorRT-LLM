@@ -51,6 +51,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     RoleLayout,
 )
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
+from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
@@ -1748,6 +1749,8 @@ def _get_static_cache_size_layer_components(
     quant_config = model_config.quant_config
 
     def get_layer_size(cache_size_per_token: int) -> int:
+        if getattr(kv_cache_config, "dtype", None) == "fp8_k_nvfp4_v":
+            return packed_kv_width(cache_size_per_token // 2)
         if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
             return cache_size_per_token
         if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
@@ -2877,6 +2880,7 @@ class _BlockOffsetPatch:
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    is_fp8_k_nvfp4_v: bool = False
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
     # The model's generation-init completion reservation opt-in
@@ -3249,6 +3253,28 @@ class KVCacheManagerV2(BaseResourceManager):
         self._numa_local_pinned_buffers = numa_local_pinned_buffers
         self.gen_completion_reservation = gen_completion_reservation
         self.gen_preemption_headroom = gen_preemption_headroom
+        self.is_fp8_k_nvfp4_v = getattr(kv_cache_config, "dtype", None) == "fp8_k_nvfp4_v"
+        if self.is_fp8_k_nvfp4_v:
+            if (
+                kv_cache_type != CacheTypeCpp.SELF
+                or dtype != DataType.FP8
+                or head_dim not in (128, 256)
+                or tokens_per_block != 32
+                or layer_specs is not None
+                or spec_config is not None
+                or is_disagg
+                or enable_dkv
+                or kv_connector_manager is not None
+                or remote_config is not None
+            ):
+                raise ValueError(
+                    "fp8_k_nvfp4_v requires local self-attention, head size 128 or 256, "
+                    "32-token blocks and no draft or custom layer layout."
+                )
+            # V2 allocates equal-width planes. Use one opaque plane so that K, V
+            # and the V scales share one page ID without rounding V up to K's size.
+            kv_cache_type = CacheTypeCpp.SELFKONLY
+            head_dim = packed_kv_width(head_dim)
         self.dtype = dtype
         self._declared_target_layer_count = num_layers
         self.layer_specs = tuple(layer_specs) if layer_specs is not None else None
@@ -3632,6 +3658,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self.pp_layers,
         )
         assert len(self.max_attention_window_vec) == self.num_local_layers
+        # A model can supply windows after argument validation. The reader needs every past page.
+        if self.is_fp8_k_nvfp4_v and any(w is not None for w in self.max_attention_window_vec):
+            raise ValueError("fp8_k_nvfp4_v does not support sliding-window attention")
         if self.layer_specs is not None:
             self.max_attention_window_vec = [
                 None
@@ -7560,6 +7589,8 @@ class KVCacheManagerV2(BaseResourceManager):
         with some fields replaced (``dataclasses.replace``); a role that moves and that its spec
         does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
         KV it names the layers (``_mixed_precision_layer_ids``)."""
+        if self.is_fp8_k_nvfp4_v:
+            raise ValueError("KV sharing cannot describe packed fp8_k_nvfp4_v pages")
         if self.dkv is not None:
             raise ValueError("KV sharing cannot describe DKV page ownership")
         if self.independent_draft_layer_ids:

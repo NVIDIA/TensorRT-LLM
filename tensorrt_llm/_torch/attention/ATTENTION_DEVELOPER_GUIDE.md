@@ -544,6 +544,8 @@ use cache. `KVCacheManager.get_buffers()` exposes a per-layer view of the
 primary pool:
 
 - For standard dense attention, `kv_factor = 2` (separate K and V planes).
+- For dense `fp8_k_nvfp4_v`, `kv_factor = 1`: each page packs FP8 keys,
+  NVFP4 values and their block scales into one allocation.
 - For MLA-style cache, `kv_factor = 1` (one model-specific shared-KV tensor per
   token in the primary pool).
 

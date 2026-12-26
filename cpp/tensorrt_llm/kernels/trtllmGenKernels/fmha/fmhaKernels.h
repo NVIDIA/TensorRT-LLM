@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
@@ -335,8 +336,9 @@ public:
         {
             return true;
         }
-        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
-            && options.mDtypeKv != tg::Dtype::E2m1;
+        // The compact FP8-K/NVFP4-V path uses the shipped SwapsMmaAb cubins.
+        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration && options.mDtypeKv != tg::Dtype::E2m1
+            && !options.mUsesSharedPagedKvIdx;
     }
 
     // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
@@ -722,6 +724,14 @@ public:
                 "MultiCtasKvScratchPtr/MultiCtasKvCounterPtr must be non-null when fmha kernel uses gmem-based "
                 "multi-CTA reduction. "
                 "The dispatcher must allocate and pass these buffers.");
+            if (params.mPackedFp8KNvFp4V)
+            {
+                // Mixed decode borrows scratch from FlashInfer, not persistent zeroed counters.
+                // Avoid a separate memset launch when the autotuner needs no global reduction.
+                auto const bytes = tensorrt_llm::common::op::AttentionWorkspaceManager::multiCtasKvCounterBytes(
+                    params.mNumHeadsQ, params.mBatchSize, params.mMultiProcessorCount);
+                TLLM_CUDA_CHECK(cudaMemsetAsync(params.multiCtasKvCounterPtr, 0, bytes, params.stream));
+            }
         }
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
@@ -811,7 +821,7 @@ public:
                 int64_t const strideElements = params.mVTokenStrideInBytes * 8 / elementBits;
                 vTokenStrideElements = static_cast<int32_t>(strideElements);
             }
-            KernelParams kernelParams = fmha::KernelParamsSetup::setKernelParams(options, grid[0], grid[1], grid[2],
+            KernelParams kernelParams = makeKernelParams(params.mPackedFp8KNvFp4V, options, grid[0], grid[1], grid[2],
                 fmhaData.mMetaData.cumSeqLensQPtrD, fmhaData.mMetaData.cumSeqLensKvPtrD, fmhaData.mMetaData.seqLensKvD,
                 fmhaData.mInputBuffers.qBasePtr, fmhaData.mInputBuffers.kBasePtr, fmhaData.mInputBuffers.vBasePtr,
                 fmhaData.mScales.kSfBasePtr, fmhaData.mScales.vSfBasePtr,
@@ -840,6 +850,45 @@ public:
     }
 
 private:
+    // The exported setup templates find these stride helpers by argument-dependent lookup.
+    // Only the compact layout uses this type; standard and staged KV use the original options.
+    struct PackedKvOptions : FmhaOptions
+    {
+#ifdef TLLM_ENABLE_CUDA
+        int32_t pageBytes() const
+        {
+            return mNumTokensPerPage * mNumHeadsKv * (mHeadDimQk + mHeadDimV / 2 + mHeadDimV / 16);
+        }
+
+        friend auto makeStrideKv(PackedKvOptions const& options, bool isK, int32_t = 0)
+        {
+            // The descriptor builder expects element strides, including two FP4 values per byte.
+            auto const dim = isK ? options.mHeadDimQk : options.mHeadDimV;
+            return std::make_tuple(dim, options.mNumTokensPerPage * dim, options.pageBytes() * (isK ? 1 : 2));
+        }
+
+        friend auto makeTmaShapeStrideKvSf(PackedKvOptions const& options, fmha::KernelTraits const& traits,
+            KernelParams const& params, bool isK, int reshapeFactor)
+        {
+            auto [shape, stride]
+                = fmha::KernelParamsSetup::makeTmaShapeStrideKvSf(options, traits, params, isK, reshapeFactor);
+            // V scales occupy one byte per group, but the next page starts after all three planes.
+            stride.back() = options.pageBytes();
+            return std::make_tuple(std::move(shape), std::move(stride));
+        }
+#endif
+    };
+
+    template <typename... Args>
+    static KernelParams makeKernelParams(bool packed, FmhaOptions const& options, Args const&... args)
+    {
+        if (packed)
+        {
+            return fmha::KernelParamsSetup::setKernelParams(PackedKvOptions{options}, args...);
+        }
+        return fmha::KernelParamsSetup::setKernelParams(options, args...);
+    }
+
     // The options NVRTC compiles with; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaOptions nvrtcCompileOptions(FmhaOptions const& options) const
     {
@@ -1337,6 +1386,11 @@ private:
 
         // Get qkv pointers.
         auto [qPtr, kPtr, vPtr] = getDevicePtrs(params, tg::dtypeGetNumBits(options.mDtypeK));
+        if (params.mPackedFp8KNvFp4V)
+        {
+            TLLM_CHECK_WITH_INFO(params.vPtr && params.kvSfPtr, "FP8-K/NVFP4-V requires packed V and its scales");
+            vPtr = params.vPtr;
+        }
         // Fill InputBuffers
         fmhaData.mInputBuffers.qBasePtr = qPtr;
         fmhaData.mInputBuffers.kBasePtr = kPtr;
@@ -1462,6 +1516,12 @@ private:
         options.mDtypeKv = dataTypeToDtype(mDtypeK);
         options.mDtypeK = dataTypeToDtype(mDtypeK);
         options.mDtypeV = dataTypeToDtype(mDtypeV);
+        if (params.mPackedFp8KNvFp4V)
+        {
+            TLLM_CHECK_WITH_INFO(isPagedKv(params.mQkvLayout) && fmha::isFp8KNvFp4V(options),
+                "Compact pages require paged FP8-K/NVFP4-V attention");
+            options.mUsesSharedPagedKvIdx = true;
+        }
         options.mDtypeOut = dataTypeToDtype(mDtypeOut);
         options.mNumEltsPerSageAttnBlkQ = mNumEltsPerSageAttnBlkQ;
         options.mNumEltsPerSageAttnBlkK = mNumEltsPerSageAttnBlkK;

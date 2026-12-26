@@ -207,6 +207,37 @@ production. First check the startup log for a fallback to `MAX_UTILIZATION`.
 Then compare output tokens per second and p95 time to first token, alongside
 the decode batch size and the number of paused requests.
 
+### FP8 Keys and NVFP4 Values
+
+For dense causal self-attention, `fp8_k_nvfp4_v` stores every key in FP8 E4M3
+and every value in NVFP4. This is a within-layer format, not a precision
+window. Each group of 16 channels uses 16 key bytes, 8 value bytes, and one
+E4M3 value-scale byte. This uses 25 bytes instead of 32 for FP8 K/V. These
+figures exclude allocator overhead and other state such as recurrent caches.
+
+Use the PyTorch backend with FlashInfer for request metadata and page tables.
+Prefill and decode use the precompiled TRTLLM-Gen mixed attention kernels
+bundled with TensorRT LLM. Set the following LLM options:
+
+```yaml
+attn_backend: FLASHINFER
+kv_cache_config:
+  dtype: fp8_k_nvfp4_v
+  use_kv_cache_manager_v2: true
+  tokens_per_block: 32
+```
+
+This path requires SM100 or SM103, BF16 output, head size 128 or 256, and
+dense single-beam self-attention. It does not support sliding windows,
+speculative decoding, context parallelism, disaggregation, connectors, remote
+caches, DKV, cache compression, pool rebalancing, or sleep.
+
+The operator uses unit global scales and ignores checkpoint K and V scales.
+For each group of 16 values, it rounds the maximum absolute value divided by
+six to E4M3. A maximum below approximately 0.088 gives a subnormal scale
+with reduced precision or zero. At or below approximately 0.00586, the
+scale rounds to zero and the whole group becomes zero.
+
 ### Mixed-Precision KV Cache (Prototype)
 
 The V2 manager can store the full KV history of every full-attention layer in

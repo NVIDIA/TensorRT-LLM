@@ -253,6 +253,8 @@ struct TllmGenFmhaRunnerParams
     int32_t mMaxNumCtasPerSeqKv{INT_MAX};
     // Use block sparse attention.
     bool mUseBlockSparseAttention;
+    // One page index addresses FP8 keys, NVFP4 values and their scales.
+    bool mPackedFp8KNvFp4V = false;
 
     // Input QKV buffers.
     void const* qPtr;
