@@ -168,7 +168,7 @@ def test_create_py_executor_leaves_a_pre_existing_dense_manager_alone() -> None:
 
 #: Creator dependencies replaced by no-ops.
 _NOOPS = ("instantiate_sampler", "get_spec_resource_manager", "get_spec_drafter")
-_NOOPS += ("_adjust_torch_mem_fraction", "log_memory_usage")
+_NOOPS += ("_adjust_torch_mem_fraction", "log_memory_usage", "start_sampling_module_build")
 
 
 def _standalone_dense_manager(
@@ -309,7 +309,11 @@ def _create(
         create_py_executor_instance=create_py_executor_instance,
         create_py_executor_resources=create_py_executor_resources,
         ModelEngine=model_engine,
-        _load_config_and_create_checkpoint_loader=lambda llm_args, _dir: (llm_args, None, True),
+        _load_config_and_create_checkpoint_loader=lambda llm_args, _dir: (
+            llm_args,
+            None,
+            SimpleNamespace(is_generation=True, is_encoder_decoder=False),
+        ),
         _get_mapping=lambda _: Mapping(),
         dwdp_global_rank=lambda: 0,
         get_calibrator=_DummyCalibrator,

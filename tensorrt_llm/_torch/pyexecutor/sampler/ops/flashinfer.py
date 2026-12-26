@@ -455,6 +455,44 @@ def sample_from_logits_op(
     return sampling_from_probs_op(probs, seed=seed, offset=offset)
 
 
+_sampling_module_build: Optional[threading.Thread] = None
+
+
+def _build_sampling_module() -> None:
+    try:
+        flashinfer.sampling.get_sampling_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "flashinfer sampling module prewarm failed; it will be built "
+            f"lazily on first use. {type(e).__name__}: {e}"
+        )
+
+
+def start_sampling_module_build() -> None:
+    """Start the build of flashinfer's sampling kernels on a background thread.
+
+    The build does not use the model, so it can run while the model loads.
+    ``warmup_sampling_module`` waits for it. Only the first call starts a build.
+    """
+    global _sampling_module_build
+    if (
+        not IS_FLASHINFER_AVAILABLE
+        or _sampling_module_build is not None
+        or not torch.cuda.is_available()
+    ):
+        return
+    device = torch.cuda.current_device()
+
+    def build() -> None:
+        torch.cuda.set_device(device)
+        _build_sampling_module()
+
+    _sampling_module_build = threading.Thread(
+        target=build, name="flashinfer-sampling-build", daemon=True
+    )
+    _sampling_module_build.start()
+
+
 @_compiler_disable
 def warmup_sampling_module() -> None:
     """Build flashinfer's sampling kernels now instead of on first use.
@@ -462,6 +500,7 @@ def warmup_sampling_module() -> None:
     flashinfer ships these kernels as source, so the first sampling call runs
     nvcc inline (~90s with a cold cache). Doing that inside the executor loop
     stalls the rank past the hang detector's threshold. Cheap no-op once built.
+    If ``start_sampling_module_build`` started a build, this waits for it first.
 
     Best-effort, like the neighbouring pre-JIT warmups: this runs ahead of every
     guard in ``warmup()``, so a broken JIT toolchain must not abort startup for
@@ -470,13 +509,9 @@ def warmup_sampling_module() -> None:
     """
     if not IS_FLASHINFER_AVAILABLE:
         return
-    try:
-        flashinfer.sampling.get_sampling_module()
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "flashinfer sampling module prewarm failed; it will be built "
-            f"lazily on first use. {type(e).__name__}: {e}"
-        )
+    if _sampling_module_build is not None:
+        _sampling_module_build.join()
+    _build_sampling_module()
 
 
 _topk_module_ready: Optional[bool] = None

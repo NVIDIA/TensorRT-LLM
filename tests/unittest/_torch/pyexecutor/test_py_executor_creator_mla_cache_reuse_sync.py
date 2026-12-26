@@ -52,6 +52,9 @@ from tensorrt_llm.quantization import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
+# The loaded config of a decoder-only generation model.
+_GENERATION_CONFIG = SimpleNamespace(is_generation=True, is_encoder_decoder=False)
+
 
 def test_executor_creation_stage_metric_names_are_descriptive():
     """Verify executor creation stages use the expected public metric names."""
@@ -380,8 +383,9 @@ def _run_create_py_executor(
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda llm_args, checkpoint_dir: (llm_args, None, True),
+        lambda llm_args, checkpoint_dir: (llm_args, None, _GENERATION_CONFIG),
     )
+    monkeypatch.setattr(py_executor_creator, "start_sampling_module_build", lambda: None)
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda _: fake_mapping)
     monkeypatch.setattr(
         py_executor_creator.Distributed, "get", staticmethod(lambda mapping: SimpleNamespace())
@@ -711,8 +715,9 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda args, checkpoint_dir: (args, None, True),
+        lambda args, checkpoint_dir: (args, None, _GENERATION_CONFIG),
     )
+    monkeypatch.setattr(py_executor_creator, "start_sampling_module_build", lambda: None)
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
     monkeypatch.setattr(py_executor_creator.Distributed, "get", lambda mapping: SimpleNamespace())
     monkeypatch.setattr(py_executor_creator, "ModelEngine", create_model_engine)
