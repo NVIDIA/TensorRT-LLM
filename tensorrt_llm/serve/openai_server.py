@@ -90,6 +90,9 @@ from tensorrt_llm.serve._base.errors import (CHAT_LADDER, DialectNeutralError,
                                              serving_error_boundary)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve._base.responses_stream import (
+    ClosingStreamingResponse, guard_responses_stream,
+    keep_responses_stream_alive)
 from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
                                               attach_routers)
 from tensorrt_llm.serve._base.serving import BaseServing
@@ -171,13 +174,10 @@ from tensorrt_llm.serve.render import (RenderResources, mount_render_endpoints,
                                        splice_chat_prompt_embeds)
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
-from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
-                                                ConversationHistoryStore,
+from tensorrt_llm.serve.responses_utils import (ConversationHistoryStore,
                                                 ResponsesStreamingProcessor)
 from tensorrt_llm.serve.responses_utils import \
     create_response as responses_api_create_response
-from tensorrt_llm.serve.responses_utils import (guard_responses_stream,
-                                                keep_responses_stream_alive)
 from tensorrt_llm.serve.responses_utils import \
     request_preprocess as responses_api_request_preprocess
 from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason

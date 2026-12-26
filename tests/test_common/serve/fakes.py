@@ -386,12 +386,21 @@ class ScriptedRequestOutput(GenerationResultBase):
             self._done = True
             raise self._script.raise_after_steps
 
+    def _finish_hold(self) -> None:
+        self._done = True
+        for output in self._outputs:
+            if output.finish_reason is None:
+                output.finish_reason = "stop"
+        self._replay_step(ScriptedStep())
+
     async def aresult(self) -> "ScriptedRequestOutput":
         while self._pending:
             self._replay_step(self._pending.popleft())
         self._finish_after_steps()
         if self._script.hold_after_steps and not self._done:
             await self._release_event.wait()
+            if not self._done:
+                self._finish_hold()
         self._done = True
         return self
 
@@ -408,7 +417,9 @@ class ScriptedRequestOutput(GenerationResultBase):
         self._finish_after_steps()
         if self._script.hold_after_steps and not self._done:
             await self._release_event.wait()
-            self._done = True
+            if not self._done:
+                self._finish_hold()
+                return self
         raise StopAsyncIteration
 
 
