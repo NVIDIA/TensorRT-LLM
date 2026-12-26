@@ -93,6 +93,8 @@ def validate_profile_prefix(prefix: str | None) -> str | None:
 class PostprocArgs:
     first_iteration: bool = True
     num_prompt_tokens: Optional[int] = None
+    # Left-truncated IDs still occupy positions in an echoed text prompt.
+    num_truncated_prompt_tokens: int = 0
     # Subtracted from num_prompt_tokens when reporting usage. Lets servers
     # exclude generation-prompt stub tokens the vendor accounting treats as
     # pending output (e.g. Kimi K3's 3-token channel opener) without changing
