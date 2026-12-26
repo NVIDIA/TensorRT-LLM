@@ -155,9 +155,7 @@ class DecodeTarget(PagedTarget):
             if d.online_replicas:
                 from ..kernels.replica_router import BalancedSlotPlan
 
-                # The cooperative routed-expert grid that follows needs the full carveout. An SM
-                # takes its CTAs beside the one balancer CTA only if the balancer uses it too.
-                self._short_balance = BalancedSlotPlan.build(device, dynamic=True, carveout=100)
+                self._short_balance = BalancedSlotPlan.build(device, dynamic=True)
             route_rows = range(first, last + 1, QUERY_ROWS)
             # Steps of two to four requests also project QKV, and steps of two to ten requests
             # the attention output.

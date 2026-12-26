@@ -1075,18 +1075,16 @@ class BalancedSlotPlan:
     dynamic: bool = False
 
     @classmethod
-    def build(
-        cls, device: torch.device, dynamic: bool = False, carveout: int = 0
-    ) -> "BalancedSlotPlan":
-        """`carveout`: shared-memory carveout percent of the CTA (0: the driver's choice)."""
+    def build(cls, device: torch.device, dynamic: bool = False) -> "BalancedSlotPlan":
+        """Use the full shared-memory carveout: an SM takes CTAs of the cooperative routed-expert
+        grid that follows beside the balancer's CTA only if the balancer uses that carveout too."""
         with torch.cuda.device(device):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             z = Int64(0)
             launch = cute.compile(
                 _BalancedSlots(dynamic), z, z, z, z, Int32(1), Int32(0), Int32(16), stream
             )
-            if carveout:
-                set_smem_carveout(launch, carveout)
+            set_smem_carveout(launch, 100)
             return cls(launch, dynamic)
 
     def run(
