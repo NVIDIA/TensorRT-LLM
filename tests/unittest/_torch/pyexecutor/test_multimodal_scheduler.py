@@ -1656,6 +1656,8 @@ def _make_v2_multimodal_scheduler(
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
     manager.dkv = None
+    manager.mapping = Mapping()
+    manager.has_cache_tier_below_gpu = True
     manager.kv_connector_manager = None
     manager.completion_admission_blocked.return_value = False
     manager.reserve_context_completion.return_value = True
