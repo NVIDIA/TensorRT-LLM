@@ -277,7 +277,8 @@ class ShardedSampling:
                     NCOL=SHARD,
                     THREADS=K.THREADS,
                     RANKS=RANKS,
-                    **common,
+                    # Eight warps (two of the 512 lanes per thread) keep more loads in flight.
+                    **{**common, "num_warps": 8},
                     **options,
                 ),
             ),

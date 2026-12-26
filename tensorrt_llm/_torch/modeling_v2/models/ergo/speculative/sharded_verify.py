@@ -311,6 +311,14 @@ def _pick(v, at, N: tl.constexpr):
     return tl.sum(tl.where(tl.arange(0, N) == at, v, 0), 0)
 
 
+@triton.jit
+def _fold_column(m, s, i, x, j, shift, peak, pad, t_inv, ones, lanes, col0, THREADS: tl.constexpr):
+    """One fold iteration of the split statistics over the lanes' column ``j``."""
+    x = tl.where(shift, x - peak, x)
+    x = tl.where(pad, 0.0, x)
+    return _combine(m, s, i, x * t_inv, ones, j * THREADS + lanes + col0)
+
+
 @triton.jit(do_not_specialize=["region", "rank", "timeout", "dummy"])
 def _shard_stats(
     edited,
@@ -365,19 +373,30 @@ def _shard_stats(
         tl.where(temperature > 0.0, tl.math.div_rn(1.0, temperature), tl.math.div_rn(1.0, 1e-6)),
     )
 
-    # smallBatchSplitStatsKernel: each of 512 threads folds a strided online softmax.
+    # smallBatchSplitStatsKernel: each of 512 threads folds a strided online softmax. The lanes load
+    # four of their columns at once and fold them in column order.
     lanes = tl.arange(0, THREADS)
     col0 = rank * NCOL
     m = tl.full((THREADS,), _NEG_FLT_MAX, tl.float32)
     s = tl.zeros((THREADS,), tl.float32)
     i = tl.zeros((THREADS,), tl.int32) + col0
     ones = tl.full((THREADS,), 1.0, tl.float32)
-    for j in range(NCOL // THREADS):
-        cols = j * THREADS + lanes
-        x = tl.load(edited + row * NCOL + cols)
-        x = tl.where(shift, x - peak, x)
-        x = tl.where(pad, 0.0, x)
-        m, s, i = _combine(m, s, i, x * t_inv, ones, cols + col0)
+    quad = tl.arange(0, 4)
+    for j0 in range(0, NCOL // THREADS, 4):
+        tile = tl.load(edited + row * NCOL + (j0 + quad[None, :]) * THREADS + lanes[:, None])
+        even, odd = tl.split(tl.reshape(tile, (THREADS, 2, 2)))
+        x0, x2 = tl.split(even)
+        x1, x3 = tl.split(odd)
+        m, s, i = _fold_column(m, s, i, x0, j0, shift, peak, pad, t_inv, ones, lanes, col0, THREADS)
+        m, s, i = _fold_column(
+            m, s, i, x1, j0 + 1, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
+        )
+        m, s, i = _fold_column(
+            m, s, i, x2, j0 + 2, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
+        )
+        m, s, i = _fold_column(
+            m, s, i, x3, j0 + 3, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
+        )
     # cub BlockReduce<OnlineSoftmax, 512>: five shuffle levels per warp, then warps in order.
     m, s, i = _pairs(m, s, i, THREADS)
     m, s, i = _pairs(m, s, i, THREADS // 2)
@@ -417,14 +436,15 @@ def _shard_stats(
             _pick(si, r, RANKS),
         )
     scale = tl.math.div_rn(1.0, rs)
-    for j in range(NCOL // THREADS):
-        cols = j * THREADS + lanes
-        x = tl.load(edited + row * NCOL + cols)
-        x = tl.where(shift, x - peak, x)
-        x = tl.where(pad, 0.0, x)
-        p = _fast_exp(x * t_inv - rm) * scale
-        p = tl.where(greedy, (cols + col0 == ri).to(tl.float32), p)
-        tl.store(probs + row * NCOL + cols, p)
+    for j0 in range(0, NCOL // THREADS, 4):
+        for c in tl.static_range(4):
+            cols = (j0 + c) * THREADS + lanes
+            x = tl.load(edited + row * NCOL + cols)
+            x = tl.where(shift, x - peak, x)
+            x = tl.where(pad, 0.0, x)
+            p = _fast_exp(x * t_inv - rm) * scale
+            p = tl.where(greedy, (cols + col0 == ri).to(tl.float32), p)
+            tl.store(probs + row * NCOL + cols, p)
 
 
 @triton.jit
