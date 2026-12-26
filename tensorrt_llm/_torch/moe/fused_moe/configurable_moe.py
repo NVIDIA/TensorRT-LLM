@@ -1167,6 +1167,19 @@ class ConfigurableMoE(MoE):
         """Delegate has_nvfp4 to backend"""
         return getattr(self.backend, "has_nvfp4", False)
 
+    def supports_unfinalized_output(self) -> bool:
+        """Whether ``forward(do_finalize=False)`` returns the unfinalized triple to the caller."""
+        return (
+            self.unfinalized_combine_fn is None
+            and self.comm is None
+            and not self.reduce_results
+            and self.backend.supports_unfinalized_output()
+        )
+
+    def can_return_unfinalized_output(self, num_tokens: int) -> bool:
+        """Whether a forward of ``num_tokens`` tokens returns raw expert rows in one chunk."""
+        return self.supports_unfinalized_output() and num_tokens <= self.moe_max_num_tokens
+
     @property
     def _moe_lora_enabled(self) -> bool:
         """Delegate to the backend, which holds the routed-expert LoRA state.

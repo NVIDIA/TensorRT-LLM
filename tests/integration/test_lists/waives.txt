@@ -10,7 +10,6 @@ accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp2pp2
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True] SKIP (https://nvbugs/6198774)
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_python_scheduler[mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-enable_chunked_prefill=True] SKIP (https://nvbugs/6388139)
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_python_scheduler[mtp_nextn=2-attention_dp=False-cuda_graph=False-overlap_scheduler=False-enable_chunked_prefill=True] SKIP (https://nvbugs/6507095)
-accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=trtllm_gen-mtp_nextn=0-tp4-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-low_precision_combine=False-torch_compile=True] SKIP (https://nvbugs/7351962)
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp SKIP (https://nvbugs/7202943)
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode[dep16] SKIP (https://nvbugs/7202943)
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode[dep32] SKIP (https://nvbugs/7202943)
