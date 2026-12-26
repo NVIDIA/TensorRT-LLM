@@ -730,9 +730,11 @@ class ErgoSlidingAttentionKernel:
                     den = Float32(0.0)
                     for ss in cutlass.range_constexpr(SPLITS):
                         wgt = A.ex2_approx(ms[ss] - Mb)
-                        rowb = inbox + (ss * MERGE_ROWS + i) * PWB + 32 * q8
+                        # A thread reads dims 4 q8..4 q8 + 3 of each half row, so the lanes of a
+                        # row read consecutive 16-byte chunks.
+                        rowb = inbox + (ss * MERGE_ROWS + i) * PWB + 16 * q8
                         o0, o1, o2, o3 = P.ld_s_v4f32(rowb)
-                        o4, o5, o6, o7 = P.ld_s_v4f32(rowb + 16)
+                        o4, o5, o6, o7 = P.ld_s_v4f32(rowb + 2 * D)
                         ov = [o0, o1, o2, o3, o4, o5, o6, o7]
                         acc = [acc[k] + wgt * ov[k] for k in range(8)]
                         den = den + wgt * ls[ss]
@@ -743,14 +745,11 @@ class ErgoSlidingAttentionKernel:
                     out_token = rr // HEADS
                     out_head = first_head + rr % HEADS
                     dsto = out + Int64(2) * (
-                        Int64(out_token) * Int64(out_s) + Int64(out_head * D + 8 * q8)
+                        Int64(out_token) * Int64(out_s) + Int64(out_head * D + 4 * q8)
                     )
-                    P.st_g_v4b32(
-                        dsto,
-                        A.pack_bf16x2(y[0], y[1]),
-                        A.pack_bf16x2(y[2], y[3]),
-                        A.pack_bf16x2(y[4], y[5]),
-                        A.pack_bf16x2(y[6], y[7]),
+                    A.st_g_v2b32(dsto, A.pack_bf16x2(y[0], y[1]), A.pack_bf16x2(y[2], y[3]))
+                    A.st_g_v2b32(
+                        dsto + Int64(D), A.pack_bf16x2(y[4], y[5]), A.pack_bf16x2(y[6], y[7])
                     )
         P.cluster_wait()  # every inbox of the cluster has landed: no staging buffer is read any more
 
