@@ -492,17 +492,6 @@ class TOTController(Controller):
         final_task = GenerationTask.create_from_prompt(final_prompt)
         final_task.max_tokens = 1024
         final_task.temperature = 0.2
-        # If the model uses R1-style <think> blocks, stop at the closing tag to avoid extra content
-        try:
-            if isinstance(final_task.stop, list):
-                if '</think>' not in final_task.stop:
-                    final_task.stop.append('</think>')
-            elif isinstance(final_task.stop, str) and final_task.stop:
-                final_task.stop = [final_task.stop, '</think>']
-            else:
-                final_task.stop = ['</think>']
-        except Exception:
-            final_task.stop = ['</think>']
         yield from self.generation_controller.process([final_task])
 
         tasks[0].copy_output_from(final_task)

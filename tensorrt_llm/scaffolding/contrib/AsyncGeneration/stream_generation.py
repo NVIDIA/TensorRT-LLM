@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 from tensorrt_llm.scaffolding.task import GenerationTask, TaskStatus
+from tensorrt_llm.scaffolding.worker import has_stable_output_ranks
 
 
 @dataclass
@@ -59,16 +60,18 @@ async def stream_generation_handler(worker,
                 async_task.cancel()
                 break
 
-        task.output_str = task.request_handle.outputs[0].text
-        task.output_tokens = task.request_handle.outputs[0].token_ids
-        task.cumulative_logprob = task.request_handle.outputs[
-            0].cumulative_logprob
-        task.logprobs = task.request_handle.outputs[0].logprobs
+        if (has_stable_output_ranks(task.request_handle)
+                or task.request_handle.finished):
+            task.output_str = task.request_handle.outputs[0].text
+            task.output_tokens = task.request_handle.outputs[0].token_ids
+            task.cumulative_logprob = task.request_handle.outputs[
+                0].cumulative_logprob
+            task.logprobs = task.request_handle.outputs[0].logprobs
         if task.request_handle.finished:
             task.end_flag = True
 
-    sampling_params = worker.convert_task_params(task)
     if task.request_handle is None:
+        sampling_params = worker.convert_task_params(task)
         task.request_handle = worker.llm.generate_async(
             task.input_str, sampling_params=sampling_params, streaming=True)
     await get_step_or_more_tokens(task)
