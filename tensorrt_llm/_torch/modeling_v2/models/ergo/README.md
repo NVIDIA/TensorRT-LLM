@@ -584,7 +584,10 @@ The TP8 generation worker requests whole-row joins only when its eight ranks
 form the full MPI session. On 152-SM GPUs with PDL and CUDA graphs enabled,
 each verification row can use one block for the projection sum and residual update.
 After the experts, that block also normalizes, weights and sums the row's expert routes.
-This reserves about 11.6 MiB per rank for the two exchange buffers.
+When a join's rows leave too few blocks for separate reductions, the block of each row's
+owner rank reduces that row. This occurs above 117 rows in a MoE join and above 135 rows in
+an attention join. The two exchange buffers cover the largest verification step that
+`max_batch_size` allows: about 11.6 MiB per rank at ten requests or fewer, and 18 MiB at sixteen.
 
 With `FORCE_DETERMINISTIC=1`, repeat the same batch for
 reproducibility. Changing the batch can change kernel selection, replica

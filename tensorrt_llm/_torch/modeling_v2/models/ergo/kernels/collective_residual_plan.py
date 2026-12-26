@@ -43,9 +43,6 @@ if TYPE_CHECKING:
 
 MAX_JOIN_TOKENS = 36
 _MAX_ROWS = 90
-# Two messages per token. Every rank has a slot in its owner's scatter region.
-_SCATTER = ((_MAX_ROWS + 7) // 8) * 8 * 2 * HIDDEN * 2
-_REGION = _SCATTER + _MAX_ROWS * 2 * HIDDEN * 2
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
 # Every short join: the last ranks finish apart, so one hop after the last push beats two.
@@ -98,6 +95,19 @@ def _arenas(ranks: int, oneshot_routed: bool) -> tuple[_Arena, ...]:
     return tuple(result)
 
 
+def _row_region(tokens: int) -> tuple[int, int]:
+    """Scatter and region bytes of a whole-row arena: two messages per token, and every rank
+    has a slot in its owner's scatter region."""
+    scatter = ((tokens + 7) // 8) * 8 * 2 * HIDDEN * 2
+    return scatter, scatter + tokens * 2 * HIDDEN * 2
+
+
+def _row_ctas(kind: int, tokens: int) -> int:
+    """CTAs of a whole-row join with reducing CTAs: one per token and one per message row of
+    the rank's own tokens."""
+    return tokens + (1 if kind == KIND_ATTN else 2) * ((tokens + CTAS - 1) // CTAS)
+
+
 @dataclass(frozen=True)
 class _Addresses:
     own: int
@@ -118,6 +128,7 @@ class _WholeRows(torch.nn.Module):
         control: torch.Tensor,
         arena: _Addresses,
         launchers: tuple[Callable, ...],
+        owner_launchers: ReadOnlyMapping[int, Callable],
     ) -> None:
         super().__init__()
         self.handle = handle
@@ -126,6 +137,8 @@ class _WholeRows(torch.nn.Module):
         self.control = control
         self.arena = arena
         self.launchers = launchers
+        # By kind: joins whose tokens leave too few CTAs for reducing CTAs.
+        self.owner_launchers = owner_launchers
 
     @property
     def comm(self) -> "_WholeRows":
@@ -205,10 +218,13 @@ class CollectiveResidualPlan:
         oneshot_routed: bool = False,
         # Shared-memory carveout percent of the short joins (0 keeps the driver's choice).
         short_carveout: int = 0,
+        row_tokens: int = _MAX_ROWS,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
-        """`early_shared` (with `oneshot_routed`, its one-shot routed variant) and `fold_preload`
-        compile MoE join paths; `with_early_rows` picks the early counts. Whole rows do both."""
+        """`early_shared` (with `oneshot_routed`, its one-shot routed variant) and `fold_preload` compile MoE
+        join paths; `with_early_rows` picks the early counts. Whole rows do both, up to `row_tokens`."""
+        if not _MAX_ROWS <= row_tokens <= ROW_GRID:
+            raise ValueError(f"A whole-row arena holds {_MAX_ROWS} to {ROW_GRID} tokens")
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
         rank = mapping.tp_rank
@@ -246,8 +262,9 @@ class CollectiveResidualPlan:
         arenas = _arenas(ranks, oneshot_routed and early_shared)
         data = sum(a.bytes for a in arenas)
         control = sum(a.control_bytes for a in arenas)
+        row_scatter, row_region = _row_region(row_tokens)
         if wide:
-            data += 2 * _REGION
+            data += 2 * row_region
             control += ROW_GRID * STATE_STRIDE
         dev = torch.device("cuda", torch.cuda.current_device())
 
@@ -281,7 +298,7 @@ class CollectiveResidualPlan:
                         for a in arenas
                     }
                     if wide:
-                        start = data - 2 * _REGION
+                        start = data - 2 * row_region
                         row_arena = _Addresses(
                             local.data_ptr() + start,
                             multicast.data_ptr() + start,
@@ -289,7 +306,7 @@ class CollectiveResidualPlan:
                             torch.tensor(
                                 [p.data_ptr() + start for p in peers], dtype=torch.int64, device=dev
                             ),
-                            _MAX_ROWS,
+                            row_tokens,
                         )
                 torch.cuda.synchronize(dev)
                 _TIMEOUT.register()
@@ -337,28 +354,44 @@ class CollectiveResidualPlan:
                                 set_smem_carveout(launcher, short_carveout)
                             launchers[a.kind, a.two_shot, fold, quant, first, send] = launcher
                 if row_arena is not None:
-                    # The attention join, and the MoE join that normalizes and sums the expert routes.
-                    row_launchers = tuple(
-                        cute.compile(
+
+                    def row_launcher(kind: int, owner_reduce: bool) -> Callable:
+                        # The attention join, or the MoE join that normalizes and sums the routes.
+                        return cute.compile(
                             ErgoCollectiveResidualKernel(
                                 kind,
                                 True,
                                 kind == KIND_MOE,
                                 kind == KIND_ATTN,
                                 float(eps),
-                                _REGION,
-                                _SCATTER,
+                                row_region,
+                                row_scatter,
                                 offset,
                                 local_experts,
                                 ranks,
                                 enable_pdl=True,
                                 whole_rows=True,
+                                owner_reduce=owner_reduce,
                             ),
                             *signature,
                         )
-                        for kind in (KIND_ATTN, KIND_MOE)
+
+                    kinds = (KIND_ATTN, KIND_MOE)
+                    row_plan = _WholeRows(
+                        handle,
+                        comm,
+                        local,
+                        ctl,
+                        row_arena,
+                        tuple(row_launcher(kind, False) for kind in kinds),
+                        MappingProxyType(
+                            {
+                                kind: row_launcher(kind, True)
+                                for kind in kinds
+                                if _row_ctas(kind, row_tokens) > ROW_GRID
+                            }
+                        ),
                     )
-                    row_plan = _WholeRows(handle, comm, local, ctl, row_arena, row_launchers)
                 result = cls(
                     rank,
                     ranks,
@@ -533,7 +566,11 @@ class CollectiveResidualPlan:
             if not plan.handle.is_mapped():
                 raise RuntimeError("Collective residual workspace is detached")
             arena = plan.arena
-            fn = plan.launchers[kind]
+            if _row_ctas(kind, tokens) > ROW_GRID:
+                # Each token's owner CTA reduces the token's rows.
+                fn = plan.owner_launchers[kind]
+            else:
+                fn = plan.launchers[kind]
         else:
             two = self._route(kind, tokens)
             arena = self.addresses[kind, two]

@@ -75,6 +75,12 @@ class ErgoCollectiveJoin(OpWrapper):
         ),
         Cell(why="TP8 whole-row join with MXFP8 output", spec=dict(tokens=45, quant=True)),
         Cell(why="TP8 whole-row join of ten verification blocks", spec=dict(tokens=90, quant=True)),
+        Cell(
+            why="largest TP8 whole-row join with reducing CTAs", spec=dict(tokens=135, quant=True)
+        ),
+        Cell(
+            why="TP8 whole-row join reduced by the token owners", spec=dict(tokens=144, quant=True)
+        ),
     )
 
     def __call__(
@@ -156,6 +162,14 @@ class ErgoCollectiveExperts(OpWrapper):
         ),
         Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
         Cell(
+            why="largest TP8 whole-row expert join with reducing CTAs",
+            spec=dict(tokens=117, replicas=True),
+        ),
+        Cell(
+            why="TP8 whole-row expert join reduced by the token owners",
+            spec=dict(tokens=144, replicas=True),
+        ),
+        Cell(
             why="one verification block over TP8 online replica slots",
             spec=dict(tokens=9, replicas=True, online=True),
         ),
@@ -170,6 +184,10 @@ class ErgoCollectiveExperts(OpWrapper):
         Cell(
             why="TP8 whole-row join over online replica slots",
             spec=dict(tokens=90, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join of sixteen verification blocks over online replica slots",
+            spec=dict(tokens=144, replicas=True, online=True),
         ),
     )
 

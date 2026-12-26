@@ -63,6 +63,9 @@ ONLINE = (6, 1, 7, 0, 4, 3, 5, 2, 31, 24, 29, 26, 27, 30, 25, 28)
 SHORT_ROWS = 27
 # The TEP16 decode target's expert plans claim units for one verification block.
 TEP16_SHORT_ROWS = 9
+# Whole-row joins of up to sixteen verification blocks, as on a TP8 generation worker of that
+# capacity.
+ROW_TOKENS = 144
 # The paired exchange's wait limit.
 WAIT_NS = 300 * 1_000_000_000
 
@@ -414,6 +417,7 @@ def check_rank(rank: int) -> None:
             2 * local if replicas else local,
             enable_pdl=enable_pdl,
             whole_rows=replicas and ranks == 8,
+            row_tokens=ROW_TOKENS,
         )
         if replicas and ranks == 8:
             sms = torch.cuda.get_device_properties(plan.device).multi_processor_count
@@ -472,7 +476,9 @@ def check_rank(rank: int) -> None:
             assert _on_any_rank(bool(stale)), "the late producer no longer precedes an early read"
         # The generation target's online replicas: 16 slots of the left neighbor's experts.
         window = (0, local + len(ONLINE))
-        plan = CollectiveResidualPlan.build(mapping, EPS, *window, whole_rows=True, **target)
+        plan = CollectiveResidualPlan.build(
+            mapping, EPS, *window, whole_rows=True, row_tokens=ROW_TOKENS, **target
+        )
         plan = plan.with_early_rows(early)
         twin = CollectiveResidualPlan.build(mapping, EPS, *window, **plain)
         check_experts(plan, True, enable_pdl, online=True, short_rows=SHORT_ROWS, twin=twin)

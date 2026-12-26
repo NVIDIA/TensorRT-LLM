@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -96,7 +97,6 @@ class DecodeTarget(PagedTarget):
     # An SM takes their CTAs beside a short join's CTAs only if the join uses the same carveout.
     _join_carveout = 100
     _pdl_qk_norm = True
-    _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     # Up to three requests the expert units are few and unequal, so CTAs claim them dynamically.
     _short_expert_rows = 3 * QUERY_ROWS
@@ -110,9 +110,14 @@ class DecodeTarget(PagedTarget):
         bind_attention: Callable,
     ) -> None:
         last = QUERY_ROWS * _verify_requests(core.model_config.max_batch_size)
-        # Balanced slots and online replicas serve the verification steps from five requests up.
+        # The uniform verification paths serve every verification step, and balanced slots and
+        # online replicas those from five requests up.
+        self._verify_rows = range(QUERY_ROWS, last + 1, QUERY_ROWS)
         self._balance_rows = range(BALANCED_ROWS.start, last + 1, QUERY_ROWS)
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
+        if self._build_collective is not None:
+            # Whole-row joins up to the largest verification step.
+            self._build_collective = partial(self._build_collective, row_tokens=last)
         self._sliding: dict[int, SlidingAttention] = {}
 
     def prepare_communication(self) -> None:

@@ -277,10 +277,14 @@ class ErgoCollectiveResidualKernel:
         early_shared: bool = False,
         preload: bool = False,
         oneshot_offset: int = 0,
+        owner_reduce: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
         assert not whole_rows or (ranks == 8 and enable_pdl and two_shot)
         assert not (whole_rows and fold) or kind == KIND_MOE
+        assert not owner_reduce or whole_rows
+        # Owner CTAs reduce their own tokens' rows when the grid has no room for reducing CTAs.
+        self.owner_reduce = owner_reduce
         # TP8 MoE joins can send the shared partial before the routed rows; whole-row joins always do.
         self.early = (
             kind == KIND_MOE and two_shot and ranks == CTAS and (early_shared or whole_rows)
@@ -610,8 +614,8 @@ class ErgoCollectiveResidualKernel:
         rows_stride: Int32,
         route_rows: Int32,
     ) -> None:
-        """One CTA per token pushes and joins; the last CTAs reduce one message row each.
-        With `fold`, a token's CTA sums its routes' normalized expert rows as its routed row."""
+        """One CTA per token pushes and joins; the last CTAs, or with `owner_reduce` each token's owner CTA,
+        reduce the message rows. With `fold`, a token's CTA sums its routes' normalized expert rows."""
         nr: cutlass.Constexpr = self.nr
         w: cutlass.Constexpr = self.ranks
         tid, _, _ = cute.arch.thread_idx()
@@ -673,17 +677,18 @@ class ErgoCollectiveResidualKernel:
                     *[_sanitize(pre_shared[i]) for i in range(4)],
                 )
             else:
-                if (Int32(ROW_GRID - 1) - bid) % Int32(nr) == Int32(1):
-                    self._reduce_row(
-                        Int32(ROW_GRID - 1) - bid,
-                        own,
-                        mcast,
-                        early_offset,
-                        early_offset + Int64(self.scatter_bytes),
-                        rank,
-                        tokens,
-                        timeout_ns,
-                    )
+                if const_expr(not self.owner_reduce):
+                    if (Int32(ROW_GRID - 1) - bid) % Int32(nr) == Int32(1):
+                        self._reduce_row(
+                            Int32(ROW_GRID - 1) - bid,
+                            own,
+                            mcast,
+                            early_offset,
+                            early_offset + Int64(self.scatter_bytes),
+                            rank,
+                            tokens,
+                            timeout_ns,
+                        )
         griddepcontrol_wait()
         cute.arch.sync_threads()
         phase = flags[0]
@@ -721,6 +726,20 @@ class ErgoCollectiveResidualKernel:
             )
             cute.arch.sync_threads()
             griddepcontrol_launch_dependents()
+            if const_expr(self.owner_reduce):
+                if bid % Int32(w) == rank:
+                    # The shared row first: its normalization overlaps the routed sum's arrival.
+                    for i in cutlass.range_constexpr(nr):
+                        self._reduce_row(
+                            bid // Int32(w) * Int32(nr) + Int32(nr - 1 - i),
+                            own,
+                            mcast,
+                            offset,
+                            broadcast,
+                            rank,
+                            tokens,
+                            timeout_ns,
+                        )
 
             pw = ld8f(postw + col * Int64(4))
             bcv = ld8f(bcw + col * Int64(4))
@@ -781,12 +800,15 @@ class ErgoCollectiveResidualKernel:
             )
         else:
             griddepcontrol_launch_dependents()
-            pair = Int32(ROW_GRID - 1) - bid
-            if const_expr(self.early):
-                if pair % Int32(nr) == Int32(0):
+            if const_expr(not self.owner_reduce):
+                pair = Int32(ROW_GRID - 1) - bid
+                if const_expr(self.early):
+                    if pair % Int32(nr) == Int32(0):
+                        self._reduce_row(
+                            pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns
+                        )
+                else:
                     self._reduce_row(pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns)
-            else:
-                self._reduce_row(pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns)
 
     @cute.jit
     def _reduce_row(
