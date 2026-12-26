@@ -385,6 +385,7 @@ def test_producer_refuses_another_layer_geometry(change, problem):
 
 def test_private_directory_is_reused_when_owned_and_private(tmp_path, monkeypatch):
     monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     first = private_files.private_directory("dep4ctx_test", "build")
     assert stat.S_IMODE(os.lstat(first).st_mode) == 0o700
     assert private_files.private_directory("dep4ctx_test", "build") == first
@@ -392,6 +393,7 @@ def test_private_directory_is_reused_when_owned_and_private(tmp_path, monkeypatc
 
 def test_private_directory_refuses_a_group_writable_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     root = tmp_path / f"dep4ctx_test-{os.getuid()}"
     root.mkdir(mode=0o700)
     os.chmod(root, 0o770)
@@ -401,6 +403,7 @@ def test_private_directory_refuses_a_group_writable_directory(tmp_path, monkeypa
 
 def test_private_directory_refuses_a_link(tmp_path, monkeypatch):
     monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     target = tmp_path / "elsewhere"
     target.mkdir(mode=0o700)
     (tmp_path / f"dep4ctx_test-{os.getuid()}").symlink_to(target)

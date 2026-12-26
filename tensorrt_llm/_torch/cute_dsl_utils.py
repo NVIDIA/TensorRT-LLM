@@ -436,6 +436,78 @@ def _install_sm_reserve() -> None:
 
 _install_sm_reserve()
 
+# The ``CUkernel`` of the empty kernel of the occupancy queries of ``HardwareInfo``
+# for each device ordinal (see ``_install_occupancy_kernel_cache``).
+_occupancy_kernels: dict[int, object] = {}
+
+
+def _load_occupancy_kernel(hardware_info) -> object:
+    """Compile and load the empty kernel of ``hardware_info`` as ``HardwareInfo`` does.
+
+    Returns the ``CUkernel`` of the loaded library. A library loads into every
+    context of the process, so one kernel serves each context of the device.
+    """
+    import tempfile
+
+    import cutlass.cute as cute
+    from cuda.bindings import driver
+
+    with tempfile.TemporaryDirectory() as dump_dir:
+        compiled = cute.compile(hardware_info._host_function,
+                                options=f"--dump-dir={dump_dir} --keep-cubin")
+        library = _cuda_driver_check(
+            driver.cuLibraryLoadData(compiled.artifacts.CUBIN, None, None, 0,
+                                     None, None, 0), "cuLibraryLoadData")
+    kernels = _cuda_driver_check(driver.cuLibraryEnumerateKernels(1, library),
+                                 "cuLibraryEnumerateKernels")
+    return kernels[0]
+
+
+def _install_occupancy_kernel_cache() -> None:
+    """Compile the empty kernel of ``HardwareInfo`` occupancy queries once for each device.
+
+    ``HardwareInfo.get_max_active_clusters`` compiles an empty kernel on each
+    call. The compile writes to a temporary directory, so the CuTe DSL file
+    cache does not keep it. With this hook, a process compiles the kernel once
+    for each device. Each call still gets the function of the current context
+    and queries the occupancy, so a green context keeps its SM count. No lock
+    is held during the compile: two threads can each compile the kernel once.
+    """
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        return
+    try:
+        from cuda.bindings import driver
+        from cutlass.utils import HardwareInfo
+    except ImportError:
+        return
+    original = getattr(HardwareInfo, "_get_device_function", None)
+    if original is None or getattr(original, "_trtllm_occupancy_kernel_cache",
+                                   False):
+        return
+
+    def _get_device_function(self):
+        try:
+            device = int(
+                _cuda_driver_check(driver.cuCtxGetDevice(), "cuCtxGetDevice"))
+            kernel = _occupancy_kernels.get(device)
+            if kernel is None:
+                kernel = _occupancy_kernels.setdefault(
+                    device, _load_occupancy_kernel(self))
+            return _cuda_driver_check(driver.cuKernelGetFunction(kernel),
+                                      "cuKernelGetFunction")
+        except (AttributeError, RuntimeError) as e:
+            logger.warning_once(
+                "[cute_dsl_utils] HardwareInfo compiles its occupancy kernel "
+                f"on each query: {type(e).__name__}: {e}",
+                key="cute_dsl_utils.occupancy_kernel_cache")
+            return original(self)
+
+    _get_device_function._trtllm_occupancy_kernel_cache = True
+    HardwareInfo._get_device_function = _get_device_function
+
+
+_install_occupancy_kernel_cache()
+
 
 def graph_safe_from_dlpack(tensor, assumed_align: int = 16):
     """``cutlass.cute.runtime.from_dlpack`` of ``tensor`` without the DLPack export's stream
