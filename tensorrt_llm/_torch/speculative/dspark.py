@@ -32,7 +32,10 @@ from torch import nn
 from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
-from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.llmapi.llm_args import (
+    AdvancedSamplingMode,
+    _validate_target_layer_ids,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -309,8 +312,10 @@ class DSparkSpecMetadata(SpecMetadata):
         self.is_spec_dec_dynamic_tree = False
 
         # Set up hidden state capture buffer
-        if self.layers_to_capture is not None and len(self.layers_to_capture) > 0:
-            self.layers_to_capture = sorted(list(self.layers_to_capture))
+        if self.layers_to_capture is not None:
+            self.layers_to_capture = sorted(
+                _validate_target_layer_ids(self.layers_to_capture, name="DSpark layers_to_capture")
+            )
             self.num_capture_layers = len(self.layers_to_capture)
             # O(1) lookups for is_layer_capture() and maybe_capture_hidden_states()
             self._capture_layer_set = frozenset(self.layers_to_capture)

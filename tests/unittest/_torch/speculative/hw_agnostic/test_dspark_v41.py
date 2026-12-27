@@ -53,6 +53,73 @@ def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
         _build_spec_metadata(spec, SimpleNamespace(vocab_size=128), 2, 32)
 
 
+@pytest.mark.parametrize("mode, embedded", [
+    (SpeculativeDecodingMode.DFLASH, False),
+    (SpeculativeDecodingMode.DSPARK, False),
+])
+@pytest.mark.parametrize("bad_ids", [None, [], [1, 1], [-1], [32]])
+def test_dflash_and_standalone_dspark_metadata_validate_target_layer_ids(
+    mode, embedded, bad_ids
+) -> None:
+    spec = SimpleNamespace(
+        spec_dec_mode=mode,
+        draft_is_embedded_in_target=embedded,
+        target_layer_ids=bad_ids,
+        max_draft_len=3,
+        tokens_per_gen_step=4,
+        context_kv_only=False,
+    )
+    model_cfg = SimpleNamespace(
+        vocab_size=128,
+        num_hidden_layers=32,
+        hidden_size=4,
+        torch_dtype=torch.float32,
+    )
+    with pytest.raises(ValueError):
+        _build_spec_metadata(spec, model_cfg, 2, 32)
+
+
+@pytest.mark.parametrize("bad_ids", [[1, 1], [-1], [32]])
+def test_embedded_dspark_metadata_rejects_duplicate_and_oob_capture_layers(bad_ids) -> None:
+    spec = SimpleNamespace(
+        spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+        draft_is_embedded_in_target=True,
+        target_layer_ids=bad_ids,
+    )
+    model_cfg = SimpleNamespace(vocab_size=128, num_hidden_layers=32)
+    with pytest.raises(ValueError):
+        _build_spec_metadata(spec, model_cfg, 2, 32)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Spec metadata allocates on CUDA")
+def test_dflash_and_dspark_spec_metadata_validate_layers_to_capture() -> None:
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+    from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+
+    for cls in (DFlashSpecMetadata, DSparkSpecMetadata):
+        uncaptured = cls(
+            max_draft_len=1,
+            max_total_draft_tokens=1,
+            max_num_requests=1,
+            layers_to_capture=None,
+            hidden_size=4,
+            max_num_tokens=2,
+            dtype=torch.float32,
+        )
+        assert uncaptured.num_capture_layers == 0
+        for bad_ids in ([], [1, 1], [-1], [True]):
+            with pytest.raises(ValueError):
+                cls(
+                    max_draft_len=1,
+                    max_total_draft_tokens=1,
+                    max_num_requests=1,
+                    layers_to_capture=bad_ids,
+                    hidden_size=4,
+                    max_num_tokens=2,
+                    dtype=torch.float32,
+                )
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rows, counts, supported",

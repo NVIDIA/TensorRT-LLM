@@ -1996,6 +1996,78 @@ def test_dspark_target_layer_ids_order_mismatch_rejected(tmp_path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("cfg_cls", [DFlashDecodingConfig, DSparkDecodingConfig])
+@pytest.mark.parametrize("bad_ids", [[], [1, 1], [-1], [True]])
+def test_target_layer_ids_invalid_config_rejected(cfg_cls, bad_ids) -> None:
+    with pytest.raises(ValueError):
+        cfg_cls(max_draft_len=5, target_layer_ids=bad_ids)
+
+
+@pytest.mark.cpu_only
+def test_dflash_target_layer_ids_resolved_from_checkpoint(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {
+            "target_layer_ids": [2, 9]
+        }}))
+    spec_cfg = DFlashDecodingConfig(max_draft_len=3,
+                                    speculative_model=str(tmp_path))
+    spec_cfg.resolve_from_checkpoint()
+    assert spec_cfg.target_layer_ids == [2, 9]
+
+
+@pytest.mark.cpu_only
+def test_dflash_target_layer_ids_matching_override_accepted(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {
+            "target_layer_ids": [2, 9]
+        }}))
+    spec_cfg = DFlashDecodingConfig(max_draft_len=3,
+                                    speculative_model=str(tmp_path),
+                                    target_layer_ids=[2, 9])
+    spec_cfg.resolve_from_checkpoint()
+    assert spec_cfg.target_layer_ids == [2, 9]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("override", [[2], [1, 8], [9, 2]])
+def test_dflash_target_layer_ids_checkpoint_mismatch_rejected(
+        tmp_path, override) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {
+            "target_layer_ids": [2, 9]
+        }}))
+    spec_cfg = DFlashDecodingConfig(max_draft_len=3,
+                                    speculative_model=str(tmp_path),
+                                    target_layer_ids=override)
+    with pytest.raises(ValueError, match="must match the checkpoint"):
+        spec_cfg.resolve_from_checkpoint()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("bad_ids", [[], [1, 1], [-1], 42])
+def test_dflash_and_dspark_invalid_checkpoint_target_layer_ids_rejected(
+        tmp_path, bad_ids) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {
+            "target_layer_ids": bad_ids
+        }}))
+    dflash_cfg = DFlashDecodingConfig(max_draft_len=3,
+                                      speculative_model=str(tmp_path))
+    with pytest.raises(ValueError):
+        dflash_cfg.resolve_from_checkpoint()
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({
+            "dspark_block_size": 5,
+            "dspark_target_layer_ids": bad_ids
+        }))
+    dspark_cfg = DSparkDecodingConfig(max_draft_len=5,
+                                      speculative_model=str(tmp_path))
+    with pytest.raises(ValueError):
+        dspark_cfg.resolve_draft_config_fields()
+
+
+@pytest.mark.cpu_only
 def test_dspark_requires_speculative_model():
     # Unset speculative_model means "load the draft from the target", as it
     # does for MTP. /tmp/dummy_model carries no mtp.* draft weights, so that

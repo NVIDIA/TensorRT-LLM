@@ -5242,6 +5242,46 @@ def is_dflash2_checkpoint(architectures: Optional[List[str]],
                for arch in (architectures or [])))
 
 
+def _validate_target_layer_ids(
+    target_layer_ids: object,
+    *,
+    name: str,
+    num_hidden_layers: Optional[int] = None,
+) -> List[int]:
+    """Validate speculative-decoding target layer indices.
+
+    Rejects non-sequences, empty sequences, non-integer/boolean or negative
+    entries, duplicate indices, and (when ``num_hidden_layers`` is supplied)
+    indices outside ``[0, num_hidden_layers)``.
+    """
+    if not isinstance(target_layer_ids, (list, tuple)):
+        raise ValueError(
+            f"{name} must be a list or tuple of integers; got "
+            f"{type(target_layer_ids).__name__}.")
+    ids = list(target_layer_ids)
+    if not ids:
+        raise ValueError(f"{name} must be non-empty.")
+    seen: set[int] = set()
+    for lid in ids:
+        if type(lid) is not int:
+            raise ValueError(
+                f"{name} entries must be integers (excluding bool); got "
+                f"{lid!r} in {ids}.")
+        if lid < 0:
+            raise ValueError(
+                f"{name} entries must be non-negative; got {lid} in {ids}.")
+        if num_hidden_layers is not None and lid >= num_hidden_layers:
+            raise ValueError(
+                f"{name} entry {lid} is out of range for target model with "
+                f"{num_hidden_layers} layers (expected 0 <= id < "
+                f"{num_hidden_layers}); got {ids}.")
+        if lid in seen:
+            raise ValueError(
+                f"{name} must not contain duplicate layer IDs; got {ids}.")
+        seen.add(lid)
+    return ids
+
+
 class DFlashDecodingConfig(DecodingBaseConfig):
     """Configuration for DFlash speculative decoding.
 
@@ -5318,6 +5358,15 @@ class DFlashDecodingConfig(DecodingBaseConfig):
         "deliberately conservative; set this to proceed when you know the "
         "device has the headroom. The token-budget check is not affected.")
 
+    @field_validator("target_layer_ids", mode="before")
+    @classmethod
+    def _validate_target_layer_ids_field(
+            cls, value: Optional[object]) -> Optional[List[int]]:
+        if value is not None:
+            return _validate_target_layer_ids(value,
+                                              name="DFlash target_layer_ids")
+        return value
+
     @model_validator(mode="after")
     def set_max_total_draft_tokens(self):
         self.max_total_draft_tokens = self.max_draft_len
@@ -5342,10 +5391,22 @@ class DFlashDecodingConfig(DecodingBaseConfig):
             draft_cfg = translate_speculators_dspark_config(json.load(f))
         dflash_cfg = draft_cfg.get("dflash_config", {})
 
+        ckpt_layer_ids = dflash_cfg.get("target_layer_ids")
+        if ckpt_layer_ids is not None:
+            ckpt_layer_ids = _validate_target_layer_ids(
+                ckpt_layer_ids, name="DFlash target_layer_ids")
         if self.target_layer_ids is None:
-            layer_ids = dflash_cfg.get("target_layer_ids")
-            if layer_ids is not None:
-                self.target_layer_ids = layer_ids
+            if ckpt_layer_ids is not None:
+                self.target_layer_ids = ckpt_layer_ids
+        elif ckpt_layer_ids is not None and list(
+                self.target_layer_ids) != ckpt_layer_ids:
+            raise ValueError(
+                "DFlash target_layer_ids must match the checkpoint's "
+                "dflash_config.target_layer_ids exactly (the draft "
+                "projection weights are trained for that specific layer set); "
+                f"got override {self.target_layer_ids} but the checkpoint "
+                f"specifies {ckpt_layer_ids}. Leave target_layer_ids unset to "
+                "use the checkpoint value.")
         if self.mask_token_id is None:
             mask_id = dflash_cfg.get("mask_token_id")
             if mask_id is not None:
@@ -5442,6 +5503,15 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         "Target model layer indices whose hidden states are captured for "
         "cross-attention in the draft model. If None, read from the draft model "
         "config (dspark_target_layer_ids).")
+
+    @field_validator("target_layer_ids", mode="before")
+    @classmethod
+    def _validate_target_layer_ids_field(
+            cls, value: Optional[object]) -> Optional[List[int]]:
+        if value is not None:
+            return _validate_target_layer_ids(value,
+                                              name="DSpark target_layer_ids")
+        return value
 
     block_size: Optional[PositiveInt] = Field(
         default=None,
@@ -5758,17 +5828,20 @@ class DSparkDecodingConfig(DecodingBaseConfig):
             # different layers), so reject it during validation.
             ckpt_layer_ids = _dspark_get("target_layer_ids",
                                          "dspark_target_layer_ids")
+            if ckpt_layer_ids is not None:
+                ckpt_layer_ids = _validate_target_layer_ids(
+                    ckpt_layer_ids, name="DSpark target_layer_ids")
             if self.target_layer_ids is None:
                 if ckpt_layer_ids is not None:
-                    self.target_layer_ids = list(ckpt_layer_ids)
+                    self.target_layer_ids = ckpt_layer_ids
             elif ckpt_layer_ids is not None and list(
-                    self.target_layer_ids) != list(ckpt_layer_ids):
+                    self.target_layer_ids) != ckpt_layer_ids:
                 raise ValueError(
                     "DSpark target_layer_ids must match the checkpoint's "
                     "dspark_target_layer_ids exactly (the draft "
                     "projection weights are trained for that specific "
                     f"layer set); got override {self.target_layer_ids} "
-                    f"but the checkpoint specifies {list(ckpt_layer_ids)}. "
+                    f"but the checkpoint specifies {ckpt_layer_ids}. "
                     "Leave target_layer_ids unset to use the checkpoint "
                     "value.")
             if self.mask_token_id is None:
