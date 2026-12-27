@@ -604,3 +604,17 @@ def test_update_quant_config_from_compressed_tensors_does_not_mutate_kv_cache_on
     assert fp8_block_qc.kv_cache_quant_algo is None
     assert fp8_block_qc.quant_algo is None
     assert fp8_block_qc.group_size == 128
+
+
+@pytest.mark.parametrize("field", ["weights", "input_activations"])
+def test_update_quant_config_from_compressed_tensors_rejects_explicit_null_num_bits(field):
+    quant_config = QuantConfig()
+    cfg = _compressed_tensors_config(
+        weights={"num_bits": 8, "type": "float", "strategy": "channel"},
+        input_activations={"num_bits": 8, "type": "float", "strategy": "token"},
+    )
+    cfg["config_groups"]["group_0"][field]["num_bits"] = None
+    with pytest.raises(ValueError, match="Unsupported quant_bits"):
+        update_quant_config_from_compressed_tensors(quant_config, cfg)
+    assert quant_config.quant_algo is None
+    assert quant_config.group_size == 128

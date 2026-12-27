@@ -22,9 +22,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 def _parse_quant_args(quant_args: Mapping[str, Any]) -> tuple[Any, Any]:
     """Extract (num_bits, normalized_type) using compressed-tensors QuantizationArgs defaults."""
-    num_bits = quant_args.get("num_bits")
-    if num_bits is None:
-        num_bits = 8
+    num_bits = quant_args.get("num_bits", 8)
     quant_type = quant_args.get("type")
     if quant_type is None:
         quant_type = "int"
