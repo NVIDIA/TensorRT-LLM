@@ -141,6 +141,7 @@ def _make_rank() -> Iterator[_RankFactory]:
             """`host_cache_size=None` provisions the automatic host tier."""
             distributed = Mock()
             distributed.allreduce.side_effect = lambda value, op: value
+            distributed.allgather.side_effect = lambda obj: [obj] * CP_SIZE
             distributed.local_world_size = 1
             with patch.object(Distributed, "get", return_value=distributed):
                 manager = KVCacheManagerV2(
