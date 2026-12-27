@@ -486,6 +486,8 @@ _RADIO_PATCH_GEN = "vision_model.radio_model.model.patch_generator."
 # loads the release checkpoint's hand-built layout. This table maps one onto the
 # other.
 _MODELOPT_VISION_RENAMES = {
+    "vision_projector.vision_final_layernorm.weight": "vision_final_layernorm.weight",
+    "vision_projector.vision_final_layernorm.bias": "vision_final_layernorm.bias",
     "vision_projector.mlp1.norm.weight": "mlp1.0.weight",
     "vision_projector.mlp1.linear1.weight": "mlp1.1.weight",
     # Index 2 of the mlp1 Sequential is SquaredReLU, which has no parameters.
@@ -526,7 +528,11 @@ def _normalize_vision_weights(weights: Mapping[str, torch.Tensor]) -> Dict[str, 
     # selects from drifting apart.
     is_modelopt = any(key in weights for key in _MODELOPT_VISION_RENAMES)
     if not is_modelopt:
-        return {k: v for k, v in weights.items() if k.startswith(("mlp1.", "vision_model."))}
+        return {
+            k: v
+            for k, v in weights.items()
+            if k.startswith(("mlp1.", "vision_model.", "vision_final_layernorm."))
+        }
 
     remapped: Dict[str, torch.Tensor] = {}
     # layer index -> part ("query"/"key"/"value") -> suffix -> tensor
@@ -540,9 +546,6 @@ def _normalize_vision_weights(weights: Mapping[str, torch.Tensor]) -> Dict[str, 
             continue
         # Summary-token indices are derived at runtime, not loaded.
         if key == "vision_model.summary_idxs":
-            continue
-        if key.startswith("vision_projector.vision_final_layernorm."):
-            # No counterpart module exists, so these are dropped, not renamed.
             continue
 
         match = _MODELOPT_BLOCK_RE.match(key)
@@ -650,6 +653,9 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
         # Temporal compression config (for video).
         vision_config = config.vision_config if hasattr(config, "vision_config") else config
         self.video_temporal_patch_size = getattr(vision_config, "video_temporal_patch_size", 1)
+        vision_ln_eps = getattr(vision_config, "layer_norm_eps", None)
+        self._vision_final_layernorm_eps = 1e-6 if vision_ln_eps is None else vision_ln_eps
+        self.vision_final_layernorm: Optional[nn.LayerNorm] = None
 
         # Construct the vision projection.
         self.vit_hidden_size = config.vit_hidden_size
@@ -696,6 +702,25 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def load_weights(self, weights):
         weights = _normalize_vision_weights(weights)
+
+        # Load optional vision_final_layernorm weights (present on MTP ModelOpt checkpoints).
+        vision_final_ln_weights = {
+            k.removeprefix("vision_final_layernorm."): v
+            for k, v in weights.items()
+            if k.startswith("vision_final_layernorm.")
+        }
+        if vision_final_ln_weights:
+            ref_param = self.mlp1[0].weight
+            self.vision_final_layernorm = nn.LayerNorm(
+                self.vit_hidden_size,
+                eps=self._vision_final_layernorm_eps,
+                device=ref_param.device,
+                dtype=ref_param.dtype,
+            )
+            self.vision_final_layernorm.train(self.training)
+            self.vision_final_layernorm.load_state_dict(vision_final_ln_weights, strict=True)
+        else:
+            self.vision_final_layernorm = None
 
         # Load mlp1 weights.
         mlp1_weights = {
@@ -761,6 +786,8 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
                 )
             else:
                 vit_embeds = self.vision_model(micro_batch_pixel_values)
+            if self.vision_final_layernorm is not None:
+                vit_embeds = self.vision_final_layernorm(vit_embeds)
             # Down-sampling and projection.
             vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], H_patches, W_patches, -1)
             vit_embeds = self.pixel_shuffle(vit_embeds, scale_factor=self.downsample_ratio)
@@ -825,6 +852,8 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
     ) -> torch.Tensor:
         """Dynamic resolution feature extraction for variable-size images."""
         vit_embeds = self.vision_model(pixel_values_flat, image_sizes=image_sizes)
+        if self.vision_final_layernorm is not None:
+            vit_embeds = self.vision_final_layernorm(vit_embeds)
         vit_embeds = self.pixel_shuffle_dynamic_res(vit_embeds, image_sizes=image_sizes)
         vit_embeds = self.mlp1(vit_embeds)
         return vit_embeds

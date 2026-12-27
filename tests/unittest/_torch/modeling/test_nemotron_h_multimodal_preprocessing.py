@@ -14,6 +14,7 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 import transformers
 from PIL import Image
 from utils.llm_data import get_checkpoint
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
     NemotronHMultimodalModel,
     NemotronHVisionEncoder,
     _compute_aspect_preserving_size,
+    _normalize_vision_weights,
     get_video_target_size_and_feature_size,
     video_to_pixel_values,
 )
@@ -3193,3 +3195,210 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
         with pytest.raises(ValueError, match="EVS video pruning"):
             process({**request, **inputs}, None)
+
+
+class TestVisionFinalLayerNorm:
+    """Tests for loading and applying optional vision_final_layernorm weights."""
+
+    @staticmethod
+    def _build_vision_encoder(
+        *,
+        monkeypatch: pytest.MonkeyPatch,
+        vit_hidden_size: int = 8,
+        projector_hidden_size: int = 16,
+        llm_hidden_size: int = 12,
+        patch_size: int = 16,
+        dtype: torch.dtype = torch.float32,
+        layer_norm_eps: float | None = 1e-5,
+    ) -> NemotronHVisionEncoder:
+        vision_cfg_kwargs = {"video_temporal_patch_size": 2}
+        if layer_norm_eps is not None:
+            vision_cfg_kwargs["layer_norm_eps"] = layer_norm_eps
+        vision_cfg = transformers.PretrainedConfig(**vision_cfg_kwargs)
+        llm_cfg = transformers.PretrainedConfig(hidden_size=llm_hidden_size, rms_norm_eps=1e-6)
+        cfg = transformers.PretrainedConfig(
+            force_image_size=64,
+            patch_size=patch_size,
+            downsample_ratio=0.5,
+            ps_version="v2",
+            vit_hidden_size=vit_hidden_size,
+            projector_hidden_size=projector_hidden_size,
+            torch_dtype=dtype,
+            llm_config=llm_cfg,
+            vision_config=vision_cfg,
+        )
+        model_cfg = SimpleNamespace(
+            pretrained_config=cfg,
+            video_pruning_rate=0.0,
+            multimodal_config=None,
+            get_encoder_attention_backend=lambda *args, **kwargs: "VANILLA",
+        )
+
+        class _StubVisionModel(torch.nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.loaded_weights = None
+                self.next_output = None
+                self.last_num_frames = None
+
+            def load_weights(self, weights):
+                self.loaded_weights = weights
+
+            def forward(self, x, image_sizes=None, num_frames=None):
+                self.last_num_frames = num_frames
+                return self.next_output
+
+        mod = importlib.import_module(NemotronHVisionEncoder.__module__)
+        monkeypatch.setattr(mod, "RADIOVisionModel", _StubVisionModel)
+        encoder = NemotronHVisionEncoder(model_cfg).eval()
+        return encoder
+
+    @staticmethod
+    def _modelopt_weights(
+        encoder: NemotronHVisionEncoder,
+        *,
+        ln_weight: torch.Tensor | None = None,
+        ln_bias: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        weights = {
+            "vision_projector.mlp1.norm.weight": encoder.mlp1[0].weight.detach().clone(),
+            "vision_projector.mlp1.linear1.weight": encoder.mlp1[1].weight.detach().clone(),
+            "vision_projector.mlp1.linear2.weight": encoder.mlp1[3].weight.detach().clone(),
+            "vision_model.embeddings.patch_projection.weight": torch.zeros(1),
+        }
+        if ln_weight is not None:
+            weights["vision_projector.vision_final_layernorm.weight"] = ln_weight
+        if ln_bias is not None:
+            weights["vision_projector.vision_final_layernorm.bias"] = ln_bias
+        return weights
+
+    def test_normalize_vision_weights_modelopt_renames_and_rejects_unknown_suffix(self) -> None:
+        w = torch.linspace(0.9, 1.1, 8)
+        b = torch.linspace(-0.1, 0.1, 8)
+        weights = {
+            "vision_projector.mlp1.norm.weight": torch.ones(32),
+            "vision_projector.vision_final_layernorm.weight": w,
+            "vision_projector.vision_final_layernorm.bias": b,
+        }
+        remapped = _normalize_vision_weights(weights)
+        assert remapped["vision_final_layernorm.weight"] is w
+        assert remapped["vision_final_layernorm.bias"] is b
+        assert "vision_projector.vision_final_layernorm.weight" not in remapped
+
+        bad_weights = {
+            "vision_projector.mlp1.norm.weight": torch.ones(32),
+            "vision_projector.vision_final_layernorm.input_scale": torch.tensor(1.0),
+        }
+        with pytest.raises(ValueError, match="Unrecognized vision weight"):
+            _normalize_vision_weights(bad_weights)
+
+    def test_normalize_vision_weights_release_format_preserves_optional_layernorm(self) -> None:
+        w = torch.ones(8)
+        b = torch.zeros(8)
+        with_ln = {
+            "mlp1.0.weight": torch.ones(32),
+            "vision_final_layernorm.weight": w,
+            "vision_final_layernorm.bias": b,
+            "language_model.foo": torch.zeros(1),
+        }
+        out = _normalize_vision_weights(with_ln)
+        assert out["vision_final_layernorm.weight"] is w
+        assert out["vision_final_layernorm.bias"] is b
+        assert "language_model.foo" not in out
+
+        without_ln = {"mlp1.0.weight": torch.ones(32)}
+        assert "vision_final_layernorm.weight" not in _normalize_vision_weights(without_ln)
+
+    @pytest.mark.parametrize("configured_eps,expected_eps", [(1e-5, 1e-5), (None, 1e-6)])
+    def test_load_weights_handles_present_absent_and_reload(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        configured_eps: float | None,
+        expected_eps: float,
+    ) -> None:
+        encoder = self._build_vision_encoder(
+            monkeypatch=monkeypatch, dtype=torch.bfloat16, layer_norm_eps=configured_eps
+        )
+        assert encoder.vision_final_layernorm is None
+
+        ln_w = torch.linspace(0.95, 1.05, 8, dtype=torch.bfloat16)
+        ln_b = torch.linspace(-0.05, 0.05, 8, dtype=torch.bfloat16)
+        encoder.load_weights(self._modelopt_weights(encoder, ln_weight=ln_w, ln_bias=ln_b))
+
+        ln = encoder.vision_final_layernorm
+        assert isinstance(ln, torch.nn.LayerNorm)
+        assert ln.eps == expected_eps
+        assert ln.weight.dtype == encoder.mlp1[0].weight.dtype
+        assert ln.weight.device == encoder.mlp1[0].weight.device
+        assert not ln.training
+        assert torch.equal(ln.weight, ln_w)
+        assert torch.equal(ln.bias, ln_b)
+
+        encoder.load_weights(self._modelopt_weights(encoder))
+        assert encoder.vision_final_layernorm is None
+
+    @pytest.mark.parametrize("missing", ["bias", "weight"])
+    def test_load_weights_rejects_partial_vision_final_layernorm(
+        self, monkeypatch: pytest.MonkeyPatch, missing: str
+    ) -> None:
+        encoder = self._build_vision_encoder(monkeypatch=monkeypatch)
+        weights = self._modelopt_weights(
+            encoder,
+            ln_weight=None if missing == "weight" else torch.ones(8),
+            ln_bias=None if missing == "bias" else torch.zeros(8),
+        )
+        with pytest.raises(RuntimeError):
+            encoder.load_weights(weights)
+
+    def test_extract_feature_and_dynamic_apply_vision_final_layernorm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        torch.manual_seed(0)
+        encoder = self._build_vision_encoder(monkeypatch=monkeypatch, layer_norm_eps=1e-6)
+        ln_w = torch.linspace(0.9, 1.1, 8)
+        ln_b = torch.linspace(-0.2, 0.2, 8)
+
+        raw_vit = torch.randn(2, 16, 8) * 45.0 + 3.0
+        pixel_values = torch.zeros(2, 3, 64, 64)
+        pixel_values_flat = torch.zeros(1, 32, 768)
+        image_sizes = [(64, 64), (64, 64)]
+
+        # Without vision_final_layernorm: matches un-normalized shuffle + mlp1.
+        encoder.load_weights(self._modelopt_weights(encoder))
+        encoder.vision_model.next_output = raw_vit
+        out_static_unnorm = encoder.extract_feature(pixel_values)
+        ref_static_unnorm = encoder.mlp1(
+            encoder.pixel_shuffle(raw_vit.reshape(2, 4, 4, 8), scale_factor=0.5).reshape(2, 4, 32)
+        )
+        assert torch.allclose(out_static_unnorm, ref_static_unnorm, rtol=1e-5, atol=1e-5)
+
+        encoder.vision_model.next_output = raw_vit.reshape(1, 32, 8)
+        out_dyn_unnorm = encoder.extract_feature_dynamic(pixel_values_flat, image_sizes)
+        ref_dyn_unnorm = encoder.mlp1(
+            encoder.pixel_shuffle_dynamic_res(raw_vit.reshape(1, 32, 8), image_sizes)
+        )
+        assert torch.allclose(out_dyn_unnorm, ref_dyn_unnorm, rtol=1e-5, atol=1e-5)
+
+        # With vision_final_layernorm: matches LayerNorm before shuffle + mlp1 on image,
+        # video (num_frames), and dynamic paths, and diverges from un-normalized output.
+        encoder.load_weights(self._modelopt_weights(encoder, ln_weight=ln_w, ln_bias=ln_b))
+        normed = F.layer_norm(raw_vit, (8,), ln_w, ln_b, eps=1e-6)
+        ref_static_norm = encoder.mlp1(
+            encoder.pixel_shuffle(normed.reshape(2, 4, 4, 8), scale_factor=0.5).reshape(2, 4, 32)
+        )
+        encoder.vision_model.next_output = raw_vit
+        out_static_norm = encoder.extract_feature(pixel_values)
+        assert torch.allclose(out_static_norm, ref_static_norm, rtol=1e-5, atol=1e-5)
+        assert not torch.allclose(out_static_norm, out_static_unnorm, rtol=1e-2, atol=1e-2)
+
+        out_video_norm = encoder.extract_feature(pixel_values, num_frames=2)
+        assert encoder.vision_model.last_num_frames == 2
+        assert torch.allclose(out_video_norm, ref_static_norm, rtol=1e-5, atol=1e-5)
+
+        encoder.vision_model.next_output = raw_vit.reshape(1, 32, 8)
+        out_dyn_norm = encoder.extract_feature_dynamic(pixel_values_flat, image_sizes)
+        ref_dyn_norm = encoder.mlp1(
+            encoder.pixel_shuffle_dynamic_res(normed.reshape(1, 32, 8), image_sizes)
+        )
+        assert torch.allclose(out_dyn_norm, ref_dyn_norm, rtol=1e-5, atol=1e-5)
+        assert not torch.allclose(out_dyn_norm, out_dyn_unnorm, rtol=1e-2, atol=1e-2)
