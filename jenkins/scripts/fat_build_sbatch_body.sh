@@ -2,22 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
 # Body of the fat-sqsh SLURM sbatch job. Called from a thin generated wrapper
 # that sets the following required environment variables:
 #
-#   FAT_ENROOT_CONFIG_PATH - private registry configuration from the submitter
 #   FAT_CONTAINER_DIR       - scratch path for enroot base .sqsh files
 #   FAT_CONTAINER           - docker URI of the base image, in enroot's host#path form
 #   FAT_SQSH_PATH           - fat .sqsh path to write, named by computeFatSqshPath() in L0_Test.groovy
@@ -37,11 +24,7 @@ removeNetrc() {
         rm -f "$ARTIFACTORY_NETRC"
     fi
 }
-removeBuilderConfig() {
-    rm -f "${FAT_ENROOT_CONFIG_PATH:?}/.credentials"
-    rmdir "$FAT_ENROOT_CONFIG_PATH" 2>/dev/null || [ ! -d "$FAT_ENROOT_CONFIG_PATH" ]
-}
-trap 'removeBuilderConfig; removeNetrc' EXIT
+trap removeNetrc EXIT
 
 # Resolve base sqsh using image digest (shared cache, same logic as srunPrologue).
 mkdir -p "${FAT_CONTAINER_DIR}"
@@ -90,8 +73,7 @@ importContainerWithRetries() {
     import_tmp_dir=$(mktemp -d "$import_base/.enroot-import.XXXXXX")
     echo "[fat_build_sbatch] enroot import temp dir: $import_tmp_dir"
     df -hP "$import_tmp_dir" || true
-    until ENROOT_CONFIG_PATH="$FAT_ENROOT_CONFIG_PATH" ENROOT_TEMP_PATH="$import_tmp_dir" \
-        enroot import -o "$tmp_path" -- "docker://$docker_uri"; do
+    until ENROOT_TEMP_PATH="$import_tmp_dir" enroot import -o "$tmp_path" -- "docker://$docker_uri"; do
         if (( attempt >= max_attempts )); then
             echo "[fat_build_sbatch] enroot import failed after $max_attempts attempts"
             rm -f "$tmp_path" || true
@@ -109,8 +91,6 @@ importContainerWithRetries() {
     flock -u 9 || true
 }
 importContainerWithRetries "${FAT_CONTAINER}" "$baseSqshPath"
-trap removeNetrc EXIT
-removeBuilderConfig
 
 # Build fat sqsh from cached base sqsh.
 fatSqshPath="${FAT_SQSH_PATH}"

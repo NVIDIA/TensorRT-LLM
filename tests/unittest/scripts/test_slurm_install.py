@@ -915,7 +915,11 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
-    assert atomic == {"testListPathNode", '"${testListPathNode}.cbts"'}
+    assert atomic == {
+        "testListPathNode",
+        '"${testListPathNode}.cbts"',
+        '"${enrootConfigDirNode}/.credentials"',
+    }
     # An atomic entry goes up as <name>.tmp and is renamed over <name> only after tar has unpacked
     # every file, so a reader sees the whole old or the whole new list.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
@@ -998,7 +1002,11 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     cleanup = next(
         i for i in range(first_upload, len(stage_lines)) if "} finally {" in stage_lines[i]
     )
-    assert "rm -f '${fatNetrcPathLocal}'" in stage_lines[cleanup + 1]
+    for local in ("fatNetrcPathLocal", "credsLocal"):
+        assert f"'${{{local}}}'" in stage_lines[cleanup + 1]
+    assert '"${enrootConfigDirNode}/.credentials"' in _upload_entries(
+        "\n".join(stage_lines[:first_upload])
+    )
 
     # Files are staged under umask 077 with their final modes, and unpacked with those modes.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
