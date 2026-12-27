@@ -78,7 +78,7 @@ def _finish_reasons_kernel(
     )
 
     at_max_length = (seq_len + token_index + 1) >= max_length
-    is_end_id = tokens == request_end_id
+    is_end_id = (request_end_id >= 0) & (tokens == request_end_id)
     # End ID has the same final-write precedence as the tensor implementation.
     reasons = tl.where(is_end_id, end_id, tl.where(at_max_length, length, not_finished))
     tl.store(

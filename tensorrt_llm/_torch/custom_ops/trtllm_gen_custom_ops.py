@@ -34,7 +34,51 @@ from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
 from .fast_custom_op import fast_custom_op
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
+
+    class _MoETacticRunner(Protocol):
+        """The native NVFP4 and BF16 runners use the same tactic query."""
+
+        def get_valid_configs(
+            self,
+            top_k: int,
+            hidden_size: int,
+            intermediate_size: int,
+            num_local_experts: int,
+            num_tokens: int,
+            /,
+        ) -> List[List[int]]:
+            ...
+
+    class _Bf16NativeRunner(_MoETacticRunner, Protocol):
+
+        def run_moe(
+            self,
+            routing_logits: Optional[torch.Tensor],
+            routing_bias: Optional[torch.Tensor],
+            hidden_states: torch.Tensor,
+            gemm1_weights: torch.Tensor,
+            gemm2_weights: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            n_group: Optional[int],
+            topk_group: Optional[int],
+            intermediate_size: int,
+            local_expert_offset: int,
+            local_num_experts: int,
+            routed_scaling_factor: Optional[float],
+            routing_method_type: int,
+            do_finalize: bool,
+            tactic: List[int],
+            topk_weights: Optional[torch.Tensor],
+            topk_ids: Optional[torch.Tensor],
+            output: Optional[torch.Tensor],
+            /,
+        ) -> List[torch.Tensor]:
+            ...
+
 
 _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
     "TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION")
@@ -56,11 +100,13 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #   experts, so only ~1/ep_size of slots hit local experts. m_local per
 #   local expert = `num_tokens * top_k / num_experts`.
 #
-#   auto (default) — uses deterministic per-bucket random routing in the
-#   weight-bandwidth-bound low-load regime (m_local < 16) so narrow tiles
-#   such as tile=8 do not overfit to zero-spill synthetic traffic, and uses
-#   balanced round-robin routing once m_local >= 16 so single-draw binomial
-#   outliers cannot push bucket profiling across tile boundaries (32/64/128/256).
+#   auto (default) — selects round-robin or seeded random routing by load.
+#   For ungrouped routing, auto uses balanced round-robin in [16, 512]
+#   tokens/expert on both precomputed top-k and routing_logits paths.
+#   Outside [16, 512], ungrouped auto uses seeded random routing.
+#   For grouped routing, auto uses balanced round-robin at >= 16 tokens/expert
+#   on precomputed top-k and seeded random routing on routing_logits.
+#   Explicit balanced shapes precomputed top-k only; routing_logits stays random.
 #
 # The same `use_dp` flag also drives `_map_moe_num_tokens_to_bucket` in each
 # runner's `get_dynamic_tensor_specs`. The autotuner sees `x` = the kernel
@@ -76,22 +122,39 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #      gets timed at runtime scale instead of being clamped to 8192.
 #   3. For FP4 block-scale with decode_tuning: keep counts below 8, round
 #      counts up to 128 down to a multiple of 8.
-#   4. Otherwise map into the pow2 ladder: floor for <= 128 (and for pure-EP
-#      use_dp=False with ep_size > 1, where C++ computeSelectedTileN already
-#      scales by local_num_experts), or nearest power of 2 (geometric midpoint)
-#      above 128 when no `split_rows` cutoff lies inside [lo, hi). Finally
-#      apply any ascending `split_rows` boundaries (`b <= r < deflated -> r + 1`)
-#      so rows above a native-kernel row cutoff are tuned separately on cubins.
+#   4. Otherwise map into the half-octave ladder above 128 (powers of 2 plus
+#      1.5 * 2^k midpoints: 192, 384, 768, 1536, 3072, 6144).
+#      Floor counts <= 128 and pure-EP counts (use_dp=False, ep_size > 1).
+#      Above 128, pick the nearest ladder bucket by geometric midpoint when no
+#      `split_rows` cutoff lies inside [a, c).
+#      Apply ascending `split_rows` cutoffs (`b <= r < deflated -> r + 1`) so
+#      rows past a native cutoff tune separately.
 _AUTO = "auto"
+_ROUTING_KEY_VERSION = "v2"
 _BALANCED = "balanced"
 _RANDOM = "random"
 _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT = 16
+# Shared heuristic: 2x the largest supported tile width (256 on FP4/MxE4m3;
+# FP8/BF16 cap at 128, other runners at 64).
+_AUTO_BALANCED_MAX_TOKENS_PER_EXPERT = 512
 
 
 @cache
 def _dummy_distribution() -> str:
     """The dummy distribution, read once: every runner keys on it."""
     return os.environ.get(_MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV, _AUTO).lower()
+
+
+def _get_moe_num_tokens_buckets(
+        max_profile_bucket: int = 8192) -> Tuple[int, ...]:
+    """Return power-of-2 buckets up to max_profile_bucket plus 1.5 * 2^k
+    half-octave midpoints above 128."""
+    pow2 = list(get_last_power_of_2_num_tokens_buckets(max_profile_bucket))
+    midpoints = [
+        b + b // 2 for b in pow2
+        if b >= 128 and (b + b // 2) <= max_profile_bucket
+    ]
+    return tuple(sorted(set(pow2) | set(midpoints)))
 
 
 def _map_moe_num_tokens_to_bucket(
@@ -114,13 +177,21 @@ def _map_moe_num_tokens_to_bucket(
         b = deflated // 8 * 8
     else:
         lo = min(max(1, last_positive_power_of_2(deflated)), max_profile_bucket)
-        hi = lo * 2
-        if (deflated > 128 and hi <= max_profile_bucket
-                and (use_dp or ep_size <= 1) and deflated * deflated >= lo * hi
-                and not any(lo <= r < hi for r in split_rows)):
-            b = hi
-        else:
+        if deflated <= 128 or lo >= max_profile_bucket:
             b = lo
+        else:
+            mid = lo + lo // 2
+            hi = lo * 2
+            if mid <= max_profile_bucket:
+                a, c = (lo, mid) if deflated < mid else (mid, hi)
+            else:
+                a, c = (lo, hi)
+            if (c <= max_profile_bucket and (use_dp or ep_size <= 1)
+                    and deflated * deflated >= a * c
+                    and not any(a <= r < c for r in split_rows)):
+                b = c
+            else:
+                b = a
     for r in split_rows:
         if 0 < r < max_profile_bucket and b <= r < deflated:
             b = r + 1
@@ -136,8 +207,11 @@ def _routing_key(num_experts: int, use_dp: bool, routing_method_type: int,
     # where the op's own calls get its int value.
     groups = tuple(None if group is None else int(group)
                    for group in (n_group, topk_group))
+    # Bump _ROUTING_KEY_VERSION whenever the bucket ladder or a dummy generator
+    # changes so caches saved under an earlier policy miss and retune.
+    dist_key = f"{_dummy_distribution()}_{_ROUTING_KEY_VERSION}"
     return (int(num_experts), bool(use_dp), int(routing_method_type), *groups,
-            _dummy_distribution())
+            dist_key)
 
 
 class _TrtllmGenMoERunner(TunableRunner):
@@ -241,6 +315,9 @@ def prepare_dummy_topk_and_hook(
     # post-A2A state). Under pure EP (use_dp=False) the dummy spans all
     # experts and only ~1/ep_size of slots hit local.
     is_local = use_dp
+    is_grouped_routing = (n_group is not None and n_group > 1
+                          and topk_group is not None
+                          and 1 <= topk_group < n_group)
 
     def pad_with_remote_dummy_experts(topk_ids_local: torch.Tensor,
                                       device: torch.device) -> torch.Tensor:
@@ -254,6 +331,28 @@ def prepare_dummy_topk_and_hook(
         return torch.cat(
             [topk_ids_local,
              remote.unsqueeze(0).expand(num_tokens, -1)], dim=1)
+
+    def _make_round_robin_topk_ids(num_tokens: int, n_target: int, k_fill: int,
+                                   device: torch.device) -> torch.Tensor:
+        stride = max(1, n_target // k_fill)
+        base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
+        token_idx = torch.arange(num_tokens, device=device,
+                                 dtype=torch.int32).unsqueeze(1)
+        return (base + token_idx) % n_target
+
+    def _auto_uses_balanced(num_tokens: int, n_target: int,
+                            k_fill: int) -> bool:
+        if n_target <= 0:
+            return False
+        slots = num_tokens * k_fill
+        if slots < _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT * n_target:
+            return False
+        # Keep grouped precomputed routing balanced above 512; ungrouped
+        # prefill above 512 returns to seeded random routing.
+        if (not is_grouped_routing
+                and slots > _AUTO_BALANCED_MAX_TOKENS_PER_EXPERT * n_target):
+            return False
+        return True
 
     def make_balanced_dummy_topk(
             num_tokens: int,
@@ -290,11 +389,8 @@ def prepare_dummy_topk_and_hook(
             f"make_balanced_dummy_topk requires num_experts>={top_k} in "
             f"the global regime; got num_experts={num_experts}")
         k_fill = min(top_k, n_target)
-        stride = max(1, n_target // k_fill)
-        base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
-        token_idx = torch.arange(num_tokens, device=device,
-                                 dtype=torch.int32).unsqueeze(1)
-        topk_ids = (base + token_idx) % n_target
+        topk_ids = _make_round_robin_topk_ids(num_tokens, n_target, k_fill,
+                                              device)
         if is_local:
             topk_ids = topk_ids + local_expert_offset
             if k_fill < top_k:
@@ -313,10 +409,10 @@ def prepare_dummy_topk_and_hook(
         if autotune_distribution == _AUTO:
             n_target = local_num_experts if is_local else num_experts
             k_fill = min(top_k, n_target)
-            if (n_target > 0 and num_tokens * k_fill
-                    >= _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT * n_target):
+            if _auto_uses_balanced(num_tokens, n_target, k_fill):
                 return make_balanced_dummy_topk(num_tokens, device)
-        # Random regime (explicit `random`, or `auto` when m_local < 16):
+        # Random regime (explicit `random`, `auto` at m_local < 16, or
+        # ungrouped `auto` at m_local > 512):
         # `is_local` decides whether the dummy topk targets only local experts
         # (DEP) or spans all experts (pure EP). The local path bypasses
         # `routing_method.apply` and does a plain `torch.topk` on per-rank
@@ -335,13 +431,20 @@ def prepare_dummy_topk_and_hook(
         if routing_method_type == RoutingMethodType.DeepSeekV3:
             # Zero correction bias: sigmoid(logits) is in (0, 1), so a unit-normal
             # bias dominates scores and collapses dummy routing onto ~top_k experts.
+            has_explicit_groups = (n_group is not None and n_group > 1
+                                   and topk_group is not None
+                                   and topk_group > 0)
+            eff_n_group = n_group if has_explicit_groups else 1
+            eff_topk_group = topk_group if has_explicit_groups else 1
+            eff_scaling = (1.0 if routed_scaling_factor is None else
+                           routed_scaling_factor)
             routing_cls_kwargs.update({
                 'n_group':
-                n_group,
+                eff_n_group,
                 'topk_group':
-                topk_group,
+                eff_topk_group,
                 'routed_scaling_factor':
-                routed_scaling_factor,
+                eff_scaling,
                 'is_fused':
                 False,  # fuse_routing_kernel
                 'callable_e_score_correction_bias':
@@ -363,7 +466,7 @@ def prepare_dummy_topk_and_hook(
         return ROUTING_METHOD_TYPE_TO_CLASS[routing_method_type](
             top_k=top_k, **routing_cls_kwargs)
 
-    def make_dummy_routing_logits(
+    def make_random_dummy_routing_logits(
             num_tokens: int,
             device: torch.device,
             dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
@@ -374,6 +477,35 @@ def prepare_dummy_topk_and_hook(
                            dtype=dtype,
                            device=device,
                            generator=gen)
+
+    def make_dummy_routing_logits(
+            num_tokens: int,
+            device: torch.device,
+            dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        if (autotune_distribution == _AUTO and not is_grouped_routing
+                and num_experts >= top_k
+                and _auto_uses_balanced(num_tokens, num_experts, top_k)):
+            target_ids = _make_round_robin_topk_ids(num_tokens, num_experts,
+                                                    top_k, device)
+            gen = torch.Generator(device=device)
+            gen.manual_seed(num_tokens)
+            # Place every selected logit in [4, 6] above every base logit in
+            # [-6, -4]; this leaves a ~0.96 sigmoid margin over
+            # e_score_correction_bias without overflowing fp16/bf16.
+            logits = (torch.rand(num_tokens,
+                                 num_experts,
+                                 dtype=dtype,
+                                 device=device,
+                                 generator=gen) * 2.0 - 6.0)
+            selected = torch.linspace(6.0,
+                                      4.0,
+                                      top_k,
+                                      dtype=dtype,
+                                      device=device).unsqueeze(0).expand(
+                                          num_tokens, -1)
+            logits.scatter_(1, target_ids.long(), selected)
+            return logits
+        return make_random_dummy_routing_logits(num_tokens, device, dtype)
 
     def make_routing_dummy_topk(
         num_tokens: int,
@@ -427,7 +559,7 @@ def prepare_dummy_topk_and_hook(
                                       device=device)
             return topk_weights, topk_ids
         routing_method = make_routing_method(device)
-        logits = make_dummy_routing_logits(num_tokens, device)
+        logits = make_random_dummy_routing_logits(num_tokens, device)
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
 
@@ -943,7 +1075,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if decode_tuning:
             # Decode steps run multiples of (1 + draft length) tokens: an exact
             # bucket below 8 and one per multiple of 8 up to 128.
@@ -1492,9 +1624,12 @@ def fp4_block_scale_fake_output_without_finalize(
     top_k: int,
     routing_bias: Optional[torch.Tensor],
 ):
+    if isinstance(hidden_states,
+                  Fp4QuantizedTensor) or hidden_states.dtype == torch.uint8:
+        # The runtime tactic and routing path determine the FC2 rows and return layout.
+        raise NotImplementedError("Unfinalized packed NVFP4 MoE is eager-only")
     num_tokens = hidden_states.shape[0]
-    hidden_size = hidden_states.shape[1] * (2 if isinstance(
-        hidden_states, Fp4QuantizedTensor) else 1)
+    hidden_size = hidden_states.shape[1]
 
     # Use the max possible tile tokens dimension
     tile_tokens_dim = 128
@@ -1745,7 +1880,7 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -2250,7 +2385,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -2808,7 +2943,7 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -3130,7 +3265,7 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -3370,7 +3505,7 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
         return (self.top_k, self.intermediate_size, self.local_num_experts,
                 self.act_type)
 
-    def get_runner(self) -> torch.ScriptObject:
+    def get_runner(self) -> "_Bf16NativeRunner":
         instance_key = (self.act_type, )
         if instance_key not in Bf16MoERunner.runner_dict:
             Bf16MoERunner.runner_dict[
@@ -3414,7 +3549,7 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -3720,7 +3855,7 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 

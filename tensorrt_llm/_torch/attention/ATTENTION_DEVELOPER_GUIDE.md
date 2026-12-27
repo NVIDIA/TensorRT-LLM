@@ -386,11 +386,11 @@ subtracted from that earlier peak. The fixed reserve also covers one prefill
 indexer group's FP32 logits, whose width follows the attended prefix; the MQA
 logits element budget and the step's query rows bound them.
 The attended-KV admission cap applies to the prefix gather, independently of
-the fixed graph arena. The attention-DP minimum-KV-split scratch of
-`fmha/gqa_decode.py` needs no declaration: it is sized by the largest
-generation CUDA-graph batch, which graph warmup runs before KV-cache sizing,
-and larger eager batches keep FlashInfer's split heuristic. Projection and
-native/provider scratch still require representative peak-memory profiling.
+the fixed graph arena. The attention-DP minimum-KV-split workspace in
+`fmha/gqa_decode.py` needs no declaration. Graph warmup sizes it for the
+largest generation CUDA graph batch before KV cache sizing.
+For larger eager batches, the selected kernel determines the KV split.
+Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference
 
@@ -603,16 +603,10 @@ constructing fresh library instances and starting with an empty selection cache.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
 
-Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
-`Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
-from `FmhaPrewarmConfig`; it does not replace request-level selection.
-Under pipeline parallelism, decoder warmup finds backend attributes on modules
-with retained projection weights, including MLA's `mqa`/`mha` and cross-attention,
-and asks each manager to prewarm its eligible libraries. A shared set limits
-each library to one attempt across the rank's layers. Failures are logged and
-deferred to first use, and all TP peers synchronize before the first forward.
-FlashInfer's decode, prefill and MLA getters load the same `fmha_gen` JIT spec,
-so its prewarm invokes one getter to build the shared library.
+Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
+For model-specific decode kernels, implement
+`prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
+on the model module. Return the number of kernels that the module compiled.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`
@@ -707,11 +701,21 @@ cache arena (§3.2.5).
 
 Each FMHA library exposes `is_available()`
 for module/static environment checks and `is_supported()` for per-forward
-request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
-per-call lowered sparse runtime carrier and defaults to an empty
-`SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
-leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
-`BlockSparseForwardInputs` in its nested `block_sparse_inputs` field.
+request checks. Create a new `AttentionForwardArgs` for each backend call.
+Its default factory creates a separate `SparseRuntimeParams` for that call.
+If you supply `sparse_runtime_params`, give each call its own instance.
+The backend can update both objects in place, even if the call fails.
+Copy any reusable template before the call, including its sparse parameters.
+Read fields back only when the backend writes them on the original arguments.
+For DeepSeek V4, use the returned output.
+
+The sparse hooks return predictions. `prepare_sparse_runtime_params` writes
+them to `sparse_runtime_params`, which holds flat `AttentionOp` parameters and
+optional `BlockSparseForwardInputs` in `block_sparse_inputs`.
+The tensors can still share storage with metadata. For example, RocketKV
+returns offsets that view a reusable buffer. Clone the offsets before the
+next step if you need to keep them.
+
 `Fmha.is_supported()` rejects a request that carries routes for every library
 that does not declare `supports_block_sparse_inputs`, so no dense kernel can
 silently drop the routing semantics. Likewise a generation call whose

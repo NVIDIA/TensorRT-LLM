@@ -14,20 +14,26 @@
 # limitations under the License.
 
 import asyncio
+import os
 import time
 from queue import Empty, Queue
 from threading import Event
-from typing import AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional
 
 from .._utils import nvtx_range_debug
-from ..llmapi.utils import logger_debug
+from ..llmapi.utils import logger_debug, logger_debug_enabled
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
 from .utils import ErrorResponse, RequestError, RequestRejectedError
 
+if TYPE_CHECKING:
+    from .base_worker import BaseWorker as _WorkerBase
+else:
+    _WorkerBase = object
 
-class RpcWorkerMixin:
+
+class RpcWorkerMixin(_WorkerBase):
     """Mixin for workers that serve RPC requests.
 
     Provides:
@@ -90,6 +96,22 @@ class RpcWorkerMixin:
 
         num = self.postproc_config.num_postprocess_workers
         assert num > 0
+        if os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip():
+            from .shm_postproc_relay import is_shm_postproc_relay_enabled
+
+            try:
+                relay_enabled = is_shm_postproc_relay_enabled()
+            except ValueError as err:
+                logger.warning(
+                    f"Ignoring invalid TRTLLM_SHM_POSTPROC_RELAY on RPC/Ray worker ({err}); "
+                    "the SHM postproc relay is only supported on the MPI/IPC worker_main path."
+                )
+            else:
+                if relay_enabled:
+                    logger.warning(
+                        "TRTLLM_SHM_POSTPROC_RELAY is only supported on the MPI/IPC worker_main "
+                        "path and is ignored on RPC/Ray workers."
+                    )
         self._postproc_collector_stop.clear()
 
         self._postproc_input_queues = [
@@ -323,10 +345,11 @@ class RpcWorkerMixin:
         while not self.shutdown_event.is_set():
             responses = await self.fetch_responses_async()
             if responses:  # Only yield if there are actual responses
-                logger_debug(
-                    f"[worker] RpcWorker {self.rank} is yielding responses: {responses}",
-                    color="yellow",
-                )
+                if logger_debug_enabled():
+                    logger_debug(
+                        f"[worker] RpcWorker {self.rank} is yielding responses: {responses}",
+                        color="yellow",
+                    )
                 yield responses  # batching the responses to opt IPC performance
             else:
                 # Small delay to prevent busy waiting when no responses

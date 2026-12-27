@@ -65,6 +65,7 @@ def _fresh_dynamo_cache():
 class _GdnReplayCacheManager:
     mamba2_verify_mode = Mamba2VerifyMode.REPLAY
     gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
+    supports_dynamic_draft_len = False
     use_gdn_cached_replay_all_layer_commit = True
 
     @staticmethod
@@ -84,6 +85,19 @@ class _GdnReplayCacheManager:
         )
 
 
+def _gdn_replay_attn_metadata(
+    manager: object, batch_size: int, num_contexts: int, width: int = 6
+) -> SimpleNamespace:
+    """Build attention metadata with one query token per context request."""
+    return SimpleNamespace(
+        kv_cache_manager=manager,
+        seq_lens=torch.tensor([1] * num_contexts + [width] * (batch_size - num_contexts)),
+        num_contexts=num_contexts,
+        num_ctx_tokens=num_contexts,
+        num_tokens=num_contexts + (batch_size - num_contexts) * width,
+    )
+
+
 @pytest.mark.parametrize("metadata_cls", [ReplayMamba2Metadata, GDNMambaMetadata])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("num_decodes", [0, 2])
@@ -98,6 +112,7 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
     class Manager:
         mamba2_verify_mode = Mamba2VerifyMode.REPLAY if enabled else Mamba2VerifyMode.INTERMEDIATE
         gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY if enabled else GDNVerifyMode.INTERMEDIATE
+        supports_dynamic_draft_len = False
         use_gdn_cached_replay_all_layer_commit = False
         get_replay_state_update_metadata = Mock(return_value=replay if enabled else None)
 
@@ -116,7 +131,12 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
     # the ATen one; either way the replay mode comes from the explicit VerifyMode enum.
     for builder in ("_build_replay_work_items_torch", "_build_replay_work_items_triton"):
         monkeypatch.setattr(replay_metadata, builder, build)
-    metadata_cls._prepare_replay_work_items(metadata, manager, 1 + num_decodes, 1)
+    if metadata_cls is GDNMambaMetadata:
+        GDNMambaMetadata._prepare_replay_work_items(
+            metadata, _gdn_replay_attn_metadata(manager, 1 + num_decodes, 1, width=3)
+        )
+    else:
+        ReplayMamba2Metadata._prepare_replay_work_items(metadata, manager, 1 + num_decodes, 1)
     if enabled:
         manager.get_replay_state_update_metadata.assert_called_once_with()
     else:
@@ -141,7 +161,7 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
 def test_replay_metadata_optional_for_non_mamba_manager():
     metadata = object.__new__(GDNMambaMetadata)
     metadata.replay_num_decodes = 10
-    metadata._prepare_replay_work_items(SimpleNamespace(), 3, 1)
+    metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(SimpleNamespace(), 3, 1))
     assert metadata.replay_num_decodes == 0
     # The Mamba2 metadata keeps no decode count; it builds nothing without replay.
     ReplayMamba2Metadata._prepare_replay_work_items(
@@ -163,7 +183,12 @@ def test_mamba2_replay_builds_work_items_without_the_gdn_gates(monkeypatch):
         metadata = object.__new__(metadata_cls)
         metadata.state_indices = metadata.replay_state_indices = [0, 1, 2]
         metadata.replay_work_items = metadata.replay_n_writes = object()
-        metadata._prepare_replay_work_items(manager, 3, 1)
+        if metadata_cls is GDNMambaMetadata:
+            GDNMambaMetadata._prepare_replay_work_items(
+                metadata, _gdn_replay_attn_metadata(manager, 3, 1)
+            )
+        else:
+            ReplayMamba2Metadata._prepare_replay_work_items(metadata, manager, 3, 1)
         assert build.called is builds, metadata_cls
 
 
@@ -471,6 +496,7 @@ class TestMamba2Metadata:
         class ReplayCacheManager:
             mamba2_verify_mode = Mamba2VerifyMode.REPLAY
             gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
+            supports_dynamic_draft_len = False
             use_gdn_cached_replay_all_layer_commit = False
 
             def __init__(self):
@@ -492,12 +518,13 @@ class TestMamba2Metadata:
                 )
 
         metadata = metadata_cls(max_batch_size=5, chunk_size=8)
-        seq_lens = torch.tensor([2, 7, 7, 7, 7], dtype=torch.int)
+        seq_lens = torch.tensor([2, 6, 6, 6, 6], dtype=torch.int)
         attn_metadata = SimpleNamespace(
             seq_lens=seq_lens,
             seq_lens_cuda=seq_lens.cuda(),
             num_contexts=1,
             num_ctx_tokens=2,
+            num_tokens=int(seq_lens.sum()),
             kv_cache_manager=ReplayCacheManager(),
             request_ids=[10, 11, 12, 13, 14],
             kv_cache_params=SimpleNamespace(
@@ -630,7 +657,9 @@ class TestMamba2Metadata:
         metadata = GDNMambaMetadata(max_batch_size=num_contexts + num_decodes, chunk_size=8)
         metadata.state_indices[: num_contexts + num_decodes].copy_(state_indices)
 
-        metadata._prepare_replay_work_items(manager, num_contexts + num_decodes, num_contexts)
+        metadata._prepare_replay_work_items(
+            _gdn_replay_attn_metadata(manager, num_contexts + num_decodes, num_contexts)
+        )
         expected_items, expected_n_writes = _torch_reference_work_items(
             state_indices[num_contexts:], prev_num_accepted_tokens, cache_buf_idx
         )
@@ -674,7 +703,7 @@ class TestMamba2Metadata:
             replay_metadata, "_prepare_gdn_replay_work_items_kernel", _CountingKernel()
         )
 
-        metadata._prepare_replay_work_items(manager, num_decodes, 0)
+        metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(manager, num_decodes, 0))
 
         assert bool(launches) is expect_fused
 
@@ -723,7 +752,7 @@ class TestMamba2Metadata:
             replay_metadata, "_prepare_gdn_replay_work_items_kernel", _CountingKernel()
         )
 
-        metadata._prepare_replay_work_items(manager, num_decodes, 0)
+        metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(manager, num_decodes, 0))
 
         assert bool(launches) is expect_fused
         expected_items, expected_n_writes = _torch_reference_work_items(
@@ -767,7 +796,9 @@ class TestMamba2Metadata:
             if private_slots is not None:
                 metadata._replay_slots.indices[:batch_size].copy_(private_slots)
                 metadata.replay_state_indices = metadata._replay_slots.indices
-            metadata._prepare_replay_work_items(manager, batch_size, num_contexts)
+            metadata._prepare_replay_work_items(
+                _gdn_replay_attn_metadata(manager, batch_size, num_contexts)
+            )
             return metadata.replay_work_items[
                 :num_decodes
             ].clone(), metadata.replay_n_writes.clone()
@@ -818,11 +849,11 @@ class TestMamba2Metadata:
         metadata = GDNMambaMetadata(max_batch_size=num_decodes, chunk_size=8)
         metadata.state_indices.copy_(torch.arange(num_decodes, dtype=torch.int32, device="cuda"))
 
-        metadata._prepare_replay_work_items(manager, num_decodes, 0)
+        metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(manager, num_decodes, 0))
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            metadata._prepare_replay_work_items(manager, num_decodes, 0)
+            metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(manager, num_decodes, 0))
 
         updated_state_indices = torch.arange(
             num_slots - 1,
@@ -859,7 +890,7 @@ class TestMamba2Metadata:
         metadata.replay_work_items.fill_(-7)
         metadata.replay_n_writes.fill_(-7)
 
-        metadata._prepare_replay_work_items(manager, num_decodes, 0)
+        metadata._prepare_replay_work_items(_gdn_replay_attn_metadata(manager, num_decodes, 0))
 
         assert metadata.replay_num_decodes == num_decodes
         assert (metadata.replay_work_items == -7).all()

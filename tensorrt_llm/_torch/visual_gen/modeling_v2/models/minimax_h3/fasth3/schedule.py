@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 
 
 def set_dmd_timesteps(

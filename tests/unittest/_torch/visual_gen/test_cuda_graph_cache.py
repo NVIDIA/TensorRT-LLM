@@ -229,6 +229,55 @@ def test_capture_limit_preserves_live_cuda_outputs():
         assert len(runner.graphs) == 2
         torch.testing.assert_close(wrapped(value + 1, layout=0), (value + 1).sin())
         torch.testing.assert_close(second, value.sin() + 1)
+
+        # In-block and hoisted modality_tags compile without graph breaks and survive capture.
+        from torch import _dynamo
+
+        from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
+
+        def in_block(x: torch.Tensor) -> torch.Tensor:
+            tags = modality_tags(
+                (Modality.TEXT, 8), (Modality.VISUAL, x.shape[0] - 8), device=x.device
+            )
+            return x + tags.to(x.dtype)
+
+        def with_hoisted_tags(x: torch.Tensor, tags: torch.Tensor) -> torch.Tensor:
+            assert tags.shape == (x.shape[0],)
+            return x + tags.to(x.dtype)
+
+        x = torch.randn(32, device="cuda", dtype=torch.bfloat16)
+        _dynamo.reset()
+        try:
+            compiled_in_block = torch.compile(in_block, backend="eager", fullgraph=True)
+            compiled_hoisted = torch.compile(with_hoisted_tags, backend="eager", fullgraph=True)
+            stream = torch.cuda.Stream(device="cuda")
+            with torch.inference_mode():
+                with torch.cuda.stream(stream):
+                    expected_in_block = compiled_in_block(x)
+                    warmup_tags = modality_tags(
+                        (Modality.TEXT, 8), (Modality.VISUAL, 24), device="cuda"
+                    )
+                    expected_hoisted = compiled_hoisted(x, warmup_tags)
+                stream.synchronize()
+
+                graph_in_block = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph_in_block, stream=stream):
+                    captured_in_block = compiled_in_block(x)
+
+                graph_hoisted = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph_hoisted, stream=stream):
+                    capture_tags = modality_tags(
+                        (Modality.TEXT, 8), (Modality.VISUAL, 24), device="cuda"
+                    )
+                    captured_hoisted = compiled_hoisted(x, capture_tags)
+
+                graph_in_block.replay()
+                graph_hoisted.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(captured_in_block, expected_in_block)
+                assert torch.equal(captured_hoisted, expected_hoisted)
+        finally:
+            _dynamo.reset()
     finally:
         torch.cuda.synchronize()
         runner.clear()

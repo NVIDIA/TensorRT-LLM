@@ -698,11 +698,12 @@ def gdn_mtp_commit(
     ``candidate_x`` is the full server-capacity buffer; the runtime batch comes
     from ``replay_work_items`` and is intentionally absent from the compilation key.
     """
-    candidate_layers, candidate_capacity, replay_width, channels = candidate_x.shape
+    candidate_layers, candidate_capacity, max_step_width, channels = candidate_x.shape
+    # Only accepted candidates are committed; inactive tail rows are never read.
     layers = history_descriptors.shape[0]
     batch = replay_work_items.shape[0]
     window = history_window
-    capacity = window + replay_width
+    capacity = window + max_step_width
 
     if batch == 0:
         return
@@ -711,7 +712,7 @@ def gdn_mtp_commit(
         raise ValueError("candidate_x and GDN histories must have the same layer count")
     if window != 16:
         raise ValueError("GDN MTP commit requires a history window of 16")
-    if not 1 <= replay_width <= 8:
+    if not 1 <= max_step_width <= 8:
         raise ValueError("GDN MTP commit requires 1 <= tokens_per_step <= 8")
     if not 1 <= layers <= 128:
         raise ValueError("GDN MTP commit supports 1 <= layers <= 128")
@@ -806,7 +807,7 @@ def gdn_mtp_commit(
     ratio = value_heads // key_heads
     n_chunks = channels // VEC
     x_vec = candidate_x.view(torch.int64).view(
-        layers, candidate_capacity, replay_width, n_chunks, WVEC
+        layers, candidate_capacity, max_step_width, n_chunks, WVEC
     )
     dm = is_dummy.view(torch.uint8)
 
@@ -848,7 +849,7 @@ def gdn_mtp_commit(
         history_len.shape[0],
         history_len.stride(0),
         replay_work_items.shape[1],
-        replay_width,
+        max_step_width,
         layers,
         key_heads,
         value_heads,

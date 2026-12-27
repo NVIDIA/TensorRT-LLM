@@ -2218,6 +2218,13 @@ def rename_weights_with_regex(pattern_mapping: Dict[str, str], weights: Dict):
 
 
 def filter_weights(prefix, weights: Dict):
+    from tensorrt_llm._torch.models.checkpoints.base_weight_loader import \
+        ConsumableWeightsDict
+
+    # Called once per module, so the scan below is quadratic on a large
+    # checkpoint; a ConsumableWeightsDict answers from its key index instead.
+    if prefix and isinstance(weights, ConsumableWeightsDict):
+        return weights.filter_prefix(prefix)
     result = {}
     for k, v in weights.items():
         if k.startswith(prefix):
@@ -2468,7 +2475,8 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
                     if hasattr(weights, 'mark_consumed'):
                         if loaded_own_params is None:
                             weights.mark_consumed(name)
-                        elif loaded_own_params:
+                        elif loaded_own_params and hasattr(
+                                weights, 'mark_consumed_keys'):
                             weights.mark_consumed_keys(
                                 f'{name}.{n}' for n in loaded_own_params)
 

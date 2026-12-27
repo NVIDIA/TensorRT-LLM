@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
 FA4_TILE_MN = (64, 128)
@@ -650,7 +651,7 @@ def page_layout(metadata: "TrtllmAttentionMetadata", layer_idx: int) -> tuple[in
     V2 entries are base page indices that the device-side copy multiplies by the
     pool's index scale, and ``get_buffers`` folds K and V into one page.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     pool_index = int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[layer_idx]])
     return pool_index, manager.get_layer_page_index_scale(layer_idx), int(manager.kv_factor)
 

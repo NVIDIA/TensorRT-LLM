@@ -10,7 +10,10 @@ from unittest.mock import Mock
 import pytest
 
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
-from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorManager,
+    KvCacheConnectorShutdownIncomplete,
+)
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     CONTROL_REQUEST_ID,
     PREFIX_LOAD_COMPLETION_REQUEST_ID,
@@ -840,16 +843,21 @@ def test_shutdown_drains_the_connector_before_the_pools_it_reads_are_freed() -> 
     assert order == ["connector", "kv pools"]
 
 
-@pytest.mark.parametrize("drained", [True, False])
-def test_an_undrained_connector_keeps_the_pools_and_votes_unsafe(drained: bool) -> None:
-    """A connector that did not drain may still write the KV pools and graph memory.
-
-    The executor must keep its pools and register for retention, and its
-    collective cleanup vote must be unsafe so no rank prepares graphs or frees
-    model state while a transfer can still land.
-    """
+@pytest.mark.parametrize(
+    "shutdown_result",
+    [None, False, KvCacheConnectorShutdownIncomplete("store.close() failed")],
+    ids=["drained", "undrained", "close_failed"],
+)
+def test_an_undrained_connector_keeps_the_pools_and_votes_unsafe(
+    shutdown_result: bool | KvCacheConnectorShutdownIncomplete | None,
+) -> None:
+    """An incomplete shutdown must retain the executor and prevent collective cleanup."""
     executor = _executor()
-    executor.kv_connector_manager.shutdown.return_value = None if drained else False
+    drained = shutdown_result is None
+    if isinstance(shutdown_result, KvCacheConnectorShutdownIncomplete):
+        executor.kv_connector_manager.shutdown.side_effect = shutdown_result
+    else:
+        executor.kv_connector_manager.shutdown.return_value = shutdown_result
     pools = Mock()
     executor.executor_request_queue = Mock()
     executor.shutdown_event = Mock()
@@ -877,11 +885,11 @@ def test_an_undrained_connector_keeps_the_pools_and_votes_unsafe(drained: bool) 
 
         if drained:
             executor.terminal_cleanup(local_safe=True)
+            assert id(executor) not in _failed_kv_connector_executors
         else:
             with pytest.raises(RuntimeError, match="not safe on every rank"):
                 executor.terminal_cleanup(local_safe=True)
-
-        assert (id(executor) in _failed_kv_connector_executors) is not drained
+            assert _failed_kv_connector_executors[id(executor)] is executor
     finally:
         _failed_kv_connector_executors.clear()
         _failed_kv_connector_executors.update(saved_registry)
