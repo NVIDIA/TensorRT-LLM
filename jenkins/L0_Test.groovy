@@ -1058,25 +1058,34 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
     }
 }
 
-// A running builder can outlive Prepare Container. Never revoke a possible reader's credential.
+// Both launch paths can stop waiting while their CPU builder is still queued.
+// Slurm checks PENDING again at cancellation. A builder that started can still serve another stage.
 def cleanUpEnrootConfig(String dir, String stageId, String gpuJobId) {
     if (!dir.startsWith("/") || !(dir ==~ /[A-Za-z0-9._\/+-]+/) || !(stageId ==~ /[A-Za-z0-9._+-]+/)) {
         throw new IllegalArgumentException("Invalid Slurm configuration path")
     }
     def gpu = isValidSlurmJobId(gpuJobId) ? gpuJobId : "none"
-    def wrapper = "/home/svc_tensorrt/bloom/scripts/${stageId}/${stageId}-fat_build_sbatch.sh"
-    // The remote login shell can be tcsh. Pass a single line to bash.
+    def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${stageId}"
+    def wrapper = "${jobWorkspace}/${stageId}-fat_build_sbatch.sh"
+    // Recheck only after a cancellation request. The login shell can be tcsh, so pass one line to bash.
     return """\
-        if [ -d '${dir}' ]; then
-            jobs=\$(squeue -h -u "\$(id -un)" -o '%i %j %o') || exit 1;
-            while read -r id name command; do
-                if [[ "\$id" == '${gpu}' || "\$name" == '${stageId}' || "\$name" == '${stageId}-slurm_'* ||
-                      "\$command" == '${wrapper}' || ( "\$name" == fat_build_* && "\$command" != /* ) ]]; then
-                    echo ENROOT_CLEANUP_DEFERRED; exit 0;
-                fi;
-            done <<< "\$jobs";
-            rm -rf '${dir}';
-        fi
+        listSlurmJobs() { squeue -h -u "\$(id -un)" -o '%i %T %j %o'; };
+        jobs=\$(listSlurmJobs) || exit 1;
+        recheck=false;
+        while read -r id state name command; do
+            if [[ "\$state" == PENDING && "\$name" == fat_build_* && "\$command" == '${wrapper}' ]]; then
+                scancel --ctld --state=PENDING "\$id" || true;
+                recheck=true;
+            fi;
+        done <<< "\$jobs";
+        if [ "\$recheck" = true ]; then jobs=\$(listSlurmJobs) || exit 1; fi;
+        while read -r id state name command; do
+            if [[ "\$id" == '${gpu}' || "\$name" == '${stageId}' || "\$name" == '${stageId}-slurm_'* ||
+                  "\$command" == '${wrapper}' || ( "\$name" == fat_build_* && "\$command" != /* ) ]]; then
+                echo ENROOT_CLEANUP_DEFERRED; exit 0;
+            fi;
+        done <<< "\$jobs";
+        rm -f '${jobWorkspace}/fat-artifactory-netrc' && rm -rf '${dir}'
     """.stripIndent().replace('\n', ' ')
 }
 
@@ -1126,34 +1135,13 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
         emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
-        // A fat sqsh builder that this stage submitted must not start after the stage ends: it
-        // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
-        // so its Command identifies it. A running builder is left to finish, since other stages
-        // may be waiting for it. With --ctld the controller applies --state=PENDING when it handles
-        // the request, so it skips a builder that has started since squeue listed it.
-        def cancelQueuedFatBuilder = """\
-            for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
-                command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
-                if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
-                    echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
-                    scancel --ctld --state=PENDING "\$id" || true
-                fi
-            done
-        """.stripIndent()
-        Utils.exec(
-            pipeline,
-            script: Utils.sshUserCmd(remote, "\"echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()} | base64 -d | bash\""),
-            returnStatus: true,
-            numRetries: 3,
-        )
-
-        // The scheduled pruner owns shared images and retained workspaces.
-        // Remove this job's spool and credential-bearing files immediately.
+        // Remove GPU-only files even if the builder still needs its credentials.
         def cleanupCommands = "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key " +
             "${jobWorkspace}/mx-enroot-config " +
-            "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc " +
-            "${jobWorkspace}/fat-artifactory-netrc || true; " +
-            cleanUpEnrootConfig("${jobWorkspace}/enroot-config", jobUID, slurmJobID)
+            "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc || true"
+        if (cluster.containerRuntime.toString() == "ENROOT") {
+            cleanupCommands += " ; " + cleanUpEnrootConfig("${jobWorkspace}/enroot-config", jobUID, slurmJobID)
+        }
         if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands)) {
             echo "Deferred Enroot credential cleanup to the Slurm sweep."
             return false
@@ -1194,16 +1182,12 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
         emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
         def entrypoint = SlurmConfig.containerRuntimeToEntrypoint[cluster.containerRuntime]
-        def cleanupCommands = [
-            "rm -rf /home/svc_tensorrt/bloom/scripts/agent-${nodeName}.jar /home/svc_tensorrt/bloom/scripts/${nodeName}-${entrypoint} || true",
-            // The fat sqsh builder's netrc, in case neither the builder nor Prepare Container
-            // removed it.
-            "rm -f /home/svc_tensorrt/bloom/scripts/${nodeName}/fat-artifactory-netrc || true",
-        ]
+        def cleanupCommands = "rm -rf /home/svc_tensorrt/bloom/scripts/agent-${nodeName}.jar " +
+            "/home/svc_tensorrt/bloom/scripts/${nodeName}-${entrypoint} || true"
         if (cluster.containerRuntime.toString() == "ENROOT") {
-            cleanupCommands << cleanUpEnrootConfig("${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}", nodeName, slurmJobID)
+            cleanupCommands += " ; " + cleanUpEnrootConfig("${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}", nodeName, slurmJobID)
         }
-        if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands.join(" ; "))) {
+        if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands)) {
             echo "Deferred Enroot credential cleanup to the Slurm sweep."
             return false
         }

@@ -920,8 +920,9 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         '"${testListPathNode}.cbts"',
         '"${enrootConfigDirNode}/.credentials"',
     }
-    # An atomic entry goes up as <name>.tmp and is renamed over <name> only after tar has unpacked
-    # every file, so a reader sees the whole old or the whole new list.
+    # The main registry file has an early upload and a no-builder upload.
+    assert all("atomic: true" in entry for remote in atomic for entry in entries[remote])
+    # The final name becomes visible only after tar has unpacked the complete file.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
     assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
     assert (
@@ -1011,7 +1012,10 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
     # Files are staged under umask 077 with their final modes, and unpacked with those modes.
     helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
     assert '"umask 077"' in helper
-    assert "install -D -m ${mode}" in helper
+    # Create the private parent under umask 077 before install -D can create it as 0755.
+    private = helper.index('if (mode == "600" && relative.contains("/"))')
+    install = helper.index("install -D -m ${mode}")
+    assert "mkdir -p" in helper[private:install]
     assert "tar -xpmf - -C" in helper
     assert 'if (mode == "600" || label.contains("\'")) {' in helper
 
@@ -1050,120 +1054,123 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     )
 
 
-# Stands in for squeue, scontrol and scancel, as the cleanup's cancel script calls them. A job can
-# start between squeue and scancel: its "state_at_cancel" is the state scancel sees.
-_QUEUE_STUB = r"""
-import json
-import os
-import sys
-
-command, args = sys.argv[1], sys.argv[2:]
-jobs = json.loads(os.environ["QUEUE_STUB_JOBS"])
-if command == "squeue":
-    state = args[args.index("-t") + 1]
-    assert args[args.index("-o") + 1] == "%i %j"
-    for job in jobs:
-        if job["state"] == state:
-            print(job["id"], job["name"])
-elif command == "scontrol":
-    job = next(job for job in jobs if job["id"] == args[2])
-    print(f"JobId={job['id']} JobName={job['name']}")
-    print(f"   JobState={job['state']}")
-    print(f"   Command={job['command']}")
-elif command == "scancel":
-    job = next(job for job in jobs if job["id"] == args[-1])
-    states = [arg.split("=", 1)[1] for arg in args if arg.startswith("--state=")]
-    # Without --ctld, scancel filters on the state it listed and then signals the job by id; with
-    # --ctld the controller applies the filter as it handles the request.
-    state = job.get("state_at_cancel", job["state"]) if "--ctld" in args else job["state"]
-    if not states or state in states:
-        with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
-            log.write(args[-1] + "\n")
-"""
-
-
-def _cancel_queued_fat_builder_script(job_workspace: str, job_uid: str) -> str:
-    r"""Build the script with which cleanUpSlurmResources cancels the stage's queued builder.
-
-    The Groovy string is put together as Groovy does: ``${name}`` takes the value of the local
-    variable, an escaped character stands for itself, and stripIndent removes the indentation.
-    """
+def _enroot_cleanup_script(workspace: Path, config: Path) -> str:
+    """Render the single-line cleanup command with all deletion targets under tmp_path."""
     source = L0_TEST.read_text(encoding="utf-8")
     match = re.search(
-        r'def cancelQueuedFatBuilder = """\\\n(?P<text>.*?)"""\.stripIndent\(\)', source, re.DOTALL
+        r'def cleanUpEnrootConfig\(.*?return """\\\n(.*?)"""\.stripIndent\(\)', source, re.DOTALL
     )
     assert match
-    values = {"jobWorkspace": job_workspace, "jobUID": job_uid}
-    text = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda name: values[name[1]], match["text"])
-    return textwrap.dedent(re.sub(r"\\(.)", r"\1", text))
+    stage = workspace.name
+    values = {
+        "dir": config,
+        "stageId": stage,
+        "gpu": "987",
+        "wrapper": workspace / f"{stage}-fat_build_sbatch.sh",
+        "jobWorkspace": workspace,
+    }
+    text = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda m: str(values[m[1]]), match[1])
+    script = textwrap.dedent(re.sub(r"\\(.)", r"\1", text)).replace("\n", " ")
+    assert "/home/svc_tensorrt/bloom/scripts/" not in script
+    return script
 
 
-def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(tmp_path: Path) -> None:
-    job_uid = "cluster-multi_node_test-0a1b2c"
-    job_workspace = f"/home/svc_tensorrt/bloom/scripts/{job_uid}"
-    own_wrapper = f"{job_workspace}/{job_uid}-fat_build_sbatch.sh"
-    other_wrapper = "/home/svc_tensorrt/bloom/scripts/other-3d4e5f/other-3d4e5f-fat_build_sbatch.sh"
-    jobs = [
-        {"id": "101", "name": "fat_build_fat-a", "state": "PENDING", "command": own_wrapper},
-        {"id": "102", "name": "fat_build_fat-a", "state": "PENDING", "command": other_wrapper},
-        {"id": "103", "name": "fat_build_fat-b", "state": "RUNNING", "command": own_wrapper},
-        {"id": "104", "name": "slurm_launch", "state": "PENDING", "command": own_wrapper},
-        {"id": "105", "name": "fat_build_fat-c", "state": "PENDING", "command": own_wrapper + ".x"},
-        # Queued when squeue lists it, running by the time scancel reaches the controller.
-        {
-            "id": "106",
-            "name": "fat_build_fat-d",
-            "state": "PENDING",
-            "state_at_cancel": "RUNNING",
-            "command": own_wrapper,
-        },
-    ]
-    bin_dir = tmp_path / "stub_bin"
-    bin_dir.mkdir()
-    stub = tmp_path / "queue_stub.py"
-    stub.write_text(_QUEUE_STUB, encoding="utf-8")
-    for command in ("squeue", "scontrol", "scancel"):
-        _write_executable(
-            bin_dir / command,
-            f"#!/bin/bash\nexec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(stub))} "
-            f'{command} "$@"\n',
-        )
-    cancelled = tmp_path / "scancel.log"
-    env = {name: value for name, value in os.environ.items() if name != "BASH_ENV"}
-    env.update(
-        {
-            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
-            "QUEUE_STUB_JOBS": json.dumps(jobs),
-            "QUEUE_STUB_LOG": str(cancelled),
-        }
+@pytest.mark.parametrize(
+    "stage,after_cancel",
+    [("cluster-test-abc", ""), ("cluster-multi_node_test-def", "RUNNING")],
+)
+def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(
+    tmp_path: Path, stage: str, after_cancel: str
+) -> None:
+    workspace = tmp_path / stage
+    workspace.mkdir()
+    netrc = workspace / "fat-artifactory-netrc"
+    netrc.touch()
+    config = workspace / "enroot-config" if after_cancel else tmp_path / f"enroot-config-{stage}"
+    config.mkdir()
+    creds = config / ".credentials"
+    creds.touch()
+    wrapper = workspace / f"{stage}-fat_build_sbatch.sh"
+    # The controller can start our job between the listing and the conditional cancellation.
+    listing = (
+        f"101 PENDING fat_build_a {wrapper}\n"
+        "102 PENDING fat_build_a /peer/other.sh\n"
+        f"103 RUNNING fat_build_b {wrapper}\n"
+        f"104 PENDING slurm_launch {wrapper}\n"
+        f"105 PENDING fat_build_c {wrapper}.x\n"
     )
-
+    (tmp_path / "queue").write_text(listing)
+    (tmp_path / "next").write_text(
+        f"101 {after_cancel} fat_build_a {wrapper}\n" if after_cancel else ""
+    )
+    stub = r"""
+        squeue() { [[ "${!#}" == "%i %T %j %o" ]] && cat queue; }
+        scancel() {
+            test -f "$NETRC" || exit 1
+            echo "$@" >> cancelled
+            cp next queue
+        }
+    """
     result = subprocess.run(
-        ["bash", "-c", _cancel_queued_fat_builder_script(job_workspace, job_uid)],
-        env=env,
+        ["bash", "-c", stub + _enroot_cleanup_script(workspace, config)],
+        cwd=tmp_path,
+        env={"PATH": os.defpath, "NETRC": str(netrc)},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=30,
+        check=True,
     )
+    assert (tmp_path / "cancelled").read_text().splitlines() == ["--ctld --state=PENDING 101"]
+    assert ("ENROOT_CLEANUP_DEFERRED" in result.stdout) == bool(after_cancel)
+    assert creds.exists() == netrc.exists() == bool(after_cancel)
 
-    assert result.returncode == 0, result.stderr
-    # Only the builder that this stage submitted and that has not started, even when it starts
-    # after squeue lists it; a running builder may be the one that other stages wait for.
-    assert cancelled.read_text(encoding="utf-8").split() == ["101"]
-    assert f"Cancelling fat sqsh builder 101 of {job_uid} unless it has started" in result.stdout
 
-    # The wrapper is the one the stage submits, and the cancel comes before the netrc goes.
+@pytest.mark.parametrize(
+    "row",
+    [
+        "987 RUNNING gpu /launch",
+        "201 SUSPENDED fat_build_a {wrapper}",
+        "202 PENDING fat_build_b (null)",
+        None,
+    ],
+)
+def test_enroot_cleanup_preserves_possible_readers(tmp_path: Path, row: str | None) -> None:
+    config = tmp_path / "enroot-config"
+    config.mkdir()
+    creds = config / ".credentials"
+    creds.touch()
+    wrapper = tmp_path / f"{tmp_path.name}-fat_build_sbatch.sh"
+    listing = "exit 1" if row is None else "echo " + shlex.quote(row.format(wrapper=wrapper))
+    stub = "squeue() { " + listing + "; }; scancel() { exit 9; }; "
+    result = subprocess.run(
+        ["bash", "-c", stub + _enroot_cleanup_script(tmp_path, config)],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert creds.exists()
+    if row is None:
+        assert result.returncode == 1
+    else:
+        assert result.returncode == 0 and "ENROOT_CLEANUP_DEFERRED" in result.stdout
+
+
+def test_both_slurm_finalizers_keep_deferred_cleanup_registered() -> None:
     lines = _l0_test_code_lines()
-    sbatch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
-    cleanup = _groovy_function_body(lines, "cleanUpSlurmResources")
-    workspace = 'def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"'
-    assert workspace in sbatch and workspace in cleanup
-    assert (
-        'def scriptFatBuildSbatchPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch.sh"'
-        in sbatch
-    )
-    cancel = cleanup.index("echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()}")
-    assert cancel < cleanup.index("${jobWorkspace}/fat-artifactory-netrc")
+    for flow, cleanup, stage in (
+        ("runLLMTestlistWithAgent", "cleanUpNodeResources", "nodeName"),
+        ("runLLMTestlistWithSbatch", "cleanUpSlurmResources", "jobUID"),
+    ):
+        caller = _groovy_function_body(lines, flow)
+        assert f"cleaned = {cleanup}(" in caller
+        assert re.search(
+            rf"if \(cleaned\) \{{\s*deregisterSlurmResource\(stageName, {stage}\)", caller
+        )
+        body = _groovy_function_body(lines, cleanup)
+        assert "cleanUpEnrootConfig(" in body and "fat-artifactory-netrc" not in body
+    assert "ENROOT_CLEANUP_DEFERRED" in _groovy_function_body(lines, "cleanUpSlurmWorkspace")
+    assert "return cleaned" in _groovy_function_body(lines, "reconcileSlurmResource")
 
 
 def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_settings() -> None:
