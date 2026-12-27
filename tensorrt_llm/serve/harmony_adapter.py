@@ -609,7 +609,11 @@ class HarmonyAdapter:
 
         content = self.collect_content(assistant_msg)
         tool_calls = assistant_msg.get("tool_calls", [])
-        reasoning_content = assistant_msg.get("reasoning_content", "")
+        # The caller renders a non-empty `reasoning` field as the analysis
+        # message. Responses put the same text in `reasoning` and
+        # `reasoning_content`, so do not render `reasoning_content` again.
+        reasoning_content = ("" if assistant_msg.get("reasoning") else
+                             assistant_msg.get("reasoning_content") or "")
 
         messages: list[Message] = []
 

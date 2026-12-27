@@ -643,6 +643,74 @@ class TestReasoningContentField:
         assert "reasoning_content" not in result
 
 
+class TestEchoedAssistantReasoning:
+    """Render an assistant message that a client sends back unchanged."""
+
+    _TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+
+    @pytest.fixture
+    def adapter(self):
+        try:
+            return HarmonyAdapter(harmony_input=False, harmony_output=False)
+        except Exception as e:
+            pytest.skip(f"Cannot create HarmonyAdapter: {e}")
+
+    def _render(self, adapter, assistant_msg):
+        messages = [
+            {"role": "user", "content": "Weather in Paris?"},
+            assistant_msg,
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+        return adapter.openai_to_harmony_prompt(messages, self._TOOLS)
+
+    def test_reasoning_and_reasoning_content_render_one_analysis_message(self, adapter):
+        """A response message has the same text in both reasoning fields."""
+        assistant_msg = {
+            "role": "assistant",
+            "content": None,
+            "reasoning": "I need the weather tool.",
+            "reasoning_content": "I need the weather tool.",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        }
+        prompt = self._render(adapter, assistant_msg)
+
+        assert prompt.count("I need the weather tool.") == 1
+
+    def test_null_reasoning_fields_are_accepted(self, adapter):
+        """A tool-call turn without reasoning has null reasoning fields."""
+        assistant_msg = {
+            "role": "assistant",
+            "content": None,
+            "reasoning": None,
+            "reasoning_content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        }
+        prompt = self._render(adapter, assistant_msg)
+
+        assert "<|channel|>analysis" not in prompt
+        assert "to=functions.get_weather" in prompt
+
+
 class TestStreamMetadata:
     """Verify Harmony chat streams reuse one response ID and timestamp."""
 
