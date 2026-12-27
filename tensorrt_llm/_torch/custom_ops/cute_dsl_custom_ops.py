@@ -5541,7 +5541,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         # A tactic compiles one kernel for every shape (``kernel_cache`` keys
         # on the tactic alone), so the ranks that share JIT builds split the
         # compiles, and each rank of a tuning group times a share of the
-        # (tactic, shape) pairs.
+        # (tactic, shape) pairs. In the memory-profiling warmup the rank's
+        # build-pool workers compile the rank's share at once.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 0, get_last_power_of_2_num_tokens_buckets,
@@ -5550,6 +5551,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             use_cold_l2_cache=True,
             build_strategy=BuildStrategy.SHARED,
             distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+            use_build_pool_in_warmup=True,
         )
 
         def __init__(self,
@@ -5565,6 +5567,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def build_key(self, profile: OptimizationProfile, tactic):
+            # A tactic's kernel takes M, N and K at run time (its kernel_cache
+            # key holds no shape), so one build serves every profile.
+            return str(tactic)
 
         def get_valid_tactics(
             self,
