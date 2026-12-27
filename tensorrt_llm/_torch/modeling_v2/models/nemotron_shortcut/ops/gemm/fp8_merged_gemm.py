@@ -103,9 +103,8 @@ def _fp8_merged_ref(
 class Fp8MergedGemm(OpWrapper):
     """Run concatenated FP8 projections with per-segment weight scales and split at ``split_out``.
 
-    The low-M CuTe DSL path (``rows <= MAX_ROWS``) multiplies ``input_scale * weight_scale`` in
-    FP32 and assumes their product stays finite in FP32; the cuBLAS rescale-split path widens the
-    epilogue scaling to FP64 with single-step rounding to BF16.
+    Both the low-M CuTe DSL path (``rows <= MAX_ROWS``) and the cuBLAS rescale-split path widen
+    epilogue scaling to FP64 with single-step IEEE-754 RNE rounding to BF16.
 
     Returns ``None`` when the caller should fall back to separate projections:
     - ``rows > CUBLAS_RESCALE_MAX_ROWS``

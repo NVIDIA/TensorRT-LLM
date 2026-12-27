@@ -276,6 +276,56 @@ def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
         assert (got_part.view(torch.int16) == 0x7F7F).all()
         assert (ref_part.view(torch.int16) == 0x7F7F).all()
 
+    # Case 6: 8-row unquantized low-M CuTe DSL path across forced split-K and unsplit-K tactics.
+    # Partials (1 + 3/256) and (-3/256) sum to unit dot across K slices; single-step FP64->BF16
+    # scaling must return exact 0x7f7f on segments 0/2 and 0x7eff on the distinct middle segment.
+    from tensorrt_llm._torch.modules import low_m_mma_gemm as warp_mma
+
+    s_mid = struct.unpack("<f", struct.pack("<I", 0x7EFF7FFE))[0]
+    w_scales_m8 = torch.tensor([s_hi, s_mid, s_hi], device="cuda", dtype=torch.float32)
+    ws0_m8, scol_m8 = make_merged_fp8_scales(w_scales_m8, seg)
+    valid_tactics = [
+        warp_mma._tactic3(t)
+        for t in warp_mma.candidate_tactics(8, n_tot, k, True)
+        if fp8_merged_kernel.fits(warp_mma._tactic3(t), seg)
+    ]
+    unsplit_tactic = next(t for t in valid_tactics if t[2] == 1)
+    split_tactic = next(t for t in valid_tactics if t[2] > 1)
+    for tactic in (unsplit_tactic, split_tactic):
+        ksplit = tactic[2]
+        slice_k = k // ksplit
+        w_m8 = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+        w_m8[:, 0] = 1.0
+        w_m8[:, 1] = 0.046875  # 3/64 -> partial 1 + 3/256 in slice 0
+        w_m8[:, slice_k if ksplit > 1 else 2] = -0.046875  # -3/256 in slice 1 (or same CTA)
+        w_m8_fp8 = w_m8.to(torch.float8_e4m3fn).contiguous()
+        x_m8 = torch.zeros((8, k), device="cuda", dtype=torch.bfloat16)
+        x_m8[:, 0] = 1.0
+        x_m8[:, 1] = 0.25
+        x_m8[:, slice_k if ksplit > 1 else 2] = 0.25
+
+        res_m8 = fp8_merged_kernel.merged_fp8(
+            x_m8, w_m8_fp8, w_scales_m8, s_in_edge, split_out, seg, tactic
+        )
+        assert res_m8 is not None
+        ref_m8 = fp8_merged_gemm.reference(
+            x_m8, w_m8_fp8, w_scales_m8, s_in_edge, ws0_m8, scol_m8, split_out, seg, x_fp8=None
+        )
+        assert (res_m8[0][:, : seg[0]].view(torch.int16) == 0x7F7F).all()
+        assert (res_m8[0][:, seg[0] :].view(torch.int16) == 0x7EFF).all()
+        assert (res_m8[1].view(torch.int16) == 0x7F7F).all()
+        assert (res_m8[0].view(torch.int16) == ref_m8[0].view(torch.int16)).all()
+        assert (res_m8[1].view(torch.int16) == ref_m8[1].view(torch.int16)).all()
+
+    # Also exercise default dispatch through fp8_merged_gemm(..., x_fp8=None) on rows=8.
+    res_m8_default = fp8_merged_gemm(
+        x_m8, w_m8_fp8, w_scales_m8, s_in_edge, ws0_m8, scol_m8, split_out, seg, x_fp8=None
+    )
+    assert res_m8_default is not None
+    assert (res_m8_default[0][:, : seg[0]].view(torch.int16) == 0x7F7F).all()
+    assert (res_m8_default[0][:, seg[0] :].view(torch.int16) == 0x7EFF).all()
+    assert (res_m8_default[1].view(torch.int16) == 0x7F7F).all()
+
 
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]

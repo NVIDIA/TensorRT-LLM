@@ -863,8 +863,8 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
         def __init__(self, world_size: int) -> None:
             self._barrier = threading.Barrier(world_size, timeout=5.0)
             self._lock = threading.Lock()
-            self._vals: list[float] = []
-            self._result: float = 0
+            self._vals: list[object] = []
+            self._result: object = 0
             self.calls: int = 0
 
         def allreduce(self, val, op=kv_mod.ReduceOp.MIN):
@@ -872,11 +872,24 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
                 self._vals.append(val)
             idx = self._barrier.wait()
             if idx == 0:
+                types = {type(v) for v in self._vals}
+                assert len(types) == 1, f"Mixed dtypes in allreduce: {types}"
                 self._result = min(self._vals) if op == kv_mod.ReduceOp.MIN else max(self._vals)
                 self._vals.clear()
                 self.calls += 1
             self._barrier.wait()
             return self._result
+
+        def allgather(self, val):
+            with self._lock:
+                self._vals.append(val)
+            idx = self._barrier.wait()
+            if idx == 0:
+                self._result = list(self._vals)
+                self._vals.clear()
+                self.calls += 1
+            self._barrier.wait()
+            return list(self._result)
 
     def _make_stub_mgr(rank: int) -> KVCacheManagerV2:
         mgr = object.__new__(KVCacheManagerV2)
@@ -1278,6 +1291,427 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
         with pytest.raises(RuntimeError, match="failed on another rank"):
             c1.result()
     assert lay_out_calls == []
+
+
+@pytest.mark.cpu_only
+def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-rank offer negotiation, zero-reservation enforcement, and joint draft budget."""
+    import concurrent.futures
+    import sys
+    import threading
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor import _util as util_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        DataRole,
+        GpuCacheTierConfig,
+        LayerId,
+        ReusePolicy,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        KVCacheManagerConfig as KVCacheManagerConfigPy,
+    )
+
+    gib2 = 2 << 30
+    base_cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=gib2)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=None,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=False,
+    )
+
+    class _StrictDist:
+        def __init__(self, world_size: int) -> None:
+            self._barrier = threading.Barrier(world_size, timeout=5.0)
+            self._lock = threading.Lock()
+            self._vals: list[object] = []
+            self._result: object = None
+
+        def allreduce(self, val, op=kv_mod.ReduceOp.MIN):
+            with self._lock:
+                self._vals.append(val)
+            idx = self._barrier.wait()
+            if idx == 0:
+                types = {type(v) for v in self._vals}
+                assert len(types) == 1, f"Mixed dtypes in allreduce: {types}"
+                self._result = min(self._vals) if op == kv_mod.ReduceOp.MIN else max(self._vals)
+                self._vals.clear()
+            self._barrier.wait()
+            return self._result
+
+        def allgather(self, val):
+            with self._lock:
+                self._vals.append(val)
+            idx = self._barrier.wait()
+            if idx == 0:
+                self._result = list(self._vals)
+                self._vals.clear()
+            self._barrier.wait()
+            return list(self._result)
+
+    monkeypatch.setattr(
+        kv_mod, "_gpu_alloc_granularity", lambda q: (4 << 20) if q >= gib2 else (2 << 20)
+    )
+
+    # 1. Mixed int 0 and float('inf') offers across TP2 ranks must not hit mixed-dtype allreduce
+    #    and must abort cleanly on both ranks.
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (2072 << 20) if gran >= (4 << 20) else (2068 << 20)
+        ),
+    )
+    dist_mixed = _StrictDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_mixed))
+
+    def _run_mixed_zero_inf(rank: int) -> None:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+        mgr._model_reserved_bytes = 22 << 20
+        mgr._independent_draft_layers = lambda: set()
+        mgr._minimum_live_gpu_quota = lambda: 1800 << 20
+        mgr._max_tokens_for_gpu_quota = lambda _q, _u: 0.0 if rank == 0 else float("inf")
+        mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * 4096
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=2068 << 20)])
+        mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            2068 << 20,
+            gpu_byte_limit=2068 << 20,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+            enforce_byte_cap=True,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        m0 = pool.submit(_run_mixed_zero_inf, 0)
+        m1 = pool.submit(_run_mixed_zero_inf, 1)
+        with pytest.raises(ValueError, match="cannot agree on a smaller token budget"):
+            m0.result()
+        with pytest.raises(ValueError, match="cannot agree on a smaller token budget"):
+            m1.result()
+
+    # 2. Unanimous inf (all-KDA) and zero-offer matching TP2 plans both step down to the same
+    #    raw selector and require strict unpublished-candidate slot agreement across ranks.
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (2072 << 20) if gran >= (4 << 20) else (2050 << 20)
+        ),
+    )
+    for offers_by_rank in ((float("inf"), float("inf")), (0.0, 0.0), (0.0, 500.0)):
+        dist_raw = _StrictDist(2)
+        monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_raw))
+
+        def _run_raw(rank: int, offers=offers_by_rank) -> tuple[int, int]:
+            mgr = object.__new__(KVCacheManagerV2)
+            mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+            mgr._model_reserved_bytes = 22 << 20
+            mgr._independent_draft_layers = lambda: set()
+            mgr._minimum_live_gpu_quota = lambda: 1800 << 20
+            mgr._max_tokens_for_gpu_quota = lambda _q, _u: offers[rank]
+            mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * 4096
+            limit = (2050 << 20) if rank == 0 else (2072 << 20)
+            q_in = (2048 << 20) if rank == 0 else (2072 << 20)
+            cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=q_in)])
+            cfg_o, _ = mgr._enforce_model_reserved_gpu_budget(
+                cfg,
+                q_in,
+                gpu_byte_limit=limit,
+                max_util_for_resume=1.0,
+                enable_locality_domains=False,
+                mapping=mgr.mapping,
+                enforce_byte_cap=True,
+            )
+            return cfg_o.cache_tiers[0].quota, mgr._pending_candidate_verify_mode
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            r0 = pool.submit(_run_raw, 0)
+            r1 = pool.submit(_run_raw, 1)
+            assert r0.result() == (gib2 - 1, 2)
+            assert r1.result() == (gib2 - 1, 2)
+
+    # Verify unpublished candidate check passes on matching slots and rejects mismatched slots.
+    class _StubCandidate:
+        def __init__(self, quota_bytes: int, slots: int) -> None:
+            self._quota = quota_bytes
+            self._slots = slots
+            self.shutdown_called = False
+
+        def get_quota(self, _lvl) -> int:
+            return self._quota
+
+        def get_life_cycle_pool_group_indices(self, _lvl):
+            return [0]
+
+        def get_storage_statistics(self, _lvl):
+            return [SimpleNamespace(total=self._slots + 1, available=self._slots)]
+
+        def shutdown(self) -> None:
+            self.shutdown_called = True
+
+    for peer_slots, should_pass in ((135, True), (136, False)):
+        dist_cand = _StrictDist(2)
+        monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_cand))
+
+        def _check_cand(rank: int, p_slots=peer_slots):
+            mgr = object.__new__(KVCacheManagerV2)
+            mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+            mgr._get_external_cache_bytes = lambda _c: 0
+            cand = _StubCandidate(2050 << 20, 135 if rank == 0 else p_slots)
+            return mgr._verify_unpublished_candidate_across_ranks(
+                cand,
+                base_cfg,
+                pool_byte_limit=(2050 << 20) if rank == 0 else (2072 << 20),
+                strict_slot_match=True,
+                mapping=mgr.mapping,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(_check_cand, 0)
+            f1 = pool.submit(_check_cand, 1)
+            e0, e1 = f0.result(), f1.result()
+        if should_pass:
+            assert e0 is None and e1 is None
+        else:
+            assert isinstance(e0, ValueError) and isinstance(e1, ValueError)
+            assert "mismatched per-lifecycle slot counts" in str(e0)
+
+    # 3. Zero-reservation peer with finite byte cap (13.5 MiB) and 14 MiB native warmup minimum
+    #    must fail on every rank when enforce_byte_cap=True; unset cap (sys.maxsize) stays allowed.
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 2 << 20)
+    monkeypatch.setattr(
+        kv_mod, "_min_native_gpu_bytes", lambda _cfg, _g, num_locality_domains=1: 14 << 20
+    )
+    dist_zero_res = _StrictDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_zero_res))
+
+    def _run_zero_res_peer(rank: int) -> None:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping(world_size=2, pp_size=2, rank=rank)
+        mgr._model_reserved_bytes = (22 << 20) if rank == 0 else 0
+        mgr._independent_draft_layers = lambda: set()
+        mgr._minimum_live_gpu_quota = lambda: 8 << 20
+        mgr._max_tokens_for_gpu_quota = lambda q, _u: float(q // 4096)
+        mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * 4096
+        limit = (20 << 20) if rank == 0 else ((13 << 20) + (512 << 10))
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=12 << 20)])
+        mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            12 << 20,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+            enforce_byte_cap=True,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        z0 = pool.submit(_run_zero_res_peer, 0)
+        z1 = pool.submit(_run_zero_res_peer, 1)
+        with pytest.raises(RuntimeError, match="failed on another rank"):
+            z0.result()
+        with pytest.raises(ValueError, match="below the native pool minimum"):
+            z1.result()
+
+    # Unset cap (sys.maxsize) on zero-reservation peer does not falsely reject.
+    mgr_uncapped = object.__new__(KVCacheManagerV2)
+    mgr_uncapped.mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mgr_uncapped._model_reserved_bytes = 0
+    mgr_uncapped._independent_draft_layers = lambda: set()
+    mgr_uncapped._minimum_live_gpu_quota = lambda: 8 << 20
+    cfg_uncapped = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=12 << 20)])
+    cfg_u_out, q_u_out = mgr_uncapped._enforce_model_reserved_gpu_budget(
+        cfg_uncapped,
+        12 << 20,
+        gpu_byte_limit=sys.maxsize,
+        max_util_for_resume=1.0,
+        enable_locality_domains=False,
+        mapping=mgr_uncapped.mapping,
+        enforce_byte_cap=True,
+    )
+    assert cfg_u_out.cache_tiers[0].quota == 12 << 20 and q_u_out == 12 << 20
+
+    # 4. Separate target + draft joint physical budget & growth guard:
+    #    - Draft with enforce_gpu_byte_cap floors 16.0 MiB + 512 B request to 16 MiB under 17.04 MiB cap.
+    #    - Combined check accepts 2050 MiB target (incl. 22 MiB replay) + 16 MiB draft (896 >= 640 blocks).
+    #    - Combined check rejects 18 MiB over-budget draft, narrow draft (< 464 mirrors), and
+    #      under-provisioned draft (< 640 target growth blocks).
+    draft_align_mgr = object.__new__(KVCacheManagerV2)
+    draft_align_mgr._model_reserved_bytes = 0
+    draft_cap = 17_864_560
+    assert (
+        draft_align_mgr._align_reserved_gpu_quota(
+            16_777_736,
+            draft_cap,
+            enable_locality_domains=False,
+            enforce_byte_cap=True,
+        )
+        == 16 << 20
+    )
+
+    def _make_joint_mgr(
+        *,
+        native_bytes: int,
+        reserved_bytes: int,
+        full_blocks: int,
+        ssm_slots: int | None = None,
+        tpb: int = 32,
+        headroom: int = 3,
+    ) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr._model_reserved_bytes = reserved_bytes
+        mgr._get_external_cache_bytes = lambda _c: 0
+        mgr.tokens_per_block = tpb
+        mgr.max_seq_len = 4096
+        mgr.num_extra_kv_tokens = headroom
+        mgr._shared_draft_block_width = 0
+        mgr._generation_kv_capacity_headroom = headroom
+        mgr.shutdown_called = False
+        mgr.shutdown = lambda: setattr(mgr, "shutdown_called", True)
+        stats = [SimpleNamespace(total=full_blocks + 1, available=full_blocks)]
+        lc_to_pg = [0]
+        meta = {0: (0, None, "attention")}
+        if ssm_slots is not None:
+            stats.append(SimpleNamespace(total=ssm_slots + 1, available=ssm_slots))
+            lc_to_pg.append(1)
+            meta[1] = (1, None, "ssm")
+        mgr.impl = SimpleNamespace(
+            get_quota=lambda _lvl: native_bytes,
+            get_storage_statistics=lambda _lvl: stats,
+            get_life_cycle_pool_group_indices=lambda _lvl: lc_to_pg,
+        )
+        mgr._stats_life_cycle_metadata = lambda: meta
+        return mgr
+
+    creator = object.__new__(util_mod.KvCacheCreator)
+    creator._mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    creator._max_beam_width = 1
+    creator._max_batch_size = 464
+    creator._is_disagg = False
+
+    total_budget = (2066 << 20) + (512 << 10)
+    target_cfg = KvCacheConfig(max_gpu_total_bytes=2050 << 20)
+    draft_cfg = KvCacheConfig(max_gpu_total_bytes=draft_cap)
+
+    target_ok = _make_joint_mgr(
+        native_bytes=2028 << 20, reserved_bytes=22 << 20, full_blocks=640, ssm_slots=464
+    )
+    draft_ok = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=896)
+    creator._validate_joint_target_draft_gpu_budget(
+        kv_cache_manager=target_ok,
+        draft_kv_cache_manager=draft_ok,
+        target_kv_cache_config=target_cfg,
+        draft_kv_cache_config=draft_cfg,
+        total_gpu_budget=total_budget,
+        original_max_seq_len=4096,
+    )
+
+    draft_over_budget = _make_joint_mgr(native_bytes=18 << 20, reserved_bytes=0, full_blocks=1024)
+    with pytest.raises(ValueError, match="exceed the draft budget"):
+        creator._validate_joint_target_draft_gpu_budget(
+            kv_cache_manager=target_ok,
+            draft_kv_cache_manager=draft_over_budget,
+            target_kv_cache_config=target_cfg,
+            draft_kv_cache_config=draft_cfg,
+            total_gpu_budget=total_budget,
+            original_max_seq_len=4096,
+        )
+
+    draft_too_narrow = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=400)
+    with pytest.raises(ValueError, match="below the minimum width"):
+        creator._validate_joint_target_draft_gpu_budget(
+            kv_cache_manager=target_ok,
+            draft_kv_cache_manager=draft_too_narrow,
+            target_kv_cache_config=target_cfg,
+            draft_kv_cache_config=draft_cfg,
+            total_gpu_budget=total_budget,
+            original_max_seq_len=4096,
+        )
+
+    draft_short_growth = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=500)
+    with pytest.raises(ValueError, match="target-admissible sequence growth"):
+        creator._validate_joint_target_draft_gpu_budget(
+            kv_cache_manager=target_ok,
+            draft_kv_cache_manager=draft_short_growth,
+            target_kv_cache_config=target_cfg,
+            draft_kv_cache_config=draft_cfg,
+            total_gpu_budget=total_budget,
+            original_max_seq_len=4096,
+        )
+
+    # Verify build_managers shuts down both target and draft and publishes nothing on failure.
+    class _ReservedTargetStub(KVCacheManagerV2):
+        def _get_reserved_device_bytes(self) -> int:
+            return 22 << 20
+
+    target_pub = object.__new__(_ReservedTargetStub)
+    target_pub._model_reserved_bytes = 22 << 20
+    target_pub._get_external_cache_bytes = lambda _c: 0
+    target_pub.tokens_per_block = 32
+    target_pub.max_seq_len = 4096
+    target_pub.num_extra_kv_tokens = 3
+    target_pub._shared_draft_block_width = 0
+    target_pub._generation_kv_capacity_headroom = 3
+    target_pub.shutdown_called = False
+    target_pub.shutdown = lambda: setattr(target_pub, "shutdown_called", True)
+    target_pub.impl = target_ok.impl
+    target_pub._stats_life_cycle_metadata = target_ok._stats_life_cycle_metadata
+
+    draft_pub = _make_joint_mgr(native_bytes=18 << 20, reserved_bytes=0, full_blocks=1024)
+    pub_creator = object.__new__(util_mod.KvCacheCreator)
+    pub_creator._mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    pub_creator._max_beam_width = 1
+    pub_creator._max_batch_size = 464
+    pub_creator._is_disagg = False
+    pub_creator._max_seq_len = 4096
+    pub_creator._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=total_budget)
+    pub_creator._remote_donor = None
+    pub_creator._handed_remote_donor = None
+    pub_creator._fp8_ctx_mla_kv_len_cap = None
+    pub_creator._skip_est = False
+    pub_creator._is_encoder_decoder = lambda: False
+    pub_creator._joint_reuse_supported = lambda: False
+    pub_creator._should_create_separate_draft_kv_cache = lambda: True
+    pub_creator._needs_gpu_kv_cache_budget_split = lambda _m, _c: True
+    pub_creator._split_kv_cache_budget_for_draft = lambda attr, sc, dc: (
+        (target_cfg, draft_cfg) if attr == "max_gpu_total_bytes" else (sc, dc)
+    )
+    pub_creator._warn_if_admitted_concurrency_outruns_graph_capture = lambda: None
+    pub_creator._create_kv_cache_compression_manager = lambda _c: None
+    pub_creator._create_kv_cache_manager = lambda *a, **kw: target_pub
+    pub_creator._build_secondary_managers = lambda *a, **kw: (draft_pub, None)
+    pub_creator.close_remote_donor = lambda _err: None
+    resources: dict = {}
+    with pytest.raises(ValueError, match="exceed the draft budget"):
+        pub_creator.build_managers(resources, estimating_kv_cache=False)
+    assert target_pub.shutdown_called is True
+    assert draft_pub.shutdown_called is True
+    assert ResourceManagerType.KV_CACHE_MANAGER not in resources
+    assert ResourceManagerType.DRAFT_KV_CACHE_MANAGER not in resources
 
 
 @pytest.mark.cpu_only

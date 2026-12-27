@@ -198,14 +198,81 @@ def _cublas_rescale_split(
 def _kernel_class():
     import cutlass
     import cutlass.cute as cute
-    from cutlass import Float32, Int32
+    from cutlass import BFloat16, Float32, Float64, Int16, Int32, Uint8, const_expr
+    from cutlass._mlir.dialects import llvm
+    from cutlass.cutlass_dsl import T, dsl_user_op
 
     try:
         from cutlass.memory import SmemAllocator as _SmemAllocator
     except ImportError:
         from cutlass.utils import SmemAllocator as _SmemAllocator
 
-    from tensorrt_llm._torch.kernels.blackwell.low_m_mma_gemm import LowMMmaGemmKernel
+    from tensorrt_llm._torch.kernels.blackwell.low_m_mma_gemm import (
+        CHUNK,
+        N_TILE,
+        LowMMmaGemmKernel,
+        _rcp_rn,
+        griddepcontrol_launch_dependents,
+        griddepcontrol_wait,
+    )
+
+    @dsl_user_op
+    def _mul_f64(a: Float32, b: Float32, *, loc=None, ip=None) -> Float64:
+        """Compute exact ``float64(a) * float64(b)`` for two FP32 scales."""
+        prod = llvm.inline_asm(
+            T.f64(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t"
+            ".reg .f64 da, db;\n\t"
+            "cvt.f64.f32 da, $1;\n\t"
+            "cvt.f64.f32 db, $2;\n\t"
+            "mul.rn.f64 $0, da, db;\n\t"
+            "}\n",
+            "=d,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return Float64(prod)
+
+    @dsl_user_op
+    def _scale_f64_to_bf16_bits(dot: Float32, alpha64: Float64, *, loc=None, ip=None) -> Int16:
+        """Compute ``float64(dot) * alpha64`` and round once to BF16 bits."""
+        bits = llvm.inline_asm(
+            T.i16(),
+            [
+                Float32(dot).ir_value(loc=loc, ip=ip),
+                Float64(alpha64).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t"
+            ".reg .f64 d, d_back;\n\t"
+            ".reg .f32 f;\n\t"
+            ".reg .b32 fb, f_odd;\n\t"
+            ".reg .pred inexact;\n\t"
+            "cvt.f64.f32 d, $1;\n\t"
+            "mul.rn.f64 d, d, $2;\n\t"
+            "cvt.rz.f32.f64 f, d;\n\t"
+            "cvt.f64.f32 d_back, f;\n\t"
+            "setp.ne.f64 inexact, d, d_back;\n\t"
+            "mov.b32 fb, f;\n\t"
+            "or.b32 f_odd, fb, 1;\n\t"
+            "selp.b32 fb, f_odd, fb, inexact;\n\t"
+            "mov.b32 f, fb;\n\t"
+            "cvt.rn.bf16.f32 $0, f;\n\t"
+            "}\n",
+            "=h,f,d",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return Int16(bits)
 
     class SegmentScaledLowMKernel(LowMMmaGemmKernel):
         """Warp-MMA kernel with one weight scale per run of CTAs."""
@@ -315,38 +382,118 @@ def _kernel_class():
             kslice,
             fp8: cutlass.Constexpr,
         ) -> None:
+            warp = tidx // 32
+            lane = tidx % 32
+            r = lane // 4
+            q = lane % 4
+
+            num_rows: cutlass.Constexpr = self.num_rows
+            row_tiles: cutlass.Constexpr = self.row_tiles
+            k_warps: cutlass.Constexpr = self.k_warps
+            chunks: cutlass.Constexpr = self.chunks_per_warp
+            n_tiles: cutlass.Constexpr = self.n_tiles
+            cols: cutlass.Constexpr = N_TILE * n_tiles
+
+            n0 = cta * cols
+            k_warp0 = (kslice * k_warps + warp) * (chunks * CHUNK)
+
             segment = Int32(0)
             for i in cutlass.range_constexpr(len(self.segment_starts)):
                 if cta >= self.segment_starts[i]:
                     segment = segment + 1
-            # The base kernel reads element 0 of the weight scales: this CTA's projection's.
-            scale = cute.make_tensor(gSw.iterator + segment, cute.make_layout((1,)))
-            super()._cta(
-                gA16,
-                gA8,
-                gB,
-                scale,
-                gSin,
-                gSo,
-                gB2,
-                gC,
-                gC2,
-                gCw,
-                gCs,
-                gSlot,
-                gWin,
-                red,
-                part,
-                xs,
-                copy_a16,
-                copy_a8,
-                copy_b,
-                copy_b2,
-                tidx,
-                cta,
-                kslice,
-                fp8,
+
+            w8 = cute.make_rmem_tensor(
+                cute.make_layout((n_tiles * chunks, 16), stride=(16, 1)), Uint8
             )
+            gB_vec = cute.logical_divide(gB, (None, 16))
+            for nt in cutlass.range_constexpr(n_tiles):
+                b_row = n0 + N_TILE * nt + r
+                for c in cutlass.range_constexpr(chunks):
+                    k0 = k_warp0 + c * CHUNK + 16 * q
+                    cute.copy(copy_b, gB_vec[b_row, (None, k0 // 16)], w8[nt * chunks + c, None])
+            s_w = gSw[segment]
+            s_in = gSin[0]
+            alpha64 = _mul_f64(s_in, s_w)
+            factor = _rcp_rn(s_in)
+
+            if const_expr(self.use_pdl and self.early_trigger):
+                griddepcontrol_launch_dependents()
+            if const_expr(self.use_pdl):
+                griddepcontrol_wait()
+            if const_expr(self.use_pdl and self.release_after_wait):
+                griddepcontrol_launch_dependents()
+
+            acc = cute.make_rmem_tensor(
+                cute.make_layout((n_tiles * row_tiles, 4), stride=(4, 1)), Float32
+            )
+            acc.fill(0.0)
+            swap: cutlass.Constexpr = self.swap_ab and n_tiles % 2 == 0
+            if const_expr(swap):
+                self._mainloop_fp8_swap(
+                    acc, gA16, gA8, w8, factor, copy_a16, copy_a8, k_warp0, r, q, n_tiles
+                )
+            else:
+                self._mainloop_fp8(
+                    acc, gA16, gA8, w8, factor, copy_a16, copy_a8, k_warp0, r, q, n_tiles
+                )
+
+            if const_expr(swap):
+                for pair in cutlass.range_constexpr(n_tiles // 2):
+                    col = 2 * N_TILE * pair + r
+                    red[warp, 2 * q, col] = acc[pair, 0]
+                    red[warp, 2 * q + 1, col] = acc[pair, 1]
+                    red[warp, 2 * q, col + N_TILE] = acc[pair, 2]
+                    red[warp, 2 * q + 1, col + N_TILE] = acc[pair, 3]
+            else:
+                for nt in cutlass.range_constexpr(n_tiles):
+                    for t in cutlass.range_constexpr(row_tiles):
+                        col = N_TILE * nt + 2 * q
+                        red[warp, 16 * t + r, col] = acc[nt * row_tiles + t, 0]
+                        red[warp, 16 * t + r, col + 1] = acc[nt * row_tiles + t, 1]
+                        red[warp, 16 * t + r + 8, col] = acc[nt * row_tiles + t, 2]
+                        red[warp, 16 * t + r + 8, col + 1] = acc[nt * row_tiles + t, 3]
+            cute.arch.sync_threads()
+
+            if const_expr(self.ksplit == 1):
+                for idx in cutlass.range(tidx, num_rows * cols, 32 * k_warps):
+                    row = idx // cols
+                    col = idx % cols
+                    dot = Float32(0.0)
+                    for w in cutlass.range_constexpr(k_warps):
+                        dot = dot + red[w, row, col]
+                    out_col = n0 + col
+                    bf16 = _scale_f64_to_bf16_bits(dot, alpha64).bitcast(BFloat16)
+                    if out_col < self.split_out:
+                        gC[row, out_col] = bf16
+                    else:
+                        gC2[row, out_col - self.split_out] = bf16
+            else:
+                for idx in cutlass.range(tidx, num_rows * cols, 32 * k_warps):
+                    row = idx // cols
+                    col = idx % cols
+                    total = Float32(0.0)
+                    for w in cutlass.range_constexpr(k_warps):
+                        total = total + red[w, row, col]
+                    part[row, col] = total
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
+                for idx in cutlass.range(
+                    kslice + tidx * self.ksplit, num_rows * cols, 32 * k_warps * self.ksplit
+                ):
+                    row = idx // cols
+                    col = idx % cols
+                    dot = self._cluster_sum(part, row, col)
+                    out_col = n0 + col
+                    bf16 = _scale_f64_to_bf16_bits(dot, alpha64).bitcast(BFloat16)
+                    if out_col < self.split_out:
+                        gC[row, out_col] = bf16
+                    else:
+                        gC2[row, out_col - self.split_out] = bf16
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
+
+            if const_expr(self.use_pdl and not self.early_trigger and not self.release_after_wait):
+                griddepcontrol_launch_dependents()
 
     SegmentScaledLowMKernel.kernel.set_name_prefix(
         SegmentScaledLowMKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False

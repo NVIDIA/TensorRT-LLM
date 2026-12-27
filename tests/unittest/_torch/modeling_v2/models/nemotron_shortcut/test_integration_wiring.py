@@ -1620,13 +1620,21 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
 
     monkeypatch.setattr(shortcut_mtp, "DraftModel", lambda *_a, **_kw: SimpleNamespace())
 
+    greedy_md = SimpleNamespace(
+        is_all_greedy_sample=True,
+        group_all_greedy_sample=True,
+        runtime_draft_len=2,
+        _logprob_state=None,
+    )
     for adv_mode, expect_installed in (
         (AdvancedSamplingMode.FULL, True),
         (AdvancedSamplingMode.NO_TOPK_NO_TOPP, False),
     ):
         orig_draft_head = object()
+        stock_calls: list[tuple[Any, ...]] = []
 
-        def _stock_sample(logits, _sm, _nc, _bs):
+        def _stock_sample(logits, sm, nc, bs, _calls=stock_calls):
+            _calls.append((logits, sm, nc, bs))
             assert logits is tied_logits
             return drawn
 
@@ -1663,12 +1671,23 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
         if expect_installed:
             assert isinstance(built.spec_worker.draft_head, DepDraftHead)
             assert built.spec_worker._sample_tokens_for_batch is not _stock_sample
+            built.spec_worker._dep_precomputed_tokens = torch.tensor([1, 0], dtype=torch.int32)
+            out_pre = built.spec_worker._sample_tokens_for_batch(
+                torch.empty((0, 64), dtype=torch.bfloat16), greedy_md, 0, 2
+            )
+            assert out_pre.tolist() == [1, 0]
+            assert built.spec_worker._dep_precomputed_tokens is None
+            assert stock_calls == []
+            out_stock = built.spec_worker._sample_tokens_for_batch(tied_logits, spec_md, 0, 1)
+            assert out_stock.tolist() == [1]
+            assert stock_calls == [(tied_logits, spec_md, 0, 1)]
         else:
             assert built.spec_worker.draft_head is orig_draft_head
             assert built.spec_worker._sample_tokens_for_batch is _stock_sample
             assert built.spec_worker._sample_tokens_for_batch(
                 tied_logits, spec_md, 0, 1
             ).tolist() == [1]
+            assert stock_calls == [(tied_logits, spec_md, 0, 1)]
 
 
 def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> None:
@@ -1684,7 +1703,12 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     k_b1024 = KeyType(
         batch_size=4, draft_len=2, is_all_greedy_sample=True, ragged_verify_bucket=1024
     )
-    k_fast = KeyType(batch_size=4, draft_len=0, is_all_greedy_sample=True)
+    k_fast = KeyType(
+        batch_size=4, draft_len=0, is_all_greedy_sample=True, sample_type=SampleType.FAST
+    )
+    k_full_twin = KeyType(
+        batch_size=4, draft_len=0, is_all_greedy_sample=True, sample_type=SampleType.FULL
+    )
     tag_b8 = CUDAGraphRunner._adp_collective_key_tag(k_b8)
     tag_b1024 = CUDAGraphRunner._adp_collective_key_tag(k_b1024)
     tag_fast = CUDAGraphRunner._adp_collective_key_tag(k_fast)
@@ -1696,7 +1720,7 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         *,
         agree_keys: bool = False,
         sample_type: SampleType = SampleType.FULL,
-        graph_key: KeyType = k_b8,
+        graph_key: KeyType | None = k_b8,
     ) -> tuple[CUDAGraphRunner, list[list[int]]]:
         sent_payloads: list[list[int]] = []
         runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
@@ -1726,15 +1750,23 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         )
         runner._can_run_cuda_graph_batch = lambda batch: True
         runner._is_mixed_encoder_decoder_batch = lambda batch: False
+        runner._get_seq_len_mode = lambda *a, **kw: False
         runner._resolve_sample_type = lambda batch, promoted: sample_type
         runner._graph_variants_for_batch = lambda *a, **kw: ()
-        runner.get_graph_key = lambda *a, **kw: graph_key
+        if graph_key is not None:
+            runner.get_graph_key = lambda *a, **kw: graph_key
         runner.clear = lambda **kw: None
         return runner, sent_payloads
 
     batch = SimpleNamespace(
         batch_size=4,
+        context_requests=[],
         generation_requests=[SimpleNamespace(py_draft_tokens=[0, 1])],
+    )
+    batch_fast = SimpleNamespace(
+        batch_size=4,
+        context_requests=[],
+        generation_requests=[SimpleNamespace(py_draft_tokens=[]) for _ in range(4)],
     )
     spec_md = SimpleNamespace(samples_greedy_from_vocab_shards=True)
 
@@ -1747,16 +1779,17 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     )
     assert mismatch_sent == [[1, 4, SampleType.FULL.value, tag_b8]]
 
-    # FAST capture voting with agree_adp_capture_keys=True and spec_metadata=None:
-    # missing local capture sends can_graph=False / tag=-1; present capture sends positive vote.
+    # FAST capture voting through real CUDAGraphRunner.get_graph_key with spec_metadata=None:
+    # registering only the FULL twin misses the FAST key and votes can_graph=False / tag=-1;
+    # registering the FAST key votes positively and replays that FAST metadata.
     r_missing, missing_sent = _make_runner(
         [1, 4, SampleType.FAST.value, tag_fast],
-        set(),
+        {k_full_twin},
         agree_keys=True,
         sample_type=SampleType.FAST,
-        graph_key=k_fast,
+        graph_key=None,
     )
-    assert r_missing.maybe_get_cuda_graph(batch, True, None, spec_metadata=None) == (
+    assert r_missing.maybe_get_cuda_graph(batch_fast, True, None, spec_metadata=None) == (
         None,
         None,
         None,
@@ -1768,9 +1801,11 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         {k_fast},
         agree_keys=True,
         sample_type=SampleType.FAST,
-        graph_key=k_fast,
+        graph_key=None,
     )
-    attn_f, spec_f, key_f = r_fast_ok.maybe_get_cuda_graph(batch, True, None, spec_metadata=None)
+    attn_f, spec_f, key_f = r_fast_ok.maybe_get_cuda_graph(
+        batch_fast, True, None, spec_metadata=None
+    )
     assert fast_sent == [[1, 4, SampleType.FAST.value, tag_fast]]
     assert attn_f is r_fast_ok.graph_metadata[k_fast]["attn_metadata"]
     assert spec_f is r_fast_ok.graph_metadata[k_fast]["spec_metadata"]
