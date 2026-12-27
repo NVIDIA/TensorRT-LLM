@@ -496,7 +496,7 @@ def test_update_quant_config_from_compressed_tensors_rejects_invalid_nvfp4_activ
             {"strategy": "channel"},
             {"strategy": "token"},
             QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN,
-            None,
+            128,
             id="channel-token",
         ),
         pytest.param(

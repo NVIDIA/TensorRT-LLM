@@ -77,9 +77,9 @@ def update_quant_config_from_compressed_tensors(
     # uint8 with per-32-group uint8 E8M0 scales and no activation
     # quantization (e.g. Kimi K3 routed experts). Handled before reading the
     # input-activation strategy, which is null for weight-only recipes.
-    if normalized_format == "mxfp4-pack-quantized" or (
+    if quant_format == "mxfp4-pack-quantized" or (
         weights_num_bits == 4
-        and weights_quant_type == "float"
+        and weights_quant_config.get("type") == "float"
         and weights_quant_strategy == "group"
         and group_config.get("input_activations") is None
     ):
