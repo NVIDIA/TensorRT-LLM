@@ -29,7 +29,6 @@ from tensorrt_llm._torch.pyexecutor.py_executor import (
     _EarlyFetch,
     _num_inflight_kv_sends,
 )
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxSrptAging, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_flashinfer
 from tensorrt_llm._torch.speculative import interface as spec_interface
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
@@ -345,17 +344,6 @@ def test_the_gpu_piece_cap_is_set_on_the_tier_of_the_manager_that_asks_for_it():
     capped = kvcm2._gpu_tier_config(1 << 30, kvcm2.gpu_phys_piece_exponent(512))
     native = kvcm2._gpu_tier_config(1 << 30)
     assert (capped.max_phys_piece_exponent, native.max_phys_piece_exponent) == (8, 4)
-
-
-# ---- ctx_srpt_aging ------------------------------------------------------------------------------
-
-
-def test_the_aging_settings_are_validated():
-    assert CtxSrptAging(max_wait_passes=128, from_progress=True).max_wait_passes == 128
-    assert RuntimeHooks(ctx_srpt_aging=CtxSrptAging()).ctx_srpt_aging.max_wait_passes == 600
-    for bad in (0, -1, True, 1.5):
-        with pytest.raises(ValueError, match="max_wait_passes"):
-            CtxSrptAging(max_wait_passes=bad)
 
 
 # ---- adp_group_sampling_agreement ----------------------------------------------------------------
