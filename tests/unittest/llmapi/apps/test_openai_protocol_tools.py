@@ -220,6 +220,23 @@ class TestNamedToolChoiceValidation:
         with pytest.raises(ValidationError, match="must be set"):
             _request(tools=[], tool_choice=_named_tool_choice("bar"))
 
+    def test_omitted_tools_with_named_tool_choice_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="must be set"):
+            _request(tool_choice=_named_tool_choice("bar"))
+
+    def test_namespaced_tool_requires_exact_qualified_name(self) -> None:
+        req = _request(
+            tools=[_named_tool("functions.exec")],
+            tool_choice=_named_tool_choice("functions.exec"),
+        )
+        assert req.tool_choice.function.name == "functions.exec"
+        with pytest.raises(ValidationError) as exc:
+            _request(
+                tools=[_named_tool("functions.exec")],
+                tool_choice=_named_tool_choice("exec"),
+            )
+        assert "Available functions: ['functions.exec']" in str(exc.value)
+
     def test_model_validate_json_rejects_unknown_named_tool_choice(
         self,
     ) -> None:
