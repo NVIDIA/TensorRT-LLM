@@ -349,6 +349,7 @@ class _ScopedCtxReq(_CtxReq):
         self.lora_task_id = lora_task_id
         self.multimodal_hashes = None if image is None else [[image] * 8]
         self.multimodal_positions = None if image is None else [image_start]
+        self.multimodal_lengths = None if image is None else [8]
         self.__dict__.update(attrs)
 
 
@@ -356,8 +357,35 @@ def _two_image_runs(second_image):
     """Two items whose runs start at positions 2 and 4 (item 0) and 6 (item 1)."""
     return {
         "multimodal_hashes": [[1] * 8, [second_image] * 8],
+        "multimodal_positions": [2, 6],
+        "multimodal_lengths": [2, 2],
         "multimodal_item_run_cu_offsets": [0, 2, 3],
         "multimodal_run_positions": [2, 4, 6],
+        "multimodal_run_lengths": [1, 1, 2],
+    }
+
+
+def _split_image(last_run_length, num_items=1):
+    """Runs at positions 2 (2 tokens) and 5 (``last_run_length`` tokens) of equal media.
+
+    With ``num_items=2``, each run is a separate item with the same hash.
+    """
+    if num_items == 1:
+        return {
+            "multimodal_hashes": [[1] * 8],
+            "multimodal_positions": [2],
+            "multimodal_lengths": [2 + last_run_length],
+            "multimodal_item_run_cu_offsets": [0, 2],
+            "multimodal_run_positions": [2, 5],
+            "multimodal_run_lengths": [2, last_run_length],
+        }
+    return {
+        "multimodal_hashes": [[1] * 8, [1] * 8],
+        "multimodal_positions": [2, 5],
+        "multimodal_lengths": [2, last_run_length],
+        "multimodal_item_run_cu_offsets": [0, 1, 2],
+        "multimodal_run_positions": [2, 5],
+        "multimodal_run_lengths": [2, last_run_length],
     }
 
 
@@ -391,6 +419,14 @@ def _run_prefill(rc, req, route_base):
         (_two_image_runs(1), _two_image_runs(2), 6),
         # A prompt-embedding row keys its position, not its row index.
         (_prompt_embeds(1.0), _prompt_embeds(2.0), 4),
+        # Equal media with another UUID: no position keys alike.
+        ({"image": 1, "multimodal_uuids": ["a"]}, {"image": 1, "multimodal_uuids": ["b"]}, 0),
+        # Equal media whose last run ends one token later: keys differ from the earlier end.
+        (_split_image(2), _split_image(3), 7),
+        # The same runs as one item or as two equal items: the second run's item offset differs.
+        (_split_image(2), _split_image(2, num_items=2), 5),
+        # Equal media one token longer, without run metadata: keys differ from the earlier end.
+        ({"image": 1, "multimodal_lengths": [4]}, {"image": 1, "multimodal_lengths": [5]}, 4),
     ],
 )
 def test_prefix_hit_reads_back_only_routes_of_the_same_kv_key(scope, other_scope, shared_positions):

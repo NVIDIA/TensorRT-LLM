@@ -92,13 +92,46 @@ def _digest_word(data: bytes) -> int:
     return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
 
 
+_RUN_END = _digest_word(b"multimodal run end")
+
+
+def _multimodal_runs(req) -> List[Tuple[list, Optional[str], int, int, int]]:
+    """Return ``(item hash, item UUID, position, length, item-local offset)`` for each run.
+
+    The KV cache keys multimodal tokens only when the hashes, positions and lengths are all
+    set. It uses the run metadata when the request has it. Otherwise, each item is one run.
+    """
+    item_hashes = getattr(req, "multimodal_hashes", None)
+    positions = getattr(req, "multimodal_positions", None)
+    lengths = getattr(req, "multimodal_lengths", None)
+    if item_hashes is None or positions is None or lengths is None:
+        return []
+    uuids = getattr(req, "multimodal_uuids", None)
+    uuids = list(uuids) if uuids is not None else []
+    run_offsets = getattr(req, "multimodal_item_run_cu_offsets", None)
+    run_positions = getattr(req, "multimodal_run_positions", None)
+    run_lengths = getattr(req, "multimodal_run_lengths", None)
+    runs = []
+    for item, item_hash in enumerate(item_hashes):
+        uuid = uuids[item] if item < len(uuids) else None
+        if run_offsets is None or run_positions is None or run_lengths is None:
+            runs.append((item_hash, uuid, int(positions[item]), int(lengths[item]), 0))
+            continue
+        item_offset = 0
+        for run in range(int(run_offsets[item]), int(run_offsets[item + 1])):
+            run_length = int(run_lengths[run])
+            runs.append((item_hash, uuid, int(run_positions[run]), run_length, item_offset))
+            item_offset += run_length
+    return runs
+
+
 def _reuse_scope(req) -> Optional[Tuple[int, Dict[int, List[int]]]]:
     """Return what keys ``req``'s prompt KV for block reuse besides its token ids.
 
-    Block reuse keys the whole prompt by its LoRA task and cache salt. It also keys each
-    multimodal item by its content digest from the item's first position on, and each
-    prompt-embedding row by its digest at its position. Two prompts with equal token ids can
-    thus reuse different KV, and so carry different routes.
+    Block reuse keys the whole prompt by its LoRA task and cache salt. It keys each
+    multimodal run by its item digest, item UUID, item-local offset, position and length. It
+    keys each prompt-embedding row by its digest at its position. Two prompts with equal token
+    ids can thus reuse different KV, and so carry different routes.
 
     Returns:
         ``(seed, extras)``: the hash seed and the words to mix in after the token at each such
@@ -110,17 +143,11 @@ def _reuse_scope(req) -> Optional[Tuple[int, Dict[int, List[int]]]]:
     if lora_task_id is not None or cache_salt is not None:
         seed = _fnv_mix(seed, _digest_word(repr((lora_task_id, cache_salt)).encode()))
     extras: Dict[int, List[int]] = {}
-    item_hashes = getattr(req, "multimodal_hashes", None)
-    if item_hashes:
-        run_offsets = getattr(req, "multimodal_item_run_cu_offsets", None)
-        run_positions = getattr(req, "multimodal_run_positions", None)
-        if run_offsets is not None and run_positions is not None:
-            starts = [int(run_positions[int(run_offsets[i])]) for i in range(len(item_hashes))]
-        else:
-            starts = [int(p) for p in getattr(req, "multimodal_positions", None) or ()]
-        for start, item_hash in zip(starts, item_hashes):
-            digest = b"".join(int(c).to_bytes(4, "big", signed=True) for c in item_hash)
-            extras.setdefault(start, []).append(_digest_word(digest))
+    for item_hash, uuid, start, length, item_offset in _multimodal_runs(req):
+        digest = b"".join(int(c).to_bytes(4, "big", signed=True) for c in item_hash)
+        run_key = digest + repr((uuid, item_offset)).encode()
+        extras.setdefault(start, []).append(_digest_word(run_key))
+        extras.setdefault(start + length, []).append(_RUN_END)
     prompt_embeds = getattr(req, "py_prompt_embeds", None)
     if prompt_embeds is not None:
         for row, position in enumerate(prompt_embeds.positions.tolist()):
