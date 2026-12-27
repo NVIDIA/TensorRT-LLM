@@ -849,7 +849,7 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
         if cls._resolve_estimated_mamba2_replay(model_config, geometry, **kwargs):
             return reserved
-        common = len(local_layers) * max_batch_size * spec_config.tokens_per_gen_step
+        common = local_layers * max_batch_size * spec_config.tokens_per_gen_step
         return reserved + common * (geometry.ssm_bytes + geometry.conv_bytes) + max_batch_size * 4
 
     @classmethod

@@ -11029,15 +11029,17 @@ class PyExecutor:
                     # the copy settles, but before an idle fetch can block.
                     # Keep wider-world gathers at their existing aligned flush.
                     self._flush_pending_transfer_responses()
-                loop_head_terminated = flush_transfer_errors or (
-                    loop_head is not None and bool(loop_head.any_timeout))
-                sync_cp = (getattr(self, "_sync_kv_cache_disk_poison_cp", False)
-                           is True)
-                self._flush_deferred_closes_and_sync_stage(
-                    flush_local=defer_kv_close and not self.active_requests,
-                    sync_stage=(defer_kv_close and stage_disk_sync
-                                and (sync_cp or loop_head_terminated)),
-                )
+                if defer_kv_close and getattr(
+                        self, "_check_kv_cache_disk_poison", False) is True:
+                    loop_head_terminated = flush_transfer_errors or (
+                        loop_head is not None and bool(loop_head.any_timeout))
+                    sync_cp = getattr(self, "_sync_kv_cache_disk_poison_cp",
+                                      False) is True
+                    self._flush_deferred_closes_and_sync_stage(
+                        flush_local=not self.active_requests,
+                        sync_stage=stage_disk_sync
+                        and (sync_cp or loop_head_terminated),
+                    )
                 # A receive waits for its pages' admission work, which queues
                 # behind the step in flight; it is posted after _update_requests.
                 # Preparing a receive reports it to a KV connector, which must
@@ -15965,17 +15967,14 @@ class PyExecutor:
                             for req in scheduled_requests.all_requests())):
                 self._scheduler_progress_since_vote = True
 
-        except (SegmentReplayError, CorruptedError):
-            # The rank-crash watchdog releases peers waiting for this rank's generation.
-            self._last_forward_step_failed = True
-            raise
         except Exception as e:
             self._last_forward_step_failed = True
-            if getattr(self, "_check_kv_cache_disk_poison", False) is True:
-                reason = poison_reason()
-                if reason is not None:
-                    raise CorruptedError(
-                        f"KV cache manager is poisoned: {reason}") from e
+            if isinstance(e, SegmentReplayError):
+                raise
+            PyExecutor._raise_if_disk_corrupted(
+                self,
+                e,
+                forward_completed=self._last_forward_step_completed_gpu_forward)
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
             if route_capture is not None:
@@ -16157,14 +16156,8 @@ class PyExecutor:
                 return sample_state
             self._maybe_record_hang_diagnostic_phase("sampling_skipped",
                                                      scheduled_batch)
-        except CorruptedError:
-            raise
         except Exception as e:
-            if getattr(self, "_check_kv_cache_disk_poison", False) is True:
-                reason = poison_reason()
-                if reason is not None:
-                    raise CorruptedError(
-                        f"KV cache manager is poisoned: {reason}") from e
+            PyExecutor._raise_if_disk_corrupted(self, e, forward_completed=True)
             self._maybe_record_hang_diagnostic_phase("sampling_error",
                                                      scheduled_batch)
             traceback.print_exc()
@@ -16182,6 +16175,26 @@ class PyExecutor:
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+
+    def _raise_if_disk_corrupted(self, error: Exception, *,
+                                 forward_completed: bool) -> None:
+        """Keep the crash watchdog armed if peers cannot vote on this fault."""
+        disk_enabled = getattr(self, "_check_kv_cache_disk_poison",
+                               False) is True
+        direct = isinstance(error, CorruptedError)
+        reason = poison_reason() if disk_enabled and not direct else None
+        if not direct and reason is None:
+            return
+
+        # Only non-pipelined loops can defer a fault to the post-forward stage vote.
+        if disk_enabled and self.dist.world_size > 1 and not (
+                forward_completed and self.dist.pp_size == 1
+                and self._has_stage_disk_poison_sync):
+            self._unaligned_disk_fatal = True
+        if direct:
+            raise error
+        raise CorruptedError(
+            f"KV cache manager is poisoned: {reason}") from error
 
     @property
     def _has_stage_disk_poison_sync(self) -> bool:
@@ -16230,6 +16243,8 @@ class PyExecutor:
                 self._revert_unexecuted_alloc(scheduled_batch)
             except CorruptedError:
                 if not poisoned_ranks:
+                    # Peers voted for a recoverable page failure before this rollback failed.
+                    self._unaligned_disk_fatal = True
                     raise
 
         if poisoned_ranks:

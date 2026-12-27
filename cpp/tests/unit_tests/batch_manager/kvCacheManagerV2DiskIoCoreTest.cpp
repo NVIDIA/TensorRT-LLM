@@ -3695,6 +3695,9 @@ TEST(DiskIoCoreTest, UnrepairableEmergencySlotFailsWritesClosedAndReleaseEpochTr
     EXPECT_EQ(wb.stats().logicalReservedBytes, 0u);
 
     // Explicit generation mismatch must reject before touching disk.
+    std::vector<std::byte> beforeReject(static_cast<size_t>(kSlotBytes));
+    ASSERT_EQ(::pread(hA->fd, beforeReject.data(), beforeReject.size(), healthyPos), kSlotBytes);
+    ASSERT_NE(beforeReject, payload);
     auto badGenTx = std::make_shared<DiskIoTransfer>();
     badGenTx->isRead = false;
     badGenTx->writeBehind = &wb;
@@ -3704,6 +3707,10 @@ TEST(DiskIoCoreTest, UnrepairableEmergencySlotFailsWritesClosedAndReleaseEpochTr
     pool.submit(badGenTx);
     badGenTx->wait();
     EXPECT_FALSE(badGenTx->ok.load());
+    std::vector<std::byte> afterReject(beforeReject.size());
+    ASSERT_EQ(::pread(hA->fd, afterReject.data(), afterReject.size(), healthyPos), kSlotBytes);
+    EXPECT_EQ(afterReject, beforeReject);
+    EXPECT_TRUE(wb.preflightReadSource(hA->fd, healthyPos));
 
     // Shrink + regrow must clear tail emergency order records so regrown slots start clean.
     wb.reserveFileSlots(hA, kSlotBytes, 60);

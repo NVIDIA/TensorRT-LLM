@@ -3776,6 +3776,33 @@ def test_kda_sizing_resolves_model_draft_records_and_gates_geometry(monkeypatch)
 
 
 @pytest.mark.cpu_only
+def test_mamba2_intermediate_state_budget(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import config_utils
+
+    params = SimpleNamespace(
+        get_layer_masks=lambda **kw: ([True, False, True], [False, True, False]),
+        num_heads=1,
+        n_groups=1,
+        head_dim=4,
+        state_size=4,
+        conv_kernel=3,
+        dtype=torch.float32,
+        mamba_ssm_cache_dtype=torch.float32,
+    )
+    monkeypatch.setattr(config_utils, "extract_mamba_kv_cache_params", lambda *a, **kw: params)
+    reserved = NemotronHybridCacheManager._estimate_reserved_device_bytes(
+        None,
+        Mapping(),
+        max_batch_size=4,
+        kv_cache_config=None,
+        spec_config=SimpleNamespace(tokens_per_gen_step=3),
+        use_replay_state_update=False,
+    )
+    # Two layers of intermediate state plus one int32 index per request.
+    assert reserved == 2 * 4 * 3 * (64 + 96) + 4 * 4
+
+
+@pytest.mark.cpu_only
 def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
 

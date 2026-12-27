@@ -556,8 +556,7 @@ def _inspect_cgroup_mount(
         if anchored_leaf_canonical is not None
         else None
     )
-    walk_paths = _walk_to_mount_root(leaf, mount_root)
-    for depth, path in enumerate(walk_paths):
+    for depth, path in enumerate(_walk_to_mount_root(leaf, mount_root)):
         rel_from_mount = path.relative_to(mount_root)
         if leaf_parts is not None:
             if depth > len(leaf_parts):
@@ -656,7 +655,7 @@ def _inspect_cgroup_mount(
 
     effective_canonical_root = canonical_root
     if leaf_parts is not None:
-        mount_depth = len(walk_paths) - 1
+        mount_depth = len(leaf.relative_to(mount_root).parts)
         if mount_depth <= len(leaf_parts):
             rem = leaf_parts[: len(leaf_parts) - mount_depth]
             effective_canonical_root = "/" + "/".join(rem) if rem else "/"

@@ -1871,6 +1871,10 @@ def _visible_cgroup_cap(cg_snap: Any, mem_available: float, *, hard: bool) -> fl
     return min_cg if mem_available == float("inf") else min(mem_available, min_cg)
 
 
+class _HostBudgetRejected(ValueError):
+    """All ranks rejected the proposed allocation. The current quotas remain valid."""
+
+
 def _gather_node_host_budget(
     mapping: Mapping,
     sample_local: Callable[[bool], tuple[Any, ...]],
@@ -1886,7 +1890,7 @@ def _gather_node_host_budget(
                 Any,
                 Optional[list[tuple[Any, ...]]],
             ],
-            Optional[Exception],
+            Optional[_HostBudgetRejected],
         ]
     ] = None,
     error_what: str = "KV cache host memory check",
@@ -1994,7 +1998,7 @@ def _gather_node_host_budget(
         # finished OS and cgroup reads, closing the cross-rank release-during-barrier window.
         post_error: Optional[Exception] = None
         local_stale = False
-        problem: Optional[Exception] = None
+        problem: Optional[_HostBudgetRejected] = None
         try:
             epoch_after, in_flight_after = _local_host_release_state()
             local_stale = (not conservative) and (
@@ -2025,7 +2029,7 @@ def _gather_node_host_budget(
             if global_code == 1:
                 if problem is not None:
                     raise problem
-                raise RuntimeError(
+                raise _HostBudgetRejected(
                     f"{error_what} failed on another rank; see the other ranks' logs."
                 )
             break
@@ -2255,8 +2259,10 @@ def _resolve_host_memory_budget(
     if mapping.world_size <= 1:
         if local_error is not None:
             raise local_error
+        # get_host_memory_limits already applies the normal cgroup limit.
+        # Only write-behind needs a separate hard-limit snapshot on a single rank.
         (debt, credit, has_res, _, _, _), _, _, limits, cg_snap, _ = _gather_node_host_budget(
-            mapping, _sample, read_cgroup_single_rank=has_local_adjustment
+            mapping, _sample, read_cgroup_single_rank=wb_flag
         )
         eff_debt = debt + (wb_extra if wb_flag else 0)
         if cg_snap is not None and getattr(cg_snap, "unreadable_limit", False):
@@ -2491,6 +2497,7 @@ def _check_disk_write_behind_host_budget(
     exclude_manager: Optional["KVCacheManagerV2"] = None,
     adds_host_demand: Optional[bool] = None,
     before_measure: Optional[Callable[[], None]] = None,
+    initial_page_table_bytes: Optional[Callable[[], tuple[int, int]]] = None,
     host_config: Optional[KVCacheManagerConfigPy] = None,
     host_min_quota: int = 0,
     self_committed_host_bytes: int = 0,
@@ -2520,9 +2527,6 @@ def _check_disk_write_behind_host_budget(
             if not Distributed.get(mapping).allreduce(int(local_has_wb), op=ReduceOp.MAX):
                 return 0
 
-    if before_measure is not None:
-        before_measure()
-
     if shares_device_memory is None:
         shares_device_memory = is_device_integrated()
 
@@ -2551,7 +2555,16 @@ def _check_disk_write_behind_host_budget(
     state: dict[str, int] = {}
 
     def _sample_wb(conservative: bool) -> tuple[int, bool, bool, bool]:
-        nonlocal warned_cap_mismatch
+        nonlocal warned_cap_mismatch, offload_charge, extra_dev_charge
+        # The first gather propagates preparation failures before peers measure memory.
+        # Retries resample live reservations but keep these fixed allocation costs.
+        if not state:
+            if initial_page_table_bytes is not None:
+                pt_host, pt_device = initial_page_table_bytes()
+                offload_charge += pt_host
+                extra_dev_charge += pt_device
+            if before_measure is not None:
+                before_measure()
         cap_now, active_now, resident_now = _disk_write_behind_snapshot()
         live_now = active_now > 0 and cap_now > 0
         has_wb_now = wb_requested or live_now
@@ -2624,8 +2637,8 @@ def _check_disk_write_behind_host_budget(
 
     def _format_budget_error(
         scope_label: str, scope_ranks: int, required_bytes: int, available_bytes: float
-    ) -> ValueError:
-        return ValueError(
+    ) -> _HostBudgetRejected:
+        return _HostBudgetRejected(
             "KV cache disk write-behind exceeds available host memory: "
             f"{scope_ranks} co-located rank(s) require "
             f"{required_bytes / (1 << 30):.2f}GiB on {scope_label} "
@@ -2642,16 +2655,16 @@ def _check_disk_write_behind_host_budget(
             "Lower kv_cache_config.disk_write_behind_mib or kv_cache_config.host_cache_size."
         )
 
-    def _format_unreadable_cgroup_error(scope_label: str) -> ValueError:
-        return ValueError(
+    def _format_unreadable_cgroup_error(scope_label: str) -> _HostBudgetRejected:
+        return _HostBudgetRejected(
             "KV cache disk write-behind cannot verify cgroup ancestor memory limits on "
             f"{scope_label}: at least one ancestor cgroup memory limit or usage file is "
             "unreadable. Ensure cgroup memory limit files are readable or disable "
             "kv_cache_config.disk_write_behind_mib."
         )
 
-    def _format_unbounded_codec_error() -> ValueError:
-        return ValueError(
+    def _format_unbounded_codec_error() -> _HostBudgetRejected:
+        return _HostBudgetRejected(
             "KV cache disk write-behind cannot verify host memory headroom with a custom "
             "cold-page codec because encoded cold-page transfer buffer size is not statically "
             "bounded before native pool creation. Set kv_cache_config.disk_write_behind_mib=0 "
@@ -2665,14 +2678,14 @@ def _check_disk_write_behind_host_budget(
         limits: HostMemoryLimits,
         cg_snap: Any,
         cg_entries: Optional[list[tuple[Any, ...]]],
-    ) -> Optional[Exception]:
+    ) -> Optional[_HostBudgetRejected]:
         required_this_rank, local_has_wb_now, rank_adds_demand, _ = payload
         local_ranks, mem_available = limits.local_ranks, limits.mem_available
         if mapping.world_size > 1 and not local_only:
             assert cg_entries is not None
             device_modes = {e[4] for e in entries if len(e) > 4}
             if len(device_modes) > 1:
-                return ValueError(
+                return _HostBudgetRejected(
                     "KV cache disk write-behind does not support mixed integrated and discrete GPUs "
                     "in the same distributed process group. Set kv_cache_config.disk_write_behind_mib=0 "
                     "or run on homogeneous GPU hardware."
@@ -5932,27 +5945,21 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
             assert config is not None
             if stage_d_code == 1:
-                init_pt_host, init_pt_device = self._estimate_initial_page_table_bytes(
-                    kv_cache_config.max_tokens,
-                    config=config,
-                    pinned_upper=True,
-                )
                 _check_disk_write_behind_host_budget(
                     write_behind_bytes,
                     int(host_quota),
                     self._host_history_budget
                     + self._sparse_batch_staging_bytes
-                    + wb_connector_pinned
-                    + init_pt_host,
+                    + wb_connector_pinned,
                     mapping,
                     gpu_quota=int(quota),
                     gpu_config=config,
                     gpu_num_domains=planned_num_domains_d,
                     extra_device_bytes=(
-                        arena_bytes
-                        + self._sparse_batch_buffer_bytes
-                        + self._model_reserved_bytes
-                        + init_pt_device
+                        arena_bytes + self._sparse_batch_buffer_bytes + self._model_reserved_bytes
+                    ),
+                    initial_page_table_bytes=lambda: self._estimate_initial_page_table_bytes(
+                        kv_cache_config.max_tokens, config=config, pinned_upper=True
                     ),
                     unstarted_donor_bytes=wb_unstarted_donor_bytes,
                     transfer_buffer_bytes=wb_transfer_buf or 0,
@@ -8248,7 +8255,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 num_domains=self.num_locality_domains,
                 config=self.kv_cache_manager_py_config,
             )
-            return max(0, planned_gpu_phys - current_gpu_phys) + page_table_device_peak
+            return max(0, planned_gpu_phys - current_gpu_phys)
 
         current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1)) if has_host_tier else 0
         host_grain = _host_alloc_granularity(current_host_quota) if has_host_tier else 0
@@ -8284,7 +8291,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 uncommitted_pre = (
                     _uncommitted_disk_write_behind_bytes()
                     + _uncommitted_live_host_tier_bytes(exclude=self)
-                    + page_table_host_peak
                 )
                 gpu_growth_pre = 0
                 pre_local_error: Optional[Exception] = None
@@ -8306,7 +8312,6 @@ class KVCacheManagerV2(BaseResourceManager):
                             + _uncommitted_live_host_tier_bytes(
                                 exclude=self, conservative=conservative
                             )
-                            + page_table_host_peak
                             + (_gpu_physical_growth_bytes() if shares_device_pre else 0)
                         ),
                         local_credit_fn=lambda conservative: (
@@ -8314,6 +8319,10 @@ class KVCacheManagerV2(BaseResourceManager):
                         ),
                         local_error=pre_local_error,
                         local_wb_active=has_live_wb,
+                        extra_wb_debt=(
+                            page_table_host_peak
+                            + (page_table_device_peak if shares_device_pre else 0)
+                        ),
                         current_host_quota=current_host_quota,
                         hard_cap_upper=max(gpu_quota, current_host_quota),
                     )
@@ -8399,6 +8408,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self.mapping,
                     gpu_quota_is_physical=True,
                     gpu_quota_fn=_gpu_physical_growth_bytes,
+                    extra_device_bytes=page_table_device_peak,
                     exclude_manager=self,
                     adds_host_demand=host_grows or page_table_host_peak > 0,
                     host_min_quota=host_min_quota,
@@ -8466,7 +8476,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 uncommitted_process_bytes = (
                     _uncommitted_disk_write_behind_bytes()
                     + _uncommitted_live_host_tier_bytes(exclude=self)
-                    + page_table_peak
                 )
                 # Both the already-grown GPU pool (on integrated GPUs) and the
                 # resident estimation host tier are already excluded from
@@ -8486,12 +8495,12 @@ class KVCacheManagerV2(BaseResourceManager):
                             + _uncommitted_live_host_tier_bytes(
                                 exclude=self, conservative=conservative
                             )
-                            + page_table_peak
                         ),
                         local_credit_fn=lambda conservative: (
                             0 if conservative else _manager_committed_host_bytes(self)
                         ),
                         local_wb_active=_has_active_disk_write_behind(),
+                        extra_wb_debt=page_table_peak,
                         current_host_quota=current_host_quota,
                         hard_cap_upper=max(gpu_quota, current_host_quota),
                     )
@@ -8744,8 +8753,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 if not self._is_mixed_precision_layer(local):
                     continue
                 if self.mixed_precision_low_dtype == self.mixed_precision_high_dtype:
-                    source_layer, _ = self._mixed_precision_layer_page(local)
-                    high_page_bytes = base_layer_bytes.get(source_layer, 0)
+                    # Only logical layers exist here. The write-behind check uses the
+                    # final layout, including any virtual layers built by the backend.
+                    high_page_bytes = base_layer_bytes.get(local, 0)
                 else:
                     per_role = get_size_in_bytes(
                         self._mixed_precision_rows_per_page(local)
@@ -9520,7 +9530,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self_committed_host_fn=lambda: _manager_committed_host_bytes(self),
                     pre_synced=True,
                 )
-            except ValueError:
+            except _HostBudgetRejected:
                 logger.warning(
                     f"KV cache manager v2 skipped growing the host cache tier to "
                     f"{target / (1 << 30):.2f}GiB beside active write-behind; it stays at "

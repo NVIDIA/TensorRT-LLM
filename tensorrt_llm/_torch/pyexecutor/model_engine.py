@@ -491,12 +491,11 @@ class ModelEngine:
     def _resolve_runtime_hooks_with_multistep_disk_check(self):
         """Read model runtime hooks and reject unsupported multi-rank TP multistep+disk configs."""
         pure_tp = (
-            self.dist is not None
-            and not self.mapping.enable_attention_dp
+            self.mapping.tp_size > 1
             and self.mapping.tp_size == self.mapping.world_size
-            and self.mapping.tp_size > 1
+            and not self.mapping.enable_attention_dp
         )
-        if not pure_tp:
+        if not pure_tp or self.dist is None:
             return runtime_hooks_of(self.model)
         hooks = None
         local_env_err: ValueError | None = None

@@ -2619,6 +2619,11 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
     ex_healthy.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
     ex_healthy._revert_unexecuted_alloc.assert_called_once_with(batch)
 
+    ex_healthy._revert_unexecuted_alloc.side_effect = CorruptedError("rollback failed")
+    with pytest.raises(CorruptedError, match="rollback failed"):
+        ex_healthy._sync_stage_disk_error_before_forward(batch)
+    assert ex_healthy._unaligned_disk_fatal is True
+
     # Failing rank 1 carries DiskPageFailedError, votes [2], and re-raises it.
     ex_failed = _make_exec([[0], [2]])
     ex_failed._pending_disk_error = DiskPageFailedError("prior disk write failed")
@@ -3403,6 +3408,16 @@ def test_pp1_stage_disk_sync_defers_forward_oom_and_rejects_non_draining_control
         assert ex._forward_step(batch) is None
         ex._handle_errors.assert_called_once_with("CUDA out of memory")
         ex.dist.pp_size = 1
+
+        if enable_adp:
+            # Without a CP vote, reporting the error to the client can still strand peers.
+            ex._sync_kv_cache_disk_poison_cp = False
+            ex.dist.cp_size = 1
+            ex.dist.world_size = 2
+            ex.model_engine.forward.side_effect = CorruptedError("disk read failed")
+            with pytest.raises(CorruptedError, match="disk read failed"):
+                ex._forward_step(batch)
+            assert ex._unaligned_disk_fatal is True
 
     # ADP + CP _prepare_and_schedule_batch lets CorruptedError escape
     # _prefetch_for_context_requests and _schedule (never skipping TP balancing

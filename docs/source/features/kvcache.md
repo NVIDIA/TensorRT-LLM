@@ -516,6 +516,14 @@ value is ignored).
 Setting any of these options to a non-default value without `disk_cache_size` > 0, or with KV cache manager
 V1, is rejected, and `disk_write_through` without `disk_io_threads` > 0 is rejected.
 
+**Host memory for disk metadata.** Reserve host RAM separately for each disk pool on each rank,
+even when `disk_write_behind_mib` is zero. The staging limit and the host admission check do
+not reserve this metadata. Each group of 64 slots, including a partial group, needs 2,048 bytes
+for write ordering and 8 bytes for the failure bitmap. For example, a 1 TiB pool with 4 KiB
+slots needs 8 GiB plus 32 MiB. Shrinking a pool retains its tables. When growth exceeds the
+allocated capacity, allow space for both the old and new tables until the resize completes.
+Insufficient headroom can cause an allocation failure or an out-of-memory kill.
+
 **Failure handling and container memory limits.** The disk tier separates recoverable preflight
 rejections from fatal storage corruption: reading a page already marked failed raises
 `DiskPageFailedError` without poisoning a healthy manager, whereas fatal invariant or I/O

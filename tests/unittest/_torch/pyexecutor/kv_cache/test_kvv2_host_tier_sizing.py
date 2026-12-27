@@ -453,10 +453,8 @@ class TestDiskWriteBehindHostBudget:
                         unstarted_donor_bytes=donor * GiB,
                     )
                     return ("accepted", "")
-                except ValueError as exc:
-                    return ("value_error", str(exc))
-                except RuntimeError as exc:
-                    return ("runtime_error", str(exc))
+                except kv2._HostBudgetRejected as exc:
+                    return ("rejected", str(exc))
 
             with ThreadPoolExecutor(max_workers=n) as ex:
                 actual = list(ex.map(_worker, range(n)))
@@ -464,12 +462,12 @@ class TestDiskWriteBehindHostBudget:
                 host = ranks[idx][0]
                 if over_budget_hosts is None:
                     assert kind == "accepted", f"rank {idx} ({host}) unexpectedly failed: {msg}"
-                elif host in over_budget_hosts:
-                    assert kind == "value_error", f"rank {idx} ({host}) got {kind}: {msg}"
-                    assert "exceeds available host memory" in msg
                 else:
-                    assert kind == "runtime_error", f"rank {idx} ({host}) got {kind}: {msg}"
-                    assert "failed on another rank" in msg
+                    assert kind == "rejected", f"rank {idx} ({host}) got {kind}: {msg}"
+                    if host in over_budget_hosts:
+                        assert "exceeds available host memory" in msg
+                    else:
+                        assert "failed on another rank" in msg
 
         monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: tls.host)
         monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
@@ -490,7 +488,7 @@ class TestDiskWriteBehindHostBudget:
         # Asymmetric co-located ranks: 1+1 + 5+1 = 8 GiB <= 9 GiB accepted (not 2 * 6 = 12 GiB).
         _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 9}, None)
         _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 7}, {"a"})
-        # Cross-host rejection: failing host raises ValueError, clean host raises RuntimeError.
+        # Cross-host rejection must let all ranks keep their current quota.
         _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 5}, {"b"})
         _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 6}, None)
         # Positive + zero write-behind on same host: both ranks raise ValueError on over-budget host.
@@ -1953,10 +1951,8 @@ class TestDiskWriteBehindHostBudget:
                         shares_device_memory=False,
                     )
                     return ("accepted", "")
-                except ValueError as exc:
+                except kv2._HostBudgetRejected as exc:
                     return ("value_error", str(exc))
-                except RuntimeError as exc:
-                    return ("runtime_error", str(exc))
 
             return self._run_two_rank_comm(tls, _w)
 
@@ -1981,7 +1977,7 @@ class TestDiskWriteBehindHostBudget:
             [snaps["a"], snaps["b"]], [4 * GiB, 18 * GiB], [(1 * GiB, 4 * GiB), (0, 8 * GiB)]
         )
         assert res_a[0][0] == "value_error" and "/p/a" in res_a[0][1]
-        assert res_a[1][0] == "runtime_error"
+        assert res_a[1][0] == "value_error" and "failed on another rank" in res_a[1][1]
 
         # Shared parent /p capped at 9 GiB: 2+8 = 10 > 9 fails on both ranks.
         res_p = _run_cg_budget(
@@ -2397,7 +2393,7 @@ class TestDiskWriteBehindHostBudget:
 
         monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", real_read_cgroup_snapshot)
         monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "host:probe-fault")
-        for fault_kind in ("cgroup_memerr", "limits_err"):
+        for fault_kind in ("cgroup_memerr", "limits_err", "page_table_err"):
             tls = threading.local()
             monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
 
@@ -2425,10 +2421,19 @@ class TestDiskWriteBehindHostBudget:
             def _probe_worker(rank: int):
                 tls.rank = rank
                 try:
-                    kv2._gather_node_host_budget(
+
+                    def page_table_bytes() -> tuple[int, int]:
+                        if fault_kind == "page_table_err" and rank == 1:
+                            raise ValueError("invalid page table setting")
+                        return (64 * MiB, 0)
+
+                    kv2._check_disk_write_behind_host_budget(
+                        64 * MiB,
+                        0,
+                        0,
                         SimpleNamespace(rank=rank, world_size=2, local_rank=rank),
-                        lambda _c: (64 * MiB, 0, True),
-                        error_what="probe test",
+                        shares_device_memory=False,
+                        initial_page_table_bytes=page_table_bytes,
                     )
                     return ("ok", None)
                 except Exception as exc:
@@ -2437,6 +2442,8 @@ class TestDiskWriteBehindHostBudget:
             res = self._run_two_rank_comm(tls, _probe_worker)
             if fault_kind == "cgroup_memerr":
                 assert res[1] == ("MemoryError", "cgroup probe")
+            elif fault_kind == "page_table_err":
+                assert res[1] == ("ValueError", "invalid page table setting")
             else:
                 assert res[1] == ("RuntimeError", "limits scalar probe")
             assert res[0][0] == "RuntimeError" and "another rank" in res[0][1]
@@ -2457,11 +2464,16 @@ class TestDiskWriteBehindHostBudget:
         # 1. Order-independent multi-mount cgroup v2 alias selection (I1-B2): AB == BA across
         #    normal, missing memory.max, invalid memory.max, and missing memory.current aliases,
         #    plus legitimate v2 subtree without memory controller enabled.
-        for case in ("ok", "missing", "invalid", "usage"):
+        for case in ("ok", "missing", "invalid", "usage", "fallback"):
             case_dir = tmp_path / f"cg_alias_{case}"
             mp_a, mp_b = case_dir / "a", case_dir / "b"
             (mp_a / "team" / "x").mkdir(parents=True)
-            (mp_b / "team" / "x").mkdir(parents=True)
+            (mp_b / "team").mkdir(parents=True)
+            if case == "fallback":
+                # Only the non-prefix alias exposes the limit. Both leaves share an inode.
+                (mp_b / "team" / "x").symlink_to(mp_a / "team" / "x")
+            else:
+                (mp_b / "team" / "x").mkdir()
             (mp_b / "team" / "memory.max").write_text("8192\n")
             (mp_b / "team" / "memory.current").write_text("0\n")
             (mp_b / "team" / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
@@ -2477,7 +2489,8 @@ class TestDiskWriteBehindHostBudget:
             proc_cg = case_dir / "cgroup"
             proc_cg.write_text("0::/team/x\n")
             line_a = f"10 1 0:20 / {mp_a} ro - cgroup2 cgroup2 rw\n"
-            line_b = f"11 1 0:20 / {mp_b} ro - cgroup2 cgroup2 rw\n"
+            root_b = "/other" if case == "fallback" else "/"
+            line_b = f"11 1 0:20 {root_b} {mp_b} ro - cgroup2 cgroup2 rw\n"
             snaps = []
             for lines in (line_a + line_b, line_b + line_a):
                 mi = case_dir / "mountinfo"
@@ -2744,7 +2757,7 @@ class TestDiskWriteBehindHostBudget:
                 return type(exc).__name__
 
         res_wb = self._run_two_rank_comm(tls, lambda i: _wb_reg_worker(i, rank1_local_err=None))
-        assert res_wb == ["ValueError", "ValueError"]
+        assert res_wb == [kv2._HostBudgetRejected.__name__] * 2
         res_err = self._run_two_rank_comm(
             tls, lambda i: _wb_reg_worker(i, rank1_local_err=ValueError("node reserve"))
         )
