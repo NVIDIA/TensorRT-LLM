@@ -58,7 +58,7 @@ driver version. For additional information, refer to the [CUDA Forward Compatibi
 
 ```bash
 # Install the public PyTorch build used by TensorRT LLM's stand-alone wheels.
-pip3 install torch==2.15.0 torchvision --index-url https://download.pytorch.org/whl/cu132
+pip3 install torch==2.16.0 torchvision --index-url https://download.pytorch.org/whl/cu132
 
 sudo apt-get -y install libopenmpi-dev python3-dev
 

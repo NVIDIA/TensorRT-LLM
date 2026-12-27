@@ -60,6 +60,12 @@ case "${ID}:${VERSION_ID}:${ARCH}" in
         download "ubuntu${VERSION_ID/./_}/aarch64/${package}"
         dpkg -i "${package}"
         ;;
+    ubuntu:26.04:x86_64)
+        # GDRCopy has no Ubuntu 26.04 package; install the Ubuntu 24.04 one.
+        package="libgdrapi_${GDRCOPY_VERSION}-1_amd64.Ubuntu24_04.deb"
+        download "ubuntu24_04/x64/${package}"
+        dpkg -i "${package}"
+        ;;
     ubuntu:26.04:aarch64)
         # GDRCopy ${GDRCOPY_VERSION} has no Ubuntu 26.04 package; install the Ubuntu 24.04 one.
         package="libgdrapi_${GDRCOPY_VERSION}-1_arm64.Ubuntu24_04.deb"

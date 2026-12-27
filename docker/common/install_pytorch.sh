@@ -26,8 +26,8 @@ fi
 
 # Use latest stable version from https://pypi.org/project/torch/#history
 # and closest to the version specified in
-# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-11.html#rel-26-11
-TORCH_VERSION="2.15.0"
+# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/
+TORCH_VERSION="2.16.0"
 SYSTEM_ID=$(grep -oP '(?<=^ID=).+' /etc/os-release | tr -d '"')
 
 prepare_environment() {

@@ -23,17 +23,17 @@ CUDA_VER="13.5" # the NGC PyTorch image's CUDA_VERSION, major.minor
 # PyTorch 2.x can compile with cuDNN v9.
 # Use published library versions matching the NGC PyTorch image. The checks below
 # retain preinstalled packages when they already match these versions.
-CUDNN_VER="9.28.0.42-1"
-NCCL_VER="2.32.6-1+cuda13.5"
-CUBLAS_VER="13.10.0.20-1"
+CUDNN_VER="9.29.0.40-1"
+NCCL_VER="2.32.7-1+cuda13.5"
+CUBLAS_VER="13.11.0.59-1"
 # Align with the pre-installed CUDA / NVCC / NVRTC versions from
 # https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html
-NVRTC_VER="13.5.37-1"
-CUDA_RUNTIME="13.5.37-1"
+NVRTC_VER="13.5.79-1"
+CUDA_RUNTIME="13.5.76-1"
 # Pin the cuda-compat that ships with CUDA_VER; the NGC PyTorch image reports a
 # CUDA_DRIVER_VERSION of its own that is typically never published as a package. The package
 # revision suffix is distro specific, so it is spelled out at each use site.
-CUDA_DRIVER_VERSION="620.70.06"
+CUDA_DRIVER_VERSION="620.70.10"
 
 for i in "$@"; do
     case $i in
