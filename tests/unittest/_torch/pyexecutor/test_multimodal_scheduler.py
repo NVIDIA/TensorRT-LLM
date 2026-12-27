@@ -1655,6 +1655,7 @@ def _make_v2_multimodal_scheduler(
 ) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.dkv = None
     manager.kv_connector_manager = None
     manager.completion_admission_blocked.return_value = False
     manager.reserve_context_completion.return_value = True
@@ -1843,6 +1844,20 @@ def test_wrapper_forwards_ctx_demote_threshold() -> None:
     _inner_v2_scheduler(scheduler)._ctx_demote_uncached_tokens = 7
     # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
     assert scheduler.ctx_demote_uncached_tokens == 7
+
+
+def test_wrapper_forwards_uncharged_park_ids() -> None:
+    assert _scheduler(max_batch_size=1, max_num_tokens=10).uncharged_park_ids == frozenset()
+
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=0,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+    )
+    _inner_v2_scheduler(scheduler)._uncharged_park_ids = frozenset({3})
+    # PyExecutor reads this to keep parks out of batch waiting and to check that each one parked.
+    assert scheduler.uncharged_park_ids == frozenset({3})
 
 
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])

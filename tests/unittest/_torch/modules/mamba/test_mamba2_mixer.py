@@ -45,6 +45,75 @@ def test_mamba2_mixer_post_load_weights_caches_derived_state():
     assert not hasattr(mixer, "_weights_transformed")
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("force_dynamic", [False, True])
+def test_mamba2_mixer_try_attach_nvfp4_scale_respects_dynamic_quantization(
+    force_dynamic: bool,
+) -> None:
+    mixer = Mamba2Mixer.__new__(Mamba2Mixer)
+    nn.Module.__init__(mixer)
+    scale = torch.tensor([2.0], dtype=torch.float32)
+    mixer.norm = SimpleNamespace(is_nvfp4=True, nvfp4_scale=None)
+    mixer.out_proj = SimpleNamespace(
+        has_nvfp4_activation_quantization=True,
+        force_dynamic_quantization=force_dynamic,
+        input_scale=scale,
+        pre_quant_scale=None,
+        requires_unquantized_activation=False,
+    )
+
+    mixer._try_attach_nvfp4_scale()
+
+    if force_dynamic:
+        assert mixer.norm.is_nvfp4 is False
+        assert mixer.norm.nvfp4_scale is None
+    else:
+        assert mixer.norm.is_nvfp4 is True
+        assert mixer.norm.nvfp4_scale is scale
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layer_type", ["M", "E"])
+@pytest.mark.parametrize("force_dynamic", [False, True])
+def test_nemotron_h_layer_try_attach_nvfp4_scale_respects_dynamic_quantization(
+    layer_type: str, force_dynamic: bool
+) -> None:
+    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHLayer
+
+    layer = NemotronHLayer.__new__(NemotronHLayer)
+    nn.Module.__init__(layer)
+    scale = torch.tensor([3.0], dtype=torch.float32)
+    linear = SimpleNamespace(
+        has_nvfp4_activation_quantization=True,
+        force_dynamic_quantization=force_dynamic,
+        input_scale=scale,
+        pre_quant_scale=None,
+        requires_unquantized_activation=False,
+    )
+    layer.layer_type = layer_type
+    layer.is_moe_layer = layer_type == "E"
+    layer.norm = SimpleNamespace(
+        is_nvfp4=True,
+        nvfp4_scale=None,
+        return_hp_output=layer_type == "E",
+    )
+    if layer_type == "M":
+        layer.mixer = SimpleNamespace(in_proj=linear)
+    else:
+        layer.mixer = SimpleNamespace(shared_experts=SimpleNamespace(up_proj=linear))
+
+    layer._try_attach_nvfp4_scale()
+
+    if force_dynamic:
+        assert layer.norm.is_nvfp4 is False
+        assert layer.norm.return_hp_output is False
+        assert layer.norm.nvfp4_scale is None
+    else:
+        assert layer.norm.is_nvfp4 is True
+        assert layer.norm.nvfp4_scale is scale
+        assert layer.norm.return_hp_output is (layer_type == "E")
+
+
 # Non-MTP decode through flashinfer: 16 heads x 64, 2 groups x 128, so the x/B/C
 # column views of zxbcdt start 128-byte aligned.
 _BATCH, _SLOTS = 8, 20

@@ -9,10 +9,12 @@ import inspect
 import weakref
 from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
     Hashable,
+    Iterator,
     List,
     Optional,
     Protocol,
@@ -32,6 +34,9 @@ from ..nccl_window_graph import nccl_window_graph_capture
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..utils import make_weak_ref
 
+if TYPE_CHECKING:
+    from .ulysses_ce_context import HeadChunkedUlysses
+
 # Extra-key values the runner resolved host-side for the call it is currently
 # capturing. CUDA-graph capture forbids device-to-host syncs, so anything a
 # forward would otherwise derive from a CUDA tensor with `.item()` -- the
@@ -41,6 +46,37 @@ from ..utils import make_weak_ref
 _RESOLVED_EXTRA_KEYS: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
     "cuda_graph_resolved_extra_keys", default=None
 )
+_CE_REPLAY_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cuda_graph_ce_replay_scope", default=False
+)
+_WARMUP_CAPTURE_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cuda_graph_warmup_capture_scope", default=False
+)
+
+
+@contextlib.contextmanager
+def cuda_graph_warmup_scope() -> Iterator[None]:
+    """Exempt warmup captures from the runner-wide ``max_graphs`` cap."""
+    token = _WARMUP_CAPTURE_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _WARMUP_CAPTURE_SCOPE.reset(token)
+
+
+def in_cuda_graph_runner_scope() -> bool:
+    """Whether a VisualGen runner with a CE replay hook owns this capture."""
+    return _CE_REPLAY_SCOPE.get()
+
+
+@contextlib.contextmanager
+def ce_graph_runner_scope(has_replay_hook: bool) -> Iterator[None]:
+    """Allow CE capture only when this runner orders its future replays."""
+    token = _CE_REPLAY_SCOPE.set(has_replay_hook)
+    try:
+        yield
+    finally:
+        _CE_REPLAY_SCOPE.reset(token)
 
 
 def resolved_extra_key(name: str) -> Any:
@@ -82,6 +118,9 @@ class ExtraKeyFn(Protocol):
     def __call__(self, *args: Any, **kwargs: Any) -> Optional[Hashable]: ...
 
 
+DEFAULT_MAX_CACHED_GRAPHS = 16
+
+
 @dataclass
 class CUDAGraphRunnerConfig:
     """Configuration for the CUDAGraphRunner."""
@@ -95,6 +134,13 @@ class CUDAGraphRunnerConfig:
     3. True, eligible   → capture (if new) or replay
     """
     cuda_graph_mem_pool: Any = None
+    # Maximum graphs retained by this runner for post-warmup captures (None disables the cap).
+    # Warmup passes run inside cuda_graph_warmup_scope() and are exempt.
+    max_graphs: Optional[int] = DEFAULT_MAX_CACHED_GRAPHS
+
+    def __post_init__(self) -> None:
+        if self.max_graphs is not None and self.max_graphs < 1:
+            raise ValueError("CUDA graph runner max_graphs must be positive or None")
 
 
 class SharedGraphPool:
@@ -127,6 +173,7 @@ class CUDAGraphRunner:
     """
 
     WARMUP_STEPS = 2
+    _warned_max_graphs: bool = False
 
     def __init__(
         self,
@@ -140,6 +187,7 @@ class CUDAGraphRunner:
         self._shared_pool = shared_pool
         self._extra_key_fns: Dict[str, ExtraKeyFn] = {}
         self._extra_key_capture_limits: Dict[str, int] = {}
+        self._warned_max_graphs: bool = False
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         self.graph_outputs: Dict[KeyType, Any] = {}  # weak refs
@@ -152,6 +200,43 @@ class CUDAGraphRunner:
         self.static_inputs: Dict[KeyType, Tuple[List[Any], Dict[str, Any]]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
         self._capture_stream: Optional[torch.cuda.Stream] = None
+        # Pipelines with external scratch can order replay after the last eager or
+        # graph use before static inputs are copied and the graph is launched.
+        self.before_replay: Optional[Callable[[], None]] = None
+        self._ce_replay_hook: Optional[Callable[[], None]] = None
+        self._ce_use_counts: Optional[Callable[[], Dict["HeadChunkedUlysses", int]]] = None
+        self._graph_ce_exchanges: Dict[KeyType, Tuple["HeadChunkedUlysses", ...]] = {}
+
+    def set_ce_replay_hook(
+        self,
+        hook: Callable[[], None],
+        *,
+        use_counts: Optional[Callable[[], Dict["HeadChunkedUlysses", int]]] = None,
+    ) -> None:
+        """Register CE scratch handoff and optional per-exchange capture accounting."""
+        if self.graphs:
+            raise RuntimeError(
+                "CUDA graph CE replay hooks must be registered before graph capture."
+            )
+        self._ce_replay_hook = hook
+        self._ce_use_counts = use_counts
+
+    def _record_ce_capture(self, key: KeyType, before: Dict["HeadChunkedUlysses", int]) -> None:
+        if self._ce_use_counts is not None:
+            after = self._ce_use_counts()
+            self._graph_ce_exchanges[key] = tuple(
+                exchange for exchange, count in after.items() if count > before.get(exchange, 0)
+            )
+
+    def _prepare_replay(self, key: KeyType) -> None:
+        if self.before_replay is not None:
+            self.before_replay()
+        if self._ce_replay_hook is not None:
+            if self._ce_use_counts is None:
+                self._ce_replay_hook()
+            else:
+                for exchange in self._graph_ce_exchanges[key]:
+                    exchange.before_graph_replay()
 
     def register_extra_key_fn(
         self, name: str, fn: ExtraKeyFn, *, max_graphs: Optional[int] = None
@@ -178,6 +263,19 @@ class CUDAGraphRunner:
     def _within_capture_limits(self, key: KeyType) -> bool:
         # Keep captured outputs alive: callers may still hold a CFG branch's
         # weak output reference while invoking the other branch with a new key.
+        max_graphs = self.config.max_graphs
+        if (
+            max_graphs is not None
+            and not _WARMUP_CAPTURE_SCOPE.get()
+            and len(self.graphs) >= max_graphs
+        ):
+            if not self._warned_max_graphs:
+                self._warned_max_graphs = True
+                logger.warning(
+                    f"CUDAGraphRunner reached max_graphs={max_graphs}; "
+                    f"running uncaptured key {key} eagerly."
+                )
+            return False
         names = {name for name, _ in key}
         for name, limit in self._extra_key_capture_limits.items():
             if (
@@ -253,7 +351,10 @@ class CUDAGraphRunner:
         # Warmup and capture both see the host-resolved extra keys, so a
         # forward that needs the dense-prefix phase reads it from here instead
         # of syncing a CUDA tensor -- which capture would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             caller_stream = torch.cuda.current_stream()
             stream_owner = self._shared_pool if self._shared_pool is not None else self
             if stream_owner._capture_stream is None:
@@ -273,8 +374,10 @@ class CUDAGraphRunner:
                 caller_stream.wait_stream(capture_stream)
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool, stream=capture_stream):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -292,6 +395,7 @@ class CUDAGraphRunner:
         args: Tuple[Any, ...],
         kwargs: Dict[str, Any],
     ) -> Any:
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
 
         for i, arg in enumerate(args):
@@ -313,9 +417,10 @@ class CUDAGraphRunner:
         """Wrap a callable with CUDA graph capture/replay.
 
         Returns a drop-in replacement that:
-        - On first call with a new graph key: captures a graph
+        - On first call with a new graph key: captures a graph (up to ``max_graphs``
+          post-warmup; warmup captures are exempt)
         - On subsequent calls with the same graph key: replays the graph
-        - Falls back to eager if disabled
+        - Falls back to eager if disabled or past capture limits
         """
 
         @functools.wraps(fn)
@@ -337,6 +442,8 @@ class CUDAGraphRunner:
 
     def clear(self):
         """Releases all captured graphs and the associated memory pool."""
+        self._graph_ce_exchanges.clear()
+        self._warned_max_graphs = False
         if not self.graphs:
             return
         for graph in self.graphs.values():
@@ -503,7 +610,10 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         # writes, and state a block builds on its first call for a shape (VC-Attention's
         # token grouping) comes from the same data as in eager mode.
         probe = [_probe_copy(arg) for arg in args]
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             with discard_nccl_window_tensor_outputs((probe, {})):
                 fn(*probe)
         torch.cuda.synchronize()
@@ -552,6 +662,7 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         return output
 
     def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        self._prepare_replay(key)
         static_args, _ = self.static_inputs[key]
         copies = [  # a chained input already is the graph's buffer
             (static, arg) for arg, static in zip(args, static_args) if not arg.is_set_to(static)

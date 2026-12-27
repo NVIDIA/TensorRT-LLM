@@ -154,7 +154,7 @@ _K3_DISABLE_MIN_LATENCY_LATENT_PROJ = (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from ...llmapi.llm_args import DecodingBaseConfig
+    from ...llmapi.llm_args import SpeculativeConfig
 
 # Identity-RoPE table positions for the MLA backends. K3 is NoPE (the table
 # holds cos=1/sin=0), but the chunked-context path indexes the table by
@@ -2932,7 +2932,7 @@ class KimiLinearForCausalLM(
         self,
         model_config: ModelConfig,
         cfg: "PretrainedConfig",
-        spec_config: Optional["DecodingBaseConfig"],
+        spec_config: Optional["SpeculativeConfig"],
     ) -> None:
         """Validate helix preconditions and stage the dual-mapping swap.
 

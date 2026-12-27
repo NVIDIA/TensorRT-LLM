@@ -478,6 +478,7 @@ def _make_manager_for_cache_tier_test(
     remote_donor: object | None = None,
     manager_cls: type = KVCacheManagerV2,
     kv_connector_manager: object | None = None,
+    enable_dkv: bool = False,
 ) -> tuple[KVCacheManagerV2, Mock]:
     impl_constructor = Mock(side_effect=impl_side_effect)
     if mapping is None:
@@ -588,6 +589,7 @@ def _make_manager_for_cache_tier_test(
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=remote_donor,
             kv_connector_manager=kv_connector_manager,
+            enable_dkv=enable_dkv,
         )
     return manager, impl_constructor
 
@@ -2271,6 +2273,27 @@ class TestRemoteTierInitStatus:
         return donor, add_remote_level
 
     @pytest.mark.cpu_only
+    def test_dkv_context_keeps_the_remote_level_below_the_gpu(self, tmp_path) -> None:
+        config = self._config(tmp_path, level={"size": 16 << 20}, transport={"kind": "fabric"})
+        dist = Mock()
+        dist.allreduce.side_effect = lambda value, op: value
+        impl = Mock(cache_tier_list=[CacheTier.GPU_MEM, CacheTier.REMOTE])
+        with patch.object(Distributed, "get", return_value=dist):
+            manager, constructor = _make_manager_for_cache_tier_test(
+                config,
+                [impl],
+                mapping=Mapping(world_size=8, cp_size=8),
+                enable_dkv=True,
+                is_disagg=True,
+            )
+        assert manager.has_remote_cache_level
+        gpu, remote = constructor.call_args.args[0].cache_tiers
+        assert isinstance(gpu, GpuCacheTierConfig)
+        assert remote.tier == CacheTier.REMOTE
+        assert remote.quota == 16 << 20
+        assert manager.dkv is not None and manager.dkv.life_cycles == (0,)
+
+    @pytest.mark.cpu_only
     def test_the_manager_waits_for_its_donation_once_its_claims_are_done(self, tmp_path) -> None:
         """Without the estimation the target starts the donation itself: it is placed before warmup and capture."""
         donor, add_remote_level = self._starting_donor()
@@ -2628,20 +2651,21 @@ class TestRemoteTierInitStatus:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["helix", "dkv", "disagg-helix-pp"])
 @pytest.mark.parametrize("peer_failed", [False, True])
-def test_agg_helix_gpu_only_init_syncs_status_across_ranks(peer_failed: bool) -> None:
-    """Aggregated helix has no host tier but must still agree on init success.
-
-    Without the sync, a rank that failed to allocate raises alone and its peers
-    carry on into collectives that never complete.
-    """
+def test_gpu_only_init_syncs_status_across_ranks(peer_failed: bool, mode: str) -> None:
+    """A GPU allocation failure on one rank must stop every rank before peer access."""
     local_impl = Mock()
-    helix_mapping = Mapping(
-        world_size=2,
-        rank=0,
-        cp_size=2,
-        cp_config={"cp_type": CpType.HELIX},
-    )
+    enable_dkv = mode == "dkv"
+    is_disagg = mode == "disagg-helix-pp"
+    if enable_dkv:
+        mapping = Mapping(world_size=2, tp_size=2)
+    else:
+        # The first pipeline stage must join even if only the last stage has draft layers.
+        pp = 2 if is_disagg else 1
+        mapping = Mapping(
+            world_size=2 * pp, cp_size=2, pp_size=pp, cp_config={"cp_type": CpType.HELIX}
+        )
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     status = _KVCacheManagerInitStatus.ABORT if peer_failed else _KVCacheManagerInitStatus.OK
     dist = Mock()
@@ -2662,12 +2686,20 @@ def test_agg_helix_gpu_only_init_syncs_status_across_ranks(peer_failed: bool) ->
         )
         if peer_failed:
             with pytest.raises(RuntimeError, match="failed on another rank"):
-                _make_manager_for_cache_tier_test(config, [local_impl], mapping=helix_mapping)
+                _make_manager_for_cache_tier_test(
+                    config,
+                    [local_impl],
+                    mapping=mapping,
+                    enable_dkv=enable_dkv,
+                    is_disagg=is_disagg,
+                )
             local_impl.shutdown.assert_called_once_with()
         else:
-            _make_manager_for_cache_tier_test(config, [local_impl], mapping=helix_mapping)
+            _make_manager_for_cache_tier_test(
+                config, [local_impl], mapping=mapping, enable_dkv=enable_dkv, is_disagg=is_disagg
+            )
 
-    sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, helix_mapping)
+    sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, mapping)
 
 
 @pytest.mark.parametrize("add_secondary_gpu_tier", [False, True])
@@ -2862,15 +2894,16 @@ def test_swa_branch_snapshot_point(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("record", "is_dummy_request", "num_lookup_tokens", "points", "expected"),
+    ("record", "is_dummy_request", "num_lookup_tokens", "points", "expected", "block", "fork"),
     [
-        (True, False, 999, [], [512]),
+        (True, False, 999, [], [512], 64, 512),
+        (True, False, 999, [], [128], 128, 200),
         # A later lookup that matches in full clears the earlier point.
-        (True, False, 512, [256], []),
+        (True, False, 512, [256], [], 64, 512),
         # A resumed cache does no lookup and keeps the point.
-        (True, False, None, [256], [256]),
-        (False, False, 999, [], []),
-        (True, True, 999, [], []),
+        (True, False, None, [256], [256], 64, 512),
+        (False, False, 999, [], [], 64, 512),
+        (True, True, 999, [], [], 64, 512),
     ],
 )
 def test_record_branch_snapshot_point(
@@ -2879,10 +2912,13 @@ def test_record_branch_snapshot_point(
     num_lookup_tokens: int | None,
     points: list[int],
     expected: list[int],
+    block: int,
+    fork: int,
 ) -> None:
     manager = make_host_cache_manager()
     manager._record_branch_snapshots = record
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = block
     request = LlmRequest(
         request_id=1,
         max_new_tokens=1,
@@ -2893,8 +2929,8 @@ def test_record_branch_snapshot_point(
     request.is_dummy_request = is_dummy_request
     request.expect_snapshot_points = points
     kv_cache = Mock(num_committed_tokens=0)
-    kv_cache._get_num_reusable_tokens_before_pruning.return_value = 512
-    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = 512
+    kv_cache._get_num_reusable_tokens_before_pruning.return_value = fork
+    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = fork
 
     manager._record_branch_snapshot_point(
         request,
@@ -7959,6 +7995,7 @@ def _make_fresh_fill_manager(
     manager._fresh_fill_announced = True
     manager.kv_cache_map = {1: kv_cache}
     manager.tokens_per_block = TOKENS_PER_BLOCK
+    manager._ledger_tokens_per_block = TOKENS_PER_BLOCK
     manager.num_pools = 1
     manager.pp_layers = [0]
     manager.layer_offsets = {0: 0}
@@ -8017,12 +8054,14 @@ def test_fresh_fill_covers_pages_on_allocation(monkeypatch: pytest.MonkeyPatch) 
     ]
 
 
-def test_fresh_fill_skips_committed_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_fresh_fill_skips_committed_prefix(monkeypatch: pytest.MonkeyPatch, ranks: int) -> None:
     """Pages holding the reused prefix carry a correct answer; writing the
     pattern over them would corrupt it rather than diagnose anything."""
     buffer = torch.zeros(8, 2)
-    kv_cache = _FreshFillKVCache([2, 5], num_committed_tokens=TOKENS_PER_BLOCK)
+    kv_cache = _FreshFillKVCache([2, 5], num_committed_tokens=TOKENS_PER_BLOCK * ranks)
     manager = _make_fresh_fill_manager(buffer, kv_cache, monkeypatch)
+    manager._ledger_tokens_per_block = TOKENS_PER_BLOCK * ranks
 
     manager._fill_fresh_kv_pages(1)
     assert torch.equal(buffer[2], torch.zeros(2))

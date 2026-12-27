@@ -35,7 +35,7 @@ profiles:
 | `qwen3_5-for-conditional-generation-bf16-complete-v1` | `Qwen3_5VLModel` | `Qwen3_5ForConditionalGeneration` / `qwen3_5` | Complete model | 1 | `trtllm-qwen3_5-dense-vl-complete-layout-v1` | Single-node dense BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, fused QK-norm/M-RoPE, untied embeddings, TP=1 or 2, PP/CP=1, no LoRA, sparse attention, attention DP, speculative mode, or separately loaded draft model |
 | `qwen3-moe-for-causal-lm-bf16-cutlass-target-v1` | `Qwen3MoeForCausalLM` | `Qwen3MoeForCausalLM` / `qwen3_moe` | Target model | 1 | `trtllm-qwen3-moe-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, default fused QK-norm/RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `deepseek-v3-for-causal-lm-bf16-cutlass-target-v1` | `DeepseekV3ForCausalLM` | `DeepseekV3ForCausalLM` / `deepseek_v3` | Target model | 1 | `trtllm-deepseek-v3-mla-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, a dense first layer and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
-| `qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen3_5MoeVLModel` | `Qwen3_5MoeForConditionalGeneration` / `qwen3_5_moe` | Complete model | 1 | `trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
+| `qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen3_5MoeVLModel` | `Qwen3_5MoeForConditionalGeneration` / `qwen3_5_moe` | Complete model | 1 | `trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1, 2 or 4, MoE TP=1, 2 or 4 and MoE EP=1, 2 or 4 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1` | `GlmMoeDsaForCausalLM` | `GlmMoeDsaForCausalLM` / `glm_moe_dsa` | Target model | 1 | `trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and `weights_proj` projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 
 The registry matches the exact root class, the architecture/model type captured
@@ -140,15 +140,19 @@ backend and partition pins: every decoder layer holds a replicated router,
 CUTLASS routed experts, a fused shared expert, and a replicated shared-expert
 gate. Qwen3.5-35B-A3B is the qualified canary; Qwen3.6-35B-A3B declares the same
 identity and layout. FP8 and GPTQ variants fall back. Qwen3.5-122B-A10B shares
-the identity and the per-layer tensor layout, so it qualifies wherever TP=2 holds
-its roughly 234 GiB of BF16 weights, which takes GPUs with more than about 120 GiB
-of memory each, such as B200 or B300; the Qwen3.5-35B-A3B rows exercise that
-layout and no row loads the 122B. Qwen3.5-397B-A17B shares the identity too,
-but its BF16 weights need TP greater than 2 on every current GPU, and a
-deployment at TP greater than 2 falls back at the TP constraint. The text-only
+the identity and the per-layer tensor layout. It qualifies wherever TP=2 or TP=4
+holds its roughly 234 GiB of BF16 weights. At TP=2 that takes GPUs with more
+than about 120 GiB of memory each, such as B200 or B300. At TP=4 it takes about
+59 GiB per GPU, which H200 holds. Qwen3.5-397B-A17B shares the identity too. At
+TP=4 its roughly 807 GB of BF16 weights take about 188 GiB per GPU. It qualifies
+on GPUs with more memory than that, such as B300 or GB300. The Qwen3.5-35B-A3B
+rows exercise the TP=2 and TP=4 layouts, and no row loads the 122B or the 397B.
+A deployment at TP greater than 4 falls back at the TP constraint. The text-only
 `Qwen3_5MoeForCausalLM` root is a different identity and falls back. The profile
 pins the CUTLASS MoE backend, which `moe_config.backend: AUTO` selects for BF16
-weights, and admits MoE TP=2 and MoE EP=2 at TP=2 like the Qwen3 MoE profile.
+weights. At TP=2 it admits MoE TP=2 or MoE EP=2, like the Qwen3 MoE profile. At
+TP=4 it admits MoE TP=4 (the default), MoE TP=2 x MoE EP=2
+(`moe_expert_parallel_size: 2`), or MoE EP=4 (`moe_expert_parallel_size: 4`).
 Qwen3.5-35B-A3B holds about 66 GiB of BF16 weights after loading, so a TP=1
 donor or receiver needs an 80 GB GPU. The stacked expert tensors of the checkpoint are
 unfused into the CUTLASS layout while loading; the receiver never loads, and the
@@ -267,7 +271,8 @@ formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
 cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
 TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
 other than the GLM-5 DSA layout, attention DP, multi-node transfer, and
-speculative decoding require separate qualification rows. The Qwen3 FP8
+speculative decoding require separate qualification rows. The Qwen3.5 MoE
+vision-language root also qualifies TP=4. The Qwen3 FP8
 block-scale and GLM-5 profiles are pinned to SM90 because their realized weight
 and scale layouts differ on other GPU architectures. Each profile also pins its
 qualified RoPE realization: Llama, Qwen2, Mistral, Phi3, DeepSeek-V3, and GLM-5
@@ -362,8 +367,13 @@ Exact-token comparison roles opt in with `--exact-token-comparison`, requesting
 in the parent environment. Model dtype and the full prompt workload stay
 unchanged. Accuracy-evaluation workers and their unscored donors retain their
 inherited attention configuration.
-Each role submits the eight prompts in one `LLM.generate` call; request arrival
-can still split them into different executor batches between roles.
+Each exact-token comparison role submits one prompt per `LLM.generate` call.
+It completes that generation before it submits the next prompt.
+This fixes the request count at one for the comparison.
+All donor/receiver qualification rows use this mode, including TP2 and MoE-EP rows.
+These rows do not compare concurrent requests across the three roles.
+They cannot detect an output error that occurs only when requests execute together.
+Other worker modes retain batched generation.
 Vision-language rows use an image probe instead of token-ID prompts: each of
 `seashore.png` and `inpaint.png` from `LLM_MODELS_ROOT/multimodals/test_data`
 is asked the same four questions, so every role also runs the vision encoder
@@ -445,11 +455,14 @@ the default `Qwen3/Qwen3-30B-A3B` checkpoint. The DeepSeek-V3 rows use
 `deepseek-v3-bf16-tp2-ep2` (MoE EP=2), with `TRTLLM_MX_DEEPSEEK_V3_MODEL`
 overriding the default `DeepSeek-V3-Lite/bf16` checkpoint. The TP=1 row needs a
 GPU with at least 80 GB of memory, as the Qwen3 MoE TP=1 row does. The Qwen3.5
-MoE rows use `qwen3_5-moe-bf16-tp1`, `qwen3_5-moe-bf16-tp2` (MoE TP=2), and
-`qwen3_5-moe-bf16-tp2-ep2` (MoE EP=2), with `TRTLLM_MX_QWEN3_5_MOE_MODEL`
-overriding the default `Qwen3.5-35B-A3B` checkpoint; they probe with images, and
-their TP=1 row holds about 66 GiB of weights after loading (about 71 GiB at the
-memory-profiling peak), so it also needs an 80 GB GPU. The GLM-5 rows use
+MoE rows are `qwen3_5-moe-bf16-tp1`, `qwen3_5-moe-bf16-tp2` (MoE TP=2),
+`qwen3_5-moe-bf16-tp2-ep2` (MoE EP=2), `qwen3_5-moe-bf16-tp4` (MoE TP=4),
+`qwen3_5-moe-bf16-tp4-ep2` (MoE TP=2 x MoE EP=2), and `qwen3_5-moe-bf16-tp4-ep4`
+(MoE EP=4). `TRTLLM_MX_QWEN3_5_MOE_MODEL` overrides their default
+`Qwen3.5-35B-A3B` checkpoint. They probe with images. Their TP=1 row holds about
+66 GiB of weights after loading and about 71 GiB at the memory-profiling peak.
+Thus it also needs an 80 GB GPU. The model has two KV heads, fewer than the four
+ranks of TP=4, so in the TP=4 rows two ranks hold each KV head. The GLM-5 rows use
 `glm5-fp8-block-tp1`, `glm5-fp8-block-tp2` (MoE TP=2), and
 `glm5-fp8-block-tp2-ep2` (MoE EP=2), with `TRTLLM_MX_GLM5_MODEL` overriding the
 default `GLM-5-FP8` checkpoint. Every role of these rows loads only the first
@@ -476,8 +489,8 @@ Qwen3 profile rows `qwen3-tied-bf16-tp1` / `qwen3-tied-bf16-tp2` load the tied
 Qwen3-4B checkpoint, with an optional model path override in
 `TRTLLM_MX_QWEN3_TIED_MODEL`.
 
-The H100 stages run isolated Redis and ModelExpress 0.5.1 servers as pod
-sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
+The H100 and H200 stages run isolated Redis and ModelExpress 0.5.1 servers as
+pod sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
 tiered so that pull requests pay for one lightweight end-to-end canary while
 every qualified family still runs on each main commit:
 
@@ -486,6 +499,7 @@ every qualified family still runs on each main commit:
 | `DGX_H100-2_GPUs-PyTorch-ModelExpress-1` | Pre-merge and post-merge | `llama-bf16-tp1` and `test_mx_source_identity_gate.py` |
 | `DGX_H100-2_GPUs-PyTorch-ModelExpress-Post-Merge-1` | Post-merge only | The other TP=1 rows and the accuracy canaries below |
 | `DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | Every TP=2 row |
+| `DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | Every TP=4 row |
 | `DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | `llama-bf16-tp1` and `qwen3-bf16-tp1` on Blackwell |
 
 Every ModelExpress stage is multi-GPU, so running any of them on a pull
@@ -506,6 +520,13 @@ multi-GPU runs:
 /bot run --stage-list "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1"
 ```
 
+A TP=4 row needs eight GPUs, a TP=4 donor and a TP=4 receiver, so the TP=4
+rows run in their own on-demand stage on 8xH200:
+
+```text
+/bot run --stage-list "DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1"
+```
+
 The Blackwell stage runs under Slurm, where there are no Kubernetes sidecars:
 the job starts Redis and the ModelExpress server as extra steps from the same
 images, on ports chosen per job (see
@@ -518,10 +539,10 @@ images, on ports chosen per job (see
 
 All stages set `TRTLLM_MX_E2E_REQUIRED=1`, so missing service, model,
 client, or NIXL prerequisites fail instead of skipping. Do not grow pre-merge
-coverage with each new family: its TP=1 row belongs in the `post_merge` block of
-`tests/integration/test_lists/test-db/l0_model_express.yml` and its TP=2 row
-in the on-demand stage, while the pre-merge block keeps a single
-representative row.
+coverage with each new family. Put its TP=1 row in the `post_merge` block of
+`tests/integration/test_lists/test-db/l0_model_express.yml`. Put its TP=2 rows
+in the four-GPU on-demand stage. Put any TP=4 rows in the eight-GPU on-demand
+stage. Keep a single representative row in the pre-merge block.
 
 ### Accuracy Canaries (Post-Merge)
 
@@ -600,6 +621,14 @@ alias relationship, one-shot transform result, or receiver-side
 `setup_aliases()`/`cache_derived_state()` interpretation. Keep the existing ID
 for implementation-only changes that preserve all of those observable
 semantics.
+
+Admitting a new partition, such as a new TP size, keeps the ID when no
+partition that the profile already admits changes its layout. Builds that
+predate the change do not admit the new partition, so they never publish or
+receive it. `SourceIdentity` records the parallel sizes, the rank indices, and
+the shape and dtype of each local tensor. Thus, except under the `ENFORCE`
+identity policy, a receiver does not take weights from a donor of another
+partition. Describe the layout of the new partition at the definition of the ID.
 
 When adding an ABI ID:
 

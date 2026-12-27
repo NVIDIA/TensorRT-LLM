@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     producer,
 )
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
@@ -237,8 +238,19 @@ def test_rope_dim_follows_rope_params():
 
 
 def test_sm107_keeps_its_dep_generation_target(m31_checkpoint, monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
     monkeypatch.setenv("TRTLLM_M3_KV_POOL_ZERO_INIT", "1")
     model_config, llm_args = _deployment()
+    model_config.lora_config = None
+    model_config.quant_config = QuantConfig(quant_algo=QuantAlgo.MXFP8)
+    experts = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+    model_config.quant_config_dict = {
+        f"model.layers.{idx}.block_sparse_moe.experts": experts
+        for idx, routed in enumerate(model_config.pretrained_config.text_config.moe_layer_freq)
+        if routed
+    }
     target = routing.route(model_config, llm_args, _SM107)
     assert target.__name__ == "ModelingV2MiniMaxM31FlashNvfp4Sm107Dep"
 

@@ -75,6 +75,7 @@ def test_waiter_snapshot_survives_inflight_pp_schedule_pass(monkeypatch):
     cache = Cache()
     manager = object.__new__(Manager)
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = manager.tokens_per_block
     manager.vocab_size = None
     manager.kv_cache_map = {13: cache}
     manager.num_extra_kv_tokens = 0

@@ -1175,8 +1175,9 @@ class AttentionForwardArgs:
     mrope_rotary_cos_sin: Optional[torch.Tensor] = None
     mrope_position_deltas: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
     softmax_stats_tensor: Optional[torch.Tensor] = None
-    # Output tag: a provider may write compact base-2 LSE into the first half
-    # of the caller's pair-capacity buffer. Other providers retain max/sum.
+    # Prepared decode requests compact base-2 LSE with a [tokens, heads] buffer.
+    # Providers can also set this tag when writing LSE into the first half of
+    # a [tokens, heads, 2] max/sum buffer.
     softmax_stats_is_lse: bool = False
     attention_sinks: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
     cu_q_seqlens: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
@@ -1185,8 +1186,9 @@ class AttentionForwardArgs:
         dtype=torch.uint32)
     # Locality domain this call runs against; -1 means the whole batch.
     locality_domain_id: int = -1
-    mla_bmm1_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
-    mla_bmm2_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
+    # Device scales for QK [scale, scale * log2(e)] and PV [scale].
+    bmm1_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
+    bmm2_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
     quant_q_buffer: Optional[torch.Tensor] = None
     cross_kv: Optional[torch.Tensor] = None
     relative_attention_bias: Optional[torch.Tensor] = None
@@ -1269,6 +1271,8 @@ class AttentionForwardArgs:
         stats = self.softmax_stats_tensor
         if stats is None or not self.softmax_stats_is_lse:
             return stats
+        if stats.dim() == 2:
+            return stats.unsqueeze(-1)
         return stats.view(-1)[:stats.numel() // 2].view(*stats.shape[:-1], 1)
 
     @property
@@ -1301,16 +1305,27 @@ def merge_attention_forward_args(
         forward_args: Optional[AttentionForwardArgs],
         kwargs: Dict[str, Any]) -> AttentionForwardArgs:
     """Merge legacy attention kwargs into explicit forward arguments."""
+    if not kwargs:
+        if forward_args is not None:
+            return forward_args
+        return AttentionForwardArgs()
+    if "mla_bmm1_scale" in kwargs or "mla_bmm2_scale" in kwargs:
+        kwargs = kwargs.copy()
+        for name in ("bmm1_scale", "bmm2_scale"):
+            legacy_name = f"mla_{name}"
+            if legacy_name in kwargs:
+                if name in kwargs:
+                    raise ValueError(
+                        f"Pass only one of {name} and {legacy_name}")
+                kwargs[name] = kwargs.pop(legacy_name)
     unknown_kwargs = sorted(set(kwargs) - _ATTENTION_FORWARD_ARGS_FIELDS)
     if unknown_kwargs:
         raise ValueError(
             f"Unknown attention forward arguments: {unknown_kwargs}")
     if forward_args is not None:
-        if kwargs:
-            raise ValueError(
-                "Pass attention forward options either through forward_args "
-                f"or as legacy kwargs, not both: {sorted(kwargs)}")
-        return forward_args
+        raise ValueError(
+            "Pass attention forward options either through forward_args "
+            f"or as legacy kwargs, not both: {sorted(kwargs)}")
     return AttentionForwardArgs(**kwargs)
 
 

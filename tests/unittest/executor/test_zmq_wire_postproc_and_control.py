@@ -183,7 +183,7 @@ def test_control_round_trip(
     assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
-    assert (info.server.version.major, info.server.version.minor) == (1, 3)
+    assert (info.server.version.major, info.server.version.minor) == (1, 4)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build
     assert info.capabilities.model.vocab_size == 256
@@ -1302,7 +1302,7 @@ def test_proxy_control_and_admin(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         assert proxy._engine_max_seq_len == worker.max_seq_len
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
@@ -2214,7 +2214,11 @@ def test_frontend_terminal_failure_bypasses_blocked_formatter(
         assert release.wait(5)
         return "late result"
 
-    monkeypatch.setattr(frontend_postproc, "release_undelivered_response", discarded.put)
+    monkeypatch.setattr(
+        frontend_postproc,
+        "release_undelivered_response",
+        lambda item: discarded.put(item) if hasattr(item, "client_id") else None,
+    )
     proxy = _proxy("strict", os.urandom(32))
     proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
     pool = proxy._frontend_postproc_pool
@@ -2272,6 +2276,46 @@ def test_frontend_terminal_failure_bypasses_blocked_formatter(
         pool._shards[0].thread.join(timeout=2)
 
 
+def test_frontend_postproc_fail_clears_shard_record_and_completion_state() -> None:
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    proxy = _proxy("strict", os.urandom(32))
+    proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
+    pool = proxy._frontend_postproc_pool
+    assert pool is not None
+    shard = pool._shards[0]
+
+    async def run() -> None:
+        req1 = proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=4), streaming=True))
+        _dispatch(proxy, req1.request_id, "tok1", final=False)
+        first = await asyncio.wait_for(req1.aqueue.get(), timeout=2)
+        assert first is not None
+        assert req1.request_id in shard.processor._records
+        assert (req1.request_id, 0) in shard.completion_state
+
+        pool.fail(
+            req1,
+            ErrorResponse(req1.request_id, "slow consumer", req1.request_id),
+            proxy._retire_postprocessed_result,
+        )
+        err_item = await asyncio.wait_for(req1.aqueue.get(), timeout=2)
+        assert isinstance(err_item, ErrorResponse)
+
+        # Let the shard drain req1's cleanup item by processing a second request.
+        req2 = proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2), streaming=False))
+        _dispatch(proxy, req2.request_id, "done", final=True)
+        await asyncio.wait_for(req2.aresult(), timeout=2)
+
+        assert req1.request_id not in shard.processor._records
+        assert (req1.request_id, 0) not in shard.completion_state
+
+    try:
+        asyncio.run(run())
+    finally:
+        proxy.shutdown()
+        shard.thread.join(timeout=2)
+
+
 def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2316,7 +2360,7 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
         proxy.shutdown()
 
 
-@pytest.mark.parametrize("peer_minor", [1, 2, 3])
+@pytest.mark.parametrize("peer_minor", [1, 2, 3, 4])
 def test_launcher_uses_frontend_postprocessing_when_strict(
     monkeypatch: pytest.MonkeyPatch,
     peer_minor: int,
@@ -2405,7 +2449,7 @@ def test_attached_frontend_installs_pool_and_control(
     try:
         assert proxy._frontend_postproc_pool is not None
         assert proxy.num_postprocess_workers == 2
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         with ThreadPoolExecutor(max_workers=2) as calls:
             capacity = calls.submit(proxy.get_kv_cache_capacity)
             state = calls.submit(proxy.get_data_transceiver_state)

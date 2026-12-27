@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
@@ -57,6 +57,9 @@ from .params import (
     q_fp8_scale_exponent,
 )
 from .sm103_support import is_sm103_device, sm103_aux_supported
+
+if TYPE_CHECKING:
+    from .backend import CSA2TrtllmAttention
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -122,11 +125,37 @@ def _o_a_input_buffers(
     key = (device.index, torch.cuda.current_stream(device).cuda_stream)
     data, scale = _O_A_INPUT_WORKSPACES.get(key, (None, None))
     if data is None or data.numel() < data_size or scale.numel() < scale_size:
-        _O_A_INPUT_WORKSPACES.pop(key, None)
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        with release_guard():
+            _O_A_INPUT_WORKSPACES.pop(key, None)
+            del data, scale
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
         scale = torch.empty(scale_size, dtype=torch.float32, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)
     return data[:data_size].view(data_shape), scale[:scale_size].view(scale_shape)
+
+
+def release_o_a_input_workspaces(
+    device_index: int | None = None, *, stream_handle: int | None = None
+) -> None:
+    """Release cached CSA2 O-A input workspaces for a device/stream or all entries.
+
+    Args:
+        device_index: CUDA device index to filter by, or ``None`` for all devices.
+        stream_handle: Optional raw CUDA stream handle to filter by.
+    """
+    from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    with release_guard():
+        if device_index is None and stream_handle is None:
+            _O_A_INPUT_WORKSPACES.clear()
+            return
+        for key in list(_O_A_INPUT_WORKSPACES):
+            if (device_index is None or key[0] == device_index) and (
+                stream_handle is None or key[1] == stream_handle
+            ):
+                _O_A_INPUT_WORKSPACES.pop(key, None)
 
 
 _NAN_ROWS: dict[tuple[int, int], torch.Tensor] = {}
@@ -180,6 +209,8 @@ class DeepseekV41Attention(nn.Module):
     Native MXFP8 projections preserve checkpoint FP8 values and block scales.
     BF16 projections remain the default; cache quantization is independent.
     """
+
+    backend: CSA2TrtllmAttention
 
     def __init__(
         self,
@@ -1621,7 +1652,7 @@ class DeepseekV41Attention(nn.Module):
             from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
             # The kernel rotates in FP32 in its epilogue, before the single BF16 rounding.
-            query = mxfp8_lowm_linear(
+            query: torch.Tensor = mxfp8_lowm_linear(
                 qr.contiguous(),
                 self.index_wq_b.weight,
                 self.index_wq_b.weight_scale,

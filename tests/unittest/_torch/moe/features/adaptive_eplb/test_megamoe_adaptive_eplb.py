@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE adaptive EPLB execution and staged routing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pynvml
@@ -20,6 +21,99 @@ from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import Bund
 pytestmark = pytest.mark.cpu_only
 
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
+
+
+@pytest.mark.parametrize("fail,expected", [(0, [1, 2, 3]), (1, [0]), (2, [1, 2]), (3, [1, 2, 0])])
+def test_megamoe_collective_profile(fail: int, expected: list[int]) -> None:
+    from tensorrt_llm._torch.autotuner import AutoTuner, _CollectiveReplayError
+
+    votes = []
+
+    def gather(stage: int) -> list[int]:
+        votes.append(stage)
+        return [stage, 0 if fail == stage == 2 else stage]
+
+    error = _CollectiveReplayError if fail == 2 else RuntimeError
+    with pytest.raises(error) if fail else nullcontext():
+        with AutoTuner._collective_profile(gather) as checkpoint:
+            if fail == 1:
+                raise MemoryError
+            checkpoint(1)
+            checkpoint(2)
+            if fail == 3:
+                raise MemoryError
+    assert votes == expected
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_megamoe_submission_timeout_stops_profiling(monkeypatch, graph):
+    from tensorrt_llm._torch.autotuner import AutoTuner, TuningConfig, _CollectiveReplayError
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not graph and not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    # Avoid the profiling cache's CUDA queries and share this tuner with the eager runner.
+    tuner = object.__new__(AutoTuner)
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    attempts = []
+
+    def gather(code):
+        if code == (2 if graph else 1):
+            raise TimeoutError("injected submission timeout")
+        return [code]
+
+    def forward(inputs, profile_vote):
+        profile_vote("enqueue")
+
+    runner = SimpleNamespace(forward=forward, get_valid_tactics=lambda *_: [1, 2])
+
+    def profile(tactic, **kwargs):
+        attempts.append(tactic)
+        if graph:
+            with tuner._collective_profile(gather) as checkpoint:
+                checkpoint(1)
+                checkpoint(2)
+        else:
+            op.Sm100MegaMoENvfp4Runner.__call__(runner, [], coordinate=True)
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(tuner, "profile_votes", gather)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("unsafe wait"))
+    with pytest.raises(_CollectiveReplayError) as exc:
+        tuner._profile_runners_impl("test", [runner], [], None, TuningConfig(), deal=False)
+    assert isinstance(exc.value.__cause__, TimeoutError) and attempts == [1]
+
+
+@pytest.mark.parametrize("world", [8, 16])
+def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, world: int) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    def probe(
+        *, num_experts_per_rank: int, helper_expert_count: int = 0, **kwargs
+    ) -> op.MegaMoeKernelProperties:
+        assert num_experts_per_rank == 384 // world + 1
+        size = 2048 if bool(helper_expert_count) == (world == 16) else 1024
+        return op.MegaMoeKernelProperties(
+            shared_workspace_bytes=size, supports_direct_inputs=False, masks_invalid_routes=False
+        )
+
+    layer = _sizing_backend(monkeypatch, home_only=False)
+    monkeypatch.setattr(op, "query_megamoe_kernel_properties", probe)
+    layer.ep_size = world
+    layer.expert_size_per_partition = 384 // world
+    layer.compute_slot_count = layer.expert_size_per_partition + 1
+    layer.apply_topk_in_fc1 = True
+    layer.intermediate_size_per_partition = 2304
+    layer.expand_intermediate_size_per_partition = 4608
+    layer.act_clamp = layer.activation_type = None
+    layer._use_in_kernel_fc2_reduce = lambda _: False
+    kernel = layer._bind_kernel(256, layer.compute_slot_count)
+    assert kernel.properties.shared_workspace_bytes == 2048
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    flash = IMPL._resolve_maxt_buckets(4096, flash_decode=True)
+    assert flash == [64, 96, 128, 192, 256, 512, 1024, 4096]
+    assert IMPL._resolve_maxt_buckets(4096) == [256, 1024, 4096]
 
 
 def test_clock_uses_the_visible_devices_uuid(monkeypatch):
@@ -346,22 +440,22 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
     )
     slot_count = lambda: IMPL.compute_slot_count.fget(backend)  # noqa: E731
     assert slot_count() == 6
-    asked = []
 
-    def properties(max_T, world_size, slots=None):
-        asked.append((max_T, world_size, slots))
+    def bind_kernel(max_T: int, slots: int) -> SimpleNamespace:
         big = max_T > 256
-        return SimpleNamespace(
+        properties = SimpleNamespace(
             supports_direct_inputs=big,
             masks_invalid_routes=big,
             routes_adaptive=False,
             resolved_tactic=("home",) if big else None,
         )
+        return SimpleNamespace(properties=properties, slots=slots)
 
-    backend._kernel_properties = properties
+    backend._bind_kernel = bind_kernel
     backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)
     IMPL.serve_home_slots(backend)
-    assert slot_count() == 4 and asked == [(256, 2, 4), (1024, 2, 4)]
+    assert slot_count() == 4
+    assert {t: k.slots for t, k in backend._fixed_kernels.items()} == {256: 4, 1024: 4}
     assert backend._genphase_direct_input_buckets == backend._padding_drop_buckets == {1024}
     assert backend._bucket_tactics == {1024: ("home",)}
     assert not backend._adaptive_router_buckets
@@ -370,8 +464,8 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
     for name in names:
         setattr(backend, name, torch.arange(6 * 3).view(6, 3))
     view = IMPL._build_weight_view(backend)
-    assert len(vars(view)) == len(names)  # zip below stops at the shorter: every view is there
-    for name, tensor in zip(names, vars(view).values()):
+    for name in names:
+        tensor = getattr(view, name.removeprefix("mega_"))
         full = getattr(backend, name)
         assert tensor.shape[0] == 4 and tensor.data_ptr() == full.data_ptr()
         assert torch.equal(tensor, full[:4])
@@ -390,16 +484,18 @@ def _sizing_backend(monkeypatch, home_only: bool):
     provider = lambda **kwargs: SimpleNamespace(**kwargs)  # noqa: E731
     monkeypatch.setattr(op, "get_megamoe_symm_provider", provider, raising=False)
 
-    def properties(max_T, world_size, slots=None):
-        per_rank = 50 if slots is None else slots
+    def properties(*, max_tokens_per_rank, num_experts_per_rank, world_size, **kwargs):
+        assert world_size == 8
+        full_bytes = _SHARED_BYTES_4096[num_experts_per_rank]
         return SimpleNamespace(
-            shared_workspace_bytes=_SHARED_BYTES_4096[per_rank] * max_T // 4096,
+            shared_workspace_bytes=full_bytes * max_tokens_per_rank // 4096,
             supports_direct_inputs=False,
             masks_invalid_routes=False,
             routes_adaptive=True,
             resolved_tactic=None,
         )
 
+    monkeypatch.setattr(op, "query_megamoe_kernel_properties", properties, raising=False)
     backend = SimpleNamespace(
         _ep_pg=object(),
         routing_method=SimpleNamespace(experts_per_token=6),
@@ -410,6 +506,11 @@ def _sizing_backend(monkeypatch, home_only: bool):
         compute_slot_count=50,
         expert_size_per_partition=50,
         hidden_size=7168,
+        intermediate_size_per_partition=2048,
+        activation_type=mm.ActivationType.Swiglu,
+        act_clamp=None,
+        apply_topk_in_fc1=True,
+        _use_in_kernel_fc2_reduce=lambda max_T: False,
         dtype=torch.bfloat16,
         combine_format="bf16",
         _ugpu_weight_layout="none",
@@ -423,7 +524,7 @@ def _sizing_backend(monkeypatch, home_only: bool):
         _adaptive_router_buckets=set(),
         _bucket_tactics={},
     )
-    backend._kernel_properties = properties
+    backend._bind_kernel = IMPL._bind_kernel.__get__(backend)
     backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)
     return backend
 
@@ -439,6 +540,10 @@ def test_balance_off_sizes_the_workspaces_for_the_home_kernel(monkeypatch):
     assert backend._profiling_scratch_kwargs["shared_workspace_bytes"] == _SHARED_BYTES_4096[48]
     IMPL.serve_home_slots(backend)
     assert backend._home_slots == 48
+    for t, provider in backend._symm_providers.items():
+        assert provider.adaptive_route
+        slots = backend._fixed_kernels[t].problem.local_experts
+        assert provider.num_experts_per_rank == slots == 48
 
 
 def test_balancing_keeps_the_workspaces_of_every_slot_and_refuses_a_home_kernel_they_cannot_hold(
@@ -454,6 +559,7 @@ def test_balancing_keeps_the_workspaces_of_every_slot_and_refuses_a_home_kernel_
     with pytest.raises(RuntimeError, match="48 home slots per rank needs more shared workspace"):
         IMPL.serve_home_slots(backend)
     assert backend._home_slots is None and backend._adaptive_router_buckets == {1024, 4096}
+    assert {k.problem.local_experts for k in backend._fixed_kernels.values()} == {50}
 
 
 def test_an_sm107_generation_phase_bucket_takes_the_adaptive_route_in_its_kernel(monkeypatch):
@@ -518,6 +624,12 @@ def test_prime_ladder_warms_adaptive_router_buckets_with_zero_rows_and_distinct_
     monkeypatch.setattr(mm, "_routes_recorded_for_priming", lambda: False)
     launches, route_calls, recorded = [], [], []
 
+    class PrimingBackend(SimpleNamespace):
+        def _launch_megamoe_kernel(self, **kw):
+            route = self._adaptive_route_launch
+            self._adaptive_route_launch = None
+            launches.append((kw["launch_max_T"], kw["num_tokens"], kw["topk_idx"].clone(), route))
+
     def make_backend(*, adaptive_buckets, balancer=None, live_route=None):
         buckets = {}
 
@@ -540,7 +652,7 @@ def test_prime_ladder_warms_adaptive_router_buckets_with_zero_rows_and_distinct_
             kw["bufs"].topk_idx_local.fill_(-1)
             kw["bufs"].topk_weights.zero_()
 
-        backend = SimpleNamespace(
+        backend = PrimingBackend(
             _maxt_buckets=[128, 512, 2048],
             ep_size=8,
             ep_rank=0,
@@ -563,12 +675,6 @@ def test_prime_ladder_warms_adaptive_router_buckets_with_zero_rows_and_distinct_
             _stage_inputs=stage_inputs,
         )
 
-        def launch(**kw):
-            route = backend._adaptive_route_launch
-            backend._adaptive_route_launch = None
-            launches.append((kw["launch_max_T"], kw["num_tokens"], kw["topk_idx"].clone(), route))
-
-        backend._launch_megamoe_kernel = launch
         for name in (
             "_can_prime_adaptive_route",
             "_prime_ladder",

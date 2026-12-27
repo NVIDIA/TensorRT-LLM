@@ -5,6 +5,12 @@
 Each CTA holds a slice of the row's window in registers; radix passes (12, 11, 8 bits, top down)
 narrow to the threshold class, every CTA adding its histogram into every CTA's copy through
 distributed shared memory so the cluster narrows in step.
+
+`cowrite`: a CTA's selected blocks take consecutive positions of the row's block list, so the CTA
+first writes them into a shared position -> block map and then stores its stretch of
+`topk_indices` and of the token selection with all its threads, consecutive threads at
+consecutive columns, instead of each key's thread storing its block and its `compress_ratio`
+tokens at scattered columns. The same values at the same columns.
 """
 
 from __future__ import annotations
@@ -15,14 +21,12 @@ import torch
 from cutlass import const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
-
-_PDL = bool(get_env_enable_pdl())
 
 #: Consecutive scores a thread loads at once (one 16-byte load): a group.
 KPT = 4
@@ -31,6 +35,15 @@ _PASSES = ((19, 12), (8, 11), (0, 8))
 _HIST = 1 << 12
 #: Most rows a launch serves (148 CTAs in clusters of 4); more take the family's one-CTA kernel.
 MAX_ROWS = 37
+#: Most rows a caller may ask `supports` to serve (`max_rows`): past `MAX_ROWS` a row takes a
+#: cluster of two CTAs, one wave up to 74 rows on 148 SMs and several past it. A CTA then holds
+#: half the window (below 2^16 keys at `MAX_WIDTH`, the width of its packed counts).
+PAIR_MAX_ROWS = 256
+#: Rows a row-mapped launch (`pairs`) ranks: its scratch (windows, ranks and the rows by rank)
+#: sits in the first pass's histogram before the histogram is zeroed.
+MAP_MAX_ROWS = 152
+#: Threads that rank one row of the map, each over every `_MAP_PARTS`-th other row.
+_MAP_PARTS = 6
 #: Narrowest table this entry serves: narrower ones take the family's one-CTA kernel.
 MIN_WIDTH = 4096 + KPT
 #: Widest table (8192 + 128 pages): keeps a CTA's keys below 2^16, the width of its packed counts.
@@ -82,8 +95,20 @@ def _dsmem(ptr, rank):
 
 
 def cluster_size(rows: int) -> int:
-    """CTAs a row: 8 up to 12 rows (16 clusters of 8 overflow GB300's GPCs in one wave), else 4."""
-    return 8 if rows <= 12 else 4
+    """CTAs a row: 8 up to 12 rows (16 clusters of 8 overflow GB300's GPCs in one wave), 4 up to
+    `MAX_ROWS`, 2 past it (a caller's `max_rows`)."""
+    if rows <= 12:
+        return 8
+    return 4 if rows <= MAX_ROWS else 2
+
+
+#: Cluster sizes a caller may force for every row of a launch (`launch(cluster=...)`).
+FORCED_CLUSTERS = (2, 4)
+#: Cluster sizes `launch(lean=True)` takes the lean kernel at; other sizes run the base kernel
+#: (the same selection). GB300 tep4 server: in clusters of 8 (up to 12 rows) the lean form was
+#: slower in the step (+0.024 / +0.006 / +0.040 ms at 4 / 8 / 12 trunk rows) while clusters of 2
+#: and 4 gained (dep8 64 trunk rows -0.075 ms, tep4 16 rows -0.008 ms).
+LEAN_CLUSTERS = (2, 4)
 
 
 def geometry(width: int, cluster: int) -> tuple[int, int]:
@@ -97,7 +122,20 @@ def geometry(width: int, cluster: int) -> tuple[int, int]:
 
 
 class _TopkExpandClusterKernel:
-    def __init__(self, *, width, key_stride, block_topk, compress, token_topk, pdl, cluster):
+    def __init__(
+        self,
+        *,
+        width,
+        key_stride,
+        block_topk,
+        compress,
+        token_topk,
+        pdl,
+        cluster,
+        solo=0,
+        pairs=0,
+        cowrite=False,
+    ):
         self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
             width,
             key_stride,
@@ -110,6 +148,18 @@ class _TopkExpandClusterKernel:
         self.threads, self.groups = geometry(width, cluster)
         self.warps = self.threads // 32
         self.final = token_topk + compress - 1
+        #: Keys one CTA holds in registers: a row of at most this many blocks fits one CTA.
+        self.cap = self.threads * self.groups * KPT
+        #: Clusters of 2 only (`launch`): a row of at most `solo` blocks is selected by the
+        #: cluster's first CTA alone (the other returns at once), and with `pairs` P the rows map
+        #: onto P clusters (`_row_map`). Both 0: every row on its own cluster (the base launch).
+        self.solo = min(int(solo), self.cap) if cluster == 2 else 0
+        self.pairs = int(pairs) if cluster == 2 else 0
+        assert 0 <= self.pairs <= MAP_MAX_ROWS, pairs
+        #: The coalesced write (step 5): the position -> block map sits in the first pass's local
+        #: histogram, free once the passes are done.
+        self.cowrite = bool(cowrite)
+        assert not self.cowrite or block_topk <= _HIST, block_topk
 
     def smem_bytes(self) -> int:
         words = _HIST + sum(1 << bits for _, bits in _PASSES) + 32 + 32 + 32 * self.groups + 16
@@ -221,14 +271,19 @@ class _TopkExpandClusterKernel:
         shift: cutlass.Constexpr,
         bits: cutlass.Constexpr,
         q4,
+        alone: cutlass.Constexpr = False,
     ):
         """One radix pass unless narrowing is done: count this CTA's class keys, add the counts
-        into every CTA's `merged`, cluster barrier, scan. Slot j holds keys only while
-        `j * threads < q4`."""
+        into every CTA's `merged`, cluster barrier, scan (`alone`: a CTA holding its whole row
+        counts straight into `merged`). Slot j holds keys only while `j * threads < q4`."""
         nbins: cutlass.Constexpr = 1 << bits
         if state[4] == 0:
             prefix = state[0]
             mask = state[1]
+            if const_expr(alone):
+                hist = merged
+            else:
+                hist = local
             for j in cutlass.range_constexpr(self.groups):
                 if j * self.threads < q4:
                     for c in cutlass.range_constexpr(KPT):
@@ -236,22 +291,69 @@ class _TopkExpandClusterKernel:
                         if kv >= 0:
                             if (kv & mask) == prefix:
                                 cute.arch.atomic_add(
-                                    local.iterator + ((kv >> shift) & (nbins - 1)),
+                                    hist.iterator + ((kv >> shift) & (nbins - 1)),
                                     cutlass.Int32(1),
                                     scope="cta",
                                 )
             cute.arch.sync_threads()
-            for b in cutlass.range_constexpr(-(-nbins // self.threads)):
-                i = tidx + b * self.threads
-                if i < nbins:
-                    v = local[i]
-                    if v != 0:
-                        local[i] = cutlass.Int32(0)
-                        for r in cutlass.range_constexpr(self.C):
-                            _red_add_cluster(_dsmem(merged.iterator + i, r), v)
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
+            if const_expr(not alone):
+                for b in cutlass.range_constexpr(-(-nbins // self.threads)):
+                    i = tidx + b * self.threads
+                    if i < nbins:
+                        v = local[i]
+                        if v != 0:
+                            local[i] = cutlass.Int32(0)
+                            for r in cutlass.range_constexpr(self.C):
+                                _red_add_cluster(_dsmem(merged.iterator + i, r), v)
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
             self._narrow(merged, tidx, warp, lane, wsum, state, shift, bits)
+
+    @cute.jit
+    def _write_coalesced(
+        self, keys, pre, smap, mTopk, mSel, tidx, row, g_lo, base, skip, run, prefix, mask, seqlen
+    ):
+        """Step 5 with `cowrite`: this CTA's selected blocks hold positions `base .. base + m - 1`
+        (m = its keys above the class plus its class keys past `skip`). Each key's thread puts its
+        block at its position in `smap` (the first pass's local histogram, free once the passes are
+        done; no peer writes it), then all threads store `topk_indices[row, base .. base + m)` and
+        the token selection's `[base * cr, (base + m) * cr)`, consecutive threads at consecutive
+        columns: the values and columns of the scattered stores."""
+        nt: cutlass.Constexpr = self.threads
+        G: cutlass.Constexpr = self.groups
+        cr: cutlass.Constexpr = self.cr
+        for j in cutlass.range_constexpr(G):
+            gl = g_lo + j * nt + tidx
+            ab = pre[j] & 0xFFFF
+            cb = (pre[j] >> 16) & 0xFFFF
+            for c in cutlass.range_constexpr(KPT):
+                kv = keys[c, j]
+                if kv >= 0:
+                    mk = kv & mask
+                    sel = cutlass.Int32(0)
+                    pos = cutlass.Int32(0)
+                    if mk > prefix:
+                        sel = cutlass.Int32(1)
+                        pos = ab + cutlass.max(cb - skip, cutlass.Int32(0))
+                        ab = ab + 1
+                    if mk == prefix:
+                        if cb >= skip:
+                            sel = cutlass.Int32(1)
+                            pos = ab + cb - skip
+                        cb = cb + 1
+                    if sel == 1:
+                        smap[pos] = gl * KPT + c
+        cute.arch.sync_threads()
+        m = (run & 0xFFFF) + ((run >> 16) & 0xFFFF) - skip
+        for i in cutlass.range(tidx, m, nt):
+            mTopk[row, base + i] = smap[i]
+        for i in cutlass.range(tidx, m * cr, nt):
+            blk = i // cr
+            tok = smap[blk] * cr + (i - blk * cr)
+            val = cutlass.Int32(-1)
+            if tok < seqlen:
+                val = tok
+            mSel[row, base * cr + i] = val
 
     @cute.kernel
     def kernel(self, mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys: cute.CopyAtom):
@@ -261,12 +363,7 @@ class _TopkExpandClusterKernel:
         lane = cute.arch.lane_idx()
         rank = cute.arch.block_idx_in_cluster()
         C: cutlass.Constexpr = self.C
-        nt: cutlass.Constexpr = self.threads
-        nw: cutlass.Constexpr = self.warps
         G: cutlass.Constexpr = self.groups
-        k: cutlass.Constexpr = self.k
-        cr: cutlass.Constexpr = self.cr
-        row = bidx // C
         smem = cutlass.utils.SmemAllocator()
         local = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout((_HIST,), stride=(1,)), byte_alignment=128
@@ -293,11 +390,108 @@ class _TopkExpandClusterKernel:
             cutlass.Int32, cute.make_layout((16,), stride=(1,)), byte_alignment=128
         )
 
+        args = (mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys)
+        bufs = (local, merged0, merged1, merged2, ex, wsum, wtot, state)
+        row = bidx // C
+        if const_expr(self.solo == 0 and self.pairs == 0):
+            self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
+        else:
+            # 0 = the row on this cluster, 1 = a row on this CTA alone, 2 = nothing to do
+            role = cutlass.Int32(0)
+            if const_expr(self.pairs > 0):
+                row, role = self._row_map(mEnd, merged0, tidx, bidx, rank)
+            if const_expr(self.solo > 0):
+                if role == 0:
+                    if mEnd[row] <= self.solo:
+                        role = cutlass.Int32(
+                            cutlass.select_(rank == 0, cutlass.Int32(1), cutlass.Int32(2))
+                        )
+            if role == 0:
+                self._select_row(args, bufs, tidx, warp, lane, rank, row, False)
+            if role == 1:
+                self._select_row(args, bufs, tidx, warp, lane, rank, row, True)
+
+    @cute.jit
+    def _row_map(self, mEnd, scratch, tidx, bidx, rank):
+        """`(row, role)` of this CTA in a launch of `pairs` = P clusters' worth of work. Every
+        CTA ranks the launch's rows by window (ties by row) from their host-filled ends, read
+        before the wait as the base kernel reads its own row's. With q = rows - P > 0, 2q <= rows
+        and the 2q shortest windows within one CTA (`cap`), clusters below q take two of the
+        shortest rows, one a CTA alone (role 1), clusters q..P-1 the remaining rows one a
+        cluster (role 0) and the rest nothing (role 2): one wave of P clusters instead of rows.
+        Otherwise every row keeps its own cluster. The scratch (the first pass's histogram:
+        windows, ranks, rows by rank) is free again when this returns."""
+        nt: cutlass.Constexpr = self.threads
+        P: cutlass.Constexpr = self.pairs
+        R: cutlass.Constexpr = 160
+        nrows = cutlass.Int32(cute.arch.grid_dim()[0]) // 2
+        for b in cutlass.range_constexpr(-(-MAP_MAX_ROWS // nt)):
+            i = tidx + b * nt
+            if i < nrows:
+                scratch[i] = mEnd[i]
+                scratch[R + i] = cutlass.Int32(0)
+        cute.arch.sync_threads()
+        for b in cutlass.range_constexpr(-(-(MAP_MAX_ROWS * _MAP_PARTS) // nt)):
+            t = tidx + b * nt
+            ri = t // _MAP_PARTS
+            part = t - ri * _MAP_PARTS
+            if ri < nrows:
+                ni = scratch[ri]
+                cnt = cutlass.Int32(0)
+                for jj in cutlass.range_constexpr(-(-MAP_MAX_ROWS // _MAP_PARTS)):
+                    j = part + jj * _MAP_PARTS
+                    if j < nrows:
+                        nj = scratch[j]
+                        if nj < ni:
+                            cnt = cnt + 1
+                        if nj == ni:
+                            if j < ri:
+                                cnt = cnt + 1
+                if cnt > 0:
+                    cute.arch.atomic_add(scratch.iterator + R + ri, cnt, scope="cta")
+        cute.arch.sync_threads()
+        for b in cutlass.range_constexpr(-(-MAP_MAX_ROWS // nt)):
+            i = tidx + b * nt
+            if i < nrows:
+                scratch[2 * R + scratch[R + i]] = i
+        cute.arch.sync_threads()
+        cl = bidx // 2
+        q = nrows - P
+        row = cl
+        role = cutlass.Int32(0)
+        if q > 0:
+            if 2 * q <= nrows:
+                if scratch[scratch[2 * R + 2 * q - 1]] <= self.cap:
+                    if cl < q:
+                        row = scratch[2 * R + 2 * cl + rank]
+                        role = cutlass.Int32(1)
+                    else:
+                        if cl < P:
+                            row = scratch[2 * R + 2 * q + (cl - q)]
+                        else:
+                            row = cutlass.Int32(0)
+                            role = cutlass.Int32(2)
+        cute.arch.sync_threads()
+        return row, role
+
+    @cute.jit
+    def _select_row(self, args, bufs, tidx, warp, lane, rank, row, alone: cutlass.Constexpr):
+        """Steps 0-6 for `row`: on the whole cluster, or (`alone`) on this CTA by itself over the
+        row's whole window, without a cluster barrier or a store into another CTA."""
+        mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys = args
+        local, merged0, merged1, merged2, ex, wsum, wtot, state = bufs
+        C: cutlass.Constexpr = self.C
+        nt: cutlass.Constexpr = self.threads
+        nw: cutlass.Constexpr = self.warps
+        G: cutlass.Constexpr = self.groups
+        k: cutlass.Constexpr = self.k
+        cr: cutlass.Constexpr = self.cr
         # 0. The histograms zeroed and the row's host-filled metadata read before the wait;
         # the arrive releases the zeroed counts before any peer adds into them.
         for b in cutlass.range_constexpr(-(-_HIST // nt)):
             if tidx + b * nt < _HIST:
-                local[tidx + b * nt] = cutlass.Int32(0)
+                if const_expr(not alone):
+                    local[tidx + b * nt] = cutlass.Int32(0)
                 merged0[tidx + b * nt] = cutlass.Int32(0)
         for b in cutlass.range_constexpr(-(-(1 << _PASSES[1][1]) // nt)):
             if tidx + b * nt < (1 << _PASSES[1][1]):
@@ -314,7 +508,8 @@ class _TopkExpandClusterKernel:
             state[2] = cutlass.min(n, cutlass.Int32(k))  # still needed from the class
             state[3] = n  # keys in the class
             state[4] = cutlass.Int32(cutlass.select_(n <= k, 1, 0))  # narrowing done
-        cute.arch.cluster_arrive()
+        if const_expr(not alone):
+            cute.arch.cluster_arrive()
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
@@ -322,8 +517,12 @@ class _TopkExpandClusterKernel:
         # 1. This CTA's slice of the window: groups [g_lo, g_hi) of `KPT` consecutive keys,
         # group `g_lo + j * nt + tidx` in slot j of thread tidx; -1 past the window.
         n4 = (n + (KPT - 1)) // KPT
-        q4 = (n4 + (C - 1)) // C
-        g_lo = rank * q4
+        if const_expr(alone):
+            q4 = n4
+            g_lo = cutlass.Int32(0)
+        else:
+            q4 = (n4 + (C - 1)) // C
+            g_lo = rank * q4
         g_hi = cutlass.min(g_lo + q4, n4)
         gK = cute.logical_divide(mKeys, (None, KPT))
         keys = cute.make_rmem_tensor(cute.make_layout((KPT, G), stride=(1, KPT)), cutlass.Int32)
@@ -337,16 +536,52 @@ class _TopkExpandClusterKernel:
                 if (gl >= g_hi) | (gl * KPT + c >= n):
                     v = cutlass.Int32(-1)
                 keys[c, j] = v
-        cute.arch.cluster_wait()
+        if const_expr(alone):
+            cute.arch.sync_threads()
+        else:
+            cute.arch.cluster_wait()
 
         self._pass(
-            keys, tidx, warp, lane, local, merged0, wsum, state, _PASSES[0][0], _PASSES[0][1], q4
+            keys,
+            tidx,
+            warp,
+            lane,
+            local,
+            merged0,
+            wsum,
+            state,
+            _PASSES[0][0],
+            _PASSES[0][1],
+            q4,
+            alone,
         )
         self._pass(
-            keys, tidx, warp, lane, local, merged1, wsum, state, _PASSES[1][0], _PASSES[1][1], q4
+            keys,
+            tidx,
+            warp,
+            lane,
+            local,
+            merged1,
+            wsum,
+            state,
+            _PASSES[1][0],
+            _PASSES[1][1],
+            q4,
+            alone,
         )
         self._pass(
-            keys, tidx, warp, lane, local, merged2, wsum, state, _PASSES[2][0], _PASSES[2][1], q4
+            keys,
+            tidx,
+            warp,
+            lane,
+            local,
+            merged2,
+            wsum,
+            state,
+            _PASSES[2][0],
+            _PASSES[2][1],
+            q4,
+            alone,
         )
         prefix = state[0]
         mask = state[1]
@@ -354,7 +589,10 @@ class _TopkExpandClusterKernel:
 
         # 3. Block order within the CTA (slot j of every thread, then slot j + 1): each
         # (thread, slot)'s counts above and in the class, packed (above + class << 16), and their
-        # exclusive prefix. Slots past `q4` hold no keys in any thread (uniform skip).
+        # exclusive prefix. Slots past `q4` hold no keys in any thread (uniform skip). Each half
+        # is below 2^16 (a CTA's keys), but the class half can pass 2^15 in a cluster of 2 (up
+        # to 33280 keys a CTA): the Int32 sums then wrap into the sign bit, so the class half is
+        # read back with a mask, never with the arithmetic shift alone.
         pre = cute.make_rmem_tensor(cute.make_layout((G,), stride=(1,)), cutlass.Int32)
         pre.fill(0)
         for j in cutlass.range_constexpr(G):
@@ -390,68 +628,395 @@ class _TopkExpandClusterKernel:
                 run = run + cute.arch.warp_reduction_sum(v)
 
         # 4. Every CTA's totals into every CTA (lane r of warp 0 writes CTA r's slot `rank`).
-        if tidx < C:
-            _st_cluster(_dsmem(ex.iterator + rank, tidx), run)
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
         # The class's `need` are its highest blocks, so later CTAs fill first. `base`: selected
         # count of the CTAs before this one; `skip`: this CTA's lowest class keys left out.
         base = cutlass.Int32(0)
         skip = cutlass.Int32(0)
-        later = cutlass.Int32(0)
-        for rr in cutlass.range_constexpr(C):
-            r = C - 1 - rr
-            tot = ex[r]
-            e_r = tot >> 16
-            take = cutlass.max(cutlass.min(need - later, e_r), cutlass.Int32(0))
-            later = later + e_r
-            if r < rank:
-                base = base + (tot & 0xFFFF) + take
-            if r == rank:
-                skip = e_r - take
+        if const_expr(alone):
+            e_r = (run >> 16) & 0xFFFF
+            skip = e_r - cutlass.max(cutlass.min(need, e_r), cutlass.Int32(0))
+        else:
+            if tidx < C:
+                _st_cluster(_dsmem(ex.iterator + rank, tidx), run)
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            later = cutlass.Int32(0)
+            for rr in cutlass.range_constexpr(C):
+                r = C - 1 - rr
+                tot = ex[r]
+                e_r = (tot >> 16) & 0xFFFF
+                take = cutlass.max(cutlass.min(need - later, e_r), cutlass.Int32(0))
+                later = later + e_r
+                if r < rank:
+                    base = base + (tot & 0xFFFF) + take
+                if r == rank:
+                    skip = e_r - take
 
         # 5. Each selected block at its position, with its tokens below the sequence length.
-        for j in cutlass.range_constexpr(G):
-            gl = g_lo + j * nt + tidx
-            ab = pre[j] & 0xFFFF
-            cb = pre[j] >> 16
-            for c in cutlass.range_constexpr(KPT):
-                kv = keys[c, j]
-                if kv >= 0:
-                    mk = kv & mask
-                    sel = cutlass.Int32(0)
-                    pos = cutlass.Int32(0)
-                    if mk > prefix:
-                        sel = cutlass.Int32(1)
-                        pos = base + ab + cutlass.max(cb - skip, cutlass.Int32(0))
-                        ab = ab + 1
-                    if mk == prefix:
-                        if cb >= skip:
+        if const_expr(self.cowrite):
+            self._write_coalesced(
+                keys,
+                pre,
+                local,
+                mTopk,
+                mSel,
+                tidx,
+                row,
+                g_lo,
+                base,
+                skip,
+                run,
+                prefix,
+                mask,
+                seqlen,
+            )
+        else:
+            for j in cutlass.range_constexpr(G):
+                gl = g_lo + j * nt + tidx
+                ab = pre[j] & 0xFFFF
+                cb = (pre[j] >> 16) & 0xFFFF
+                for c in cutlass.range_constexpr(KPT):
+                    kv = keys[c, j]
+                    if kv >= 0:
+                        mk = kv & mask
+                        sel = cutlass.Int32(0)
+                        pos = cutlass.Int32(0)
+                        if mk > prefix:
                             sel = cutlass.Int32(1)
-                            pos = base + ab + cb - skip
-                        cb = cb + 1
-                    if sel == 1:
-                        col = gl * KPT + c
-                        mTopk[row, pos] = col
-                        for tt in cutlass.range_constexpr(cr):
-                            tok = col * cr + tt
-                            val = cutlass.Int32(-1)
-                            if tok < seqlen:
-                                val = tok
-                            mSel[row, pos * cr + tt] = val
+                            pos = base + ab + cutlass.max(cb - skip, cutlass.Int32(0))
+                            ab = ab + 1
+                        if mk == prefix:
+                            if cb >= skip:
+                                sel = cutlass.Int32(1)
+                                pos = base + ab + cb - skip
+                            cb = cb + 1
+                        if sel == 1:
+                            col = gl * KPT + c
+                            mTopk[row, pos] = col
+                            for tt in cutlass.range_constexpr(cr):
+                                tok = col * cr + tt
+                                val = cutlass.Int32(-1)
+                                if tok < seqlen:
+                                    val = tok
+                                mSel[row, pos * cr + tt] = val
 
-        # 6. Over the cluster's threads: the block list's -1 padding, then the causal tail and -1.
+        # 6. Over the cluster's threads (this CTA's alone): the block list's -1 padding, then the
+        # causal tail and -1.
+        Cw: cutlass.Constexpr = 1 if alone else C
+        rw = cutlass.Int32(0) if const_expr(alone) else rank
         total = cutlass.min(n, cutlass.Int32(k))
-        for b in cutlass.range_constexpr(-(-k // (C * nt))):
-            slot = (b * C + rank) * nt + tidx
+        for b in cutlass.range_constexpr(-(-k // (Cw * nt))):
+            slot = (b * Cw + rw) * nt + tidx
             if slot < k:
                 if slot >= total:
                     mTopk[row, slot] = cutlass.Int32(-1)
         tail_start = (visible // cr) * cr
         tail_count = visible - tail_start
         body = cutlass.min(total * cr, cutlass.Int32(self.token_topk))
-        for b in cutlass.range_constexpr(-(-self.final // (C * nt))):
-            col = (b * C + rank) * nt + tidx
+        for b in cutlass.range_constexpr(-(-self.final // (Cw * nt))):
+            col = (b * Cw + rw) * nt + tidx
+            if col < self.final:
+                if col >= body:
+                    off = col - body
+                    val = cutlass.Int32(-1)
+                    if off < cr - 1:
+                        if off < tail_count:
+                            if tail_start + off < seqlen:
+                                val = tail_start + off
+                    mSel[row, col] = val
+
+
+def _mask_bit(i: int) -> int:
+    """Bit `i` of a 32-bit mask word as a signed 32-bit constant."""
+    v = 1 << i
+    return v - (1 << 32) if v >= 1 << 31 else v
+
+
+@dsl_user_op
+def _popc(x, *, loc=None, ip=None):
+    """Set bits of a 32-bit word."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [cutlass.Int32(x).ir_value(loc=loc, ip=ip)],
+            "popc.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+class _TopkExpandClusterLeanKernel(_TopkExpandClusterKernel):
+    """`lean`: the same selection (the same passes, class, tie rule and positions) with fewer
+    instructions a key; the base kernel is issue-bound at decode (54 % issue active, ~130
+    warp instructions a key at 64 rows in clusters of 2).
+
+    - A thread holds `S = ceil(q4 / threads)` CONSECUTIVE groups of its CTA's slice (the base
+      holds groups `threads` apart), so the CTA's block order is thread order: step 3 is one
+      CTA scan of a thread's packed counts instead of one scan a register slot.
+    - Step 3 keeps a thread's selected keys as bit masks (above / in the class, bit
+      `4 * slot + key`), and step 5 walks only their set bits (a thread holds 0-2 selected
+      keys of ~30 typically) instead of every key slot.
+    - The window bound is one compare a key (`n - 4 * group`, 0 past the slice), and the
+      first pass counts without the class compare (its prefix and mask are 0).
+    Only with `cowrite` (step 5 through the shared position -> block map)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        assert self.cowrite, "lean takes the coalesced write"
+        #: 32-bit mask words a thread: bit 4 * (slot % 8) + key of word slot // 8.
+        self.nw_mask = -(-self.groups // 8)
+
+    @cute.jit
+    def _pass_lean(
+        self,
+        keys,
+        tidx,
+        warp,
+        lane,
+        local,
+        merged,
+        wsum,
+        state,
+        shift: cutlass.Constexpr,
+        bits: cutlass.Constexpr,
+        S,
+        first: cutlass.Constexpr,
+        alone: cutlass.Constexpr = False,
+    ):
+        """`_pass` over the consecutive layout: slot j holds keys while j < S (uniform); the
+        first pass (prefix and mask 0) counts every key in the window. The class test keeps the
+        sign bit in its mask, so a key past the window (-1) never matches a prefix (>= 0): one
+        compare a key."""
+        nbins: cutlass.Constexpr = 1 << bits
+        if state[4] == 0:
+            prefix = state[0]
+            smask = state[1] | cutlass.Int32(-(1 << 31))
+            if const_expr(alone):
+                hist = merged
+            else:
+                hist = local
+            for j in cutlass.range_constexpr(self.groups):
+                if j < S:
+                    for c in cutlass.range_constexpr(KPT):
+                        kv = keys[c, j]
+                        if const_expr(first):
+                            if kv >= 0:
+                                cute.arch.atomic_add(
+                                    hist.iterator + ((kv >> shift) & (nbins - 1)),
+                                    cutlass.Int32(1),
+                                    scope="cta",
+                                )
+                        else:
+                            if (kv & smask) == prefix:
+                                cute.arch.atomic_add(
+                                    hist.iterator + ((kv >> shift) & (nbins - 1)),
+                                    cutlass.Int32(1),
+                                    scope="cta",
+                                )
+            cute.arch.sync_threads()
+            if const_expr(not alone):
+                for b in cutlass.range_constexpr(-(-nbins // self.threads)):
+                    i = tidx + b * self.threads
+                    if i < nbins:
+                        v = local[i]
+                        if v != 0:
+                            local[i] = cutlass.Int32(0)
+                            for r in cutlass.range_constexpr(self.C):
+                                _red_add_cluster(_dsmem(merged.iterator + i, r), v)
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
+            self._narrow(merged, tidx, warp, lane, wsum, state, shift, bits)
+
+    @cute.jit
+    def _select_row(self, args, bufs, tidx, warp, lane, rank, row, alone: cutlass.Constexpr):
+        """The base kernel's steps 0-6 over the consecutive layout (class docstring)."""
+        mKeys, mEnd, mPos, mLen, mTopk, mSel, ld_keys = args
+        local, merged0, merged1, merged2, ex, wsum, wtot, state = bufs
+        C: cutlass.Constexpr = self.C
+        nt: cutlass.Constexpr = self.threads
+        nw: cutlass.Constexpr = self.warps
+        G: cutlass.Constexpr = self.groups
+        k: cutlass.Constexpr = self.k
+        cr: cutlass.Constexpr = self.cr
+        NWM: cutlass.Constexpr = self.nw_mask
+        # 0. As the base kernel.
+        for b in cutlass.range_constexpr(-(-_HIST // nt)):
+            if tidx + b * nt < _HIST:
+                if const_expr(not alone):
+                    local[tidx + b * nt] = cutlass.Int32(0)
+                merged0[tidx + b * nt] = cutlass.Int32(0)
+        for b in cutlass.range_constexpr(-(-(1 << _PASSES[1][1]) // nt)):
+            if tidx + b * nt < (1 << _PASSES[1][1]):
+                merged1[tidx + b * nt] = cutlass.Int32(0)
+        for b in cutlass.range_constexpr(-(-(1 << _PASSES[2][1]) // nt)):
+            if tidx + b * nt < (1 << _PASSES[2][1]):
+                merged2[tidx + b * nt] = cutlass.Int32(0)
+        n = mEnd[row]
+        seqlen = mLen[row]
+        visible = cutlass.Int32(mPos[row]) + 1
+        if tidx == 0:
+            state[0] = cutlass.Int32(0)
+            state[1] = cutlass.Int32(0)
+            state[2] = cutlass.min(n, cutlass.Int32(k))
+            state[3] = n
+            state[4] = cutlass.Int32(cutlass.select_(n <= k, 1, 0))
+        if const_expr(not alone):
+            cute.arch.cluster_arrive()
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        # 1. This CTA's slice: groups [g_lo, g_hi); thread tidx holds groups
+        # g_lo + tidx * S + j, j < S; -1 past the window.
+        n4 = (n + (KPT - 1)) // KPT
+        if const_expr(alone):
+            q4 = n4
+            g_lo = cutlass.Int32(0)
+        else:
+            q4 = (n4 + (C - 1)) // C
+            g_lo = rank * q4
+        g_hi = cutlass.min(g_lo + q4, n4)
+        S = (q4 + (nt - 1)) // nt
+        g0 = g_lo + tidx * S
+        gK = cute.logical_divide(mKeys, (None, KPT))
+        keys = cute.make_rmem_tensor(cute.make_layout((KPT, G), stride=(1, KPT)), cutlass.Int32)
+        keys.fill(-1)
+        for j in cutlass.range_constexpr(G):
+            if j < S:
+                gl = g0 + j
+                # Past the slice: the slice's last group again (hot; masked by `lim`), group 0
+                # of the row for an empty window.
+                cute.copy(
+                    ld_keys,
+                    gK[row, (None, cutlass.max(cutlass.min(gl, g_hi - 1), cutlass.Int32(0)))],
+                    keys[None, j],
+                )
+                lim = cutlass.select_(gl < g_hi, n - gl * KPT, cutlass.Int32(0))
+                for c in cutlass.range_constexpr(KPT):
+                    keys[c, j] = cutlass.select_(
+                        lim > c, cutlass.max(keys[c, j], cutlass.Int32(0)), cutlass.Int32(-1)
+                    )
+        if const_expr(alone):
+            cute.arch.sync_threads()
+        else:
+            cute.arch.cluster_wait()
+
+        self._pass_lean(
+            keys, tidx, warp, lane, local, merged0, wsum, state,
+            _PASSES[0][0], _PASSES[0][1], S, True, alone,
+        )  # fmt: skip
+        self._pass_lean(
+            keys, tidx, warp, lane, local, merged1, wsum, state,
+            _PASSES[1][0], _PASSES[1][1], S, False, alone,
+        )  # fmt: skip
+        self._pass_lean(
+            keys, tidx, warp, lane, local, merged2, wsum, state,
+            _PASSES[2][0], _PASSES[2][1], S, False, alone,
+        )  # fmt: skip
+        prefix = state[0]
+        mask = state[1]
+        need = state[2]
+
+        # 3. Block order = thread order: a thread's keys above / in the class as masks, their
+        # packed count (above + class << 16; the class half read back with a mask, as in the
+        # base kernel) and its exclusive prefix over the CTA (one barrier); `run` the CTA's.
+        am = cute.make_rmem_tensor(cute.make_layout((NWM,), stride=(1,)), cutlass.Int32)
+        cm = cute.make_rmem_tensor(cute.make_layout((NWM,), stride=(1,)), cutlass.Int32)
+        am.fill(0)
+        cm.fill(0)
+        # The sign bit kept in the mask: a key past the window (-1) is neither above nor in the
+        # class (prefix >= 0).
+        smask = mask | cutlass.Int32(-(1 << 31))
+        for j in cutlass.range_constexpr(G):
+            if j < S:
+                for c in cutlass.range_constexpr(KPT):
+                    bit: cutlass.Constexpr = _mask_bit((j % 8) * KPT + c)
+                    mk = keys[c, j] & smask
+                    am[j // 8] = am[j // 8] | cutlass.select_(mk > prefix, bit, 0)
+                    cm[j // 8] = cm[j // 8] | cutlass.select_(mk == prefix, bit, 0)
+        own = cutlass.Int32(0)
+        for w in cutlass.range_constexpr(NWM):
+            own = own + _popc(am[w]) + (_popc(cm[w]) << 16)
+        pre = self._exclusive_scan(own, warp, lane, wsum)
+        wv = cutlass.Int32(0)
+        if lane < nw:
+            wv = wsum[lane]
+        run = cute.arch.warp_reduction_sum(wv)
+
+        # 4. As the base kernel.
+        base = cutlass.Int32(0)
+        skip = cutlass.Int32(0)
+        if const_expr(alone):
+            e_r = (run >> 16) & 0xFFFF
+            skip = e_r - cutlass.max(cutlass.min(need, e_r), cutlass.Int32(0))
+        else:
+            if tidx < C:
+                _st_cluster(_dsmem(ex.iterator + rank, tidx), run)
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            later = cutlass.Int32(0)
+            for rr in cutlass.range_constexpr(C):
+                r = C - 1 - rr
+                tot = ex[r]
+                e_r = (tot >> 16) & 0xFFFF
+                take = cutlass.max(cutlass.min(need - later, e_r), cutlass.Int32(0))
+                later = later + e_r
+                if r < rank:
+                    base = base + (tot & 0xFFFF) + take
+                if r == rank:
+                    skip = e_r - take
+
+        # 5. The selected blocks into the shared map at their positions (the base kernel's
+        # rule, walking only a thread's set bits in block order), then the coalesced stores.
+        smap = local
+        ab = pre & 0xFFFF
+        cb = (pre >> 16) & 0xFFFF
+        for w in cutlass.range_constexpr(NWM):
+            aw = am[w]
+            m = aw | cm[w]
+            for _ in cutlass.range(_popc(m)):
+                low = m & (cutlass.Int32(0) - m)
+                b = _popc(low - 1)
+                m = m ^ low
+                col = (g0 + w * 8 + (b >> 2)) * KPT + (b & (KPT - 1))
+                if (aw & low) != 0:
+                    smap[ab + cutlass.max(cb - skip, cutlass.Int32(0))] = col
+                    ab = ab + 1
+                else:
+                    if cb >= skip:
+                        smap[ab + cb - skip] = col
+                    cb = cb + 1
+        cute.arch.sync_threads()
+        m_sel = (run & 0xFFFF) + ((run >> 16) & 0xFFFF) - skip
+        for i in cutlass.range(tidx, m_sel, nt):
+            mTopk[row, base + i] = smap[i]
+        for i in cutlass.range(tidx, m_sel * cr, nt):
+            blk = i // cr
+            tok = smap[blk] * cr + (i - blk * cr)
+            val = cutlass.Int32(-1)
+            if tok < seqlen:
+                val = tok
+            mSel[row, base * cr + i] = val
+
+        # 6. As the base kernel.
+        Cw: cutlass.Constexpr = 1 if alone else C
+        rw = cutlass.Int32(0) if const_expr(alone) else rank
+        total = cutlass.min(n, cutlass.Int32(k))
+        for b in cutlass.range_constexpr(-(-k // (Cw * nt))):
+            slot = (b * Cw + rw) * nt + tidx
+            if slot < k:
+                if slot >= total:
+                    mTopk[row, slot] = cutlass.Int32(-1)
+        tail_start = (visible // cr) * cr
+        tail_count = visible - tail_start
+        body = cutlass.min(total * cr, cutlass.Int32(self.token_topk))
+        for b in cutlass.range_constexpr(-(-self.final // (Cw * nt))):
+            col = (b * Cw + rw) * nt + tidx
             if col < self.final:
                 if col >= body:
                     off = col - body
@@ -477,8 +1042,22 @@ def launch(
     compress_ratio,
     token_topk,
     out=None,
+    solo_blocks=0,
+    pairs=0,
+    cowrite=False,
+    cluster=0,
+    lean=False,
 ):
-    """Writes `topk_indices`; returns the int32 token selection (`out` when given)."""
+    """Writes `topk_indices`; returns the int32 token selection (`out` when given). In clusters
+    of 2 (past `MAX_ROWS` rows) a row of at most `solo_blocks` blocks takes one CTA alone, and
+    `pairs` P > 0 maps up to `MAP_MAX_ROWS` rows onto P clusters (`_row_map`); both change the
+    work's placement only, never the selection. Ignored in clusters of 4 or 8. `cowrite`: the
+    selected blocks and tokens are stored through a shared map, coalesced (the same values).
+    `cluster` (0: `cluster_size(rows)`): a size of `FORCED_CLUSTERS` for every row whatever the
+    row count. Clusters of 4 past `MAX_ROWS` rows take more than one wave of clusters, but split
+    the longest window four ways instead of two; a placement too, never the selection. `lean`
+    (with `cowrite` only): `_TopkExpandClusterLeanKernel`, the same selection in fewer
+    instructions, in clusters of `LEAN_CLUSTERS` (other sizes run the base kernel)."""
     rows, width = scores.shape
     block_topk = topk_indices.shape[1]
     sel = out
@@ -488,19 +1067,30 @@ def launch(
         )
     if rows == 0:
         return sel
-    pdl = _PDL
+    pdl = bool(get_env_enable_pdl())
     keys = scores.view(torch.int32)
-    cluster = cluster_size(rows)
+    cluster = int(cluster) or cluster_size(rows)
+    lean = bool(lean) and cluster in LEAN_CLUSTERS
+    if cluster != 2 or rows > MAP_MAX_ROWS:
+        pairs = 0
+    if cluster != 2:
+        solo_blocks = 0
     key = (
-        width,
-        scores.stride(0),
-        block_topk,
-        compress_ratio,
-        token_topk,
-        query_positions.dtype,
-        sequence_lengths.dtype,
-        pdl,
-        cluster,
+        (
+            width,
+            scores.stride(0),
+            block_topk,
+            compress_ratio,
+            token_topk,
+            query_positions.dtype,
+            sequence_lengths.dtype,
+            pdl,
+            cluster,
+            int(solo_blocks),
+            int(pairs),
+        )
+        + (("cowrite",) if cowrite else ())
+        + (("lean",) if lean else ())
     )
     ptrs = (
         row_ends.data_ptr(),
@@ -512,7 +1102,9 @@ def launch(
     fn = _COMPILED.get(key)
     if fn is None:
         gm = cute.AddressSpace.gmem
-        kernel = _TopkExpandClusterKernel(
+        if lean and not cowrite:
+            raise ValueError("lean takes the coalesced write (cowrite=True)")
+        kernel = (_TopkExpandClusterLeanKernel if lean else _TopkExpandClusterKernel)(
             width=width,
             key_stride=scores.stride(0),
             block_topk=block_topk,
@@ -520,6 +1112,9 @@ def launch(
             token_topk=token_topk,
             pdl=pdl,
             cluster=cluster,
+            solo=int(solo_blocks),
+            pairs=int(pairs),
+            cowrite=bool(cowrite),
         )
         fn = _COMPILED[key] = cute.compile(
             kernel,
@@ -547,10 +1142,13 @@ def launch(
     return sel
 
 
-def supports(scores) -> bool:
-    """Whether this entry serves a decode call over this score table (see `is_valid`)."""
+def supports(scores, max_rows: int = MAX_ROWS) -> bool:
+    """Whether this entry serves a decode call over this score table (see `is_valid`): up to
+    `MAX_ROWS` rows, or up to `max_rows` (at most `PAIR_MAX_ROWS`) for a caller that asks."""
+    if not 0 < int(max_rows) <= PAIR_MAX_ROWS:
+        raise ValueError(f"max_rows={max_rows}: expected 1..{PAIR_MAX_ROWS}")
     rows, width = scores.shape
-    return 0 < rows <= MAX_ROWS and width % KPT == 0 and MIN_WIDTH <= width <= MAX_WIDTH
+    return 0 < rows <= int(max_rows) and width % KPT == 0 and MIN_WIDTH <= width <= MAX_WIDTH
 
 
 #: Score-table widths: 262144 tokens with / without MTP's extra pages, and 131072 tokens.
@@ -635,6 +1233,107 @@ class QsaTopkExpandClusterDecode(OpWrapper):
                 rows=4, requests=((131068, 4),), relu_sum=True, width=_HALF_WIDTH, graph=True
             ),
         ),
+        Cell(
+            why="48 rows in clusters of 2 (a caller's max_rows): dep4 / dep8 verify, 12 requests "
+            "x 4 rows spread to ~250k tokens, relu-sum, graph",
+            spec=dict(
+                rows=48,
+                requests=tuple((2000 + 21000 * r, 4) for r in range(12)),
+                relu_sum=True,
+                width=_TUNE_WIDTH,
+                graph=True,
+                max_rows=PAIR_MAX_ROWS,
+            ),
+        ),
+        Cell(
+            why="208 rows in clusters of 2 over three waves (a caller's max_rows): dep4 verify "
+            "at 52 a rank, 52 x 4 rows, with ties at the threshold (log-normal)",
+            spec=dict(
+                rows=208,
+                requests=tuple((5000 + 4800 * r, 4) for r in range(52)),
+                lognormal=True,
+                width=_TUNE_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+            ),
+        ),
+        Cell(
+            why="40 rows of equal scores at the table's deepest windows (65568..65529 blocks) in "
+            "clusters of 2: a CTA's tie class holds up to 32784 keys, past the packed counts' "
+            "2^15 (their sign bit)",
+            spec=dict(
+                rows=40,
+                pos=tuple(262271 - 4 * r for r in range(40)),
+                equal=True,
+                width=_TUNE_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+            ),
+        ),
+        Cell(
+            why="208 rows in clusters of 2, a row of up to 32768 blocks on one CTA alone "
+            "(`solo_blocks`): dep4 verify at 52 a rank, windows 2k..62k blocks, relu-sum",
+            spec=dict(
+                rows=208,
+                requests=tuple((8000 + 4800 * r, 4) for r in range(52)),
+                relu_sum=True,
+                width=_TUNE_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+                solo_blocks=32768,
+            ),
+        ),
+        Cell(
+            why="96 rows mapped onto 74 clusters (`pairs`): the 44 shortest rows one a CTA, the "
+            "rest one a cluster or (up to 8192 blocks) one a CTA, relu-sum, graph",
+            spec=dict(
+                rows=96,
+                requests=tuple(
+                    ((3000 + 5000 * r) if r % 2 else (150000 + 4000 * r), 4) for r in range(24)
+                ),
+                relu_sum=True,
+                width=_TUNE_WIDTH,
+                graph=True,
+                max_rows=PAIR_MAX_ROWS,
+                solo_blocks=8192,
+                pairs=74,
+            ),
+        ),
+        Cell(
+            why="96 rows whose 44 shortest windows exceed one CTA (the map does not apply): "
+            "every row on its own cluster, log-normal ties",
+            spec=dict(
+                rows=96,
+                requests=tuple((140000 + 1000 * r, 4) for r in range(24)),
+                lognormal=True,
+                width=_TUNE_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+                solo_blocks=8192,
+                pairs=74,
+            ),
+        ),
+        Cell(
+            why="40 rows of equal scores at the one-CTA bound: windows 32766..32769 blocks "
+            "alone and in pairs, the tie class the highest blocks either way",
+            spec=dict(
+                rows=40,
+                pos=tuple(131063 + 4 * (r % 4) for r in range(40)),
+                equal=True,
+                width=_TUNE_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+                solo_blocks=32768,
+            ),
+        ),
+        Cell(
+            why="a 131072-token engine's 32800-wide table at 80 rows mapped onto 74 clusters "
+            "(one CTA holds 16640 blocks), relu-sum",
+            spec=dict(
+                rows=80,
+                requests=tuple((1000 + 6000 * r, 4) for r in range(20)),
+                relu_sum=True,
+                width=_HALF_WIDTH,
+                max_rows=PAIR_MAX_ROWS,
+                solo_blocks=8192,
+                pairs=74,
+            ),
+        ),
     )
 
     note = """
@@ -645,8 +1344,16 @@ class QsaTopkExpandClusterDecode(OpWrapper):
     Preconditions: zero row starts; `scores` fp32 `[rows, W]`, unit column stride, 16-byte
     aligned rows, `W % 4 == 0`; `topk_indices` int32 `[rows, K]` contiguous; `row_ends` int32
     (each at most `W`), positions and lengths int32 or int64, each a contiguous `[rows]`; the
-    call within `supports` (1..37 rows, 4100 <= W <= 66560). Ties go to the higher block; a
+    call within `supports` (1..37 rows, or up to `max_rows` <= 256 when the caller asks: clusters
+    of 2 past 37 rows; 4100 <= W <= 66560). Ties go to the higher block; a
     negative zero ranks as zero. Limits: rows x row stride below 2^31, positions read as Int32.
+
+    Placement in clusters of 2 (`solo_blocks`, `pairs`; the selection is the same): a row of at
+    most `solo_blocks` blocks (capped at what one CTA holds) is selected by its cluster's first
+    CTA alone; `pairs` P maps up to `MAP_MAX_ROWS` rows onto P clusters, the 2 (rows - P)
+    shortest one a CTA, where they fit one CTA. The map reads every row's end before the PDL
+    wait, as the base launch reads its own row's: the ends must be host-filled (or written
+    before the launch in front released its dependents).
 
     Not certified: NaN scores inside the window (they rank above every finite score).
     """
@@ -661,6 +1368,11 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         compress_ratio,
         token_topk,
         out=None,
+        solo_blocks=0,
+        pairs=0,
+        cowrite=False,
+        cluster=0,
+        lean=False,
     ):
         return launch(
             scores,
@@ -671,6 +1383,11 @@ class QsaTopkExpandClusterDecode(OpWrapper):
             compress_ratio,
             token_topk,
             out=out,
+            solo_blocks=solo_blocks,
+            pairs=pairs,
+            cowrite=cowrite,
+            cluster=cluster,
+            lean=lean,
         )
 
     def reference(
@@ -683,8 +1400,15 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         compress_ratio,
         token_topk,
         out=None,
+        solo_blocks=0,
+        pairs=0,
+        cowrite=False,
+        cluster=0,
+        lean=False,
     ):
-        """`(topk_indices_after, selection)` via a stable descending sort per row; ignores `out`."""
+        """`(topk_indices_after, selection)` via a stable descending sort per row; ignores `out`,
+        the placement knobs (`solo_blocks`, `pairs`, `cluster`) and the kernel forms (`cowrite`,
+        `lean`), which do not change the result."""
         rows, _ = scores.shape
         k = topk_indices.shape[1]
         device = scores.device
@@ -727,7 +1451,20 @@ class QsaTopkExpandClusterDecode(OpWrapper):
         compress_ratio,
         token_topk,
         out=None,
+        solo_blocks=0,
+        pairs=0,
+        cowrite=False,
+        cluster=0,
+        lean=False,
     ):
+        assert not lean or cowrite, "lean takes the coalesced write (cowrite=True)"
+        assert int(cluster) == 0 or int(cluster) in FORCED_CLUSTERS, (
+            f"cluster 0 (the row count's) or one of {FORCED_CLUSTERS}"
+        )
+        assert not cowrite or topk_indices.shape[1] <= _HIST, "cowrite: k <= 4096"
+        assert int(solo_blocks) >= 0 and 0 <= int(pairs) <= MAP_MAX_ROWS, (
+            "solo_blocks >= 0, pairs in 0..MAP_MAX_ROWS"
+        )
         assert scores.dtype == torch.float32 and scores.stride(1) == 1, (
             "fp32 scores, unit column stride"
         )

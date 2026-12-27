@@ -22,12 +22,12 @@ import cloudpickle
 import pytest
 import torch
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, AllReduceStrategy, allgather
 from tensorrt_llm._torch.modules.engram import ShardedFp8MultiHeadEmbedding
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -150,7 +150,7 @@ def test_engram_shard_roundtrip(world_size, num_heads):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"need {world_size} GPUs, have {torch.cuda.device_count()}")
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
+    with create_mpi_pool_executor(max_workers=world_size) as ex:
         results = ex.map(
             run_single_rank,
             *zip(*[(world_size, run_engram_shard_roundtrip, num_heads)] * world_size),

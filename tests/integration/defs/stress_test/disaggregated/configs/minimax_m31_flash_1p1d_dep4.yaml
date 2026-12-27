@@ -55,6 +55,7 @@ worker_config:
 context_config:
   max_num_tokens: 8192
 generation_config:
+  return_perf_metrics: true
   disable_overlap_scheduler: false
   cuda_graph_config:
     enable_padding: true

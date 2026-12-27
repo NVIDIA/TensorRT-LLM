@@ -1123,13 +1123,14 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
             z = torch.zeros((res.shape[0], hc), dtype=torch.float32, device=res.device)
             return z, z, torch.zeros((res.shape[0], hc, hc), dtype=torch.float32, device=res.device)
 
-        def pre_mapping_lagged(self, res, pre_mix, norm_weight, norm_eps):
+        def pre_mapping_lagged(self, res, pre_mix, norm_weight, norm_eps, **kwargs):
             captured["residual"] = res.clone()
             collapsed = (pre_mix[:, :, None] * res.float()).sum(dim=1).to(torch.bfloat16)
             rstd = torch.rsqrt(collapsed.float().square().mean(dim=-1, keepdim=True) + norm_eps)
             layer_input = (collapsed.float() * rstd * norm_weight.float()).to(torch.bfloat16)
             pre, post, comb = self.lagged_coefficients(res)
-            return pre, post, comb, layer_input
+            outputs = pre, post, comb, layer_input
+            return (*outputs, None) if kwargs.get("return_coeff_event") else outputs
 
     class _StubAttn:
         def takes_mxfp8_input_for(self, _m):
@@ -1345,6 +1346,7 @@ def test_sm103_engram_adp_receive_wait_survives_compile_dce(max_num_streams: int
 
     ex = EngramAdpExchange.__new__(EngramAdpExchange)
     ex._use_sm103_cuda = True
+    ex._cuda_rlx = True
     ex._local_raw_ptrs = [int(buf.data_ptr())]
     ex._fast_row_flags_byte_base = flags_byte_base
     ex._state = state
