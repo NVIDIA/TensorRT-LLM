@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import importlib
+import inspect
 import os
 import threading
 import weakref
@@ -9,6 +11,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, ove
 
 import torch
 
+from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import pad_up
@@ -20,8 +23,10 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
+from ..build_pool import process_built
 from ..cute_dsl_utils import graph_safe_from_dlpack
 from ..flashinfer_utils import get_env_enable_pdl
+from ..kernel_builder import KernelBuilder
 from . import low_m_mma_gemm
 
 _BACKEND_ENV = "TRTLLM_LOW_M_GEMM_BACKEND"
@@ -30,6 +35,58 @@ _BACKEND_ENV = "TRTLLM_LOW_M_GEMM_BACKEND"
 _M_TUNING_BUCKETS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32)
 # The direct kernel uses the exact runtime M as its row tile through this bound.
 _MAX_EXACT_DIRECT_M = 8
+
+
+class _FlashInferCompileCache(jit_share.SharedKernelCache):
+    """The kernels of a FlashInfer compile function by its arguments, shared like a runner's
+    ``kernel_cache``. The first argument is a device index, which the shared name leaves out: a
+    build-pool worker sees its rank's GPU as device 0, and the GPUs of a node are of one type."""
+
+    def _shared_text(self, key: Any) -> Optional[str]:
+        return super()._shared_text(key[1:])
+
+
+def _share_flashinfer_compile(module_name: str, function_name: str) -> None:
+    """Route ``function_name`` of ``module_name``, a FlashInfer CuTe DSL compile function that
+    ``functools.cache`` memoizes, through a :class:`_FlashInferCompileCache`, so that the kernels
+    build-pool workers compile for this rank reach it (``TunableRunner.share_library_kernel_caches``).
+    """
+    try:
+        import flashinfer
+
+        module = importlib.import_module(module_name)
+    except Exception:  # noqa: BLE001 - the runner's own import of the module reports it
+        return
+    function = getattr(module, function_name, None)
+    if function is None or hasattr(function, "shared_cache"):
+        return
+    raw = getattr(function, "__wrapped__", function)
+    signature = inspect.signature(raw)
+    cache = _FlashInferCompileCache(
+        f"flashinfer-{flashinfer.__version__}.{module_name}.{function_name}"
+        f"|{jit_share.source_digest(raw)}"
+    )
+    # Kernels by the call's own arguments: the lookup of every call after the first.
+    by_call: Dict[Any, Any] = {}
+
+    @functools.wraps(raw)
+    def compiled(*args: Any, **kwargs: Any) -> Any:
+        call = (args, tuple(kwargs.items())) if kwargs else args
+        kernel = by_call.get(call)
+        if kernel is None:
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            key = bound.args
+            if key in cache:
+                kernel = cache[key]
+            else:
+                kernel = raw(*key)
+                cache[key] = kernel
+            by_call[call] = kernel
+        return kernel
+
+    compiled.shared_cache = cache
+    setattr(module, function_name, compiled)
 
 
 def _map_m_to_tuning_bucket(m: int) -> int:
@@ -180,6 +237,13 @@ class _DirectGemmRunner(TunableRunner):
             ("whole_bucket_tiles",) if self.whole_bucket_tiles else ()
         )
 
+    @classmethod
+    def share_library_kernel_caches(cls) -> None:
+        """Share FlashInfer's direct BF16 kernels (``jit_share.share_kernel_caches``)."""
+        _share_flashinfer_compile(
+            "flashinfer.gemm.kernels.dense_bf16_gemm_direct", "_get_compiled_direct_kernel"
+        )
+
     def is_tactic_compatible(
         self,
         inputs: list[torch.Tensor],
@@ -271,6 +335,13 @@ class _SplitKGemmRunner(TunableRunner):
 
     def unique_id(self) -> tuple:
         return (bool(self.has_bias), bool(self.pdl))
+
+    @classmethod
+    def share_library_kernel_caches(cls) -> None:
+        """Share FlashInfer's split-K BF16 kernels (``jit_share.share_kernel_caches``)."""
+        _share_flashinfer_compile(
+            "flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk", "_get_compiled_splitk_kernel"
+        )
 
     def get_valid_tactics(
         self,
@@ -645,6 +716,9 @@ class LowMGemmDispatcher:
                 if self.per_rank_tuning
                 else DistributedTuningStrategy.PARALLEL
             ),
+            # Each tactic compiles its own CuTe DSL kernel, one after another while profiling;
+            # in the memory-profiling warmup the rank's build-pool workers compile them at once.
+            use_build_pool_in_warmup=True,
         )
         # Mark prepared only after all runners and the tuning config exist so the
         # invariant "_prepared implies runners are non-None" always holds.
@@ -1065,8 +1139,12 @@ def lowm_tiles(n: int, rows: int, group_n: int = 0) -> int:
     return 1
 
 
-@functools.lru_cache(maxsize=None)
-def _compiled_mma(
+@process_built(
+    "low_m_fp8_mma_gemm",
+    use_build_pool_in_warmup=True,
+    sources=("../kernels/blackwell/lowm_fp8_mma_gemm.py",),
+)
+def _build_mma(
     m: int,
     n: int,
     k: int,
@@ -1090,6 +1168,11 @@ def _compiled_mma(
     out_swiglu_limit: float = 0.0,
     release_after_wait: bool = False,
 ):
+    """Compile the MMA kernel of ``_compiled_mma``'s arguments.
+
+    ``smem_carveout`` does not change the kernel. It is an argument so that each carveout gets a
+    kernel of its own, on which ``_compiled_mma`` sets the carveout.
+    """
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
 
@@ -1142,7 +1225,7 @@ def _compiled_mma(
     cos_sin = torch.empty((max(rope_positions, 1), 2, 32), dtype=torch.float32, device=dev)
     gamma = torch.empty((1, k if a_rms_eps is not None else 8), dtype=torch.bfloat16, device=dev)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    compiled = cute.compile(
+    return cute.compile(
         kernel,
         graph_safe_from_dlpack(a),
         graph_safe_from_dlpack(b),
@@ -1154,11 +1237,47 @@ def _compiled_mma(
         graph_safe_from_dlpack(gamma),
         stream,
     )
+
+
+_BUILD_MMA_PARAMETERS = inspect.signature(_build_mma.raw)
+_SMEM_CARVEOUT_ARG = list(_BUILD_MMA_PARAMETERS.parameters).index("smem_carveout")
+
+
+def _mma_build_args(args: tuple, kwargs: Dict[str, Any]) -> tuple:
+    """``_build_mma``'s arguments of a ``_compiled_mma(*args, **kwargs)`` call, all positional."""
+    bound = _BUILD_MMA_PARAMETERS.bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound.args
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_mma(*args, **kwargs):
+    """The MMA kernel of ``_build_mma``'s arguments, with the shared-memory carveout they give.
+
+    The carveout is set on the loaded kernel, so that a kernel that a build-pool worker built gets
+    it too.
+    """
+    build_args = _mma_build_args(args, kwargs)
+    compiled = _build_mma(*build_args)
+    smem_carveout = build_args[_SMEM_CARVEOUT_ARG]
     if smem_carveout:
         from ..kernels.blackwell.utils import set_smem_carveout
 
         set_smem_carveout(compiled, smem_carveout)
     return compiled
+
+
+def _build_mma_in_workers(builds: List[tuple]) -> None:
+    """In KernelBuilder's build mode, compile the kernels of ``_build_mma`` argument tuples on the
+    rank's build-pool workers, all at once, so that the calls that follow load them. A kernel that
+    fails to build here compiles in the call that needs it, which reports a failure."""
+    builder = KernelBuilder.get()
+    if not builds or not builder.active():
+        return
+    try:
+        builder.build_kernels([(_build_mma, args) for args in builds])
+    except Exception as e:  # noqa: BLE001 - the calls that follow compile what is left
+        logger.debug(f"Low-M MMA GEMM build in worker processes stopped. {type(e).__name__}: {e}")
 
 
 # Row counts of the MMA kernels outside decode CUDA graphs: each up to 8 rows, as decode batches
@@ -1287,7 +1406,8 @@ def prewarm_mma_row_buckets(max_rows: Optional[int] = None) -> Tuple[int, int]:
     Run after the eager warmup forwards and before CUDA graph capture, it compiles the buckets they
     did not reach before a capture or a request can need them. A GEMM that no call outside a decode
     CUDA graph has run yet is not covered. A bucket that fails to compile is reported and left to
-    its first call; the other buckets still compile.
+    its first call; the other buckets still compile. In KernelBuilder's build mode the rank's
+    build-pool workers compile the buckets first, all at once, and the compiles here load them.
     """
     buckets = _MMA_ROW_BUCKETS
     if max_rows is not None:
@@ -1295,6 +1415,14 @@ def prewarm_mma_row_buckets(max_rows: Optional[int] = None) -> Tuple[int, int]:
         buckets = buckets[: last + 1]
     compiled = 0
     signatures = list(_MMA_SIGNATURES)
+    _build_mma_in_workers(
+        [
+            _mma_build_args((rows, *args), dict(kwargs))
+            for args, kwargs in signatures
+            for rows in buckets
+            if (rows, (args, kwargs)) not in _MMA_BUILT
+        ]
+    )
     for args, kwargs in signatures:
         for rows in buckets:
             if (rows, (args, kwargs)) in _MMA_BUILT:
