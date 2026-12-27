@@ -29,6 +29,7 @@ from tensorrt_llm._torch.route_capture import (
     assert_capturable,
     get_active_route_capture,
 )
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
 pytestmark = pytest.mark.cpu_only
 _L, _K = 4, 2  # small MoE-layer count / top-k for tests
@@ -343,11 +344,28 @@ def test_attach_final_readback_fills_late_owner_without_sentinel():
 class _ScopedCtxReq(_CtxReq):
     """A context request whose KV reuse key covers more than its token ids."""
 
-    def __init__(self, rid, toks, prepop=0, lora_task_id=None, image=None, image_start=0):
+    def __init__(self, rid, toks, prepop=0, lora_task_id=None, image=None, image_start=0, **attrs):
         super().__init__(rid, toks, prepop)
         self.lora_task_id = lora_task_id
         self.multimodal_hashes = None if image is None else [[image] * 8]
         self.multimodal_positions = None if image is None else [image_start]
+        self.__dict__.update(attrs)
+
+
+def _two_image_runs(second_image):
+    """Two items whose runs start at positions 2 and 4 (item 0) and 6 (item 1)."""
+    return {
+        "multimodal_hashes": [[1] * 8, [second_image] * 8],
+        "multimodal_item_run_cu_offsets": [0, 2, 3],
+        "multimodal_run_positions": [2, 4, 6],
+    }
+
+
+def _prompt_embeds(late_row):
+    """Rows for positions 2..11; the rows from position 4 on hold ``late_row``."""
+    rows = torch.zeros(10, 2)
+    rows[2:] = late_row
+    return {"py_prompt_embeds": build_prompt_embeds([0] * 12, rows, [False] * 2 + [True] * 10)[1]}
 
 
 def _run_prefill(rc, req, route_base):
@@ -365,6 +383,12 @@ def _run_prefill(rc, req, route_base):
         ({"image": 1, "image_start": 4}, {"image": 2, "image_start": 4}, 4),
         # A LoRA task keys the whole prompt.
         ({"lora_task_id": 1}, {"lora_task_id": 2}, 0),
+        # So does a cache salt.
+        ({"cache_salt": "a"}, {"cache_salt": "b"}, 0),
+        # Items start at their first run, found through the cumulative run offsets.
+        (_two_image_runs(1), _two_image_runs(2), 6),
+        # A prompt-embedding row keys its position, not its row index.
+        (_prompt_embeds(1.0), _prompt_embeds(2.0), 4),
     ],
 )
 def test_prefix_hit_reads_back_only_routes_of_the_same_kv_key(scope, other_scope, shared_positions):
