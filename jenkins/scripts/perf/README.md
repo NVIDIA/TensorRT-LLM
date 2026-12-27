@@ -400,12 +400,15 @@ All date strings are interpreted as UTC for consistent timestamp conversion.
 
 ### `checkpoint_io_report.py`
 
-Reads the startup rows of the checkpoint I/O CI experiment (see "CI startup experiment" in
+Reads the startup rows of the checkpoint I/O CI experiment (see "Startup Telemetry" in
 [`docs/source/features/checkpoint-loading.md`](../../../docs/source/features/checkpoint-loading.md))
-back from OpenSearch and compares rank-striped read-ahead with native checkpoint loading. Post-merge
-builds alternate the two policies by root build number, so the script pairs `auto` startups
-one-to-one with `native` startups of the same test case, GPU type, server role, Jenkins pipeline,
-branch and runtime image, nearest root builds first and at most `--pair-window` root builds apart.
+back from OpenSearch and compares rank-striped read-ahead with native checkpoint loading. In
+experiment version `checkpoint-io-v5-postmerge-50-auto-50-native`, post-merge builds alternated the
+two policies by root build number. Later versions load with `auto` in all builds and have no
+`native` arm. The script reads one version (`--experiment-version`). The default is that version,
+the last one with both arms. The script pairs `auto` startups one-to-one with `native` startups of
+the same test case, GPU type, server role, Jenkins pipeline, branch and runtime image. It takes the
+nearest root builds first, at most `--pair-window` root builds apart.
 A startup with no counterpart in that window stays unpaired, and taking the nearest pairs first can
 leave a few startups unpaired that another matching would pair. Startups whose root build, pipeline
 or runtime image is unknown are left out; the report counts them. It reports per test:

@@ -17,9 +17,9 @@ pytestmark = pytest.mark.cpu_only
 def _assignment() -> perf_sanity.CheckpointIoExperimentAssignment:
     return perf_sanity.CheckpointIoExperimentAssignment(
         version=perf_sanity.CHECKPOINT_IO_EXPERIMENT_VERSION,
-        bucket=1,
+        bucket=-1,
         assigned_arm="auto",
-        assignment_source="postmerge_build_number",
+        assignment_source="postmerge_default",
         pr_number=None,
         root_build_number=101,
     )
