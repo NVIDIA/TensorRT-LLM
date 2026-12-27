@@ -14,6 +14,8 @@
 # limitations under the License.
 """Unit tests for tool-schema validation on ChatCompletionRequest."""
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -126,3 +128,106 @@ class TestToolEnumValueCap:
         }
         with pytest.raises(ValidationError, match="enum values"):
             FunctionDefinition(name="named_default", parameters=parameters)
+
+
+def _named_tool(name: str) -> dict:
+    return {"type": "function", "function": {"name": name}}
+
+
+def _named_tool_choice(name: str) -> dict:
+    return {"type": "function", "function": {"name": name}}
+
+
+class TestNamedToolChoiceValidation:
+    def test_unknown_named_tool_choice_rejected(self) -> None:
+        with pytest.raises(ValidationError) as exc:
+            ChatCompletionRequest.model_validate({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [_named_tool("beta"), _named_tool("alpha")],
+                "tool_choice": _named_tool_choice("missing"),
+            })
+        msg = str(exc.value)
+        assert "missing" in msg
+        assert "Available functions: ['alpha', 'beta']" in msg
+
+    def test_known_named_tool_choice_accepted(self) -> None:
+        req = _request(
+            tools=[_named_tool("alpha"), _named_tool("beta")],
+            tool_choice=_named_tool_choice("beta"),
+        )
+        assert req.tool_choice.function.name == "beta"
+
+    def test_named_tool_choice_is_case_sensitive(self) -> None:
+        with pytest.raises(ValidationError, match="FOO"):
+            _request(
+                tools=[_named_tool("foo")],
+                tool_choice=_named_tool_choice("FOO"),
+            )
+
+    def test_named_tool_choice_ignores_dynamic_system_tools(self) -> None:
+        messages = [
+            {
+                "role": "system",
+                "content": "",
+                "tools": [_named_tool("bar")],
+            },
+            {"role": "user", "content": "hi"},
+        ]
+        with pytest.raises(ValidationError, match="bar"):
+            ChatCompletionRequest(
+                model="test-model",
+                messages=messages,
+                tools=[_named_tool("foo")],
+                tool_choice=_named_tool_choice("bar"),
+            )
+        with pytest.raises(ValidationError, match="must be set"):
+            ChatCompletionRequest(
+                model="test-model",
+                messages=messages,
+                tool_choice=_named_tool_choice("bar"),
+            )
+
+    @pytest.mark.parametrize("choice", ["none", "auto", "required"])
+    def test_non_named_tool_choice_with_tools_accepted(
+        self, choice: str
+    ) -> None:
+        req = _request(tools=[_named_tool("foo")], tool_choice=choice)
+        assert req.tool_choice == choice
+
+    @pytest.mark.parametrize("choice", ["none", "auto"])
+    def test_none_and_auto_without_tools_accepted(self, choice: str) -> None:
+        req = _request(tool_choice=choice)
+        assert req.tool_choice == choice
+
+    def test_empty_tool_name_excluded_from_available_list(self) -> None:
+        with pytest.raises(ValidationError) as exc:
+            _request(
+                tools=[_named_tool("")],
+                tool_choice=_named_tool_choice("bar"),
+            )
+        assert "Available functions: []" in str(exc.value)
+
+    def test_duplicate_tool_names_deduplicated_in_error(self) -> None:
+        with pytest.raises(ValidationError) as exc:
+            _request(
+                tools=[_named_tool("foo"), _named_tool("foo")],
+                tool_choice=_named_tool_choice("bar"),
+            )
+        assert "Available functions: ['foo']" in str(exc.value)
+
+    def test_empty_tools_with_named_tool_choice_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="must be set"):
+            _request(tools=[], tool_choice=_named_tool_choice("bar"))
+
+    def test_model_validate_json_rejects_unknown_named_tool_choice(
+        self,
+    ) -> None:
+        payload = json.dumps({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [_named_tool("foo")],
+            "tool_choice": _named_tool_choice("bar"),
+        })
+        with pytest.raises(ValidationError, match="bar"):
+            ChatCompletionRequest.model_validate_json(payload)
