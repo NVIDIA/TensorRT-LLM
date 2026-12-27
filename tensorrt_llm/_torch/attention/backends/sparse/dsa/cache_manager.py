@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import torch
 
-import tensorrt_llm
-import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
@@ -48,9 +46,8 @@ from .params import DSAParams
 # A DSA selection names single tokens of the MLA latent.
 DSA_SPARSE_UNIT_TOKENS = 1
 
-ModelConfig = tensorrt_llm.bindings.ModelConfig
-
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, SparseAttentionConfig
 
 NVFP4_MLA_KV_CACHE_LAYOUT_ENV = "TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT"

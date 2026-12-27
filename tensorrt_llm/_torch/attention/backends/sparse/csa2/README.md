@@ -258,7 +258,12 @@ and MXFP8 operands, including aliasing and non-empty `rope_table`. It then
 calls the CuTe DSL kernel (`attention/kernels/blackwell/sparse_mla/`). BF16
 fallback calls require a packed contiguous BF16 output. Calls with
 `output_mxfp8` enabled invoke CuTe with `epi="rope_mxfp8"` directly on the
-grouped MXFP8 buffers. When `module.py` enables `output_mxfp8` (eight local `o_a`
+grouped MXFP8 buffers. On SM103, the CuTe fallback uses direct stores for
+32-byte-aligned MXFP8 output. It uses the TMA kernel for 16-byte-only alignment.
+The stock backend and Modeling V2 stage the bank before each call.
+Staging clears `prepared_counter` on every replay, so dynamic attention can
+wait on the producer without a separate reset. Standalone launcher calls
+clear their own counters. When `module.py` enables `output_mxfp8` (eight local `o_a`
 groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
 non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
 `o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency
@@ -451,8 +456,8 @@ the k-th logit (and the publication's blocks up to ties at the k-th block).
 
 TopK is exact by default: eligible prefill of at least 8192 score columns uses
 the single-pass self-sampling engine, narrower prefill and decode the radix
-TopK. On SM103, eligible candidate consumers use the block-mapped kernel
-described below in place of non-deterministic self-sampling GVR during prefill.
+TopK. SM103 has two specializations for non-deterministic self-sampling
+prefill, described below for full layers and candidate consumers.
 `use_self_sampling_topk` selects self-sampling GVR for prefill independently
 of `enable_heuristic_topk`, which selects GVR decode. `use_cute_dsl_topk`
 selects the CuTe DSL radix kernels over the CUDA radix TopK on SM100-family
@@ -468,6 +473,32 @@ from accepted prefill, and follow request identity across reordering. Rewind
 and multi-query verification invalidate unsafe hints. Emission state resets
 before replay when row ownership changes and on target/draft transitions. Candidate-restricted Reindex does not consume temporal hints from
 an incompatible selection domain.
+
+On SM103 (GB300), the built-in CSA2 indexer enables fused prefill by default
+for full layers with MXFP4, 32 heads of dimension 128, compression ratio 2 and
+Top-K 512. A single request needs at least 32,768 compressed keys and 4,096
+local query rows, with more than 2^29 row-key pairs on the smallest TP shard.
+Requests that fit together in a packed tile stay together. The indexer gathers
+a fully mapped prefix directly into the runner once across query tiles.
+The filter and recovery match DeepGEMM's FP32 head reduction order
+`(c0 + c2) + (c1 + c3)`. Equal scores at the cutoff may yield different valid
+keys. One host status read per fused group per layer checks live bounds and
+kernel errors. A mismatch retries the bounded FP32 path. Page holes, graph
+capture, deterministic GVR and configured radix prefill bypass fusion.
+
+One runner per GPU shares storage across layers. The fixed workspace estimate
+reserves up to 685.5 MiB at the default chunk size of 8,192 rows and capacity
+of 524,288 keys. Profiling skips runner construction. Generation-only workers
+and ModelingV2 targets skip both the reserve and construction. If any TP rank
+cannot prepare the runner, all ranks keep the packed path.
+
+Set `TRTLLM_THROWAWAY_TOPK=0` to disable fused prefill or
+`TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` to disable SM103 indexer specializations.
+DSA and Kimi require explicit opt-in with `TRTLLM_THROWAWAY_TOPK=1`.
+CSA2 honors `TRTLLM_THROWAWAY_TOPK_MAX_CHUNK` and fixes the score dtype to FP32
+and the workload thresholds above. With explicit opt-in the inherited DSA
+indexer still validates `TRTLLM_THROWAWAY_TOPK_MIN_CONTEXT` and
+`TRTLLM_THROWAWAY_TOPK_LOGITS_DTYPE`, which do not tune CSA2.
 
 On SM103 (GB300), candidate consumers can select directly from DeepGEMM
 BF16 logits during prefill with `csa2_sparse_topk_blocks_sm103`. This path
@@ -871,6 +902,15 @@ complete forward, including repeated graph warmup calls.
 Set outer metadata's `is_cuda_graph` before warmup, and warm the standard
 forward before capture. Host prepare refreshes persistent device metadata
 before replay. Calls and replays sharing metadata must remain serialized.
+
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
+Serialize access to the manager and prepare each bucket immediately before its own replay.
 PrimTS plans live in each query tile's `fmha_plan_caches["csa2_prims_ts"]` and
 must be warmed before capture; a cold captured profile is rejected. The row
 count selects compile-time split-KV and reduction-topology kernel variants, so

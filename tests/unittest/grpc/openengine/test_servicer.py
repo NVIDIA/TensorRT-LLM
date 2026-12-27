@@ -27,6 +27,11 @@ import tensorrt_llm.grpc.openengine.disagg as oe_disagg  # noqa: E402
 import tensorrt_llm.grpc.openengine.formatting as oe_formatting  # noqa: E402
 import tensorrt_llm.grpc.openengine.servicer as openengine_servicer  # noqa: E402
 import tensorrt_llm.grpc.openengine.streaming as oe_streaming  # noqa: E402
+from tensorrt_llm.contracts.engine.v1.bindings import common_pb2  # noqa: E402
+from tensorrt_llm.executor.base_worker import BaseWorker  # noqa: E402
+from tensorrt_llm.executor.request import GenerationRequest  # noqa: E402
+from tensorrt_llm.executor.utils import RequestError, RequestRejectedError  # noqa: E402
+from tensorrt_llm.executor.worker import GenerationExecutorWorker  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     generation_pb2,
     model_pb2,
@@ -36,6 +41,10 @@ from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
 from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.request_mapping import sampling_params_from_request  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
+from tensorrt_llm.llmapi.engine_client.grpc.errors import (  # noqa: E402
+    EngineRequestError,
+    EngineValidationError,
+)
 from tensorrt_llm.sampling_params import SamplingParams  # noqa: E402
 
 # Runs on the CPU stage: the engine is stubbed, so nothing here needs a GPU.
@@ -106,7 +115,7 @@ class _FakeLlm:
     _executor: SimpleNamespace
     input_processor: SimpleNamespace
     llm_id: str
-    _check_health: Callable[[], bool]
+    check_health: Callable[[], bool]
     get_stats: "_GetStats"
 
     def __init__(self, results: list[Any]) -> None:
@@ -114,6 +123,7 @@ class _FakeLlm:
         self.tokenizer = _FakeTokenizer()
         self.result_handle = _FakeResultHandle(results)
         self.generate_kwargs = None
+        self.engine_dead = False
 
     def generate_async(self, **kwargs: Any) -> _FakeResultHandle:
         self.generate_kwargs = kwargs
@@ -2090,3 +2100,124 @@ def test_remote_engine_conversation_id_filtered_by_capability(supports_conv: boo
         assert wire_request.sched.conversation_id == "conv-1"
     else:
         assert not wire_request.sched.HasField("conversation_id")
+
+
+@pytest.mark.parametrize(
+    "exc,expected_code,expected_outcome",
+    [
+        (
+            RequestRejectedError(
+                "One-model speculative decoding returns only the sampled token's logprob."
+            ),
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_INVALID_ARGUMENT, "bad argument"),
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (
+            EngineValidationError("context too long", code=common_pb2.ERROR_CODE_CONTEXT_TOO_LONG),
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (ValueError("invalid sampling param"), grpc.StatusCode.INVALID_ARGUMENT, "rejected"),
+        (
+            RequestError("multimodal to_tensor failed"),
+            grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_INVALID_ARGUMENT, "fatal", engine_fatal=True),
+            grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_DRAINING, "engine draining"),
+            grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_INTERNAL, "engine fault"),
+            grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_ENGINE_DEAD, "engine dead"),
+            grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (TypeError("unexpected keyword argument"), grpc.StatusCode.INTERNAL, "engine_error"),
+        (RuntimeError("engine submission crash"), grpc.StatusCode.INTERNAL, "engine_error"),
+    ],
+)
+def test_generate_submission_error_status_mapping(
+    exc: Exception, expected_code: grpc.StatusCode, expected_outcome: str
+) -> None:
+    """Pre-acceptance client rejections map to INVALID_ARGUMENT; engine faults report INTERNAL."""
+    outcomes = []
+    metrics = SimpleNamespace(record_outcome=lambda *args: outcomes.append(args))
+    llm = _FakeLlm([])
+
+    def _fail(**kwargs: Any) -> Any:
+        raise exc
+
+    llm.generate_async = _fail
+    servicer = OpenEngineInferenceServicer(llm, model="test-model", metrics=metrics)
+    request = generation_pb2.GenerateRequest(
+        request_id="req-submit-err", model="test-model", prompt="hello"
+    )
+
+    async def run() -> None:
+        with pytest.raises(AbortError) as error:
+            async for _ in servicer.Generate(request, FakeServicerContext()):
+                pass
+        assert error.value.code == expected_code
+        assert str(exc) in error.value.details
+
+    asyncio.run(run())
+    assert outcomes == [("aggregated", expected_outcome)]
+
+
+def test_generate_worker_event_loop_error_reports_internal() -> None:
+    """Stored worker event-loop crashes report INTERNAL and engine_error on submission."""
+    outcomes: list[tuple[str, str]] = []
+    metrics = SimpleNamespace(record_outcome=lambda *args: outcomes.append(args))
+    llm = _FakeLlm([])
+
+    class _CrashedWorkerStub:
+        _native_checkpoint = BaseWorker._native_checkpoint
+        _is_checkpoint_leader = BaseWorker._is_checkpoint_leader
+        start_thread = GenerationExecutorWorker.start_thread
+        start = GenerationExecutorWorker.start
+        submit = BaseWorker.submit
+
+        def __init__(self, err: BaseException) -> None:
+            self.rank = 0
+            self.engine = SimpleNamespace(
+                can_enqueue_requests=lambda: True,
+                _event_loop_error=err,
+            )
+            self.await_response_thread = SimpleNamespace(ident=1, is_alive=lambda: False)
+
+    worker = _CrashedWorkerStub(RuntimeError("kv cache OOM"))
+
+    def _submit(**kwargs: Any) -> Any:
+        return worker.submit(GenerationRequest([1], kwargs["sampling_params"]))
+
+    llm.generate_async = _submit
+    servicer = OpenEngineInferenceServicer(llm, model="test-model", metrics=metrics)
+    request = generation_pb2.GenerateRequest(
+        request_id="req-event-loop-err", model="test-model", prompt="hello"
+    )
+
+    async def run() -> None:
+        with pytest.raises(AbortError) as error:
+            async for _ in servicer.Generate(request, FakeServicerContext()):
+                pass
+        assert error.value.code == grpc.StatusCode.INTERNAL
+        assert "kv cache OOM" in error.value.details
+
+    asyncio.run(run())
+    assert outcomes == [("aggregated", "engine_error")]

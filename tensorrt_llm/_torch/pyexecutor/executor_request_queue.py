@@ -69,6 +69,8 @@ class RequestQueueItem:
     # See ``PyExecutor.control_action``.
     control_requires_drain: bool = True
     control_id: Optional[str] = None
+    control_strict_transfer_drain: bool = False
+    control_handler: Optional[str] = None
     # Payload for profile-control items. Populated only when
     # ``is_profile_start_request`` is true; contains the ``output_dir``,
     # ``num_steps``, ``start_step``, and ``activities`` that every rank
@@ -495,7 +497,10 @@ class ExecutorRequestQueue:
     def release_request_id(
             self,
             request_id: int,
-            parent_request_id: Optional[int] = None) -> Optional[int]:
+            parent_request_id: Optional[int] = None,
+            *,
+            response_channel: Optional["ResponseChannel"] = None
+    ) -> Optional[int]:
         """Retire one sequence ID on the admitting rank after its last use.
 
         The parent remains reserved until all its children have retired.
@@ -507,6 +512,8 @@ class ExecutorRequestQueue:
             request_id: ID of the sequence that has finished.
             parent_request_id: Parent ID when retiring a child from another
                 rank; omit it for a parent or when this queue knows the child.
+            response_channel: Release the parent's route before the final ID
+                reservation is removed, while admission still holds the lock.
 
         Returns:
             The parent ID if its last sequence retired, otherwise None.
@@ -517,6 +524,8 @@ class ExecutorRequestQueue:
             remaining = self._remaining_request_ids.get(parent_id)
             if remaining is None or request_id not in remaining:
                 return
+            if len(remaining) == 1 and response_channel is not None:
+                response_channel.release(parent_id)
             remaining.remove(request_id)
             if request_id != parent_id:
                 self._inflight_request_ids.discard(request_id)
@@ -629,20 +638,31 @@ class ExecutorRequestQueue:
             return any(not item.is_canceled_request
                        for item in self.request_queue.queue)
 
-    def enqueue_control_request(
-            self,
-            drain: bool = True,
-            control_id: Optional[str] = None,
-            checkpoint_session: Optional[str] = None) -> None:
+    def enqueue_control_request(self,
+                                drain: bool = True,
+                                control_id: Optional[str] = None,
+                                checkpoint_session: Optional[str] = None,
+                                *,
+                                strict_transfer_drain: bool = False,
+                                handler: Optional[str] = None) -> None:
         """Enqueue a control-action sentinel. See ``PyExecutor.control_action``."""
         with self.enqueue_lock:
             if self._checkpoint_session != checkpoint_session:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
+            if handler == "forward_hot_reload" and (not self.active
+                                                    or self.dist.rank != 0):
+                raise RuntimeError(
+                    "Cannot enqueue forward hot reload control request on inactive or non-leader queue."
+                )
             self.request_queue.put(
-                RequestQueueItem(id=CONTROL_REQUEST_ID,
-                                 control_requires_drain=drain,
-                                 control_id=control_id))
+                RequestQueueItem(
+                    id=CONTROL_REQUEST_ID,
+                    control_requires_drain=drain,
+                    control_id=control_id,
+                    control_strict_transfer_drain=strict_transfer_drain,
+                    control_handler=handler,
+                ))
 
     def enqueue_profile_start_request(self, profile_config: dict):
         """Enqueue a profile-start control item that is broadcasted to

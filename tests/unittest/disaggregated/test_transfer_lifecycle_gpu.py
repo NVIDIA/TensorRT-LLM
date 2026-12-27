@@ -450,6 +450,18 @@ def _new_request(
     return request
 
 
+def _admission_request(request_id: int):
+    """Build the native queue entry for a model-free lifecycle request."""
+    from tensorrt_llm.bindings.executor import Request, SamplingConfig
+
+    return Request(
+        input_token_ids=[1],
+        max_tokens=1,
+        sampling_config=SamplingConfig(),
+        disagg_request_id=request_id,
+    )
+
+
 def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[torch.Tensor]:
     """View actual allocated GPU regions using the production page extractor.
 
@@ -645,10 +657,14 @@ def _worker(args: argparse.Namespace) -> None:
     executor._overlap_deferred_request_id_releases = {}
     executor.canceled_req_ids = []
     if rank == 0:
-        executor.executor_request_queue = Mock(
-            spec=["release_request_id", "has_dispatched_request_ids"]
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+
+        executor.executor_request_queue = ExecutorRequestQueue(
+            dist=executor.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0,
         )
-        executor.executor_request_queue.has_dispatched_request_ids.return_value = True
     world.Barrier()
     if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")
@@ -664,6 +680,17 @@ def _worker(args: argparse.Namespace) -> None:
         # Each TP rank performs a real transfer. Keep its evidence separate.
         directory = root_directory / str(rank)
     request = _new_request(role, 1 if role == "ctx" else 2, args.unique_id, endpoint, context_first)
+    if rank == 0:
+        queue = executor.executor_request_queue
+        assert (
+            queue.enqueue_request(
+                _admission_request(request.py_request_id),
+                waiter=(executor._response_channel, Mock()),
+            )
+            == request.py_request_id
+        )
+        queued = queue.request_queue.get_nowait()
+        queue.mark_dispatched_request_ids([queued])
     if role == "ctx":
         assert manager.prepare_context(request)
         assert manager.resize_context(request, request.prompt_len)
@@ -690,8 +717,6 @@ def _worker(args: argparse.Namespace) -> None:
     assert full_pool["total"] == initial_pool["total"]
     assert full_pool["free"] == full_pool["available"] == full_pool["evictable"] == 0
     executor._prefetched_request_ids = {request.py_request_id}
-    if rank == 0:
-        executor._response_channel.register([request.py_request_id], None)
     assert executor.disagg is not None
     _record(
         directory,
@@ -1202,7 +1227,10 @@ def _exercise_live_session(
 
         assert executor._pending_request_id_releases == [(request.py_request_id, None)]
         if transceiver._mapping.rank == 0:
-            executor.executor_request_queue.release_request_id.assert_not_called()
+            with pytest.raises(ValueError, match="already in use"):
+                executor.executor_request_queue.enqueue_request(
+                    _admission_request(request.py_request_id)
+                )
             assert request.py_request_id in executor._response_channel.result_wait_queues
         executor._kv_load_tracker = Mock(enabled=False, begin_step=Mock(return_value=None))
         executor._kv_cache_capacity = 0
@@ -1233,12 +1261,31 @@ def _exercise_live_session(
         assert executor._cp_retired_request_ids == {}
     elif context_first:
         assert executor._pending_request_id_releases == []
-    if (context_first or case == "baseline") and transceiver._mapping.rank == 0:
-        executor.executor_request_queue.release_request_id.assert_called_once_with(
-            request.py_request_id, None
-        )
     assert request.py_request_id not in executor._prefetched_request_ids
     assert request.py_request_id not in executor._response_channel.result_wait_queues
+    if (context_first or case == "baseline") and transceiver._mapping.rank == 0:
+        from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
+
+        replacement_route = Mock()
+        queue = executor.executor_request_queue
+        assert (
+            queue.enqueue_request(
+                _admission_request(request.py_request_id),
+                waiter=(executor._response_channel, replacement_route),
+            )
+            == request.py_request_id
+        )
+        replacement_response = LlmResponse(
+            request_id=request.py_request_id,
+            client_id=request.py_request_id,
+            error_msg="replacement",
+        )
+        executor._response_channel.publish([(request.py_request_id, replacement_response)])
+        replacement_route.put_response.remote.assert_called_once_with(
+            request.py_request_id, replacement_response
+        )
+        assert queue.request_queue.get_nowait().id == request.py_request_id
+        queue.release_request_id(request.py_request_id, response_channel=executor._response_channel)
     retired_pool = _pool_state(manager)
     assert retired_pool["free"] == retired_pool["available"] == 1, retired_pool
     replacement = _new_request(role, 4, rid + 3, "")

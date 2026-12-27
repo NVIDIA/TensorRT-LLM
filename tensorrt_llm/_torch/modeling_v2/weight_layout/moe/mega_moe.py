@@ -21,6 +21,12 @@ from dataclasses import dataclass
 
 import torch
 
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    MegaMoECuteDslWeightView,
+    MegaMoEUgpuWeightLayout,
+    validate_megamoe_nvfp4_packed_layout,
+)
+
 from .. import transform as wt
 from ..common import (
     COL_MAJOR_2D,
@@ -43,36 +49,88 @@ from .spec import (
 )
 
 __all__ = [
+    "build_megamoe_cutedsl_nvfp4_launch_layout",
+    "assert_megamoe_nvfp4_weights_match_layout",
     "build_megamoe_shared_expert_weight_layout",
 ]
 
+_NVFP4_SF_GROUP = 16
 
-def _megamoe_cutedsl_nvfp4(params: _LayoutParams) -> MoEWeightLayout:
+
+@dataclass(frozen=True, kw_only=True)
+class _MegaMoECuteDslNvfp4Layout(MoEWeightLayout):
+    """Per-expert (N, K) dimensions in unpacked values, before any placement."""
+
+    local_experts: int
+    fc1_nk: tuple[int, int]
+    fc2_nk: tuple[int, int]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            **super().to_dict(),
+            "local_experts": self.local_experts,
+            "fc1_nk": list(self.fc1_nk),
+            "fc2_nk": list(self.fc2_nk),
+        }
+
+    def packed_meta(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Infer the four packed tensors in packer order without materializing their data."""
+
+        def inputs(
+            nk: tuple[int, int], weight: wt.WeightTransform, scale: wt.WeightTransform | None
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            assert scale is not None, "MegaMoE NVFP4 requires block scale transforms"
+            n, k = nk
+            weight_shape = (self.local_experts, n, k // 2)
+            scale_shape = (self.local_experts, n, k // _NVFP4_SF_GROUP)
+            return (
+                torch.empty(weight_shape, device="meta", dtype=weight.input_dtype),
+                torch.empty(scale_shape, device="meta", dtype=scale.input_dtype),
+            )
+
+        fc1, fc1_sf, _ = self.apply_fc1(*inputs(self.fc1_nk, self.fc1_weight, self.fc1_scale))
+        fc2, fc2_sf, _ = self.apply_fc2(*inputs(self.fc2_nk, self.fc2_weight, self.fc2_scale))
+        assert fc1_sf is not None and fc2_sf is not None
+        return fc1, fc1_sf, fc2, fc2_sf
+
+
+def _megamoe_cutedsl_nvfp4(params: _LayoutParams) -> _MegaMoECuteDslNvfp4Layout:
     if not params.is_gated:
         raise ValueError("NVFP4 MegaMoE requires a gated FC1")
     if params.with_bias:
         raise ValueError("NVFP4 MegaMoE does not consume bias")
-    if params.hidden_size % 16 or params.inter_part % 16:
-        raise ValueError("NVFP4 MegaMoE requires hidden_size and inter_part divisible by 16")
+    if params.hidden_size % _NVFP4_SF_GROUP or params.inter_part % _NVFP4_SF_GROUP:
+        raise ValueError(
+            f"NVFP4 MegaMoE requires hidden_size and inter_part divisible by {_NVFP4_SF_GROUP}"
+        )
+
+    def scale_transform(nk: tuple[int, int], *steps: wt.TransformPrimitive) -> wt.WeightTransform:
+        n, k = nk
+        # Explicit per-slot extents are required when an EPLB rank stages zero experts.
+        flat_size = wt.round_up(n, 128) * wt.round_up(k // _NVFP4_SF_GROUP, 4)
+        return _transform(
+            _FP8,
+            wt.DtypeView(_U8),
+            *steps,
+            wt.Pad(aligns=((-2, 128), (-1, 4))),
+            SWIZZLE_128X4,
+            wt.StridedView("reshape", (params.num_experts, flat_size)),
+            output_dtype=_U8,
+        )
+
+    fc1_nk = (params.fc1_rows, params.hidden_size)
+    fc2_nk = (params.hidden_size, params.inter_part)
     interleave = (wt.swap_halves(), wt.interleave_rows(16))
-    scale_tail = (
-        wt.Pad(aligns=((-2, 128), (-1, 4))),
-        SWIZZLE_128X4,
-    )
-    # Explicit per-slot extents are required when an EPLB rank stages zero experts.
-    fc1_scale_size = wt.round_up(params.fc1_rows, 128) * wt.round_up(params.hidden_size // 16, 4)
-    fc2_scale_size = wt.round_up(params.hidden_size, 128) * wt.round_up(params.inter_part // 16, 4)
-    flatten_fc1 = wt.StridedView("reshape", (params.num_experts, fc1_scale_size))
-    flatten_fc2 = wt.StridedView("reshape", (params.num_experts, fc2_scale_size))
-    return MoEWeightLayout(
+    return _MegaMoECuteDslNvfp4Layout(
         params.up_gate,
         MoEAlignments(16, 16, 1, 16),
         _transform(_U8, *interleave),
         _transform(_U8, ROW_MAJOR_2D),
-        _transform(
-            _FP8, wt.DtypeView(_U8), *interleave, *scale_tail, flatten_fc1, output_dtype=_U8
-        ),
-        _transform(_FP8, wt.DtypeView(_U8), *scale_tail, flatten_fc2, output_dtype=_U8),
+        scale_transform(fc1_nk, *interleave),
+        scale_transform(fc2_nk),
+        local_experts=params.num_experts,
+        fc1_nk=fc1_nk,
+        fc2_nk=fc2_nk,
     )
 
 
@@ -176,4 +234,41 @@ def build_megamoe_shared_expert_weight_layout(
         _transform(_FP8, ROW_MAJOR_2D),
         _megamoe_shared_expert_scale(2 * inter_part, hidden_size, fc1_dtype, interleave_fc1=True),
         _megamoe_shared_expert_scale(hidden_size, inter_part, fc2_dtype, interleave_fc1=False),
+    )
+
+
+def build_megamoe_cutedsl_nvfp4_launch_layout(
+    hidden: int,
+    intermediate: int,
+    local_experts: int,
+    *,
+    ugpu_weight_layout: MegaMoEUgpuWeightLayout = "none",
+) -> _MegaMoECuteDslNvfp4Layout:
+    """Describe a V2 launch bank with one contiguous set of planes per expert."""
+    from .registry import build_moe_weight_layout
+
+    if ugpu_weight_layout not in ("none", "expert_half"):
+        raise ValueError(f"V2 MegaMoE does not support weight placement {ugpu_weight_layout!r}")
+    layout = build_moe_weight_layout(
+        "megamoe_cutedsl_nvfp4",
+        hidden_size=hidden,
+        inter_part=intermediate,
+        num_experts=local_experts,
+    )
+    assert isinstance(layout, _MegaMoECuteDslNvfp4Layout), (
+        "Expected the CuTe DSL NVFP4 layout for MegaMoE"
+    )
+    return layout
+
+
+def assert_megamoe_nvfp4_weights_match_layout(
+    weights: MegaMoECuteDslWeightView, layout: _MegaMoECuteDslNvfp4Layout
+) -> None:
+    """Check the recipe as well as the physical operands the kernel will actually receive."""
+    if weights.layout is None:
+        raise ValueError("MegaMoE weights must carry their launch layout")
+    if weights.layout is not layout and weights.layout.fingerprint() != layout.fingerprint():
+        raise ValueError("MegaMoE layout fingerprint mismatch")
+    validate_megamoe_nvfp4_packed_layout(
+        weights, packed_meta=layout.packed_meta(), local_experts=layout.local_experts
     )

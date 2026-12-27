@@ -8,6 +8,18 @@ from typing import Any
 
 from transformers.activations import ACT2FN
 
+VISION_CALL_MAX_PATCHES = 32768
+
+
+def video_temporal_patch_size(config: Any) -> int:
+    """Validate and return the configured video temporal patch size (default 1)."""
+    temporal = getattr(config, "video_temporal_patch_size", None)
+    if temporal is None:
+        return 1
+    if not isinstance(temporal, int) or isinstance(temporal, bool) or temporal < 1:
+        raise ValueError("video_temporal_patch_size must be a positive integer.")
+    return temporal
+
 
 def check_vision_config(config: Any) -> None:
     """Decline unsupported vision geometry before constructing the encoder."""
@@ -28,3 +40,13 @@ def check_vision_config(config: Any) -> None:
         raise ValueError("Axial vision heads must span the hidden dimension in groups of four.")
     if config.projector_hidden_act not in ACT2FN:
         raise ValueError(f"Unsupported projector activation: {config.projector_hidden_act}")
+    side = vision.image_size // vision.patch_size
+    if side * side > VISION_CALL_MAX_PATCHES:
+        raise ValueError(
+            f"Vision frame grid {side}x{side} ({side * side} patches) exceeds "
+            f"max_call_tokens ({VISION_CALL_MAX_PATCHES})."
+        )
+    if video_temporal_patch_size(config) > 1 and not getattr(
+        config, "separate_video_embedder", True
+    ):
+        raise ValueError("Temporal video compression requires separate_video_embedder=True.")

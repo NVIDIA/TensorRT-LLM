@@ -4,7 +4,7 @@
 import dataclasses
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -589,15 +589,15 @@ def test_factory_selects_per_layer_dynamic_manager(architecture):
 @pytest.mark.parametrize(
     "architecture, ep_size, cluster_size, moe_tp_size, message",
     [
-        ("UnsupportedForCausalLM", 4, 1, 1, "does not support model architecture"),
+        ("LlamaForCausalLM", 4, 1, 1, "does not support model architecture"),
         ("DeepseekV4ForCausalLM", 1, 1, 1, "requires expert parallelism"),
         ("DeepseekV4ForCausalLM", 4, 2, 1, "incompatible with smart routing"),
         ("KimiK31ForConditionalGeneration", 4, 1, 2, "requires moe_tp_size 1"),
     ],
 )
 def test_per_layer_dynamic_factory_fails_fast_for_unsupported_topology(
-    architecture, ep_size, cluster_size, moe_tp_size, message
-):
+    architecture: str, ep_size: int, cluster_size: int, moe_tp_size: int, message: str
+) -> None:
     mapping = SimpleNamespace(
         moe_ep_rank=0,
         moe_ep_size=ep_size,
@@ -610,8 +610,12 @@ def test_per_layer_dynamic_factory_fails_fast_for_unsupported_topology(
         moe_load_balancer=_Config(),
     )
 
-    with pytest.raises(ValueError, match=message):
+    with (
+        patch.object(model_config.moe_load_balancer, "setup") as setup,
+        pytest.raises(ValueError, match=message),
+    ):
         maybe_create_moe_load_balancer(model_config, mapping)
+    setup.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,7 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .timestep_embedding import CombinedTimestepTextProjEmbeddings
@@ -320,7 +320,7 @@ class HunyuanVideo15RefinerAttention(Attention):
     ) -> torch.Tensor:
         key_padding_mask = attention_mask.bool() if attention_mask is not None else None
         q, k, v = self.get_qkv(hidden_states)
-        out = self._attn_impl(q, k, v, key_padding_mask=key_padding_mask)
+        out = self._attn_impl(q, k, v, key_padding_mask=key_padding_mask, token_tags=Modality.TEXT)
         return self.to_out[0](out)
 
 
@@ -1105,11 +1105,12 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
         # and one tags tensor per forward, so that an attention backend derives from them once.
         num_video, num_context = hidden_states.shape[1], encoder_hidden_states.shape[1]
         joint_attention_mask = F.pad(encoder_attention_mask, (num_video, 0), value=True)
-        # 0 video or image, positive text; the mask says which rows are padding.
-        token_tags = torch.ones(
-            num_video + num_context, dtype=torch.int32, device=hidden_states.device
+        # key_padding_mask marks the padding rows.
+        token_tags = modality_tags(
+            (Modality.VISUAL, num_video + num_image),
+            (Modality.TEXT, num_context - num_image),
+            device=hidden_states.device,
         )
-        token_tags[: num_video + num_image] = 0
 
         # 4. Transformer blocks
         if torch.is_grad_enabled() and self.gradient_checkpointing:

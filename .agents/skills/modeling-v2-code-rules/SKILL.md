@@ -1,6 +1,6 @@
 ---
 name: modeling-v2-code-rules
-description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels), its unit and accuracy tests, and the user-facing support matrix (docs/source/models/supported-models.md and tensorrt_llm/usage/architecture_allowlist.py) against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
+description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels, multimodal composites), its unit and accuracy tests, and the user-facing support matrix (docs/source/models/supported-models.md and tensorrt_llm/usage/architecture_allowlist.py) against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
@@ -116,6 +116,12 @@ item that does not apply.
   it brings in line, and which it leaves as they are.
 - Which accuracy case covers each feature, and which features are left
   uncovered on purpose, with the reason.
+- For a multimodal composite: which P0 multimodal features from
+  `tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets` (flagged or
+  unflagged) or decoder text-only fast paths, such as prefill CUDA graphs, are
+  left off. Record each reason in the pull request description and in the
+  composite's row in
+  `tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets`.
 - How many test functions were added, how many GPU-minutes each CI stage gains
   (GPU count times timeout), and why each accuracy case is in its stage.
 - Support matrix status (for author and reviewer confirmation): which entries in

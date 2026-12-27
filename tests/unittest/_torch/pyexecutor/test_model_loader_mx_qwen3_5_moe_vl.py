@@ -92,7 +92,7 @@ _ARTIFACT_IDENTITY = ArtifactIdentity(
 _MAX_NUM_TOKENS = 16
 _NUM_EXPERTS = 4
 _HIDDEN_SIZE = 128
-_MOE_INTERMEDIATE_SIZE = 256
+_MOE_INTERMEDIATE_SIZE = 512
 _SHARED_INTERMEDIATE_SIZE = 256
 
 _requires_cutlass_bf16_moe = pytest.mark.skipif(
@@ -107,11 +107,20 @@ _requires_sm90_routed_expert_forward = pytest.mark.skipif(
     reason="the routed-expert forward is validated only on SM90 and newer",
 )
 
-# The admitted TP2 partitions as `(MoE EP size, MoE TP size)`; `moe_ep_size=-1`
-# leaves MoE TP equal to TP.
-_TP2_PARTITIONS = (
-    pytest.param(-1, 2, id="moe-tp2"),
-    pytest.param(2, 1, id="moe-ep2"),
+# The admitted partitions above TP 1 as `(TP size, MoE EP size, MoE TP size, name)`;
+# `moe_ep_size=-1` leaves MoE TP equal to TP.
+_PARTITIONS = (
+    (2, -1, 2, "moe-tp2"),
+    (2, 2, 1, "moe-ep2"),
+    (4, -1, 4, "moe-tp4"),
+    (4, 2, 2, "moe-tp2-ep2"),
+    (4, 4, 1, "moe-ep4"),
+)
+# Every rank of every admitted partition as `(TP size, rank, MoE EP size, MoE TP size)`.
+_RANK_PARTITIONS = tuple(
+    pytest.param(tp_size, rank, moe_ep_size, moe_tp_size, id=f"tp{tp_size}-{name}-rank{rank}")
+    for tp_size, moe_ep_size, moe_tp_size, name in _PARTITIONS
+    for rank in range(tp_size)
 )
 
 
@@ -122,8 +131,11 @@ class _UnqualifiedQwen3_5MoeVLModel(modeling_qwen3_5_mod.Qwen3_5MoeVLModel):
 def _tiny_moe_hf_config_dict() -> dict:
     """Tiny Qwen3.5 MoE VLM config derived from the dense tiny config.
 
-    The routed experts keep every per-rank GEMM dimension at least 128 in both
-    the MoE-TP and MoE-EP partitions, which the CUTLASS leaf needs.
+    The routed experts keep every per-rank GEMM dimension at least 128 in every
+    admitted partition, MoE TP 4 included, which the CUTLASS leaf needs. The
+    linear-attention and vision head counts divide by 4, so every TP 4 rank
+    holds whole heads. As in the real checkpoints, the two KV heads are fewer
+    than the TP 4 ranks, so two ranks hold each KV head.
     """
     config = _tiny_hf_config_dict()
     config["architectures"] = ["Qwen3_5MoeForConditionalGeneration"]
@@ -134,6 +146,8 @@ def _tiny_moe_hf_config_dict() -> dict:
         {
             "hidden_size": _HIDDEN_SIZE,
             "model_type": "qwen3_5_moe_text",
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 8,
             "moe_intermediate_size": _MOE_INTERMEDIATE_SIZE,
             "norm_topk_prob": True,
             "num_experts": _NUM_EXPERTS,
@@ -143,6 +157,7 @@ def _tiny_moe_hf_config_dict() -> dict:
     )
     config["vision_config"]["model_type"] = "qwen3_5_moe"
     config["vision_config"]["out_hidden_size"] = _HIDDEN_SIZE
+    config["vision_config"]["num_heads"] = 4
     return config
 
 
@@ -165,9 +180,9 @@ def _tiny_moe_vl_model(
 ) -> nn.Module:
     """Build a tiny MoE root through the production config loader on CUDA.
 
-    `moe_ep_size=2` at `tp_size=2` selects the MoE-EP partition; the default
-    leaves MoE TP equal to TP. TP2 builds one rank of the group with the
-    collectives stubbed out, as the dense TP2 tests do.
+    `moe_ep_size` sets the MoE EP size, and MoE TP takes the rest of TP; the
+    default leaves MoE TP equal to TP. Above TP 1 it builds one rank of the
+    group with the collectives stubbed out, as the dense TP2 tests do.
     """
     if tp_size > 1:
         monkeypatch.setattr(mapping_mod, "mpi_disabled", lambda: False)
@@ -490,22 +505,23 @@ def test_qwen3_5_moe_vl_profile_qualifies_full_staged_lifecycle(
 
 
 @_requires_cutlass_bf16_moe
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("moe_ep_size, moe_tp_size", _TP2_PARTITIONS)
-def test_qwen3_5_moe_vl_profile_qualifies_tp2_rank_lifecycle(
+@pytest.mark.parametrize("tp_size, rank, moe_ep_size, moe_tp_size", _RANK_PARTITIONS)
+def test_qwen3_5_moe_vl_profile_qualifies_rank_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    tp_size: int,
     rank: int,
     moe_ep_size: int,
     moe_tp_size: int,
 ) -> None:
-    """Each simulated TP2 rank's staged receiver matches its producer that ran the real load."""
+    """Each simulated rank's staged receiver matches its producer that ran the real load."""
     checkpoint_dir = _write_tiny_moe_checkpoint_config(tmp_path / "ckpt")
+    state_dict = _tiny_moe_hf_state_dict()
     case, factory_parameters = _lifecycle_case(
         checkpoint_dir,
         monkeypatch,
-        _tiny_moe_hf_state_dict(),
-        tp_size=2,
+        state_dict,
+        tp_size=tp_size,
         rank=rank,
         moe_ep_size=moe_ep_size,
     )
@@ -513,12 +529,12 @@ def test_qwen3_5_moe_vl_profile_qualifies_tp2_rank_lifecycle(
     producer, _receiver = assert_post_transform_lifecycle_equivalent(case)
 
     assert_every_parameter_was_loaded(producer, factory_parameters)
-    resolved_moe_ep_size = 2 // moe_tp_size
+    resolved_moe_ep_size = tp_size // moe_tp_size
     assert _runtime_config(producer) == _qwen3_5_vl_runtime_config(
-        tp_size=2,
+        tp_size=tp_size,
         moe_tp_size=moe_tp_size,
         moe_ep_size=resolved_moe_ep_size,
-        attention_tp_size=2,
+        attention_tp_size=tp_size,
     )
     local_experts = _NUM_EXPERTS // resolved_moe_ep_size
     local_intermediate_size = _MOE_INTERMEDIATE_SIZE // moe_tp_size
@@ -533,14 +549,41 @@ def test_qwen3_5_moe_vl_profile_qualifies_tp2_rank_lifecycle(
     )
     assert layout["w2_weight_shape"] == (local_experts, _HIDDEN_SIZE, local_intermediate_size)
     # The shared expert is a TP-sharded GatedMLP: gate and up rows, and down columns, split by TP.
-    assert layout["shared_gate_up_weight_shape"] == (_SHARED_INTERMEDIATE_SIZE, _HIDDEN_SIZE)
-    assert layout["shared_down_weight_shape"] == (_HIDDEN_SIZE, _SHARED_INTERMEDIATE_SIZE // 2)
-    expert_rank = rank if resolved_moe_ep_size > 1 else 0
+    assert layout["shared_gate_up_weight_shape"] == (
+        2 * _SHARED_INTERMEDIATE_SIZE // tp_size,
+        _HIDDEN_SIZE,
+    )
+    assert layout["shared_down_weight_shape"] == (
+        _HIDDEN_SIZE,
+        _SHARED_INTERMEDIATE_SIZE // tp_size,
+    )
+    # The mapping places rank r in MoE EP rank r % MoE EP size.
+    expert_rank = rank % resolved_moe_ep_size
     assert layout["initial_local_expert_ids"] == tuple(
         range(expert_rank * local_experts, (expert_rank + 1) * local_experts)
     )
-    full_attention = producer.llm.model.layers[1].self_attn
-    assert full_attention.qkv_proj.weight.shape[0] == (4 * 2 + 2 + 2) * 256 // 2
+    # The gated full attention has four query heads, each with its gate, and two
+    # KV heads, all 256 wide. With more ranks than KV heads, each rank holds one.
+    # `qkv_proj` stacks the rank's query and gate rows, its K rows, and its V rows.
+    query_rows = 4 * 2 * 256 // tp_size
+    kv_rows = max(1, 2 // tp_size) * 256
+    # The rank's first KV head is rank * 2 // TP size. At TP 4, ranks 0 and 1 hold
+    # KV head 0, and ranks 2 and 3 hold KV head 1.
+    first_kv_row = rank * 2 // tp_size * 256
+    hf_attention = "model.language_model.layers.1.self_attn."
+    expected_qkv_rows = {
+        "q_proj": state_dict[hf_attention + "q_proj.weight"][
+            rank * query_rows : (rank + 1) * query_rows
+        ],
+        "k_proj": state_dict[hf_attention + "k_proj.weight"][first_kv_row : first_kv_row + kv_rows],
+        "v_proj": state_dict[hf_attention + "v_proj.weight"][first_kv_row : first_kv_row + kv_rows],
+    }
+    qkv_weight = producer.llm.model.layers[1].self_attn.qkv_proj.weight.cpu()
+    assert qkv_weight.shape[0] == query_rows + 2 * kv_rows
+    for (projection, expected_rows), rows in zip(
+        expected_qkv_rows.items(), qkv_weight.split([query_rows, kv_rows, kv_rows])
+    ):
+        assert torch.equal(rows, expected_rows), projection
 
 
 @_requires_cutlass_bf16_moe
@@ -553,6 +596,7 @@ def test_qwen3_5_moe_vl_profile_qualifies_tp2_rank_lifecycle(
         pytest.param(2, 1, -1, id="moe-tp2-rank1"),
         pytest.param(2, 0, 2, id="moe-ep2-rank0"),
         pytest.param(2, 1, 2, id="moe-ep2-rank1"),
+        *(pytest.param(4, rank, 2, id=f"tp4-moe-tp2-ep2-rank{rank}") for rank in range(4)),
     ],
 )
 def test_qwen3_5_moe_vl_staged_receiver_matches_routed_expert_output(
@@ -741,14 +785,17 @@ def test_qwen3_5_moe_vl_profile_matches_its_exact_identity() -> None:
         {},
         {"tp_size": 2, "moe_tp_size": 2, "attention_tp_size": 2},
         {"tp_size": 2, "moe_tp_size": 1, "moe_ep_size": 2, "attention_tp_size": 2},
+        {"tp_size": 4, "moe_tp_size": 4, "attention_tp_size": 4},
+        {"tp_size": 4, "moe_tp_size": 2, "moe_ep_size": 2, "attention_tp_size": 4},
+        {"tp_size": 4, "moe_tp_size": 1, "moe_ep_size": 4, "attention_tp_size": 4},
     ],
-    ids=["tp1", "moe-tp2", "moe-ep2"],
+    ids=["tp1", "moe-tp2", "moe-ep2", "tp4-moe-tp4", "tp4-moe-tp2-ep2", "tp4-moe-ep4"],
 )
 @pytest.mark.parametrize("sm_version", [None, 80, 90, 100, 120])
 def test_qwen3_5_moe_vl_profile_qualifies_admitted_partitions_on_any_sm(
     runtime_overrides: dict[str, object], sm_version: int | None
 ) -> None:
-    """TP 1, MoE TP 2 and MoE EP 2 qualify, and no SM version blocks the BF16 profile."""
+    """Every admitted partition up to TP 4 qualifies, and no SM version blocks the BF16 profile."""
     decision = _qualify_registry(
         runtime_config=_qwen3_5_vl_runtime_config(sm_version=sm_version, **runtime_overrides)
     )
@@ -859,14 +906,14 @@ def test_qwen3_5_moe_vl_profile_is_exact(
         pytest.param({"moe_backend": "VANILLA"}, {"moe_backend"}, id="vanilla-moe-backend"),
         pytest.param({"moe_backend": None}, {"moe_backend"}, id="unresolved-moe-backend"),
         pytest.param(
-            {"tp_size": 4, "moe_tp_size": 4, "attention_tp_size": 4},
+            {"tp_size": 8, "moe_tp_size": 8, "attention_tp_size": 8},
             {"tp_size", "moe_tp_size", "attention_tp_size"},
-            id="tp4-moe-tp4",
+            id="tp8-moe-tp8",
         ),
         pytest.param(
-            {"tp_size": 4, "moe_tp_size": 1, "moe_ep_size": 4, "attention_tp_size": 4},
+            {"tp_size": 8, "moe_tp_size": 1, "moe_ep_size": 8, "attention_tp_size": 8},
             {"tp_size", "moe_ep_size", "attention_tp_size"},
-            id="tp4-moe-ep4",
+            id="tp8-moe-ep8",
         ),
         pytest.param(
             {

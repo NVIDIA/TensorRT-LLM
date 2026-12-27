@@ -279,6 +279,7 @@ def launch_disaggregated_llm(
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     request_max_retries: Optional[int] = None,
     assert_worker_log_contains: str | None = None,
+    assert_gen_worker_log_contains: str | None = None,
     assert_worker_log_excludes: tuple[str, ...] = (),
     post_loading_readiness_timeout: int | None = None,
 ):
@@ -485,7 +486,9 @@ def launch_disaggregated_llm(
                          server_waiting_timeout)
 
     worker_log_paths = []
+    gen_worker_log_paths = []
     capture_worker_logs = bool(assert_worker_log_contains
+                               or assert_gen_worker_log_contains
                                or assert_worker_log_excludes)
 
     @contextlib.contextmanager
@@ -525,6 +528,9 @@ def launch_disaggregated_llm(
                                  errors="replace")
                         log_files.append(f)
                         worker_log_paths.append(log_path)
+                        if server_name == "gen" or server_name.startswith(
+                                "gen_"):
+                            gen_worker_log_paths.append(log_path)
                         proc = popen(args, env=env, stdout=f, stderr=f)
                     else:
                         proc = popen(args, env=env)
@@ -745,12 +751,19 @@ def launch_disaggregated_llm(
                 server_stack.close()
                 if body_succeeded:
                     marker_found = assert_worker_log_contains is None
+                    gen_marker_found = assert_gen_worker_log_contains is None
                     for log_path in worker_log_paths:
+                        is_gen_log = log_path in gen_worker_log_paths
                         with open(log_path, encoding="utf-8",
                                   errors="replace") as log_file:
                             for line in log_file:
                                 if assert_worker_log_contains is not None:
                                     marker_found |= assert_worker_log_contains in line
+                                if (is_gen_log
+                                        and assert_gen_worker_log_contains
+                                        is not None):
+                                    gen_marker_found |= (
+                                        assert_gen_worker_log_contains in line)
                                 for forbidden in assert_worker_log_excludes:
                                     assert forbidden not in line, (
                                         f"Worker {log_path} used a forbidden fallback: {line}"
@@ -758,6 +771,9 @@ def launch_disaggregated_llm(
                     assert marker_found, (
                         f"No worker logged {assert_worker_log_contains!r}; "
                         "the required transfer path was not exercised")
+                    assert gen_marker_found, (
+                        f"No generation worker logged {assert_gen_worker_log_contains!r}"
+                    )
 
 
 def _test_sparse_offload_long_context(
@@ -1986,7 +2002,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             "kv_cache_config": kv_cache_config,
         }
         gen_server_config = {
-            "disable_overlap_scheduler": overlap_scheduler,
+            "disable_overlap_scheduler": not overlap_scheduler,
             "cuda_graph_config": None,
             "cache_transceiver_config": {
                 "backend": "DEFAULT",
@@ -2003,9 +2019,21 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             }
         }
-        with launch_disaggregated_llm(disaggregated_server_config,
-                                      ctx_server_config, gen_server_config,
-                                      self.MODEL_PATH) as llm:
+        expected_gen_scheduler = (
+            f"disable_overlap_scheduler={not overlap_scheduler}")
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                gen_extra_env={
+                    "TLLM_LOG_LEVEL": "info",
+                    "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",
+                },
+                assert_gen_worker_log_contains=expected_gen_scheduler,
+                assert_worker_log_excludes=(() if overlap_scheduler else (
+                    "disable_overlap_scheduler=False", )),
+        ) as llm:
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU", "GSM8K"])
 
     def _test_chunked_prefill_helper(self, *, ctx_pp: int):

@@ -60,6 +60,8 @@ EXEMPT_TARGETS = frozenset(
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4",
     }
 )
+#: Family-level modules imported only by the exempt MXFP4 sm100 targets (mirrors test_kimi_k3_no_env_switches.py).
+_SM100_ONLY = frozenset({"ops/attention/flashinfer_mla_decode.py"})
 
 _ATTENTION = "tensorrt_llm._torch.attention.backends"
 _FP4_MLA = f"{_ATTENTION}.fp4_mla"
@@ -129,7 +131,7 @@ RUNTIME_INTERFACE_HOMES: Dict[str, str] = {
     "tensorrt_llm._torch.modules.multi_stream_utils": "common/multi_stream.py",
 }
 
-#: Kernels under ``_torch/moe/`` (not the fused MoE layer): module -> (symbols, reason).
+#: Shared kernel interfaces under ``_torch/moe/`` (not the fused MoE layer).
 MOE_KERNELS: Dict[str, Tuple[object, str]] = {
     "tensorrt_llm._torch.moe.core.cutedsl.autotune.runners.nvfp4": (
         {"CuteDslFusedMoENvfp4Runner", "CuteDslFc12FusedMoENvfp4Runner"},
@@ -151,23 +153,33 @@ MOE_KERNELS: Dict[str, Tuple[object, str]] = {
         {"NvFp4WeightView", "pack_nvfp4_fc1_rows"},
         "the packed weight view and FC1 row order that the NVFP4 expert kernels require",
     ),
+    "tensorrt_llm._torch.moe.core.mega_moe.cutedsl": (
+        {
+            "MegaMoeProblem",
+            "MegaMoECuteDslWeightView",
+            "megamoe_nvfp4_storage_entries",
+            "pack_megamoe_nvfp4_weights",
+        },
+        "the dep16 MegaMoE kernel geometry, packed weight storage and launch view",
+    ),
+    "tensorrt_llm._torch.moe.core.mega_moe.workspace": (
+        {
+            "BUCKET_RUNGS_BLACKWELL",
+            "BUCKET_RUNGS_RUBIN",
+            "SymmWorkspace",
+            "plan_fused_comm",
+            "token_buckets",
+        },
+        "the shared launch buckets, collective chunk plan and symmetric buffers for dep16",
+    ),
     "tensorrt_llm._torch.moe.kernels.rubin": (
         {"manual_mma_128dp"},
         "the 128-datapath MMA helpers of the Rubin MoE kernels, which the family's copy of the "
         "SM107 fused FC1+FC2 kernel (kernels/k3r_moe/fc12_kernel.py) calls",
     ),
-    "tensorrt_llm._torch.moe.custom_ops": (
-        {"cute_dsl_megamoe_custom_op"},
-        "the MegaMoE CuTe DSL op the dep16 target launches (availability probe)",
-    ),
     "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op": (
-        {
-            "megamoe_activation_sf_bytes_per_row",
-            "run_cute_dsl_megamoe_nvfp4_blackwell",
-            "set_active_megamoe_cute_buffer_cache",
-            "set_active_megamoe_cute_weight_cache",
-        },
-        "the MegaMoE CuTe DSL op: its launch, buffer / weight cache binding and SF row size",
+        {"megamoe_activation_sf_bytes_per_row"},
+        "the storage width of one row of MegaMoE activation scales",
     ),
 }
 
@@ -246,8 +258,9 @@ def imports_of(path: Path) -> Iterator[Import]:
 def scanned_files() -> List[Path]:
     files = []
     for path in sorted(_FAMILY_DIR.rglob("*.py")):
-        top = path.relative_to(_FAMILY_DIR).parts[0]
-        if top in EXEMPT_TARGETS or "__pycache__" in path.parts:
+        rel = path.relative_to(_FAMILY_DIR)
+        top = rel.parts[0]
+        if top in EXEMPT_TARGETS or rel.as_posix() in _SM100_ONLY or "__pycache__" in path.parts:
             continue
         files.append(path)
     return files

@@ -64637,6 +64637,8 @@ Source files with NVIDIA modifications, compiled at run time, fetched and patche
     `25c144700f727b638067e98066a60507081b63ad`.
   - `fmha_sm100_prefill_bf16x`: `python/fmha_sm100/prefill_q8kv4` of https://github.com/vllm-project/MSA
     at commit `25c144700f727b638067e98066a60507081b63ad`.
+  - `msa_v1_q8kv4`: the Q8KV4 decode attention and decode indexer of `inference/msa_v1` of
+    https://github.com/MiniMax-AI/MSA at commit `1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431`.
 
 The `NOTICE` file of each tree lists the third-party code the sources derive from (NVIDIA CUTLASS,
 BSD-3-Clause; FlashInfer, Apache-2.0). `fmha_sm100_q8kv8/src/sm100/q8kv4_indexer_decode.py` is
@@ -64685,6 +64687,8 @@ Copyright contributors to the vLLM project. Each file and the upstream file it d
   - `kernels/m3_index_score_t2sc.py`: `vllm/models/minimax_m3/nvidia/ops/index_decode_score.py`
   - `kernels/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
   - `ops/gqamix_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp4/ops/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp8/ops/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_index_score.py`: `vllm/models/minimax_m3/nvidia/ops/index_decode_score.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/ops/attention/m3_index_score.py`: `tests/kernels/attention/test_minimax_m3.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/ops/attention/m3_index_score_t2sc.py`: `tests/kernels/attention/test_minimax_m3.py`
@@ -65161,12 +65165,13 @@ MIT License
 
 ## SGLang (DFlash KV materialization source)
 
-Source file with NVIDIA modifications, in
+Source files with NVIDIA modifications, in
 `tensorrt_llm/_torch/modeling_v2/models/minimax_m3/`, adapted from
 `python/sglang/kernels/ops/speculative/fused_kv_materialize.py` of https://github.com/sgl-project/sglang at commit
 `6ed9843b57aaecbf0566f24a4eaf78c7c92ef25d` (Copyright 2023-2024 SGLang Team):
 
   - `ops/dspark/dspark_ctx_store.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp8/ops/spec_decode/dspark_ctx_store.py`
 
 ### Licenses
 License: `Apache License 2.0`

@@ -11,9 +11,11 @@ from unittest.mock import Mock
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _RequestIdRetired
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -163,19 +165,31 @@ def test_attention_dp_retirement_releases_route_before_optional_delivery(respond
     gathered_responses.append((3, _RequestIdRetired()))
     executor = _executor(attention_dp=True, gathered=[[], gathered_responses, [], []])
     route = Mock()
-    executor._response_channel.register([3], route)
-    executor.executor_request_queue.release_request_id = Mock(return_value=None)
+    queue = ExecutorRequestQueue(executor.dist, 8, False, 0)
+    request = Request(
+        input_token_ids=[1], max_tokens=2, disagg_request_id=3, sampling_config=SamplingConfig()
+    )
+    assert queue.enqueue_request(request, waiter=(executor._response_channel, route)) == 3
+    executor.executor_request_queue = queue
+    with pytest.raises(ValueError, match="already in use"):
+        queue.enqueue_request(request)
 
     executor._enqueue_responses([])
 
     assert executor.gathers == [[]]
-    executor.executor_request_queue.release_request_id.assert_called_once_with(3, None)
     assert 3 not in executor._response_channel.result_wait_queues
     assert executor._response_channel.response_cv.notifies == int(respond)
     if respond:
         route.put_response.remote.assert_called_once_with(3, response)
     else:
         route.put_response.remote.assert_not_called()
+    replacement_route = Mock()
+    assert (
+        queue.enqueue_request(request, waiter=(executor._response_channel, replacement_route)) == 3
+    )
+    replacement = LlmResponse(request_id=3, client_id=4, error_msg="replacement")
+    executor._response_channel.publish([(3, replacement)])
+    replacement_route.put_response.remote.assert_called_once_with(4, replacement)
 
 
 def test_an_empty_batch_stages_nothing_and_the_flush_wakes_once():

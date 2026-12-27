@@ -43,6 +43,7 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "DeepseekV4ForCausalLM",
         "EAGLE3LlamaForCausalLM",
         "Eagle3DeepSeekV3ForCausalLM",
+        "ErgoForCausalLM",
         "Exaone4ForCausalLM",
         "Exaone4_5_ForConditionalGeneration",
         "ExaoneForCausalLM",
