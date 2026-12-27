@@ -14,11 +14,18 @@
 # limitations under the License.
 """Reference comparisons for Ergo's mixed global E4M3 cache and BF16 attention."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import VerifyPlan
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import (
+    QUERY_ROWS,
+    VerifyPlan,
+    compile_paged_read,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention import context_scratch as scratch
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qk_norm import ergo_qk_norm
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.mixed_kv_append import (
@@ -217,3 +224,57 @@ def test_global_verify(cell, device, plans, certifying):  # noqa: F811
     torch.testing.assert_close(out.float(), expected.float(), atol=0.015, rtol=2**-7)
     assert (out.float() - expected.float()).abs().mean() <= 0.002
     assert not plan.counters.any()
+
+
+def _merge_twin(plan: VerifyPlan, device: torch.device, **merge) -> VerifyPlan:
+    """`plan`'s workspace with both decode widths compiled with the merge options `merge`."""
+    from cuda.bindings import driver
+
+    ctas = torch.cuda.get_device_properties(device).multi_processor_count
+    stream = driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    kw = dict(kv_heads=1, pdl=get_env_enable_pdl(), boundary_merge=True, **merge)
+    return replace(
+        plan,
+        single=compile_paged_read(1, ctas, stream, **kw),
+        verify=compile_paged_read(QUERY_ROWS, ctas, stream, **kw),
+    )
+
+
+def _check_twin(plan: VerifyPlan, twin: VerifyPlan, lengths: tuple[int, ...], device) -> None:
+    """Both plans give the same bits, launch after launch, within one BF16 rounding of the FP64
+    reference, and leave their counters clear."""
+    cell = Cell(why=f"merge twin {lengths}", spec={})
+    qkv, pages, table, lens = _paged_inputs(cell, device, len(lengths) * QUERY_ROWS, 1, lengths)
+    rng = torch.Generator().manual_seed(cell.seed_base() + 1)
+    norm = ((1.0 + 0.2 * torch.randn(2, 128, generator=rng)).to(device), 1e-12)
+    kwargs = dict(qk_norm=norm, enable_pdl=get_env_enable_pdl())
+    outs = []
+    for p in (twin, plan):
+        pool = pages.clone()
+        for _ in range(3):
+            out = torch.full((len(qkv), 1024), torch.nan, device=device, dtype=qkv.dtype)
+            paged_global_verify(p, qkv.clone(), out, pool, table, lens, **kwargs)
+            torch.cuda.synchronize()
+            assert not p.counters.any()
+        outs.append((out, pool))
+    assert torch.equal(outs[0][0].view(torch.int16), outs[1][0].view(torch.int16))
+    assert torch.equal(outs[0][1].view(torch.uint8), outs[1][1].view(torch.uint8))
+    expected = paged_global_verify.reference(plan, qkv, out.clone(), pages, table, lens, **kwargs)
+    torch.testing.assert_close(outs[1][0].float(), expected.float(), atol=0.015, rtol=2**-7)
+
+
+@pytest.fixture(scope="module")
+def whole_rows(device, plans) -> VerifyPlan:
+    """The TP8 verify plan with whole-row merges only."""
+    return _merge_twin(plans[1][1], device, half_merge=False)
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [(173000,), (300000,), (160000, 9), (16000,), (120000, 0, 9, 90000)],
+    ids=lambda x: str(x),
+)
+def test_global_verify_half_merge_matches(lengths, device, plans, whole_rows):
+    """Requests with a merger for every half row merge half rows: the same bits as whole-row
+    merges."""
+    _check_twin(plans[1][1], whole_rows, lengths, device)

@@ -312,6 +312,22 @@ def ld_g_v4f32_cg_p(addr: Int64, pred, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_g_v2f32_cg_p(addr: Int64, pred, *, loc=None, ip=None):
+    """ld.global.cg.v2.f32 when `pred`, else (0, 0) (no memory access)."""
+    st = llvm.StructType.get_literal([T.f32()] * 2)
+    v = _asm(
+        st,
+        _ir((Int64(addr), Int32(pred)), loc, ip),
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $3, 0;\n\tmov.f32 $0, 0f00000000;\n\tmov.f32 $1, 0f00000000;\n\t"
+        "@p ld.global.cg.v2.f32 {$0, $1}, [$2];\n\t}",
+        "=f,=f,l,r",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), v, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
 def ld_g_f32_cg_p(addr: Int64, pred, other: float, *, loc=None, ip=None) -> Float32:
     """ld.global.cg.f32 when `pred`, else `other` (no memory access)."""
     return Float32(
@@ -453,6 +469,32 @@ def ld_s_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def ld_s_v2f32(addr: Int32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    st = llvm.StructType.get_literal([T.f32()] * 2)
+    v = _asm(
+        st,
+        _ir((Int32(addr),), loc, ip),
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), v, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def st_s_v2f32(addr: Int32, a: Float32, b: Float32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        _ir((Int32(addr), Float32(a), Float32(b)), loc, ip),
+        "st.shared.v2.f32 [$0], {$1, $2};",
+        "r,f,f",
+        loc=loc,
+        ip=ip,
     )
 
 

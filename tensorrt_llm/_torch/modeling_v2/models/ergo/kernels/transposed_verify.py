@@ -68,9 +68,22 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
     prob_bytes = 16 * prob_stride
 
     def __init__(
-        self, kv_heads: int, ctas: int, *, pdl: bool, boundary_merge: bool = False
+        self,
+        kv_heads: int,
+        ctas: int,
+        *,
+        pdl: bool,
+        boundary_merge: bool = False,
+        half_merge: bool = False,
     ) -> None:
-        super().__init__(QUERY_ROWS, kv_heads, ctas, pdl=pdl, boundary_merge=boundary_merge)
+        super().__init__(
+            QUERY_ROWS,
+            kv_heads,
+            ctas,
+            pdl=pdl,
+            boundary_merge=boundary_merge,
+            half_merge=half_merge,
+        )
         self.softmax_warps = 12
         self.softmax_threads = 32 * self.softmax_warps
 

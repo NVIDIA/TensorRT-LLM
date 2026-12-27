@@ -49,6 +49,14 @@ class PagedGlobalVerify(OpWrapper):
             why="every CTA ends within the next request's setup charge",
             spec={"lengths": (6000, 0, 9, 3100, 5000)},
         ),
+        Cell(
+            why="one long request has a merging CTA for every half row",
+            spec={"lengths": (173000,)},
+        ),
+        Cell(
+            why="one long single-token request has a merging CTA for every half row",
+            spec={"width": 1, "lengths": (173000,)},
+        ),
     )
 
     def __call__(

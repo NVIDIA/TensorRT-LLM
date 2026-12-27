@@ -84,6 +84,7 @@ class PagedGlobalAttentionKernel:
         compensate_pv: bool = False,
         heads_per_kv: int = HEADS,
         boundary_merge: bool = False,
+        half_merge: bool = False,
     ) -> None:
         if ctas < 1 or kv_heads not in self.supported_kv_heads or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
@@ -103,6 +104,8 @@ class PagedGlobalAttentionKernel:
         # A unit's last contributor merges none of its rows when its range continues into the
         # next unit, whose tiles delay its merge phase.
         self.boundary_merge = boundary_merge and not self.four_heads
+        # A unit with a merger for every half row merges half rows (one-request steps).
+        self.half_merge = half_merge and self.decode_merge
         self.q_rows = query_rows * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
         self.softmax_threads = 32 * self.softmax_warps
@@ -1083,6 +1086,7 @@ class PagedGlobalAttentionKernel:
         if nc > Int32(1):
             j = cta - c0
             R = self.q_rows
+            mergers = nc
             if const_expr(self.boundary_merge):
                 # The last contributor continues if its range reaches the next nonempty unit. It is
                 # left out only while the others still merge the unit's rows in one round each.
@@ -1094,6 +1098,15 @@ class PagedGlobalAttentionKernel:
             else:
                 r0 = R * j // nc
                 r1 = R * (j + 1) // nc
+            halves = Int32(0)
+            if const_expr(self.half_merge):
+                # With a merger for every half row, each merges at most one half: half the partial
+                # loads per merging CTA, the same per-element arithmetic and partial grouping.
+                halves = cutlass.select_(Int32(2 * R) <= mergers, Int32(1), Int32(0))
+                v0 = 2 * R * j // mergers
+                v1 = cutlass.select_(j < mergers, 2 * R * (j + 1) // mergers, v0)
+                r0 = cutlass.select_(halves != Int32(0), v0, r0)
+                r1 = cutlass.select_(halves != Int32(0), v1, r1)
             nrows = r1 - r0
             req = u // self.kv_heads
             hk = u % self.kv_heads
@@ -1105,9 +1118,14 @@ class PagedGlobalAttentionKernel:
                             P.nanosleep(64)
                             cur = P.ld_acquire_u32(cnt + Int64(8) * Int64(u))
                     P.bar_sync(BAR_MERGE, MERGE_THREADS)
+                if const_expr(self.half_merge):
+                    if halves != Int32(0):
+                        self._merge_half(r0, nc, c0, u, out, out_s_tok, ws, warp, lane, scratch)
                 wpr = cutlass.max(Int32(1), Int32(MERGE_WARPS) // nrows)
                 rpr = Int32(MERGE_WARPS) // wpr
                 rounds = (nrows + rpr - 1) // rpr
+                if const_expr(self.half_merge):
+                    rounds = rounds * (Int32(1) - halves)
                 wr = warp // wpr
                 grp = warp % wpr
                 for rd in range(rounds):
@@ -1210,6 +1228,74 @@ class PagedGlobalAttentionKernel:
                     if old == Uint32(nc - 1):
                         P.st_g_u32(cnt + Int64(8) * Int64(u), Uint32(0))
                         P.st_g_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(0))
+
+    @cute.jit
+    def _merge_half(self, v, nc, c0, u, out, out_s_tok, ws, warp, lane, scratch) -> None:
+        """`_merge_unit`'s one-row merge (one partial group per warp) of half row v: row v // 2, dims
+        64 (v % 2) on; each lane takes two dims."""
+        row = v // 2
+        dim = HEAD_DIM // 2 * (v % 2) + 2 * lane
+        grp = warp
+        m = Float32(NEG_BIG)
+        ssum = Float32(0.0)
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        cnt_w = (nc - grp + MERGE_WARPS - 1) // MERGE_WARPS
+        for kb in range(0, cnt_w, MERGE_UNROLL):
+            lses = []
+            vals = []
+            for t in cutlass.range_constexpr(MERGE_UNROLL):
+                kk = grp + (kb + t) * MERGE_WARPS
+                okk = kb + t < cnt_w
+                kc = cutlass.select_(okk, kk, grp)
+                slot = c0 + kc + u
+                base = ws + Int64(slot) * Int64(self.slot_bytes) + Int64(row) * Int64(ROW_BYTES)
+                pk = Int32(okk)
+                lses.append(P.ld_g_f32_cg_p(base + Int64(LSE_OFF), pk, NEG_BIG))
+                vals.append(P.ld_g_v2f32_cg_p(base + Int64(4) * Int64(dim), pk))
+            for t in cutlass.range_constexpr(MERGE_UNROLL):
+                okk = kb + t < cnt_w
+                m_new = cute.arch.fmax(m, lses[t])
+                sc = P.ex2_approx(m - m_new)
+                w = cutlass.select_(okk, P.ex2_approx(lses[t] - m_new), Float32(0.0))
+                v2 = vals[t]
+                acc0 = acc0 * sc + v2[0] * w
+                acc1 = acc1 * sc + v2[1] * w
+                ssum = ssum * sc + w
+                m = m_new
+        sbase = scratch + warp * (4 * ROW_F)
+        P.st_s_v2f32(sbase + 8 * lane, acc0, acc1)
+        if lane == Int32(0):
+            P.st_s_f32(sbase + 4 * HEAD_DIM, m)
+            P.st_s_f32(sbase + 4 * HEAD_DIM + 4, ssum)
+        P.bar_sync(BAR_MERGE, MERGE_THREADS)
+        if grp == Int32(0):
+            mx = Float32(NEG_BIG)
+            for q2 in range(MERGE_WARPS):
+                mx = cute.arch.fmax(mx, P.ld_s_f32(scratch + q2 * (4 * ROW_F) + 4 * HEAD_DIM))
+            r0_ = Float32(0.0)
+            r1_ = Float32(0.0)
+            tot = Float32(0.0)
+            for q2 in range(MERGE_WARPS):
+                sb = scratch + q2 * (4 * ROW_F)
+                mq = P.ld_s_f32(sb + 4 * HEAD_DIM)
+                sq = P.ld_s_f32(sb + 4 * HEAD_DIM + 4)
+                f = P.ex2_approx(mq - mx)
+                x0, x1 = P.ld_s_v2f32(sb + 8 * lane)
+                r0_ = r0_ + x0 * f
+                r1_ = r1_ + x1 * f
+                tot = tot + sq * f
+            inv = cutlass.select_(tot > Float32(0.0), P.div_rn(Float32(1.0), tot), Float32(0.0))
+            req = u // self.kv_heads
+            hk = u % self.kv_heads
+            token = row // HEADS
+            head = row % HEADS
+            dst = out + Int64(2) * (
+                Int64(req * self.q_len + token) * Int64(out_s_tok)
+                + Int64((hk * HEADS + head) * HEAD_DIM + dim)
+            )
+            P.st_g_u32(dst, P.pack_bf16x2(r0_ * inv, r1_ * inv))
+        P.bar_sync(BAR_MERGE, MERGE_THREADS)
 
     @cute.kernel
     def merge(
