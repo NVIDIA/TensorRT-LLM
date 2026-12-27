@@ -59,6 +59,17 @@ def _join_operands(
         _operand(w, (h,), torch.float32, dev)
 
 
+def _l2_hints(plan: CollectiveResidualPlan, tensors: tuple[torch.Tensor, ...]) -> None:
+    """At most `_PREFETCH_RANGES` dense 2D tensors on the plan's device, only hinted into L2."""
+    from ...kernels.collective_residual_plan import _PREFETCH_RANGES
+
+    assert len(tensors) <= _PREFETCH_RANGES
+    for t in tensors:
+        assert t.device == plan.device and t.dim() == 2
+        assert t.is_contiguous() or t.t().is_contiguous()
+        assert t.data_ptr() % 16 == 0 and t.numel() * t.element_size() % 16 == 0
+
+
 class ErgoCollectiveJoin(OpWrapper):
     """Sum BF16 partial projections in rank order, join the FP32 residual and emit the next BF16 input."""
 
@@ -94,8 +105,18 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
-        return plan.attn(partial, residual, norm, branch, residual_coeff, next_weight, quant=quant)
+        return plan.attn(
+            partial,
+            residual,
+            norm,
+            branch,
+            residual_coeff,
+            next_weight,
+            quant=quant,
+            l2_prefetch=l2_prefetch,
+        )
 
     def is_valid(
         self,
@@ -108,9 +129,11 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         _operand(partial, residual.shape, torch.bfloat16, residual.device)
+        _l2_hints(plan, l2_prefetch)
 
     def reference(
         self,
@@ -123,8 +146,9 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
-        """The collective reference takes all partials in TP rank order."""
+        """The collective reference takes all partials in TP rank order; L2 hints change no value."""
         assert len(partials_by_rank) == plan.ranks
         total = ergo_mnnvl_sum.reference(partials_by_rank)
         operands = (total, residual, norm, branch, residual_coeff, next_weight, plan.eps)
@@ -209,6 +233,7 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         tokens, hidden = residual.shape
         rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset)
@@ -245,6 +270,7 @@ class ErgoCollectiveExperts(OpWrapper):
             residual_coeff,
             next_weight,
             fold=fold,
+            l2_prefetch=l2_prefetch,
         )
 
     def is_valid(
@@ -265,11 +291,13 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         t, h = residual.shape
         dev = residual.device
         assert prefetch is None or callable(prefetch)
+        _l2_hints(plan, l2_prefetch)
         if shared_stream is not None:
             assert shared_stream.device == dev
         e = experts.local_experts
@@ -307,6 +335,7 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist

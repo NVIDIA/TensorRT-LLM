@@ -786,6 +786,8 @@ class LayerTarget:
     _oneshot_routed = False
     # Shared-memory carveout percent of the short collective joins (0 keeps the driver's choice).
     _join_carveout = 0
+    # Whole-row joins hint the weights of the projections after them into L2.
+    _row_prefetch = False
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
     # Global layers hand the q/k norm to the attention's KV append launch.
@@ -908,6 +910,7 @@ class LayerTarget:
                     fold_preload=self._fold_preload,
                     oneshot_routed=self._oneshot_routed,
                     short_carveout=self._join_carveout,
+                    row_prefetch=self._row_prefetch,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
                     and d.local_slots > d.local_experts
@@ -1324,6 +1327,10 @@ class LayerTarget:
                 if projections is not None and L.router is not None:
                     projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
                 expert_input = None
+                # Whole-row joins bring the next projections' weights into L2 under their exchange.
+                hint = (
+                    collective is not None and collective is self._row_join and self._row_prefetch
+                )
                 if collective is not None:
                     operands = (
                         collective,
@@ -1337,7 +1344,19 @@ class LayerTarget:
                     if L.router is None:
                         h, x = ergo_collective_join(*operands)
                     else:
-                        h, x, data, scales = ergo_collective_join(*operands, quant=True)
+                        # Only the joint and shared-down CTAs that start after the join read late.
+                        late = ()
+                        if hint:
+                            late = self._shared_projection.late_weights(
+                                num_tokens,
+                                collective.spare_row_ctas(False, num_tokens),
+                                L.shared_up,
+                                L.router,
+                                L.shared_down,
+                            )
+                        h, x, data, scales = ergo_collective_join(
+                            *operands, quant=True, l2_prefetch=late
+                        )
                         expert_input = (data, scales)
                 else:
                     o = self._tp_sum(partial)
@@ -1427,6 +1446,9 @@ class LayerTarget:
                         context_plan,
                         layer=i,
                         padding=padding,
+                        l2_prefetch=(self._layers[i + 1].qkv,)
+                        if hint and i + 1 < len(self._layers)
+                        else (),
                     )
                 # The drafter conditions on the residual stream after this layer, before any norm.
                 if spec_metadata is not None and spec_metadata.is_layer_capture(i):
@@ -1456,6 +1478,7 @@ class LayerTarget:
         *,
         layer: int,
         padding: tuple[torch.Tensor, int] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
@@ -1645,6 +1668,7 @@ class LayerTarget:
                 next_norm,
                 shared_stream=side,
                 prefetch=prefetch,
+                l2_prefetch=l2_prefetch,
             )
         # Only the TP append consumes the shared rows inside the expert op.
         run_experts: Callable[..., torch.Tensor] = (

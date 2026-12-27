@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 MAX_JOIN_TOKENS = 36
 _MAX_ROWS = 90
+# Byte ranges a whole-row join can hint into L2 for the grids after it.
+_PREFETCH_RANGES = 3
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
 # Every short join: the last ranks finish apart, so one hop after the last push beats two.
@@ -100,6 +102,15 @@ def _row_region(tokens: int) -> tuple[int, int]:
     has a slot in its owner's scatter region."""
     scatter = ((tokens + 7) // 8) * 8 * 2 * HIDDEN * 2
     return scatter, scatter + tokens * 2 * HIDDEN * 2
+
+
+def _storage_range(t: torch.Tensor) -> tuple[int, int]:
+    """Address and byte size of a dense 2D tensor in either storage order."""
+    nbytes = t.numel() * t.element_size()
+    dense = t.dim() == 2 and (t.is_contiguous() or t.t().is_contiguous())
+    if not dense or t.data_ptr() % 16 or nbytes % 16:
+        raise ValueError("L2 hints cover dense, 16-byte aligned 2D tensors")
+    return t.data_ptr(), nbytes
 
 
 def _row_ctas(kind: int, tokens: int) -> int:
@@ -219,6 +230,8 @@ class CollectiveResidualPlan:
         # Shared-memory carveout percent of the short joins (0 keeps the driver's choice).
         short_carveout: int = 0,
         row_tokens: int = _MAX_ROWS,
+        # Whole-row joins hint the byte ranges that their callers name into L2.
+        row_prefetch: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
         """`early_shared` (with `oneshot_routed`, its one-shot routed variant) and `fold_preload` compile MoE
@@ -312,7 +325,7 @@ class CollectiveResidualPlan:
                 _TIMEOUT.register()
                 launchers = {}
                 stream = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-                signature = [Int64(1 << 20)] * 21 + [
+                signature = [Int64(1 << 20)] * (21 + 2 * _PREFETCH_RANGES) + [
                     Int64(_TIMEOUT.timeout_ns),
                     Int32(rank),
                     Int32(1),
@@ -372,6 +385,7 @@ class CollectiveResidualPlan:
                                 enable_pdl=True,
                                 whole_rows=True,
                                 owner_reduce=owner_reduce,
+                                prefetch=row_prefetch,
                             ),
                             *signature,
                         )
@@ -456,6 +470,13 @@ class CollectiveResidualPlan:
         assert result is not None
         return result
 
+    @staticmethod
+    def spare_row_ctas(moe: bool, tokens: int) -> int:
+        """SMs a whole-row join of `tokens` tokens leaves free from its start: CTAs with neither a
+        token nor a message row to reduce."""
+        busy = _row_ctas(KIND_MOE if moe else KIND_ATTN, tokens)
+        return max(0, ROW_GRID - (tokens if busy > ROW_GRID else busy))
+
     def for_balanced_slots(self) -> "CollectiveResidualPlan":
         """The whole-row form of a plan over this rank's window and replica slots. Its MoE
         joins normalize and sum the expert routes themselves."""
@@ -488,6 +509,7 @@ class CollectiveResidualPlan:
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         return self._launch(
             KIND_ATTN,
@@ -501,6 +523,7 @@ class CollectiveResidualPlan:
             None,
             None,
             quant,
+            l2_prefetch,
         )
 
     def moe(
@@ -515,6 +538,7 @@ class CollectiveResidualPlan:
         next_weight: torch.Tensor,
         *,
         fold: _Fold | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         if (fold is None) != (routed is not None) or (fold is not None) != (
             0 < residual.shape[0] <= self.fold_limit
@@ -534,6 +558,7 @@ class CollectiveResidualPlan:
             shared_norm,
             fold,
             False,
+            l2_prefetch,
         )
 
     def _launch(
@@ -549,6 +574,7 @@ class CollectiveResidualPlan:
         shared_norm: torch.Tensor | None,
         fold: _Fold | None,
         quant: bool,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         tokens = res.shape[0]
         wide = tokens > MAX_JOIN_TOKENS
@@ -610,12 +636,19 @@ class CollectiveResidualPlan:
                 expert_norm,
             )
         )
+        # Whole-row joins built with `row_prefetch` hint these storage ranges into L2; others ignore them.
+        if len(l2_prefetch) > _PREFETCH_RANGES:
+            raise ValueError(f"A join hints at most {_PREFETCH_RANGES} tensors into L2")
+        hints = [(0, 0)] * _PREFETCH_RANGES
+        if wide:
+            hints[: len(l2_prefetch)] = [_storage_range(t) for t in l2_prefetch]
         fn(
             *args,
             Int64(arena.own),
             Int64(arena.multicast),
             Int64(arena.control),
             Int64(arena.peer_table.data_ptr()),
+            *(Int64(v) for hint in hints for v in hint),
             Int64(_TIMEOUT.timeout_ns),
             Int32(self.rank),
             Int32(tokens if wide else (0 if rows is None else rows.shape[0])),

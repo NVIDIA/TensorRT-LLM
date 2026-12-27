@@ -44,6 +44,8 @@ KIND_MOE = 1
 # `combine_routes`' program (`_COMBINE_WARPS`): thread t holds elements 8t.. and 4096 + 8t...
 _FOLD_WARPS = 16
 _FOLD_THREADS = 32 * _FOLD_WARPS
+# Bytes of one L2 hint of the next grids' weights (16 KiB).
+_PREFETCH_CHUNK = 16 * 1024
 
 _add, _mul, _fma, _div_rn, _rsqrt = _m._add, _m._mul, _m._fma, _m._div_rn, _m._rsqrt
 _lo, _hi, _pack_bf16, _sanitize, _e4m3x2 = _m._lo, _m._hi, _m._pack_bf16, _m._sanitize, _m._e4m3x2
@@ -278,6 +280,7 @@ class ErgoCollectiveResidualKernel:
         preload: bool = False,
         oneshot_offset: int = 0,
         owner_reduce: bool = False,
+        prefetch: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
         assert not whole_rows or (ranks == 8 and enable_pdl and two_shot)
@@ -285,6 +288,9 @@ class ErgoCollectiveResidualKernel:
         assert not owner_reduce or whole_rows
         # Owner CTAs reduce their own tokens' rows when the grid has no room for reducing CTAs.
         self.owner_reduce = owner_reduce
+        # Whole-row joins: the CTAs with neither a token nor a message row hint the next grids'
+        # weights into L2 once the previous grid has completed.
+        self.prefetch = prefetch and whole_rows
         # TP8 MoE joins can send the shared partial before the routed rows; whole-row joins always do.
         self.early = (
             kind == KIND_MOE and two_shot and ranks == CTAS and (early_shared or whole_rows)
@@ -349,6 +355,12 @@ class ErgoCollectiveResidualKernel:
         mcast: Int64,
         ctl: Int64,
         peers: Int64,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
         timeout_ns: Int64,
         rank: Int32,
         num_rows: Int32,
@@ -384,6 +396,12 @@ class ErgoCollectiveResidualKernel:
                 enorm,
                 rows_stride,
                 grid,
+                pf0,
+                pb0,
+                pf1,
+                pb1,
+                pf2,
+                pb2,
             ).launch(
                 grid=(ROW_GRID, 1, 1),
                 block=(ROW_THREADS, 1, 1),
@@ -613,6 +631,12 @@ class ErgoCollectiveResidualKernel:
         enorm: Int64,
         rows_stride: Int32,
         route_rows: Int32,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
     ) -> None:
         """One CTA per token pushes and joins; the last CTAs, or with `owner_reduce` each token's owner CTA,
         reduce the message rows. With `fold`, a token's CTA sums its routes' normalized expert rows."""
@@ -809,6 +833,8 @@ class ErgoCollectiveResidualKernel:
                         )
                 else:
                     self._reduce_row(pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns)
+            if const_expr(self.prefetch):
+                self._prefetch_next(bid, tid, tokens, pf0, pb0, pf1, pb1, pf2, pb2)
 
     @cute.jit
     def _reduce_row(
@@ -847,6 +873,48 @@ class ErgoCollectiveResidualKernel:
             packed = [_sanitize(_pack_bf16(lo[i], hi[i])) for i in range(4)]
             dst = mcast + broadcast + Int64(token * Int32(nr) + row_id) * row_bytes
             _st_v4(dst, packed[0], packed[1], packed[2], packed[3])
+
+    @cute.jit
+    def _prefetch_next(
+        self,
+        bid: Int32,
+        tid: Int32,
+        tokens: Int32,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
+    ) -> None:
+        """The CTAs between the token CTAs and the reducing CTAs split the three byte ranges into
+        chunks. The lanes of their first warp hint one chunk each into L2."""
+        reducers = Int32(0)
+        if const_expr(not self.owner_reduce):
+            reducers = Int32(self.nr) * ((tokens + Int32(CTAS - 1)) // Int32(CTAS))
+        spare = Int32(ROW_GRID) - reducers - tokens
+        j = bid - tokens
+        if (j < spare) & (tid < Int32(32)):
+            chunk = Int64(_PREFETCH_CHUNK)
+            n0 = (pb0 + chunk - Int64(1)) // chunk
+            n1 = (pb1 + chunk - Int64(1)) // chunk
+            n2 = (pb2 + chunk - Int64(1)) // chunk
+            c = Int64(j) * Int64(32) + Int64(tid)
+            while c < n0 + n1 + n2:
+                base = pf0
+                size = pb0
+                k = c
+                if c >= n0 + n1:
+                    base = pf2
+                    size = pb2
+                    k = c - n0 - n1
+                elif c >= n0:
+                    base = pf1
+                    size = pb1
+                    k = c - n0
+                left = size - k * chunk
+                _prefetch_bulk(base + k * chunk, Int32(cutlass.min(left, chunk)))
+                c += Int64(spare) * Int64(32)
 
     @cute.jit
     def _preload_routes(
@@ -1477,6 +1545,19 @@ def _rsqrt_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
 @dsl_user_op
 def _prefetch(addr: Int64, *, loc=None, ip=None) -> None:
     _asm(None, [addr.ir_value(loc=loc, ip=ip)], "prefetch.global.L2 [$0];", "l", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _prefetch_bulk(addr: Int64, size: Int32, *, loc=None, ip=None) -> None:
+    """Hint ``size`` bytes (a multiple of 16) from ``addr`` into L2."""
+    _asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(size).ir_value(loc=loc, ip=ip)],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _load_halves(ptr: Int64, col: Int64) -> list[Float32]:

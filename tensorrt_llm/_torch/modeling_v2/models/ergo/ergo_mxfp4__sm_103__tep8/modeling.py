@@ -101,6 +101,8 @@ class DecodeTarget(PagedTarget):
     # The cooperative joint and QKV projections of two to four requests need the full carveout.
     # An SM takes their CTAs beside a short join's CTAs only if the join uses the same carveout.
     _join_carveout = 100
+    # The whole-row joins' spare CTAs bring the next QKV, joint and shared-down weights into L2.
+    _row_prefetch = True
     _pdl_qk_norm = True
     # The global verify's KV append launch also normalizes q and k: one launch less per layer.
     _fold_global_qk_norm = True

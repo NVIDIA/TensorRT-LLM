@@ -92,9 +92,22 @@ def _compare(
     assert_within_ulp(x, ref[1], 2.0, 0.5)
 
 
-def check_projection(plan: CollectiveResidualPlan) -> None:
+def _l2_hints() -> tuple[torch.Tensor, ...]:
+    """Three dense weights with the shared-up, router and shared-down shapes, for a twin's whole-row
+    joins to hint into L2."""
+    return tuple(
+        torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+        for shape in ((1024, HIDDEN), (256, HIDDEN), (HIDDEN, 1024))
+    )
+
+
+def check_projection(
+    plan: CollectiveResidualPlan, twin: CollectiveResidualPlan | None = None
+) -> None:
+    """`twin`: the same joins hinting three weights into L2, which must match `plan` bit for bit."""
     import flashinfer
 
+    hints = _l2_hints() if twin is not None else ()
     for cell, trial in product(ergo_collective_join.CELLS, TRIALS):
         t = cell.spec["tokens"]
         if t > plan.max_tokens:
@@ -111,6 +124,15 @@ def check_projection(plan: CollectiveResidualPlan) -> None:
         out = ergo_collective_join(plan, parts[plan.rank], *args, quant=quant)
         ref = ergo_collective_join.reference(plan, parts, *args, quant=quant)
         _compare(out, ref)
+        if twin is not None and t <= twin.max_tokens:
+            ergo_collective_join.is_valid(
+                twin, parts[plan.rank], *args, quant=quant, l2_prefetch=hints
+            )
+            again = ergo_collective_join(
+                twin, parts[plan.rank], *args, quant=quant, l2_prefetch=hints
+            )
+            for a, b in zip(out, again):
+                assert torch.equal(a, b), (cell.why, trial, plan.rank)
         if quant:
             # The quantizer reads this op's rounded BF16, not the higher precision reference.
             data, sf = flashinfer.mxfp8_quantize(out[1], False)
@@ -159,8 +181,10 @@ def check_experts(
     twin: CollectiveResidualPlan | None = None,
 ) -> None:
     """Online replicas are checked against the owners' layer without replicas. `twin`, a plan
-    over the same window with other join paths, must match `plan` bit for bit."""
+    over the same window with other join paths or L2 hints, must match `plan` bit for bit."""
     import flashinfer
+
+    hints = _l2_hints() if twin is not None else ()
 
     n = plan.local_experts
     table = None
@@ -222,7 +246,7 @@ def check_experts(
         out = ergo_collective_experts(*args, packed, *tail, **kw)
         assert not expert_plan.counters.any(), (cell.why, trial, plan.rank)
         if twin is not None:
-            again = ergo_collective_experts(twin, *args[1:], packed, *tail, **kw)
+            again = ergo_collective_experts(twin, *args[1:], packed, *tail, **kw, l2_prefetch=hints)
             for a, b in zip(out, again):
                 assert torch.equal(a, b), (cell.why, trial, plan.rank)
         if online:
@@ -427,8 +451,21 @@ def check_rank(rank: int) -> None:
                 )
         if plan.whole_rows is not None:
             wide = plan.for_balanced_slots()
-            check_projection(wide)
-            check_experts(wide, True, enable_pdl)
+            # Whole-row joins that hint the next grids' weights into L2 must give the same bits.
+            hinting = CollectiveResidualPlan.build(
+                mapping,
+                EPS,
+                0,
+                2 * local,
+                enable_pdl=enable_pdl,
+                whole_rows=True,
+                row_tokens=ROW_TOKENS,
+                row_prefetch=True,
+            )
+            assert hinting.whole_rows is not None, "Missing the hinting TP8 whole-row plan"
+            wide_twin = hinting.for_balanced_slots()
+            check_projection(wide, wide_twin)
+            check_experts(wide, True, enable_pdl, twin=wide_twin)
         elif not replicas:
             check_projection(plan)
         check_experts(plan, replicas, enable_pdl, short_rows=TEP16_SHORT_ROWS if ranks == 16 else 0)

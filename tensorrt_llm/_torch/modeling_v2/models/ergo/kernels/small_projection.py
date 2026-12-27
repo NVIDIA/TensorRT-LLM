@@ -169,6 +169,7 @@ class SharedProjectionPlan:
         self.route_rows = route_rows
         self.qkv_rows = qkv_rows
         self.output_rows = output_rows
+        self._loose_rows = loose_rows
         rows = sorted({*route_rows, *qkv_rows, *output_rows})
 
         def ring(n: int) -> int:
@@ -272,6 +273,29 @@ class SharedProjectionPlan:
         out = x.new_empty((x.shape[0], QKV_WIDTH))
         _run(launch, x, weight, out, workspace=self._workspace, counters=self.counters)
         return out
+
+    def late_weights(
+        self,
+        rows: int,
+        spare: int,
+        weight: torch.Tensor,
+        router: torch.Tensor,
+        down: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Views of the weight rows whose CTAs start after the previous grid: joint tiles past its
+        `spare` free SMs (all if gang-scheduled), shared-down tiles past those beside the joint."""
+        joint_ctas = JOINT_TILES * SPLITS
+        early = min(spare, joint_ctas) if rows in self._loose_rows else 0
+        tile = early // SPLITS
+        late = []
+        if tile < SHARED // TILE_M:
+            late.append(weight[:, tile * TILE_M :])
+        late.append(router[max(0, tile - SHARED // TILE_M) * TILE_M :])
+        sms = torch.cuda.get_device_properties(self.counters.device).multi_processor_count
+        down_tile = max(0, sms - joint_ctas)
+        if down_tile < OUTPUT_WIDTH // TILE_M:
+            late.append(down[:, down_tile * TILE_M :])
+        return tuple(t for t in late if t.numel())
 
     def route_ready(self, rows: int) -> tuple[torch.Tensor, int]:
         """The ready counter and the count that `down_route(ready=True)` of `rows` rows adds."""
