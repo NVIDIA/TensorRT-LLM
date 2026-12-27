@@ -205,7 +205,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
     # Launch a 1D grid along gridDim.x (limit 2^31 - 1) so N * HV > 65535 is valid.
     # NK == 1 is asserted above; each (i_nh, i_v) tile maps to pid = i_nh * NV + i_v.
-    grid = (NV * N * HV,)
+    grid = (NV * N * HV, )
 
     fused_recurrent_gated_delta_rule_update_fwd_kernel[grid](
         q=q,
