@@ -560,17 +560,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
     ctx_srpt_aging: bool = False
-    # With ctx_srpt_aging: the scheduling passes after which a waiting context request ages (None: 600).
-    # TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
-    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
-    # first ordering; context ordering is the scheduler's.
-    ctx_srpt_max_wait_passes: Optional[int] = None
-    # With ctx_srpt_aging: a waiting context request's wait restarts whenever its prefill advances, and every aged
-    # request goes ahead of the shortest-first order, longest wait first (in place of aging from arrival with one aged
-    # slot ahead). Aging then only lifts a request the shortest-first order has stopped serving.
-    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging_from_progress: when shortest-uncached-first aging
-    # restarts and how aged requests are ordered; context ordering is the scheduler's.
-    ctx_srpt_aging_from_progress: bool = False
     # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
     # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
     # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
