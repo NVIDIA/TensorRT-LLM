@@ -250,20 +250,10 @@ def _kernel_class():
                 Float64(alpha64).ir_value(loc=loc, ip=ip),
             ],
             "{\n\t"
-            ".reg .f64 d, d_back;\n\t"
-            ".reg .f32 f;\n\t"
-            ".reg .b32 fb, f_odd;\n\t"
-            ".reg .pred inexact;\n\t"
+            ".reg .f64 d;\n\t"
             "cvt.f64.f32 d, $1;\n\t"
             "mul.rn.f64 d, d, $2;\n\t"
-            "cvt.rz.f32.f64 f, d;\n\t"
-            "cvt.f64.f32 d_back, f;\n\t"
-            "setp.ne.f64 inexact, d, d_back;\n\t"
-            "mov.b32 fb, f;\n\t"
-            "or.b32 f_odd, fb, 1;\n\t"
-            "selp.b32 fb, f_odd, fb, inexact;\n\t"
-            "mov.b32 f, fb;\n\t"
-            "cvt.rn.bf16.f32 $0, f;\n\t"
+            "cvt.rn.bf16.f64 $0, d;\n\t"
             "}\n",
             "=h,f,d",
             has_side_effects=False,

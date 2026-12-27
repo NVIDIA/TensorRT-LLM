@@ -1307,7 +1307,6 @@ def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
     from tensorrt_llm._torch.pyexecutor import _util as util_mod
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_mod
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -1316,7 +1315,11 @@ def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
         DataRole,
         GpuCacheTierConfig,
         LayerId,
+        RegionAllocationUnit,
+        RegionBuffer,
+        RegionConfig,
         ReusePolicy,
+        SsmLayerConfig,
     )
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         KVCacheManagerConfig as KVCacheManagerConfigPy,
@@ -1454,37 +1457,98 @@ def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
             assert r0.result() == (gib2 - 1, 2)
             assert r1.result() == (gib2 - 1, 2)
 
-    # Verify unpublished candidate check passes on matching slots and rejects mismatched slots.
+    # Verify unpublished candidate check passes on matching slots and rejects mismatched slots,
+    # including two-lifecycle configs with unorderable ReusePolicy / None-vs-int window keys.
     class _StubCandidate:
-        def __init__(self, quota_bytes: int, slots: int) -> None:
+        def __init__(self, quota_bytes: int, slots: int | tuple[int, ...]) -> None:
             self._quota = quota_bytes
-            self._slots = slots
+            self._slots = (slots,) if isinstance(slots, int) else tuple(slots)
             self.shutdown_called = False
 
         def get_quota(self, _lvl) -> int:
             return self._quota
 
         def get_life_cycle_pool_group_indices(self, _lvl):
-            return [0]
+            return list(range(len(self._slots)))
 
         def get_storage_statistics(self, _lvl):
-            return [SimpleNamespace(total=self._slots + 1, available=self._slots)]
+            return [SimpleNamespace(total=s + 1, available=s) for s in self._slots]
 
         def shutdown(self) -> None:
             self.shutdown_called = True
 
-    for peer_slots, should_pass in ((135, True), (136, False)):
+    ssm_region_cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=gib2)],
+        layers=[
+            SsmLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("state"), size=4096)],
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[
+            RegionConfig(
+                name="gdp_replay",
+                buffers=[
+                    RegionBuffer(
+                        layer_id=LayerId(0),
+                        buffer=BufferConfig(role=DataRole("replay"), size=4096),
+                    )
+                ],
+                allocation_unit=RegionAllocationUnit.REQUEST,
+                reuse_policy=ReusePolicy.PRIVATE,
+                fixed_slot_count=None,
+            )
+        ],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=True,
+    )
+    full_and_swa_cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=gib2)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=None,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+            AttentionLayerConfig(
+                layer_id=LayerId(1),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=128,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=False,
+    )
+
+    for cfg_case, rank0_slots, peer_slots, should_pass in (
+        (base_cfg, 135, 135, True),
+        (base_cfg, 135, 136, False),
+        (ssm_region_cfg, (135, 135), (135, 135), True),
+        (ssm_region_cfg, (135, 135), (135, 136), False),
+        (full_and_swa_cfg, (135, 128), (135, 128), True),
+        (full_and_swa_cfg, (135, 128), (135, 127), False),
+    ):
         dist_cand = _StrictDist(2)
         monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_cand))
 
-        def _check_cand(rank: int, p_slots=peer_slots):
+        def _check_cand(rank: int, cfg_c=cfg_case, r0_s=rank0_slots, p_s=peer_slots):
             mgr = object.__new__(KVCacheManagerV2)
             mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
             mgr._get_external_cache_bytes = lambda _c: 0
-            cand = _StubCandidate(2050 << 20, 135 if rank == 0 else p_slots)
+            cand = _StubCandidate(2050 << 20, r0_s if rank == 0 else p_s)
             return mgr._verify_unpublished_candidate_across_ranks(
                 cand,
-                base_cfg,
+                cfg_c,
                 pool_byte_limit=(2050 << 20) if rank == 0 else (2072 << 20),
                 strict_slot_match=True,
                 mapping=mgr.mapping,
@@ -1555,11 +1619,12 @@ def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
     )
     assert cfg_u_out.cache_tiers[0].quota == 12 << 20 and q_u_out == 12 << 20
 
-    # 4. Separate target + draft joint physical budget & growth guard:
-    #    - Draft with enforce_gpu_byte_cap floors 16.0 MiB + 512 B request to 16 MiB under 17.04 MiB cap.
-    #    - Combined check accepts 2050 MiB target (incl. 22 MiB replay) + 16 MiB draft (896 >= 640 blocks).
-    #    - Combined check rejects 18 MiB over-budget draft, narrow draft (< 464 mirrors), and
-    #      under-provisioned draft (< 640 target growth blocks).
+    # 4. Separate target + draft GPU budget alignment:
+    #    - Draft with enforce_gpu_byte_cap floors unaligned 16.0 MiB + 512 B request to 16 MiB
+    #      under 17.04 MiB cap and leaves an aligned 18 MiB limit unchanged.
+    #    - _split_kv_cache_budget_for_draft rounds the draft share up to one allocation grain
+    #      for byte-capped target classes, charges the difference to the target, and raises
+    #      ResourceError if the target share falls below its fixed cost.
     draft_align_mgr = object.__new__(KVCacheManagerV2)
     draft_align_mgr._model_reserved_bytes = 0
     draft_cap = 17_864_560
@@ -1572,146 +1637,207 @@ def test_reserved_gpu_budget_negotiation_and_joint_draft_guard(
         )
         == 16 << 20
     )
-
-    def _make_joint_mgr(
-        *,
-        native_bytes: int,
-        reserved_bytes: int,
-        full_blocks: int,
-        ssm_slots: int | None = None,
-        tpb: int = 32,
-        headroom: int = 3,
-    ) -> KVCacheManagerV2:
-        mgr = object.__new__(KVCacheManagerV2)
-        mgr._model_reserved_bytes = reserved_bytes
-        mgr._get_external_cache_bytes = lambda _c: 0
-        mgr.tokens_per_block = tpb
-        mgr.max_seq_len = 4096
-        mgr.num_extra_kv_tokens = headroom
-        mgr._shared_draft_block_width = 0
-        mgr._generation_kv_capacity_headroom = headroom
-        mgr.shutdown_called = False
-        mgr.shutdown = lambda: setattr(mgr, "shutdown_called", True)
-        stats = [SimpleNamespace(total=full_blocks + 1, available=full_blocks)]
-        lc_to_pg = [0]
-        meta = {0: (0, None, "attention")}
-        if ssm_slots is not None:
-            stats.append(SimpleNamespace(total=ssm_slots + 1, available=ssm_slots))
-            lc_to_pg.append(1)
-            meta[1] = (1, None, "ssm")
-        mgr.impl = SimpleNamespace(
-            get_quota=lambda _lvl: native_bytes,
-            get_storage_statistics=lambda _lvl: stats,
-            get_life_cycle_pool_group_indices=lambda _lvl: lc_to_pg,
+    assert (
+        draft_align_mgr._align_reserved_gpu_quota(
+            18 << 20,
+            18 << 20,
+            enable_locality_domains=False,
+            enforce_byte_cap=True,
         )
-        mgr._stats_life_cycle_metadata = lambda: meta
-        return mgr
-
-    creator = object.__new__(util_mod.KvCacheCreator)
-    creator._mapping = Mapping(world_size=1, tp_size=1, rank=0)
-    creator._max_beam_width = 1
-    creator._max_batch_size = 464
-    creator._is_disagg = False
-
-    total_budget = (2066 << 20) + (512 << 10)
-    target_cfg = KvCacheConfig(max_gpu_total_bytes=2050 << 20)
-    draft_cfg = KvCacheConfig(max_gpu_total_bytes=draft_cap)
-
-    target_ok = _make_joint_mgr(
-        native_bytes=2028 << 20, reserved_bytes=22 << 20, full_blocks=640, ssm_slots=464
-    )
-    draft_ok = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=896)
-    creator._validate_joint_target_draft_gpu_budget(
-        kv_cache_manager=target_ok,
-        draft_kv_cache_manager=draft_ok,
-        target_kv_cache_config=target_cfg,
-        draft_kv_cache_config=draft_cfg,
-        total_gpu_budget=total_budget,
-        original_max_seq_len=4096,
+        == 18 << 20
     )
 
-    draft_over_budget = _make_joint_mgr(native_bytes=18 << 20, reserved_bytes=0, full_blocks=1024)
-    with pytest.raises(ValueError, match="exceed the draft budget"):
-        creator._validate_joint_target_draft_gpu_budget(
-            kv_cache_manager=target_ok,
-            draft_kv_cache_manager=draft_over_budget,
-            target_kv_cache_config=target_cfg,
-            draft_kv_cache_config=draft_cfg,
-            total_gpu_budget=total_budget,
-            original_max_seq_len=4096,
-        )
-
-    draft_too_narrow = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=400)
-    with pytest.raises(ValueError, match="below the minimum width"):
-        creator._validate_joint_target_draft_gpu_budget(
-            kv_cache_manager=target_ok,
-            draft_kv_cache_manager=draft_too_narrow,
-            target_kv_cache_config=target_cfg,
-            draft_kv_cache_config=draft_cfg,
-            total_gpu_budget=total_budget,
-            original_max_seq_len=4096,
-        )
-
-    draft_short_growth = _make_joint_mgr(native_bytes=16 << 20, reserved_bytes=0, full_blocks=500)
-    with pytest.raises(ValueError, match="target-admissible sequence growth"):
-        creator._validate_joint_target_draft_gpu_budget(
-            kv_cache_manager=target_ok,
-            draft_kv_cache_manager=draft_short_growth,
-            target_kv_cache_config=target_cfg,
-            draft_kv_cache_config=draft_cfg,
-            total_gpu_budget=total_budget,
-            original_max_seq_len=4096,
-        )
-
-    # Verify build_managers shuts down both target and draft and publishes nothing on failure.
     class _ReservedTargetStub(KVCacheManagerV2):
         def _get_reserved_device_bytes(self) -> int:
             return 22 << 20
 
-    target_pub = object.__new__(_ReservedTargetStub)
-    target_pub._model_reserved_bytes = 22 << 20
-    target_pub._get_external_cache_bytes = lambda _c: 0
-    target_pub.tokens_per_block = 32
-    target_pub.max_seq_len = 4096
-    target_pub.num_extra_kv_tokens = 3
-    target_pub._shared_draft_block_width = 0
-    target_pub._generation_kv_capacity_headroom = 3
-    target_pub.shutdown_called = False
-    target_pub.shutdown = lambda: setattr(target_pub, "shutdown_called", True)
-    target_pub.impl = target_ok.impl
-    target_pub._stats_life_cycle_metadata = target_ok._stats_life_cycle_metadata
+    total_budget = (2068 << 20) + (512 << 10)
+    target_cost = util_mod.CacheCost(slope=990, intercept=100 << 20)
+    draft_cost = util_mod.CacheCost(slope=10, intercept=0)
 
-    draft_pub = _make_joint_mgr(native_bytes=18 << 20, reserved_bytes=0, full_blocks=1024)
-    pub_creator = object.__new__(util_mod.KvCacheCreator)
-    pub_creator._mapping = Mapping(world_size=1, tp_size=1, rank=0)
-    pub_creator._max_beam_width = 1
-    pub_creator._max_batch_size = 464
-    pub_creator._is_disagg = False
-    pub_creator._max_seq_len = 4096
-    pub_creator._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=total_budget)
-    pub_creator._remote_donor = None
-    pub_creator._handed_remote_donor = None
-    pub_creator._fp8_ctx_mla_kv_len_cap = None
-    pub_creator._skip_est = False
-    pub_creator._is_encoder_decoder = lambda: False
-    pub_creator._joint_reuse_supported = lambda: False
-    pub_creator._should_create_separate_draft_kv_cache = lambda: True
-    pub_creator._needs_gpu_kv_cache_budget_split = lambda _m, _c: True
-    pub_creator._split_kv_cache_budget_for_draft = lambda attr, sc, dc: (
-        (target_cfg, draft_cfg) if attr == "max_gpu_total_bytes" else (sc, dc)
+    def _make_split_creator(mgr_cls: type, t_cost, d_cost):
+        creator = object.__new__(util_mod.KvCacheCreator)
+        creator._mapping = Mapping(world_size=1, tp_size=1, rank=0)
+        creator._max_beam_width = 1
+        creator._max_batch_size = 464
+        creator._is_disagg = False
+        creator._kv_cache_manager_cls = mgr_cls
+        creator._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=total_budget)
+        creator._get_target_and_draft_cache_costs = lambda *_a, **_kw: (t_cost, d_cost)
+        return creator
+
+    # Capped target class aligns draft share up to 2 MiB granularity and pays the difference.
+    uncapped_t, uncapped_d = _make_split_creator(
+        KVCacheManagerV2, target_cost, draft_cost
+    )._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+    assert uncapped_d is not None
+    assert uncapped_d.max_gpu_total_bytes % (2 << 20) != 0
+
+    capped_t, capped_d = _make_split_creator(
+        _ReservedTargetStub, target_cost, draft_cost
+    )._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+    assert capped_d is not None
+    expected_draft = ((uncapped_d.max_gpu_total_bytes + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
+    assert capped_d.max_gpu_total_bytes == expected_draft
+    assert capped_t.max_gpu_total_bytes == total_budget - expected_draft
+    assert capped_t.max_gpu_total_bytes < uncapped_t.max_gpu_total_bytes
+
+    # If rounding the draft up pushes target below its fixed intercept cost, ResourceError fires.
+    tight_total = (100 << 20) + (1 << 20) + (512 << 10)
+    tight_target = util_mod.CacheCost(slope=1, intercept=100 << 20)
+    tight_draft = util_mod.CacheCost(slope=1, intercept=0)
+    tight_creator = _make_split_creator(_ReservedTargetStub, tight_target, tight_draft)
+    tight_creator._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=tight_total)
+    with pytest.raises(util_mod.ResourceError, match="aligning the draft GPU budget"):
+        tight_creator._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+
+
+@pytest.mark.cpu_only
+def test_k31_pp_overlap_hook_accepts_byte_capped_kv_cache_manager_v2_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep KVCacheManagerV2._allocate_cache_pools compatible with K3.1 PP overlap hooks."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
     )
-    pub_creator._warn_if_admitted_concurrency_outruns_graph_capture = lambda: None
-    pub_creator._create_kv_cache_compression_manager = lambda _c: None
-    pub_creator._create_kv_cache_manager = lambda *a, **kw: target_pub
-    pub_creator._build_secondary_managers = lambda *a, **kw: (draft_pub, None)
-    pub_creator.close_remote_donor = lambda _err: None
-    resources: dict = {}
-    with pytest.raises(ValueError, match="exceed the draft budget"):
-        pub_creator.build_managers(resources, estimating_kv_cache=False)
-    assert target_pub.shutdown_called is True
-    assert draft_pub.shutdown_called is True
-    assert ResourceManagerType.KV_CACHE_MANAGER not in resources
-    assert ResourceManagerType.DRAFT_KV_CACHE_MANAGER not in resources
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    for attr in (
+        "_allocate_cache_pools",
+        "_report_unstarted_donation",
+        "_build_manager_config",
+        "_lay_out_regions",
+        "context_reuse_claim_limit",
+        "prepare_context_cache",
+        "_context_reuse_tokens",
+    ):
+        if hasattr(KVCacheManagerV2, attr):
+            monkeypatch.setattr(KVCacheManagerV2, attr, getattr(KVCacheManagerV2, attr))
+    monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False, raising=False)
+    monkeypatch.setattr(pp_runtime, "_PP_RUNTIME_CFG", dict(pp_runtime._PP_RUNTIME_CFG))
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 2 << 20)
+
+    recorded: list[tuple[bool, int | None, int]] = []
+    shutdown_flags: list[bool] = []
+
+    def _recording_alloc(
+        self,
+        config,
+        *,
+        event_manager,
+        cold_page_codec,
+        max_gpu_total_bytes=None,
+    ):
+        quota = int(config.cache_tiers[0].quota)
+        recorded.append(
+            (
+                bool(getattr(self, "_enforce_gpu_byte_limit", False)),
+                max_gpu_total_bytes,
+                quota,
+            )
+        )
+        rounded_quota = quota + (2 << 20)
+        cand = SimpleNamespace(
+            get_quota=lambda _lvl, rq=rounded_quota: rq,
+            num_locality_domains=1,
+            pool_group_descs=[],
+            buffer_grouping=[],
+            clamp_max_seq_len_for_mem=lambda _bs, ub: ub,
+            shutdown=lambda: shutdown_flags.append(True),
+        )
+        return cand
+
+    monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", _recording_alloc)
+    monkeypatch.setattr(kv_mod, "IndexMapper", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(KVCacheManagerV2, "_prepare_page_table_tensor", lambda self, _cap: None)
+    monkeypatch.setattr(KVCacheManagerV2, "_log_kv_cache_pool_lifecycle_mapping", lambda self: None)
+    monkeypatch.setattr(KVCacheManagerV2, "_reserve_guard_page", lambda self: None)
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    assert KVCacheManagerV2._allocate_cache_pools.__name__ == "_k31_allocate_cache_pools"
+
+    class _ReservedMgr(KVCacheManagerV2):
+        def _get_reserved_device_bytes(self) -> int:
+            return 1 << 20
+
+    cfg = KvCacheConfig(
+        max_tokens=128,
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=0,
+        enable_block_reuse=False,
+    )
+    mgr_reserved = _ReservedMgr(
+        cfg,
+        CacheTypeCpp.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        execution_stream=object(),
+    )
+    mgr_capped = KVCacheManagerV2(
+        cfg,
+        CacheTypeCpp.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        execution_stream=object(),
+        enforce_gpu_byte_cap=True,
+    )
+    assert mgr_reserved._enforce_gpu_byte_limit is True
+    assert mgr_capped._enforce_gpu_byte_limit is True
+    assert len(recorded) == 2
+    assert recorded[0][0] is True and recorded[0][1] == (15 << 20)
+    assert recorded[1][0] is True and recorded[1][1] == (16 << 20)
+    # Reserving manager publishes the rounded pool quota; zero-reservation manager keeps requested quota.
+    assert mgr_reserved.kv_cache_manager_py_config.cache_tiers[0].quota == recorded[0][2] + (
+        2 << 20
+    )
+    assert mgr_capped.kv_cache_manager_py_config.cache_tiers[0].quota == recorded[1][2]
+
+    # If _verify_unpublished_candidate_across_ranks raises, candidate.shutdown() must run.
+    class _FailingVerifyMgr(_ReservedMgr):
+        def _enforce_model_reserved_gpu_budget(self, config, quota, **kwargs):
+            self._pending_candidate_verify_mode = 2
+            return config, quota
+
+        def _verify_unpublished_candidate_across_ranks(self, *args, **kwargs):
+            raise RuntimeError("boom during pre-publish check")
+
+    monkeypatch.setattr(kv_mod, "_sync_kv_cache_manager_init_status", lambda s, _m: s)
+    monkeypatch.setattr(
+        kv_mod.KVCacheManagerV2,
+        "_sync_gpu_quota_across_ranks",
+        lambda self, q, _u: q,
+    )
+    monkeypatch.setattr(kv_mod, "_raise_on_every_rank", lambda err, _m, _ctx: None)
+    with pytest.raises(RuntimeError, match="boom during pre-publish check"):
+        _FailingVerifyMgr(
+            cfg,
+            CacheTypeCpp.SELF,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=64,
+            max_batch_size=2,
+            mapping=Mapping(world_size=2, tp_size=2, rank=0),
+            execution_stream=object(),
+        )
+    assert shutdown_flags == [True]
 
 
 @pytest.mark.cpu_only

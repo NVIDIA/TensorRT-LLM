@@ -3111,6 +3111,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
+    _enforce_gpu_byte_limit: bool = False
     # Set by the executor; see `set_first_token_close_out`.
     _first_token_closes_out: bool = False
     #: Whether the executor can schedule a pass before the previous one's
@@ -4115,6 +4116,7 @@ class KVCacheManagerV2(BaseResourceManager):
             type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes
         )
         enforce_byte_cap = has_model_reserved or bool(enforce_gpu_byte_cap)
+        self._enforce_gpu_byte_limit = enforce_byte_cap
         self._pending_candidate_verify_mode = 0
         if has_model_reserved:
             _raise_on_every_rank(
@@ -4523,7 +4525,6 @@ class KVCacheManagerV2(BaseResourceManager):
                         event_manager=event_sink,
                         cold_page_codec=create_cold_page_codec(config),
                         max_gpu_total_bytes=pool_byte_limit,
-                        enforce_byte_limit=enforce_byte_cap,
                     )
                     if self.dkv is not None or independent_draft:
                         self._configure_sharded_groups(config, candidate, independent_draft)
@@ -4548,13 +4549,17 @@ class KVCacheManagerV2(BaseResourceManager):
             self._pending_candidate_verify_mode = 0
             if verify_mode > 0 and mapping.world_size > 1:
                 assert candidate is not None
-                candidate_error = self._verify_unpublished_candidate_across_ranks(
-                    candidate,
-                    config,
-                    pool_byte_limit=pool_byte_limit,
-                    strict_slot_match=verify_mode >= 2,
-                    mapping=mapping,
-                )
+                try:
+                    candidate_error = self._verify_unpublished_candidate_across_ranks(
+                        candidate,
+                        config,
+                        pool_byte_limit=pool_byte_limit,
+                        strict_slot_match=verify_mode >= 2,
+                        mapping=mapping,
+                    )
+                except BaseException:
+                    candidate.shutdown()
+                    raise
                 if candidate_error is not None:
                     candidate.shutdown()
                     raise candidate_error
@@ -4562,11 +4567,7 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
-        if (
-            self._get_external_cache_bytes(candidate)
-            or self._model_reserved_bytes
-            or enforce_byte_cap
-        ):
+        if self._get_external_cache_bytes(candidate) or self._model_reserved_bytes:
             first_tier = config.cache_tiers[0]
             gpu_locality = (
                 isinstance(first_tier, GpuCacheTierConfig) and first_tier.enable_locality_domains
@@ -6595,10 +6596,18 @@ class KVCacheManagerV2(BaseResourceManager):
             self._get_external_cache_bytes(candidate)
         )
         cap_ok = pool_byte_limit is None or actual_charge <= pool_byte_limit
-        lc_to_pg = tuple(int(pg) for pg in candidate.get_life_cycle_pool_group_indices(GPU_LEVEL))
-        pg_stats = candidate.get_storage_statistics(GPU_LEVEL)
-        lc_slots = tuple((int(pg_stats[pg].total), int(pg_stats[pg].available)) for pg in lc_to_pg)
-        lc_kinds = tuple(sorted(_collect_gpu_pool_groups(config)[0].keys()))
+        if strict_slot_match:
+            lc_to_pg = tuple(
+                int(pg) for pg in candidate.get_life_cycle_pool_group_indices(GPU_LEVEL)
+            )
+            pg_stats = candidate.get_storage_statistics(GPU_LEVEL)
+            lc_slots = tuple(
+                (int(pg_stats[pg].total), int(pg_stats[pg].available)) for pg in lc_to_pg
+            )
+            lc_kinds = tuple(repr(key) for key in _collect_gpu_pool_groups(config)[0])
+        else:
+            lc_kinds = ()
+            lc_slots = ()
         gathered = Distributed.get(mapping).allgather(
             (cap_ok, actual_charge, pool_byte_limit, lc_kinds, lc_slots)
         )
@@ -7189,7 +7198,6 @@ class KVCacheManagerV2(BaseResourceManager):
         event_manager,
         cold_page_codec,
         max_gpu_total_bytes: int | None = None,
-        enforce_byte_limit: bool = False,
     ) -> KVCacheManagerPy:
         """Fit native pools and external storage within the physical GPU budget."""
         cache = KVCacheManagerPy(
@@ -7200,6 +7208,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # granularity can exceed that logical size. Only a byte limit caps the
         # combined physical allocation, including model-owned scratch.
         model_reserved_bytes = getattr(self, "_model_reserved_bytes", 0)
+        enforce_byte_limit = bool(getattr(self, "_enforce_gpu_byte_limit", False))
         if (
             not external_bytes and not model_reserved_bytes and not enforce_byte_limit
         ) or not max_gpu_total_bytes:

@@ -4532,6 +4532,30 @@ class KvCacheCreator:
                 draft_budget = draft_cap
                 target_budget = total_budget - draft_budget
 
+        if budget_attr == "max_gpu_total_bytes" and draft_budget > 0:
+            cls = getattr(self, "_kv_cache_manager_cls", None)
+            if (isinstance(cls, type) and issubclass(cls, KVCacheManagerV2)
+                    and getattr(cls, "_get_reserved_device_bytes", None)
+                    is not KVCacheManagerV2._get_reserved_device_bytes):
+                from .kv_cache.kv_cache_manager_v2 import _gpu_alloc_granularity
+
+                draft_gran = _gpu_alloc_granularity(draft_budget)
+                aligned_draft = (
+                    (draft_budget + draft_gran - 1) // draft_gran) * draft_gran
+                if aligned_draft > draft_budget:
+                    target_budget = total_budget - aligned_draft
+                    draft_budget = aligned_draft
+                    if target_budget < target_kv.intercept or (
+                            target_budget == target_kv.intercept
+                            and target_kv.slope > 0):
+                        raise ResourceError(
+                            f"KV cache GPU budget ({total_budget / GB:.2f} GiB) is "
+                            f"insufficient after aligning the draft GPU budget "
+                            f"({draft_budget / GB:.2f} GiB) alongside the target "
+                            f"fixed cost ({target_kv.intercept / GB:.2f} GiB). "
+                            "Increase free_gpu_memory_fraction or "
+                            "max_gpu_total_bytes, or reduce max_batch_size.")
+
         logger.info(
             f"Splitting KV cache {budget_attr}: total={total_budget / GB:.2f} GiB, "
             f"target={target_budget / GB:.2f} GiB ({target_kv}), "
@@ -4961,7 +4985,6 @@ class KvCacheCreator:
                 self._start_remote_donation()
 
         # Split combined KV cache budgets before creating managers.
-        total_gpu_budget = self_kv_cache_config.max_gpu_total_bytes or 0
         needs_gpu_split = False
         draft_kv_cache_config = None
         if has_separate_one_model_draft:
@@ -5019,16 +5042,13 @@ class KvCacheCreator:
             if early_donor is None:
                 early_donor = getattr(kv_cache_manager, "remote_donor", None)
             self._handed_remote_donor, self._remote_donor = early_donor, None
-        enforce_joint_gpu_budget = (
+        enforce_draft_gpu_byte_cap = (
             not estimating_kv_cache and has_separate_one_model_draft
-            and needs_gpu_split and total_gpu_budget > 0
-            and draft_kv_cache_config is not None
+            and needs_gpu_split and draft_kv_cache_config is not None
             and (draft_kv_cache_config.max_gpu_total_bytes or 0) > 0
-            and isinstance(kv_cache_manager, KVCacheManagerV2)
-            and type(kv_cache_manager)._get_reserved_device_bytes
-            is not KVCacheManagerV2._get_reserved_device_bytes)
-        draft_kv_cache_manager = None
-        cross_kv_cache_manager = None
+            and isinstance(kv_cache_manager, KVCacheManagerV2) and getattr(
+                type(kv_cache_manager), "_get_reserved_device_bytes",
+                None) is not KVCacheManagerV2._get_reserved_device_bytes)
         try:
             draft_kv_cache_manager, cross_kv_cache_manager = (
                 self._build_secondary_managers(
@@ -5040,26 +5060,12 @@ class KvCacheCreator:
                     cross_kv_cache_config,
                     cold_page_codec_provider,
                     early_donor,
-                    enforce_draft_gpu_byte_cap=enforce_joint_gpu_budget,
+                    enforce_draft_gpu_byte_cap=enforce_draft_gpu_byte_cap,
                 ))
-            if (enforce_joint_gpu_budget and draft_kv_cache_manager is not None
-                    and isinstance(draft_kv_cache_manager, KVCacheManagerV2)):
-                self._validate_joint_target_draft_gpu_budget(
-                    kv_cache_manager=kv_cache_manager,
-                    draft_kv_cache_manager=draft_kv_cache_manager,
-                    target_kv_cache_config=self_kv_cache_config,
-                    draft_kv_cache_config=draft_kv_cache_config,
-                    total_gpu_budget=total_gpu_budget,
-                    original_max_seq_len=original_max_seq_len,
-                )
         except BaseException as error:
-            # Nothing holds the managers yet: withdraw the donation with the failure marker, then shut them down.
+            # Nothing holds the target manager yet: withdraw its donation with the failure marker, then shut it down.
             if not estimating_kv_cache:
                 self.close_remote_donor(error)
-            if draft_kv_cache_manager is not None:
-                draft_kv_cache_manager.shutdown()
-            if cross_kv_cache_manager is not None:
-                cross_kv_cache_manager.shutdown()
             if kv_cache_manager is not None:
                 kv_cache_manager.shutdown()
             raise
@@ -5090,188 +5096,6 @@ class KvCacheCreator:
                 and compression_manager.uses_iteration_lifecycle):
             resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
                 compression_manager)
-
-    def _validate_joint_target_draft_gpu_budget(
-        self,
-        *,
-        kv_cache_manager: KVCacheManagerV2,
-        draft_kv_cache_manager: KVCacheManagerV2,
-        target_kv_cache_config: KvCacheConfig,
-        draft_kv_cache_config: KvCacheConfig,
-        total_gpu_budget: int,
-        original_max_seq_len: int,
-    ) -> None:
-        """Enforce combined physical GPU budgets and draft growth room before publication."""
-        from collections import Counter
-
-        import numpy as np
-
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL
-
-        from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
-
-        def _lifecycle_usable_slots(
-            manager: KVCacheManagerV2,
-        ) -> tuple[list[int], list[tuple[int, int]], list[int]]:
-            pg_stats = manager.impl.get_storage_statistics(GPU_LEVEL)
-            lc_to_pg = manager.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)
-            pg_lc_counts = Counter(int(pg) for pg in lc_to_pg)
-            lc_meta = manager._stats_life_cycle_metadata()
-            full_attn: list[int] = []
-            windowed_attn: list[tuple[int, int]] = []
-            ssm_slots: list[int] = []
-            seen_lcs: set[int] = set()
-            for lc_id, (pg_id, window_size, kind) in lc_meta.items():
-                seen_lcs.add(lc_id)
-                usable = int(pg_stats[pg_id].available) // max(
-                    1, pg_lc_counts[pg_id])
-                if kind == "ssm":
-                    ssm_slots.append(usable)
-                elif window_size is None:
-                    full_attn.append(usable)
-                else:
-                    windowed_attn.append((int(window_size), usable))
-            for lc_id, pg_id in enumerate(lc_to_pg):
-                if lc_id in seen_lcs:
-                    continue
-                usable = int(pg_stats[int(pg_id)].available) // max(
-                    1, pg_lc_counts[int(pg_id)])
-                ssm_slots.append(usable)
-            return full_attn, windowed_attn, ssm_slots
-
-        joint_error: Optional[ValueError] = None
-        target_budget = int(target_kv_cache_config.max_gpu_total_bytes or 0)
-        draft_budget = int(draft_kv_cache_config.max_gpu_total_bytes or 0)
-        target_reserved = int(
-            getattr(kv_cache_manager, "_model_reserved_bytes", 0))
-        draft_reserved = int(
-            getattr(draft_kv_cache_manager, "_model_reserved_bytes", 0))
-        target_physical = (int(kv_cache_manager.impl.get_quota(GPU_LEVEL)) +
-                           int(
-                               kv_cache_manager._get_external_cache_bytes(
-                                   kv_cache_manager.impl)) + target_reserved)
-        draft_physical = (
-            int(draft_kv_cache_manager.impl.get_quota(GPU_LEVEL)) + int(
-                draft_kv_cache_manager._get_external_cache_bytes(
-                    draft_kv_cache_manager.impl)) + draft_reserved)
-        if target_budget > 0 and target_physical > target_budget:
-            joint_error = ValueError(
-                f"Target GPU cache pools plus reserved buffers ({target_physical} bytes) "
-                f"exceed the target budget ({target_budget} bytes).")
-        elif draft_budget > 0 and draft_physical > draft_budget:
-            joint_error = ValueError(
-                f"Draft GPU cache pools ({draft_physical} bytes) exceed the "
-                f"draft budget ({draft_budget} bytes).")
-        elif target_physical + draft_physical > total_gpu_budget:
-            joint_error = ValueError(
-                f"Combined target ({target_physical} bytes) and draft ({draft_physical} "
-                f"bytes) GPU cache pools exceed the total GPU cache budget "
-                f"({total_gpu_budget} bytes).")
-        else:
-            target_full, target_win, target_ssm = _lifecycle_usable_slots(
-                kv_cache_manager)
-            draft_full, draft_win, _ = _lifecycle_usable_slots(
-                draft_kv_cache_manager)
-            beam = max(1, self._max_beam_width)
-            num_mirrors = max(
-                1, self._max_batch_size + disagg_gen_prefetch_leases(
-                    is_disagg=self._is_disagg, mapping=self._mapping))
-            target_max_live = num_mirrors
-            if target_ssm:
-                target_max_live = min(target_max_live, min(target_ssm))
-            if target_full:
-                target_max_live = min(target_max_live, min(target_full) // beam)
-            if target_win:
-                target_max_live = min(
-                    target_max_live,
-                    min(slots for _, slots in target_win) // beam)
-            target_max_live = max(1, target_max_live)
-            target_tpb = max(1, int(kv_cache_manager.tokens_per_block))
-            draft_tpb = max(1, int(draft_kv_cache_manager.tokens_per_block))
-            target_headroom = max(
-                int(getattr(kv_cache_manager, "_kv_alloc_extra_tokens", 0)),
-                int(
-                    getattr(kv_cache_manager,
-                            "_generation_kv_capacity_headroom", 0)),
-            )
-            draft_headroom = max(
-                int(getattr(draft_kv_cache_manager, "_kv_alloc_extra_tokens",
-                            0)),
-                int(
-                    getattr(draft_kv_cache_manager,
-                            "_generation_kv_capacity_headroom", 0)),
-            )
-            single_req_tokens = min(
-                original_max_seq_len,
-                int(
-                    getattr(kv_cache_manager, "max_seq_len",
-                            original_max_seq_len)),
-            )
-            if target_full:
-                single_req_tokens = min(
-                    single_req_tokens,
-                    max(1,
-                        min(target_full) // beam) * target_tpb)
-            target_resume = float(
-                np.float32(target_kv_cache_config.max_util_for_resume))
-            draft_resume = float(
-                np.float32(draft_kv_cache_config.max_util_for_resume))
-            extra_delta = max(0, draft_headroom - target_headroom)
-            rem = (draft_tpb - 1) if (target_tpb % draft_tpb != 0) else 0
-            per_req_extra = (math.ceil((extra_delta + rem) / draft_tpb) if
-                             (extra_delta + rem) > 0 else 0)
-            draft_lcs: list[tuple[Optional[int], int]] = [
-                (None, slots) for slots in draft_full
-            ] + [(win, slots) for win, slots in draft_win]
-            for draft_window, draft_usable in draft_lcs:
-                if draft_window is not None:
-                    single_req_draft_blocks = (math.ceil(
-                        (min(single_req_tokens, draft_window) + draft_headroom)
-                        / draft_tpb) + 1)
-                else:
-                    single_req_draft_blocks = math.ceil(
-                        (single_req_tokens + draft_headroom) / draft_tpb)
-                min_width_blocks = max(target_max_live * beam,
-                                       single_req_draft_blocks * beam)
-                if draft_usable < min_width_blocks:
-                    joint_error = ValueError(
-                        f"Draft GPU cache pool has {draft_usable} usable blocks, "
-                        f"below the minimum width ({min_width_blocks} blocks) for "
-                        f"{target_max_live} concurrent target sequences.")
-                    break
-                if target_full:
-                    target_full_blocks = min(target_full)
-                    scaled_target = math.ceil(target_full_blocks * target_tpb /
-                                              draft_tpb)
-                    growth_blocks = (scaled_target +
-                                     target_max_live * beam * per_req_extra)
-                    if draft_window is not None:
-                        win_cap = (target_max_live * beam * (math.ceil(
-                            (draft_window + draft_headroom) / draft_tpb) + 1))
-                        growth_blocks = min(growth_blocks, win_cap)
-                    if draft_usable < growth_blocks:
-                        joint_error = ValueError(
-                            f"Draft GPU cache pool has {draft_usable} usable blocks, "
-                            f"below the {growth_blocks} blocks needed for target-admissible "
-                            "sequence growth.")
-                        break
-                    draft_resumable = int(draft_usable * draft_resume)
-                    target_resumable = min(
-                        int(scaled_target * target_resume) +
-                        target_max_live * beam * per_req_extra,
-                        growth_blocks,
-                    )
-                    if draft_resumable < target_resumable:
-                        joint_error = ValueError(
-                            f"Draft GPU cache pool has {draft_resumable} resumable blocks, "
-                            f"below the {target_resumable} blocks required by target admission."
-                        )
-                        break
-        _raise_on_every_rank(
-            joint_error,
-            self._mapping,
-            "Validating combined target and draft GPU cache budgets",
-        )
 
     def _build_secondary_managers(
         self,
