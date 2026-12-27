@@ -286,6 +286,35 @@ def test_a_failed_refit_leaves_the_nonfinite_logits_check_off(failing_step: str)
     assert not extension.engine.sampler.fail_nonfinite_logits
 
 
+@pytest.mark.parametrize("entry_point", ["update_weights", "reset_prefix_cache"])
+def test_refit_is_refused_while_a_kv_connector_transfers_kv(entry_point: str) -> None:
+    extension, model, model_loader = _make_worker_extension()
+    extension.engine._kv_connector_moves_kv = True
+
+    with pytest.raises(RuntimeError, match="KV cache connector loads or saves KV"):
+        if entry_point == "update_weights":
+            extension.update_weights(None)
+        else:
+            extension.reset_prefix_cache()
+
+    extension.engine.model_engine.unwrap_compiled_model_for_refit.assert_not_called()
+    model_loader.begin_update_weights.assert_not_called()
+    model_loader.abort_update_weights.assert_not_called()
+    extension.engine.reset_prefix_cache.assert_not_called()
+    assert not hasattr(model, "first_pre_reload_weights")
+
+
+def test_refit_runs_with_a_kv_connector_that_transfers_no_kv() -> None:
+    extension, _, model_loader = _make_worker_extension()
+    extension.engine._kv_connector_moves_kv = False
+
+    _refit_with_nonfinite_check_off(extension)
+
+    model_loader.finalize_update_weights.assert_called_once_with()
+    extension.engine.reset_prefix_cache.assert_called_once_with()
+    assert extension.engine.sampler.fail_nonfinite_logits
+
+
 def _make_cuda_handle_args(
     *,
     tensor_cls: object = torch.Tensor,
