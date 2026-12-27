@@ -25,7 +25,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    DeepSeekV3MoeRoutingMethod,
+    DeepSeekV4MoeRoutingMethod,
+    MiniMaxM3MoeRoutingMethod,
+)
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 from .backend import MoeBackendType
@@ -71,9 +75,12 @@ def _resolve_benchmark_context(args: argparse.Namespace) -> _BenchmarkContext:
     base_config = _resolve_base_config_from_args(args)
     search = _resolve_search_from_args(args, base_config)
     act_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    routing_logits_dtype = (
-        torch.float32 if model.routing_method_cls is DeepSeekV3MoeRoutingMethod else act_dtype
+    fp32_routing = model.router_fp32 or model.routing_method_cls in (
+        DeepSeekV3MoeRoutingMethod,
+        DeepSeekV4MoeRoutingMethod,
+        MiniMaxM3MoeRoutingMethod,
     )
+    routing_logits_dtype = torch.float32 if fp32_routing else act_dtype
     return _BenchmarkContext(
         model=model,
         workloads=workloads,
@@ -510,7 +517,10 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Write an Excel workbook with all candidate rows, per-workload sheets, "
-            "best configs, and status summaries. Defaults to <output_file>.analysis.xlsx."
+            "best configs, and status summaries. Defaults to the --output_file path with "
+            "its final extension replaced by .analysis.xlsx (for example, report.json "
+            "becomes report.analysis.xlsx). Without --output_file, a workbook is written "
+            "only when this option is set."
         ),
     )
     output_group.add_argument(

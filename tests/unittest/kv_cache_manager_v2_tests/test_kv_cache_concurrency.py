@@ -229,11 +229,10 @@ def test_optional_selection_and_resume_with_concurrent_priority_callbacks() -> N
         manager.shutdown()
 
 
-def test_capacity_and_history_length_setters_do_not_deadlock() -> None:
-    """The `capacity` / `history_length` property setters reach resize(), so they must free the GIL.
+def test_capacity_and_history_updates_do_not_deadlock() -> None:
+    """Capacity and history updates must release the GIL before taking the API lock.
 
-    Unlike `resize()` itself, these are `def_prop_rw` setters, which have no `call_guard` unless one
-    is written out by hand -- the case this guards against.
+    Property setters release it explicitly; resize uses a call guard.
     """
     manager = KVCacheManager(_make_config())
     try:
@@ -254,6 +253,7 @@ def test_capacity_and_history_length_setters_do_not_deadlock() -> None:
             cache.capacity = tokens_per_block * 4
             for history_length in range(tokens_per_block * 4):
                 cache.history_length = history_length
+                assert cache.resize(history_length=history_length, complete_optional_recovery=True)
             cache.suspend()
             cache.close()
         finally:
@@ -514,6 +514,52 @@ def test_many_threads_probe_reuse_concurrently() -> None:
         assert len(results) == 8 * 500
         assert all(value == 0 for value in results)
     finally:
+        manager.shutdown()
+
+
+def test_gil_fast_path_resize_and_probe_with_priority_callback_antagonist() -> None:
+    """resize() and probe_reuse() keep the GIL when the API lock is free and release it otherwise.
+
+    The antagonist holds the lock while it reacquires the GIL for its priority callback, so the main
+    thread meets both a free lock (fast path, GIL kept) and a held one (GIL released before waiting).
+    Neither may deadlock, and the probe must answer the same depth on either path.
+    """
+    manager = KVCacheManager(_make_config())
+    manager.set_gil_fast_path(True)  # a per-manager opt-in
+    source = None
+    try:
+        tokens_per_block = manager.tokens_per_block
+        # Far above the antagonist's ever-growing token ids, so its commits never extend this prefix.
+        tokens = list(range(1 << 30, (1 << 30) + tokens_per_block * 4))
+        stream = CudaStream(torch.cuda.Stream().cuda_stream)
+        source = manager.create_kv_cache(None, [])
+        assert source.resume(stream)
+        assert source.resize(len(tokens))
+        source.commit(tokens, is_end=True)
+        source.suspend()
+        stop = threading.Event()
+        hits = {"n": 0}
+        antagonist = _priority_callback_antagonist(manager, stop, hits)
+        antagonist.start()
+        try:
+            _await_antagonist(antagonist, hits)
+            cache = manager.create_kv_cache(None, [])
+            assert cache.resume(stream)
+            depths = set()
+            for _ in range(500):
+                assert cache.resize(tokens_per_block * 4)
+                assert cache.resize(tokens_per_block * 2)
+                depths.add(manager.probe_reuse(None, tokens))
+            cache.suspend()
+            cache.close()
+        finally:
+            stop.set()
+            _join(antagonist)
+        assert depths == {len(tokens)}
+        assert hits["n"] > 0, "priority callback never ran; test proves nothing"
+    finally:
+        if source is not None:
+            source.close()
         manager.shutdown()
 
 

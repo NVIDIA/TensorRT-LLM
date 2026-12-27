@@ -16,6 +16,8 @@
 
 import asyncio
 import queue as _queue
+import threading
+import threading as _threading
 import time as _time
 from concurrent.futures import Future as _Future
 from unittest.mock import Mock
@@ -31,11 +33,29 @@ from tensorrt_llm._startup_errors import (
     wrap_worker_startup_error,
 )
 from tensorrt_llm.executor import EngineDeadError
-from tensorrt_llm.executor import proxy as proxy_module
 from tensorrt_llm.executor import worker as worker_module
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
+from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+
+pytestmark = pytest.mark.cpu_only
+
+
+class _NoOpCudaStream:
+    """Real class so ``torch.cuda.Stream | None`` annotations stay valid under stubbing."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _stub_cuda_stream_on_cpu_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid real CUDA stream init in _start_executor_workers on GPU-less CPU stages."""
+    import torch
+
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(torch.cuda, "Stream", _NoOpCudaStream)
 
 
 def test_engine_dead_error_is_importable_and_carries_root_cause():
@@ -490,7 +510,9 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
         proxy._engine_dead = True
         return fake_result
 
-    monkeypatch.setattr("tensorrt_llm.executor.proxy.GenerationResult", fake_generation_result)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.proxy.GenerationResult", fake_generation_result
+    )
 
     with pytest.raises(EngineDeadError):
         proxy.submit(_FakeRequest())
@@ -506,7 +528,7 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
 
 
 def test_remote_worker_death_roundtrip():
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     death = RemoteWorkerDeath.from_exception(ValueError("rank 3 exploded"))
     exc = death.to_exception()
@@ -529,17 +551,18 @@ class _FakeZmqQueue:
 
 
 def _bare_remote_client(messages):
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionClient
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
 
     client = object.__new__(RemoteMpiCommSessionClient)  # bypass singleton
     client._is_shutdown = False
     client._pending_responses = []
+    client._io_lock = _threading.Lock()
     client.queue = _FakeZmqQueue(messages)
     return client
 
 
 def test_client_check_worker_error_returns_death_and_buffers_others():
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     death = RemoteWorkerDeath.from_exception(RuntimeError("boom"))
     client = _bare_remote_client([[1, 2, 3], death])
@@ -588,6 +611,7 @@ def test_proxy_check_remote_worker_death_marks_engine_dead():
 
 def _teardown_proxy(engine_dead):
     proxy = _bare_proxy()
+    proxy._error_queue = _queue.Queue()
     proxy.workers_started = True
     proxy.doing_shutdown = True  # skip pre_shutdown(); teardown path only
     proxy._engine_dead = engine_dead
@@ -614,9 +638,7 @@ def test_shutdown_does_not_block_on_dead_engine():
     done.set_exception(RuntimeError("captured by mpi_done_callback already"))
     proxy.mpi_futures = [pending, done]
 
-    dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
-    proxy.dispatch_result_thread = dispatcher
+    proxy._stop_dispatch_thread = _Mock(return_value=True)
 
     start = _time.monotonic()
     proxy.shutdown()
@@ -625,9 +647,8 @@ def test_shutdown_does_not_block_on_dead_engine():
     # One collective 5 s grace, not an unbounded f.result() per future.
     assert elapsed < 30
     assert not pending.done()
-    # The dispatcher join is bounded (daemon thread is leaked, not awaited).
-    dispatcher.stop.assert_called_once()
-    dispatcher.join.assert_called_once_with(timeout=5.0)
+    proxy._stop_dispatch_thread.assert_called_once_with(drain=False)
+    proxy.result_queue.close.assert_called_once_with()
     # The dead pool is not joined; the session is abandoned instead.
     proxy.mpi_session.abandon.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_not_called()
@@ -635,19 +656,18 @@ def test_shutdown_does_not_block_on_dead_engine():
 
 
 def test_shutdown_keeps_blocking_semantics_when_engine_alive():
-    """Orderly shutdown is unchanged: futures reaped, session joined."""
+    """Orderly shutdown reaps futures, joins the dispatcher with a bounded timeout, and joins the session."""
     proxy = _teardown_proxy(engine_dead=False)
     done = _Future()
     done.set_result(None)
     proxy.mpi_futures = [done]
 
-    dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
-    proxy.dispatch_result_thread = dispatcher
+    proxy._stop_dispatch_thread = _Mock(return_value=True)
 
     proxy.shutdown()
 
-    dispatcher.join.assert_called_once_with(timeout=None)
+    proxy._stop_dispatch_thread.assert_called_once_with(drain=True)
+    proxy.result_queue.close.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_called_once_with()
     proxy.mpi_session.abandon.assert_not_called()
     assert proxy.workers_started is False
@@ -668,9 +688,7 @@ def test_shutdown_bounds_wait_on_worker_that_never_finishes(monkeypatch):
     stuck = [_Future() for _ in range(4)]  # never complete
     proxy.mpi_futures = [done, *stuck]
 
-    dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
-    proxy.dispatch_result_thread = dispatcher
+    proxy._stop_dispatch_thread = _Mock(return_value=True)
 
     start = _time.monotonic()
     proxy.shutdown()
@@ -682,10 +700,308 @@ def test_shutdown_bounds_wait_on_worker_that_never_finishes(monkeypatch):
     item = r.queue.get_nowait()
     assert isinstance(item, EngineDeadError)
     assert isinstance(item.root_cause, TimeoutError)
-    dispatcher.join.assert_called_once_with(timeout=5.0)
+    proxy._stop_dispatch_thread.assert_called_once_with(drain=False)
+    proxy.result_queue.close.assert_called_once_with()
     proxy.mpi_session.abandon.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_not_called()
     assert proxy.workers_started is False
+
+
+def test_shutdown_skips_result_socket_close_without_raising_timeout_error() -> None:
+    """If a dispatcher still fails to exit, shutdown warns without raising TimeoutError."""
+    proxy = _teardown_proxy(engine_dead=True)
+    proxy.mpi_futures = []
+    dispatcher = _Mock()
+    dispatcher.is_alive.return_value = True
+    proxy.dispatch_result_thread = dispatcher
+
+    proxy.shutdown()
+
+    dispatcher.stop.assert_called_once_with()
+    dispatcher.join.assert_called_once_with(timeout=proxy._DISPATCH_STOP_TIMEOUT_S)
+    proxy.result_queue.close.assert_not_called()
+    proxy.mpi_session.abandon.assert_called_once_with()
+    assert proxy.workers_started is False
+
+
+@pytest.mark.parametrize(
+    "block_site", ["normal_batch", "raising_batch", "after_task_error", "after_sentinel_log"]
+)
+def test_slow_dispatcher_settles_pending_requests_when_exiting_after_join_timeout(
+    monkeypatch, block_site: str
+) -> None:
+    """A dispatcher blocked past join timeout still settles waiters and closes result_queue once."""
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy.mpi_futures = []
+    proxy.garbage_collection_gen0_threshold = None
+    proxy.doing_shutdown = False
+    in_block = threading.Event()
+    release_block = threading.Event()
+    pending = _FakeResult()
+    other = _FakeResult()
+    proxy._results = {1: other, 2: pending}
+
+    class _BlockingErrorQueue:
+        def __init__(self) -> None:
+            self.items = []
+
+        def put(self, item: object) -> None:
+            in_block.set()
+            assert release_block.wait(5)
+            self.items.append(item)
+
+    class _SlowResultQueue:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def get(self) -> object:
+            if block_site == "after_task_error":
+                raise RuntimeError("task failed before stop_event")
+            if block_site == "after_sentinel_log":
+                return None
+            in_block.set()
+            assert release_block.wait(5)
+            if block_site == "raising_batch":
+                raise RuntimeError("batch read failed")
+            return [ErrorResponse(1, "in-flight", 1)]
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    if block_site == "after_task_error":
+        proxy._error_queue = _BlockingErrorQueue()
+    if block_site == "after_sentinel_log":
+        real_info = llmapi_utils.logger.info
+
+        def blocking_info(msg, *args, **kwargs):
+            if "proxy_dispatch_result_thread" in str(msg):
+                in_block.set()
+                assert release_block.wait(5)
+            return real_info(msg, *args, **kwargs)
+
+        monkeypatch.setattr(llmapi_utils.logger, "info", blocking_info)
+    proxy.result_queue = _SlowResultQueue()
+    monkeypatch.setattr(proxy, "_DISPATCH_DRAIN_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(proxy, "_DISPATCH_STOP_TIMEOUT_S", 0.02)
+    try:
+        proxy._start_dispatch_threads()
+        assert in_block.wait(5)
+        proxy.doing_shutdown = True
+        proxy.shutdown()
+        assert proxy.dispatch_result_thread.is_alive()
+        if block_site == "after_sentinel_log":
+            assert proxy.result_queue.close_calls == 1
+        else:
+            assert proxy.result_queue.close_calls == 0
+        release_block.set()
+        proxy.dispatch_result_thread.join(timeout=5)
+        assert not proxy.dispatch_result_thread.is_alive()
+        assert proxy.result_queue.close_calls == 1
+        if block_site == "normal_batch":
+            assert other.queue.get_nowait().error_msg == "in-flight"
+        else:
+            assert other.queue.get_nowait().error_msg == "Executor proxy shut down"
+        assert pending.queue.get_nowait().error_msg == "Executor proxy shut down"
+        assert not proxy._results
+    finally:
+        release_block.set()
+        if proxy.dispatch_result_thread is not None and proxy.dispatch_result_thread.is_alive():
+            proxy.dispatch_result_thread.stop()
+            proxy.dispatch_result_thread.join(timeout=5)
+
+
+def test_submit_rejects_new_work_during_shutdown() -> None:
+    """Submitting after shutdown starts fails fast without registering or starting threads."""
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy.doing_shutdown = True
+    proxy._results = {}
+    with pytest.raises(RuntimeError, match="shutting down"):
+        proxy.submit(GenerationRequest([1, 2, 3], SamplingParams()))
+    assert proxy.dispatch_result_thread is None
+    assert not proxy._results
+
+
+@pytest.mark.parametrize("engine_dead,send_tail", [(True, False), (False, True), (False, False)])
+def test_shutdown_joins_real_dispatcher_before_socket_close(
+    tmp_path, monkeypatch, engine_dead, send_tail
+) -> None:
+    """A quiet result lane cannot outlive shutdown or lose a healthy final batch."""
+    from tensorrt_llm.executor.ipc import FusedIpcQueue
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    proxy = _teardown_proxy(engine_dead)
+    proxy.mpi_futures = []
+    proxy.garbage_collection_gen0_threshold = None
+    proxy.doing_shutdown = False
+    received = threading.Event()
+    lane_ready = threading.Event()
+    closing_dispatcher = threading.Event()
+    writer_completed = _Future()
+    proxy.result_queue = FusedIpcQueue(
+        (f"ipc://{tmp_path / 'result.sock'}", b"private-test-key"),
+        is_server=True,
+        recv_timeout=0.02,
+    )
+    worker_lane = FusedIpcQueue(proxy.result_queue.address, is_server=False)
+    pending = _FakeResult()
+    proxy._results = {7: pending}
+    real_recv = proxy.result_queue.queue._recv_data
+    real_close = proxy.result_queue.close
+    real_stop = proxy._stop_dispatch_thread
+    closed = []
+
+    def recv() -> object:
+        received.set()
+        batch = real_recv()
+        if batch == []:
+            lane_ready.set()
+        return batch
+
+    def close() -> None:
+        assert not proxy.dispatch_result_thread.is_alive()
+        closed.append(True)
+        real_close()
+
+    def stop(*, drain: bool) -> bool:
+        closing_dispatcher.set()
+        return real_stop(drain=drain)
+
+    monkeypatch.setattr(proxy.result_queue.queue, "_recv_data", recv)
+    monkeypatch.setattr(proxy.result_queue, "close", close)
+    monkeypatch.setattr(proxy, "_stop_dispatch_thread", stop)
+    monkeypatch.setattr(proxy, "_DISPATCH_DRAIN_TIMEOUT_S", 5.0 if send_tail else 0.1)
+    monkeypatch.setattr(proxy.result_queue.queue.socket, "poll", _Mock(side_effect=AssertionError))
+
+    def send_final_batch() -> None:
+        try:
+            worker_lane.put([])
+            assert closing_dispatcher.wait(10)
+            worker_lane.put([ErrorResponse(7, "final worker response", 7), None])
+        except Exception as error:  # noqa: BLE001
+            writer_completed.set_exception(error)
+        else:
+            writer_completed.set_result(None)
+
+    writer = threading.Thread(target=send_final_batch) if send_tail else None
+    try:
+        if writer is not None:
+            writer.start()
+        proxy._start_dispatch_threads()
+        assert received.wait(5)
+        if writer is not None:
+            assert lane_ready.wait(5)
+        proxy.doing_shutdown = True
+        proxy.shutdown()
+        assert not proxy.dispatch_result_thread.is_alive()
+        assert closed == [True]
+        assert proxy._error_queue.empty()
+        if send_tail:
+            assert pending.queue.get_nowait().error_msg == "final worker response"
+            assert not proxy.dispatch_result_thread.stop_event.is_set()
+            writer_completed.result(timeout=5)
+        elif not engine_dead:
+            assert pending.queue.get_nowait().error_msg == "Executor proxy shut down"
+            assert not proxy._results
+    finally:
+        if writer is not None and writer.ident is not None:
+            closing_dispatcher.set()
+            writer.join(timeout=5)
+        if proxy.dispatch_result_thread is not None and proxy.dispatch_result_thread.is_alive():
+            proxy.dispatch_result_thread.stop()
+            if writer is None:
+                worker_lane.put(None)
+            proxy.dispatch_result_thread.join(timeout=5)
+        worker_lane.close()
+        if proxy.dispatch_result_thread is None or not proxy.dispatch_result_thread.is_alive():
+            real_close()
+        proxy.workers_started = False
+
+
+@pytest.mark.parametrize("trailing_raises", [False, True])
+def test_dispatch_final_batch_notifies_async_waiter_before_sentinel(
+    tmp_path, monkeypatch, trailing_raises: bool
+) -> None:
+    """A sentinel or trailing cleanup error must not skip notifications, cleanup, or exit."""
+    from tensorrt_llm.executor.ipc import FusedIpcQueue
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.llmapi.utils import AsyncQueue
+
+    released_ids = []
+
+    def flaky_release(response: object) -> None:
+        cid = getattr(response, "client_id", None)
+        released_ids.append(cid)
+        if trailing_raises and cid == 8:
+            raise RuntimeError("trailing cleanup boom")
+
+    if trailing_raises:
+        monkeypatch.setattr(proxy_module, "release_undelivered_response", flaky_release)
+
+    async def run() -> None:
+        proxy = _bare_proxy()
+        proxy._error_queue = _queue.Queue()
+        proxy.dispatch_result_thread = None
+        proxy.garbage_collection_gen0_threshold = None
+        proxy.doing_shutdown = False
+        proxy.result_queue = FusedIpcQueue(
+            (f"ipc://{tmp_path / 'final.sock'}", b"private-test-key"),
+            is_server=True,
+            recv_timeout=5,
+        )
+        worker_lane = FusedIpcQueue(proxy.result_queue.address, is_server=False)
+        pending = _FakeResult()
+        aqueue = AsyncQueue()
+        pending.queue = aqueue.sync_q
+        proxy._results = {7: pending}
+        ready = asyncio.Event()
+        get_calls = 0
+        real_get = proxy.result_queue.get
+
+        def counting_get() -> object:
+            nonlocal get_calls
+            get_calls += 1
+            return real_get()
+
+        monkeypatch.setattr(proxy.result_queue, "get", counting_get)
+
+        async def wait_response() -> object:
+            ready.set()
+            return await aqueue.get()
+
+        waiter = asyncio.create_task(wait_response())
+        try:
+            await ready.wait()
+            batch = [ErrorResponse(7, "final response", 7), None]
+            if trailing_raises:
+                batch.extend([ErrorResponse(8, "trailing-1", 8), ErrorResponse(9, "trailing-2", 9)])
+            worker_lane.put(batch)
+            proxy._start_dispatch_threads()
+            response = await asyncio.wait_for(waiter, 2)
+            assert proxy.dispatch_result_thread is not None
+            await asyncio.to_thread(proxy.dispatch_result_thread.join, 5)
+            assert not proxy.dispatch_result_thread.is_alive()
+            assert get_calls == 1
+            assert isinstance(response, ErrorResponse)
+            assert response.error_msg == "final response"
+            assert not proxy._results
+            if trailing_raises:
+                assert released_ids == [8, 9]
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            if proxy.dispatch_result_thread is not None and proxy.dispatch_result_thread.is_alive():
+                proxy.dispatch_result_thread.stop()
+                proxy.dispatch_result_thread.join(timeout=5)
+            worker_lane.close()
+            proxy.result_queue.close()
+
+    asyncio.run(run())
 
 
 def test_shutdown_does_not_shut_down_external_session():
@@ -710,7 +1026,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
     import threading as _threading
     import types as _types
 
-    from tensorrt_llm.llmapi.mpi_session import _abandon_mpi_pool_threads
+    from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
 
     release = _threading.Event()
     wedged = _threading.Thread(target=release.wait, name="fake_manager")
@@ -731,7 +1047,7 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
             assert wedged not in fake_mod.THREADS_QUEUES
             shutdown_locks = getattr(_threading, "_shutdown_locks", None)
             if shutdown_locks is not None:  # CPython 3.9-3.12
-                assert wedged._tstate_lock not in shutdown_locks
+                assert vars(wedged)["_tstate_lock"] not in shutdown_locks
         finally:
             if prev is None:
                 del _sys.modules["mpi4py.futures._lib"]
@@ -743,14 +1059,14 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
 
 
 def test_abandon_mpi_pool_threads_tolerates_missing_pool():
-    from tensorrt_llm.llmapi.mpi_session import _abandon_mpi_pool_threads
+    from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
 
     _abandon_mpi_pool_threads(None)
     _abandon_mpi_pool_threads(object())  # no _pool attribute
 
 
 def test_pool_session_reports_dead_manager_thread():
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     session = object.__new__(MpiPoolSession)
     session.mpi_pool = _Mock(_shutdown=False)
@@ -801,7 +1117,7 @@ def test_pool_session_shutdown_never_blocks_after_release():
     After release_exit_joins(), a blocking shutdown() from the session
     owner must not join the dead pool.
     """
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     session = MpiPoolSession.__new__(MpiPoolSession)
     pool = _Mock()
@@ -1084,3 +1400,44 @@ def test_non_ready_status_during_init_does_not_abort_borrowed_session():
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_not_called()
     proxy.mpi_session.release_exit_joins.assert_called_once_with()
+
+
+def test_finish_pending_requests_isolates_per_result_queue_error() -> None:
+    """A failing queue.put on one result must not block notifying remaining waiters."""
+    proxy = _bare_proxy()
+    bad_result = _FakeResult()
+    bad_result.queue = _Mock()
+    bad_result.queue.put.side_effect = RuntimeError("broken queue")
+    good_result = _FakeResult()
+    proxy._results = {1: bad_result, 2: good_result}
+
+    proxy._finish_pending_requests()
+
+    assert proxy._results == {}
+    assert good_result.queue.get_nowait().client_id == 2
+    assert good_result.queue.empty()
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), -0.1, True, 2147483.648, 1e308, 10**400],
+)
+def test_ipc_queue_rejects_non_finite_or_negative_recv_timeout_before_socket_creation(
+    monkeypatch, bad_timeout
+) -> None:
+    """Invalid recv_timeout must fail fast before creating a ZMQ context or socket."""
+    import zmq
+
+    from tensorrt_llm.executor.ipc import IpcQueue
+
+    ctx_called = False
+
+    def fail_context(*args, **kwargs):
+        nonlocal ctx_called
+        ctx_called = True
+        raise AssertionError("zmq.Context should not be created on invalid recv_timeout")
+
+    monkeypatch.setattr(zmq, "Context", fail_context)
+    with pytest.raises(ValueError, match="recv_timeout"):
+        IpcQueue(is_server=True, recv_timeout=bad_timeout)
+    assert not ctx_called

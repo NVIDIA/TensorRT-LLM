@@ -24,9 +24,10 @@ This file tests:
 
 import builtins
 import functools
+import os
 import random
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -71,6 +72,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import use_self_sampling_gvr
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
@@ -95,7 +97,13 @@ from tensorrt_llm.quantization.utils import fp8_utils
 
 __extra_import_path__ = ["..", "~/tests/unittest"]
 
-from utils.util import check_accuracy, skip_pre_blackwell, skip_pre_hopper
+from utils.util import (
+    DeviceSleepCtl,
+    check_accuracy,
+    device_sleep,
+    skip_pre_blackwell,
+    skip_pre_hopper,
+)
 
 from ._indexer_reference import mqa_logits, paged_mqa_logits
 
@@ -222,8 +230,16 @@ def test_vanilla_indexer_q_projection_supports_fp8_block_weight(
     import tensorrt_llm._torch.modules.linear as linear_mod
     from tensorrt_llm.quantization.utils.fp8_utils import transform_sf_into_required_layout
 
-    monkeypatch.setattr(vanilla_mod, "get_sm_version", lambda: sm_version)
-    monkeypatch.setattr(linear_mod, "get_sm_version", lambda: sm_version)
+    monkeypatch.setattr(
+        vanilla_mod,
+        "get_sm_version",
+        lambda: sm_version,
+    )
+    monkeypatch.setattr(
+        linear_mod,
+        "get_sm_version",
+        lambda: sm_version,
+    )
     monkeypatch.setattr(linear_mod, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", rubin_available)
     # Pick an amax where amax / 448.0 is not a power of two so UE8M0 vs
     # float32 activation scales produce distinct QDQ values. The range is
@@ -477,17 +493,32 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
         skip_mla_rope_generation=skip_rope,
         sparse_backend_args=DSABackendForwardArgs(topk_indices=topk),
     )
+    params = forward_args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 1], dtype=torch.int32)
+    global_topk = torch.tensor([[64]], dtype=torch.int32)
     expected = torch.empty(1, 1)
 
     with (
         patch.object(attention, "_apply_mla_rope") as apply_rope,
         patch.object(attention, "_select_local_topk", return_value=topk) as select_local_topk,
-        patch.object(attention, "_local_topk_to_global", return_value=topk) as local_topk_to_global,
+        patch.object(
+            attention, "_local_topk_to_global", return_value=global_topk
+        ) as local_topk_to_global,
         patch.object(attention, "_forward_sparse", return_value=expected) as forward_sparse,
     ):
-        actual = attention.forward(q, None, None, metadata, forward_args=forward_args)
+        actual = attention.forward(
+            q,
+            None,
+            None,
+            metadata,
+            forward_args=forward_args,
+        )
 
     assert actual is expected
+    assert forward_args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, global_topk)
+    assert params.sparse_attn_offsets is None
+    assert forward_sparse.call_args.args[3] is topk
     assert apply_rope.call_count == expected_rope_calls
     if expected_rope_calls:
         # The single generation token follows three cached tokens.
@@ -514,16 +545,24 @@ def test_vanilla_fp4_cache_write_preserves_packed_scale_bytes():
     packed_k = torch.tensor([[0x21, 0x43], [0x65, 0x07]], dtype=torch.uint8)
     packed_scale = torch.tensor([[0x04030201], [0x08070605]], dtype=torch.int32)
 
-    indexer._update_k_cache(packed_k, packed_scale, metadata)
+    indexer._update_k_cache(
+        packed_k,
+        packed_scale,
+        metadata,
+    )
 
     torch.testing.assert_close(cache[:4], packed_k.flatten())
     torch.testing.assert_close(cache[8:16], packed_scale.view(torch.uint8).flatten())
 
 
 def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
+    attention = DSAVanillaAttention.__new__(DSAVanillaAttention)
+    attention.layer_idx = 1
     metadata = SimpleNamespace(
+        multi_item_part_lens=None,
         kv_cache_manager=SimpleNamespace(
-            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx)
+            layer_offsets={1: 1},
+            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx),
         ),
         _ensure_pool_view_cached=Mock(),
         _cached_tokens_per_block=64,
@@ -534,13 +573,327 @@ def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
     )
     local_topk = torch.tensor([[0, 65, -1], [63, 64, 130]], dtype=torch.int32)
 
-    actual = DSAVanillaAttention._local_topk_to_global(
-        local_topk, metadata, layer_idx=1, is_generation=False
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        latent_cache=torch.empty(2, 1),
+        skip_mla_rope_generation=True,
+        sparse_backend_args=DSABackendForwardArgs(topk_indices=local_topk),
     )
+    params = args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    with patch.object(attention, "_forward_sparse") as forward_sparse:
+        attention.forward(torch.empty(2, 1), None, None, metadata, forward_args=args)
 
     expected = torch.tensor([[448, 961, -1], [767, 1216, -1]], dtype=torch.int32)
-    torch.testing.assert_close(actual, expected)
-    metadata._ensure_pool_view_cached.assert_called_once_with()
+    assert forward_sparse.call_args.args[3] is local_topk
+    assert args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, expected)
+    assert params.sparse_attn_offsets is None
+    metadata._ensure_pool_view_cached.assert_called_once_with(local_layer_idx=1)
+
+
+@pytest.mark.cpu_only
+def test_vanilla_indexer_skips_negative_unowned_slot_mappings():
+    """Unowned Helix tokens carry -1 slot mappings and must leave the Vanilla K cache untouched."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import DSAVanillaIndexer
+
+    # Case 1: FP8 mixed unowned (-1) and owned rows.
+    indexer = object.__new__(DSAVanillaIndexer)
+    indexer.layer_idx = 0
+    indexer.head_dim = 8
+    indexer.use_fp4 = False
+    cache = torch.full((64,), 0x5A, dtype=torch.uint8)
+    metadata = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda _idx: cache),
+        slot_mapping_fp8=torch.tensor([-1, 16], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, 32], dtype=torch.int64),
+    )
+    k_fp8 = torch.tensor(
+        [[1, 2, 3, 4, 5, 6, 7, 8], [11, 12, 13, 14, 15, 16, 17, 18]], dtype=torch.uint8
+    )
+    k_scale = torch.tensor([[1.0], [2.0]], dtype=torch.float32)
+    indexer._update_k_cache(k_fp8, k_scale, metadata)
+    assert torch.all(cache[:16] == 0x5A)
+    assert cache[16:24].tolist() == [11, 12, 13, 14, 15, 16, 17, 18]
+    assert torch.all(cache[24:32] == 0x5A)
+    assert (
+        cache[32:36].tolist() == torch.tensor([2.0], dtype=torch.float32).view(torch.uint8).tolist()
+    )
+    assert torch.all(cache[36:] == 0x5A)
+
+    # Case 2: All-invalid (-1) rows must be a complete no-op.
+    cache_all_invalid = torch.full((64,), 0x3C, dtype=torch.uint8)
+    md_invalid = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(
+            get_indexer_k_cache_buffers=lambda _idx: cache_all_invalid
+        ),
+        slot_mapping_fp8=torch.tensor([-1, -1], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, -1], dtype=torch.int64),
+    )
+    indexer._update_k_cache(k_fp8, k_scale, md_invalid)
+    assert torch.all(cache_all_invalid == 0x3C)
+
+    # Case 3: FP4 packed data + packed UE8M0 scale with mixed unowned (-1) and owned rows.
+    indexer_fp4 = object.__new__(DSAVanillaIndexer)
+    indexer_fp4.layer_idx = 0
+    indexer_fp4.head_dim = 8
+    indexer_fp4.use_fp4 = True
+    cache_fp4 = torch.full((64,), 0x5A, dtype=torch.uint8)
+    md_fp4 = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda _idx: cache_fp4),
+        slot_mapping_fp8=torch.tensor([-1, 12], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, 28], dtype=torch.int64),
+    )
+    k_fp4 = torch.tensor([[1, 2, 3, 4], [21, 22, 23, 24]], dtype=torch.uint8)
+    scale_fp4 = torch.tensor([[7, 8, 9, 10], [31, 32, 33, 34]], dtype=torch.uint8)
+    indexer_fp4._update_k_cache(k_fp4, scale_fp4, md_fp4)
+    assert torch.all(cache_fp4[:12] == 0x5A)
+    assert cache_fp4[12:16].tolist() == [21, 22, 23, 24]
+    assert torch.all(cache_fp4[16:28] == 0x5A)
+    assert cache_fp4[28:32].tolist() == [31, 32, 33, 34]
+    assert torch.all(cache_fp4[32:] == 0x5A)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_helix", [False, True])
+def test_helix_disables_skip_indexer_for_gen_reqs(enable_helix):
+    """Short generation steps must not skip the indexer under Helix CP."""
+    md = object.__new__(DSAtrtllmAttentionMetadata)
+    md._num_contexts = 0
+    md._num_generations = 1
+    md._seq_lens = torch.tensor([1], dtype=torch.int32)
+    md.enable_helix = enable_helix
+    md.enable_indexer_skip = True
+    md.num_sparse_topk = 2048
+    md.kv_cache_params = SimpleNamespace(num_extra_kv_tokens=0)
+    md.dense_topk_on_device = False
+    md.prepare_dense_topk_indices = lambda *args, **kwargs: None
+    md.prepare_for_skip_indexer(torch.tensor([8], dtype=torch.int32))
+    assert md.skip_indexer_for_gen_reqs is (not enable_helix)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["no_hook", "coalesced", "disjoint"])
+def test_recompute_slot_mappings_helix_host_gen_slot_rows_hook(mode):
+    """Optional ``helix_host_gen_slot_rows`` hook coalesces overlapping uploads and appends disjoint ones."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer, IndexerParams
+
+    class _TrackedBuffer:
+        def __init__(self, n: int):
+            self.data = torch.full((n,), -9, dtype=torch.int64)
+            self.slices: list[slice] = []
+
+        def __getitem__(self, key):
+            buf = self
+
+            class _View:
+                def copy_(self, src, non_blocking=False):
+                    buf.slices.append(key)
+                    buf.data[key] = src
+
+            return _View()
+
+    fp8_dst = _TrackedBuffer(10)
+    scale_dst = _TrackedBuffer(10)
+    host_fp8 = torch.full((10,), -9, dtype=torch.int64)
+    host_scale = torch.full((10,), -9, dtype=torch.int64)
+    params = IndexerParams(
+        num_contexts=0,
+        num_generations=1,
+        num_ctx_tokens=0,
+        head_dim=128,
+        quant_block_size=128,
+        tokens_per_block=4,
+        compress_ratio=1,
+        request_ids=[0],
+        num_past_tokens=[0],
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        data_bytes_per_token=128,
+    )
+    md = SimpleNamespace(
+        enable_helix=True,
+        num_generations=1,
+        host_indexer_k_cache_block_offsets=torch.tensor([[0, 1]], dtype=torch.int32),
+        host_slot_mapping_fp8=host_fp8,
+        host_slot_mapping_scale=host_scale,
+        slot_mapping_fp8=fp8_dst,
+        slot_mapping_scale=scale_dst,
+    )
+    if mode == "coalesced":
+
+        def _rewrite(_params):
+            md.host_slot_mapping_fp8[1:4] = torch.tensor([-1, 777, 888], dtype=torch.int64)
+            md.host_slot_mapping_scale[1:4] = torch.tensor([-1, 77, 88], dtype=torch.int64)
+            return slice(1, 4)
+
+        md.helix_host_gen_slot_rows = _rewrite
+    elif mode == "disjoint":
+
+        def _rewrite(_params):
+            md.host_slot_mapping_fp8[5:7] = torch.tensor([555, 666], dtype=torch.int64)
+            md.host_slot_mapping_scale[5:7] = torch.tensor([55, 66], dtype=torch.int64)
+            return slice(5, 7)
+
+        md.helix_host_gen_slot_rows = _rewrite
+
+    Indexer.recompute_slot_mappings(md, params)
+    if mode == "no_hook":
+        assert fp8_dst.slices == [slice(None, 2, None)]
+        assert scale_dst.slices == [slice(None, 2, None)]
+        assert torch.equal(fp8_dst.data[:2], host_fp8[:2])
+    elif mode == "coalesced":
+        assert fp8_dst.slices == [slice(0, 4, None)]
+        assert scale_dst.slices == [slice(0, 4, None)]
+        assert fp8_dst.data[1:4].tolist() == [-1, 777, 888]
+        assert scale_dst.data[1:4].tolist() == [-1, 77, 88]
+    else:
+        assert fp8_dst.slices == [slice(0, 2, None), slice(5, 7, 1)]
+        assert scale_dst.slices == [slice(0, 2, None), slice(5, 7, 1)]
+        assert fp8_dst.data[5:7].tolist() == [555, 666]
+        assert scale_dst.data[5:7].tolist() == [55, 66]
+
+
+@pytest.mark.cpu_only
+def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
+    """Mixed-pool ``sparse_attn_predict`` dispatches NVFP4 gather per layer pool dtype,
+    not by manager dtype alone."""
+    import tensorrt_llm.bindings
+
+    slots, nvfp4_pages, fp8_pages, tokens_per_block, head_dim = 5, 22, 2, 64, 576
+    nvfp4_pool = torch.zeros(
+        slots, nvfp4_pages, 1, tokens_per_block * head_dim // 2, dtype=torch.int8
+    )
+    fp8_pool = torch.zeros(
+        slots, fp8_pages, 1, tokens_per_block * head_dim, dtype=torch.float8_e4m3fn
+    )
+    pools = {3: nvfp4_pool, 91: fp8_pool}
+    asked: list[int] = []
+
+    def get_primary_pool(layer_idx: int) -> torch.Tensor:
+        asked.append(layer_idx)
+        return pools[layer_idx]
+
+    manager = SimpleNamespace(
+        dtype=tensorrt_llm.bindings.DataType.NVFP4,
+        tokens_per_block=tokens_per_block,
+        head_dim=head_dim,
+        mla_kv_cache_residual_dim=64,
+        get_primary_pool=get_primary_pool,
+        get_unique_primary_pool=lambda: (_ for _ in ()).throw(
+            AssertionError("mixed manager must not call get_unique_primary_pool")
+        ),
+        get_primary_pool_page_index_params=lambda layer_idx: (
+            (nvfp4_pages, layer_idx + 4) if layer_idx == 3 else (fp8_pages, 0)
+        ),
+    )
+
+    topk_indices = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        num_ctx_tokens=2,
+        num_tokens=2,
+        num_contexts=1,
+        num_seqs=1,
+        num_ctx_mla_kv_tokens=8,
+        shared_topk_indices=topk_indices,
+        block_table=torch.arange(4, dtype=torch.int32).view(1, 4),
+        req_idx_per_token=torch.tensor([0, 0], dtype=torch.int32),
+        ctx_kv_indptr=torch.tensor([0, 8], dtype=torch.int32),
+        host_kv_cache_pool_pointers=torch.zeros(1, dtype=torch.int64),
+        host_kv_cache_pool_mapping=torch.zeros(1, dtype=torch.int32),
+        has_mixed_precision_high_rows=False,
+        nvfp4_mla_context_fp8_scratch=None,
+        in_mtp_draft_loop=False,
+        _pool_cache_valid=False,
+        _cached_pool_key=None,
+        _cached_pool_view=None,
+        _cached_num_pool_tokens=0,
+        _cached_tokens_per_block=0,
+        check_shared_topk_fallback=lambda _local_idx: None,
+    )
+    metadata._ensure_pool_view_cached = MethodType(
+        DSAtrtllmAttentionMetadata._ensure_pool_view_cached, metadata
+    )
+
+    backend = SimpleNamespace(
+        indexer=None,
+        sparse_params=SimpleNamespace(enable_kv_cache_offload=False),
+        get_local_layer_idx=Mock(return_value=3),
+        _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
+    )
+    backend._remap_topk_to_global = MethodType(DSATrtllmAttention._remap_topk_to_global, backend)
+    backend._grouped_remap_topk_to_global = Mock(return_value=None)
+
+    gather_calls: list[tuple] = []
+    gen_gather_calls: list[tuple] = []
+    remapped = torch.tensor([[10, 11, 12, 13], [14, 15, 16, 17]], dtype=torch.int32)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_context_kv_cache_gather",
+        lambda *args: gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_kv_cache_gather",
+        lambda *args: gen_gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "convert_req_index_to_global",
+        lambda *args: remapped,
+        raising=False,
+    )
+
+    forward_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+    )
+    compact_indices, extra = DSATrtllmAttention.sparse_attn_predict(
+        backend,
+        torch.empty((2, 1)),
+        None,
+        metadata,
+        forward_args,
+    )
+
+    assert extra is None
+    assert compact_indices is not None and compact_indices.shape == topk_indices.shape
+    assert set(asked) == {3}
+    assert len(gather_calls) == 1
+    gather_args = gather_calls[0]
+    assert gather_args[9] == 3
+    assert gather_args[12] == nvfp4_pages * tokens_per_block
+    assert gather_args[13] == 7
+    assert gather_args[15] == slots * nvfp4_pages * tokens_per_block
+    assert metadata.nvfp4_mla_context_fp8_scratch is not None
+    assert (
+        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr
+        == metadata.nvfp4_mla_context_fp8_scratch.data_ptr()
+    )
+
+    # An FP8 layer on the same NVFP4 manager must bypass NVFP4 gather in both context and decode.
+    backend.get_local_layer_idx.return_value = 91
+    for input_type in (AttentionInputType.context_only, AttentionInputType.generation_only):
+        fp8_args = AttentionForwardArgs(
+            attention_input_type=input_type,
+            sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+        )
+        out, fp8_extra = DSATrtllmAttention.sparse_attn_predict(
+            backend,
+            torch.empty((2, 1)),
+            None,
+            metadata,
+            fp8_args,
+        )
+        assert fp8_extra is None
+        assert out is remapped
+        assert fp8_args.sparse_runtime_params.aux_kv_cache_pool_ptr is None
+    assert len(gather_calls) == 1
+    assert gen_gather_calls == []
+    assert metadata._cached_pool_view is not None
+    assert metadata._cached_pool_view.data_ptr() == fp8_pool.data_ptr()
 
 
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
@@ -639,6 +992,7 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     metadata.sparse_metadata_params = sparse_metadata_params
     metadata.kv_cache_manager = SimpleNamespace(
         tokens_per_block=256,
+        max_seq_len=1048576,
         compressed_block_sizes={},
         get_cache_indices=Mock(),
     )
@@ -647,8 +1001,10 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     metadata.create_buffers_for_indexer = Mock()
 
     with (
-        patch(
-            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.TrtllmAttentionMetadata.__post_init__"
+        (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.TrtllmAttentionMetadata.__post_init__"
+            )
         ),
         patch(
             "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.IS_CUTLASS_DSL_AVAILABLE",
@@ -665,11 +1021,14 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     assert metadata.compress_ratios == [1, 4, 128]
     assert metadata._indexer_compress_ratio == 4
     assert metadata._tokens_per_block == 64
+    assert metadata.get_indexer_max_seq_len() == 262144
     # The metadata mirror of the two-level dispatch drives prior allocation.
     assert metadata.use_self_sampling_topk == use_self_sampling
     assert metadata.needs_gvr_prior == (not use_self_sampling)
+    assert metadata.gvr_workspace is None
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "requested,cute_dsl_available,sm_100f,expected",
     [
@@ -702,8 +1061,10 @@ def test_cute_dsl_paged_mqa_logits_gate(requested, cute_dsl_available, sm_100f, 
 
     indexer_mod = "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer"
     with (
-        patch(
-            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.TrtllmAttentionMetadata.__post_init__"
+        (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.TrtllmAttentionMetadata.__post_init__"
+            )
         ),
         patch(f"{indexer_mod}.IS_CUTLASS_DSL_AVAILABLE", cute_dsl_available),
         patch(f"{indexer_mod}.is_sm_100f", return_value=sm_100f),
@@ -766,6 +1127,25 @@ def test_cute_dsl_paged_mqa_logits_default_is_aligned():
     [
         (dict(), True),
         (dict(sm_version=103, index_topk=2048, compress_ratio=4), True),
+        (dict(sm_version=107), False),
+        (dict(sm_version=107, is_prefill=False), False),
+        (dict(sm_version=107, sm107_decode=True), True),
+        (dict(sm_version=107, sm107_decode=True, index_topk=256), False),
+        (dict(sm_version=107, sm107_decode=True, compress_ratio=2), False),
+        (dict(sm_version=107, sm107_decode=True, is_cute_dsl_available=False), False),
+        (dict(sm_version=107, sm107_decode=True, use_self_sampling_topk=False), False),
+        (dict(sm_version=107, sm107_decode=True, enable_heuristic_topk=False), False),
+        (dict(sm_version=107, is_prefill=True), True),
+        (dict(sm_version=107, is_prefill=True, index_topk=1024), True),
+        (dict(sm_version=107, is_prefill=True, index_topk=2048), True),
+        (dict(sm_version=107, is_prefill=True, index_topk=256), False),
+        (dict(sm_version=107, is_prefill=True, compress_ratio=2), False),
+        (dict(sm_version=107, is_prefill=True, is_cute_dsl_available=False), False),
+        (dict(sm_version=107, is_prefill=True, use_self_sampling_topk=False), False),
+        (dict(sm_version=107, is_prefill=True, enable_heuristic_topk=False), False),
+        (dict(sm_version=100, is_prefill=True), True),
+        (dict(sm_version=103, is_prefill=True), True),
+        (dict(sm_version=120, is_prefill=True), False),
         (dict(enable_heuristic_topk=False), False),
         (dict(use_self_sampling_topk=False), False),
         (dict(is_cute_dsl_available=False), False),
@@ -855,7 +1235,10 @@ def test_metadata_warmup_cute_dsl_radix_topk_dispatch(
             "tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops.warmup_cute_dsl_radix_topk_decode"
         ) as cute_dsl_radix,
     ):
-        DSAtrtllmAttentionMetadata.warmup_cute_dsl_radix_topk(metadata, next_n)
+        DSAtrtllmAttentionMetadata.warmup_cute_dsl_radix_topk(
+            metadata,
+            next_n,
+        )
 
     if should_warmup:
         cute_dsl_radix.assert_called_once_with(
@@ -892,6 +1275,7 @@ def test_metadata_warmup_selfsampling_prefill_leg(
         _indexer_compress_ratio=4,
         kv_cache_manager=SimpleNamespace(),
         get_indexer_max_seq_len=Mock(return_value=msl_c),
+        gvr_workspace=None,
         sparse_metadata_params=SimpleNamespace(use_cute_dsl_paged_mqa_logits=True),
         use_cute_dsl_paged_mqa_logits=True,
         num_sms=148,
@@ -909,7 +1293,11 @@ def test_metadata_warmup_selfsampling_prefill_leg(
         patch(f"{ss_host}.warmup_prefill") as warmup_prefill,
         patch(f"{ss_host}.warmup_varlen"),
     ):
-        DSAtrtllmAttentionMetadata.warmup_selfsampling_topk(metadata, next_n=1, batch_sizes=[8])
+        DSAtrtllmAttentionMetadata.warmup_selfsampling_topk(
+            metadata,
+            next_n=1,
+            batch_sizes=[8],
+        )
 
     if should_warmup:
         warmup_prefill.assert_called_once_with(512, max(msl_c, 32768))
@@ -1043,6 +1431,7 @@ def test_shared_topk_lifecycle(monkeypatch):
 
     metadata = object.__new__(DSAtrtllmAttentionMetadata)
     metadata.sparse_metadata_params = sparse_metadata_params
+    metadata._skipped_topk_groups = {}
     metadata.max_num_sequences = 2
     metadata.max_num_tokens = 4
     metadata.num_sparse_topk = 3
@@ -1157,9 +1546,11 @@ def test_kv_len_update_refreshes_ragged_rows_only_when_enabled(enabled):
 
     with (
         patch.object(TrtllmAttentionMetadata, "on_update_kv_lens"),
-        patch(
-            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata._fused_dsa_meta_enabled",
-            return_value=False,
+        (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata._fused_dsa_meta_enabled",
+                return_value=False,
+            )
         ),
     ):
         metadata.on_update_kv_lens()
@@ -1516,7 +1907,11 @@ def test_transform_local_topk_uses_v2_page_mapping():
         "torch.ops.trtllm.convert_req_index_to_global",
         return_value=expected_indices,
     ) as convert:
-        actual, _ = transform_local_topk_and_prepare_pool_view(topk_indices, metadata, layer_idx=0)
+        actual, _ = transform_local_topk_and_prepare_pool_view(
+            topk_indices,
+            metadata,
+            layer_idx=0,
+        )
 
     torch.testing.assert_close(actual, expected_indices)
     convert.assert_called_once_with(req_idx, block_table, topk_indices, 4, 1, 12, 1)
@@ -1568,6 +1963,7 @@ def _make_group_remap_metadata(
         _group_remap_struct=None,
         _group_remap_struct_kv_id=0,
         _group_remap_batched={},
+        _skipped_topk_groups={},
         _ensure_pool_view_cached=Mock(),
         _cached_block_table_gen=block_table,
         _cached_req_idx_gen=req_idx,
@@ -1578,6 +1974,12 @@ def _make_group_remap_metadata(
     )
     metadata._ensure_group_remap_struct = MethodType(
         DSAtrtllmAttentionMetadata._ensure_group_remap_struct, metadata
+    )
+    metadata.skip_shared_topk_copy = MethodType(
+        DSAtrtllmAttentionMetadata.skip_shared_topk_copy, metadata
+    )
+    metadata.check_shared_topk_fallback = MethodType(
+        DSAtrtllmAttentionMetadata.check_shared_topk_fallback, metadata
     )
     # Bind the real per-step cache invalidation so tests exercise the actual
     # clear of _group_remap_batched at forward boundaries.
@@ -1599,9 +2001,9 @@ def _make_group_remap_topk(num_tokens, num_topk, block_size, device, seed=11):
     return topk
 
 
-def _make_group_remap_backend(indexer, local_idx):
-    """Minimal DSATrtllmAttention exposing just what the remap helpers touch."""
-    att = DSATrtllmAttention.__new__(DSATrtllmAttention)
+def _make_group_remap_backend(indexer, local_idx, backend_cls=DSATrtllmAttention):
+    """Minimal backend exposing just what the remap helpers touch."""
+    att = backend_cls.__new__(backend_cls)
     att.indexer = indexer
     att.get_local_layer_idx = lambda metadata: local_idx
     return att
@@ -1691,9 +2093,18 @@ def test_group_remap_matches_per_layer(mask, params, num_topk):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_group_remap_dispatch_and_fallback(monkeypatch):
-    """Leader computes+caches, followers read the slice, and every fallback
-    condition returns the per-layer result."""
+@pytest.mark.parametrize("rubin", [False, True], ids=["shared", "rubin"])
+def test_group_remap_dispatch_and_fallback(monkeypatch, rubin):
+    """Followers use the grouped result or fall back only when local TopK was published."""
+    module, backend_cls = dsa_backend, DSATrtllmAttention
+    if rubin:
+        from importlib import import_module
+
+        module = import_module(
+            "tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa."
+            "glm_5_2_nvfp4__sm_107__high_throughput.ops.attention.backend"
+        )
+        backend_cls = module.RubinDSATrtllmAttention
     device = torch.device("cuda")
     num_tokens, num_requests, num_topk, block_size = 8, 4, 128, 64
     mask = [True, False, False, True, False]  # leaders at 0 and 3
@@ -1709,8 +2120,8 @@ def test_group_remap_dispatch_and_fallback(monkeypatch):
         )
         return out
 
-    leader = _make_group_remap_backend(indexer=object(), local_idx=0)
-    follower = _make_group_remap_backend(indexer=None, local_idx=1)
+    leader = _make_group_remap_backend(indexer=object(), local_idx=0, backend_cls=backend_cls)
+    follower = _make_group_remap_backend(indexer=None, local_idx=1, backend_cls=backend_cls)
 
     # Follower before the leader has run -> no cached batch -> fall back (None).
     assert follower._grouped_remap_topk_to_global(topk, md, 1, True) is None
@@ -1728,13 +2139,13 @@ def test_group_remap_dispatch_and_fallback(monkeypatch):
     md_solo, _, _ = _make_group_remap_metadata(
         [True], {0: (2, 0)}, num_tokens, num_requests, num_topk, block_size, device
     )
-    solo = _make_group_remap_backend(indexer=object(), local_idx=0)
+    solo = _make_group_remap_backend(indexer=object(), local_idx=0, backend_cls=backend_cls)
     assert solo._grouped_remap_topk_to_global(topk, md_solo, 0, True) is None
 
     # Full dispatch via _remap_topk_to_global with the flag forced on: the
     # generation forward uses the grouped path, while context and MTP-draft keep
     # the per-layer path. All three must be bit-exact vs the per-layer op.
-    monkeypatch.setattr(dsa_backend, "_GROUP_REMAP", True)
+    monkeypatch.setattr(module, "_GROUP_REMAP", True)
 
     md._group_remap_batched.clear()
     assert torch.equal(leader._remap_topk_to_global(topk, md, is_generation=True), per_layer(0))
@@ -1748,6 +2159,53 @@ def test_group_remap_dispatch_and_fallback(monkeypatch):
     md._group_remap_batched.clear()
     assert torch.equal(leader._remap_topk_to_global(topk, md, is_generation=True), per_layer(0))
     md.in_mtp_draft_loop = False
+
+    # Exercise publication through the same entry point as a generation forward.
+    md._invalidate_pool_view_cache()
+    md.shared_topk_indices = torch.full_like(topk, -1)
+    md.num_tokens, md.num_ctx_tokens = num_tokens, 0
+    md.sparse_metadata_params = SimpleNamespace(enable_kv_cache_offload=False)
+    md.has_mixed_precision_high_rows = False
+    leader.sparse_params = follower.sparse_params = md.sparse_metadata_params
+    leader.indexer = SimpleNamespace(forward_from_projected=Mock(return_value=topk))
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+    )
+    q = torch.empty((num_tokens, 1), device=device)
+
+    def predict(layer):
+        return layer.sparse_attn_predict(q, None, md, args)[0]
+
+    predict(leader)
+    assert (md.shared_topk_indices == -1).all()
+    torch.testing.assert_close(predict(follower), per_layer(1))
+
+    md._group_remap_batched.clear()
+    with pytest.raises(RuntimeError, match="leader 0 skipped the copy"):
+        predict(follower)
+
+    # Stub the shared backend's downstream readers; the publication decision stays real.
+    if not rubin:
+        monkeypatch.setattr(leader, "_sparse_offload_arena_indices", Mock(return_value=topk))
+        md.kv_cache_manager.mixed_precision_low_dtype = DataType.FP8
+        md.kv_cache_manager.mixed_precision_high_dtype = DataType.FP8
+        md.req_idx_per_token = md._cached_req_idx_gen
+        monkeypatch.setattr(module, "mixed_precision_high_row_indices", Mock(return_value=topk))
+    for offload, mixed_precision in [(True, False), (False, True)]:
+        md.sparse_metadata_params.enable_kv_cache_offload = offload
+        md.has_mixed_precision_high_rows = mixed_precision
+        md.shared_topk_indices.fill_(-1)
+        predict(leader)
+        torch.testing.assert_close(md.shared_topk_indices, topk)
+
+    md.has_mixed_precision_high_rows = False
+    md._group_remap_batched.clear()
+    torch.testing.assert_close(predict(follower), per_layer(1))
+
+    predict(leader)
+    md._invalidate_pool_view_cache()
+    torch.testing.assert_close(predict(follower), per_layer(1))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1924,10 +2382,7 @@ def test_dsa_cache_manager_v2_respects_shared_indexer_layer_mask():
         index_topk_pattern=["F", "S", "F"],
     )
     sparse_config = DeepSeekSparseAttentionConfig(index_head_dim=head_dim)
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(),
-        sparse_attention_config=sparse_config,
-    )
+    model_config = ModelConfig(sparse_attention_config=sparse_config)
     assert (
         get_kv_cache_manager_cls(
             model_config,
@@ -2294,6 +2749,12 @@ def _create_mock_metadata(
             self._num_seqs = num_contexts + num_generations
             self.max_num_sequences = batch_size
             self.max_draft_tokens = max_draft_tokens
+            self.sparse_metadata_params = SimpleNamespace(
+                use_cute_dsl_paged_mqa_logits=use_cute_dsl_paged_mqa_logits,
+                q_split_threshold=DeepSeekSparseAttentionConfig.model_fields[
+                    "q_split_threshold"
+                ].default,
+            )
             self.num_sparse_topk = index_topk
             self._radix_rows_per_sequence = 1 + self.max_draft_tokens
             self._create_radix_aux_buffers(capture_graph=False)
@@ -4533,6 +4994,7 @@ def test_indexer_decode_custom_vs_fallback(
         )
     except Exception as e:
         pytest.skip(f"Custom topk not available: {e}")
+        return
 
     # Test with PyTorch fallback
     metadata_fallback = _create_mock_metadata(
@@ -4559,6 +5021,7 @@ def test_indexer_decode_custom_vs_fallback(
     )
 
     # Test with indexer skip enabled
+    topk_indices_skip = None
     if enable_indexer_skip:
         metadata_skip = _create_mock_metadata(
             request_ids,
@@ -4731,6 +5194,7 @@ def test_indexer_decode_mtp_topk_reuse(step0_mode, batch_size, dsa_cache_manager
         topk0 = indexer.sparse_attn_indexer(meta0, h0, q0, k0_fp8, k0_scale, w0)
     except Exception as e:
         pytest.skip(f"Custom topk not available: {e}")
+        return
 
     if step0_mode == "gen":
         expected_rows = topk0[step0_next_n - 1 :: step0_next_n, :]
@@ -4868,6 +5332,7 @@ def test_indexer_prefill_chunked_custom_vs_fallback(
         )
     except Exception as e:
         pytest.skip(f"Custom topk not available: {e}")
+        return
 
     # Test with PyTorch fallback
     metadata_fallback = _create_mock_metadata(
@@ -4982,6 +5447,7 @@ def test_indexer_prefill_single_pass_custom_vs_fallback(
         )
     except Exception as e:
         pytest.skip(f"Custom topk not available: {e}")
+        return
 
     # Test with PyTorch fallback
     metadata_fallback = _create_mock_metadata(
@@ -5161,6 +5627,7 @@ def test_indexer_topk_multi_request_with_different_cache(enable_indexer_skip, ds
     )
 
     # Test with indexer skip enabled
+    topk_indices_skip = None
     if enable_indexer_skip:
         metadata_skip = _create_mock_metadata(
             request_ids,
@@ -5398,7 +5865,10 @@ def test_indexer_mla_prefill_tp_split_matches_unsplit(monkeypatch, tp_size, dsa_
     request_bounds = [sum(seq_lens[:i]) for i in range(1, len(seq_lens))]
     _, topk_unsplit = run(elem_budget)
 
-    monkeypatch.setattr(dsa_indexer, "_prefill_q_split_threshold", lambda metadata: 1)
+    def _mock_prefill_split_threshold(metadata: DSAtrtllmAttentionMetadata) -> int:
+        return 1
+
+    monkeypatch.setattr(dsa_indexer, "_prefill_q_split_threshold", _mock_prefill_split_threshold)
     gathered = []
 
     def fake_allgather(tensor, mapping, dim=-1, sizes=None):
@@ -5500,6 +5970,8 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         """Switch native DSA metadata to draft buffers and restore it."""
         meta = self._make_mock_metadata()
         mgr = object.__new__(DSACacheManagerV2)
+        mgr.kv_connector_manager = None
+        mgr.is_estimating_kv_cache = False
         mgr.host_kv_cache_block_offsets = torch.tensor([100, 200, 300])
         meta.enable_context_mla_with_cached_kv = False
         meta._invalidate_pool_view_cache = Mock()
@@ -5512,7 +5984,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             "slot_mapping_scale": "draft_slot_mapping_scale",
             "block_table": "draft_block_table",
             "block_table_expanded": "draft_block_table_expanded",
-            "host_block_table_expanded": "host_draft_block_table_expanded",
         }
         target_buffers = {}
         draft_buffers = {}
@@ -5555,6 +6026,637 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         restore_attn_metadata_after_draft_replay(meta, saved)
         assert meta.slot_mapping_fp8 is target_buffers["slot_mapping_fp8"]
         assert meta.slot_mapping_fp8_fullkv is target_buffers["slot_mapping_fp8"]
+
+    @staticmethod
+    def _make_draft_replay_fixture(device: str):
+        """Build a minimal real DSAtrtllmAttentionMetadata + fake draft cache manager."""
+        num_seqs = 4
+        max_draft_tokens = 3
+        repeat_factor = 1 + max_draft_tokens
+        num_tokens = num_seqs * repeat_factor
+        tokens_per_block = 64
+        max_blocks_per_seq = 8
+        # Offset each request into a distinct logical block so per-request pages
+        # affect every slot-mapping row across the full draft width.
+        num_cached_tokens_per_seq = [16 + r * tokens_per_block for r in range(num_seqs)]
+
+        class _FakeDraftManager(DSACacheManager):
+            def __init__(self):
+                self.kv_connector_manager = None
+                self.is_estimating_kv_cache = False
+                self.index_head_dim = 128
+                self.tokens_per_block = tokens_per_block
+                self.max_blocks_per_seq = max_blocks_per_seq
+                self.indexer_k_cache_page_scale = 1
+                self.use_fp4 = False
+                self.host_kv_cache_block_offsets = torch.zeros(
+                    (num_seqs, max_blocks_per_seq), dtype=torch.int32
+                )
+                self.current_pool_indices = torch.zeros(
+                    (num_seqs, max_blocks_per_seq), dtype=torch.int32
+                )
+
+            def get_pool_block_indices(
+                self,
+                num_seqs: int,
+                *,
+                request_ids: list[int] | None = None,
+                num_contexts: int = 0,
+                beam_width: int = 1,
+            ) -> torch.Tensor:
+                return self.current_pool_indices[:num_seqs]
+
+        meta = object.__new__(DSAtrtllmAttentionMetadata)
+        meta.enable_flash_mla = False
+        meta.enable_context_mla_with_cached_kv = False
+        meta.enable_helix = False
+        meta.indexer_head_dim = 128
+        meta.indexer_quant_block_size = 128
+        meta._tokens_per_block = tokens_per_block
+        meta.compress_ratios = frozenset({1})
+        meta._num_contexts = 0
+        meta._num_generations = num_seqs
+        meta._num_ctx_tokens = 0
+        meta._num_tokens = num_tokens
+        meta.beam_width = 1
+        meta.request_ids = list(range(num_seqs))
+        seq_lens = torch.full((num_seqs,), repeat_factor, dtype=torch.int32)
+        if device.startswith("cuda"):
+            meta.seq_lens = seq_lens
+            meta.seq_lens_kv = seq_lens.clone()
+        else:
+            # Avoid the seq_lens/seq_lens_kv property setters, which call .cuda().
+            meta._seq_lens = seq_lens
+            meta._seq_lens_kv = seq_lens.clone()
+            meta._seq_lens_cuda = None
+            meta._seq_lens_kv_cuda = None
+            meta.on_update()
+        meta.kv_cache_params = SimpleNamespace(
+            num_cached_tokens_per_seq=num_cached_tokens_per_seq,
+            num_extra_kv_tokens=0,
+        )
+        meta.use_expanded_buffers_for_mtp = True
+        meta.ragged_verify_lens = None
+        meta.runtime_tokens_per_gen_step = repeat_factor
+        meta.expand_for_dsl = False
+        meta.dsl_expand_factor = 1
+        meta.max_draft_tokens = max_draft_tokens
+        meta.draft_replay_swapped_attrs = {}
+        meta._pool_cache_valid = False
+        meta._group_remap_batched = {}
+        meta._skipped_topk_groups = {}
+        meta.nvfp4_mla_context_fp8_scratch = None
+        meta.kv_cache_manager = object()
+        meta.kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32
+        )
+        meta.draft_kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+
+        # Target buffers
+        meta.indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32
+        )
+        meta.slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64)
+        meta.slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64)
+        meta.block_table = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32
+        )
+
+        # The CUDA fixture pins these three persistent workspaces so that an
+        # upload that skips its snapshot reads the rows that Step B writes.
+        # CPU fixtures and production allocations stay pageable. Expanded block
+        # tables are uploaded directly from freshly built tensors during draft
+        # replay (no host_draft_block_table_expanded workspace).
+        pin = device.startswith("cuda")
+        meta.draft_indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_draft_indexer_k_cache_block_offsets = torch.full(
+            (num_seqs, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
+        )
+        meta.draft_slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_draft_slot_mapping_fp8 = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
+        meta.draft_slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_draft_slot_mapping_scale = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
+        meta.draft_block_table = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.draft_block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+
+        draft_mgr = _FakeDraftManager()
+        blocks_a = torch.tensor(
+            [[10 + r * 16 + c for c in range(max_blocks_per_seq)] for r in range(num_seqs)],
+            dtype=torch.int32,
+        )
+        blocks_b = torch.tensor(
+            [[200 + r * 16 + c for c in range(max_blocks_per_seq)] for r in range(num_seqs)],
+            dtype=torch.int32,
+        )
+        return meta, draft_mgr, blocks_a, blocks_b
+
+    @staticmethod
+    def _expected_draft_replay_buffers(
+        blocks: torch.Tensor,
+        num_cached_tokens_per_seq: list[int],
+        repeat_factor: int,
+        *,
+        tokens_per_block: int = 64,
+        head_dim: int = 128,
+        quant_block_size: int = 128,
+        device: str = "cpu",
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute expected draft replay outputs independently of the code under test."""
+        num_seqs = blocks.shape[0]
+        expanded = blocks.repeat_interleave(repeat_factor, dim=0)
+        scale_size = head_dim // quant_block_size * 4
+        block_stride = tokens_per_block * (head_dim + scale_size)
+        scale_base_offset = tokens_per_block * head_dim
+        fp8_rows: list[int] = []
+        scale_rows: list[int] = []
+        for req_idx in range(num_seqs):
+            base = num_cached_tokens_per_seq[req_idx]
+            for off in range(repeat_factor):
+                pos = base + off
+                blk_id = int(blocks[req_idx, pos // tokens_per_block].item())
+                pos_in_blk = pos % tokens_per_block
+                fp8_rows.append(blk_id * block_stride + pos_in_blk * head_dim)
+                scale_rows.append(
+                    blk_id * block_stride + scale_base_offset + pos_in_blk * scale_size
+                )
+        return (
+            blocks.to(device=device),
+            expanded.to(device=device),
+            torch.tensor(fp8_rows, dtype=torch.int64, device=device),
+            torch.tensor(scale_rows, dtype=torch.int64, device=device),
+        )
+
+    def test_non_capture_draft_replay_uses_device_copy_snapshots(self):
+        """Outside capture, draft replay uploads through device_copy.copy(..., snapshot=snapshot_host)
+        and passes indexer_params to gather setup."""
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import DSACopySite, Indexer
+        from tensorrt_llm._torch.pyexecutor import device_copy
+
+        meta, draft_mgr, blocks_a, blocks_b = self._make_draft_replay_fixture("cpu")
+        target_host_offsets = meta.host_indexer_k_cache_block_offsets
+        target_host_expanded = meta.host_block_table_expanded
+        target_host_fp8 = meta.host_slot_mapping_fp8
+        target_host_scale = meta.host_slot_mapping_scale
+        draft_host_offsets = meta.host_draft_indexer_k_cache_block_offsets
+        draft_host_fp8 = meta.host_draft_slot_mapping_fp8
+        draft_host_scale = meta.host_draft_slot_mapping_scale
+
+        calls: list[tuple[DSACopySite, object, torch.Tensor, object]] = []
+        orig_snapshot = device_copy.snapshot_host
+        orig_copy = device_copy.copy
+        orig_gather = Indexer.recompute_context_kv_gather_mappings
+        gather_params: list[object] = []
+
+        def recording_copy(site, dst, src, *, unchanged=False, on_drop=None, snapshot=None):
+            assert snapshot is orig_snapshot
+            assert unchanged is False
+            snap = snapshot(src)
+            calls.append((site, src, snap, snapshot))
+            return orig_copy(site, dst, snap, unchanged=unchanged, on_drop=on_drop, snapshot=None)
+
+        def recording_gather(m, indexer_params=None):
+            gather_params.append(indexer_params)
+            return orig_gather(m, indexer_params=indexer_params)
+
+        with (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.torch.cuda.is_current_stream_capturing",
+                return_value=False,
+            ),
+            patch(
+                "tensorrt_llm._torch.pyexecutor.device_copy.copy",
+                side_effect=recording_copy,
+            ),
+            patch.object(
+                Indexer,
+                "recompute_context_kv_gather_mappings",
+                side_effect=recording_gather,
+            ),
+        ):
+            draft_mgr.current_pool_indices = blocks_a
+            saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            assert meta.host_indexer_k_cache_block_offsets is draft_host_offsets
+            assert meta.host_block_table_expanded is target_host_expanded
+            assert meta.host_slot_mapping_fp8 is draft_host_fp8
+            assert meta.host_slot_mapping_scale is draft_host_scale
+            assert getattr(meta, "_snapshot_draft_host_copies", False) is False
+            calls_a = {site: (src, snap) for site, src, snap, _ in calls}
+            calls.clear()
+            restore_attn_metadata_after_draft_replay(meta, saved_a)
+
+            draft_mgr.current_pool_indices = blocks_b
+            saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            assert getattr(meta, "_snapshot_draft_host_copies", False) is False
+            calls_b = {site: (src, snap) for site, src, snap, _ in calls}
+            restore_attn_metadata_after_draft_replay(meta, saved_b)
+
+        expected_sites = {
+            DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
+            DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE,
+            DSACopySite.DRAFT_SLOT_MAPPING_FP8,
+            DSACopySite.DRAFT_SLOT_MAPPING_SCALE,
+        }
+        assert set(calls_a) == expected_sites
+        assert set(calls_b) == expected_sites
+        assert len(gather_params) == 2 and all(p is not None for p in gather_params)
+
+        exp_a = self._expected_draft_replay_buffers(
+            blocks_a, meta.kv_cache_params.num_cached_tokens_per_seq, 4
+        )
+        exp_b = self._expected_draft_replay_buffers(
+            blocks_b, meta.kv_cache_params.num_cached_tokens_per_seq, 4
+        )
+        site_order = (
+            DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
+            DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE,
+            DSACopySite.DRAFT_SLOT_MAPPING_FP8,
+            DSACopySite.DRAFT_SLOT_MAPPING_SCALE,
+        )
+        for site, want_a, want_b in zip(site_order, exp_a, exp_b):
+            src_a, snap_a = calls_a[site]
+            src_b, snap_b = calls_b[site]
+            if site is DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE:
+                # Expanded block tables are uploaded directly from freshly built
+                # tensors without staging through target_host_expanded.
+                assert src_a is not target_host_expanded
+                assert src_b is not target_host_expanded
+            else:
+                # Same persistent host workspace is reused across steps, while each
+                # snapshot keeps its own step's bytes intact.
+                assert src_a.data_ptr() == src_b.data_ptr()
+            assert snap_a is not snap_b
+            assert torch.equal(snap_a, want_a)
+            assert torch.equal(snap_b, want_b)
+
+        assert meta.host_indexer_k_cache_block_offsets is target_host_offsets
+        assert meta.host_block_table_expanded is target_host_expanded
+        assert torch.equal(target_host_expanded, torch.zeros_like(target_host_expanded))
+        assert meta.host_slot_mapping_fp8 is target_host_fp8
+        assert meta.host_slot_mapping_scale is target_host_scale
+
+    def test_non_capture_draft_replay_dsl_and_helix_disjoint_rows(self):
+        """Draft replay snapshots cover DSL expansion and disjoint Helix host slot rows."""
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import DSACopySite
+        from tensorrt_llm._torch.pyexecutor import device_copy
+
+        meta, draft_mgr, blocks_a, blocks_b = self._make_draft_replay_fixture("cpu")
+        meta.use_expanded_buffers_for_mtp = False
+        meta.expand_for_dsl = True
+        meta.dsl_expand_factor = 2
+        meta.enable_helix = True
+        meta.helix_is_inactive_rank_cpu = torch.zeros((meta.num_seqs,), dtype=torch.bool)
+        # Expand host/device slot buffers past the compact 16-row span so the
+        # disjoint slice [18:20] can be rewritten and uploaded separately.
+        meta.draft_slot_mapping_fp8 = torch.zeros((24,), dtype=torch.int64)
+        meta.host_draft_slot_mapping_fp8 = torch.full((24,), -7, dtype=torch.int64)
+        meta.draft_slot_mapping_scale = torch.zeros((24,), dtype=torch.int64)
+        meta.host_draft_slot_mapping_scale = torch.full((24,), -7, dtype=torch.int64)
+        step_tag = [1000]
+
+        def _rewrite_disjoint(_params):
+            tag = step_tag[0]
+            meta.host_slot_mapping_fp8[18:20] = torch.tensor([tag, tag + 1], dtype=torch.int64)
+            meta.host_slot_mapping_scale[18:20] = torch.tensor(
+                [tag // 10, tag // 10 + 1], dtype=torch.int64
+            )
+            return slice(18, 20)
+
+        meta.helix_host_gen_slot_rows = _rewrite_disjoint
+
+        snapshots: list[tuple[DSACopySite, torch.Tensor]] = []
+        orig_copy = device_copy.copy
+
+        def recording_copy(site, dst, src, *, unchanged=False, on_drop=None, snapshot=None):
+            assert snapshot is device_copy.snapshot_host
+            snap = snapshot(src)
+            snapshots.append((site, snap))
+            return orig_copy(site, dst, snap, unchanged=unchanged, on_drop=on_drop, snapshot=None)
+
+        with (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.torch.cuda.is_current_stream_capturing",
+                return_value=False,
+            ),
+            patch(
+                "tensorrt_llm._torch.pyexecutor.device_copy.copy",
+                side_effect=recording_copy,
+            ),
+        ):
+            draft_mgr.current_pool_indices = blocks_a
+            saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            snaps_a = list(snapshots)
+            snapshots.clear()
+            restore_attn_metadata_after_draft_replay(meta, saved_a)
+
+            step_tag[0] = 2000
+            draft_mgr.current_pool_indices = blocks_b
+            saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            snaps_b = list(snapshots)
+            restore_attn_metadata_after_draft_replay(meta, saved_b)
+
+        dsl_a = [s for site, s in snaps_a if site is DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE]
+        dsl_b = [s for site, s in snaps_b if site is DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE]
+        assert len(dsl_a) == 1 and len(dsl_b) == 1
+        assert torch.equal(dsl_a[0], blocks_a.repeat_interleave(2, dim=0))
+        assert torch.equal(dsl_b[0], blocks_b.repeat_interleave(2, dim=0))
+
+        fp8_a = [s for site, s in snaps_a if site is DSACopySite.DRAFT_SLOT_MAPPING_FP8]
+        fp8_b = [s for site, s in snaps_b if site is DSACopySite.DRAFT_SLOT_MAPPING_FP8]
+        scale_a = [s for site, s in snaps_a if site is DSACopySite.DRAFT_SLOT_MAPPING_SCALE]
+        scale_b = [s for site, s in snaps_b if site is DSACopySite.DRAFT_SLOT_MAPPING_SCALE]
+        assert len(fp8_a) == 2 and len(fp8_b) == 2
+        assert fp8_a[1].tolist() == [1000, 1001]
+        assert fp8_b[1].tolist() == [2000, 2001]
+        assert scale_a[1].tolist() == [100, 101]
+        assert scale_b[1].tolist() == [200, 201]
+        assert meta.draft_slot_mapping_fp8[18:20].tolist() == [2000, 2001]
+        assert meta.draft_slot_mapping_scale[18:20].tolist() == [200, 201]
+
+    @pytest.mark.parametrize(
+        ("enable_cached_ctx_mla", "enable_flash_mla"),
+        [(False, False), (True, False), (False, True)],
+    )
+    def test_draft_replay_failure_rolls_back_all_swaps(
+        self, enable_cached_ctx_mla: bool, enable_flash_mla: bool
+    ):
+        """A staging failure inside prepare_for_draft_forward must restore the caller's
+        draft-manager swaps and all DSA bindings, invalidate FlashMLA metadata when
+        enabled, and leave the metadata reusable."""
+        from tensorrt_llm._torch.pyexecutor import device_copy
+
+        meta, draft_mgr, blocks_a, blocks_b = self._make_draft_replay_fixture("cpu")
+        meta.enable_context_mla_with_cached_kv = enable_cached_ctx_mla
+        meta.enable_flash_mla = enable_flash_mla
+        if enable_cached_ctx_mla:
+            meta.slot_mapping_fp8_fullkv = torch.zeros((4,), dtype=torch.int64)
+            meta.slot_mapping_scale_fullkv = torch.zeros((4,), dtype=torch.int64)
+        else:
+            meta.slot_mapping_fp8_fullkv = meta.slot_mapping_fp8
+            meta.slot_mapping_scale_fullkv = meta.slot_mapping_scale
+
+        ref_names = [
+            "kv_cache_manager",
+            "kv_cache_block_offsets",
+            "host_kv_cache_block_offsets",
+            "host_indexer_k_cache_block_offsets",
+            "indexer_k_cache_block_offsets",
+            "host_slot_mapping_fp8",
+            "slot_mapping_fp8",
+            "host_slot_mapping_scale",
+            "slot_mapping_scale",
+            "block_table",
+            "block_table_expanded",
+            "host_block_table_expanded",
+            "slot_mapping_fp8_fullkv",
+            "slot_mapping_scale_fullkv",
+        ]
+        if enable_flash_mla:
+            meta.block_ids_per_seq = torch.full((4, 8), 11, dtype=torch.int32)
+            meta.kv_block_ids_per_seq = torch.full((4, 8), 12, dtype=torch.int32)
+            meta.draft_block_ids_per_seq = torch.full((4, 8), 21, dtype=torch.int32)
+            meta.draft_kv_block_ids_per_seq = torch.full((4, 8), 22, dtype=torch.int32)
+            meta._flash_mla_metadata_valid = True
+            # Stub prepare_flash_mla so the fixture avoids CUDA copies and enters
+            # prepare_for_draft_forward with _flash_mla_metadata_valid still True.
+            meta.prepare_flash_mla = lambda: None
+            ref_names.extend(("block_ids_per_seq", "kv_block_ids_per_seq"))
+
+        target_manager = meta.kv_cache_manager
+        target_refs = {name: getattr(meta, name) for name in ref_names}
+        meta._pool_cache_valid = True
+        orig_snapshot = device_copy.snapshot_host
+        call_count = [0]
+
+        def fail_on_second_snapshot(src):
+            call_count[0] += 1
+            if call_count[0] == 2:
+                raise RuntimeError("injected pinned staging failure")
+            return orig_snapshot(src)
+
+        with (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.torch.cuda.is_current_stream_capturing",
+                return_value=False,
+            ),
+            patch(
+                "tensorrt_llm._torch.pyexecutor.device_copy.snapshot_host",
+                side_effect=fail_on_second_snapshot,
+            ),
+        ):
+            draft_mgr.current_pool_indices = blocks_a
+            with pytest.raises(RuntimeError, match="injected pinned staging failure"):
+                prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+
+        assert meta.draft_replay_swapped_attrs == {}
+        assert meta._pool_cache_valid is False
+        if enable_flash_mla:
+            assert meta._flash_mla_metadata_valid is False
+        assert getattr(meta, "_snapshot_draft_host_copies", False) is False
+        assert meta.kv_cache_manager is target_manager
+        for name, expected in target_refs.items():
+            assert getattr(meta, name) is expected, f"{name} was not restored on failure"
+
+        # A second draft batch must prepare and restore cleanly on the same metadata.
+        with patch(
+            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.torch.cuda.is_current_stream_capturing",
+            return_value=False,
+        ):
+            draft_mgr.current_pool_indices = blocks_b
+            saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            assert meta.kv_cache_manager is draft_mgr
+            restore_attn_metadata_after_draft_replay(meta, saved_b)
+
+        assert meta.draft_replay_swapped_attrs == {}
+        assert meta.kv_cache_manager is target_manager
+
+
+def test_production_draft_host_workspaces_are_pageable():
+    """Production create_buffers_for_indexer/create_expanded_buffers allocate the three
+    persistent host_draft_* workspaces as pageable CPU tensors and omit the retired
+    host_draft_block_table_expanded buffer."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAMetadataParams
+    from tensorrt_llm._utils import prefer_pinned
+
+    if not prefer_pinned():
+        pytest.skip("prefer_pinned() is False on this host")
+
+    meta = object.__new__(DSAtrtllmAttentionMetadata)
+    meta.sparse_metadata_params = DSAMetadataParams(
+        indexer_max_chunk_size=64,
+        max_sparse_topk=4,
+        index_head_dim=128,
+        enable_indexer_skip=False,
+        enable_heuristic_topk=False,
+        use_cute_dsl_topk=False,
+        use_cute_dsl_paged_mqa_logits=False,
+        q_split_threshold=1,
+    )
+    meta.max_num_sequences = 2
+    meta.max_num_tokens = 8
+    meta.num_sparse_topk = 4
+    meta.max_draft_tokens = 3
+    meta._draft_alloc_cap = 3
+    meta._radix_rows_per_sequence = 1
+    meta.num_sms = 1
+    meta.cuda_graph_buffers = None
+    meta.kv_cache_manager = SimpleNamespace(max_blocks_per_seq=4)
+    draft_mgr = SimpleNamespace(max_blocks_per_seq=4)
+    meta.draft_kv_cache_manager = draft_mgr
+    meta.enable_context_mla_with_cached_kv = False
+    meta.use_fp8_ds_mla = False
+    meta.enable_indexer_skip = False
+    meta.needs_gvr_prior = False
+    meta.enable_ragged_verification = False
+    meta.get_empty = Mock(
+        side_effect=lambda _, shape, **kwargs: torch.empty(tuple(shape), dtype=kwargs["dtype"])
+    )
+
+    with patch(
+        "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.is_dsa_cache_manager",
+        side_effect=lambda mgr: mgr is draft_mgr,
+    ):
+        meta.create_buffers_for_indexer(capture_graph=False)
+
+    assert not hasattr(meta, "host_draft_block_table_expanded")
+    draft_host_bufs = (
+        meta.host_draft_indexer_k_cache_block_offsets,
+        meta.host_draft_slot_mapping_fp8,
+        meta.host_draft_slot_mapping_scale,
+    )
+    for buf in draft_host_bufs:
+        assert not buf.is_pinned()
+
+    # Positive control: on pinning hosts, the target host buffers are pinned
+    # while persistent draft workspaces stay pageable.
+    for buf in (
+        meta.host_indexer_k_cache_block_offsets,
+        meta.host_slot_mapping_fp8,
+        meta.host_slot_mapping_scale,
+        meta.host_block_table_expanded,
+    ):
+        assert buf.is_pinned()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(
+    bool(int(os.environ.get("CUDA_LAUNCH_BLOCKING", 0))),
+    reason="CUDA_LAUNCH_BLOCKING=1 serializes Step A and defeats the overlap gate",
+)
+def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
+    """Regression for #24548: async H2D copies from Step A draft replay must not be
+    corrupted when Step B overwrites persistent host_draft_* buffers while Step A is pending."""
+    meta, draft_mgr, blocks_a, blocks_b = (
+        TestPrepareRestoreAttnMetadataForDraftReplay._make_draft_replay_fixture("cuda")
+    )
+    expected_a = TestPrepareRestoreAttnMetadataForDraftReplay._expected_draft_replay_buffers(
+        blocks_a, meta.kv_cache_params.num_cached_tokens_per_seq, 4, device="cuda"
+    )
+    expected_b = TestPrepareRestoreAttnMetadataForDraftReplay._expected_draft_replay_buffers(
+        blocks_b, meta.kv_cache_params.num_cached_tokens_per_seq, 4, device="cuda"
+    )
+    for buf_idx, (exp_a, exp_b) in enumerate(zip(expected_a, expected_b)):
+        assert not torch.equal(exp_a, exp_b), f"buffer {buf_idx} must differ between Step A and B"
+
+    # Warm PyTorch's CachingHostAllocator once so cold cudaHostAlloc does not
+    # implicitly drain the stream gate, then zero draft device buffers so an
+    # omitted upload cannot pass by reading leftover warmup data.
+    for warm_blocks in (blocks_a, blocks_b):
+        draft_mgr.current_pool_indices = warm_blocks
+        warm_saved = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+        restore_attn_metadata_after_draft_replay(meta, warm_saved)
+    torch.cuda.synchronize()
+    for dst_buf in (
+        meta.draft_indexer_k_cache_block_offsets,
+        meta.draft_block_table_expanded,
+        meta.draft_slot_mapping_fp8,
+        meta.draft_slot_mapping_scale,
+    ):
+        dst_buf.zero_()
+    torch.cuda.synchronize()
+
+    prepare_inputs_event = torch.cuda.Event()
+    gate_done = torch.cuda.Event()
+    step_a_h2d_done = torch.cuda.Event()
+    sleep_ctl = DeviceSleepCtl()
+    saved_a = None
+    saved_b = None
+    try:
+        # Mirror runner.py recording _prepare_inputs_event BEFORE draft replay.
+        prepare_inputs_event.record()
+        device_sleep(10.0, ctl=sleep_ctl, spin_s=0.01)
+        gate_done.record()
+
+        draft_mgr.current_pool_indices = blocks_a
+        saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+        step_a_h2d_done.record()
+        snap_a = (
+            meta.draft_indexer_k_cache_block_offsets[:4, :8].clone(),
+            meta.draft_block_table_expanded[:16, :8].clone(),
+            meta.draft_slot_mapping_fp8[:16].clone(),
+            meta.draft_slot_mapping_scale[:16].clone(),
+        )
+        restore_attn_metadata_after_draft_replay(meta, saved_a)
+        saved_a = None
+
+        # Mirror _wait_for_model_engine_input_copy() waiting only on the early event.
+        prepare_inputs_event.synchronize()
+
+        draft_mgr.current_pool_indices = blocks_b
+        saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+        # Prove the gate and Step A's queued H2D copies were still pending when Step B ran.
+        assert not gate_done.query(), "stream gate finished before Step B prepared metadata"
+        assert not step_a_h2d_done.query(), "Step A H2D completed before Step B prepared metadata"
+        snap_b = (
+            meta.draft_indexer_k_cache_block_offsets[:4, :8].clone(),
+            meta.draft_block_table_expanded[:16, :8].clone(),
+            meta.draft_slot_mapping_fp8[:16].clone(),
+            meta.draft_slot_mapping_scale[:16].clone(),
+        )
+        restore_attn_metadata_after_draft_replay(meta, saved_b)
+        saved_b = None
+    finally:
+        sleep_ctl.cancel()
+        if saved_b is not None:
+            restore_attn_metadata_after_draft_replay(meta, saved_b)
+        if saved_a is not None:
+            restore_attn_metadata_after_draft_replay(meta, saved_a)
+        torch.cuda.synchronize()
+
+    for buf_idx, (got_a, exp_a, got_b, exp_b) in enumerate(
+        zip(snap_a, expected_a, snap_b, expected_b)
+    ):
+        assert torch.equal(got_a, exp_a), (
+            f"buffer {buf_idx} corrupted: got {got_a.tolist()} != {exp_a.tolist()}"
+        )
+        assert torch.equal(got_b, exp_b), (
+            f"buffer {buf_idx} Step B mismatch: got {got_b.tolist()} != {exp_b.tolist()}"
+        )
 
 
 @pytest.mark.skipif(not has_deep_gemm(), reason="DeepGEMM not available")
@@ -5820,3 +6922,50 @@ def test_mtp_shared_rows_are_the_inline_statements(
 
     assert torch.equal(seam_buffer, buffer)
     assert torch.equal(got.shared_topk_indices, expected.shared_topk_indices)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "pool_error,fail_default,retry",
+    [
+        (torch.OutOfMemoryError("allocation failed"), False, True),
+        (RuntimeError("CUDA driver error: out of memory"), False, True),
+        (RuntimeError("CUDA out of memory. Tried to allocate 1 GiB"), False, True),
+        (RuntimeError("CUDA driver error: invalid argument"), False, False),
+        (None, False, False),
+        (torch.OutOfMemoryError("allocation failed"), True, True),
+        (None, True, False),
+    ],
+)
+def test_compressed_prefill_retries_pool_oom_on_default_allocator(
+    monkeypatch, pool_error, fail_default, retry
+):
+    pool, scope = Mock(), MagicMock()
+    pools = {0: pool}
+    device = torch.device("cuda:0")
+    capturing = pool_error is None
+    use_pool = Mock(return_value=scope)
+    logits = torch.ones((1, 8))
+    default_error = torch.OutOfMemoryError("default allocator failed") if fail_default else None
+
+    def run():
+        if scope.__enter__.called and not scope.__exit__.called:
+            raise pool_error
+        if default_error is not None:
+            raise default_error
+        return logits
+
+    monkeypatch.setattr(dsa_indexer, "_MQA_LOGITS_POOLS", pools)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", use_pool)
+    compute = Mock(side_effect=run)
+    expected_error = pool_error if not retry and not capturing else default_error
+    if expected_error is None:
+        assert dsa_indexer._run_mqa_logits(device, 8, compute) is logits
+    else:
+        with pytest.raises(type(expected_error)) as raised:
+            dsa_indexer._run_mqa_logits(device, 8, compute)
+        assert raised.value is expected_error
+    assert compute.call_count == 1 + retry
+    assert pools == ({} if retry else {0: pool})
+    assert use_pool.call_args_list == ([] if capturing else [call(pool, device=device)])

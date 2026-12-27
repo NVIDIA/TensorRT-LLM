@@ -24,7 +24,7 @@ def test_fp8_mla_scales_remain_tensors() -> None:
 
     actual_bmm1_scale, actual_bmm2_scale = CuteDslMlaFmha._get_fp8_scales(
         q,
-        SimpleNamespace(mla_bmm1_scale=bmm1_scale, mla_bmm2_scale=bmm2_scale),
+        AttentionForwardArgs(bmm1_scale=bmm1_scale, bmm2_scale=bmm2_scale),
     )
 
     assert actual_bmm1_scale is bmm1_scale
@@ -34,7 +34,7 @@ def test_fp8_mla_scales_remain_tensors() -> None:
 @pytest.mark.parametrize(
     "bmm1_scale, bmm2_scale, match",
     [
-        (None, torch.tensor([1.0]), "requires mla_bmm1_scale and mla_bmm2_scale"),
+        (None, torch.tensor([1.0]), "requires bmm1_scale and bmm2_scale"),
         (torch.tensor([1.0], dtype=torch.float16), torch.tensor([1.0]), "float32"),
         (torch.tensor([1.0]), torch.empty(0), "float32"),
     ],
@@ -43,7 +43,7 @@ def test_fp8_mla_scales_are_validated(bmm1_scale, bmm2_scale, match) -> None:
     with pytest.raises(RuntimeError, match=match):
         CuteDslMlaFmha._get_fp8_scales(
             torch.empty(1),
-            SimpleNamespace(mla_bmm1_scale=bmm1_scale, mla_bmm2_scale=bmm2_scale),
+            AttentionForwardArgs(bmm1_scale=bmm1_scale, bmm2_scale=bmm2_scale),
         )
 
 
@@ -394,8 +394,8 @@ def test_mla_generation_mixed_page_table_offset(monkeypatch, seq_len_q) -> None:
         workspace=torch.empty(0, dtype=torch.int8),
         fwd=SimpleNamespace(
             quant_q_buffer=None,
-            mla_bmm1_scale=torch.ones(2, dtype=torch.float32),
-            mla_bmm2_scale=torch.ones(1, dtype=torch.float32),
+            bmm1_scale=torch.ones(2, dtype=torch.float32),
+            bmm2_scale=torch.ones(1, dtype=torch.float32),
             softmax_stats_tensor=torch.empty((num_tokens, heads, 2), dtype=torch.float32),
         ),
     )
@@ -556,9 +556,9 @@ def test_mixed_batch_gate_admits_only_page_sizes_exclusive_to_cute_dsl(
         # FlashInfer TRTLLM-Gen reads the manager's extra page sizes.
         (107, 128, DataType.FP8, (128,), False),
         (100, 128, DataType.NVFP4, (128,), False),
-        # PrimTS reads 128-token pages of FP8 or BF16 managers on SM100/SM103.
-        (100, 128, DataType.FP8, (), False),
-        (103, 128, DataType.BF16, (), False),
+        # Earlier providers cannot supply a fallback after dispatch reaches CuTe DSL.
+        (100, 128, DataType.FP8, (), True),
+        (103, 128, DataType.BF16, (), True),
         (107, 128, DataType.FP8, (), True),
         (107, 128, DataType.BF16, (), True),
         # An NVFP4 manager's FP8 fallback layers on the FP4 MLA pages.

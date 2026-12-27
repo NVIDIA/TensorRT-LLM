@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import faulthandler
 import os
 import pathlib
 import subprocess
@@ -292,6 +293,8 @@ class TestResourceManager(unittest.TestCase):
         """
         Mock model config for testing purposes. Using values defined in peftCacheManagerTest.cpp
         """
+
+        layer_types: list[LayerType]
 
         def __init__(self):
             self.vocab_size = 0
@@ -679,6 +682,40 @@ class TestResourceManager(unittest.TestCase):
             self.assertEqual(entry.layer_id, expected_values[i][5])
             self.assertEqual(entry.adapter_size, expected_values[i][6])
             self.assertEqual(entry.num_slots, expected_values[i][7])
+
+    def test_peft_cache_manager_teardown_without_ensure_batch(self) -> None:
+        """Destroy PeftCacheManager under the GIL with active put workers."""
+        peft_cache_config = self.create_peft_cache_config()
+        weights, config = self.get_lora_data()
+        teardown_cycles = 16
+        watchdog_timeout_s = 120
+
+        # Use a C-thread watchdog because pytest-timeout's thread mode
+        # needs the GIL.
+        faulthandler.dump_traceback_later(watchdog_timeout_s, exit=True)
+        try:
+            for i in range(teardown_cycles):
+                peft_cache_manager = PeftCacheManager(
+                    peft_cache_config=peft_cache_config,
+                    lora_config=LoraConfig(),
+                    model_config=self.model_config,
+                    lora_model_config=_text_lora_model_config(
+                        self.model_config),
+                )
+                lora_request = self._create_request(
+                    request_id=i,
+                    task_id=i + 1,
+                    lora_weights=weights.copy(),
+                    lora_config=config.copy(),
+                )
+                peft_cache_manager.add_request_peft(lora_request)
+                # Drop Python's reference so the queued put task holds the
+                # last handle.
+                del lora_request
+                peft_cache_manager.shutdown()
+                del peft_cache_manager
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
     def test_adjust_window_sizes_for_vswa(self):
         window_size_to_layers = {
@@ -1946,7 +1983,12 @@ def test_scan_kv_buffer_keeps_checking_after_unsupported_check(monkeypatch):
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.resource_manager."
         "_INVALID_VALUE_SCAN_ELEMS", 2 * 16)
-    # isinf is not implemented for float8_e4m3fn, isnan is.
+
+    def unsupported_isinf(buffer):
+        raise NotImplementedError
+
+    # Exercise unsupported checks independently of the installed Torch version.
+    monkeypatch.setattr(torch, "isinf", unsupported_isinf)
     buffer = torch.zeros(9, 16, dtype=torch.float8_e4m3fn, device="cuda")
     assert _scan(buffer) == (False, True)
     buffer[8, 15] = float("nan")

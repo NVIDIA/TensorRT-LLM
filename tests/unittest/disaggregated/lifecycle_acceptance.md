@@ -178,9 +178,11 @@ GPU result completes deployment acceptance.
 
 [test_transfer_lifecycle_gpu.py](test_transfer_lifecycle_gpu.py) exercises the
 bridge with real GPU allocations, the C++ NIXL agent, and separate MPI CTX/GEN
-worlds. Each world has an active attention-DP rank and an idle peer. The tests
-use generic `KVCacheManagerV2` NVFP4/`SELFKONLY` allocations with explicit key and
-block-scale coverage and real KV/AUX transfers, without loading a model or
+worlds. The generation-first profile has an active attention-DP rank and an idle
+peer in each world; the context-first BF16 profile has two active TP ranks per
+world. The generation-first tests use generic `KVCacheManagerV2`
+NVFP4/`SELFKONLY` allocations with explicit key and block-scale coverage
+and real KV/AUX transfers, without loading a model or
 introducing production fault-injection hooks. This deliberately excludes the
 dense FP4 MLA manager's high-precision tail, local-only V-scale/packed-V roles,
 and replicated-role mapping, which are not qualified here under the bridge;
@@ -195,8 +197,27 @@ Before publication, a real native filler cache pins the allocator's measured
 spare slots; the nominal token quota is not assumed to equal physical capacity.
 The protected slot must stay unavailable until retirement and then be reused
 with unchanged sentinels after duplicate reports. Readiness gates establish
-native DONE and allocation pressure before cancellation or timeout; the real
-120-second request/grace clocks are never reset by the fixture.
+native DONE and allocation pressure before cancellation or timeout. Cases that
+exercise request timeout or fatal grace expiry use real 60-second clocks;
+baseline and cancellation cases use 120-second clocks. In fatal cases the
+target uses 60 seconds and the independent peer uses 360 seconds. The
+supervisor stops the peer after observing the target's exit; it does not wait
+for the peer's clock to expire. The fixture never resets these clocks.
+The supervisor requires more than half the case clock to remain after
+preparation. For late AUX after timeout it also checks the window between
+the last request deadline and the earliest grace expiry. These margins are
+separate from the observation limits: ordinary phase waits are 30 seconds,
+and waits spanning expiry are 150–180 seconds, based on the 120-second
+observation budget. The shared startup deadline is 600 seconds and the
+outer pytest timeout is 1080 seconds.
+
+For clock calibration, run the full module explicitly on four B200s. The
+supervisor logs `prep_slack_s` (seconds until the earliest request deadline)
+and `reserve_s` at the transition. For late AUX after timeout it also logs
+`settlement_window_s` (time from the last request deadline to the earliest
+grace expiry) and `gate_slack_s` (time still left before that expiry when
+the supervisor releases completion evidence). A passing case alone does not
+tell how close it came to its deadline.
 
 The fault control masks completion evidence **after the real backend reports
 DONE**. This deterministically tests the software's behavior while completion is
@@ -207,26 +228,44 @@ abort/release semantics. A fatal test must establish its fault preconditions and
 retention assertions before process death; an arbitrary MPI failure is not a pass.
 The fatal-world exit check observes both recorded PID/create-time identities
 before cleanup, with a bounded wait and state diagnostics. Absent, exited/zombie,
-or reused identities mean the original process no longer executes; a live or
-unobservable rank fails. This process observation is not GPU/RDMA fencing proof.
+or reused identities mean the original target process no longer executes;
+a live or unobservable target rank fails. The independent peer job must still
+be running after that observation completes and before test cleanup.
+This process observation is not GPU/RDMA fencing proof.
 The [exit-observer tests](test_transfer_lifecycle_process_exit.py) exercise all
 nine scenarios on each rank. The [startup tests](test_transfer_lifecycle_startup.py)
-check that both workers and the supervisor share one 600-second startup deadline,
-reject readiness observed at or after expiry, and leave relative transfer waits
-unchanged; startup failures print bounded worker logs and missing readiness
-markers before cleanup.
+check case-specific clocks, strict transition margins, phase and startup limits,
+outer pytest timeouts, and peer survival through target-exit observation. Both workers and the
+supervisor share one 600-second startup deadline and reject readiness observed
+at or after expiry; startup failures print bounded
+worker logs and missing readiness markers before cleanup.
 
-The seven cases cover normal delivery, cancellation before publication,
-cancellation with KV or AUX completing late, timeout with AUX completing late,
-and fatal expiry on the source or destination. Fatal cases deliberately give the
+The eight generation-first cases cover normal delivery, cancellation before publication,
+cancellation with KV or AUX completing late, peer-first cancellation, timeout with AUX
+completing late, and fatal expiry on the source or destination. Five context-first BF16
+cases cover normal delivery, cancellation with KV completing late, peer-first
+cancellation, and source/destination fatal expiry. Fatal cases deliberately give the
 other endpoint a longer timeout to observe the affected endpoint's containment
 without simultaneously losing its peer. This is fault isolation, not a claim to
-qualify arbitrary mixed configurations. The suite is included in the four-GPU
-B200 pre-merge list, [l0_dgx_b200.yml](../../integration/test_lists/test-db/l0_dgx_b200.yml).
+qualify arbitrary mixed configurations.
+
+[B200 pre-merge CI](../../integration/test_lists/test-db/l0_dgx_b200.yml)
+selects each of the 13 scenarios once. Both `cancel_late_kv` profiles
+(generation-first FP4 and context-first BF16) run on [two GPUs](test_transfer_lifecycle_tp1_gpu.py):
+CTX and GEN each launch a single-rank MPI job on a separate B200. These cases
+check late completion, retention and reuse, but do not exercise an idle sibling
+or TP2 consensus. The other 11 scenarios, including both `cancel_peer_first`
+profiles and all fatal cases, stay on four B200s.
+
+For targeted multi-rank verification, run just the two four-GPU variants:
 
 ```bash
-python -m pytest tests/unittest/disaggregated/test_transfer_lifecycle_gpu.py -q
+python -m pytest -q tests/unittest/disaggregated/test_transfer_lifecycle_gpu.py -k '[cancel_late_kv]'
 ```
+
+For cost comparisons, pair each two-GPU case with its four-GPU counterpart.
+Report GPU count × case duration separately from the full allocation, which
+can include setup and unrelated tests.
 
 Record results at three distinct levels:
 

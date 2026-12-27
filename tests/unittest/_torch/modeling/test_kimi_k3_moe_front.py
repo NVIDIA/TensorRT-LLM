@@ -20,6 +20,7 @@ The modules are stand-ins (elementwise ops on the GPU), so the test checks the p
 issue order and streams, the token-count bound, the result, and CUDA graph capture.
 """
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -164,3 +165,53 @@ def test_router_first_graph_capture():
             torch.cuda.synchronize()
             torch.testing.assert_close(routed, static * 3.0 + (static + 1.0), rtol=0, atol=0)
             torch.testing.assert_close(shared, static * 2.0, rtol=0, atol=0)
+
+
+def test_dynamic_eplb_route_overlaps_latent_down_and_shared():
+    """Under per-layer dynamic EPLB the route runs latent_down and the shared expert in its
+    overlap; the routed experts read the latent only after it."""
+    log = []
+    runtime, main = _runtime(log)
+    main["stream"] = torch.cuda.current_stream()
+
+    class _PlannedRoutedExperts(_RoutedExperts):
+        @contextlib.contextmanager
+        def load_balancer_overlap(self, overlap_fn):
+            self.overlap_fn = overlap_fn
+            yield
+
+        def __call__(self, value, router_logits, all_rank_num_tokens=None):
+            # The route: the planner is submitted, then the overlap runs, then the input is read.
+            log.append(("route", None))
+            self.overlap_fn()
+            return value * 3.0 + router_logits
+
+    class _LoggedSharedExperts(_SharedExperts):
+        def forward(self, x, final_all_reduce_params=None):
+            log.append(("shared", None))
+            return super().forward(x, final_all_reduce_params)
+
+    runtime.routed_experts = _PlannedRoutedExperts()
+    runtime.shared_experts = _LoggedSharedExperts()
+    runtime.latent_down_stream = None
+    runtime.moe_hidden_size = HIDDEN
+    runtime._per_layer_dynamic_eplb = True
+
+    def latent_down_into(value, latent):
+        log.append(("latent_down", None))
+        latent.copy_(value)
+
+    runtime._latent_down_into = latent_down_into
+    hidden = torch.randn(64, HIDDEN, device="cuda")
+    with torch.inference_mode():
+        routed, shared = runtime(hidden, return_parts=True)
+    torch.cuda.synchronize()
+
+    assert [name for name, _ in log if name != "latent_up"] == [
+        "router",
+        "route",
+        "latent_down",
+        "shared",
+    ]
+    torch.testing.assert_close(routed, hidden * 3.0 + (hidden + 1.0), rtol=0, atol=0)
+    torch.testing.assert_close(shared, hidden * 2.0, rtol=0, atol=0)

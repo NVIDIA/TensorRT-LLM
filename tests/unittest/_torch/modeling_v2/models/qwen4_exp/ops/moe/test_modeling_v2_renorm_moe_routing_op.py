@@ -13,11 +13,13 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (  # noqa: E501
     renorm_moe_routing_op as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "renorm_moe_routing_op requires a CUDA device"
@@ -69,30 +71,103 @@ def _check(logits, topk, output_dtype=None):
     return ids, weights
 
 
-# ── the certified cells ───────────────────────────────────────────────────
+def _capture(logits, topk, output_dtype):
+    """Capture one call over a private copy of the step's logits after a side-stream warmup:
+    `(graph, static logits, static outputs)`."""
+    static = logits.clone()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        op(static, topk, output_dtype)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op(static, topk, output_dtype)
+    return graph, static, out
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
-def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
-    certifying(op)
-    s = cell.spec
-    logits = _logits(
-        s["tokens"],
-        s["num_experts"],
-        s["logits_dtype"],
-        s["dist"],
-        s.get("magnitude", 1.0),
-        seed=zlib.crc32(cell.why.encode()),
+def _same(a, b) -> bool:
+    """Ids and weights bitwise equal."""
+    return torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+
+
+def _cell_logits(s, seed):
+    return _logits(
+        s["tokens"], s["num_experts"], s["logits_dtype"], s["dist"], s.get("magnitude", 1.0), seed
     )
-    ids, weights = _check(logits, s["topk"], s["output_dtype"])
+
+
+def _check_sums(weights, s) -> None:
+    """Renormalized: every row sums to 1."""
     assert weights.dtype == s["output_dtype"]
-    # renormalized: every row sums to 1
     torch.testing.assert_close(
         weights.float().sum(-1),
         torch.ones(s["tokens"], device=DEV),
         rtol=8e-3 if s["output_dtype"] is torch.bfloat16 else 1e-6,
         atol=0.0,
     )
+
+
+# ── the certified cells ───────────────────────────────────────────────────
+
+#: The Qwen4 ModelCores' router, 256 experts and top 8 over bf16 logits, bf16 weights out: the
+#: full row on every rank at every layout.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {where}, {rows} rows: 256 experts, top 8, bf16 weights",
+        spec=dict(
+            tokens=rows,
+            num_experts=256,
+            topk=8,
+            logits_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            dist="randn",
+            capture=False,
+        ),
+    )
+    for rows, where in (
+        (1, "tp1/tp2/tp4 decode"),
+        (8192, "tp1/tp4/dep2/dep4 prefill step"),
+        (16384, "tp1 prefill step, the largest"),
+    )
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
+def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
+    certifying(op)
+    s = cell.spec
+    seed = zlib.crc32(cell.why.encode())
+    logits = _cell_logits(s, seed)
+    ids, weights = _check(logits, s["topk"], s["output_dtype"])
+    _check_sums(weights, s)
+    if not s.get("capture"):
+        return
+
+    # The replay is bitwise the eager call; a second step's logits replay bitwise their own.
+    graph, static, replayed = _capture(logits, s["topk"], s["output_dtype"])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _same(replayed, (ids, weights)), "the replay differs from the eager call it captured"
+    second = _cell_logits(s, seed + 1)
+    static.copy_(second)
+    graph.replay()
+    torch.cuda.synchronize()
+    step2 = (replayed[0].clone(), replayed[1].clone())
+    assert not torch.equal(step2[0], ids), "the second step reroutes"
+    assert _same(step2, op(second, s["topk"], s["output_dtype"])), (
+        "the second replay differs from its eager call"
+    )
+    _compare(step2, op.reference(second, s["topk"], s["output_dtype"]))
+    _check_sums(step2[1], s)
 
 
 # ── what a cell cannot carry ──────────────────────────────────────────────

@@ -7,10 +7,35 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cutlass_dsl import Boolean, Int32, Int64, extract_mlir_values, new_from_mlir_values
 
-from ...helpers.ptx_helpers import mbarrier_arrive_expect_tx_on_peer, nanosleep, store_i32_to_peer_cluster_smem_async
+from ...helpers.cluster_pipeline import (
+    consumer_release_cluster,
+    consumer_wait_cluster,
+    producer_acquire_cluster,
+)
+from ...helpers.ptx_helpers import (
+    mbarrier_arrive_expect_tx_on_peer,
+    nanosleep,
+    store_i32_to_peer_cluster_smem_async,
+)
+
+# Sentinel work ID broadcast when an atomic work-ID counter is exhausted
+WorkIdExhaustedSentinel = 0x3FFFFFFF
+
+
+@cute.jit
+def early_exit_max_work_id(cluster_idx: Int32, early_exit_cluster_start: int, early_exit_work_id_limit: int) -> Int32:
+    """Atomic-counter claim cutoff of one cluster under scheduler early exit.
+
+    Clusters from ``early_exit_cluster_start`` on stop claiming at
+    ``early_exit_work_id_limit``; the others get the exhausted sentinel, which
+    ``_claim_atomic_counter_work_id`` treats as no cutoff.
+    """
+    max_work_id = Int32(WorkIdExhaustedSentinel)
+    if cluster_idx >= Int32(early_exit_cluster_start):
+        max_work_id = Int32(early_exit_work_id_limit)
+    return max_work_id
 
 
 class GridStrideWorkIdState:
@@ -53,6 +78,7 @@ class AtomicCounterWorkIdState:
         producer_state,
         consumer_state,
         cluster_size: int | Int32,
+        max_work_id: Int32 | None = None,
     ) -> None:
         if isinstance(counter_count, bool) or not isinstance(counter_count, int) or counter_count <= 0:
             raise ValueError("counter_count must be a positive Python int.")
@@ -64,6 +90,7 @@ class AtomicCounterWorkIdState:
         self.producer_state = producer_state
         self.consumer_state = consumer_state
         self.cluster_size = cluster_size
+        self.max_work_id = max_work_id
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values: List[ir.Value] = []
@@ -77,6 +104,8 @@ class AtomicCounterWorkIdState:
             values.extend(extract_mlir_values(field))
         if isinstance(self.cluster_size, Int32):
             values.extend(extract_mlir_values(self.cluster_size))
+        if self.max_work_id is not None:
+            values.extend(extract_mlir_values(self.max_work_id))
         return values
 
     def __new_from_mlir_values__(self, values: List[ir.Value]) -> "AtomicCounterWorkIdState":
@@ -98,6 +127,7 @@ class AtomicCounterWorkIdState:
             producer_state=rebuild(self.producer_state),
             consumer_state=rebuild(self.consumer_state),
             cluster_size=rebuild(self.cluster_size) if isinstance(self.cluster_size, Int32) else self.cluster_size,
+            max_work_id=rebuild(self.max_work_id) if self.max_work_id is not None else None,
         )
         if value_index != len(values):
             raise ValueError(
@@ -133,8 +163,9 @@ class FixedGroupMixedCgaAtomicCounterWorkIdState:
             raise ValueError("fallback_cluster_count must be a positive Python int.")
         if fallback_cluster_count % split_factor != 0:
             raise ValueError("fallback_cluster_count must be divisible by split_factor.")
-        if atomic_counter_state.counter_count > 2:
-            raise ValueError("Fixed fallback groups support at most two work-ID streams.")
+        if atomic_counter_state.counter_count > 4:
+            # The group token carries the claimed stream in the top two bits of its 32-bit payload.
+            raise ValueError("Fixed fallback groups support at most four work-ID streams.")
         self.atomic_counter_state = atomic_counter_state
         self.registration_counter_pointer = registration_counter_pointer
         self.group_token_pointer = group_token_pointer
@@ -403,13 +434,25 @@ def _claim_atomic_counter_work_id(
     selected_counter_pointer = work_id_state.counter_pointer + Int32(atomic_counter_index)
 
     if work_id_state.is_leader_cta:
-        cluster_pipeline.producer_acquire(work_id_state.producer_state)
+        producer_acquire_cluster(cluster_pipeline, work_id_state.producer_state, work_id_state.cluster_size)
         full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(work_id_state.producer_state.index)
         thread_idx, _, _ = cute.arch.thread_idx()
         lane_idx = thread_idx % Int32(32)
         atomic_work_id = Int32(0)
         if lane_idx == Int32(0):
-            atomic_work_id = cute.arch.atomic_add(selected_counter_pointer, Int32(1))
+            if cutlass.const_expr(work_id_state.max_work_id is not None):
+                # Soft cutoff: a claim racing past the peek may land a few ids beyond
+                # max_work_id, which is still valid work for this cluster. Clusters with
+                # no cutoff (the sentinel) skip the peek.
+                atomic_work_id = Int32(WorkIdExhaustedSentinel)
+                if work_id_state.max_work_id < Int32(WorkIdExhaustedSentinel):
+                    peeked = cute.arch.load(selected_counter_pointer, Int32, sem="relaxed", scope="gpu")
+                    if peeked < work_id_state.max_work_id:
+                        atomic_work_id = cute.arch.atomic_add(selected_counter_pointer, Int32(1))
+                else:
+                    atomic_work_id = cute.arch.atomic_add(selected_counter_pointer, Int32(1))
+            else:
+                atomic_work_id = cute.arch.atomic_add(selected_counter_pointer, Int32(1))
         atomic_work_id = cute.arch.shuffle_sync(atomic_work_id, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31)
         if lane_idx < Int32(work_id_state.cluster_size):
             store_i32_to_peer_cluster_smem_async(
@@ -418,10 +461,12 @@ def _claim_atomic_counter_work_id(
             mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
+    # Both halves of the slot handoff cross CTAs: acquire the slot at cluster scope
+    # before reading it, and release it at cluster scope afterwards.
+    consumer_wait_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     linear_work_id = broadcast_tensor[0]
     cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(work_id_state.consumer_state.index, Int32(0))
+    consumer_release_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     work_id_state.consumer_state.advance()
     return linear_work_id, work_id_state
 
@@ -450,7 +495,7 @@ def broadcast_atomic_counter_ready(
     cluster_pipeline = work_id_state.cluster_pipeline
 
     if work_id_state.is_leader_cta:
-        cluster_pipeline.producer_acquire(work_id_state.producer_state)
+        producer_acquire_cluster(cluster_pipeline, work_id_state.producer_state, work_id_state.cluster_size)
         full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(
             work_id_state.producer_state.index
         )
@@ -482,12 +527,12 @@ def broadcast_atomic_counter_ready(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
+    # Both halves of the slot handoff cross CTAs: acquire the slot at cluster scope
+    # before reading it, and release it at cluster scope afterwards.
+    consumer_wait_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     ready_payload = broadcast_tensor[0]
     cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    consumer_release_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     work_id_state.consumer_state.advance()
     return ready_payload != Int32(0), work_id_state
 
@@ -533,7 +578,7 @@ def broadcast_atomic_counter_ready_or_claim(
     )
 
     if work_id_state.is_leader_cta:
-        cluster_pipeline.producer_acquire(work_id_state.producer_state)
+        producer_acquire_cluster(cluster_pipeline, work_id_state.producer_state, work_id_state.cluster_size)
         full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(
             work_id_state.producer_state.index
         )
@@ -575,12 +620,12 @@ def broadcast_atomic_counter_ready_or_claim(
             )
     work_id_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(work_id_state.consumer_state)
+    # Both halves of the slot handoff cross CTAs: acquire the slot at cluster scope
+    # before reading it, and release it at cluster scope afterwards.
+    consumer_wait_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     payload = broadcast_tensor[0]
     cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(
-        work_id_state.consumer_state.index, Int32(0)
-    )
+    consumer_release_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
     work_id_state.consumer_state.advance()
     return payload == Int32(-1), payload, work_id_state
 
@@ -595,7 +640,9 @@ def initialize_fixed_group_mixed_cga_work_id_state(
         broadcast_tensor = cute.make_tensor(atomic_counter_state.broadcast_pointer, cute.make_layout((1,)))
         cluster_pipeline = atomic_counter_state.cluster_pipeline
         if atomic_counter_state.is_leader_cta:
-            cluster_pipeline.producer_acquire(atomic_counter_state.producer_state)
+            producer_acquire_cluster(
+                cluster_pipeline, atomic_counter_state.producer_state, atomic_counter_state.cluster_size
+            )
             full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(
                 atomic_counter_state.producer_state.index
             )
@@ -616,10 +663,14 @@ def initialize_fixed_group_mixed_cga_work_id_state(
                 mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
         atomic_counter_state.producer_state.advance()
 
-        cluster_pipeline.consumer_wait(atomic_counter_state.consumer_state)
+        # Both halves of the slot handoff cross CTAs: acquire the slot at cluster scope
+        # before reading it, and release it at cluster scope afterwards.
+        consumer_wait_cluster(cluster_pipeline, atomic_counter_state.consumer_state, atomic_counter_state.cluster_size)
         fallback_ordinal = broadcast_tensor[0]
         cute.arch.fence_acq_rel_cta()
-        cluster_pipeline.sync_object_empty.arrive(atomic_counter_state.consumer_state.index, Int32(0))
+        consumer_release_cluster(
+            cluster_pipeline, atomic_counter_state.consumer_state, atomic_counter_state.cluster_size
+        )
         atomic_counter_state.consumer_state.advance()
 
         fallback_group_idx = fallback_ordinal // Int32(work_id_state.split_factor)
@@ -648,7 +699,9 @@ def _claim_fixed_group_fallback_work_id(
     selected_counter_pointer = atomic_counter_state.counter_pointer + Int32(atomic_counter_index)
 
     if atomic_counter_state.is_leader_cta:
-        cluster_pipeline.producer_acquire(atomic_counter_state.producer_state)
+        producer_acquire_cluster(
+            cluster_pipeline, atomic_counter_state.producer_state, atomic_counter_state.cluster_size
+        )
         full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(atomic_counter_state.producer_state.index)
         thread_idx, _, _ = cute.arch.thread_idx()
         lane_idx = thread_idx % Int32(32)
@@ -676,7 +729,7 @@ def _claim_fixed_group_fallback_work_id(
             claimed_work_id = Int32(
                 cute.arch.shuffle_sync(claimed_work_id, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31)
             )
-            claimed_payload = claimed_work_id | (Int32(atomic_counter_index) << Int32(31))
+            claimed_payload = claimed_work_id | (Int32(atomic_counter_index) << Int32(30))
             token = (Int64(work_id_state.next_generation) << Int64(32)) | (Int64(claimed_payload) & Int64(0xFFFFFFFF))
             if lane_idx == Int32(0):
                 cute.arch.store(group_token_pointer, token, sem="relaxed", scope="gpu")
@@ -708,14 +761,16 @@ def _claim_fixed_group_fallback_work_id(
             mbarrier_arrive_expect_tx_on_peer(full_barrier_pointer, Int32(4), lane_idx)
     atomic_counter_state.producer_state.advance()
 
-    cluster_pipeline.consumer_wait(atomic_counter_state.consumer_state)
+    # Both halves of the slot handoff cross CTAs: acquire the slot at cluster scope
+    # before reading it, and release it at cluster scope afterwards.
+    consumer_wait_cluster(cluster_pipeline, atomic_counter_state.consumer_state, atomic_counter_state.cluster_size)
     claimed_payload = broadcast_tensor[0]
     cute.arch.fence_acq_rel_cta()
-    cluster_pipeline.sync_object_empty.arrive(atomic_counter_state.consumer_state.index, Int32(0))
+    consumer_release_cluster(cluster_pipeline, atomic_counter_state.consumer_state, atomic_counter_state.cluster_size)
     atomic_counter_state.consumer_state.advance()
     work_id_state.atomic_counter_state = atomic_counter_state
-    work_id_state.claimed_counter_index = (claimed_payload >> Int32(31)) & Int32(1)
-    linear_work_id = claimed_payload & Int32(0x7FFFFFFF)
+    work_id_state.claimed_counter_index = (claimed_payload >> Int32(30)) & Int32(3)
+    linear_work_id = claimed_payload & Int32(0x3FFFFFFF)
     return linear_work_id, work_id_state
 
 
@@ -752,7 +807,7 @@ def _claim_cluster_launch_control_work_id(
     if not use_bootstrap:
         state_before_leader_query = work_id_state
         if work_id_state.is_leader_cta:
-            work_id_state.cluster_pipeline.producer_acquire(work_id_state.producer_state)
+            producer_acquire_cluster(work_id_state.cluster_pipeline, work_id_state.producer_state)
             response_barrier = work_id_state.cluster_pipeline.producer_get_barrier(work_id_state.producer_state)
             with cute.arch.elect_one():
                 cute.arch.issue_clc_query(response_barrier, work_id_state.response_pointer)
@@ -760,12 +815,15 @@ def _claim_cluster_launch_control_work_id(
             work_id_state = state_before_leader_query
         work_id_state.producer_state.advance()
 
+        # The CLC unit writes the response into this CTA's slot through the async proxy and completes this
+        # CTA's own barrier, as a multicast TMA load does; the pipeline's CTA-scope wait is the DSL's own
+        # choice for it (``PipelineClcFetchAsync.consumer_wait``), so it stays.
         work_id_state.cluster_pipeline.consumer_wait(work_id_state.consumer_state)
         (cluster_origin_m, cluster_origin_n, grid_l, response_is_valid) = cute.arch.clc_response(
             work_id_state.response_pointer
         )
         cute.arch.fence_acq_rel_cta()
-        work_id_state.cluster_pipeline.consumer_release(work_id_state.consumer_state)
+        consumer_release_cluster(work_id_state.cluster_pipeline, work_id_state.consumer_state)
         work_id_state.consumer_state.advance()
 
         work_id_state.grid_m = cluster_origin_m + work_id_state.cta_coord_in_cluster[0]
@@ -803,7 +861,7 @@ def _claim_clc_mixed_cga_work_id(
         cluster_pipeline = work_id_state.cluster_pipeline
         state_before_leader_query = work_id_state
         if work_id_state.is_leader_cta:
-            cluster_pipeline.producer_acquire(work_id_state.producer_state)
+            producer_acquire_cluster(cluster_pipeline, work_id_state.producer_state, work_id_state.cluster_size)
             full_barrier_pointer = cluster_pipeline.sync_object_full.get_barrier(work_id_state.producer_state.index)
             thread_idx, _, _ = cute.arch.thread_idx()
             lane_idx = thread_idx % Int32(32)
@@ -816,18 +874,16 @@ def _claim_clc_mixed_cga_work_id(
             work_id_state = state_before_leader_query
         work_id_state.producer_state.advance()
 
+        # The CLC unit writes the response into this CTA's slot through the async proxy and completes this
+        # CTA's own barrier, as a multicast TMA load does; the pipeline's CTA-scope wait is the DSL's own
+        # choice for it (``PipelineClcFetchAsync.consumer_wait``), so it stays.
         cluster_pipeline.consumer_wait(work_id_state.consumer_state)
         (cluster_origin_m, cluster_origin_n, grid_l, response_is_valid) = cute.arch.clc_response(
             work_id_state.response_pointer
         )
         cute.arch.fence_acq_rel_cta()
         cute.arch.fence_proxy("async.shared", space="cta")
-        # Cluster-scoped release orders this CTA's read of the response before the leader's next overwrite.
-        cute.arch.mbarrier_arrive(
-            cluster_pipeline.sync_object_empty.get_barrier(work_id_state.consumer_state.index),
-            Int32(0),
-            scope=_nvvm.MemScopeKind.CLUSTER,
-        )
+        consumer_release_cluster(cluster_pipeline, work_id_state.consumer_state, work_id_state.cluster_size)
         work_id_state.consumer_state.advance()
 
         work_id_state.grid_m = cluster_origin_m + work_id_state.cta_coord_in_cluster[0]
@@ -871,8 +927,10 @@ __all__ = [
     "FixedGroupMixedCgaAtomicCounterWorkIdState",
     "GridStrideWorkIdState",
     "GridWorkId",
+    "WorkIdExhaustedSentinel",
     "broadcast_atomic_counter_ready",
     "broadcast_atomic_counter_ready_or_claim",
     "claim_work_id",
+    "early_exit_max_work_id",
     "initialize_fixed_group_mixed_cga_work_id_state",
 ]

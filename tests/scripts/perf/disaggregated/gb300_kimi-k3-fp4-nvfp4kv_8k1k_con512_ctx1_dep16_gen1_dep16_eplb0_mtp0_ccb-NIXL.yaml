@@ -9,6 +9,12 @@ metadata:
   - GB300
   script_file: disaggr_torch.slurm
   benchmark_type: 8k1k
+  accuracy:
+    datasets:
+    - dataset_name: gsm8k_local
+      expected_value: 93
+      threshold_type: hypothesis_test
+      filter_type: flexible-extract
 slurm:
   script_file: disaggr_torch.slurm
   partition: <partition>

@@ -113,6 +113,7 @@ MODEL_ARCH_TO_MODULE = {
     "Qwen2_5_VLForConditionalGeneration": "modeling_qwen2vl",
     "Qwen3ForCausalLM": "modeling_qwen3",
     "Qwen3ForTextEmbedding": "modeling_qwen3",
+    "Qwen3ForTextReranking": "modeling_qwen3",
     "Qwen3MoeForCausalLM": "modeling_qwen3_moe",
     "Qwen3NextForCausalLM": "modeling_qwen3_next",
     "Qwen3VLForConditionalGeneration": "modeling_qwen3vl",
@@ -240,6 +241,7 @@ MULTIMODAL_MODEL_TYPE_TO_MODULE = {
     "mistral3": "modeling_mistral",
     "mistral_common": "modeling_mistral",
     "mistral_large_3": "modeling_mistral",
+    "mistral_large_4": "modeling_mistral",
     "muse_spark": "modeling_musespark_open_omni",
     "nemotron_h_omni": "modeling_nemotron_h_multimodal",
     "phi4mm": "modeling_phi4mm",
@@ -250,6 +252,7 @@ MULTIMODAL_MODEL_TYPE_TO_MODULE = {
     "qwen3_vl": "modeling_qwen3vl",
     "qwen3_vl_moe": "modeling_qwen3vl_moe",
     "qwen4_exp": "modeling_qwen4_exp",
+    "qwen4_moe": "modeling_qwen4_exp",
     "step3p7": "modeling_step3p7vl",
     "whisper": "modeling_whisper",
 }

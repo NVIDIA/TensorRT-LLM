@@ -13,6 +13,7 @@ over a paged cache (SM100/SM103 only).
 
 import math
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.models.modeling_dflash import (
 from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
 from tensorrt_llm._torch.speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
+    dflash_trtllm_supports_page_size,
     get_dflash_folded_decode_chunk_size,
     validate_dflash_trtllm_gen_runtime,
 )
@@ -245,10 +247,8 @@ def test_decode_layers_are_not_held_to_context_kernel_head_sizes(head_dim: int) 
         dtype=torch.bfloat16, num_heads=16, num_kv_heads=2, head_dim=head_dim, tokens_per_block=32
     )
     with patch("tensorrt_llm._torch.speculative.dflash_attention.get_dflash_trtllm_gen_ops"):
-        validate_dflash_trtllm_gen_runtime(**shape, has_context_attention=False)
-        validate_dflash_trtllm_gen_runtime(**shape, has_context_attention=False)
-        with pytest.raises(RuntimeError, match="head dimension"):
-            validate_dflash_trtllm_gen_runtime(**shape, has_context_attention=True)
+        validate_dflash_trtllm_gen_runtime(**shape)
+        validate_dflash_trtllm_gen_runtime(**shape, folded_block_size=4)
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +398,7 @@ def _ctx_lens_around(window, block_size, page_size):
     )
 
 
-@pytest.mark.parametrize("page_size", [32, 64])
+@pytest.mark.parametrize("page_size", [32, 64, 128, 256])
 @pytest.mark.parametrize("block_size", [1, 2, 4, 7])
 @pytest.mark.parametrize("heads", [(16, 1), (16, 2)])
 @pytest.mark.parametrize("window", [64, 4096])
@@ -437,8 +437,11 @@ def test_trtllm_windowed_non_causal_long_context():
     )
 
 
-def test_trtllm_windowed_non_causal_replays_under_cuda_graph():
-    """Captured once, replayed with new queries, block K/V and lengths."""
+def test_trtllm_windowed_non_causal_replays_under_cuda_graph() -> None:
+    """Replay new queries, block K/V and lengths after a larger eager batch grows the workspace."""
+    from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+
     ops = _trtllm_gen_ops_or_skip()
     torch.manual_seed(11)
     ctx_lens = [100, 4_090, 5_000]
@@ -446,9 +449,26 @@ def test_trtllm_windowed_non_causal_replays_under_cuda_graph():
     case.append_block()
     out = torch.empty(len(ctx_lens) * 7, 16, 128, dtype=torch.bfloat16, device="cuda")
     case.run(False, (4095, 4095), out)  # warm up outside capture
+    old_bytes, old_ptr = case.workspace.nbytes, case.workspace.data_ptr()
+    captured_ptrs: list[int] = []
+    run_generation = TrtllmGenFmha.run_generation
+
+    def record_workspace(fmha: TrtllmGenFmha, params: FmhaParams) -> None:
+        captured_ptrs.append(params.workspace.data_ptr())
+        run_generation(fmha, params)
+
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with patch.object(TrtllmGenFmha, "run_generation", record_workspace), torch.cuda.graph(graph):
         case.run(False, (4095, 4095), out)
+    assert captured_ptrs and old_ptr not in captured_ptrs
+
+    # A larger batch must move the caller's scratch storage before the small graph replays.
+    larger = _PagedCase(ops, [64] * 8, 7, 16, 1, 128, 64)
+    larger.workspace = case.workspace
+    larger.append_block()
+    larger.run(False, (63, 63))
+    assert case.workspace.nbytes > old_bytes
+    assert case.workspace.data_ptr() != old_ptr
 
     # New data in the same buffers: shorter contexts, fresh queries and block.
     new_ctx = [90, 4_089, 4_999]
@@ -521,6 +541,7 @@ def test_dflash_paged_cache_dtype_is_validated_before_allocation(
 
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
+    wrapper.input_adapter = None
     wrapper.dflash_attention_backend = backend
     wrapper._dflash_trtllm_gen_ops = None
     wrapper._dflash_fa4_fwd = None
@@ -635,12 +656,61 @@ def test_folded_runtime_accepts_large_blocks_by_chunking(
             num_kv_heads=kv_heads,
             head_dim=128,
             tokens_per_block=32,
-            has_context_attention=False,
             folded_block_size=block,
         )
     chunk = get_dflash_folded_decode_chunk_size(block, heads, kv_heads)
     assert chunk > 0
     assert heads // kv_heads * chunk <= 128
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("tokens_per_block", "has_context_attention", "folded_block_size", "supported"),
+    [
+        (64, True, None, True),
+        (64, False, 16, True),
+        (128, False, None, True),
+        (256, False, None, True),
+        (96, False, None, False),
+        (128, True, None, False),
+        # The folded decode is not validated on trtllm-gen's dynamic page sizes.
+        (128, False, 16, False),
+        (256, False, 16, False),
+    ],
+)
+def test_large_pages_only_without_context_or_folded_layers(
+    tokens_per_block: int,
+    has_context_attention: bool,
+    folded_block_size: Optional[int],
+    supported: bool,
+) -> None:
+    """Pages of 128+ tokens serve drafters whose layers are all causal or windowed."""
+    with patch("tensorrt_llm._torch.speculative.dflash_attention.get_dflash_trtllm_gen_ops"):
+        assert (
+            dflash_trtllm_supports_page_size(
+                tokens_per_block,
+                has_context_attention=has_context_attention,
+                has_folded_decode=folded_block_size is not None,
+            )
+            == supported
+        )
+    if has_context_attention:
+        # The runtime validator sees a drafter's lowerings, which never use the context kernel.
+        return
+    shape = dict(
+        dtype=torch.bfloat16,
+        num_heads=16,
+        num_kv_heads=2,
+        head_dim=128,
+        tokens_per_block=tokens_per_block,
+        folded_block_size=folded_block_size,
+    )
+    with patch("tensorrt_llm._torch.speculative.dflash_attention.get_dflash_trtllm_gen_ops"):
+        if supported:
+            validate_dflash_trtllm_gen_runtime(**shape)
+        else:
+            with pytest.raises(RuntimeError, match="page size"):
+                validate_dflash_trtllm_gen_runtime(**shape)
 
 
 @pytest.mark.cpu_only
@@ -663,6 +733,7 @@ def test_paged_fp8_rejection_precedes_model_or_cache_mutation(backend: str, bad_
 
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
+    wrapper.input_adapter = None
     wrapper.dflash_attention_backend = backend
     caches = [torch.randn(1, 2, 1, 16, 8).to(torch.bfloat16) for _ in range(2)]
     caches[bad_layer] = caches[bad_layer].to(torch.float8_e4m3fn)

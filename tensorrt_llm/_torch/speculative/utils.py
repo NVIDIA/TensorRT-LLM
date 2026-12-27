@@ -5,7 +5,7 @@ import json
 import os
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 
@@ -16,8 +16,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
-                                       match_nemotron_h_layer_types)
+from ..pyexecutor.config_utils import is_glm5_next, match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from ..speculative.interface import SpecMetadata
@@ -37,7 +36,10 @@ from .pard import PARDSpecMetadata, PARDWorker
 from .sa_worker import SASpecMetadata, SAWorker
 from .save_hidden_state import (SaveHiddenStatesResourceManager,
                                 SaveHiddenStatesSpecMetadata)
-from .spec_sampler_base import SpecSampler
+from .spec_sampler_base import (SpecSampler, logit_edits_unsupported_reason,
+                                penalty_unsupported_reason,
+                                target_logprobs_unsupported_reason,
+                                verifies_through_edit_pass)
 from .suffix_automaton import SuffixAutomatonManager
 
 _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES = (
@@ -352,7 +354,12 @@ def get_spec_metadata(spec_config,
     # Set here rather than in each branch below: every one-model mode needs it and
     # the per-mode constructors are easy to miss one of.
     if metadata is not None:
-        metadata.enable_penalty = getattr(spec_config, "enable_penalty", False)
+        # The pass enable_penalty turns on only reaches the workers that verify
+        # through it; elsewhere it stays off, so no step runs it and no workspace
+        # is allocated for requests admission rejects anyway.
+        metadata.enable_penalty = bool(
+            getattr(spec_config, "enable_penalty", False)
+            and verifies_through_edit_pass(spec_config))
         # advanced_sampling_mode has exactly that property, and getting it wrong fails
         # silently rather than loudly: SpecSampler.validate_request reads the mode off the
         # *config* to decide whether a min_p request is admitted, while the buffer fill
@@ -361,6 +368,7 @@ def get_spec_metadata(spec_config,
         # dispatcher routes to a backend that takes no min_p argument -- so the filter is
         # dropped with nothing raised. One assignment here keeps them in step.
         metadata.advanced_sampling_mode = spec_config.advanced_sampling_mode
+        metadata.rejection_sample_method = spec_config.rejection_sample_method
         if num_seq_slots is not None:
             metadata.num_seq_slots = num_seq_slots
         metadata.temperature_only_graphs = temperature_only_graphs
@@ -457,6 +465,8 @@ def _build_spec_metadata(spec_config,
             spec_dec_mode=spec_config.spec_dec_mode,
             max_num_requests=max_num_requests,
             layers_to_capture=target_layer_ids,
+            project_captures=(spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.context_kv_only),
             hidden_size=model_config.hidden_size,
             max_num_tokens=max_num_tokens,
             dtype=model_config.torch_dtype,
@@ -528,18 +538,17 @@ def _build_spec_metadata(spec_config,
     return None
 
 
-def get_mtp_hidden_size(model_config) -> int:
+def get_mtp_hidden_size(model_config: Any,
+                        model_cls: Optional[type] = None) -> int:
+    from ..models.modeling_utils import resolve_mtp_hidden_size
+
     pretrained_config = getattr(model_config, "pretrained_config", model_config)
-    if getattr(pretrained_config, "model_type", None) == "qwen4_exp":
-        pretrained_config = pretrained_config.text_config
+    declared = resolve_mtp_hidden_size(pretrained_config, model_cls=model_cls)
+    if declared is not None:
+        return declared
     hidden_size = getattr(pretrained_config, "hidden_size", None)
     if hidden_size is None:
         hidden_size = getattr(model_config, "hidden_size")
-    model_type = getattr(pretrained_config, "model_type", None)
-    if model_type == "deepseek_v4":
-        return hidden_size * getattr(pretrained_config, "hc_mult", 1)
-    if model_type == "qwen4_exp_text":
-        return hidden_size * getattr(pretrained_config, "hc_count", 1)
     return hidden_size
 
 
@@ -549,9 +558,12 @@ def seat_pool_or_none(model_engine) -> Optional[int]:
 
 
 def get_spec_resource_manager(model_engine):
+    from ..models.modeling_utils import model_class_of
+
     spec_config = model_engine.spec_config
     if spec_config is None:
         return None
+    model_cls = model_class_of(model_engine.model)
     model_config = model_engine.model.config
     max_num_requests = model_engine.batch_size
     max_seq_len = model_engine.max_seq_len
@@ -571,7 +583,7 @@ def get_spec_resource_manager(model_engine):
             return MTPEagleDynamicTreeResourceManager(
                 spec_config,
                 model_config.torch_dtype,
-                get_mtp_hidden_size(model_config),
+                get_mtp_hidden_size(model_config, model_cls=model_cls),
                 max_num_requests,
                 sa_manager=sa_manager,
                 num_seq_slots=num_seq_slots,
@@ -583,7 +595,7 @@ def get_spec_resource_manager(model_engine):
             return Eagle3ResourceManager(
                 spec_config,
                 model_config.torch_dtype,
-                get_mtp_hidden_size(model_config),
+                get_mtp_hidden_size(model_config, model_cls=model_cls),
                 max_num_requests,
                 max_seq_len,
                 max_num_tokens,
@@ -603,7 +615,7 @@ def get_spec_resource_manager(model_engine):
         return MTPHiddenStatesManager(
             spec_config,
             model_config.torch_dtype,
-            get_mtp_hidden_size(model_config),
+            get_mtp_hidden_size(model_config, model_cls=model_cls),
             max_num_requests,
             sa_manager=sa_manager,
             num_seq_slots=num_seq_slots,
@@ -714,15 +726,18 @@ def get_spec_decoder(
         # A tree's rows are nodes whose prefix is their root path instead, and
         # sibling branches must not penalize each other -- so tree modes are not
         # supported yet and are rejected at admission rather than mispenalized.
-        penalty_supported = not _is_effective_dynamic_tree(spec_config)
+        # Likewise the workers that verify outside the pass that applies them.
         fused_sampling = (spec_config.advanced_sampling_mode.is_fused)
         return SpecSampler(
             sampler_args,
             enable_penalty=spec_config.enable_penalty,
-            penalty_supported=penalty_supported,
+            penalty_unsupported_reason=penalty_unsupported_reason(spec_config),
             fused_sampling=fused_sampling,
             watermark_unsupported_reason=_watermark_unsupported_reason(
-                spec_config, sampler_args.watermark_config))
+                spec_config, sampler_args.watermark_config),
+            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config),
+            target_logprobs_unsupported=target_logprobs_unsupported_reason(
+                spec_config))
     raise ValueError(
         f"Unsupported speculative decoding mode: {spec_config.spec_dec_mode}")
 
@@ -814,19 +829,26 @@ def get_spec_worker(spec_config,
         return PARDWorker(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_dflash():
         return DFlashWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    # DSpark splits by deployment form, mirroring the draft-model side. The
-    # embedded DeepSeek-V4-Pro draft needs DSv4DSparkWorker, whose rolling-window
-    # plumbing reads V4-draft-only attributes (num_stages, write_context_windows,
-    # forward_batched). A standalone drafter is DFlash lineage and is served by
-    # DSparkWorker, which adds only the Markov bias and the shift_label
-    # slot convention on top of DFlashWorker.
+    # Embedded DSpark uses captured target hidden states with V4 rolling
+    # windows or V4.1 CSA2 draft pages. Standalone DSpark extends DFlashWorker
+    # with the Markov bias, shift_label slot convention, and confidence state.
     if spec_dec_mode.is_dspark():
         if spec_config.draft_is_embedded_in_target:
+            if spec_config.use_ancestral_draft_sampling:
+                raise ValueError(
+                    "use_ancestral_draft_sampling=True is not supported with a "
+                    "drafter embedded in the target checkpoint.")
+            if getattr(getattr(model_config, "sparse_attention_config", None),
+                       "algorithm", None) == "csa2":
+                from .dspark_v41 import DSv41DSparkWorker
+
+                return DSv41DSparkWorker(spec_config, mapping,
+                                         use_separate_draft_kv_cache)
             return DSv4DSparkWorker(spec_config, mapping,
                                     use_separate_draft_kv_cache)
         return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_sa():
-        return SAWorker(spec_config, model_config)
+        return SAWorker(spec_config, model_config, mapping)
     if spec_dec_mode.is_draft_target_one_model():
         return DraftTargetOneModelWorker(spec_config, mapping,
                                          use_separate_draft_kv_cache)
@@ -892,6 +914,9 @@ def update_spec_config_from_model_config(spec_config,
                                          target_model_cls=None):
     from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
                                               _MTPDraftCheckpointType)
+
+    from ..models.modeling_utils import (resolve_language_model_config,
+                                         resolve_num_mtp_layers)
     if not isinstance(spec_config, MTPDecodingConfig):
         return
 
@@ -925,9 +950,7 @@ def update_spec_config_from_model_config(spec_config,
             checkpoint_type = _MTPDraftCheckpointType.HEAD_REPLACEMENT
     spec_config._mtp_draft_checkpoint_type = checkpoint_type
 
-    language_config = getattr(model_config, "llm_config", None)
-    if language_config is not None and is_nemotron_hybrid(language_config):
-        model_config = language_config
+    model_config = resolve_language_model_config(model_config, target_model_cls)
 
     # When MTP heads live in a separate checkpoint, prefer that checkpoint's
     # layer count / pattern over the target model's (which may have no MTP or
@@ -937,18 +960,19 @@ def update_spec_config_from_model_config(spec_config,
         draft_nextn = _merge_mtp_fields_from_speculative_model(
             spec_config, model_config)
 
-    # Read the MTP layer count from the model's pretrained config. This
-    # determines the actual MTP layer count in the checkpoint and drives the
-    # spec_dec_mode decision (EAGLE vs vanilla MTP). Different checkpoints expose
-    # this under different names: DeepSeek-style configs use
-    # `num_nextn_predict_layers`, while Qwen3Next-style configs (including
-    # Qwen3.5) use `mtp_num_hidden_layers`. Fall back to a single shared MTP /
-    # EAGLE layer when neither field is present.
+    # Resolve the physical MTP layer count to select EAGLE vs vanilla MTP.
+    # A model declaration answers first, and the config fields apply when it
+    # returns None (`num_nextn_predict_layers` for DeepSeek-style configs,
+    # `mtp_num_hidden_layers` for Qwen3Next-style configs). Fall back to 1 when
+    # neither field is present.
     if draft_nextn is not None:
         num_nextn_predict_layers = draft_nextn
     else:
-        num_nextn_predict_layers = getattr(model_config,
-                                           "num_nextn_predict_layers", None)
+        num_nextn_predict_layers = resolve_num_mtp_layers(
+            model_config, target_model_cls)
+        if num_nextn_predict_layers is None:
+            num_nextn_predict_layers = getattr(model_config,
+                                               "num_nextn_predict_layers", None)
         if num_nextn_predict_layers is None:
             num_nextn_predict_layers = getattr(model_config,
                                                "mtp_num_hidden_layers", None)
@@ -964,7 +988,6 @@ def update_spec_config_from_model_config(spec_config,
         raise ValueError(
             "A replacement MTP checkpoint must contain at least one head")
     spec_config.num_nextn_predict_layers = num_nextn_predict_layers
-    spec_config._validate_moe_backend_compatibility(model_config_resolved=True)
     is_vanilla = spec_config.spec_dec_mode.is_mtp_vanilla()
 
     # Resolve max_draft_len when the user didn't set it:
@@ -988,7 +1011,10 @@ def update_spec_config_from_model_config(spec_config,
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
     """Populate spec config fields from loaded target and draft model configs."""
-    update_spec_config_from_model_config(spec_config, model.config)
+    from ..models.modeling_utils import model_class_of
+
+    update_spec_config_from_model_config(spec_config, model.config,
+                                         model_class_of(model))
     draft_config = getattr(model, 'draft_config', None)
     if draft_config is not None:
         update_spec_config_from_draft_model_config(

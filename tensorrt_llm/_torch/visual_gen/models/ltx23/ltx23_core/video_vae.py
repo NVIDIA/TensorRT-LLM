@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 """LTX-2.3 channel-reducing decoder blocks and overlap-aware tiled encoding."""
 
 import itertools
@@ -190,7 +190,8 @@ def _encode_masks_are_complementary(tiles: list[Tile], shape: torch.Size) -> boo
             region = tile.out_coords[axis]
             key = (region.start, region.stop)
             if key not in seen:
-                weights[region] += tile.masks_1d[axis].float().cpu()
+                mask = tile.masks_1d[axis]
+                weights[region] += 1.0 if mask is None else mask.float().cpu()
                 seen.add(key)
         if not torch.allclose(weights, torch.ones_like(weights), atol=1e-5, rtol=0.0):
             return False
@@ -200,6 +201,8 @@ def _encode_masks_are_complementary(tiles: list[Tile], shape: torch.Size) -> boo
 def _apply_encode_masks(latent: torch.Tensor, tile: Tile) -> torch.Tensor:
     result = latent.float()
     for axis, mask in enumerate(tile.masks_1d):
+        if mask is None:
+            continue
         view = [1] * latent.ndim
         view[axis] = -1
         result = result * mask.to(device=latent.device, dtype=torch.float32).view(view)

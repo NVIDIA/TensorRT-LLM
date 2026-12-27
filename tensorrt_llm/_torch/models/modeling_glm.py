@@ -4,9 +4,12 @@
 import inspect
 import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 from torch import nn
 from tqdm import tqdm
 from transformers import PretrainedConfig
@@ -847,6 +850,9 @@ class Glm4DecoderLayer(DecoderLayer):
 
 
 class Glm4MTP(Glm4DecoderLayer):
+    # forward takes ``pick_rows`` (see speculative.interface.draft_layer_picks_rows).
+    supports_pick_rows = True
+
     def __init__(
         self,
         model_config: ModelConfig[PretrainedConfig],
@@ -903,8 +909,16 @@ class Glm4MTP(Glm4DecoderLayer):
         attn_metadata: AttentionMetadata,
         all_rank_num_tokens: Optional[List[int]] = None,
         lora_params: Optional[dict] = None,
+        pick_rows: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        """With ``pick_rows`` (indices into the input rows) the attention runs on
+        every input row and the rest of the layer, which is per-token, on
+        ``pick_rows`` only; the output then has ``len(pick_rows)`` rows and
+        ``all_rank_num_tokens`` counts those rows."""
+        # LoRA params describe every input row; the draft workers pass none to MTP layers.
+        assert pick_rows is None or lora_params is None, "pick_rows does not support LoRA"
+
         def norm_embeds():
             return self.enorm(embed_tokens(input_ids))  # emdedding
 
@@ -941,6 +955,11 @@ class Glm4MTP(Glm4DecoderLayer):
             lora_params=lora_params,
             **kwargs,
         )
+        if pick_rows is not None:
+            # Row-wise: a TP partial sum not yet all-reduced (PRE_MOE_FUSION)
+            # picks the same as the reduced rows.
+            hidden_states = hidden_states[pick_rows]
+            residual = residual[pick_rows]
 
         # MTP Layer Must have sparse MOE
         if self.fusion_config.PRE_MOE_FUSION:
@@ -1050,6 +1069,8 @@ class Glm4Model(DecoderModel):
 
 @register_auto_model("Glm4MoeForCausalLM")
 class Glm4MoeForCausalLM(SpecDecOneEngineForCausalLM[Glm4Model, PretrainedConfig]):
+    supports_prompt_embeds = True
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         super().__init__(model=Glm4Model(model_config), model_config=model_config)
 
@@ -1058,11 +1079,12 @@ class Glm4MoeForCausalLM(SpecDecOneEngineForCausalLM[Glm4Model, PretrainedConfig
             model_config.spec_config is not None
             and model_config.spec_config.spec_dec_mode.is_mtp_one_model()
         ):
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
             model_nextn = self.config.num_nextn_predict_layers
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers

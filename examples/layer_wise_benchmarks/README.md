@@ -9,7 +9,7 @@ Only a contiguous slice of transformer layers runs under `nsys` — no full mode
 | Where | What it owns |
 |-------|--------------|
 | `examples/layer_wise_benchmarks/` (this directory) | CLI (`run.py`), launchers (`run.sh`, `mpi_launch.sh`, `slurm_*.sh`), parsers (`parse.py`, `parse_e2e.py`, `correlation.py`), HTML templates, sample configs. |
-| `tensorrt_llm/tools/layer_wise_benchmarks/` | Runtime library: `Runner`, `Calibrator`, `mark_ranges()`. Handles model construction, KV-cache setup, and MoE routing manipulation. |
+| `tensorrt_llm/tools/layer_wise_benchmarks/` | Runtime library: `Runner`, `EngineRunner` (engine backend), `Calibrator`, `mark_ranges()`. Handles model construction, KV-cache setup, and MoE routing manipulation. |
 
 The example directory is thin glue; the library does the real work.
 
@@ -149,6 +149,16 @@ NP=8 ./mpi_launch.sh -x MEGAMOE_COMBINE_FORMAT=16e2m1xbf16 -x ENABLE_PERFECT_ROU
 # almost no helper copies, a best case. Run this arm with replay to include the copies;
 # compare the per-layer dynamic and balanced arms end to end.
 
+# Run Kimi K3.1 (modeling_v2 target, engine backend, see "Engine backend" below): the first 4
+# layers at the serving tep8 recipe, batch sizes 1-8 and KV 1k/8k in one run; set
+# llm_args.speculative_config.speculative_model in the config to the DFlash2 drafter checkpoint
+# first. K3.1 needs at least 4 layers (layer 3 is the first MLA layer, which DSA requires).
+NP=8 ./mpi_launch.sh ./run.sh config_gen_k31_engine.yaml --model $K31
+# Layers 4..7 = the difference of this run and the one above
+NP=8 ./mpi_launch.sh ./run.sh config_gen_k31_engine.yaml --model $K31 --layer-indices 0,1,2,3,4,5,6,7
+# Kimi K3.1 MXFP4 on GB300 (SM103): the tep8 perf target over 2 nodes, the drafter path set in the config
+NP=8 ./mpi_launch.sh ./run.sh config_gen_k31_mxfp4_engine.yaml --model $K31_MXFP4
+
 # Run with DeepEP A2A
 NP=4 ./mpi_launch.sh -x TRTLLM_FORCE_COMM_METHOD=DEEPEP ./run.sh config_ctx.yaml --moe-backend CUTEDSL
 NP=4 ./mpi_launch.sh -x TRTLLM_FORCE_COMM_METHOD=DEEPEP ./run.sh config_gen.yaml --moe-backend CUTEDSL
@@ -162,6 +172,23 @@ NP=4 ./mpi_launch.sh ./run.sh config_gen.yaml --balance-method ImbalancedRanks -
 NP=4 ./mpi_launch.sh ./run.sh config_ctx.yaml --balance-method ImbalancedExperts --balance-ratio 0.5
 NP=4 ./mpi_launch.sh ./run.sh config_gen.yaml --balance-method ImbalancedExperts --balance-ratio 0.5
 ```
+
+### Engine backend
+
+A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one forward over its own caches and metadata, so `model.model.layers[i]` does not exist. For such models `--backend engine` builds the first N layers through the serving executor and replays its generation step; `--backend auto` (the default) picks it where a modeling_v2 target is built: `modeling_v2: require` in `llm_args` on a routed architecture, or an architecture with no built-in model (K3.1); built-in models stay on the layers backend. The run flow, the CLI and the output stay the same.
+
+- **Weights:** `load_format` defaults to `AUTO` here: modeling_v2 targets (K3.1 among them) prepare their decode weights while loading the checkpoint, so a `DUMMY` build fails at the first forward.
+- **Layers:** `layer_indices` must be `0..N-1`. The config, the checkpoint and the ModelOpt per-layer quantization config are cut to the first N layers while the model loads, and nothing else is built. A window `[a, b)` is the difference of two runs.
+- **Serving settings:** the executor is built from `TorchLlmArgs` derived from the options above (parallelism, `max_batch_size`, `max_seq_len`, `kv_cache_dtype`, …) and merged with `llm_args` (a mapping in the config file, or `--llm-args <yaml>`). Speculative decoding, sparse attention and MoE backend come from there, as in serving.
+- **CUDA graphs:** with `use_cuda_graph` the executor captures `batch_size` during its warmup. Each measured step must replay a captured graph, or the run stops: an eager step runs other kernels.
+- **Shapes:** GEN only. Every request has `seq_len_kv_cache` cached tokens and `seq_len_q` tokens per step (1 + the draft length the speculative config sets).
+- **Data:** every cache pool (KV, indexer, recurrent state) is refilled with the same seeded random bytes before each problem size, and input token ids are seeded random. Runs with the same config see the same data; the values are not a real prompt's.
+- **Timing:** the reported time runs from just before the CUDA graph replay to the end of the step; a second line reports the step including the engine's host-side input preparation.
+- **Startup:** the executor's warmup JIT-compiles kernels, autotunes and captures graphs before the first step. Keep `max_num_tokens` at its default (`max(batch_size) * max(seq_len_q)`): the autotuner tunes every bucket up to it, and a serving-sized 8192 adds minutes. Put several `batch_size` / `seq_len_kv_cache` values in one run instead of one run per shape; the graph of each batch size is captured once at startup. To reuse work across runs, point `TLLM_AUTOTUNER_CACHE_PATH` at a file (a per-rank cache is loaded at startup and saved at exit) and keep the JIT caches (`TRTLLM_CACHE_DIR`, `TRITON_CACHE_DIR`, `CUTE_DSL_CACHE_DIR`, a per-rank `DG_JIT_CACHE_DIR`) on persistent storage instead of node-local `/tmp`.
+- **Routing:** a target whose route pins the checkpoint's full shape (its layer count) is routed on the original config; the truncated one is built.
+- **Targets:** run on Kimi K3.1 NVFP4 SM107, Kimi K3.1 MXFP4 SM103 (tep8), gpt-oss-120b (tp1, tp4 with EP4), DeepSeek-R1-0528 NVFP4 (tp4 with EP4; N ≥ 4), GLM-5.2 NVFP4 SM103 (tep4) and GLM-5.3-Flash NVFP4 tp4. GLM-5.2 needs `kv_cache_config: {enable_block_reuse: true}` in `llm_args`: its warmup takes the cached-KV context path, and this backend turns block reuse off by default. GLM-5.3-Flash FP8 tp4 and NVFP4 SM100 default / MTP-fused build a prefix too (checked by unit tests, not run on GPU); Qwen3.8-Flash-Next needs N ≥ 2.
+- **Not supported:** `--scaled-from`, `--balance-method` other than `NotModified`, CTX.
+- **Known gaps:** DFlash2 maps every request of the benchmark batch to the drafter's empty slot, so the drafter part of the step is cheaper than in serving. The benchmark registers a CUDA-graph pre-replay hook, so a model whose Engram hook is fused only when it is the sole hook (`CUDAGraphRunner.fusible_engram_hook`) runs it unfused here.
 
 ### Run with Slurm
 
@@ -317,7 +344,7 @@ Two E2E traces are required because the two pieces of information cannot be capt
       ```bash
       NP=$NP ./mpi_launch.sh middleware/mpi_env_from_ompi \
       nsys profile \
-          -t cuda,nvtx -s none \
+          -t "${NSYS_CUDA_TRACE_MODE:-cuda-sw},nvtx" -s none \
           --cpuctxsw none --cuda-event-trace false \
           --cuda-graph-trace node \
           -o profiles/report_e2e_collect_rank%q{RANK}.nsys-rep \
@@ -409,13 +436,22 @@ Limitations:
 ## Developer utilities
 
 1. Reduce startup time when debugging a model
-   1. Set autotuner cache or disable autotuner
+   1. Set autotuner cache, prune autotuner tactics, or disable autotuner
       1. Set autotuner cache: set the `TLLM_AUTOTUNER_CACHE_PATH=autotuner_cache/cache` environment variable. Use this at your own risk; you may need to delete the cache if `NP` changes or the code changes
-      2. Disable autotuner: add the `--no-enable-autotuner` option
+      2. Prune CuTe DSL GEMM/BMM autotuner sweep with nvMatmulHeuristics: add the `--enable-autotuner-nvmmh` option
+      3. Disable autotuner: add the `--no-enable-autotuner` option
    2. Disable nsys profiling: set the `PROFILE=0` environment variable
 2. Capture more information
    1. Enable GPU metrics: set the `GPU_METRICS=1` environment variable
    2. Enable backtrace: set the `BACKTRACE=1` environment variable
+3. Select the CUDA tracing mode
+
+   `run.sh` and `sample_performance_alignment.sh` use software CUDA tracing
+   (`cuda-sw`) by default. Software tracing preserves CUDA graphs and
+   per-kernel/NVTX events, but can add profiling overhead.
+   Set `NSYS_CUDA_TRACE_MODE=cuda` to opt into Nsight's default mode, which uses
+   lower-overhead hardware tracing on supported GPUs.
+   Use the same tracing mode for end-to-end captures correlated with these profiles.
 
 ## Troubleshooting
 

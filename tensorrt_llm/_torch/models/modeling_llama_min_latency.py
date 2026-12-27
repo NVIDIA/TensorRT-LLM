@@ -37,6 +37,7 @@ from ..moe.fused_moe import (BaseMoeRoutingMethod, ConfigurableMoE,
                              FusedMoEQuantScalesFP8,
                              Llama4RenormalizeMoeRoutingMethod,
                              MoEWeightLoadingMode, cutlass_leaf)
+from ..moe.fused_moe.moe_resolution import moe_impl_request
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_llama import Llama4Attention, Llama4DecoderLayer, Llama4MoE
@@ -344,8 +345,8 @@ class Llama4MinLatencyGatedMLP(GatedMLP):
         lora_params: Optional[dict] = None,
     ) -> torch.Tensor:
         # When gemm+swiglu is fused, we need to temporarily disable the activation function to avoid reapplying swiglu.
+        orig_activation = self.activation
         if self.enable_fused_gemm_swiglu:
-            orig_activation = self.activation
             self.activation = None
 
         # Call the parent's forward method.
@@ -477,9 +478,20 @@ class Llama4MinLatencyFusedMoE(ConfigurableMoE):
         experts_quant_config = override_quant_config or model_config.quant_config
         quant_algo = (experts_quant_config.quant_algo
                       if experts_quant_config is not None else None)
+        moe_cls = cutlass_leaf(quant_algo)
+        # ``moe_cls`` bypasses MoE resolution, so a tactic is checked here: it
+        # must name the CUTLASS leaf this layer runs, since it never falls back.
+        if (model_config.moe_tactic is not None and moe_cls
+                not in moe_impl_request(tactic=model_config.moe_tactic).impls):
+            raise ValueError(
+                "enable_min_latency builds the Llama4 MoE layers on "
+                f"{moe_cls.descriptor.impl_id}, which moe_config.tactic="
+                f"{model_config.moe_tactic!r} does not name. Use a tactic "
+                "that names it, such as 'cutlass', or disable "
+                "enable_min_latency.")
 
         super().__init__(
-            moe_cls=cutlass_leaf(quant_algo),
+            moe_cls=moe_cls,
             override_quant_config=override_quant_config,
             routing_method=routing_method,
             num_experts=num_experts,
@@ -517,8 +529,9 @@ class Llama4MinLatencyFusedMoE(ConfigurableMoE):
     ) -> torch.Tensor:
 
         # Use special min-latency MoE kernels when num_tokens <= 8.
+        is_fp8 = isinstance(x, torch.Tensor) and x.dtype == torch.float8_e4m3fn
         if self.enable_min_latency_fused_moe \
-            and x.dtype == torch.float8_e4m3fn \
+            and is_fp8 \
             and x.shape[0] <= MIN_LATENCY_FUSED_MOE_NUM_TOKENS:
             assert hasattr(self, "min_latency_quant_scales"
                            ), "Expect min_latency_quant_scales to be set"
@@ -528,7 +541,7 @@ class Llama4MinLatencyFusedMoE(ConfigurableMoE):
                 self.min_latency_quant_scales)
 
         # Default MoE implementation does not support FP8 input, so use high-precision one instead.
-        if x.dtype == torch.float8_e4m3fn:
+        if is_fp8:
             if x_high is not None:
                 x = x_high
             else:

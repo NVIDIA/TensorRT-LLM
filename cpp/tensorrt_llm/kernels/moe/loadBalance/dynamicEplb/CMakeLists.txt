@@ -36,19 +36,20 @@ endif()
 
 if(DYNAMIC_EPLB_ARCHS AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL
                           13.1)
-  list(APPEND DYNAMIC_EPLB_SOURCES moeRebalanceTma.cu)
+  list(APPEND DYNAMIC_EPLB_SOURCES moeRebalanceTma.cu moeRebalanceHaloR.cu)
 else()
   list(APPEND DYNAMIC_EPLB_SOURCES moeRebalancePlaceholder.cpp)
-  list(APPEND DYNAMIC_EPLB_DEFINITIONS TRTLLM_DYNAMIC_EPLB_PLACEHOLDER_TMA)
+  list(APPEND DYNAMIC_EPLB_DEFINITIONS TRTLLM_DYNAMIC_EPLB_PLACEHOLDER_TMA
+       TRTLLM_DYNAMIC_EPLB_PLACEHOLDER_HALO_R)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.1)
     message(
       STATUS
-        "Per-layer dynamic EPLB TMA disabled: CUDA 13.1 or newer is required (found ${CMAKE_CUDA_COMPILER_VERSION})"
+        "Per-layer dynamic EPLB TMA and HALO-R disabled: CUDA 13.1 or newer is required (found ${CMAKE_CUDA_COMPILER_VERSION})"
     )
   else()
     message(
       STATUS
-        "Per-layer dynamic EPLB TMA disabled: none of SM100, SM103, or SM107 was requested"
+        "Per-layer dynamic EPLB TMA and HALO-R disabled: none of SM100, SM103, or SM107 was requested"
     )
   endif()
 endif()
@@ -57,8 +58,7 @@ list(REMOVE_DUPLICATES DYNAMIC_EPLB_SOURCES)
 add_library(moe_dynamic_eplb_src OBJECT ${DYNAMIC_EPLB_SOURCES})
 
 if(DYNAMIC_EPLB_ARCHS)
-  # These kernels use SM100-family PTX. The family target avoids inheriting the
-  # generic kernels_src SM80/SM90 compilation passes.
+  # These kernels use SM100-family PTX and must not compile for SM80/SM90.
   set_cuda_architectures(moe_dynamic_eplb_src 100f)
 endif()
 

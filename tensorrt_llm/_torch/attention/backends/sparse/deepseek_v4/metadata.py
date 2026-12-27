@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
+    kv_cache_manager: DeepseekV4CacheManager | None
+    _footer_scale_pools: dict[tuple[int, DeepseekV4AttentionType, int, int], torch.Tensor]
     # The set of compress ratios for the layers
     compress_ratio_set: Set[int]
     # The set of (compress ratio, attention type) for the layers
@@ -321,23 +323,6 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
             for compress_ratio in self._compress_ratios_sorted
             if is_compress_layer(compress_ratio)
         }
-        # One mixed-precision high page table per compression ratio; -1 = not in the high pool.
-        manager = self.kv_cache_manager
-        if manager.mixed_precision_high_layers:
-            self._mixed_precision_high_table_layers = {}
-            for local, high_layer in manager.mixed_precision_high_layers.items():
-                ratio = manager._compress_ratios[manager.pp_layers[local]]
-                self._mixed_precision_high_table_layers.setdefault(ratio, high_layer)
-            self.mixed_precision_high_block_table = {
-                compress_ratio: self.get_empty(
-                    self.cuda_graph_buffers,
-                    compress_block_table_shape,
-                    cache_name=f"mixed_precision_high_block_table_{compress_ratio}",
-                    dtype=torch.int32,
-                    capture_graph=capture_graph,
-                )
-                for compress_ratio in self._mixed_precision_high_table_layers
-            }
         self._init_sparse_offload_state()
 
         # sparse_mla_topk_lens: actual token count per token for each compress_ratio (SWA + compressed)
@@ -514,13 +499,6 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
                 num_contexts=self.num_contexts,
                 num_seqs=self.num_seqs,
             )
-        for compress_ratio, high_table in (self.mixed_precision_high_block_table or {}).items():
-            # Any mixed-precision high layer of this ratio shares the pool.
-            self._fill_mixed_precision_high_block_table(
-                self.kv_cache_manager,
-                self._mixed_precision_high_table_layers[compress_ratio],
-                high_table,
-            )
 
     def prepare_for_deepseek_v4_indices(self, token_positions=None):
         """Prepare SWA/compressed local indices and sparse_mla_topk_lens."""
@@ -612,18 +590,17 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         swa_lens_buf[:num_tokens] = kv_lens.clamp(max=window_size).to(torch.int32)
         for compress_ratio in compress_ratios:
             if compress_ratio == 1:
-                total_count = kv_lens.clamp(max=window_size)
-            elif compress_ratio == 4:
+                sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = swa_lens_buf[:num_tokens]
+                continue
+            if compress_ratio == 4:
                 compressed_count = (kv_lens // compress_ratio).clamp(max=sparse_mla_topk)
-                total_count = window_size + compressed_count
             elif compress_ratio == 128:
                 compressed_count = kv_lens // compress_ratio
-                total_count = window_size + compressed_count
             else:
                 raise ValueError(f"Unsupported compress_ratio: {compress_ratio}")
+            total_count = window_size + compressed_count
             sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = total_count.to(torch.int32)
-            if compress_ratio > 1:
-                extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
+            extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
 
     def _build_cache_buffer_data_pointers(
         self, manager: "DeepseekV4CacheManager", compress_ratios_by_layer: list[int]
@@ -706,6 +683,35 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         "swa_buffer_ptrs",
     )
 
+    def _create_mixed_precision_high_block_tables(self, buffers, capture_graph: bool) -> None:
+        """One mixed-precision high page table per compression ratio; -1 = not in the high pool."""
+        manager = self.kv_cache_manager
+        if not manager.mixed_precision_high_layers:
+            return
+        self._mixed_precision_high_table_layers = {}
+        for local, high_layer in manager.mixed_precision_high_layers.items():
+            ratio = manager._compress_ratios[manager.pp_layers[local]]
+            self._mixed_precision_high_table_layers.setdefault(ratio, high_layer)
+        self.mixed_precision_high_block_table = {
+            compress_ratio: self.get_empty(
+                buffers,
+                (self.max_num_sequences, manager.max_blocks_per_seq),
+                cache_name=f"mixed_precision_high_block_table_{compress_ratio}",
+                dtype=torch.int32,
+                capture_graph=capture_graph,
+            )
+            for compress_ratio in self._mixed_precision_high_table_layers
+        }
+
+    def _fill_mixed_precision_high_block_tables(self) -> None:
+        for compress_ratio, high_table in (self.mixed_precision_high_block_table or {}).items():
+            # Any mixed-precision high layer of this ratio shares the pool.
+            self._fill_mixed_precision_high_block_table(
+                self.kv_cache_manager,
+                self._mixed_precision_high_table_layers[compress_ratio],
+                high_table,
+            )
+
     def prepare_for_draft_forward(self) -> dict | None:
         """Repoint sparse fields to the draft buffers for a draft forward."""
         # Draft layers have no mixed-precision high layer while the draft manager is in use.
@@ -749,12 +755,13 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # its block offsets, and populate the dedicated DSv4 draft sparse table.
         draft_mgr = self.draft_kv_cache_manager
         if draft_mgr is not None and hasattr(draft_mgr, "compute_sliding_block_tables"):
-            draft_mgr.compute_sliding_block_tables(
+            sliding_manager: DeepseekV4CacheManager = draft_mgr
+            sliding_manager.compute_sliding_block_tables(
                 self.request_ids,
                 self.num_contexts,
             )
             if self.draft_sliding_block_tables is not None:
-                draft_mgr.copy_batch_sliding_block_tables(
+                sliding_manager.copy_batch_sliding_block_tables(
                     self.draft_sliding_block_tables,
                     self.request_ids,
                     self.num_contexts,

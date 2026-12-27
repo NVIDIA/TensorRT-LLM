@@ -10,7 +10,7 @@ import torch.multiprocessing as mp
 from tensorrt_llm._torch.device_mesh import (DeviceMeshTopologyImpl,
                                              SingleProcessGroup)
 from tensorrt_llm._utils import get_free_port
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import DeviceMeshTopology, Mapping
 
 
 class TestMapping(unittest.TestCase):
@@ -96,6 +96,7 @@ class TestMapping(unittest.TestCase):
         os.environ["LOCAL_RANK"] = str(rank)
         torch.cuda.set_device(rank)
 
+        mapping_mpi = None
         if test_type == "parity":
             if "TLLM_DISABLE_MPI" in os.environ:
                 del os.environ["TLLM_DISABLE_MPI"]
@@ -125,6 +126,7 @@ class TestMapping(unittest.TestCase):
             moe_ep_size=moe_ep,
         )
 
+        assert isinstance(mapping_device_mesh, DeviceMeshTopology)
         if test_type == "parity":
             mapping_device_mesh.build_mesh()
 

@@ -1582,6 +1582,12 @@ def _hand_rolled_processor_input_ids(
     return tokenizer.encode(out, add_special_tokens=False)
 
 
+# NOTE: this test only checks the real processor when it loads. If
+# _load_real_processor() returns None, the test falls back to
+# _hand_rolled_processor_input_ids, a copy of the same expansion formula, so it can
+# pass without ever using the real processor. It is removed from the test list. To
+# re-add it, make the test fail when the processor cannot load instead of falling
+# back.
 def test_real_checkpoint_processor_input_ids_match_trt_build_helper():
     """TRT helper matches the real HF/SGLang processor.
 
@@ -1710,6 +1716,14 @@ def test_real_checkpoint_processor_input_ids_match_trt_build_helper():
     assert oracle_input_ids[end + 1] == ve_id
 
 
+# NOTE: despite its name, this test never calls the real processor. It compares the
+# helper with a hand-written copy of the processor's expansion, for grid_t=1 and no
+# timestamps only. The helper writes one bracket around the whole video, while the
+# processor writes one per temporal patch, so grid_t > 1 would fail until the helper
+# changes. It is removed from the test list. The real video coverage is in
+# test_real_checkpoint_video_fast_path_matches_processor_input_ids and its two-video
+# variant. To re-add this test, compare against the real processor's
+# input_ids and grid_thw.
 def test_real_checkpoint_processor_video_input_ids_match_trt_build_helper():
     """Video-capable prompts also go through the bracketed contract.
 
@@ -1943,9 +1957,8 @@ def test_real_checkpoint_float_media_match_uint8_pixels(side: int):
     """Float [0, 1] media (media_io's ``pt`` format) yield the uint8 picture's pixels.
 
     The same picture goes through the checkpoint's processor as a uint8 HWC
-    array (the preferred media_io format, rescaled by the processor) and as
-    the ``ToTensor`` float tensor the LLM API default delivers (handed over
-    with the processor's rescale turned off). Ids and grids must be identical
+    array with rescaling enabled and as a float tensor from an explicit
+    ``pt`` decode with the processor's rescaling disabled. Ids and grids must be identical
     and the pixels must agree to within the float-vs-uint8 rounding of the
     processor's resize plus the model dtype's, a few hundredths after
     normalization and far from the near-black result of rescaling twice. 224
@@ -2480,25 +2493,6 @@ def test_video_token_count_is_one_bracket_per_temporal_patch():
 
 
 @pytest.mark.cpu_only
-def test_preferred_media_io_format_is_uint8_numpy():
-    """The registered processor asks media_io for uint8 HWC arrays.
-
-    The HF processors rescale by 1/255 themselves, so float tensors (the
-    media_io default) would be rescaled twice; ``OpenAIServer`` seeds its
-    media_io defaults from this method for ``BaseMultimodalInputProcessor``
-    instances.
-    """
-    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-
-    proc = _make_minimax_m3_vl_fast_path_processor()
-    assert isinstance(proc, BaseMultimodalInputProcessor)
-    assert proc.get_preferred_media_io_kwargs() == {
-        "image": {"format": "np"},
-        "video": {"format": "np"},
-    }
-
-
-@pytest.mark.cpu_only
 def test_fast_path_expand_rejects_mixed_image_and_video():
     """Single-modality only: the registry's ``_get_single_mm_token_lengths``
     returns only one modality's counts, so mixing image + video in one
@@ -2689,7 +2683,7 @@ def _serve_style_prompt(tokenizer, text: str, media: Dict[str, list]) -> dict:
     }
 
 
-def _tokenizer_only_processor(monkeypatch, auto_processor_result):
+def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=None):
     """Construct the input processor while recording AutoProcessor loads."""
     loads = []
 
@@ -2705,7 +2699,9 @@ def _tokenizer_only_processor(monkeypatch, auto_processor_result):
         vocab_size=200_064,
         text_config=SimpleNamespace(torch_dtype=torch.bfloat16),
     )
-    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=_WordTokenizer())
+    if tokenizer is None:
+        tokenizer = _WordTokenizer()
+    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=tokenizer)
     return proc, loads
 
 
@@ -2735,6 +2731,42 @@ def test_text_request_needs_no_hf_processor(monkeypatch):
         assert ids == [7, _VS_TOK, _IMG_TOK, _VE_TOK]
         assert extra["multimodal_data"]["image"]["pixel_values"].dtype == torch.bfloat16
     assert len(loads) == 1 and proc.processor is valid
+
+
+@pytest.mark.cpu_only
+def test_truncating_text_request_preserves_fast_tokenizer_state(monkeypatch):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {
+        "[UNK]": 0,
+        "why": 1,
+        "is": 2,
+        "blue": 3,
+        MINIMAX_M3_VL_VISION_START_TOKEN: 4,
+        MINIMAX_M3_VL_VISION_END_TOKEN: 5,
+    }
+    backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    proc, loads = _tokenizer_only_processor(
+        monkeypatch, _ValidImageProcessor(), tokenizer=tokenizer
+    )
+
+    ids, extra = proc.call_with_text_prompt(
+        {"prompt": "why is blue"},
+        SimpleNamespace(add_special_tokens=False, truncate_prompt_tokens=2),
+    )
+
+    assert ids == [1, 2] and extra is None
+    assert tokenizer.backend_tokenizer.truncation is None
+    full_ids, _ = proc.call_with_text_prompt(
+        {"prompt": "why is blue"}, SimpleNamespace(add_special_tokens=False)
+    )
+    assert full_ids == [1, 2, 3]
+    assert loads == []
 
 
 @pytest.mark.cpu_only
@@ -2860,9 +2892,9 @@ def test_marker_and_media_count_mismatch_is_rejected(monkeypatch):
 def test_image_token_count_accepts_every_media_io_format(monkeypatch):
     """``get_num_tokens_per_image`` reads the size of PIL, CHW tensor and HWC array input.
 
-    The hashing path (``find_mm_token_lengths``) hands over whatever
-    media_io decoded; with the preferred "np" format that is a uint8 HWC
-    array. 56x84 is a 4x6 patch grid: 24 patches / 4 + 2 framing = 8.
+    The hashing path (``find_mm_token_lengths``) accepts the default PIL image
+    and explicit tensor or array input. A 56x84 image has a 4x6 patch grid
+    and produces 24 patches / 4 + 2 framing = 8 tokens.
     """
     proc, _ = _tokenizer_only_processor(monkeypatch, _ValidImageProcessor())
     pil = Image.new("RGB", (84, 56))

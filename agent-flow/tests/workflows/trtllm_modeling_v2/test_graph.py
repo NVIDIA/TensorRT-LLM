@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.run import graph as g
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import (
@@ -16,7 +17,6 @@ from agent_flow.workflows.trtllm_modeling_v2.run.records.state import (
     load_state,
     save_state,
 )
-from agent_flow.workflows.trtllm_modeling_v2.run.validation import contract as c
 
 
 def _t(tid, kind="kernel", deps=(), touches=(), gpus=1, minutes=60, goal=None, **kw):
@@ -68,41 +68,39 @@ def test_an_investigation_never_gates_a_check_and_a_check_never_gates_a_kernel()
     ]
 
 
-def test_a_regression_check_may_wait_for_a_nice_to_have_task_and_not_for_ever():
-    extra = g.Task(id="extra", kind="feature", goal="nice", priority="nice_to_have",
-                   touches=["tensorrt_llm/_torch/shared.py"])  # fmt: skip
-    review = g.Task(id="regression-2", kind="check", goal="run the package tests",
-                    regression=True, depends_on=["extra"])  # fmt: skip
-    graph = g.Graph(tasks=[extra, review])
-    assert not [e for e in g.validate(graph) if "informs" in e]
-    assert [t.id for t in g.ready(graph)] == ["extra"]
-    # Ended without landing: nothing of it to review, so the check is not held for ever.
-    extra.status, extra.attempts = "failed", 1
-    assert [t.id for t in g.ready(graph)] == ["regression-2"]
-    # Any other check still may not wait for it.
-    review.regression = False
-    assert any("'regression-2': depends on 'extra', a nice_to_have task" in e
-               for e in g.validate(graph))  # fmt: skip
-    assert g.ready(graph) == []
-
-
-def test_a_campaign_waits_for_the_cores_required_checks_only():
-    """A failing variant or feature does not hold the core's tuning back; delivery owes it."""
-    contract = c.Contract(
-        checks=(
-            c.Check("core", "boot", "tp4", c.TIER_INNER),
-            c.Check("core", "accuracy[gsm8k]", "dep4", c.TIER_INNER),
-            c.Check("core", "serve", "tep4", c.TIER_DELIVERY),
-            c.Check("core", "boot", "tp8", c.TIER_INNER, required=False),
-            c.Check("disagg", "disagg", "dep4", c.TIER_PROOF),
-            c.Check("kv_nvfp4", "accuracy[gsm8k]", "dep4", c.TIER_PROOF),
-        )
+def test_strict_proposal_load_and_kernel_ref_validation_catch_schema_mistakes(tmp_path):
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text(
+        yaml.safe_dump({"tasks": [{"id": "c", "kind": "assemble", "goal": "g", "deps": ["k"]}]}),
+        encoding="utf-8",
     )
-    core = ["core:boot@tp4", "core:accuracy[gsm8k]@dep4", "core:serve@tep4"]
-    assert [k.key for k in c.core_checks(contract)] == core
-    assert [k.key for k in c.core_checks(contract, "core")] == core
-    assert [k.key for k in c.core_checks(contract, "disagg")] == ["disagg:disagg@dep4"]
-    assert c.core_checks(c.Contract(checks=())) == ()
+    with pytest.raises(ValueError, match="unknown key"):
+        g.Graph.load(bad_yaml, strict=True)
+
+    bad_ref = g.Task(id="k1", kind="kernel", goal="op", ref="core")
+    bad_short = g.Task(id="k2", kind="kernel", goal="op", ref="onboard:core")
+    good_row = g.Task(id="k3", kind="kernel", goal="op", ref="1")
+    good_shared = g.Task(id="k4", kind="kernel", goal="op", ref="onboard:gemm/draft_head@proj")
+    good_local = g.Task(id="k5", kind="kernel", goal="op", ref="verify:ops/moe/latent")
+    errs = g.validate(
+        g.Graph(tasks=[bad_ref, bad_short, good_row, good_shared, good_local]),
+    )
+    assert len(errs) == 2
+    assert any("'k1': kernel ref 'core'" in e for e in errs)
+    assert any("'k2': kernel ref 'onboard:core'" in e for e in errs)
+
+
+def test_revision_cannot_reassign_live_workers_or_bypass_file_ownership():
+    active = _t("live", kind="assemble", status="running", touches=["models/a.py"])
+    active.satisfies = ["core:boot@tp1"]
+    stale = _t("live", kind="assemble", touches=["models/b.py"], gpus=0)
+    stale.satisfies = ["core:e2e@tp1"]
+    other = _t("other", kind="feature", touches=["models/a.py"])
+    adopted, errors = g.apply_revision(_graph(active), _graph(stale, other), "replan")
+    assert not errors and not g.next_to_start(adopted, free_gpus=2)
+    assert adopted.by_id()["live"].satisfies == ["core:boot@tp1"]
+    other.touches = ["models/../elsewhere/file.py"]
+    assert g.validate(_graph(other), allowed_paths=["models/"])
 
 
 def test_round_trip_preserves_every_field_and_an_unknown_version_is_rejected(tmp_path):
@@ -114,7 +112,6 @@ def test_round_trip_preserves_every_field_and_an_unknown_version_is_rejected(tmp
         slug="qwen3-30b-a3b-sm_103-tp1",
         branch="trtllm-modeling-v2/qwen3-30b-a3b-sm_103-tp1",
         devices=[2, 3],
-        tune={"phase": "campaign"},
     )
     save_state(path, original)
     assert load_state(path) == original

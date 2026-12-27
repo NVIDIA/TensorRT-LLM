@@ -21,13 +21,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from diffusers import FlowMatchEulerDiscreteScheduler, UniPCMultistepScheduler
+from cosmos3_fixtures import bare_resolver
+from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import COSMOS3_EXTRA_SPECS
-from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
-    Cosmos3OmniMoTPipeline,
-    _transfer_flow_shift,
-)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
     Cosmos3SamplingPolicy,
     SamplingSchedule,
@@ -370,8 +369,16 @@ NATIVE_FRAMEWORK_FIXTURES = {
 }
 
 
-def _policy(*, native_flow_schedule: bool = False) -> tuple[Cosmos3SamplingPolicy, object]:
-    base = UniPCMultistepScheduler.from_config(BASE_UNIPC_CONFIG)
+def _unipc_scheduler(config: dict[str, object], **overrides: object) -> UniPCMultistepScheduler:
+    scheduler = UniPCMultistepScheduler.from_config(config, **overrides)
+    assert isinstance(scheduler, UniPCMultistepScheduler)
+    return scheduler
+
+
+def _policy(
+    *, native_flow_schedule: bool = False
+) -> tuple[Cosmos3SamplingPolicy, UniPCMultistepScheduler]:
+    base = _unipc_scheduler(BASE_UNIPC_CONFIG)
     return Cosmos3SamplingPolicy.from_scheduler(
         base, native_flow_schedule=native_flow_schedule
     ), base
@@ -379,7 +386,9 @@ def _policy(*, native_flow_schedule: bool = False) -> tuple[Cosmos3SamplingPolic
 
 def _distilled_policy() -> Cosmos3SamplingPolicy:
     scheduler = FlowMatchEulerDiscreteScheduler.from_config(DISTILLED_CONFIG)
-    return Cosmos3SamplingPolicy.from_scheduler(scheduler)
+    return Cosmos3SamplingPolicy.from_scheduler(
+        scheduler, fixed_sigmas=tuple(DISTILLED_CONFIG["fixed_step_sampler_config"]["t_list"])
+    )
 
 
 def _resolve(policy, *, sigma_grid=None, flow_shift=None, mode_flow_shift=1.0, mode_karras=None):
@@ -470,9 +479,7 @@ class TestDiffusersGrid:
         scheduler = _programmed(
             policy, base, _resolve(policy, sigma_grid="diffusers", flow_shift=10.0), 35
         )
-        reference = UniPCMultistepScheduler.from_config(
-            BASE_UNIPC_CONFIG, flow_shift=10.0, use_karras_sigmas=False
-        )
+        reference = _unipc_scheduler(BASE_UNIPC_CONFIG, flow_shift=10.0, use_karras_sigmas=False)
         reference.set_timesteps(35, device="cpu")
         assert torch.equal(scheduler.timesteps, reference.timesteps)
         assert torch.equal(scheduler.sigmas, reference.sigmas)
@@ -495,7 +502,7 @@ class TestKarrasGrid:
     def test_matches_the_checkpoint_karras_grid(self):
         policy, base = _policy()
         scheduler = _programmed(policy, base, _resolve(policy, sigma_grid="karras"), 35)
-        reference = UniPCMultistepScheduler.from_config(BASE_UNIPC_CONFIG)
+        reference = _unipc_scheduler(BASE_UNIPC_CONFIG)
         reference.set_timesteps(35, device="cpu")
         assert scheduler.config.use_karras_sigmas is True
         assert torch.equal(scheduler.timesteps, reference.timesteps)
@@ -513,7 +520,7 @@ class TestKarrasGrid:
         assert schedule.grid == "karras"
         assert schedule.use_karras_sigmas is True
         scheduler = _programmed(policy, base, schedule, 35)
-        reference = UniPCMultistepScheduler.from_config(BASE_UNIPC_CONFIG)
+        reference = _unipc_scheduler(BASE_UNIPC_CONFIG)
         reference.set_timesteps(35, device="cpu")
         assert torch.equal(scheduler.sigmas, reference.sigmas)
 
@@ -531,7 +538,7 @@ class TestOmittedSelector:
         )
         assert not schedule.inactive_flow_shift
         scheduler = _programmed(policy, base, schedule, 35)
-        reference = UniPCMultistepScheduler.from_config(BASE_UNIPC_CONFIG)
+        reference = _unipc_scheduler(BASE_UNIPC_CONFIG)
         reference.set_timesteps(35, device="cpu")
         assert scheduler is base
         assert torch.equal(scheduler.sigmas, reference.sigmas)
@@ -545,9 +552,7 @@ class TestOmittedSelector:
             False,
         )
         scheduler = _programmed(policy, base, schedule, 35)
-        reference = UniPCMultistepScheduler.from_config(
-            BASE_UNIPC_CONFIG, flow_shift=10.0, use_karras_sigmas=False
-        )
+        reference = _unipc_scheduler(BASE_UNIPC_CONFIG, flow_shift=10.0, use_karras_sigmas=False)
         reference.set_timesteps(35, device="cpu")
         assert torch.equal(scheduler.sigmas, reference.sigmas)
 
@@ -557,9 +562,7 @@ class TestOmittedSelector:
         schedule = _resolve(policy, mode_flow_shift=3.0, mode_karras=mode_karras)
         assert schedule.grid == "checkpoint_native_flow"
         scheduler = _programmed(policy, base, schedule, 35)
-        legacy = UniPCMultistepScheduler.from_config(
-            BASE_UNIPC_CONFIG, flow_shift=3.0, use_karras_sigmas=False
-        )
+        legacy = _unipc_scheduler(BASE_UNIPC_CONFIG, flow_shift=3.0, use_karras_sigmas=False)
         legacy.set_timesteps(35, device="cpu", sigmas=np.linspace(1.0 - 1.0 / 1000, 0.0, 36)[:-1])
         assert torch.equal(scheduler.timesteps, legacy.timesteps)
         assert torch.equal(scheduler.sigmas, legacy.sigmas)
@@ -618,7 +621,7 @@ class TestRequestContract:
         ],
     )
     def test_native_requires_default_flow_settings(self, override):
-        base = UniPCMultistepScheduler.from_config({**BASE_UNIPC_CONFIG, **override})
+        base = _unipc_scheduler({**BASE_UNIPC_CONFIG, **override})
         policy = Cosmos3SamplingPolicy.from_scheduler(base)
         with pytest.raises(ValueError, match="default flow settings"):
             _resolve(policy, sigma_grid="native", flow_shift=10.0)
@@ -631,7 +634,7 @@ class TestRequestContract:
             _resolve(_distilled_policy(), sigma_grid=grid)
 
     def test_non_flow_scheduler_rejects_an_explicit_grid(self):
-        base = UniPCMultistepScheduler.from_config({**BASE_UNIPC_CONFIG, "use_flow_sigmas": False})
+        base = _unipc_scheduler({**BASE_UNIPC_CONFIG, "use_flow_sigmas": False})
         policy = Cosmos3SamplingPolicy.from_scheduler(base)
         with pytest.raises(ValueError, match="use_flow_sigmas"):
             _resolve(policy, sigma_grid="native", flow_shift=10.0)
@@ -770,7 +773,7 @@ class TestUnusableSigmas:
         assert torch.isfinite(_trajectory(_programmed(policy, base, schedule, 35))).all()
 
     def test_non_flow_sigmas_may_exceed_one(self):
-        base = UniPCMultistepScheduler.from_config(
+        base = _unipc_scheduler(
             {**BASE_UNIPC_CONFIG, "use_flow_sigmas": False, "use_karras_sigmas": False}
         )
         policy = Cosmos3SamplingPolicy.from_scheduler(base)
@@ -787,6 +790,7 @@ def _bare_pipeline(policy, base) -> Cosmos3OmniMoTPipeline:
     pipeline._base_scheduler = base
     pipeline._scheduler_cache = {}
     pipeline.family = QWEN3_RECIPE.name
+    pipeline.resolver = bare_resolver(QWEN3_RECIPE.name, flow_shift=1.0)
     pipeline._device = torch.device("cpu")
     pipeline.transformer = SimpleNamespace(device=torch.device("cpu"))
     return pipeline
@@ -860,7 +864,7 @@ class TestRequestPath:
         assert pipeline.scheduler.config.use_karras_sigmas is False
         assert ("native", 10.0, "video") in pipeline._scheduler_cache
         # The checkpoint scheduler is untouched; the next omitted request uses it again.
-        assert base.config.use_karras_sigmas is True
+        assert base.config["use_karras_sigmas"] is True
         with pytest.raises(_StopAfterTokenize):
             _forward(pipeline)
         assert pipeline.scheduler is base
@@ -914,7 +918,7 @@ class TestRequestPath:
         policy, base = _policy()
         pipeline = _request_pipeline(policy, base)
         for stream in ("audio", "action"):
-            copy_ = UniPCMultistepScheduler.from_config(base.config)
+            copy_ = _unipc_scheduler(base.config)
             setattr(pipeline, f"{stream}_scheduler", copy_)
             setattr(pipeline, f"_base_{stream}_scheduler", copy_)
         with pytest.raises(_StopAfterTokenize):
@@ -924,6 +928,16 @@ class TestRequestPath:
             assert scheduler.config.use_karras_sigmas is False
         assert {key[2] for key in pipeline._scheduler_cache} == {"video", "audio", "action"}
         assert {key[0] for key in pipeline._scheduler_cache} == {"native"}
+
+    def test_native_checkpoint_without_a_shift_keeps_its_linear_grid(self):
+        policy, base = _policy(native_flow_schedule=True)
+        pipeline = _request_pipeline(policy, base)
+        pipeline.resolver = bare_resolver(QWEN3_RECIPE.name)
+        assert pipeline.resolver.flow_shift() is None
+        with pytest.raises(_StopAfterTokenize):
+            _forward(pipeline)
+        assert pipeline.scheduler.config.use_karras_sigmas is False
+        assert float(pipeline.scheduler.config.flow_shift) == policy.checkpoint_flow_shift
 
     def test_v2v_honors_an_explicit_grid(self):
         policy, base = _policy()
@@ -979,7 +993,7 @@ class TestTransferRequestPath:
         policy, base = _policy()
         pipeline = self._pipeline(policy, base, captured)
         preset = _transfer_config()
-        assert not preset.flow_shift_explicit
+        assert preset.flow_shift is None
         _forward(
             pipeline,
             video=_V2V_FIXTURE_MP4.read_bytes(),
@@ -987,8 +1001,7 @@ class TestTransferRequestPath:
             sigma_grid="karras",
         )
         assert captured["schedule"].grid == "karras"
-        explicit = _transfer_config(flow_shift=preset.flow_shift)
-        assert explicit.flow_shift_explicit
+        explicit = _transfer_config(flow_shift=10.0)
         with pytest.raises(ValueError, match="no effect"):
             _forward(
                 pipeline,
@@ -1016,7 +1029,7 @@ class TestTransferRequestPath:
         pipeline = self._pipeline(policy, base, captured)
         _forward(pipeline, video=_V2V_FIXTURE_MP4.read_bytes(), transfer_config=_transfer_config())
         assert captured["schedule"].grid == "diffusers"
-        assert captured["schedule"].flow_shift == _transfer_flow_shift(_transfer_config())
+        assert captured["schedule"].flow_shift == 10.0
         assert not captured["schedule"].flow_shift_explicit
 
     @pytest.mark.parametrize(
@@ -1032,7 +1045,7 @@ class TestTransferRequestPath:
     ):
         captured = {}
         policy = policy_factory()
-        base = UniPCMultistepScheduler.from_config(BASE_UNIPC_CONFIG)
+        base = _unipc_scheduler(BASE_UNIPC_CONFIG)
         pipeline = self._pipeline(policy, base, captured)
         with pytest.raises(ValueError, match=match):
             _forward(

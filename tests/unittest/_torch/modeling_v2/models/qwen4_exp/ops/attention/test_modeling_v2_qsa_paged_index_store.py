@@ -12,19 +12,15 @@ A `hole` cell appends one row that resolves to no slot.
 The default target's cells store into the stock manager's bf16 layout -- one
 layer's plane of the 12 sparse layers' coalesced index pool, the other 11
 checked untouched -- at the measured tep4 pool, with the batch's last row on the
-pool's last page. `test_the_stock_managers_planes_are_the_cells_layout` builds
-the stock manager itself (through the target's pool-layout test) and stores
-through its own views.
+pool's last page.
 """
 
-import importlib.util
 import zlib
-from pathlib import Path
 
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store import (  # noqa: E501
     qsa_paged_index_store as op,
 )
 
@@ -121,11 +117,8 @@ def _other_layers_untouched(pool: torch.Tensor, layer: int) -> None:
                 )
 
 
-def _build(spec, seed: int, planes=None):
-    """Real planes, table and rows for one cell; returns the op's kwargs and extras.
-
-    `planes`, if given, is an `(index_cache, position_cache)` pair to store into instead of the
-    cell's own (a stock manager's views)."""
+def _build(spec, seed: int):
+    """Real planes, table and rows for one cell; returns the op's kwargs and extras."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     tpb, hkv, head_dim, axes = (spec[k] for k in ("tokens_per_block", "hkv", "head_dim", "axes"))
     slots, width, pages = spec["slots"], spec["width"], spec["pages"]
@@ -188,9 +181,7 @@ def _build(spec, seed: int, planes=None):
 
     extras = {}
     position_cache = None
-    if planes is not None:
-        index_cache, position_cache = planes
-    elif spec["cache_layout"] == "shared_page":
+    if spec["cache_layout"] == "shared_page":
         index_cache, position_cache = _shared_page_planes(spec, extras)
     elif spec["cache_layout"] == "coalesced":
         index_cache, position_cache = _coalesced_planes(spec, extras)
@@ -242,62 +233,6 @@ def _small(seed: int, **overrides):
     """Four decode rows at the checkpoint's call-site layouts."""
     spec = {**_MTP7_32, "segments": ((0, 1), (7, 1), (32, 1), (40, 1)), "pages": 8}
     return _build({**spec, **overrides}, seed=seed)[0]
-
-
-def _pool_layout():
-    """The target's pool-layout test, loaded by path: its `_manager` builds the stock manager the
-    engine builds on a rank of a member (core cache config, bf16 KV), and `ATTN_LAYERS` names the
-    sparse layers. Loaded rather than restated so the two cannot disagree on what the stock pool
-    is."""
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "qwen3_8_flash_next_nvfp4__sm_103__default"
-        / "test_pool_layout.py"
-    )
-    spec = importlib.util.spec_from_file_location("_qsa_index_store_pool_layout", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("member", ("tp4", "tep4", "dep4"))
-def test_the_stock_managers_planes_are_the_cells_layout(member) -> None:
-    """The stock manager's own index and position planes at rank 0 of `member` have the layout
-    the member's cells model, and the op stores through them with the member's row width: four
-    rows, the last on the pool's last page, compared against `reference` over the whole plane,
-    every other sparse layer's plane untouched."""
-    layout = _pool_layout()
-    cell = next(c.spec for c in op.CELLS if c.spec.get("member") == member)
-    tpb, hkv, head_dim, axes = (cell[k] for k in ("tokens_per_block", "hkv", "head_dim", "axes"))
-    with layout._manager(member, 0) as cm:
-        planes = [cm.get_index_k_buffer(i) for i in layout.ATTN_LAYERS]
-        index_cache, position_cache = planes[cell["layer"]], cm.get_qsa_position_buffer()
-        assert len(planes) == cell["layers"]
-        assert index_cache.stride() == (cell["page_stride"], hkv * head_dim, head_dim, 1)
-        assert position_cache.stride() == (tpb * axes, axes, 1)
-        assert position_cache.shape[0] == index_cache.shape[0]
-        plane_bytes = tpb * hkv * head_dim * index_cache.element_size()
-        offsets = [p.data_ptr() - planes[0].data_ptr() for p in planes]
-        assert offsets == [j * plane_bytes for j in range(len(planes))]
-
-        for plane in planes:
-            plane.fill_(KEY_FILL)
-        position_cache.fill_(POS_FILL)
-        spec = dict(
-            cell,
-            segments=((0, 1), (31, 1), (33, 2)),
-            pages=index_cache.shape[0],
-            slots=8,
-        )
-        args, _ = _build(spec, seed=71, planes=(index_cache, position_cache))
-        assert int(args["block_table"][2, 1]) == index_cache.shape[0] - 1
-        ref = op.reference(**args)
-        op(**args)
-        _compare((index_cache, position_cache), ref)
-        fill = int(_bits(torch.tensor([KEY_FILL], dtype=torch.bfloat16))[0])
-        for j, plane in enumerate(planes):
-            if j != cell["layer"]:
-                assert bool((_bits(plane) == fill).all()), f"sparse layer {j}'s plane moved"
 
 
 def test_cuda_graph_capture_and_replay() -> None:

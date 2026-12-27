@@ -25,9 +25,9 @@ import pytest
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
-from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
 from tensorrt_llm.llmapi import DFlashDecodingConfig
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="DFlash worker allocates CUDA context-cache buffers"
@@ -61,6 +61,72 @@ class _FakeDraftModel:
         return ["causal decode"] * 2
 
 
+def test_fp8_managed_history_keeps_fused_generation_preparation() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling import (
+        DFlashWorker as HelixWorker,
+    )
+
+    class LatentDraft(_FakeDraftModel):
+        _kv_factor = 1
+        _paged_ctx_cache = True
+        _uses_lilicorr = False
+        runtime_shape: tuple[int, int] | None = None
+
+        def bind_runtime(self, tokens: int, page_size: int) -> None:
+            self.runtime_shape = (tokens, page_size)
+
+    draft = LatentDraft(attention_backend="VANILLA")
+    worker = HelixWorker(DFlashDecodingConfig(max_draft_len=7), Mapping())
+    worker.set_draft_model(draft)
+    pool = torch.empty((2, 4, 1, 1, 32, 64), dtype=torch.float8_e4m3fn, device="cuda")
+    manager = SimpleNamespace(
+        has_standalone_draft_cache=True,
+        tokens_per_block=32,
+        draft_max_blocks_per_seq=3,
+        get_draft_buffers=lambda i, kv_layout: pool[i],
+    )
+    metadata = SimpleNamespace(
+        num_seq_slots=2,
+        runtime_draft_len=7,
+        captured_hidden_states=torch.empty(8, 64, device="cuda"),
+    )
+    worker._lazy_init_ctx_buffers(draft, metadata, SimpleNamespace(max_seq_len=64), manager)
+    assert draft.runtime_shape == (16, manager.tokens_per_block)
+    assert worker._fused_gen_prepare_applies(metadata)
+
+
+def test_projected_capture_and_plain_fallback_across_graph_buckets() -> None:
+    metadata = DFlashSpecMetadata(
+        max_num_requests=2,
+        max_num_tokens=8,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        hidden_size=16,
+        layers_to_capture=[3, 1, 2],
+        project_captures=True,
+    )
+    bucket = metadata.create_cuda_graph_metadata(1)
+    assert metadata.captured_hidden_states is bucket.captured_hidden_states is None
+    hidden = torch.arange(64, dtype=torch.bfloat16, device="cuda").reshape(4, 16)
+    identity = torch.eye(16, device="cuda", dtype=torch.bfloat16)
+    for view in (bucket, metadata):
+        view.bind_capture_projection([2 * identity, identity, 3 * identity])
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(view.get_projected_captures(4), 2 * hidden.float())
+    assert metadata.projected_captures is bucket.projected_captures
+    for view in (bucket, metadata):
+        view.bind_capture_projection(None)
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(
+            view.get_hidden_states(4), torch.cat([2 * hidden, hidden, -hidden], dim=1)
+        )
+    assert metadata.captured_hidden_states is bucket.captured_hidden_states
+
+
 def test_trtllm_backend_builds_private_paged_context_cache(monkeypatch):
     monkeypatch.setattr(
         "tensorrt_llm._torch.speculative.dflash.validate_dflash_trtllm_gen_runtime",
@@ -70,7 +136,7 @@ def test_trtllm_backend_builds_private_paged_context_cache(monkeypatch):
     worker = DFlashWorker(config, Mapping())
     draft_model = _FakeDraftModel()
     worker.set_draft_model(draft_model)
-    spec_metadata = SimpleNamespace(max_num_requests=2)
+    spec_metadata = SimpleNamespace(max_num_requests=2, num_seq_slots=2)
     attn_metadata = SimpleNamespace(max_seq_len=64)
 
     worker._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata)
@@ -86,6 +152,54 @@ def test_trtllm_backend_builds_private_paged_context_cache(monkeypatch):
         [3, 4, 5],
         [6, 7, 8],
     ]
+
+
+def test_context_cache_spans_the_full_seq_slot_pool_on_a_graph_bucket(monkeypatch):
+    """The context cache is sized by num_seq_slots, not by a narrowed graph bucket."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.speculative.dflash.validate_dflash_trtllm_gen_runtime",
+        lambda **kwargs: None,
+    )
+    config = DFlashDecodingConfig(max_draft_len=7, attention_backend="TRTLLM")
+    worker = DFlashWorker(config, Mapping())
+    draft_model = _FakeDraftModel()
+    worker.set_draft_model(draft_model)
+    spec_metadata = SimpleNamespace(max_num_requests=1, num_seq_slots=4)
+    attn_metadata = SimpleNamespace(max_seq_len=64)
+
+    worker._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata)
+
+    # Four request slots plus one scratch slot, three pages each.
+    assert worker._dummy_slot == 4
+    assert list(worker._free_slots) == [0, 1, 2, 3]
+    assert worker._ctx_kv_buf.shape == (2, 15, 2, 1, 32, 64)
+    assert worker._ctx_len.shape == (5,)
+    assert worker._batch_to_slot_buffer.tensor.shape == (4,)
+
+
+def test_paired_reuse_fallback_raises_under_repurposed_helix_mapping(monkeypatch) -> None:
+    """A paired draft pool with no draft block offsets in the metadata falls back
+    to the private arena. Under the worker's repurposed Helix mapping the
+    initialization raises, and raises again on the next forward."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.speculative.dflash.validate_dflash_trtllm_gen_runtime",
+        lambda **kwargs: None,
+    )
+    mapping = Mapping(
+        world_size=8, rank=0, tp_size=4, cp_size=2, cp_config={"cp_type": CpType.HELIX}
+    ).repurpose_helix_cp_to_tp()
+    config = DFlashDecodingConfig(max_draft_len=7, attention_backend="TRTLLM")
+    worker = DFlashWorker(config, mapping)
+    draft_model = _FakeDraftModel()
+    worker.set_draft_model(draft_model)
+    paired = SimpleNamespace(enable_joint_kv_cache_reuse=True, max_seq_len=64)
+    spec_metadata = SimpleNamespace(max_num_requests=2, num_seq_slots=2)
+    attn_metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace(max_seq_len=64))
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Helix context parallelism"):
+            worker._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata, paired)
+    assert not worker._ctx_buf_inited
 
 
 def test_generation_step_keeps_the_dummy_slot_context_empty():
@@ -136,6 +250,7 @@ def test_generation_step_keeps_the_dummy_slot_context_empty():
     spec_metadata = SimpleNamespace(
         hidden_size=hidden,
         runtime_draft_len=max_draft_len,
+        is_ragged_verify=False,
         get_hidden_states=lambda num_tokens: captured[:num_tokens],
     )
     attn_metadata = SimpleNamespace(
@@ -165,3 +280,24 @@ def test_generation_step_keeps_the_dummy_slot_context_empty():
         real_len = 5 + 2 * (step + 1)
         assert worker._ctx_len.tolist() == [real_len, 0, 0]
         assert inputs["num_ctx_per_req"].tolist() == [real_len, 0]
+
+
+def test_ragged_step_gathers_each_requests_target_rows_by_window():
+    """A ragged step packs fewer target rows per request; past its window a request repeats
+    its last row, so the K + 1 rows per request stay request-major."""
+    max_draft_len = 3
+    config = DFlashDecodingConfig(
+        max_draft_len=max_draft_len, attention_backend="TRTLLM", mask_token_id=0
+    )
+    worker = DFlashWorker(config, Mapping())
+    # One context token, then generation requests verifying 2 and 4 tokens.
+    captured = torch.arange(7, dtype=torch.float32).unsqueeze(1)
+    spec_metadata = SimpleNamespace(
+        is_ragged_verify=True,
+        qo_indptr=torch.tensor([0, 2, 6]),
+        verify_lens=torch.tensor([2, 4]),
+    )
+
+    rows = worker._gen_target_rows(captured, spec_metadata, gen_start=1, num_gens=2)
+
+    assert rows.squeeze(1).tolist() == [1, 2, 2, 2, 3, 4, 5, 6]

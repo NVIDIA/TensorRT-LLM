@@ -17,6 +17,8 @@
 #pragma once
 
 #include "FmhaOptions.h"
+#include <climits>
+#include <filesystem>
 #include <unordered_map>
 
 #ifdef TLLM_GEN_EXPORT_INTERFACE
@@ -180,19 +182,28 @@ public:
   using ModuleCache = std::unordered_map<std::string, std::tuple<CUmodule, CUfunction>>;
   enum class KernelCacheStatus { Unknown, CacheHit, CacheMiss };
 
-  FmhaInterface(bool exportsCubin = false, int32_t numRotations = 1, bool verbose = false)
-    : mExportsCubin(exportsCubin)
+  FmhaInterface(std::string const& execDir,
+                bool exportsCubin = false,
+                int32_t numRotations = 1,
+                bool verbose = false,
+                bool enableDiskCache = false)
+    : mExecDir(resolveExecDir(execDir))
+    , mExportsCubin(exportsCubin)
     , mNumRotations(numRotations)
     , mVerbose(verbose) {
     setVerbose(verbose);
+    TLLM_CHECK_ERROR(std::filesystem::is_directory(mExecDir), "JIT execDir is not a directory");
+    mEnableDiskCache = enableDiskCache && initializeJitCache();
   }
 
-  // Set the verbosity level for logging. When false, TLLM_LOG_INFO messages are suppressed.
-  void setVerbose(bool verbose);
-
-  KernelCacheStatus generateAndCompileKernel(FmhaConfig& fmhaConfig) const;
+  KernelCacheStatus generateAndCompileKernel(FmhaConfig& fmhaConfig);
 
   std::string getKernelNameFromConfigs(FmhaConfig const& fmhaConfig) const;
+
+  // Optional disk caching uses $HOME/.cache/trtllm-gen by default, overridden by
+  // TRTLLM_GEN_JIT_CACHE_DIR. No total size limit or automatic cleanup is provided;
+  // cache size and cleanup of old signature directories must be managed manually.
+  bool isDiskCacheEnabled() const { return mEnableDiskCache; }
 
   int32_t run(FmhaConfig const& config,
               FmhaData& data,
@@ -200,9 +211,67 @@ public:
               int32_t multiProcessorCount,
               int32_t rotatedKernelInstanceIdx) const;
 
+  // Set the verbosity level for logging. When false, TLLM_LOG_INFO messages are suppressed.
+  void setVerbose(bool verbose);
+
+  // Canonicalize execDir when nested header paths fit within PATH_MAX. Only a
+  // kernel-pinned directory descriptor (/proc/self/fd/<fd>) is preserved as-is
+  // near or above PATH_MAX; relative paths and mutable symlinks are always
+  // canonicalized so installation identity stays bound to construction time.
+  static std::string resolveExecDir(std::string const& execDir) {
+    auto const isPinnedProcSelfFdDir = [](std::string const& candidate) -> bool {
+      constexpr char const kPrefix[] = "/proc/self/fd/";
+      constexpr std::size_t kPrefixLen = sizeof(kPrefix) - 1U;
+      if (candidate.size() <= kPrefixLen || candidate.compare(0U, kPrefixLen, kPrefix) != 0) {
+        return false;
+      }
+      for (std::size_t idx = kPrefixLen; idx < candidate.size(); ++idx) {
+        if (candidate[idx] < '0' || candidate[idx] > '9') {
+          return false;
+        }
+      }
+      std::error_code dirError;
+      return std::filesystem::is_directory(candidate, dirError) && !dirError;
+    };
+
+    std::error_code errorCode;
+    auto const canonicalDir = std::filesystem::canonical(execDir, errorCode);
+    if (!errorCode && !canonicalDir.empty()) {
+      auto const canonicalStr = canonicalDir.string();
+#ifdef PATH_MAX
+      constexpr std::size_t kPathLimit = static_cast<std::size_t>(PATH_MAX);
+#else
+      constexpr std::size_t kPathLimit = 4096U;
+#endif
+      constexpr std::size_t kNestedHeaderHeadroom = 160U;
+      if (canonicalStr.size() + kNestedHeaderHeadroom >= kPathLimit && isPinnedProcSelfFdDir(execDir)) {
+        return execDir;
+      }
+      return canonicalStr;
+    }
+    if (errorCode == std::errc::filename_too_long && isPinnedProcSelfFdDir(execDir)) {
+      return execDir;
+    }
+    throw std::filesystem::filesystem_error("cannot make canonical path", execDir, errorCode);
+  }
+
 private:
+
+  // Prepare the cache directory and signatures. Returns false if the disk cache cannot be used.
+  bool initializeJitCache();
+
+  // Whether the disk cache is currently in use.
+  bool mEnableDiskCache{false};
+  // The SHA-256 identifying the CUDA, CUTLASS and NVRTC versions.
+  std::string mEnvironmentSignature;
+  // The canonical directory that holds external header dependencies.
+  std::string mExecDir;
   // Whether to export the cubin file.
   bool mExportsCubin;
+  // The cache directory for this library and environment signature pair.
+  std::filesystem::path mJitCacheDirectory;
+  // The SHA-256 identifying the FMHA library build.
+  std::string mLibrarySignature;
   // The number of rotations
   int32_t mNumRotations;
   // Whether to log info messages.

@@ -19,6 +19,7 @@ import yaml
 
 from ..infra.compute.environment import RunEnvironment
 from ..infra.files import write_text_atomic
+from ..spec.derive import SPEC_DEC_ALGO, checkpoint_config_path
 from ..spec.task_schema import (
     TaskSchemaError,
     assembly_units,
@@ -26,7 +27,7 @@ from ..spec.task_schema import (
     members_for,
     parse_parallel_segment,
 )
-from ..spec.variants import _deep_merge, base_unit, is_variant, variants
+from ..spec.variants import base_unit, is_variant, variants
 
 
 class _Parser(argparse.ArgumentParser):
@@ -80,6 +81,8 @@ def _put(options: dict[str, Any], path: str, value: Any) -> None:
 
 def parse_runtime_flags(flags: Sequence[str]) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Public engine keys, sampling keys and chat rendering from workflow runtime flags."""
+    if not flags:
+        return {}, {}, False
     parser = _Parser(add_help=False, argument_default=argparse.SUPPRESS, allow_abbrev=False)
     for name, (_, kind) in _FLAGS.items():
         parser.add_argument(f"--{name}", type=kind)
@@ -116,76 +119,6 @@ def parse_runtime_flags(flags: Sequence[str]) -> tuple[dict[str, Any], dict[str,
         if batches is not None:
             options["cuda_graph_config"]["batch_sizes"] = batches
     return options, sampling, chat
-
-
-def declared_engine(options: Mapping[str, Any]) -> dict[str, Any]:
-    """Requested fields, never evidence that a worker actually applied them."""
-    declared = {}
-    names = {
-        "modeling_v2": "modeling_v2",
-        "max_seq_len": "max_seq_len",
-        "max_batch_size": "max_batch_size",
-        "max_num_tokens": "max_num_tokens",
-        "enable_chunked_prefill": "chunked_prefill",
-        "tensor_parallel_size": "tp",
-        "pipeline_parallel_size": "pp",
-        "moe_expert_parallel_size": "ep",
-        "enable_attention_dp": "attention_dp",
-    }
-    for key, field in names.items():
-        if key in options:
-            declared[field] = options[key]
-    if "disable_overlap_scheduler" in options:
-        declared["overlap_scheduler"] = not options["disable_overlap_scheduler"]
-    kv = options.get("kv_cache_config") or {}
-    for key, field in (
-        ("enable_block_reuse", "block_reuse"),
-        ("dtype", "kv_cache_dtype"),
-        ("mamba_ssm_cache_dtype", "mamba_ssm_cache_dtype"),
-    ):
-        if key in kv:
-            declared[field] = kv[key]
-    if "mamba_state_config" in kv:
-        state = kv["mamba_state_config"] or {}
-        declared["mamba_snapshot"] = {
-            "periodic_snapshot_interval": state.get("periodic_snapshot_interval", 0),
-            "additional_snapshot_offsets_from_start": state.get(
-                "additional_snapshot_offsets_from_start", []
-            ),
-            "additional_snapshot_offsets_from_end": state.get(
-                "additional_snapshot_offsets_from_end", []
-            ),
-        }
-    if "cuda_graph_config" in options:
-        graph = options["cuda_graph_config"]
-        declared["cuda_graph"] = (
-            None
-            if graph is None
-            else {
-                **(
-                    {"batch_sizes": sorted(graph["batch_sizes"])}
-                    if graph.get("batch_sizes")
-                    else {}
-                ),
-                **(
-                    {"max_batch_size": graph["max_batch_size"]}
-                    if graph.get("max_batch_size")
-                    else {}
-                ),
-                "enable_padding": graph.get("enable_padding", False),
-            }
-        )
-    if "speculative_config" in options:
-        spec = options["speculative_config"]
-        declared["speculative"] = (
-            None
-            if spec is None
-            else {
-                "algorithm": spec["decoding_type"],
-                "max_draft_len": spec.get("max_draft_len", spec.get("num_nextn_predict_layers", 1)),
-            }
-        )
-    return declared
 
 
 #: The checks' explicit scheduler-token default.
@@ -250,19 +183,13 @@ def share_batch(options: dict[str, Any], member: str | None, ranks: int | None =
         limit = min(limit or options["max_batch_size"], options["max_batch_size"])
     if limit is None:
         return
+    # A variant may supply this mapping directly from the spec.
+    graphs = options["cuda_graph_config"] = dict(graphs)
     if graphs.get("max_batch_size"):
         graphs["max_batch_size"] = limit
     if isinstance(graphs.get("batch_sizes"), list):
         kept = sorted({int(b) for b in graphs["batch_sizes"] if int(b) <= limit} | {limit})
         graphs["batch_sizes"] = kept
-
-
-def member_llm_api_overlay(member: str | None) -> dict[str, Any]:
-    """The LLM-API settings a member needs that its gate command cannot carry: attention DP."""
-    if not member:
-        return {}
-    kind, _ = parse_parallel_segment(member)
-    return {"enable_attention_dp": True} if kind == "dep" else {}
 
 
 #: Startup cost of a member's topology, cheapest first: ``tep`` partitions the
@@ -336,25 +263,47 @@ def checkpoint_remote_code(checkpoint: str | Path | None) -> bool:
 def launch_conflicts(task_data: Mapping[str, Any], unit: str | None) -> list[str]:
     """Refuse conflicting input spellings before a check constructs its public options."""
     flags, _, _ = parse_runtime_flags(resolve_runtime(task_data, unit).get("extra_flags") or ())
-    options = _unit_options(task_data, unit)
+    return _option_conflicts(flags, _unit_options(task_data, unit))
 
-    def differences(left: Mapping[str, Any], right: Mapping[str, Any], path: str = "") -> list[str]:
-        errors = []
-        for key in left.keys() & right.keys():
-            name = f"{path}.{key}" if path else key
-            if isinstance(left[key], Mapping) and isinstance(right[key], Mapping):
-                errors.extend(differences(left[key], right[key], name))
-            elif left[key] != right[key]:
-                errors.append(
-                    f"{name}: runtime.extra_flags asks {left[key]!r}, options file asks {right[key]!r}"
-                )
-        return errors
 
-    return differences(flags, options)
+def _option_conflicts(
+    flags: Mapping[str, Any], options: Mapping[str, Any], path: str = ""
+) -> list[str]:
+    errors = []
+    for key in flags.keys() & options.keys():
+        name = f"{path}.{key}" if path else key
+        if isinstance(flags[key], Mapping) and isinstance(options[key], Mapping):
+            errors.extend(_option_conflicts(flags[key], options[key], name))
+        elif flags[key] != options[key]:
+            errors.append(
+                f"{name}: runtime.extra_flags asks {flags[key]!r}, options file asks {options[key]!r}"
+            )
+    return errors
 
 
 def _unit_options(task_data: Mapping[str, Any], unit: str | None) -> dict[str, Any]:
-    return load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    options = load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    if is_variant(task_data, unit):
+        options = merge_options(
+            options, variants(task_data)[str(unit)].get("llm_api_options") or {}
+        )
+    return checkpoint_options(task_data, options)
+
+
+def checkpoint_options(task_data: Mapping[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """Set the loader a native checkpoint requires, including after test-specific overrides."""
+    checkpoint = task_data.get("checkpoint_path")
+    if checkpoint and checkpoint_config_path(checkpoint).name == "params.json":
+        if options.setdefault("checkpoint_format", "mistral") != "mistral":
+            raise ValueError(f"{checkpoint}/params.json requires checkpoint_format: mistral")
+    return options
+
+
+def evaluator_kwargs(
+    spec: Mapping[str, Any], overrides: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The effective benchmark protocol in a unit or variant spec, with its test overrides."""
+    return {**((spec.get("accuracy") or {}).get("evaluator_kwargs") or {}), **(overrides or {})}
 
 
 def merge_options(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
@@ -364,7 +313,7 @@ def merge_options(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[s
         if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
             merged[key] = merge_options(merged[key], value)
         else:
-            merged[key] = value
+            merged[key] = copy.deepcopy(value)
     return merged
 
 
@@ -376,7 +325,7 @@ def speculation_flags(features: Any, *, max_draft_len: int = 1) -> list[str]:
     weights drafts garbage that verification rejects, which passes accuracy.
     """
     names = {str(f).lower() for f in (features or ())}
-    for feature, algo in (("mtp", "MTP"), ("eagle3", "Eagle3"), ("dspark", "DSPARK")):
+    for feature, algo in SPEC_DEC_ALGO.items():
         if feature in names:
             return [f"--spec_decode_algo={algo}", f"--spec_decode_max_draft_len={max_draft_len}"]
     return []
@@ -390,14 +339,11 @@ def resolve_max_draft_len(accuracy: Mapping[str, Any], unit: str | None) -> int:
     the engine resolves it: ``max_draft_len``, its deprecated MTP alias
     ``num_nextn_predict_layers``, and a DSpark drafter's ``block_size``.
     """
-    options = resolve_llm_api_options(accuracy, unit)
-    if not options:
-        return 1
-    source = Path(options)
-    if not source.is_file():
-        return 1
-    data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
-    spec = data.get("speculative_config") or {}
+    options = load_llm_api_options(resolve_llm_api_options(accuracy, unit))
+    return _draft_len(options.get("speculative_config") or {})
+
+
+def _draft_len(spec: Mapping[str, Any]) -> int:
     for key in ("max_draft_len", "num_nextn_predict_layers", "block_size"):
         try:
             return max(1, int(spec[key]))
@@ -429,7 +375,7 @@ def load_llm_api_options(path: str | Path | None) -> dict[str, Any]:
 # ------------------------------------------------------------ CUDA-graph capture
 #
 # All checks receive the same public configuration. These CPU-only previews
-# support preflight and planning; only worker observations attest actual capture.
+# support preflight and planning; they are not what an engine captured.
 
 #: The capture limit ``CudaGraphConfig`` uses when neither ``batch_sizes`` nor
 #: ``max_batch_size`` is set (``BaseCudaGraphConfig.validate_base_cuda_graph_config``).
@@ -607,7 +553,7 @@ def _launch_configurations(
     for name, entry in variants(task_data).items():
         unit = base_unit(task_data, name)
         path = resolve_llm_api_options(accuracy, unit)
-        options = _deep_merge(load_llm_api_options(path), entry.get("llm_api_options") or {})
+        options = merge_options(load_llm_api_options(path), entry.get("llm_api_options") or {})
         # The members it resolves are not read here, so any world size does.
         spec = variant_spec(task_data, name, world_size=1)
         configurations.append(
@@ -695,22 +641,6 @@ def launch_kv_caches(task_data: Mapping[str, Any]) -> list[LaunchKvCache]:
     return launches
 
 
-def engine_declaration(config: Mapping[str, Any], *, mode: str | None) -> dict[str, Any]:
-    """The exact public options sent to the engine, separate from actual facts."""
-    options = dict(config["llm"])
-    if mode:
-        options["modeling_v2"] = mode
-    return declared_engine(options)
-
-
-def llm_api_block_reuse(options: Mapping[str, Any]) -> bool:
-    """Whether LLM-API ``options`` ask for KV-cache block reuse (``enable_block_reuse``, default on)."""
-    kv_cache = options.get("kv_cache_config")
-    if not isinstance(kv_cache, Mapping):
-        return True
-    return bool(kv_cache.get("enable_block_reuse", True))
-
-
 def check_configuration(
     task_data: Mapping[str, Any],
     environment: RunEnvironment,
@@ -719,6 +649,7 @@ def check_configuration(
     features: Any | None,
     max_tokens: int,
     member: str | None,
+    use_accuracy_limits: bool = False,
 ) -> dict[str, Any]:
     """One public API configuration for request and eval checks.
 
@@ -727,10 +658,10 @@ def check_configuration(
     """
     runtime = resolve_runtime(task_data, unit)
     extra, sampling, chat = parse_runtime_flags(runtime.get("extra_flags") or ())
-    conflicts = launch_conflicts(task_data, unit)
+    options = _unit_options(task_data, unit)
+    conflicts = _option_conflicts(extra, options)
     if conflicts:
         raise ValueError(f"{unit}: conflicting check inputs: " + "; ".join(conflicts))
-    options = merge_options(_unit_options(task_data, unit), extra)
     for switch, key, default in (
         ("chunked_prefill", "enable_chunked_prefill", False),
         ("overlap_scheduler", "disable_overlap_scheduler", True),
@@ -753,7 +684,7 @@ def check_configuration(
         options["cuda_graph_config"] = {} if runtime.get("cuda_graph") else None
     # Explicit extra flags are the final runtime spelling, validated at preflight.
     options = merge_options(options, extra)
-    options.setdefault("max_num_tokens", 8192)
+    options.setdefault("max_num_tokens", DEFAULT_MAX_NUM_TOKENS)
     options.setdefault("max_batch_size", 2048)
     options.setdefault("kv_cache_config", {}).setdefault("free_gpu_memory_fraction", 0.9)
     if checkpoint_remote_code(task_data.get("checkpoint_path")):
@@ -767,17 +698,16 @@ def check_configuration(
         moe_expert_parallel_size=size if kind in ("tep", "dep") else 1,
         enable_attention_dp=kind == "dep",
     )
+    if use_accuracy_limits:
+        accuracy = task_data.get("accuracy") or {}
+        for key in ("max_seq_len", "max_batch_size"):
+            if accuracy.get(key) is not None:
+                options[key] = accuracy[key]
     share_batch(options, member or str(task_data["parallel"]), size)
     if features is None:
-        actual_unit = base_unit(task_data, unit) if is_variant(task_data, unit) else unit
-        features = (
-            features_through(task_data, actual_unit) if actual_unit else task_data.get("features")
-        )
+        features = features_through(task_data, unit) if unit else task_data.get("features")
     names = {str(f).lower() for f in features or ()}
-    algorithm = next(
-        (a for f, a in (("mtp", "MTP"), ("eagle3", "Eagle3"), ("dspark", "DSpark")) if f in names),
-        None,
-    )
+    algorithm = next((a for f, a in SPEC_DEC_ALGO.items() if f in names), None)
     if algorithm:
         speculative = options.setdefault("speculative_config", {})
         if speculative is None:
@@ -786,9 +716,7 @@ def check_configuration(
         if str(stated).lower() != algorithm.lower():
             raise ValueError(f"{unit}: {algorithm} feature conflicts with decoding_type {stated}")
         speculative["decoding_type"] = algorithm
-        speculative.setdefault(
-            "max_draft_len", resolve_max_draft_len(task_data.get("accuracy") or {}, unit)
-        )
+        speculative.setdefault("max_draft_len", _draft_len(speculative))
         if algorithm == "MTP":
             speculative.setdefault("speculative_model", str(task_data["checkpoint_path"]))
     else:
@@ -803,80 +731,24 @@ def check_configuration(
     return {"llm": options, "sampling": sampling, "apply_chat_template": chat}
 
 
-#: The runtime input flag each engine field is set by, as a variant's runtime block names it.
-_FLAG_FIELDS: dict[str, str] = {
-    "--kv_cache_dtype": "kv_cache_dtype",
-    "--mamba_ssm_cache_dtype": "mamba_ssm_cache_dtype",
-    "--max_num_tokens": "max_num_tokens",
-    "--enable_chunked_prefill": "chunked_prefill",
-    "--max_batch_size": "max_batch_size",
-    "--disable_kv_cache_reuse": "block_reuse",
-    "--use_cuda_graph": "cuda_graph",
-    "--cuda_graph_batch_sizes": "cuda_graph",
-    "--cuda_graph_padding_enabled": "cuda_graph",
-    "--spec_decode_algo": "speculative",
-    "--spec_decode_max_draft_len": "speculative",
-}
-
-
-#: The runtime-block switch each engine field is set by.
-_SWITCH_FIELDS: dict[str, str] = {
-    "chunked_prefill": "chunked_prefill",
-    "kv_cache_reuse": "block_reuse",
-    "cuda_graph": "cuda_graph",
-    "overlap_scheduler": "overlap_scheduler",
-}
-
-
-#: The LLM-API option each engine field is set by; ``kv_cache_config`` by key.
-_OPTION_FIELDS: dict[str, str] = {
-    "max_num_tokens": "max_num_tokens",
-    "enable_chunked_prefill": "chunked_prefill",
-    "max_batch_size": "max_batch_size",
-    "speculative_config": "speculative",
-    "cuda_graph_config": "cuda_graph",
-    "disable_overlap_scheduler": "overlap_scheduler",
-}
-
-
-_KV_FIELDS: dict[str, str] = {
-    "dtype": "kv_cache_dtype",
-    "mamba_ssm_cache_dtype": "mamba_ssm_cache_dtype",
-    "enable_block_reuse": "block_reuse",
-    "mamba_state_config": "mamba_snapshot",
-}
-
-
-#: What a variant setting this module cannot place is listed as.
-UNKNOWN = "?"
-
-
-def subject_fields(task_data: Mapping[str, Any], unit: str | None) -> tuple[str, ...]:
-    """The engine fields a configuration variant is about: those its overlay sets.
-
-    A setting no field expresses is listed as :data:`UNKNOWN`. A unit that is not a
-    variant is about none.
-    """
+def sets_chunking(task_data: Mapping[str, Any], unit: str | None) -> bool:
+    """Whether a configuration variant's overlay sets chunked prefill or ``max_num_tokens``."""
     if not is_variant(task_data, unit):
-        return ()
+        return False
     entry = variants(task_data)[str(unit)]
-    found: list[str] = []
     runtime = entry.get("runtime") or {}
-    for key in runtime:
-        if key != "extra_flags":
-            found.append(_SWITCH_FIELDS.get(str(key), UNKNOWN))
-    for flag in runtime.get("extra_flags") or ():
-        name = str(flag).split("=", 1)[0].split()[0] if str(flag).strip() else ""
-        found.append(_FLAG_FIELDS.get(name, UNKNOWN))
+    flags = {
+        str(f).split("=", 1)[0].split()[0]
+        for f in runtime.get("extra_flags") or ()
+        if str(f).strip()
+    }
     options = entry.get("llm_api_options") or {}
-    for key, value in options.items():
-        if key == "kv_cache_config" and isinstance(value, Mapping):
-            found.extend(_KV_FIELDS.get(str(k), UNKNOWN) for k in value)
-        else:
-            found.append(_OPTION_FIELDS.get(str(key), UNKNOWN))
-    if entry.get("env"):
-        found.append(UNKNOWN)
-    return tuple(dict.fromkeys(found))
+    return (
+        "chunked_prefill" in runtime
+        or bool(flags & {"--max_num_tokens", "--enable_chunked_prefill"})
+        or "max_num_tokens" in options
+        or "enable_chunked_prefill" in options
+    )
 
 
 def _per_unit(key: str, value: Any, name: str, chosen: Any) -> dict[str, Any]:
@@ -909,6 +781,15 @@ def _unit_discriminators(block: Any, unit: str) -> Mapping[str, Any]:
     return block
 
 
+def spec_for(
+    data: Mapping[str, Any], unit: str, world_size: int, *, options_dir: Path | None = None
+) -> Mapping[str, Any]:
+    """Resolve a unit or variant, materializing options only when a runner needs a file."""
+    if not is_variant(data, unit):
+        return data
+    return variant_spec(data, unit, world_size=world_size, options_dir=options_dir)
+
+
 def variant_spec(
     data: Mapping[str, Any],
     name: str,
@@ -922,8 +803,7 @@ def variant_spec(
     block, ``members``) then answers for the variant's name what it answers
     for its unit, except where the variant says otherwise. With
     ``options_dir`` the unit's LLM-API YAML merged with the variant's options
-    is written there; without it (compiling the contract) the options are not
-    resolved.
+    is written there. Case generation applies the same overlay in memory.
     """
     entry = variants(data)[name]
     unit = base_unit(data, name)
@@ -931,14 +811,16 @@ def variant_spec(
     accuracy = dict(out.get("accuracy") or {})
     for key, value in list(accuracy.items()):
         if isinstance(value, dict) and unit in value:
+            if key == "boot" and name in value:
+                # A variant can supply its own prompts even when its base has a boot workload.
+                continue
             value[name] = copy.deepcopy(value[unit])
 
     if options_dir is not None:
         base_options = resolve_llm_api_options(accuracy, unit)
-        loaded: dict[str, Any] = {}
-        if base_options and Path(base_options).is_file():
-            loaded = yaml.safe_load(Path(base_options).read_text(encoding="utf-8")) or {}
-        merged = _deep_merge(loaded, entry.get("llm_api_options") or {})
+        merged = merge_options(
+            load_llm_api_options(base_options), entry.get("llm_api_options") or {}
+        )
         options_dir.mkdir(parents=True, exist_ok=True)
         path = options_dir / f"{name}.llm_api.yaml"
         # Replaced whole: a gate of another variant may be reading it now.
@@ -947,6 +829,10 @@ def variant_spec(
             "llm_api_options", accuracy.get("llm_api_options"), name, str(path)
         )
     for key, value in (entry.get("accuracy") or {}).items():
+        if key == "evaluator_kwargs":
+            # Run-wide, and this spec is the variant's alone: its protocol replaces the unit's.
+            accuracy[key] = copy.deepcopy(dict(value or {}))
+            continue
         if key == "discriminators" and isinstance(value, Mapping):
             # Over the unit's row: a KV-dtype variant adds `kv_cache_quant_algo` to the
             # unit's `quant_algo`, it does not drop it.
@@ -981,6 +867,7 @@ def variant_spec(
 
 
 __all__ = [
+    "spec_for",
     "variant_spec",
     "CaptureList",
     "DEFAULT_MAX_NUM_TOKENS",
@@ -990,20 +877,15 @@ __all__ = [
     "LaunchCapture",
     "LaunchKvCache",
     "REMOTE_CODE_FILES",
-    "UNKNOWN",
     "check_configuration",
     "checkpoint_remote_code",
-    "declared_engine",
-    "engine_declaration",
     "format_batches",
     "has_snapshot_policy",
     "launch_captures",
     "launch_conflicts",
     "launch_kv_caches",
     "llm_api_batch_sizes",
-    "llm_api_block_reuse",
     "load_llm_api_options",
-    "member_llm_api_overlay",
     "merge_options",
     "options_capture",
     "order_members_by_cost",
@@ -1012,5 +894,5 @@ __all__ = [
     "resolve_max_draft_len",
     "resolve_runtime",
     "speculation_flags",
-    "subject_fields",
+    "sets_chunking",
 ]

@@ -430,6 +430,11 @@ class DwdpManager:
         return self.dwdp_size > 1
 
     @property
+    def weight_manager(self) -> Optional[DWDPWeightManager]:
+        """The expert weight manager, or None before setup and after cleanup."""
+        return self._weight_manager
+
+    @property
     def dense_manager(self) -> DenseDwdpManager:
         """The attached dense DWDP manager, registered globally while this manager is entered."""
         return self._dense_manager
@@ -727,7 +732,7 @@ class DwdpManager:
                 f"slots: each expert copy runs ahead of its layer's dense copy on the shared copy "
                 f"stream"
             )
-        if self._store_rendezvous:
+        if isinstance(self.dwdp_group, StoreDwdpGroup):
             # Lets DWDP rank 0, which serves the store, release it once every group is set up.
             self.dwdp_group.mark_setup_done()
         return self._weight_manager

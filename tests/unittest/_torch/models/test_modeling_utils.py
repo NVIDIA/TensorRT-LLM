@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
+from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.linear import (
     Linear,
@@ -21,6 +22,59 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+
+@pytest.mark.cpu_only
+def test_auto_model_checks_ulysses_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Model(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+
+    class UlyssesModel(Model):
+        supports_cp_ulysses = True
+
+    arch = "TestUlyssesForCausalLM"
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(architectures=[arch]),
+        mapping=Mapping(
+            world_size=4,
+            tp_size=2,
+            cp_size=2,
+            cp_config={"cp_type": "ULYSSES"},
+        ),
+    )
+    monkeypatch.setitem(modeling_utils.MODEL_CLASS_MAPPING, arch, UlyssesModel)
+    assert isinstance(AutoModelForCausalLM.from_config(config), UlyssesModel)
+
+    monkeypatch.setitem(modeling_utils.MODEL_CLASS_MAPPING, arch, Model)
+    with pytest.raises(ValueError, match="does not support Ulysses context parallelism"):
+        AutoModelForCausalLM.from_config(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "preserve", [False, True], ids=["weight_exclusion_only", "local_kv_policy"]
+)
+def test_exclusion_preserves_only_explicit_module_kv_policy(preserve: bool) -> None:
+    attention = nn.Module()
+    attention.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
+    attention._preserve_kv_cache_quant_algo = preserve
+    attention._skip_layerwise_quant_config = not preserve
+    config = SimpleNamespace(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4,
+            kv_cache_quant_algo=QuantAlgo.NVFP4,
+            exclude_modules=["*self_attn*"],
+        )
+    )
+    modeling_utils.apply_quant_config_exclude_modules(
+        config, iter([("draft_model.layers.0.self_attn", attention)])
+    )
+    assert attention.quant_config.quant_algo is None
+    assert attention.quant_config.kv_cache_quant_algo == (
+        QuantAlgo.FP8 if preserve else QuantAlgo.NVFP4
+    )
 
 
 def test_timing_metric_accumulates_and_records_failures(monkeypatch) -> None:

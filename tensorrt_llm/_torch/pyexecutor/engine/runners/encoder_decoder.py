@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
@@ -19,6 +19,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttentionMetadata
 from tensorrt_llm._torch.distributed import Distributed
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.memory_buffer_utils import with_shared_pool
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MoeLoadBalancer
@@ -249,7 +250,7 @@ class EncoderStage(EncoderMixin):
                 pin_memory=prefer_pinned(),
             )
             self._feature_staging = staging
-            self._feature_staging_event = torch.cuda.Event()
+            self._feature_staging_event = host_completion_event("fence")
             if self._feature_copy_stream is None:
                 self._feature_copy_stream = torch.cuda.Stream()
         else:
@@ -947,6 +948,9 @@ class EncoderDecoderCudaGraphs(DecoderCudaGraphs):
     from the encoder graph shapes.
     """
 
+    # Mixed shapes need the warmup-only pass; the move check misses the cross-attention metadata.
+    supports_single_pass_capture: ClassVar[bool] = False
+
     def __init__(
         self,
         *,
@@ -1312,6 +1316,8 @@ def _get_max_encoder_output_len(
 
 class EncoderDecoderRunner(DecoderRunner):
     """Run an encoder-decoder model: the encoder stage, then the decoder."""
+
+    _config: EncoderDecoderRunnerConfig
 
     # Cross-attention state is per sequence and none of these paths carries it.
     _context_warmups_supported = False

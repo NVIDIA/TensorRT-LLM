@@ -11,11 +11,15 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.attention.backends.interface import GraphVariant
 from tensorrt_llm._torch.distributed.communicator import Distributed
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import AdaptiveMoeLoadBalancer
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -57,6 +61,8 @@ class _LockstepDist:
                 dist.barrier.wait()
                 return np.array(rows, dtype=np.int64)
 
+            tp_cp_allgather_int64 = tp_allgather_int64
+
         return _Proxy()
 
 
@@ -69,7 +75,7 @@ def _make_batch(num_generation, num_context=0):
     return batch
 
 
-def _make_runner(dist, max_batch=64, dummy_ok=True):
+def _make_runner(dist, max_batch=64, dummy_ok=True, rank=0):
     runner = object.__new__(CUDAGraphRunner)
     runner.enabled = True
     runner.padding_enabled = True
@@ -77,11 +83,12 @@ def _make_runner(dist, max_batch=64, dummy_ok=True):
     runner.enable_encoder_decoder_mixed_cuda_graph = False
     runner.config = SimpleNamespace(
         enable_attention_dp=True,
-        mapping=SimpleNamespace(tp_size=2),
+        mapping=SimpleNamespace(tp_size=2, tp_rank=rank),
         dist=dist,
         batch_size=max_batch,
         use_mrope=False,
         enable_in_graph_sampling=False,
+        skip_adp_count_gather=False,
     )
     runner._sample_type_resolver = None
     runner._round_up_batch_size_with_draft_len = lambda bs, draft_len: 4 if bs <= 4 else 8
@@ -100,14 +107,14 @@ def _run_iteration(runner, batch):
     return padding, result
 
 
-def _run_two_ranks(dist, batches, runner_kwargs=({}, {})):
+def _run_two_ranks(dist, batches, runner_kwargs=({}, {}), run_iteration=_run_iteration):
     """Run one iteration on both ranks concurrently; surface a hang or a rank failure."""
     results = {}
 
     def run(rank):
         try:
             runner = _make_runner(dist.for_rank(rank), **runner_kwargs[rank])
-            results[rank] = _run_iteration(runner, batches[rank])
+            results[rank] = run_iteration(runner, batches[rank])
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             results[rank] = exc
 
@@ -124,6 +131,186 @@ def _run_two_ranks(dist, batches, runner_kwargs=({}, {})):
 
 
 _FULL = SampleType.FULL.value
+
+
+@pytest.mark.parametrize(
+    "variant", ["same", "missing_capture", "tokens", "tier", "kv_regime", "packed_split", "pard"]
+)
+def test_agreed_replay_counts_skip_one_collective_and_are_consumed(variant: str) -> None:
+    dist = _LockstepDist()
+
+    def iteration(runner: CUDAGraphRunner, batch: ScheduledRequests) -> tuple:
+        rank = runner.config.mapping.tp_rank
+        runtime_draft_len = (
+            4 if variant == "pard" else 2 if rank == 1 and variant == "tokens" else 1
+        )
+        tokens_per_step = 2 * runtime_draft_len if variant == "pard" else runtime_draft_len + 1
+        key = KeyType(
+            batch_size=4,
+            draft_len=tokens_per_step - 1,
+            sample_type=SampleType.FULL if rank == 1 and variant == "tier" else SampleType.FAST,
+            variants=(
+                16384 if rank == 1 and variant == "kv_regime" else 8192,
+                int(rank == 1 and variant == "packed_split"),
+            ),
+        )
+        for request in batch.generation_requests:
+            request.py_draft_tokens = [1] * key.draft_len
+        tokens = 4 * (key.draft_len + 1)
+        runner.config.skip_adp_count_gather = True
+        runner.config.enable_in_graph_sampling = True
+        runner.config.sampling_variants = None
+        runner._capture_allowed = False
+        runner._capture_sample_type = None
+        runner._capture_variants = (None, None)
+        runner.supported_batch_sizes = [4]
+        runner.max_beam_width = 1
+        runner._sample_type_resolver = Mock(return_value=key.sample_type)
+        # Each shape has one value of a variant, which a step takes without measuring its KV.
+        runner.graph_variants = tuple(
+            GraphVariant(
+                name=name,
+                values=Mock(return_value=(value,)),
+                of_step=Mock(),
+                replayable=lambda value, captured: value,
+            )
+            for name, value in zip(("kv_regime", "packed_split"), key.variants)
+        )
+        runner._can_run_cuda_graph_batch = lambda _: True
+        runner._get_seq_len_mode = Mock(return_value=False)
+        runner.get_graph_key = types.MethodType(CUDAGraphRunner.get_graph_key, runner)
+        attention = SimpleNamespace(
+            is_cuda_graph=True,
+            get_adp_token_counts=lambda: [tokens],
+            set_adp_token_counts=lambda columns: columns[0],
+        )
+        spec = SimpleNamespace(
+            dp_num_tokens=lambda: tokens,
+            seq_lens=[key.draft_len + 1] * 4,
+            num_generations=4,
+            runtime_draft_len=runtime_draft_len,
+            runtime_tokens_per_gen_step=tokens_per_step,
+        )
+        runner.graph_metadata = (
+            {}
+            if rank == 1 and variant == "missing_capture"
+            else {key: {"attn_metadata": attention, "spec_metadata": spec}}
+        )
+        runner.maybe_get_cuda_graph(
+            batch, enable_spec_decode=True, attn_metadata=attention, spec_metadata=spec
+        )
+        runner._sample_type_resolver.assert_called_once()
+        for graph_variant in runner.graph_variants:
+            graph_variant.values.assert_called_once()
+        inputs = SimpleNamespace(
+            _config=runner.config,
+            mapping=Mapping(world_size=2, tp_size=2, rank=rank, enable_attention_dp=True),
+            dist=runner.config.dist,
+            cuda_graph_runner=runner,
+        )
+        prepare = DecoderInputPreparer._get_all_rank_num_tokens_and_spec_counts
+        first = prepare(inputs, attention, spec)
+        assert len(dist.calls[rank]) == (1 if variant in ("same", "pard") else 2)
+        # Without another negotiation, the consumed agreement cannot skip this exchange.
+        second = prepare(inputs, attention, spec)
+        return first, second
+
+    results = _run_two_ranks(
+        dist,
+        (_make_batch(4), _make_batch(4)),
+        runner_kwargs=({"rank": 0}, {"rank": 1}),
+        run_iteration=iteration,
+    )
+
+    counts = [32, 32] if variant == "pard" else [8, 12] if variant == "tokens" else [8, 8]
+    draft_lens = [4, 4] if variant == "pard" else [1, 2] if variant == "tokens" else [1, 1]
+    expected = (counts, [counts, [4, 4], [4, 4], draft_lens])
+    assert results == ((expected, expected), (expected, expected))
+    for calls in dist.calls.values():
+        assert len(calls) == (2 if variant in ("same", "pard") else 3)
+        assert len(calls[-1]) == 5
+
+
+def _context_preparer(dist, rank, runner=None):
+    """An aggregated server's decoder input preparer whose count exchange carries the context
+    requests of every rank (adaptive EPLB, ``gathers_step_contexts``)."""
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = SimpleNamespace(enable_attention_dp=True)
+    preparer.mapping = Mapping(world_size=2, tp_size=2, rank=rank, enable_attention_dp=True)
+    preparer.dist = dist
+    preparer.cuda_graph_runner = runner
+    preparer.gathers_step_contexts = True
+    preparer.step_contexts = None
+    return preparer
+
+
+def _context_balancer(rank):
+    config = MoeAdaptiveLoadBalancerConfig(num_slots=16)
+    config.setup(ep_rank=rank, ep_size=2)
+    return AdaptiveMoeLoadBalancer(ep_rank=rank, ep_size=2, config=config, mapping=None)
+
+
+_SPEC_ATTENTION = SimpleNamespace(
+    get_adp_token_counts=lambda: [4], set_adp_token_counts=lambda columns: columns[0]
+)
+_SPEC = SimpleNamespace(
+    dp_num_tokens=lambda: 4,
+    seq_lens=[2, 2],
+    num_generations=2,
+    runtime_draft_len=1,
+    runtime_tokens_per_gen_step=2,
+)
+
+
+@pytest.mark.parametrize("peer", ["eager", "promoted"])
+def test_a_speculative_step_tells_every_rank_of_a_peers_context_request(peer):
+    """On an aggregated server the speculative count exchange carries one more column, each rank's
+    context requests, a final one-token context promoted into a decode graph included. When only
+    the peer runs one, both ranks leave the step uncounted; the next generation-only step counts
+    again on both. One collective per step, of the same width on both ranks."""
+    dist = _LockstepDist()
+    peer_step = (1, 0) if peer == "eager" else (0, 1)  # its forward's contexts, promoted ones
+    steps = [((0, 0), peer_step), ((0, 0), (0, 0))]
+
+    def iteration(runner, batch):
+        rank = runner.config.mapping.tp_rank
+        preparer = _context_preparer(dist.for_rank(rank), rank)
+        balancer = _context_balancer(rank)
+        seen = []
+        for step in steps:
+            contexts, promoted = step[rank]
+            balancer.observe_scheduled_batch(
+                2, not (contexts or promoted), False, lambda start, stop: (0, 0, 0)
+            )
+            preparer.step_contexts, preparer.promoted_contexts = None, promoted
+            _, spec_counts = preparer._get_all_rank_num_tokens_and_spec_counts(
+                _SPEC_ATTENTION, _SPEC, preparer._step_context_count(contexts)
+            )
+            balancer.observe_step_contexts(preparer.step_contexts, promoted=promoted)
+            seen.append((preparer.step_contexts, len(spec_counts), balancer.recording))
+        return seen
+
+    results = _run_two_ranks(dist, (None, None), ({"rank": 0}, {"rank": 1}), iteration)
+    assert results[0] == results[1] == [([0, 1], 4, False), ([0, 0], 4, True)]
+    for calls in dist.calls.values():
+        assert [len(call) for call in calls] == [6, 6]
+
+
+def test_an_agreed_speculative_replay_runs_no_context_request_on_any_rank():
+    """An agreed uniform replay skips the exchange: no rank runs a context request in it (a batch
+    with a promoted context has no replay key), so every rank's count is zero."""
+    key = SimpleNamespace(batch_size=2, draft_len=1)
+    runner = SimpleNamespace(
+        take_agreed_replay_key=lambda metadata: key, graph_num_tokens=lambda k: 4
+    )
+    dist = SimpleNamespace(tp_cp_allgather_int64=Mock())
+    preparer = _context_preparer(dist, 0, runner)
+    preparer.promoted_contexts = 0
+    _, spec_counts = preparer._get_all_rank_num_tokens_and_spec_counts(
+        _SPEC_ATTENTION, _SPEC, preparer._step_context_count(0)
+    )
+    dist.tp_cp_allgather_int64.assert_not_called()
+    assert preparer.step_contexts == [0, 0] and spec_counts == [[4, 4], [2, 2], [2, 2], [1, 1]]
 
 
 def _assert_payload_types(dist):

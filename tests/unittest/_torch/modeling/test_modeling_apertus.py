@@ -12,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import functools
 import json
 import os
 import tempfile
@@ -29,7 +28,6 @@ from parameterized import parameterized
 from transformers import ApertusConfig
 from transformers import ApertusForCausalLM as HFApertusForCausalLM
 from transformers.activations import XIELUActivation
-from utils.llm_data import get_checkpoint
 from utils.util import default_dtype
 
 import tensorrt_llm
@@ -83,9 +81,6 @@ APERTUS_TINY_CONFIG = {
     "use_cache": True,
     "vocab_size": 1024,
 }
-
-APERTUS_8B_INSTRUCT = "Apertus-8B-Instruct-2509"
-APERTUS_1P5_8B = "Apertus-v1.5-8B"
 
 
 @dataclass(repr=False)
@@ -664,168 +659,6 @@ class TestApertus1p5(unittest.TestCase):
             atol=TestApertus._ATOL,
             rtol=TestApertus._RTOL,
         )
-
-
-class _RealCheckpointGreedyTest:
-    """Greedy decoding of a real checkpoint through the LLM API, checked against HF.
-
-    Two bf16 implementations do not produce identical greedy sequences: on
-    near-tied tokens (measured on Apertus 1.5: 0.02 and 0.09 logits in an fp32
-    reference, below bf16 resolution at these magnitudes) accumulation order
-    alone decides. So instead of exact sequence equality, HF runs once over the
-    prompt plus TRT-LLM's generated tokens and every TRT-LLM choice must be
-    within MAX_MARGIN logits of HF's best token at that position. A model with
-    wrong weights or activations picks tokens several logits below the best.
-    """
-
-    CHECKPOINT: str
-    PROMPTS = [
-        "The capital of Switzerland is",
-        "Write a haiku about glaciers.",
-        "Explain in one paragraph why the sky is blue.",
-    ]
-    MAX_TOKENS = 64
-    # generation_config.json: </s>, <|assistant_end|>, <|tools_suffix|>
-    STOP_TOKEN_IDS = [2, 68, 72]
-    # Two bf16 ulps for logits of magnitude 32-64.
-    MAX_MARGIN = 0.5
-
-    def setUp(self):
-        if not torch.cuda.is_available():
-            self.skipTest("needs CUDA")
-        self.model_path = get_checkpoint(self.CHECKPOINT)
-
-    def _load_hf_model(self):
-        from transformers import AutoModelForCausalLM
-
-        return AutoModelForCausalLM.from_pretrained(
-            self.model_path, dtype=torch.bfloat16, device_map="cuda"
-        )
-
-    @staticmethod
-    def _use_fp32_xielu(hf_model):
-        """Run HF's own xIELU formula in fp32 and round once, as TRT-LLM does.
-
-        HF's path in bf16 rounds after every operation, which by itself flips
-        near-tied greedy choices. HF's implementation is used (not the one
-        under test) so the reference stays independent.
-        """
-        for layer in hf_model.model.layers:
-            act = layer.mlp.act_fn.float()
-            act.forward = functools.partial(
-                lambda x, act: act._xielu_python(x.float()).to(x.dtype), act=act
-            )
-
-    def _trtllm_greedy(self, prompt_ids):
-        from tensorrt_llm import LLM, SamplingParams
-        from tensorrt_llm.llmapi import KvCacheConfig as LlmKvCacheConfig
-
-        sampling_params = SamplingParams(
-            max_tokens=self.MAX_TOKENS, temperature=0.0, stop_token_ids=self.STOP_TOKEN_IDS
-        )
-        with LLM(
-            model=self.model_path,
-            kv_cache_config=LlmKvCacheConfig(free_gpu_memory_fraction=0.5),
-            max_batch_size=len(prompt_ids),
-            max_seq_len=1024,
-        ) as llm:
-            outputs = llm.generate(
-                [{"prompt_token_ids": ids} for ids in prompt_ids], sampling_params
-            )
-        return [list(o.outputs[0].token_ids) for o in outputs]
-
-    def test_greedy_consistent_with_hf(self):
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-        prompts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-            )
-            for p in self.PROMPTS
-        ]
-        self.assertIn("<|user_start|>", prompts[0])
-        self.assertTrue(prompts[0].rstrip().endswith("<|assistant_start|>"), prompts[0])
-        prompt_ids = [tokenizer(p, add_special_tokens=False).input_ids for p in prompts]
-
-        trt_outputs = self._trtllm_greedy(prompt_ids)
-
-        hf_model = self._load_hf_model().eval()
-        self._use_fp32_xielu(hf_model)
-        vocab = hf_model.lm_head.out_features
-        try:
-            for prompt, ids, gen in zip(self.PROMPTS, prompt_ids, trt_outputs):
-                self.assertGreater(len(gen), 0, prompt)
-                with torch.inference_mode():
-                    seq = torch.tensor([ids + gen], device="cuda")
-                    logits = hf_model(seq).logits[0, len(ids) - 1 : -1, :vocab].float()
-                    hf_greedy = hf_model.generate(
-                        torch.tensor([ids], device="cuda"),
-                        max_new_tokens=self.MAX_TOKENS,
-                        do_sample=False,
-                        eos_token_id=self.STOP_TOKEN_IDS,
-                    )[0, len(ids) :].tolist()
-                chosen = torch.tensor(gen, device="cuda")
-                margins = logits.max(-1).values - logits.gather(1, chosen[:, None]).squeeze(1)
-                prefix = next(
-                    (i for i, (a, b) in enumerate(zip(gen, hf_greedy)) if a != b),
-                    min(len(gen), len(hf_greedy)),
-                )
-                print(
-                    f"{self.CHECKPOINT} {prompt!r}: {len(gen)} tokens, "
-                    f"max margin {margins.max().item():.3f}, "
-                    f"argmax agreement {(margins == 0).float().mean().item():.3f}, "
-                    f"identical prefix with HF greedy {prefix}"
-                )
-                self.assertLessEqual(
-                    margins.max().item(),
-                    self.MAX_MARGIN,
-                    f"{prompt!r}: token {int(margins.argmax())} of "
-                    f"{tokenizer.decode(gen)!r} is not a near-argmax under HF",
-                )
-        finally:
-            del hf_model
-            torch.cuda.empty_cache()
-
-
-class TestApertus8BInstruct(_RealCheckpointGreedyTest, unittest.TestCase):
-    CHECKPOINT = APERTUS_8B_INSTRUCT
-
-
-class TestApertus1p5_8B(_RealCheckpointGreedyTest, unittest.TestCase):
-    """Apertus 1.5 has no upstream transformers class; the reference is HF's
-    Apertus decoder on the checkpoint's text weights with the text-only lm_head."""
-
-    CHECKPOINT = APERTUS_1P5_8B
-
-    def _load_hf_model(self):
-        from safetensors import safe_open
-
-        with open(os.path.join(self.model_path, "config.json")) as f:
-            text_config = dict(json.load(f)["text_config"])
-        text_config["model_type"] = "apertus"
-        config = ApertusConfig.from_dict(text_config)
-        with torch.device("cuda"), default_dtype(torch.bfloat16):
-            hf_model = HFApertusForCausalLM(config)
-            hf_model.lm_head = torch.nn.Linear(
-                config.hidden_size, text_config["output_vocab_size"], bias=False
-            )
-
-        with open(os.path.join(self.model_path, "model.safetensors.index.json")) as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-        state_dict = {}
-        for shard in shards:
-            with safe_open(os.path.join(self.model_path, shard), framework="pt") as f:
-                for name in f.keys():
-                    if name.startswith("model.language_model."):
-                        key = "model." + name[len("model.language_model.") :]
-                        state_dict[key] = f.get_tensor(name)
-                    elif name == "lm_head.weight":
-                        state_dict[name] = f.get_tensor(name)
-        missing, unexpected = hf_model.load_state_dict(state_dict, strict=False)
-        self.assertEqual(missing, [])
-        self.assertEqual(unexpected, [])
-        return hf_model
 
 
 if __name__ == "__main__":

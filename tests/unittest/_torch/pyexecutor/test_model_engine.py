@@ -26,10 +26,12 @@ from _torch.pyexecutor.engine_test_utils import (
     create_model_engine_and_kvcache,
 )
 
+import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 import tensorrt_llm._torch.pyexecutor.model_engine as model_engine_module
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import AllReduceRunner
 from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine import model_setup
@@ -43,7 +45,6 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     DecoderInputPreparer,
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
-from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import EncoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.mm_encoder import MultimodalEncoderRunner
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -53,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, Res
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import torch_compiling
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SADecodingConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, PrefillCudaGraphBackend, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
@@ -111,6 +112,7 @@ def _install_graph_runner_stub(runner: DecoderRunner, key: KeyType | None = None
         inputs: dict[str, Any],
         position_id_offsets: torch.Tensor | None = None,
         static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> dict[str, torch.Tensor]:
         stub.replayed_inputs.append(_clone_tensors(inputs))
         return {"logits": torch.zeros((inputs["input_ids"].shape[0], 10), device="cuda")}
@@ -220,6 +222,7 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
         cuda_runner = Mock()
         breakable_runner = Mock()
         decoder_runner = object.__new__(DecoderRunner)
+        decoder_runner._host_uploader = None
         decoder_runner._graphs = object.__new__(DecoderCudaGraphs)
         decoder_runner._graphs.cuda_graph_runner = cuda_runner
         decoder_runner._graphs.breakable_cuda_graph_runner = breakable_runner
@@ -255,6 +258,157 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
                 if release_model_owned_graphs:
                     expected.insert(0, call._release_model_owned_cuda_graphs())
                 self.assertEqual(engine.method_calls, expected)
+
+    @pytest.mark.cpu_only
+    def test_teardown_releases_dflash_dsv41_peft_and_preserves_reusable_spec_managers(self) -> None:
+        from tensorrt_llm._torch.models.deepseekv41_decoder_graph import PassGraphPool, _PassGraph
+        from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41Model
+        from tensorrt_llm._torch.pyexecutor.resource_manager import PeftCacheManager
+        from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+        from tensorrt_llm._torch.speculative.eagle3 import (
+            Eagle3OneModelDynamicTreeResourceManager,
+            Eagle3ResourceManager,
+        )
+        from tensorrt_llm._torch.speculative.mtp import MTPHiddenStatesManager
+
+        # 1. DFlashWorker.release_ctx_buffers clears both paged and dense arenas and resets init flag.
+        worker = object.__new__(DFlashWorker)
+        worker._ctx_buf_inited = True
+        worker._ctx_kv_manager = object()
+        worker._ctx_kv_buf = torch.empty(8)
+        worker._ctx_k_buf = torch.empty(8)
+        worker._ctx_v_buf = torch.empty(8)
+        worker._ctx_kv_ptrs = torch.empty(2)
+        worker._ctx_page_table = torch.empty(2)
+        worker._ctx_kv_indptr = torch.empty(2)
+        worker._ctx_kv_last_page_len = torch.empty(2)
+        worker._ctx_block_tables = torch.empty(2)
+        worker._ctx_block_tables_read = torch.empty(2)
+        worker._ctx_block_counts = torch.empty(2)
+        worker.release_ctx_buffers()
+        self.assertFalse(worker._ctx_buf_inited)
+        for attr in (
+            "_ctx_kv_manager",
+            "_ctx_kv_buf",
+            "_ctx_k_buf",
+            "_ctx_v_buf",
+            "_ctx_kv_ptrs",
+            "_ctx_page_table",
+            "_ctx_kv_indptr",
+            "_ctx_kv_last_page_len",
+            "_ctx_block_tables",
+            "_ctx_block_tables_read",
+            "_ctx_block_counts",
+        ):
+            self.assertIsNone(getattr(worker, attr))
+
+        # 2. DeepseekV41Model.clear_blocks_cuda_graph resets encoder/decoder pass graphs and releases pool.
+        released_owners: list[object] = []
+        abandoned_owners: list[object] = []
+        pool = PassGraphPool()
+        pool._handle = (9, 1)
+        pool._holders = 2
+        enc_graph = object.__new__(_PassGraph)
+        dec_graph = object.__new__(_PassGraph)
+        for g in (enc_graph, dec_graph):
+            g._pool_source = pool
+            g._pool = (9, 1)
+            g._graphs = {64: SimpleNamespace(graph=Mock())}
+            g._inputs = (torch.empty(2),)
+            g._row_ids = torch.empty(2)
+            g._live_rows = torch.empty(1)
+        dsv41 = object.__new__(DeepseekV41Model)
+        dsv41._encoder_pass_graph = enc_graph
+        dsv41._decoder_pass_graph = dec_graph
+        with patch(
+            "tensorrt_llm._torch.nccl_window_graph.release_nccl_window_graph_owner",
+            side_effect=released_owners.append,
+        ):
+            dsv41.clear_blocks_cuda_graph(release_nccl_window_owners=True)
+        self.assertEqual(released_owners, [(9, 1)])
+        self.assertIsNone(pool._handle)
+        self.assertEqual(pool._holders, 0)
+        for g in (enc_graph, dec_graph):
+            self.assertEqual(g._graphs, {})
+            self.assertIsNone(g._inputs)
+            self.assertIsNone(g._pool)
+
+        # Sticky abandonment: if one holder abandons while another still holds the pool,
+        # the final normal release must abandon rather than collectively release the owner.
+        from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.prefill_graphs import (
+            PassGraphPool as Dep2PassGraphPool,
+        )
+
+        for pool_cls, handle in ((PassGraphPool, (9, 2)), (Dep2PassGraphPool, (9, 3))):
+            released_owners.clear()
+            abandoned_owners.clear()
+            shared_pool = pool_cls()
+            shared_pool._handle = handle
+            shared_pool._holders = 2
+            with (
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.release_nccl_window_graph_owner",
+                    side_effect=released_owners.append,
+                ),
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.abandon_nccl_window_graph_owner",
+                    side_effect=abandoned_owners.append,
+                ),
+            ):
+                shared_pool.release(
+                    release_nccl_window_owners=False, abandon_nccl_window_owners=True
+                )
+                self.assertEqual(released_owners, [])
+                self.assertEqual(abandoned_owners, [])
+                shared_pool.release(release_nccl_window_owners=True)
+            self.assertEqual(released_owners, [])
+            self.assertEqual(abandoned_owners, [handle])
+            self.assertFalse(shared_pool._abandoned)
+
+        # 3. PeftCacheManager drops C++ handles on shutdown; cross-phase spec managers stay reusable.
+        peft = object.__new__(PeftCacheManager)
+        peft.impl = object()
+        peft._batch_peft_table = {1: []}
+        lora_mgr = SimpleNamespace(_cpp_peft_cache_manager=peft.impl)
+        peft._lora_manager = lora_mgr
+        peft.shutdown()
+        self.assertIsNone(peft.impl)
+        self.assertIsNone(peft._lora_manager)
+        self.assertIsNone(peft._batch_peft_table)
+        self.assertIsNone(lora_mgr._cpp_peft_cache_manager)
+
+        e3_hidden = torch.empty(4)
+        e3_indices = torch.empty(4)
+        e3 = object.__new__(Eagle3ResourceManager)
+        e3.sa_manager = Mock()
+        e3.hidden_states = e3_hidden
+        e3.batch_indices_cuda = e3_indices
+        e3.shutdown()
+        e3.sa_manager.shutdown.assert_called_once_with()
+        self.assertIs(e3.hidden_states, e3_hidden)
+        self.assertIs(e3.batch_indices_cuda, e3_indices)
+
+        e3_tree_hidden = torch.empty(4)
+        e3_tree_indices = torch.empty(4)
+        e3_tree_mgr = object()
+        e3_tree = object.__new__(Eagle3OneModelDynamicTreeResourceManager)
+        e3_tree.hidden_states = e3_tree_hidden
+        e3_tree.batch_indices_cuda = e3_tree_indices
+        e3_tree.spec_tree_manager = e3_tree_mgr
+        e3_tree.shutdown()
+        self.assertIs(e3_tree.hidden_states, e3_tree_hidden)
+        self.assertIs(e3_tree.batch_indices_cuda, e3_tree_indices)
+        self.assertIs(e3_tree.spec_tree_manager, e3_tree_mgr)
+
+        mtp_pool = torch.empty(4)
+        mtp = object.__new__(MTPHiddenStatesManager)
+        mtp.slot_manager = Mock()
+        mtp.sa_manager = Mock()
+        mtp.mtp_past_hidden_states_pool = mtp_pool
+        mtp.shutdown()
+        mtp.slot_manager.shutdown.assert_called_once_with()
+        mtp.sa_manager.shutdown.assert_called_once_with()
+        self.assertIs(mtp.mtp_past_hidden_states_pool, mtp_pool)
 
 
 class DecoderForwardTestCase(unittest.TestCase):
@@ -374,6 +528,7 @@ class DecoderForwardTestCase(unittest.TestCase):
 
     def test_forward_allows_guided_context_logits_on_graph_hit(self) -> None:
         engine, kv_cache_manager, resource_manager, graph_runner = self._make_engine()
+        assert isinstance(engine._runner, DecoderRunner)
         engine._runner.guided_decoder = Mock()
         context = self._request([11, 22, 33, 44], 1, seq_slot=0)
         self._prefill_all_but_last_token(engine, kv_cache_manager, resource_manager, context)
@@ -549,7 +704,9 @@ class DecoderForwardTestCase(unittest.TestCase):
 
         expected = torch.tensor([[[13, 5]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(model_kwargs["position_ids"], expected, atol=0, rtol=0)
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0])
+        # The model has no delta cache, so seeding only marks the slot.
+        self.assertEqual(multimodal.py_mrope_delta_cache_slot, 0)
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
         # (max_num_tokens * pp_size) rather than being dropped, which would
@@ -583,8 +740,12 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertEqual(
             model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
         )
-        # Only the two multimodal requests seed the seq-slot delta cache.
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
+        # Only the two multimodal requests are seeded, which only marks their slots.
+        self.assertEqual(
+            [getattr(request, "py_mrope_delta_cache_slot", None) for request in requests],
+            [0, None, 2],
+        )
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # The position is num_tokens - 1, offset by the request's delta; the
         # text-only request keeps the plain scalar position on all 3 axes.
         expected = torch.tensor([[[13, 4, 25]]] * 3, dtype=torch.int32, device="cuda")
@@ -657,15 +818,12 @@ def test_model_engine_rejects_encode_only() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("backend", ["piecewise", "breakable"])
-@pytest.mark.parametrize("mm_encoder_only", [False, True])
 def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
-    monkeypatch: pytest.MonkeyPatch, backend: str, mm_encoder_only: bool
+    monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     model = DummyLegacyMultimodalIndexModel()
-    model.model_config = SimpleNamespace(is_generation=not mm_encoder_only)
-    llm_args = TorchLlmArgs(
-        model="dummy", mm_encoder_only=mm_encoder_only, prefill_cuda_graph_backend=backend
-    )
+    model.model_config = SimpleNamespace(is_generation=True, extra_attrs={})
+    llm_args = TorchLlmArgs(model="dummy", prefill_cuda_graph_backend=backend)
     monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
     monkeypatch.setattr(
         model_engine_module,
@@ -679,7 +837,7 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
     )
     monkeypatch.setattr(ModelEngine, "__del__", lambda self: None)
     engine = ModelEngine.__new__(ModelEngine)
-    rejects_breakable = not mm_encoder_only and backend == "breakable"
+    rejects_breakable = backend == "breakable"
     expected_error = ValueError if rejects_breakable else RuntimeError
     message = "multimodal models" if rejects_breakable else "model configuration resolved"
     with pytest.raises(expected_error, match=message):
@@ -687,10 +845,159 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
             engine, model_path="dummy", llm_args=llm_args, mapping=Mapping(), model=model
         )
 
-    expected_backend = "disabled" if mm_encoder_only else backend
-    assert engine.llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend(expected_backend)
-    if mm_encoder_only:
-        assert engine.llm_args.torch_compile_config is None
+    assert engine.llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend(backend)
+
+
+class _BreakableTextDecoder(DecoderModelForCausalLM):
+    def prepare_breakable_cuda_graph_replay(self, inputs: dict) -> None:
+        pass
+
+
+class _BreakableMultimodalOwner(MultimodalModelMixin, torch.nn.Module):
+    """A wrapper that exposes its decoder through ``language_model`` only."""
+
+    def __init__(self, decoder: DecoderModelForCausalLM, disable_mm_encoder: bool) -> None:
+        torch.nn.Module.__init__(self)
+        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder, extra_attrs={})
+        # The encoder rule of the models that honor the flag (e.g. Qwen3-VL).
+        self.mm_encoder = None if _is_mm_disagg() or disable_mm_encoder else torch.nn.Identity()
+        self._decoder = decoder
+
+    @property
+    def language_model(self) -> DecoderModelForCausalLM:
+        return self._decoder
+
+
+class _VerifiedBreakableMultimodalOwner(_BreakableMultimodalOwner):
+    supports_multimodal_breakable_cuda_graph = True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("deployment", "verified", "pp_size", "expected"),
+    [
+        # A local encoder or an E/P embedding handoff stages the fused embeddings.
+        ("encoder", True, 1, "staged"),
+        ("encoder", False, 1, "_BreakableMultimodalOwner"),
+        ("encoder", True, 2, "single pipeline stage"),
+        ("handoff", True, 1, "staged"),
+        ("handoff", False, 1, "_BreakableMultimodalOwner"),
+        # disable_mm_encoder without an encoder keeps the text body, with or without E/P.
+        ("text_only", False, 1, "text"),
+        ("text_only", False, 2, "text"),
+        ("text_only_handoff", False, 1, "text"),
+        ("text_only_rotary", False, 1, "text"),
+        ("text_only_v2", False, 1, "text"),
+        # A text-only V2 target sets the flag on its own config; the arguments keep the user's.
+        ("text_only_v2_built", False, 1, "text"),
+        ("text_only_with_projection", True, 1, "staged"),
+        # Without an `llm` decoder that path does not apply; the opted-in wrapper stages.
+        ("text_only_language_model", True, 1, "staged"),
+    ],
+)
+def test_breakable_multimodal_gate_and_runner_agree(
+    monkeypatch: pytest.MonkeyPatch, deployment: str, verified: bool, pp_size: int, expected: str
+) -> None:
+    monkeypatch.setenv(
+        "TLLM_MULTIMODAL_DISAGGREGATED", "1" if deployment.endswith("handoff") else "0"
+    )
+    decoder = object.__new__(_BreakableTextDecoder)
+    torch.nn.Module.__init__(decoder)
+    decoder.model = torch.nn.Identity()
+    disable_mm_encoder = deployment.startswith("text_only")
+    owner_cls = _VerifiedBreakableMultimodalOwner if verified else _BreakableMultimodalOwner
+    owner = owner_cls(decoder, disable_mm_encoder)
+    assert (owner.mm_encoder is None) == (deployment != "encoder")
+    if disable_mm_encoder and deployment != "text_only_language_model":
+        owner.llm = decoder
+    if deployment == "text_only_rotary":
+        from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+        owner.rotary_emb = MRotaryEmbedding.__new__(MRotaryEmbedding)
+        torch.nn.Module.__init__(owner.rotary_emb)
+    elif deployment.startswith("text_only_v2"):
+        owner.model_config.modeling_v2_target = type(owner)
+        owner.mm_encoders = torch.nn.ModuleDict()
+    elif deployment == "text_only_with_projection":
+        owner.embed_vision = torch.nn.Linear(1, 1)
+    engine = object.__new__(ModelEngine)
+    engine.model = owner
+    engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+    engine.mapping = SimpleNamespace(pp_size=pp_size)
+    engine.llm_args = SimpleNamespace(
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        disable_mm_encoder=disable_mm_encoder and deployment != "text_only_v2_built",
+    )
+    if expected not in ("staged", "text"):
+        with pytest.raises(ValueError, match=expected):
+            engine._validate_breakable_cuda_graph_compatibility()
+        return
+    engine._validate_breakable_cuda_graph_compatibility()
+
+    monkeypatch.setattr(
+        decoder_runner_module, "BreakableCUDAGraphRunner", lambda *args: SimpleNamespace(args=args)
+    )
+    from _torch.helpers import make_breakable_prefill_runner
+
+    layer_model, prepare_replay, prepare_inputs, agree_replay, input_buffers = (
+        make_breakable_prefill_runner(owner, 4).args
+    )
+    assert layer_model is decoder.model
+    assert prepare_replay == decoder.prepare_breakable_cuda_graph_replay
+    assert agree_replay is None
+    if expected == "staged":
+        assert prepare_inputs == owner.prepare_breakable_cuda_graph_inputs
+        assert input_buffers == owner.breakable_cuda_graph_input_buffers
+    else:
+        assert prepare_inputs is None and input_buffers is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("registry", [None, "attn_layers", "mamba2_layers"])
+def test_breakable_multimodal_rejects_encoder_layers_in_the_registry(registry: str | None) -> None:
+    """Breakable prefill graphs run every registered layer with the decoder's metadata, so an
+    encoder layer in any layer registry must fail at startup, and the error names it."""
+    from _torch.helpers import check_breakable_prefill_startup
+
+    from tensorrt_llm._torch.attention.attention import Attention
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    config = ModelConfig(skip_create_weights_in_init=True)
+
+    def attention(**kwargs) -> Attention:
+        return Attention(
+            hidden_size=8,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=8,
+            bias=False,
+            layer_idx=0,
+            dtype=torch.bfloat16,
+            config=config,
+            **kwargs,
+        )
+
+    decoder = object.__new__(_BreakableTextDecoder)
+    torch.nn.Module.__init__(decoder)
+    backend = Mock(**{"support_fused_qkv.return_value": True})
+    with patch("tensorrt_llm._torch.attention.attention.create_attention", return_value=backend):
+        decoder.model = attention()
+        # The "attn_layers" case is an encoder tower that forgot register_to_config=False.
+        encoder = attention(register_to_config=registry == "attn_layers")
+    if registry == "mamba2_layers":
+        config.extra_attrs[registry] = {"0": weakref.ref(encoder)}
+    owner = _VerifiedBreakableMultimodalOwner(decoder, disable_mm_encoder=False)
+    owner.mm_encoder = encoder
+    owner.model_config = config
+
+    if registry is None:
+        check_breakable_prefill_startup(owner)
+        return
+    key = "0_0" if registry == "attn_layers" else "0"
+    with pytest.raises(
+        ValueError, match=rf"extra_attrs\['{registry}'\].*'{key}' \(mm_encoder, Attention\)"
+    ):
+        check_breakable_prefill_startup(owner)
 
 
 class ModelEngineTestCase(unittest.TestCase):
@@ -710,12 +1017,29 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.model = DummyLegacyMultimodalIndexModel()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = None
+        # The model loader copies the setting into the model's config, which the check reads.
+        engine.model.model_config = SimpleNamespace(disable_mm_encoder=True, extra_attrs={})
         engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=True
         )
 
         self.assertTrue(is_multimodal(engine.model, engine.input_processor))
+        engine._validate_breakable_cuda_graph_compatibility()
+
+    def test_breakable_with_local_image_encoder_requires_wrapper_opt_in(self) -> None:
+        engine = object.__new__(ModelEngine)
+        engine.model = torch.nn.Module()
+        engine.model.llm = Mock(spec=DecoderModelForCausalLM)
+        engine.model.mm_encoder = torch.nn.Identity()
+        engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+        engine.llm_args = SimpleNamespace(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=False
+        )
+
+        with self.assertRaisesRegex(ValueError, "multimodal models"):
+            engine._validate_breakable_cuda_graph_compatibility()
+        engine.model.supports_prefill_cuda_graph = True
         engine._validate_breakable_cuda_graph_compatibility()
 
     def test_restore_after_refit_never_touches_the_kv_cache(self) -> None:
@@ -766,43 +1090,18 @@ class ModelEngineTestCase(unittest.TestCase):
             max_beam_width=2,
             cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4]),
         )
-        for is_generation in (True, False):
-            with self.subTest(is_generation=is_generation):
-                engine = DummyModelEngine(llm_args, torch.half, is_generation=is_generation)
+        engine = DummyModelEngine(llm_args, torch.half)
 
-                runner = engine._runner
-                if is_generation:
-                    self.assertIsInstance(runner, DecoderRunner)
-                    self.assertIsNotNone(engine.cuda_graph_runner)
-                    self.assertEqual(
-                        tuple(runner._buffers.cache_indirection.shape), (4, 2, engine.max_seq_len)
-                    )
-                else:
-                    self.assertIsInstance(runner, EncoderRunner)
-                    self.assertIsNone(engine.cuda_graph_runner)
-                self.assertEqual(isinstance(runner._buffers, DecoderInputBuffers), is_generation)
+        runner = engine._runner
+        self.assertIsInstance(runner, DecoderRunner)
+        self.assertIsInstance(runner._buffers, DecoderInputBuffers)
+        self.assertIsNotNone(engine.cuda_graph_runner)
+        self.assertEqual(tuple(runner._buffers.cache_indirection.shape), (4, 2, engine.max_seq_len))
 
-    def test_no_kv_cache_runners_reject_speculative_config(self) -> None:
-        for mm_encoder_only, runner_name in (
-            (False, "EncoderRunner"),
-            (True, "MultimodalEncoderRunner"),
-        ):
-            with self.subTest(runner=runner_name):
-                llm_args = TorchLlmArgs(
-                    model="dummy",
-                    max_batch_size=4,
-                    max_num_tokens=64,
-                    mm_encoder_only=mm_encoder_only,
-                )
-                with self.assertRaisesRegex(
-                    ValueError, f"{runner_name} does not support speculative decoding"
-                ):
-                    DummyModelEngine(
-                        llm_args,
-                        torch.half,
-                        spec_config=SADecodingConfig(max_draft_len=1),
-                        is_generation=False,
-                    )
+    def test_model_engine_rejects_non_generation_models(self) -> None:
+        llm_args = TorchLlmArgs(model="dummy", max_batch_size=4, max_num_tokens=64)
+        with self.assertRaisesRegex(ValueError, "ScheduledEncoderExecutor"):
+            DummyModelEngine(llm_args, torch.half, is_generation=False)
 
     @pytest.mark.cpu_only
     def test_runner_engine_shared_entries_skip_decoder_state(self) -> None:
@@ -821,6 +1120,7 @@ class ModelEngineTestCase(unittest.TestCase):
     def test_decoder_engine_shared_entries_use_decoder_state(self) -> None:
         engine = object.__new__(ModelEngine)
         decoder = object.__new__(DecoderRunner)
+        decoder._host_uploader = None
         engine._runner = decoder
         engine._torch_compile_backend = None
         decoder._inputs = object.__new__(DecoderInputPreparer)
@@ -843,7 +1143,17 @@ class ModelEngineTestCase(unittest.TestCase):
             torch_compile_bypass=nullcontext,
             context_promotion_supported=True,
         )
-        decoder._metadata = SimpleNamespace(attn_metadata=Mock())
+        spec_metadata = Mock()
+        decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=spec_metadata)
+        from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+        h2d_cache = Mock()
+        host_uploader = Mock()
+        spec_worker = Mock(spec=DFlashWorker)
+        decoder._h2d_cache = h2d_cache
+        decoder._host_uploader = host_uploader
+        decoder._model = SimpleNamespace(spec_worker=spec_worker)
+        engine.model = SimpleNamespace(modules=lambda: ())
 
         engine.wait_for_input_copy()
         engine.release_executor_resources(release_model_owned_graphs=False)
@@ -853,7 +1163,16 @@ class ModelEngineTestCase(unittest.TestCase):
         decoder._graphs.breakable_cuda_graph_runner.clear.assert_called_once_with(
             release_nccl_window_owners=True
         )
+        host_uploader.clear.assert_called_once_with()
+        h2d_cache.clear.assert_called_once_with()
         self.assertIsNone(decoder.attn_metadata)
+        self.assertIs(decoder.spec_metadata, spec_metadata)
+        spec_worker.release_ctx_buffers.assert_not_called()
+
+        # Terminal release (release_model_owned_graphs=True) also clears spec_metadata and spec worker ctx buffers.
+        engine.release_executor_resources(release_model_owned_graphs=True)
+        self.assertIsNone(decoder.spec_metadata)
+        spec_worker.release_ctx_buffers.assert_called_once_with()
 
     def test_position_id_preparation(self) -> None:
         (model_engine, kv_cache_manager) = self.enterContext(create_model_engine_and_kvcache())
@@ -897,7 +1216,9 @@ class ModelEngineTestCase(unittest.TestCase):
 
         # Test with a huge batch size. The warmup run should bail out of
         # warmup instead of crashing (there's not enough KV cache space for this).
-        model_engine._runner._config.cuda_graph_batch_sizes.append(1000000000)
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        runner._config.cuda_graph_batch_sizes.append(1000000000)
 
         num_free_before = kv_cache_manager.get_num_free_blocks()
         model_engine.warmup(resource_manager)
@@ -1094,7 +1415,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
@@ -1146,6 +1469,65 @@ def test_pcg_fx_fallback_policy_is_model_specific(
             assert model.model.compiled_model is compiled
         else:
             assert model.model is compiled
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("declares_state", [False, True])
+def test_init_from_model_overlap_headroom_reads_target_recurrent_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+    declares_state: bool,
+) -> None:
+    """Overlap headroom must honor a modeling_v2_target's recurrent-state declaration."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    spec = (
+        RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+        if declares_state
+        else None
+    )
+    target = type(
+        "Target",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+    )
+    model_config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            architectures=["UnregisteredDummyForCausalLM"],
+            num_hidden_layers=1,
+            torch_dtype=torch.bfloat16,
+        ),
+        modeling_v2_target=target,
+    )
+    engine = object.__new__(ModelEngine)
+    engine.enable_in_graph_sampling = False
+    engine.mapping = Mapping()
+    engine.batch_size = 4
+    engine.max_beam_width = 1
+    engine.llm_args = SimpleNamespace(
+        disable_overlap_scheduler=False,
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        scheduler_config=SimpleNamespace(gen_preemption=None),
+    )
+    engine.model = SimpleNamespace(model_config=model_config)
+    monkeypatch.setattr(
+        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
+    )
+    monkeypatch.setattr(
+        model_engine_module,
+        "prepare_loaded_model",
+        Mock(side_effect=RuntimeError("headroom checked")),
+    )
+
+    with pytest.raises(RuntimeError, match="headroom checked"):
+        engine._init_from_model()
+
+    assert engine.enable_overlap_headroom is (not declares_state)
+    assert engine.max_num_seq_slots == (4 if declares_state else 8)
 
 
 class TestWarmupCleanup(unittest.TestCase):
@@ -1228,33 +1610,6 @@ class TestWarmupCleanup(unittest.TestCase):
                                 exclude_nccl_symmetric,
                             )
                         unused.assert_not_called()
-
-    @pytest.mark.cpu_only
-    def test_no_kv_cache_warmup_rejects_allocated_kv_cache(self) -> None:
-        """Verify a no-KV-cache runner rejects an allocated KV cache before warmup."""
-        model_engine = object.__new__(ModelEngine)
-        model_engine.llm_args = SimpleNamespace(enable_autotuner=False)
-        model_engine._metrics = {}
-        model_engine.model = SimpleNamespace(model_config=SimpleNamespace(is_encoder_decoder=False))
-        model_engine.moe_load_balancer = None
-        model_engine._warmup_depth = 0
-        model_engine._runner = Mock(spec=MultimodalEncoderRunner)
-        runner = model_engine._runner
-        runner._validate_resources = MultimodalEncoderRunner._validate_resources.__get__(runner)
-        runner.warmup.side_effect = MultimodalEncoderRunner.warmup.__get__(runner)
-        resource_manager = Mock()
-        resource_manager.get_resource_manager.return_value = object()
-
-        with self.assertRaisesRegex(
-            AssertionError,
-            "no-KV-cache runner was initialized, but a KV cache manager was allocated",
-        ):
-            model_engine.warmup(resource_manager)
-
-        model_engine._runner.warmup.assert_called_once_with(resource_manager)
-        resource_manager.get_resource_manager.assert_called_once_with(
-            ResourceManagerType.KV_CACHE_MANAGER
-        )
 
     @pytest.mark.cpu_only
     def test_warmup_total_timing_and_kv_cache_cleanup(self) -> None:
@@ -1385,11 +1740,13 @@ def test_engine_forward_preserves_raw_decoder_outputs(
 ) -> None:
     engine, resources = _model_engine_with_runner(None, kv_cache_manager=object())
     engine._warmup_depth = int(is_dummy)
-    engine._runner._forward_decoder = Mock(return_value=raw_output)
+    assert isinstance(engine._runner, DecoderRunner)
+    forward_decoder = Mock(return_value=raw_output)
+    engine._runner._forward_decoder = forward_decoder
 
     assert engine.forward(ScheduledRequests(), resources, runtime_draft_len=2) is raw_output
-    assert engine._runner._forward_decoder.call_args.args[0].runtime_draft_len == 2
-    assert engine._runner._forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
+    assert forward_decoder.call_args.args[0].runtime_draft_len == 2
+    assert forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
 
 
 @pytest.mark.cpu_only
@@ -1488,6 +1845,7 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.enable_in_graph_sampling = False
     engine.max_beam_width = 1
     engine.batch_size = 4
+    engine.encoder_batch_size = engine.batch_size
     engine.is_spec_decode = False
     engine.input_processor = None
     engine.encoder_max_num_tokens = 16

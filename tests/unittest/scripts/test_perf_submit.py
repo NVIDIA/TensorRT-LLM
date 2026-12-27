@@ -22,6 +22,8 @@ from types import ModuleType
 import pytest
 from pytest_split.algorithms import LeastDurationAlgorithm
 
+pytestmark = pytest.mark.cpu_only
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 CI_SUBMIT_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "submit.py"
 SUBMIT_PATHS = (
@@ -154,9 +156,9 @@ def test_ci_submit_selects_same_least_duration_shard_as_pytest_split(
 ) -> None:
     test_lines = [
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-v32] TIMEOUT (90)",
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v32] TIMEOUT (90)",
     ]
     test_list_path = tmp_path / "test_list.txt"
     test_list_path.write_text("\n".join(test_lines), encoding="utf-8")
@@ -539,6 +541,56 @@ def test_non_dwdp_ctx_servers_keep_one_node_slice_each(submit_module: ModuleType
     assert hardware["total_nodes"] == 16 + 3 * 2
 
 
+def _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp, single_node=True):
+    hardware = {"gpus_per_node": gpus_per_node, "num_ctx_servers": 1, "num_gen_servers": 1}
+    if single_node:
+        hardware["single_node"] = True
+    return {
+        "hardware": hardware,
+        "worker_config": {
+            "ctx": {"tensor_parallel_size": ctx_tp},
+            "gen": {"tensor_parallel_size": gen_tp},
+        },
+    }
+
+
+@pytest.mark.parametrize(("gpus_per_node", "ctx_tp", "gen_tp"), ((8, 4, 4), (4, 2, 2), (4, 1, 2)))
+def test_single_node_disagg_runs_as_one_task_on_one_node(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config)
+    assert hardware["total_nodes"] == 2
+    single = local_submit_module.single_node_disagg_hardware(config, "e2e", hardware)
+    assert single["total_nodes"] == 1
+    assert single["total_gpus"] == gpus_per_node
+    assert single["gpus_per_node_per_server"] == 1
+
+
+def test_disagg_that_fits_one_node_keeps_per_role_launch_without_flag(
+    local_submit_module: ModuleType,
+):
+    config = _two_worker_disagg_config(4, 1, 2, single_node=False)
+    hardware = _disagg_hardware(local_submit_module, config)
+    assert local_submit_module.single_node_disagg_hardware(config, "e2e", hardware) is None
+
+
+@pytest.mark.parametrize(
+    ("gpus_per_node", "ctx_tp", "gen_tp", "benchmark_mode", "message"),
+    (
+        (4, 4, 4, "e2e", "need 8 GPUs"),
+        (8, 4, 4, "gen_only", "e2e mode only"),
+    ),
+)
+def test_single_node_disagg_rejects_unlaunchable_configs(
+    local_submit_module: ModuleType, gpus_per_node, ctx_tp, gen_tp, benchmark_mode, message
+):
+    config = _two_worker_disagg_config(gpus_per_node, ctx_tp, gen_tp)
+    hardware = _disagg_hardware(local_submit_module, config, benchmark_mode)
+    with pytest.raises(ValueError, match=message):
+        local_submit_module.single_node_disagg_hardware(config, benchmark_mode, hardware)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     (
@@ -589,10 +641,6 @@ def test_ctx_only_without_dwdp_sizes_from_ctx_parallelism(submit_module: ModuleT
 
 # ------------------------- online-EPLB /dev/shm mount ----------------------------
 BENCHMARK_UTILS_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "benchmark_utils.py"
-KIMI_K25_EPLB416_CONFIG = (
-    "tests/scripts/perf-sanity/disaggregated/"
-    "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL.yaml"
-)
 DSV4_STATIC_EPLB_CONFIG = (
     "tests/scripts/perf-sanity/disaggregated/"
     "gb300_deepseek-v4-pro-fp4_8k1k_con180_ctx3_dep4_gen1_dep32_eplb384_mtp3_ccb-NIXL.yaml"
@@ -609,6 +657,36 @@ def _load_repo_yaml(relative_path: str) -> dict:
 
     with open(REPO_ROOT / relative_path) as f:
         return yaml.safe_load(f)
+
+
+_ONLINE_EPLB_DISAGG_YAML = """\
+metadata:
+  supported_gpus: [GB300]
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 1
+  num_gen_servers: 1
+benchmark:
+  concurrency_list: '8'
+worker_config:
+  ctx:
+    tensor_parallel_size: 4
+  gen:
+    tensor_parallel_size: 4
+    moe_config:
+      load_balancer:
+        num_slots: 256
+        layer_updates_per_iter: 1
+"""
+
+
+def _online_eplb_case(module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    (config_dir / "online_eplb_case.yaml").write_text(_ONLINE_EPLB_DISAGG_YAML)
+    # os.path.join(llm_src, DISAGG_CONFIG_FOLDER, ...) keeps an absolute folder.
+    monkeypatch.setattr(module, "DISAGG_CONFIG_FOLDER", str(config_dir))
+    return "online_eplb_case"
 
 
 def _lb_config(load_balancer, role="gen") -> dict:
@@ -698,10 +776,7 @@ def test_uses_online_eplb_rejects_non_mapping_extra_llm_api_config(
         benchmark_utils_module.uses_online_eplb(config, str(tmp_path))
 
 
-def test_uses_online_eplb_on_checked_in_configs(benchmark_utils_module: ModuleType):
-    assert benchmark_utils_module.uses_online_eplb(
-        _load_repo_yaml(KIMI_K25_EPLB416_CONFIG), str(REPO_ROOT)
-    )
+def test_uses_online_eplb_on_checked_in_static_config(benchmark_utils_module: ModuleType):
     assert not benchmark_utils_module.uses_online_eplb(
         _load_repo_yaml(DSV4_STATIC_EPLB_CONFIG), str(REPO_ROOT)
     )
@@ -746,10 +821,8 @@ def test_add_eplb_shm_mount_noop_without_online_eplb(benchmark_utils_module: Mod
 def test_ci_submit_adds_eplb_shm_mount_to_launch_script(
     ci_submit_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    test_id = (
-        "perf/test_perf_sanity.py::test_e2e[disagg-gen_only-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
-    )
+    case = _online_eplb_case(ci_submit_module, tmp_path, monkeypatch)
+    test_id = f"perf/test_perf_sanity.py::test_e2e[disagg-gen_only-{case}]"
     test_list = tmp_path / "test_list.txt"
     test_list.write_text(test_id + "\n")
     prefix = tmp_path / "prefix.sh"
@@ -795,10 +868,8 @@ def test_ci_submit_adds_eplb_shm_mount_to_launch_script(
 def test_local_submit_adds_eplb_shm_mount_to_launch_script(
     local_submit_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    test_id = (
-        "perf/test_perf_sanity.py::test_e2e[disagg-e2e-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
-    )
+    case = _online_eplb_case(local_submit_module, tmp_path, monkeypatch)
+    test_id = f"perf/test_perf_sanity.py::test_e2e[disagg-e2e-{case}]"
     _fake_sinfo(monkeypatch, local_submit_module, "gpu:4\n")
     launch = tmp_path / "launch.sh"
     monkeypatch.setattr(
@@ -832,3 +903,210 @@ def test_local_submit_adds_eplb_shm_mount_to_launch_script(
     local_submit_module.main()
     content = launch.read_text()
     assert f'"--container-mounts=/a:/a,{REPO_ROOT}:{REPO_ROOT},tmpfs:/dev/shm:size=640G"' in content
+
+
+@pytest.mark.parametrize(
+    ("ctx_transceiver", "expected"),
+    [
+        ({"kv_transfer_timeout_ms": None}, {"kv_transfer_timeout_ms": None}),
+        ({}, None),
+        (None, None),
+    ],
+    ids=["null", "unset", "no_transceiver"],
+)
+def test_example_server_config_copies_a_null_ctx_kv_transfer_timeout(
+    example_submit_module: ModuleType, ctx_transceiver, expected
+):
+    """An explicit null (no timeout) must reach the orchestrator, or it assumes the 60 s default."""
+    allocations = {
+        "CTX": {0: {"nodes": {"n0": [0]}, "port": 8001}},
+        "GEN": {0: {"nodes": {"n1": [0]}, "port": 8002}},
+    }
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, ctx_cache_transceiver_config=ctx_transceiver
+    )
+    assert config["context_servers"].get("cache_transceiver_config") == expected
+    assert "cache_transceiver_config" not in config["generation_servers"]
+
+
+@pytest.mark.cpu_only
+def test_resolve_remote_cache_accounts_for_donor_ranks(
+    example_submit_module: ModuleType,
+) -> None:
+    """`level.expected.num_donors` counts only donating ranks in `donor.ranks` per server."""
+    gib = 1 << 30
+    worker_config = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 6]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 4, 6]},
+                    "level": {"size": 16 * gib},
+                }
+            }
+        },
+    }
+    # ctx: 2 servers * 2 in-range ranks ({0, 2} < 4) = 4 donating ranks;
+    # gen: 3 servers * 4 in-range ranks ({0, 2, 4, 6} < 8) = 12 donating ranks.
+    # claim_size still sums over all ranks: (2 * 4) * 32 GiB + (3 * 8) * 16 GiB = 640 GiB.
+    example_submit_module.resolve_remote_cache(
+        worker_config,
+        {"ctx": (2, 4), "gen": (3, 8)},
+        "/shared/kvcm2_remote",
+    )
+    expected = {"num_donors": 16, "claim_size": 640 * gib}
+    assert worker_config["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+    assert worker_config["gen"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+
+    # Explicit ranks=None donates from all ranks, and explicit level.expected override is preserved.
+    explicit_override = {"num_donors": 99, "claim_size": 99 * gib}
+    worker_config_override = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [2, 3]},
+                    "level": {"size": 32 * gib, "expected": dict(explicit_override)},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": None},
+                    "level": {"size": 16 * gib},
+                }
+            }
+        },
+    }
+    example_submit_module.resolve_remote_cache(
+        worker_config_override,
+        {"ctx": (2, 4), "gen": (3, 8)},
+        "/shared/kvcm2_remote",
+    )
+    assert (
+        worker_config_override["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"]
+        == explicit_override
+    )
+    assert worker_config_override["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 28, "claim_size": 640 * gib}
+
+    # External rendezvous directory with 0 job-local donors is left untouched.
+    worker_config_external = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "directory": "/external/shared_donors",
+                    "donor": {"size": 64 * gib, "ranks": [8]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "directory": "/external/shared_donors",
+                    "level": {
+                        "size": 16 * gib,
+                        "expected": {"num_donors": 1, "claim_size": 16 * gib},
+                    },
+                }
+            }
+        },
+    }
+    example_submit_module.resolve_remote_cache(
+        worker_config_external,
+        {"ctx": (2, 4), "gen": (1, 4)},
+        "/shared/kvcm2_remote",
+    )
+    assert (
+        "expected"
+        not in worker_config_external["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]
+    )
+    assert worker_config_external["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 1, "claim_size": 16 * gib}
+
+    # Job-local directory with 0 donating ranks and no explicit expected fails fast.
+    worker_config_zero_donors = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [8]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {"kv_cache_config": {}},
+    }
+    with pytest.raises(ValueError, match="0 donating ranks"):
+        example_submit_module.resolve_remote_cache(
+            worker_config_zero_donors,
+            {"ctx": (2, 4), "gen": (1, 4)},
+            "/shared/kvcm2_remote",
+        )
+
+    # Invalid donor.ranks values are rejected before writing worker YAML.
+    for bad_ranks in ([], [1, 1], [-1], [True], 2, "0,2"):
+        worker_config_bad = {
+            "ctx": {
+                "kv_cache_config": {
+                    "remote_cache_config": {
+                        "donor": {"size": 64 * gib, "ranks": bad_ranks},
+                        "level": {"size": 32 * gib},
+                    }
+                }
+            },
+            "gen": {"kv_cache_config": {}},
+        }
+        with pytest.raises(ValueError, match="nonempty list of unique non-negative"):
+            example_submit_module.resolve_remote_cache(
+                worker_config_bad,
+                {"ctx": (1, 4), "gen": (1, 4)},
+                "/shared/kvcm2_remote",
+            )
+
+
+def test_example_server_config_keeps_pooled_router_keys_off_the_context_router(
+    example_submit_module: ModuleType,
+):
+    """One router config serves both roles; the context router gets none of the pooled keys."""
+    allocations = {
+        "CTX": {0: {"nodes": {"n0": [0]}, "port": 8001}},
+        "GEN": {0: {"nodes": {"n1": [0]}, "port": 8002}},
+    }
+    router = {
+        "type": "load_balancing",
+        "max_requests_per_server": 4,
+        "max_queue_wait_s": 30,
+        "queue_order": "shortest_previous_turn",
+    }
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, router_config=router
+    )
+    assert config["generation_servers"]["router"] == router
+    assert config["context_servers"]["router"] == {"type": "load_balancing"}
+    assert set(example_submit_module.GEN_ONLY_ROUTER_KEYS) == set(router) - {"type"}
+    assert set(example_submit_module.BUILTIN_ROUTER_TYPES) == {
+        "round_robin",
+        "load_balancing",
+        "kv_cache_aware",
+        "conversation",
+    }
+    # A custom router plugin owns its queue_order.
+    plugin = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo"}
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, router_config=plugin
+    )
+    assert config["context_servers"]["router"] == plugin

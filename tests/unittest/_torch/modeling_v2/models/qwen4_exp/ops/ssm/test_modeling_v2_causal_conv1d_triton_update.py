@@ -8,10 +8,10 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
     CKPT_X_STRIDE,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
     causal_conv1d_triton_update as op,
 )
 
@@ -98,6 +98,8 @@ def _build(spec, seed):
         window_buf[0],
         rows_idx,
         spec.get("launch_dependent_kernels", False),
+        spec.get("launch_with_pdl_wait", False),
+        spec.get("hoist_x", False),
     ]
     return args, dict(buf=buf, pool_buf=pool_buf, window_buf=window_buf)
 

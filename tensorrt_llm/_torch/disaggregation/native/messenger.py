@@ -1,4 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
 
@@ -30,9 +35,11 @@ class MessengerInterface(ABC):
         ...
 
     @abstractmethod
-    def receive(self) -> list[bytes]:
+    def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         """
         Receive messages.
+        :param timeout_ms: Maximum wait in milliseconds, or None to wait indefinitely.
+        :raises TimeoutError: If no message arrives within the timeout.
         :return: List of byte messages received.
         """
         ...
@@ -123,7 +130,29 @@ class ZMQMessenger(MessengerInterface):
         else:
             self._socket.send_multipart(messages)
 
-    def receive(self) -> list[bytes]:
+    def try_send(self, messages: list[bytes]) -> bool:
+        """Queue one DEALER message without waiting for transport capacity.
+
+        Args:
+            messages: Complete multipart message to queue.
+
+        Returns:
+            False on backpressure; the caller retains responsibility for retry.
+
+        Raises:
+            ValueError: The messenger is not a DEALER socket.
+        """
+        if self._mode != "DEALER":
+            raise ValueError("try_send requires a DEALER socket")
+        try:
+            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+        except zmq.Again:
+            return False
+        return True
+
+    def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
+        if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):
+            raise TimeoutError("Timed out waiting for a peer response")
         return self._socket.recv_multipart()
 
     def start_listener(
@@ -219,3 +248,46 @@ class ZMQMessenger(MessengerInterface):
         self, exc_type: Optional[type], exc_val: Optional[BaseException], exc_tb: Optional
     ) -> None:
         self.stop()
+
+
+def receive_ready_replies(
+    messengers: Iterable[ZMQMessenger],
+    *,
+    deadline: float,
+    blocking: Callable[[], bool] = lambda: True,
+) -> Iterator[tuple[str, list[bytes]] | None]:
+    """Read one reply per socket as the sockets become ready.
+
+    Args:
+        messengers: Messengers whose sockets the caller reads exclusively during iteration.
+        deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
+        blocking: Decide before each poll whether the caller still wants to wait.
+
+    Yields:
+        The endpoint and reply frames for each ready socket. In nonblocking mode,
+        None means to resume this iterator on a later progress pass.
+
+    Raises:
+        TimeoutError: The deadline expires with replies outstanding.
+    """
+    pending = {messenger._socket: messenger for messenger in messengers}
+    poller = zmq.Poller()
+    for socket in pending:
+        poller.register(socket, zmq.POLLIN)
+
+    while pending:
+        remaining = deadline - time.monotonic()
+        wait = blocking()
+        timeout_ms = max(0, int(remaining * 1000)) if wait else 0
+        readable = [socket for socket, events in poller.poll(timeout_ms) if events & zmq.POLLIN]
+        if not readable:
+            if not wait and remaining > 0:
+                yield None
+                continue
+            endpoints = ", ".join(messenger.endpoint for messenger in pending.values())
+            raise TimeoutError(f"No reply from {endpoints}")
+
+        for socket in readable:
+            messenger = pending.pop(socket)
+            poller.unregister(socket)
+            yield messenger.endpoint, messenger.receive()

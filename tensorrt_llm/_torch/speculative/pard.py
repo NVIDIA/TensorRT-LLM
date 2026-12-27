@@ -82,6 +82,8 @@ class PARDWorker(SpecWorkerBase):
     Reference: https://arxiv.org/pdf/2504.18583
     """
 
+    verifies_on_target_shard = True
+
     def __init__(
         self,
         spec_config: "PARDDecodingConfig",
@@ -263,6 +265,7 @@ class PARDWorker(SpecWorkerBase):
 
         draft_kv_cache_manager = self.get_draft_kv_cache_manager(resource_manager)
 
+        gen_vocab = None
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
                 hidden_states_out = draft_model.model(**inputs)
@@ -290,8 +293,8 @@ class PARDWorker(SpecWorkerBase):
                     hidden_states_out[gen_gather_ids], draft_model.lm_head, attn_metadata, True
                 )
 
-                vocab_size = gen_logits.shape[-1]
-                gen_logits = gen_logits.reshape(num_gens, K, vocab_size)
+                gen_vocab = gen_logits.shape[-1]
+                gen_logits = gen_logits.reshape(num_gens, K, gen_vocab)
 
                 gen_draft_tokens = self.sample_draft_tokens(
                     gen_logits,
@@ -323,7 +326,6 @@ class PARDWorker(SpecWorkerBase):
         # Context requests are not drafted by the block worker (zero placeholder
         # token); fill their draft-prob slot rows with a one-hot placeholder so
         # they are a legal distribution when they become gen requests next iter.
-        gen_vocab = vocab_size if num_gens > 0 else None
         self.write_context_onehot_draft_probs(spec_metadata, num_contexts, num_gens, K, gen_vocab)
 
         if num_contexts > 0 and num_gens > 0:
@@ -370,6 +372,10 @@ class PARDWorker(SpecWorkerBase):
         # Context-only batch: return an empty view without reshaping the
         # (possibly preallocated, non-empty) draft_tokens buffer.
         return torch.empty((0, K), dtype=torch.int32, device=device)
+
+    def _verified_rows_per_request(self, spec_metadata: PARDSpecMetadata) -> Optional[int]:
+        """The K + 1 rows ``_reshape_logits_for_accept`` keeps of each request's 2K."""
+        return spec_metadata.runtime_draft_len + 1
 
     def _reshape_logits_for_accept(self, logits, num_contexts, num_gens, spec_metadata):
         # logits have 2K entries per gen request; extract K+1 for acceptance.

@@ -34,11 +34,11 @@ from typing import List, Optional, Tuple
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.load_paged_kv_cache_for_mla import (  # noqa: E501
-    load_paged_kv_cache_for_mla as op,
-)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.modeling_v2.catalog.attention.load_paged_kv_cache_for_mla import (  # noqa: E501
+    load_paged_kv_cache_for_mla as op,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -753,7 +753,7 @@ def test_fp8_quant_mode_and_out_dtype_rejections() -> None:
         message = _raises(
             lambda: _call(env, metadata, 1, torch.bfloat16, scale_t, quant_mode=QM_NVFP4_KV_CACHE)
         )
-        assert "hostKvCachePoolPointers.dim() == 3" in message, message
+        assert "host_kv_cache_pool_pointers must be 3-D" in message, message
 
         for out_dtype in (torch.float8_e4m3fn, torch.int8, torch.float64):
             message = _raises(lambda od=out_dtype: _call(env, metadata, 1, od, scale_t))

@@ -7,11 +7,16 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig, Qwen3Config
+from transformers import Qwen3ForCausalLM as HFQwen3ForCausalLM
 
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_dflash as dflash
 from tensorrt_llm._torch.models import modeling_lilicorr as lili
 from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+from tensorrt_llm._torch.models.modeling_laguna import LagunaDecoderLayer, LagunaForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.speculative.dflash import (
@@ -47,6 +52,7 @@ def _head() -> lili.LiLiCorrHead:
     return head
 
 
+@pytest.mark.cpu_only
 def test_head_matches_reference_scores() -> None:
     """Compare all start/transition potentials with a frozen Model Optimizer reference."""
     head = _head()
@@ -77,6 +83,7 @@ def test_head_matches_reference_scores() -> None:
     torch.testing.assert_close(pairs, expected_pairs, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.cpu_only
 def test_candidate_walk_follows_the_selected_predecessor() -> None:
     start = torch.tensor([[1.0, 4.0], [5.0, 1.0]])
     pairs = torch.tensor(
@@ -92,6 +99,7 @@ def test_candidate_walk_follows_the_selected_predecessor() -> None:
     torch.testing.assert_close(lili.lilicorr_proposal_logits(start, pairs[:, :0]), start[:, None])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tp_size", [1, 4])
 def test_worker_normalizes_full_vocabulary(tp_size: int) -> None:
     torch.manual_seed(21)
@@ -140,12 +148,14 @@ def test_worker_normalizes_full_vocabulary(tp_size: int) -> None:
         assert (actual > -torch.inf).sum() == expected_ids.numel()
 
 
+@pytest.mark.cpu_only
 def test_projection_cache_uses_activation_dtype() -> None:
     packed = SimpleNamespace(weight=torch.zeros(8, 8, dtype=torch.uint8), dtype=torch.bfloat16)
     assert dflash_context_dtype(SimpleNamespace(fc=packed)) == torch.bfloat16
     assert dflash_context_dtype(SimpleNamespace(fc=nn.Linear(8, 8))) == torch.float32
 
 
+@pytest.mark.cpu_only
 def test_partial_acceptance_selects_normalized_target_row() -> None:
     model = lili.LiLiCorrForCausalLM.__new__(lili.LiLiCorrForCausalLM)
     nn.Module.__init__(model)
@@ -166,6 +176,7 @@ def test_partial_acceptance_selects_normalized_target_row() -> None:
     assert not torch.allclose(actual, raw)
 
 
+@pytest.mark.cpu_only
 def test_worker_rejects_unsupported_layout_before_collectives() -> None:
     worker = DFlashWorker.__new__(DFlashWorker)
     worker.mapping = SimpleNamespace(tp_size=2, tp_rank=0, enable_attention_dp=False)
@@ -196,8 +207,16 @@ def lightweight_backbone(monkeypatch: pytest.MonkeyPatch) -> None:
             self.model.norm = nn.LayerNorm(32)
             self.lm_head = nn.Linear(32, 16, bias=False)
 
-    monkeypatch.setattr(dflash, "get_model_architecture", lambda config: (Backbone, None))
-    monkeypatch.setattr(dflash, "get_dflash_flash_attention", lambda: None)
+    monkeypatch.setattr(
+        dflash,
+        "get_model_architecture",
+        (lambda config: (Backbone, None)),
+    )
+    monkeypatch.setattr(
+        dflash,
+        "get_dflash_flash_attention",
+        (lambda: None),
+    )
 
 
 def _draft_config() -> ModelConfig:
@@ -227,6 +246,7 @@ def _startup_worker(
     return worker
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_worker_rejects_oversized_draft_at_setup() -> None:
     model = lili.LiLiCorrForCausalLM(_draft_config(), dflash_attention_backend="VANILLA")
@@ -235,6 +255,7 @@ def test_worker_rejects_oversized_draft_at_setup() -> None:
         worker.set_draft_model(model)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_worker_requires_resolved_capture_layers_at_setup() -> None:
     config = _draft_config()
@@ -245,6 +266,7 @@ def test_worker_requires_resolved_capture_layers_at_setup() -> None:
         worker.set_draft_model(model)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("marker", ["architecture", "projector_type", "lilicorr_enabled", "plain"])
 def test_checkpoint_markers_route_to_the_correct_drafter(marker: str) -> None:
@@ -275,6 +297,110 @@ def test_checkpoint_markers_route_to_the_correct_drafter(marker: str) -> None:
         assert model._dflash2_conv_taps == 2 and model.candidate_selector is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Real draft backbone requires CUDA")
+@torch.inference_mode()
+def test_lilicorr_real_backbone_forward_matches_reference() -> None:
+    from transformers import LlamaConfig
+    from transformers import LlamaForCausalLM as HFLlamaForCausalLM
+    from utils.util import default_dtype
+
+    from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.models.modeling_speculative import get_draft_model
+    from tensorrt_llm._torch.models.modeling_utils import (
+        get_registered_draft_model_builder,
+        get_registered_model_class,
+    )
+
+    config = LlamaConfig(
+        architectures=["LiLiCorrDraftModel"],
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=8,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+        torch_dtype=torch.bfloat16,
+        attention_bias=False,
+        attention_dropout=0.0,
+        mlp_bias=False,
+        rms_norm_eps=1e-5,
+        dflash_config={
+            "block_size": 4,
+            "mask_token_id": 31,
+            **{"lilicorr_" + key: value for key, value in HEAD_CONFIG.items()},
+        },
+    )
+    spec_config = DFlashDecodingConfig(max_draft_len=3, attention_backend="VANILLA")
+    assert (
+        get_registered_draft_model_builder(spec_config.spec_dec_mode) is dflash._build_dflash_draft
+    )
+
+    device = torch.device("cuda")
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(21)
+        with torch.device(device), default_dtype(torch.bfloat16):
+            reference = HFLlamaForCausalLM(config).eval()
+            draft_config = ModelConfig(
+                pretrained_config=config,
+                attn_backend="VANILLA",
+                max_num_tokens=2,
+                max_seq_len=8,
+            )
+            model = get_draft_model(
+                ModelConfig(spec_config=spec_config), draft_config, None, None
+            ).eval()
+            model.draft_model_full.load_weights(reference.state_dict())
+            model.draft_model_full.post_load_weights()
+
+    assert type(model) is lili.LiLiCorrForCausalLM
+    assert config.architectures == ["LiLiCorrDraftModel"]
+    assert type(model.draft_model_full) is get_registered_model_class("LlamaForCausalLM")
+    assert len(model.model.layers) == 1
+    assert isinstance(model.model.layers[0].mlp, GatedMLP)
+    assert isinstance(model.lilicorr, lili.LiLiCorrHead)
+
+    # One token per request makes causal and full attention equivalent.
+    input_ids = torch.tensor([3, 7], dtype=torch.int, device=device)
+    position_ids = torch.zeros((1, 2), dtype=torch.long, device=device)
+    metadata = get_attention_backend("VANILLA").Metadata(
+        seq_lens=torch.tensor([1, 1], dtype=torch.int),
+        num_contexts=2,
+        request_ids=[0, 1],
+        max_num_requests=2,
+        max_num_tokens=2,
+        kv_cache_params=KVCacheParams(
+            use_cache=False,
+            num_cached_tokens_per_seq=[0, 0],
+        ),
+    )
+    metadata.prepare()
+    hidden, speculative_hidden = model(
+        attn_metadata=metadata,
+        input_ids=input_ids,
+        position_ids=position_ids,
+    )
+    assert speculative_hidden is hidden
+    assert hidden.shape == (2, 128)
+    assert torch.isfinite(hidden).all()
+    actual_logits = model.lm_head(hidden)
+    expected = reference(
+        input_ids=input_ids.long().reshape(2, 1),
+        position_ids=position_ids.reshape(2, 1),
+        use_cache=False,
+    )
+    torch.testing.assert_close(
+        actual_logits.float(), expected.logits[:, 0].float(), atol=2e-2, rtol=2e-2
+    )
+    bypassed = model.model.norm(model.model.embed_tokens(input_ids))
+    assert not torch.allclose(hidden, bypassed, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.cpu_only
 def test_laguna_lilicorr_is_rejected() -> None:
     config = _draft_config()
     config.pretrained_config.architectures = ["LagunaForCausalLM", "LiLiCorrDraftModel"]
@@ -287,6 +413,93 @@ def test_laguna_lilicorr_is_rejected() -> None:
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@torch.inference_mode()
+def test_laguna_for_causal_lm_forward() -> None:
+    # Dense, ungated full attention has the same mathematics as Qwen3.
+    settings = dict(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        rms_norm_eps=1e-6,
+        rope_scaling=None,
+        rope_theta=10000.0,
+        attention_bias=False,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+        torch_dtype=torch.bfloat16,
+    )
+    config = PretrainedConfig(
+        architectures=["LagunaForCausalLM"],
+        num_experts=0,
+        gating=False,
+        layer_types=["full_attention", "full_attention"],
+        **settings,
+    )
+    model_class = get_registered_model_class("LagunaForCausalLM")
+    assert model_class is LagunaForCausalLM
+
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(42)
+        reference = (
+            HFQwen3ForCausalLM(Qwen3Config(**settings))
+            # Transformers wraps .to with functools.wraps; Pyrefly loses its bound self.
+            .to(device="cuda", dtype=torch.bfloat16)  # pyrefly: ignore [missing-argument]
+            .eval()
+        )
+        model = (
+            model_class(
+                ModelConfig(
+                    pretrained_config=config,
+                    attn_backend="TRTLLM",
+                    max_seq_len=32,
+                    max_num_tokens=8,
+                )
+            )
+            .cuda()
+            .eval()
+        )
+        model.load_weights(reference.state_dict())
+
+    assert isinstance(model, LagunaForCausalLM)
+    assert len(model.model.layers) == 2
+    assert all(isinstance(layer, LagunaDecoderLayer) for layer in model.model.layers)
+
+    input_ids = torch.tensor([[1, 7, 11, 13], [1, 17, 19, 23]], device="cuda", dtype=torch.long)
+    position_ids = torch.arange(4, device="cuda").repeat(2)
+    metadata = TrtllmAttentionMetadata(
+        max_num_requests=2,
+        max_num_tokens=8,
+        num_contexts=2,
+        seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+        request_ids=[0, 1],
+        position_ids=position_ids,
+    )
+    metadata.max_seq_len = 32
+    metadata.prepare()
+
+    actual_logits = model(
+        attn_metadata=metadata,
+        input_ids=input_ids.flatten(),
+        position_ids=position_ids,
+        return_context_logits=True,
+    )
+    reference_logits = reference(input_ids=input_ids, use_cache=False).logits.reshape(8, 64)
+
+    assert actual_logits.shape == (8, 64)
+    assert actual_logits.dtype == torch.float32
+    assert torch.isfinite(actual_logits).all()
+    torch.testing.assert_close(actual_logits, reference_logits.float(), atol=1e-2, rtol=2e-3)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("settings", [None, {}])
 def test_plain_dflash_accepts_empty_checkpoint_settings(settings: dict | None) -> None:
@@ -305,6 +518,7 @@ def test_plain_dflash_accepts_empty_checkpoint_settings(settings: dict | None) -
     assert model.block_size == 4 and model.mask_token_id == 15
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("missing", ["dflash_config", "null_dflash_config", "block_size"])
 def test_missing_checkpoint_settings_have_clear_errors(missing: str) -> None:
@@ -322,6 +536,7 @@ def test_missing_checkpoint_settings_have_clear_errors(missing: str) -> None:
         lili.LiLiCorrForCausalLM(config, dflash_attention_backend="VANILLA")
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize(
     "settings, message",
@@ -339,6 +554,7 @@ def test_invalid_convolution_and_causal_settings(settings: dict, message: str) -
         lili.LiLiCorrForCausalLM(config, dflash_attention_backend="VANILLA")
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("is_causal", [None, False, True])
 def test_lilicorr_attention_is_noncausal_with_symmetric_windows(is_causal: bool | None) -> None:
@@ -356,6 +572,7 @@ def test_lilicorr_attention_is_noncausal_with_symmetric_windows(is_causal: bool 
     assert model._get_attention_mask_args(1) == (False, (-1, -1))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("algo", [None, QuantAlgo.NVFP4, QuantAlgo.W4A16_NVFP4])
 def test_projection_width_comes_from_checkpoint(algo: QuantAlgo | None) -> None:
@@ -382,6 +599,7 @@ def test_projection_width_comes_from_checkpoint(algo: QuantAlgo | None) -> None:
     assert not weights
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_dense_projection_rejects_scale_keys_with_checkpoint_context() -> None:
     config = _draft_config()
@@ -400,6 +618,7 @@ def test_dense_projection_rejects_scale_keys_with_checkpoint_context() -> None:
         model._load_target_projection(weights)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("reduce_output", [False, True])
 @pytest.mark.parametrize(
@@ -472,6 +691,7 @@ def test_mlp_rebuild_preserves_parallel_layout(
     assert not config.skip_create_weights_in_init
 
 
+@pytest.mark.cpu_only
 def test_checkpoint_loading_preserves_metadata_scales_and_own_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -30,20 +30,33 @@ from unittest.mock import Mock
 import pytest
 
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _transceiver(mapping, dist) -> KvCacheTransceiverV2:
     tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
     tc._mapping = mapping
     tc._dist = dist
+    tc._recv_reqs = {}
+    tc._send_reqs = {}
     tc._init_sync_policy()
     return tc
 
 
 def _mapping(**overrides) -> SimpleNamespace:
-    base = dict(tp_size=1, pp_size=1, cp_size=1, world_size=1, enable_attention_dp=False)
+    base = dict(
+        tp_size=1,
+        pp_size=1,
+        cp_size=1,
+        world_size=1,
+        enable_attention_dp=False,
+        has_cp_ulysses=lambda: False,
+    )
     base.update(overrides)
     return SimpleNamespace(**base)
 
@@ -81,13 +94,13 @@ def test_adp_with_cp_and_pp_is_rejected() -> None:
     Only the pp=1 executor loops align gen-init admission across the CP ranks.
     """
     tc = object.__new__(KvCacheTransceiverV2)
-    tc._mapping = _mapping(
+    tc._mapping = Mapping(
         tp_size=2,
         cp_size=2,
         pp_size=2,
         world_size=8,
         enable_attention_dp=True,
-        has_cp_helix=lambda: True,
+        cp_config={"cp_type": CpType.HELIX},
     )
 
     with pytest.raises(ValueError, match=r"pp_size > 1"):
@@ -152,7 +165,7 @@ def test_adp_gen_consensus_outcome_retires_cancellation_only_when_every_cp_rank_
             pp_allgather=Mock(side_effect=AssertionError("pp allgather must be skipped")),
             # Peer CP rank: rid 9 cancelled and already retirable there; nothing
             # write-verified (payload = cancelled, failed, completed, retirable, verified).
-            cp_allgather=lambda payload: [payload, [[9], [], [], [9], []]],
+            cp_allgather=lambda payload: [payload, [[9], [], [], [9], [], []]],
         )
         tc = _transceiver(
             _mapping(tp_size=2, cp_size=2, world_size=4, enable_attention_dp=True), dist
@@ -160,11 +173,11 @@ def test_adp_gen_consensus_outcome_retires_cancellation_only_when_every_cp_rank_
         tc._recv_sessions = {9: session}
         return tc._gen_consensus_outcome([9], local_cancelled, [], [], [])
 
-    assert run(local_drained=False, local_cancelled=[9]) == ([], [], [], set())
-    assert run(local_drained=True, local_cancelled=[9]) == ([9], [], [], set())
+    assert run(local_drained=False, local_cancelled=[9]) == ([], [], [], set(), set())
+    assert run(local_drained=True, local_cancelled=[9]) == ([9], [], [], set(), set())
     # A cancellation observed only on the CP peer still reaches this rank, which
     # proves the outcome went through the CP gather rather than local state.
-    assert run(local_drained=True, local_cancelled=[]) == ([9], [], [], set())
+    assert run(local_drained=True, local_cancelled=[]) == ([9], [], [], set(), set())
 
 
 def test_kv_size_rank_factor_is_the_tp_scale() -> None:
@@ -294,3 +307,29 @@ def test_chunk_bytes_by_kind_counts_paged_per_block_and_state_once(monkeypatch) 
     paged, state = transceiver_module._chunk_bytes_by_kind(page_table, chunk)
 
     assert (paged, state) == (2 * 10, 100)
+
+
+def test_ulysses_waits_for_context_peers_before_scheduling() -> None:
+    # TP1 must still include the other CP rank in the readiness vote.
+    mapping = Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
+    dist = SimpleNamespace(
+        allgather=Mock(),
+        tp_cp_allgather=Mock(side_effect=lambda ready: [ready, [3]]),
+    )
+    tc = _transceiver(mapping, dist)
+    tc._check_compatible()
+    tc._transfer_worker = SimpleNamespace(agent_available=True)
+    params = DisaggregatedParams(schedule_style=DisaggScheduleStyle.CONTEXT_FIRST)
+    ready, waiting = [
+        SimpleNamespace(
+            state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, py_disaggregated_params=params
+        )
+        for _ in range(2)
+    ]
+    tc._wait_reqs = {3: ready, 4: waiting}
+
+    tc.prepare_context_requests([])
+
+    dist.tp_cp_allgather.assert_called_once_with([3, 4])
+    assert ready.state == LlmRequestState.CONTEXT_INIT
+    assert waiting.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER

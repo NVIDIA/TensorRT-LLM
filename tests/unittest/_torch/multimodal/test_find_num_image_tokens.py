@@ -1,7 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 from pathlib import Path
 
 import pytest
+from torch import Tensor
 from transformers import AutoConfig, AutoTokenizer
 from utils.llm_data import llm_models_root
 
@@ -103,7 +107,8 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
         for image_idx, test_image in enumerate(example_images):
 
             # Get test image dimensions
-            test_image = load_image(test_image)
+            test_image = load_image(test_image, format="pt")
+            assert isinstance(test_image, Tensor)
             image_height, image_width = test_image.shape[-2:]
 
             # Get actual embedding tensor for this image

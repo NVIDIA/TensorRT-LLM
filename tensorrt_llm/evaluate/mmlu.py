@@ -310,7 +310,8 @@ class MMLU(Evaluator):
                 chat_template_kwargs: Optional[dict[str, Any]],
                 system_prompt: Optional[str], max_input_length: int,
                 max_output_length: int, check_accuracy: bool,
-                accuracy_threshold: float, output_dir: Optional[str]) -> None:
+                accuracy_threshold: float,
+                output_dir: Optional[str]) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
         sampling_params = SamplingParams(
             max_tokens=max_output_length,
@@ -333,3 +334,4 @@ class MMLU(Evaluator):
                 "New accuracy tests should use LLM API within the pytest process; please see `tests/integration/defs/accuracy/README.md`."
             )
             assert accuracy >= accuracy_threshold, f"Expected accuracy >= {accuracy_threshold}, but got {accuracy}."
+        return float(accuracy), evaluator.evaluated_samples

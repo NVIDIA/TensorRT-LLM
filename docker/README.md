@@ -150,13 +150,13 @@ make -C docker jenkins-aarch64_build \
 #
 # check jenkins/BuildDockerImage.groovy for current Python versions
 make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.12.3
-make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.10.12
+make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.14.10
 ```
 
 The resulting images then need to be pushed:
 
 ```bash
-sh -c '. jenkins/current_image_tags.properties && echo $LLM_DOCKER_IMAGE $LLM_SBSA_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE' | tr ' ' '\n' | xargs -I{} docker push {}
+sh -c '. jenkins/current_image_tags.properties && echo $LLM_DOCKER_IMAGE $LLM_SBSA_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE' | tr ' ' '\n' | xargs -I{} docker push {}
 ```
 
 Alternatively, it is possible to trigger the image build by opening a new pull request and commenting

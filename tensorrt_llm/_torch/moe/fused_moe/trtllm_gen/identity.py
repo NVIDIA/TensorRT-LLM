@@ -24,16 +24,17 @@ from ..impl_contract import MoEInputRequirement, MoEStaticCapability
 from ..impl_identity import MoEImplDescriptor, MoEImplId
 from ..interface import MoESchedulerKind
 
-# Also the op backend registry keys (``moe_op_backend.get_op_backend``).
+# Also the op backend registry key (``moe_op_backend.get_op_backend``).
 PROVIDER_TRTLLM = "trtllm"
-PROVIDER_FLASHINFER = "flashinfer"
 
 TECHNIQUE_TRTLLM_GEN = "trtllm_gen"
 KERNEL_FUSED_MOE = "fused_moe"
 
 # Every leaf publishes these two, so they are declared family-wide rather
 # than per leaf.
-TRTLLM_GEN_CAPABILITIES = MoEStaticCapability(supports_expert_bias=True, supports_eplb=True)
+TRTLLM_GEN_CAPABILITIES = MoEStaticCapability(
+    supports_graph_padding_trim=True, supports_expert_bias=True, supports_eplb=True
+)
 
 TRTLLM_GEN_INPUT_REQUIREMENT = MoEInputRequirement(
     # The kernels read bf16 scales, and DeepEP dispatch must mark unfilled rows

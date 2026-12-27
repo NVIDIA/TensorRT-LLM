@@ -13,10 +13,9 @@ from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
-from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
 from ...tensor_lru_cache import CacheAcquireResult, TensorLRUCache
@@ -30,6 +29,7 @@ from ..llm_request import (
     get_mm_items_for_chunk,
     get_mm_pending_items,
     make_mm_encoder_transient_cache_key,
+    release_consumed_mm_items,
 )
 
 RequestList = list[LlmRequest]
@@ -87,6 +87,7 @@ class SchedulerOutput(
             # Multimodal encoder scheduling outputs.
             "scheduled_mm_encoder_items",
             "recompute_paused_requests",
+            "failed_requests",
         ],
     )
 ):
@@ -95,6 +96,7 @@ class SchedulerOutput(
     The optional multimodal fields default to ``None``. The V2-only
     ``recompute_paused_requests`` defaults to a fresh empty list so existing
     V1 schedulers can keep constructing the original six-field output.
+    ``failed_requests`` carries V2 admission failures for executor cleanup.
     """
 
     __slots__ = ()
@@ -109,6 +111,7 @@ class SchedulerOutput(
         num_fitting_requests: int,
         scheduled_mm_encoder_items: dict[int, list[int]] | None = None,
         recompute_paused_requests: RequestList | None = None,
+        failed_requests: RequestList | None = None,
     ):
         return super(SchedulerOutput, cls).__new__(
             cls,
@@ -120,16 +123,17 @@ class SchedulerOutput(
             num_fitting_requests,
             scheduled_mm_encoder_items,
             [] if recompute_paused_requests is None else recompute_paused_requests,
+            [] if failed_requests is None else failed_requests,
         )
 
 
 def is_decoder_context_request_waiting_for_encoder_output(req: LlmRequest) -> bool:
     """Return whether decoder-context scheduling is blocked on encoder output."""
-    if not req.is_context_init_state:
-        return False
-
+    # The attribute is unset outside encoder-decoder models; read it before the state binding.
     ready_event = getattr(req, "py_encoder_output_ready_event", None)
-    return ready_event is not None and not ready_event.query()
+    if ready_event is None or not req.is_context_init_state:
+        return False
+    return not ready_event.query()
 
 
 def drop_decoder_context_requests_waiting_for_encoder_output(
@@ -173,13 +177,49 @@ def _get_lora_task_id(req: LlmRequest):
     return (1, lora_id)
 
 
-def _get_forced_context_chunk_size(req: LlmRequest) -> int:
-    next_point = min(
-        (point for point in req.expect_snapshot_points if point > req.context_current_position),
-        default=None,
+def _is_midchunk_snapshot_point(req: LlmRequest, point: int) -> bool:
+    """Whether the cache manager takes the snapshot at ``point`` inside a context step.
+
+    The cache manager sets ``py_midchunk_snapshot_alignment`` when it can store
+    a recurrent-state snapshot at a point inside the step, for the last
+    snapshot point and only at that alignment relative to the step start.
+    """
+    alignment = getattr(req, "py_midchunk_snapshot_alignment", None)
+    return (
+        isinstance(alignment, int)
+        and point < req.prompt_len
+        and point == max(req.expect_snapshot_points)
+        and (point - req.context_current_position) % alignment == 0
     )
-    if next_point is None:
+
+
+def _is_midchunk_pass_point(req: LlmRequest, point: int) -> bool:
+    """Whether a context step may pass the snapshot point ``point``.
+
+    The cache manager sets ``py_midchunk_pass_point`` to a point (not the last
+    one) whose snapshot it can take inside a context step. A step holds at
+    most one such snapshot.
+    """
+    alignment = getattr(req, "py_midchunk_snapshot_alignment", None)
+    return (
+        isinstance(alignment, int)
+        and point == getattr(req, "py_midchunk_pass_point", None)
+        and point < req.prompt_len
+        and (point - req.context_current_position) % alignment == 0
+    )
+
+
+def _get_forced_context_chunk_size(req: LlmRequest) -> int:
+    later_points = sorted(
+        point for point in req.expect_snapshot_points if point > req.context_current_position
+    )
+    if not later_points or _is_midchunk_snapshot_point(req, later_points[0]):
         return req.context_remaining_length
+    next_point = later_points[0]
+    if len(later_points) > 1 and _is_midchunk_pass_point(req, next_point):
+        # The snapshot at the next point is taken inside the step, which ends
+        # at the following point at the latest.
+        next_point = later_points[1]
     next_position = min(next_point, req.prompt_len)
     return max(0, next_position - req.context_current_position)
 
@@ -190,11 +230,12 @@ def _is_forced_context_chunk_boundary(req: LlmRequest, chunk_size: int) -> bool:
 
 
 class RemoteTailPhase(Enum):
-    """Fleet-wide GEN phase for conditional disaggregation with attention DP."""
+    """Fleet-wide GEN admission for remote-tail attention DP."""
 
     NONE = "none"
     CONTEXT = "context"
     DECODE = "decode"
+    MIXED = "mixed"
 
 
 class ScheduledRequests:
@@ -219,6 +260,8 @@ class ScheduledRequests:
     """Requests whose KV cache was suspended without resetting request state."""
     recompute_paused_requests: RequestList
     """Requests that must release resources and restart from context."""
+    failed_requests: RequestList
+    """Requests that must fail through the executor's request error path."""
     added_inflight_req_ids: list[int]
     """Request ids this batch inserted into the executor's inflight set.
 
@@ -246,7 +289,12 @@ class ScheduledRequests:
         self.generation_requests: RequestList = []
         self.paused_requests: RequestList = []
         self.recompute_paused_requests: RequestList = []
+        self.failed_requests: RequestList = []
         self.added_inflight_req_ids: list[int] = []
+        # Widths before input preparation advances each request to the next step.
+        self.gate_draft_lens: dict[int, int] | None = None
+        # Uniform verification width from this batch's completed forward.
+        self.gate_verify_draft_len: int = 0
         self.scheduled_mm_encoder_items: dict[int, list[int]] | None = None
         self.paused_in_place_ids: frozenset[int] = frozenset()
 
@@ -376,6 +424,20 @@ class RequestScheduler(ABC):
         to release; the default is a no-op.
         """
 
+    def set_transfer_held_requests(self, requests: RequestList) -> None:
+        pass
+
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        """Requests the scheduler could not schedule, which the executor must
+        fail one by one, with their error messages: requests whose KV pages a
+        failed remote cache level took, and requests whose completion no longer
+        fits the KV cache.
+
+        Only the KV cache manager V2 scheduler reports these; the default has
+        none.
+        """
+        return []
+
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's disaggregated KV-transfer window
         (DisaggTransferAdmissionController), when it bounds admission.
@@ -394,6 +456,40 @@ class RequestScheduler(ABC):
         Args:
             probe: Whether cancelled receives still retain local resources.
         """
+
+    def set_async_transfer_manager(self, mgr) -> None:
+        """Register the executor's AsyncTransferManager, which owns the KV
+        pages of finished disaggregated sends until they land.
+
+        Only schedulers with transfer-aware deadlock detection use it; the
+        default is a no-op.
+        """
+
+    @property
+    def ctx_demote_uncached_tokens(self) -> int:
+        """Long-prefill demotion threshold in uncached tokens; 0 (the default) when off."""
+        return 0
+
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        """Ids of the context requests that the last pass admitted with a 0-token charge.
+
+        Each one parks for an asynchronous KV connector load and leaves the batch
+        before the forward pass. Only the KV cache manager V2 scheduler admits
+        such requests; the default has none.
+        """
+        return frozenset()
+
+    def take_decision_counters(self) -> tuple[int, int, int, int]:
+        """Return and reset the holds since the last call: gen-init cap, gen-init transfer budget,
+        decoder-tail hold passes, and requests whose final window was held."""
+        return (0, 0, 0, 0)
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold Phase 2 context admission for the current scheduling pass."""
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context token budget for the current scheduling pass."""
 
 
 @dataclass
@@ -420,6 +516,8 @@ class SerializableSchedulerOutput:
     scheduled_mm_encoder_items: dict[int, list[int]] | None = None
     recompute_paused_requests: list[int] = dataclasses.field(default_factory=list)
     """Request ids of recompute-paused requests."""
+    failed_requests: list[int] = dataclasses.field(default_factory=list)
+    """Requests whose resource admission stalled past the scheduler limit."""
 
     @classmethod
     def from_scheduler_result(
@@ -448,6 +546,7 @@ class SerializableSchedulerOutput:
             recompute_paused_requests=[
                 req.request_id for req in scheduled_requests.recompute_paused_requests
             ],
+            failed_requests=[req.request_id for req in scheduled_requests.failed_requests],
         )
 
     def to_scheduler_result(
@@ -473,6 +572,9 @@ class SerializableSchedulerOutput:
         scheduled_requests.scheduled_mm_encoder_items = self.scheduled_mm_encoder_items
         scheduled_requests.recompute_paused_requests = [
             id_to_request[req_id] for req_id in self.recompute_paused_requests
+        ]
+        scheduled_requests.failed_requests = [
+            id_to_request[req_id] for req_id in self.failed_requests
         ]
         fitting_disagg_gen_init_requests = [
             id_to_request[req_id] for req_id in self.fitting_disagg_gen_init_requests
@@ -543,6 +645,9 @@ class BindCapacityScheduler(CapacityScheduler):
 
 
 class MicroBatchScheduler(ABC):
+    no_schedule_until_state: LlmRequestState
+    no_schedule_after_state: LlmRequestState
+
     @abstractmethod
     def schedule(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -562,7 +667,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self,
         max_batch_size: int,
         max_num_tokens: int = None,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
     ) -> None:
@@ -659,7 +764,7 @@ class _MultimodalEncoderStep:
     ) -> bool:
         """Select one bound item for encoding if it fits the remaining budget."""
         cost = state.encoder_token_lengths[item_idx]
-        if self.batch_slots == 0 or cost > self.tokens:
+        if self.batch_slots == 0 or (self.selected and cost > self.tokens):
             return False
         self.batch_slots -= 1
         self.tokens -= cost
@@ -749,6 +854,12 @@ class MultimodalScheduler(RequestScheduler):
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         self.scheduler.set_disagg_transfer_admission_controller(controller)
 
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        return self.scheduler.take_lost_kv_requests()
+
+    def set_transfer_held_requests(self, requests: RequestList) -> None:
+        self.scheduler.set_transfer_held_requests(requests)
+
     def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
         """Forward the local retirement probe to the wrapped scheduler.
 
@@ -756,6 +867,26 @@ class MultimodalScheduler(RequestScheduler):
             probe: Whether cancelled receives still retain local resources.
         """
         self.scheduler.set_retiring_gen_receives_probe(probe)
+
+    def set_async_transfer_manager(self, mgr) -> None:
+        self.scheduler.set_async_transfer_manager(mgr)
+
+    @property
+    def ctx_demote_uncached_tokens(self) -> int:
+        return self.scheduler.ctx_demote_uncached_tokens
+
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        return self.scheduler.uncharged_park_ids
+
+    def take_decision_counters(self) -> tuple[int, int, int, int]:
+        return self.scheduler.take_decision_counters()
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        self.scheduler.set_adp_prefill_hold(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        self.scheduler.set_adp_prefill_cap(max_tokens)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
@@ -1127,6 +1258,9 @@ class MultimodalScheduler(RequestScheduler):
         """
         ready_context_requests: RequestList = []
         protected_items: set[tuple[int, int]] = set()
+        # KV reuse can start a prefill past outputs that were bound while it was at zero.
+        for chunk in chunks:
+            release_consumed_mm_items(chunk.request, self.encoder_cache)
         for chunk in chunks:
             request = chunk.request
             state = request.py_mm_encoder_state
@@ -1319,7 +1453,7 @@ class MultimodalScheduler(RequestScheduler):
 
 
 class MultimodalEagerEncoderScheduler(MultimodalScheduler):
-    """Eagerly schedule encoder work for already-active MM requests.
+    """Eagerly schedule encoder work for active MM requests in local prefill.
 
     With context chunking, this policy first serves the items that the
     proposed LLM chunks use, then spends leftover encoder budget on later
@@ -2853,7 +2987,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         kv_cache_manager: object | None,
         peft_cache_manager: object | None,
         scheduler_policy: CapacitySchedulerPolicy,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         cross_kv_cache_manager: object | None = None,
         two_step_lookahead: bool = False,
         scheduler_capacity: Optional[int] = None,

@@ -24,7 +24,7 @@ matching a NCCL reference.
 
 import os
 import platform
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import pytest
 import torch
@@ -32,7 +32,7 @@ import torch
 try:
     import ray
 except ModuleNotFoundError:
-    from tensorrt_llm import ray_stub as ray
+    from tensorrt_llm.executor.ray import stub as ray
 
 from tensorrt_llm._torch.distributed.communicator import TorchDist
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -49,6 +49,10 @@ DTYPE = torch.bfloat16
 RTOL, ATOL = 0.05, 0.15
 
 
+if TYPE_CHECKING:
+    from ray.actor import ActorClass
+
+
 @ray.remote(num_gpus=1)
 class MnnvlAllReduceWorker:
     """Stands up the same distributed state a TensorRT-LLM Ray worker does."""
@@ -60,7 +64,7 @@ class MnnvlAllReduceWorker:
 
         assert len(ray.get_gpu_ids()) == 1
         self.gpu = int(ray.get_gpu_ids()[0])
-        from tensorrt_llm.executor.ray_gpu_worker import RayWorkerWrapper
+        from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
 
         torch.cuda.set_device(RayWorkerWrapper.physical_to_local_id(self.gpu))
 
@@ -189,7 +193,9 @@ def _spawn_workers(world_size: int):
     )
 
     workers = [
-        MnnvlAllReduceWorker.options(runtime_env=runtime_env).remote(rank, world_size)
+        cast("ActorClass", MnnvlAllReduceWorker)
+        .options(runtime_env=runtime_env)
+        .remote(rank, world_size)
         for rank in range(world_size)
     ]
     ray.get([w.__ray_ready__.remote() for w in workers])

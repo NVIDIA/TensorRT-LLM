@@ -22,7 +22,7 @@ from tensorrt_llm.llmapi import EncodeCudaGraphConfig, EncodeExtraInputSpec
 from tensorrt_llm.llmapi.llm import EncoderOutput
 
 # isort: off
-from .test_llm import get_model_path
+from .model_paths import get_model_path
 
 # isort: on
 
@@ -236,8 +236,8 @@ def test_encode_add_special_tokens_false(bert_encode_llm):
 
 
 def test_check_health_encoder_only(bert_encode_llm):
-    """_check_health() returns True for a live encoder-only LLM."""
-    assert bert_encode_llm._check_health() is True
+    """check_health() returns True for a live encoder-only LLM."""
+    assert bert_encode_llm.check_health() is True
 
 
 # --------------------------------------------------------------------------- #

@@ -128,7 +128,24 @@ public:
         return mSize;
     }
 
+    //! Smallest shrink size >= `minSize` (multiple of sizeGranularity(), capped at mSize) that
+    //! does not split any live CUDA host registration. Waits for any in-flight fill first so the
+    //! registration boundaries are settled before inspecting them.
+    [[nodiscard]] size_t safeShrinkSize(size_t minSize);
+
+    //! Live shrink to `newSize` (<= mSize) in a single backing decommit pass without intermediate
+    //! commit-chunk boundaries. Surviving registrations below `newSize` remain untouched when
+    //! `newSize` is snapped via safeShrinkSize().
+    void shrinkLive(size_t newSize);
+
+    //! Speculative synchronous grow to `newSize` (>= mSize). On failure (e.g. HostOOMError),
+    //! discards only the speculative tail and restores the pre-grow prefix size without poisoning
+    //! `mUsable` / `mFillFailure`, so existing slots stay usable and smaller retries can succeed.
+    void tryGrowSync(size_t newSize);
+
 private:
+    friend class KvCacheIntrospection;
+
     //! Sentinel stored in the watermark when the worker failed. Distinct from
     //! every reachable byte count, so a waiter cannot mistake it for progress.
     static constexpr size_t kFillFailed = SIZE_MAX;

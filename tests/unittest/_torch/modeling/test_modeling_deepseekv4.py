@@ -17,7 +17,7 @@ from utils.util import isSM120Family, skip_blackwell_geforce, skip_pre_blackwell
 
 # from utils.util import default_dtype
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha, FlashInferSparseMlaFmha
+from tensorrt_llm._torch.attention.backends.fmha import NATIVE_FMHA_LIBS, FlashInferSparseMlaFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -46,6 +46,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Gate,
+    DeepseekV4Model,
     DeepseekV4MoE,
     DeepseekV4MTP,
     DeepseekV4WeightLoader,
@@ -55,13 +56,17 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     _remap_deepseek_v4_checkpoint_keys,
     _resolve_enable_fused_hc,
 )
+from tensorrt_llm._torch.modules.engram import EngramHashProvider
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
+from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
+    DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
 )
@@ -141,6 +146,48 @@ def test_deepseek_v4_config_aliases():
     assert config.v_head_dim == 128
     assert config.scoring_func == "sigmoid"
     assert config.swiglu_limit == 9.0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "attention_dp,budget,limit,expected",
+    [
+        (True, 0, None, False),
+        (True, 1, None, True),
+        (True, 4096, None, True),
+        (True, 4097, None, False),
+        (False, 4096, None, False),
+        (True, 2048, 4096, False),
+        (True, 2048, 8192, True),
+        (True, 4096, 8192, False),
+        (True, 4096, 16384, True),
+    ],
+)
+def test_deepseek_v4_engram_ring_selection(
+    attention_dp: bool, budget: int, limit: int | None, expected: bool
+) -> None:
+    config = DeepseekV4Config(
+        has_engram=True,
+        engram_layer_ids=[],
+        num_hidden_layers=0,
+        hidden_size=64,
+        vocab_size=128,
+        dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(
+        pretrained_config=config,
+        mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=attention_dp),
+        max_num_tokens=budget,
+        max_seq_len=limit,
+    )
+    # Keep the real class constant and bypass tokenizer initialization.
+    with (
+        patch("torch.cuda.Stream"),
+        patch.object(EngramHashProvider, "__init__", return_value=None) as init,
+    ):
+        DeepseekV4Model(model_config)
+    init.assert_called_once()
+    assert init.call_args.kwargs["use_ring_history"] is expected
 
 
 def test_deepseek_v4_fused_hc_default_enabled(monkeypatch):
@@ -611,7 +658,7 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
     )
     attn = object.__new__(DeepseekV4TrtllmAttention)
     sink = torch.ones(4, dtype=torch.float32)
-    attn.attn_sink = torch.nn.Parameter(sink, requires_grad=False)
+    setattr(attn, "attn_sink", torch.nn.Parameter(sink, requires_grad=False))
 
     metadata = object()
     assert DeepseekV4TrtllmAttention.forward(attn, "q", None, None, metadata) == "ok"
@@ -627,8 +674,8 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
         == "ok"
     )
     assert "attention_sinks" not in captured
-    assert captured["forward_args"].attention_sinks.data_ptr() == sink.data_ptr()
-    assert forward_args.attention_sinks is None
+    assert captured["forward_args"] is forward_args
+    assert forward_args.attention_sinks.data_ptr() == sink.data_ptr()
 
 
 def test_deepseek_v4_moe_auto_backend_on_blackwell(monkeypatch):
@@ -822,7 +869,7 @@ def test_deepseek_v4_routed_moe_quant_config_from_mxfp4_header(tmp_path, monkeyp
     config = DeepseekV4Config(num_hidden_layers=2)
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        config, str(tmp_path), "TRTLLM", None
+        config, str(tmp_path), moe_impl_request("TRTLLM"), None
     )
 
     quant_config = layer_quant_config["model.layers.0.mlp.experts"]
@@ -856,7 +903,11 @@ def test_deepseek_v4_routed_moe_quant_config_covers_mtp_layers(tmp_path, monkeyp
         num_nextn_predict_layers = 3
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(num_hidden_layers=2), str(tmp_path), "TRTLLM", None, MTPConfig()
+        DeepseekV4Config(num_hidden_layers=2),
+        str(tmp_path),
+        moe_impl_request("TRTLLM"),
+        None,
+        MTPConfig(),
     )
 
     quant_algo = layer_quant_config["model.layers.0.mlp.experts"].quant_algo
@@ -1139,6 +1190,7 @@ def test_deepseek_v4_moe_allreduce_is_mnnvl_eligible(monkeypatch: pytest.MonkeyP
         moe_backend="TRTLLM",
         quant_config=QuantConfig(),
         use_cute_dsl_blockscaling_mm=False,
+        extra_attrs={},
     )
     moe = v4.DeepseekV4MoE(
         num_experts=4,
@@ -1169,7 +1221,7 @@ def test_deepseek_v4_routed_moe_quant_config_ignores_fp8_header(tmp_path):
     existing = {"existing": object()}
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(), str(tmp_path), "TRTLLM", existing
+        DeepseekV4Config(), str(tmp_path), moe_impl_request("TRTLLM"), existing
     )
 
     assert layer_quant_config is existing
@@ -1460,13 +1512,18 @@ def test_deepseek_v4_sanity(
     )
     model_config.extra_attrs["kv_cache_dtype"] = kv_cache_dtype
     model = DeepseekV4ForCausalLM(model_config).to(device)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.is_floating_point():
+                param.normal_(0.0, 0.02)
     assert not model.model.layers[0].fusion_config.POST_MOE_FUSION
     fmha_libs = model.model.layers[0].self_attn.mqa._fmha_manager.fmha_libs
     if kv_cache_dtype == "fp8_ds_mla":
         assert any(isinstance(fmha, FlashInferSparseMlaFmha) for fmha in fmha_libs)
-        assert not any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert not any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
     else:
-        assert any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
 
     context_sequence_length = [3, 2, 5]
     num_contexts = len(context_sequence_length)
@@ -1583,6 +1640,29 @@ def test_deepseek_v4_sanity(
 
         logits = model.forward(
             input_ids=input_ids, position_ids=position_ids, attn_metadata=attn_metadata
+        )
+        # Decode rows read history that was allocated but never written; check context rows only.
+        assert torch.isfinite(logits[:num_contexts]).all()
+        # Schedule unused placeholder ids that hash-route like the real ids, so only the
+        # supplied rows (the real ids' embeddings) can reproduce the ids path.
+        rows = torch.tensor([1, 5, 10], dtype=torch.int64, device=device)
+        unused = sorted(set(range(vocab_size)) - set(input_ids.tolist()))[: len(rows)]
+        placeholders = torch.tensor(unused, dtype=input_ids.dtype, device=device)
+        for gate in model.modules():
+            if isinstance(gate, DeepseekV4Gate) and gate.is_hashed:
+                gate.tid2eid[placeholders] = gate.tid2eid[input_ids[rows]]
+        scheduled_ids = input_ids.index_put((rows,), placeholders)
+        overlay = DecoderRunner._apply_prompt_embeds_overlay(
+            SimpleNamespace(_model=model),
+            {"input_ids": scheduled_ids},
+            rows,
+            model.model.embed_tokens(input_ids[rows]),
+        )
+        torch.testing.assert_close(
+            model.forward(position_ids=position_ids, attn_metadata=attn_metadata, **overlay)[
+                :num_contexts
+            ],
+            logits[:num_contexts],
         )
 
         for req in reqs[:num_contexts]:
@@ -2011,3 +2091,23 @@ def test_fused_rope_context_positions(num_heads: int, cached_offset: int) -> Non
     )
     reference = _reference(q, cos_sin, positions.long(), num_heads)
     _assert_matches(quant_q, q_pe, reference, num_heads)
+
+
+def test_deepseek_v4_declares_ragged_verification_for_the_embedded_draft(tmp_path):
+    def model_config(name: str, weight_name: str) -> ModelConfig:
+        # The DSpark config reads the draft form from the checkpoint's weight index.
+        checkpoint = tmp_path / name
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {weight_name: "model.safetensors"}})
+        )
+        return ModelConfig(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=str(checkpoint))
+        )
+
+    embedded = model_config("embedded", "mtp.0.norm.weight")
+    standalone = model_config("standalone", "layers.0.norm.weight")
+    assert DeepseekV4ForCausalLM.supports_ragged_verification(embedded)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(standalone)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(ModelConfig())

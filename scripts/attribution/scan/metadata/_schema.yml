@@ -16,7 +16,9 @@ properties:
 
   version:
     type: string
-    description: "Version string (semantic versioning recommended)"
+    # The attribution database uses the version in the record key "<name>/<version>".
+    pattern: "^[^/]+$"
+    description: "Version that the scan reports for a file of this name when no other source gives a version (README.md, 'Version of an entry')"
     minLength: 1
 
   description:

@@ -8,4 +8,6 @@ dependencies = [
     "e2b-code-interpreter",
     "mcp[cli]>=1.23.0,<2.0.0",
     "python-dotenv",
+    "uvicorn>=0.41.0",
+    "starlette>=1.10.0",
 ]

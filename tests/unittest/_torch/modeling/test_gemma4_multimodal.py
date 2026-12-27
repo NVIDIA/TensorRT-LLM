@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import os
 import unittest
+import weakref
 from copy import deepcopy
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Type
@@ -58,8 +60,8 @@ from transformers.models.gemma4.image_processing_gemma4 import Gemma4ImageProces
 from transformers.models.gemma4.modeling_gemma4 import (  # noqa: E402
     Gemma4MultimodalEmbedder as HFGemma4MultimodalEmbedder,
 )
-from transformers.models.gemma4.modeling_gemma4 import (  # noqa: E402
-    Gemma4VisionModel as HFGemma4VisionModel,
+from transformers.models.gemma4.modeling_gemma4 import (
+    Gemma4VisionModel as HFGemma4VisionModel,  # noqa: E402
 )
 from transformers.models.gemma4.video_processing_gemma4 import Gemma4VideoProcessor  # noqa: E402
 
@@ -69,6 +71,7 @@ from tensorrt_llm._torch.models.modeling_gemma4_unified import (  # noqa: E402
     Gemma4UnifiedImageProcessor,
     Gemma4UnifiedInputProcessor,
     Gemma4UnifiedProcessorShim,
+    Gemma4UnifiedVideoProcessor,
 )
 from tensorrt_llm._torch.models.modeling_gemma4_vision import Gemma4VisionModel  # noqa: E402
 from tensorrt_llm._torch.models.modeling_gemma4mm import (  # noqa: E402
@@ -84,12 +87,17 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (  # noqa: E402
     get_multimodal_embeddings,
     vision_normalization_from_processor,
 )
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (  # noqa: E402
+    enable_breakable_cuda_graph,
+)
+from tensorrt_llm._torch.utils import model_extra_attrs  # noqa: E402
 from tensorrt_llm.inputs.multimodal import (  # noqa: E402
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
+    find_mm_token_lengths,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig  # noqa: E402
 from tensorrt_llm.mapping import Mapping  # noqa: E402
@@ -150,6 +158,38 @@ SMALL_TEXT_CONFIG = {
 }
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_multimodal_embeds", [False, True])
+def test_gemma4_breakable_inputs_preserve_per_layer_token_ids(use_multimodal_embeds):
+    model = Gemma4MultimodalModelBase.__new__(Gemma4MultimodalModelBase)
+    torch.nn.Module.__init__(model)
+    embedding = torch.nn.Embedding(16, 4)
+    model.llm = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=embedding, hidden_size_per_layer_input=4)
+    )
+    input_ids = torch.tensor([1, 7, 2])
+    safe_input_ids = torch.tensor([1, 0, 2]) if use_multimodal_embeds else None
+    inputs_embeds = torch.randn(3, 4) if use_multimodal_embeds else None
+    inputs = {
+        "input_ids": None if use_multimodal_embeds else input_ids,
+        "inputs_embeds": inputs_embeds,
+        "ple_input_ids": safe_input_ids,
+    }
+
+    prepared = model.prepare_breakable_cuda_graph_inputs(inputs)
+
+    assert prepared is not inputs
+    assert prepared["input_ids"] is None
+    expected_ids = safe_input_ids if use_multimodal_embeds else input_ids
+    assert prepared["ple_input_ids"] is expected_ids
+    if use_multimodal_embeds:
+        assert prepared["inputs_embeds"] is inputs_embeds
+    else:
+        assert inputs["input_ids"] is input_ids
+        assert inputs["ple_input_ids"] is None
+        torch.testing.assert_close(prepared["inputs_embeds"], embedding(input_ids), atol=0, rtol=0)
+
+
 class _Gemma4EncoderCacheHarness(Gemma4MultimodalModelBase):
     """Lightweight Gemma4 encoder-cache harness without model weights."""
 
@@ -194,6 +234,18 @@ class _Gemma4EncoderCacheHarness(Gemma4MultimodalModelBase):
         )
 
 
+class _Gemma4FrameEncoder(_Gemma4EncoderCacheHarness):
+    """Emit two embeddings per frame, each containing its first pixel value."""
+
+    def __init__(self):
+        super().__init__(embedding_dim=1)
+        self.frames_per_call = []
+
+    def _get_image_features(self, pixel_values: torch.Tensor, **kwargs) -> torch.Tensor:
+        self.frames_per_call.append(len(pixel_values))
+        return pixel_values[:, 0, :1].repeat_interleave(2, dim=0)
+
+
 def _make_keyed_image_param(
     item_hashes: list[list[int]] | None = None,
 ) -> MultimodalParams:
@@ -229,23 +281,28 @@ def _make_keyed_image_param(
     )
 
 
-def _make_keyed_video_param(item_hashes: list[list[int]]) -> MultimodalParams:
-    item_count = len(item_hashes)
-    embedding_lengths = [2] * item_count
+def _make_keyed_video_param(
+    videos: list[list[int]], processor: Gemma4InputProcessor
+) -> MultimodalParams:
+    embedding_lengths = [2 * len(frames) for frames in videos]
+    pixels = torch.tensor([value for frames in videos for value in frames], dtype=torch.float32)
+    data = {
+        "video": {
+            "pixel_values": pixels.reshape(-1, 1, 1).expand(-1, 18, 1),
+            "image_position_ids": torch.zeros(len(pixels), 18, 2, dtype=torch.long),
+            "image_seq_lens": [18] * len(pixels),
+            "num_frames": [len(frames) for frames in videos],
+        },
+        "mm_processor_kwargs_hash": "kwargs-a",
+    }
+    data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = processor.get_mm_item_metadata([], data)
     return MultimodalParams(
         multimodal_input=MultimodalInput(
-            multimodal_hashes=item_hashes,
-            multimodal_positions=[0] * item_count,
+            multimodal_hashes=[[frames[0]] * 8 for frames in videos],
+            multimodal_positions=list(accumulate(embedding_lengths[:-1], initial=0)),
             multimodal_lengths=embedding_lengths,
         ),
-        multimodal_data={
-            "video": {"pixel_values": torch.arange(item_count).reshape(item_count, 1, 1)},
-            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                [("video", i) for i in range(len(embedding_lengths))],
-                output_embedding_lengths=embedding_lengths,
-            ),
-            "mm_processor_kwargs_hash": "kwargs-a",
-        },
+        multimodal_data=data,
         multimodal_runtime=MultimodalRuntimeData(
             embed_mask_cumsum=torch.arange(1, sum(embedding_lengths) + 1, dtype=torch.int64),
             past_seen_token_num=0,
@@ -333,14 +390,277 @@ def _make_normalization_processor(image_processor, dtype=torch.bfloat16, *, manu
     return processor
 
 
+def _single_item_data(modality, bucket, output_length):
+    return {
+        modality: bucket,
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+            [(modality, 0)], output_embedding_lengths=[output_length]
+        ),
+    }
+
+
 def _encode_normalization_buckets(buckets, modality="image"):
     model = SimpleNamespace(
         _get_image_features=lambda **kwargs: kwargs["pixel_values"].flatten(0, 1),
         embed_audio=None,
     )
-    return Gemma4MultimodalModelBase.encode_multimodal_inputs(
-        model, [MultimodalParams(multimodal_data={modality: bucket}) for bucket in buckets]
+    params = [
+        MultimodalParams(
+            multimodal_data=_single_item_data(
+                modality, bucket, bucket["pixel_values"].flatten(0, 1).shape[0]
+            )
+        )
+        for bucket in buckets
+    ]
+    return Gemma4MultimodalModelBase.encode_multimodal_inputs(model, params)
+
+
+def _processed_video_data(video_processor):
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=video_processor)
+    frames = [Image.new("RGB", (96, 48))] * 2
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|>", "multi_modal_data": {"video": [frames]}}, None
     )
+    return output["multimodal_data"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("video_class", [Gemma4VideoProcessor, Gemma4UnifiedVideoProcessor])
+def test_gemma4_video_prompt_uses_source_times(
+    video_class: type[Gemma4VideoProcessor] | type[Gemma4UnifiedVideoProcessor],
+) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource, plan_video_frames
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=video_class(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+
+    def select(component, total: int, fps: float | None, cap: int, clip: bool = False) -> list[int]:
+        source = VideoSource(total, fps, available=tuple(range(total)) if clip else None)
+        sampler = processor.video_frame_sampler
+        return plan_video_frames(component, sampler, VideoSamplingSpec(), source, cap)
+
+    # At a four-frame budget, the uniform half-open sample ends at 75% of the source.
+    indices = select(processor._video_processor, 120, 10.0, 4)
+    assert indices == [0, 30, 60, 90]
+    fps_component = video_class(num_frames=None, fps=1)
+    assert select(fps_component, 240, 30.0, 10) == list(range(0, 240, 30))
+    # A rate needs the source clock. A clip without one keeps its frames.
+    assert select(fps_component, 12, None, 12, clip=True) == list(range(12))
+    with pytest.raises(ValueError, match="fps"):
+        select(fps_component, 240, None, 10)
+    frames = [Image.new("RGB", (96, 48))] * len(indices)
+    video = VideoData(frames, {"fps": 10.0, "total_num_frames": 120, "frames_indices": indices})
+    processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": {"video": [video]},
+            "mm_processor_kwargs": {"num_frames": 2},
+        },
+        None,
+    )
+    assert processor._tokenizer.call_args.args[0].split()[::2] == [
+        "00:00",
+        "00:03",
+        "00:06",
+        "00:09",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_gemma4_full_predecoded_video_uses_selected_frame_count() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    frames = [Image.new("RGB", (96, 48))] * 20
+    media = {"video": [VideoData(frames, {"fps": 2.0})]}
+    _, output = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": media,
+            "mm_processor_kwargs": {"num_frames": 4},
+        },
+        None,
+    )
+    data = output["multimodal_data"]
+    video = data["video"]
+    assert video["num_frames"] == [4]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 4
+    prompt = processor._tokenizer.call_args.args[0]
+    assert prompt.split()[::2] == ["00:00", "00:02", "00:05", "00:07"]
+    assert find_mm_token_lengths(media, processor, multimodal_data=data) == {
+        "video": [prompt.count("<|video|>")]
+    }
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"fps": 10.0, "total_num_frames": 40, "frames_indices": list(range(40))}],
+    ids=["no-metadata", "complete-loader-record"],
+)
+def test_gemma4_complete_video_uses_checkpoint_frame_count(metadata: dict) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    video = VideoData([Image.new("RGB", (96, 48))] * 40, metadata)
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|>", "multi_modal_data": {"video": [video]}}, None
+    )
+    # The checkpoint samples 32 frames from a complete clip unless the request disables sampling.
+    assert output["multimodal_data"]["video"]["num_frames"] == [32]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("io_frames", [10, 40])
+def test_gemma4_selector_follows_checkpoint_disabled_sampling(io_frames: int) -> None:
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(
+        video_processor=Gemma4VideoProcessor(do_sample_frames=False, num_frames=32)
+    )
+
+    def loaded_indices(mm_processor_kwargs: dict | None) -> list[int]:
+        selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, mm_processor_kwargs)
+        # A 40-frame source at 10 FPS, loaded with an I/O cap of io_frames frames.
+        return _select_video_frame_indices(40, 10.0, io_frames, 0, selector)
+
+    # Without a request override, the checkpoint's disabled sampling keeps the loader schedule.
+    assert loaded_indices(None) == loaded_indices({"do_sample_frames": False})
+
+
+@pytest.mark.cpu_only
+def test_gemma4_video_requires_frame_counts():
+    data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
+    _with_item_metadata(data, _make_item_input_processor())
+    model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
+    model.validate_multimodal_request_data(data)
+    assert data["video"].pop("num_frames") == [2]
+    with pytest.raises(ValueError, match="num_frames"):
+        model.validate_multimodal_request_data(data)
+
+
+@pytest.mark.cpu_only
+def test_gemma4_videos_keep_their_delivered_frame_counts() -> None:
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    frame = Image.new("RGB", (96, 48))
+    videos = [[frame] * 4, [frame] * 2]
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|> and <|video|>", "multi_modal_data": {"video": videos}}, None
+    )
+    video = output["multimodal_data"]["video"]
+    assert video["num_frames"] == [4, 2]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 6
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_unified_vision_requires_position_ids(modality):
+    if modality == "image":
+        processor = _make_normalization_processor(
+            Gemma4UnifiedImageProcessor(max_soft_tokens=70, do_resize=False)
+        )
+        _, output = processor.call_with_text_prompt(
+            {"prompt": "<|image|>", "multi_modal_data": {"image": [Image.new("RGB", (96, 48))]}},
+            None,
+        )
+        data = output["multimodal_data"]
+    else:
+        data = _processed_video_data(Gemma4UnifiedVideoProcessor(do_resize=False))
+    _with_item_metadata(data, object.__new__(Gemma4UnifiedInputProcessor))
+    model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
+    model.validate_multimodal_request_data(data)
+    del data[modality]["image_position_ids"]
+    with pytest.raises(ValueError, match="image_position_ids"):
+        model.validate_multimodal_request_data(data)
+
+
+@pytest.mark.cpu_only
+def test_prepared_gemma4_shape_groups_preserve_order_and_dtype():
+    # BF16 rounds 257 to 256 if the compatible FP32 input is not taken into account.
+    model = SimpleNamespace(
+        _get_image_features=lambda pixel_values, **_: (pixel_values + 256).flatten(0, 1)
+    )
+    params = []
+    for modality, values, dtype, seq_lens in (
+        ("image", [1, 2], torch.bfloat16, [2]),
+        ("video", [3, 4], torch.float32, torch.tensor([1, 1])),
+        ("image", [5], torch.float32, None),
+        ("image", [6, 7], torch.float32, (2,)),
+    ):
+        data = {
+            "pixel_values": torch.tensor(values, dtype=dtype).reshape(1, -1, 1),
+            "image_seq_lens": seq_lens,
+        }
+        if modality == "video":
+            data["pixel_values"] = data["pixel_values"].reshape(2, 1, 1)
+            data["num_frames"] = [2]
+        params.append(
+            MultimodalParams(multimodal_data=_single_item_data(modality, data, len(values)))
+        )
+
+    result = Gemma4MultimodalModelBase.encode_multimodal_inputs(model, params)
+
+    torch.testing.assert_close(result[:, 0], torch.arange(257, 264, dtype=torch.float32))
+
+
+@pytest.mark.cpu_only
+def test_prepared_gemma4_inline_audio_encoder_capacity():
+    processor = _make_item_input_processor(audio_seq_length=750)
+    model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(
+        extra_attrs={"encoder_max_num_tokens": 750, "encoder_batch_size": 8}
+    )
+    model.model_dtype = torch.bfloat16
+    model.embed_audio = torch.nn.Identity()
+    model.embed_audio.embedding_projection = torch.nn.Linear(1, 1)
+    model.audio_tower = mock.Mock(
+        side_effect=lambda features: SimpleNamespace(last_hidden_state=features[:, ::4])
+    )
+    clips = torch.arange(8 * 3000, dtype=torch.float32).reshape(8, 3000, 1)
+
+    def request(clip):
+        param = _with_item_metadata({"audio": {"audio_features": clip}}, processor)
+        param.multimodal_runtime = MultimodalRuntimeData(0, 750, torch.arange(1, 751))
+        return param
+
+    expected = torch.cat(
+        [model._get_or_encode_multimodal_embeddings([request(clip)]) for clip in clips.split(1)]
+    )
+    model.audio_tower.reset_mock()
+    actual = model._get_or_encode_multimodal_embeddings([request(clip) for clip in clips.split(1)])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert max(call.args[0][:, ::4].numel() for call in model.audio_tower.call_args_list) <= 750
+
+
+def test_unified_audio_batch_matches_single_masked_clips():
+    model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_dtype = torch.bfloat16
+    model.embed_audio = Gemma4MultimodalEmbedder(32, 32, dtype=model.model_dtype).cuda()
+    model.embed_audio.load_weights({"embedding_projection.weight": torch.eye(32)})
+    frames = torch.arange(6 * 32, device="cuda", dtype=model.model_dtype).reshape(2, 3, 32)
+    masks = torch.tensor([[True, False, True], [False, True, True]])
+    clips = [(frames[0], masks[0]), (frames[1, :1], masks[0, :1]), (frames[1:], masks[1:])]
+    processor = Gemma4UnifiedInputProcessor.__new__(Gemma4UnifiedInputProcessor)
+    params = [
+        _with_item_metadata(
+            {"audio": {"audio_features": clip, "audio_features_mask": mask}}, processor
+        )
+        for clip, mask in clips
+    ]
+    expected = torch.cat([model._get_audio_features(clip, mask) for clip, mask in clips])
+    embeddings = model.encode_multimodal_inputs(params)
+    torch.testing.assert_close(embeddings, expected, rtol=0, atol=0)
 
 
 def _make_vision_normalization() -> VisionNormalization:
@@ -434,13 +754,23 @@ def test_gemma4_vision_gpu_normalize_fallback(processor_class, case):
 def test_gemma4_vision_gpu_normalize_mixed_fallback(processor_class):
     image_processor = processor_class(max_soft_tokens=70, do_resize=False)
     processor = _make_normalization_processor(image_processor)
-    # An empty video list exercises the existing mixed preprocessing path without frame decoding.
+    video_processor = Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False)
+    processor._processor.video_processor = video_processor
+    frames = np.random.default_rng(42).integers(0, 256, (2, 48, 48, 3), dtype=np.uint8)
+    image = Image.fromarray(frames[0])
     inputs = {
-        "prompt": "image and video",
-        "multi_modal_data": {"image": [Image.new("RGB", (48, 48))], "video": []},
+        "prompt": "image and <|video|>",
+        "multi_modal_data": {"image": [image], "video": [frames]},
     }
     _, output = processor.call_with_text_prompt(inputs, None)
-    assert "vision_normalization" not in output["multimodal_data"]["image"]
+    expected_image = image_processor(images=[image], return_tensors="pt")["pixel_values"]
+    expected_video = video_processor(videos=[frames], do_sample_frames=False, return_tensors="pt")[
+        "pixel_values_videos"
+    ].flatten(0, 1)
+    for modality, expected in (("image", expected_image), ("video", expected_video)):
+        bucket = output["multimodal_data"][modality]
+        assert "vision_normalization" not in bucket
+        assert torch.equal(bucket["pixel_values"], expected.to(processor.dtype))
     assert Gemma4ForConditionalGeneration.supports_vision_gpu_normalize
     assert Gemma4UnifiedForConditionalGeneration.supports_vision_gpu_normalize
 
@@ -557,8 +887,6 @@ def test_gemma4_vision_gpu_normalize_real_image(processor_class, device):
 def test_gemma4_vision_gpu_normalize_video_uint8(device, producer_dtype):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required for device normalization exactness")
-    from tensorrt_llm._torch.models.modeling_gemma4_unified import Gemma4UnifiedVideoProcessor
-
     values = torch.arange(3 * 48 * 96, dtype=torch.int64).reshape(3, 48, 96).remainder(256).byte()
     for video_class in (Gemma4VideoProcessor, Gemma4UnifiedVideoProcessor):
         video_processor = video_class(
@@ -696,6 +1024,35 @@ class TestGemma4VisionTower(unittest.TestCase):
 
         self.assertEqual(out.shape, torch.Size([output_length, vision_cfg.hidden_size]))
         self.assertFalse(out.isnan().any(), "Vision tower output contains NaN")
+
+    @torch.no_grad()
+    def test_forward_under_breakable_cuda_graph_uses_tower_metadata(self):
+        """An inline encoder under the breakable graph flag keeps its own metadata.
+
+        The outer forward installs the decoder's metadata for registered
+        attention layers; vision attention must not pick it up.
+        """
+        torch.manual_seed(0)
+        vision_cfg = Gemma4VisionConfig(**SMALL_VISION_CONFIG)
+        hf_tower = HFGemma4VisionModel(vision_cfg).to("cuda").to(torch.float32).eval()
+        tower = _build_trt_vision_tower(vision_cfg, dtype=torch.float32)
+        tower.load_weights(dict(hf_tower.state_dict()))
+        # Stand-in for the decoder's metadata: same backend, different length.
+        decoder_metadata = _build_trt_vision_tower(vision_cfg)._prepare_attn_metadata(
+            torch.tensor([4], dtype=torch.int)
+        )
+        attrs = {
+            **tower.model_config.extra_attrs,
+            "attention_metadata": weakref.ref(decoder_metadata),
+        }
+
+        pv, pos, output_length = _make_dummy_pixel_input(vision_cfg, dtype=torch.float32)
+        with torch.inference_mode():
+            expected = tower(pv, pos, output_length=output_length).last_hidden_state
+            with model_extra_attrs(attrs), enable_breakable_cuda_graph():
+                actual = tower(pv, pos, output_length=output_length).last_hidden_state
+
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
     @torch.no_grad()
     def test_load_weights_fuses_qkv(self):
@@ -1370,13 +1727,6 @@ class TestGemma4ForConditionalGeneration(unittest.TestCase):
     def test_item_scheduling_encodes_selected_items_in_scheduler_order(self):
         """Selected items are sliced, encoded once per modality run, and split back per item."""
 
-        class _ContentHarness(_Gemma4EncoderCacheHarness):
-            def _get_image_features(self, pixel_values: torch.Tensor, **kwargs) -> torch.Tensor:
-                del kwargs
-                self.encoder_calls += 1
-                # Two rows per image or video frame, each holding its first pixel value.
-                return pixel_values[:, 0, :1].repeat_interleave(2, dim=0)
-
         processor = _make_item_input_processor()
         # 18 valid patches pool into 2 soft tokens per image or frame.
         images = _with_item_metadata(
@@ -1398,7 +1748,7 @@ class TestGemma4ForConditionalGeneration(unittest.TestCase):
             },
             processor,
         )
-        model = _ContentHarness()
+        model = _Gemma4FrameEncoder()
 
         outputs = model.forward_multimodal_encoder_items(
             model.prepare_multimodal_encoder_inputs([(images, 2), (images, 0), (videos, 1)])
@@ -1408,7 +1758,7 @@ class TestGemma4ForConditionalGeneration(unittest.TestCase):
             [output.flatten().tolist() for output in outputs],
             [[2.0] * 2, [0.0] * 2, [12.0] * 2 + [13.0] * 2 + [14.0] * 2],
         )
-        self.assertEqual(model.encoder_calls, 2)
+        self.assertEqual(len(model.frames_per_call), 2)
 
     @torch.no_grad()
     def test_item_encoding_matches_full_request_encoding(self):
@@ -1517,42 +1867,29 @@ class TestGemma4ForConditionalGeneration(unittest.TestCase):
                 self.assertEqual(partition.miss_indices, [0, 1])
                 warning_once.assert_called_once()
 
+    @pytest.mark.cpu_only
     def test_encoder_cache_reuses_full_video_hits_and_reencodes_partial_hits(self):
-        """Gemma4 video reuses full hits and re-encodes complete partial-hit requests."""
-        model = _Gemma4EncoderCacheHarness()
-        shared_hash = [1] * 8
-        first = model._get_or_encode_multimodal_embeddings([_make_keyed_video_param([shared_hash])])
-        full_hit = model._get_or_encode_multimodal_embeddings(
-            [_make_keyed_video_param([shared_hash])]
-        )
-        with unittest.mock.patch(
-            "tensorrt_llm._torch.models.modeling_gemma4mm.logger.warning_once"
-        ) as warning_once:
-            partial_hit = model._get_or_encode_multimodal_embeddings(
-                [_make_keyed_video_param([shared_hash, [2] * 8])]
-            )
-        repeated = model._get_or_encode_multimodal_embeddings(
-            [_make_keyed_video_param([shared_hash, [2] * 8])]
-        )
-
-        warning_once.assert_called_once()
-        self.assertEqual(model.encoder_calls, 2)
-        torch.testing.assert_close(full_hit, first)
-        torch.testing.assert_close(first, torch.ones(2, model.embedding_dim))
-        torch.testing.assert_close(partial_hit, torch.full((4, model.embedding_dim), 2.0))
-        torch.testing.assert_close(repeated, partial_hit)
-        self.assertEqual(len(model._multimodal_encoder_cache), 2)
+        """Reuse complete video hits and encode the entire request on partial hits."""
+        model = _Gemma4FrameEncoder()
+        processor = _make_item_input_processor()
+        for videos, expected in (
+            ([[1], [2, 3]], [1, 1, 2, 2, 3, 3]),  # cold
+            ([[1], [4, 5]], [1, 1, 4, 4, 5, 5]),  # first video cached
+            ([[1], [4, 5]], [1, 1, 4, 4, 5, 5]),  # both cached
+        ):
+            param = _make_keyed_video_param(videos, processor)
+            embeddings = model._get_or_encode_multimodal_embeddings([param])
+            self.assertEqual(embeddings.flatten().tolist(), expected)
+        self.assertEqual(model.frames_per_call, [3, 3])
 
     def test_chunked_prefill_reuses_cached_vision_embeddings(self):
         """Later active chunks slice cached features without rerunning vision."""
         model = self._make_model()
         embed_mask_cumsum = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
         multimodal_param = MultimodalParams(
-            multimodal_data={
-                "image": {
-                    "pixel_values": torch.zeros(1, 1, 1, device="cuda"),
-                }
-            },
+            multimodal_data=_single_item_data(
+                "image", {"pixel_values": torch.zeros(1, 1, 1, device="cuda")}, 4
+            ),
             multimodal_runtime=MultimodalRuntimeData(
                 past_seen_token_num=0,
                 chunk_end_pos=2,
@@ -1603,29 +1940,16 @@ class TestGemma4ForConditionalGeneration(unittest.TestCase):
         model = self._make_model()
         params = [
             MultimodalParams(
-                multimodal_data={"video": {"pixel_values": torch.tensor([[[2.0]]])}},
+                multimodal_data=_single_item_data(
+                    modality, {"pixel_values": torch.tensor([[[value]]])}, 1
+                ),
                 multimodal_runtime=MultimodalRuntimeData(
                     past_seen_token_num=0,
                     chunk_end_pos=1,
                     embed_mask_cumsum=torch.tensor([1], dtype=torch.int64),
                 ),
-            ),
-            MultimodalParams(
-                multimodal_data={"image": {"pixel_values": torch.tensor([[[1.0]]])}},
-                multimodal_runtime=MultimodalRuntimeData(
-                    past_seen_token_num=0,
-                    chunk_end_pos=1,
-                    embed_mask_cumsum=torch.tensor([1], dtype=torch.int64),
-                ),
-            ),
-            MultimodalParams(
-                multimodal_data={"video": {"pixel_values": torch.tensor([[[3.0]]])}},
-                multimodal_runtime=MultimodalRuntimeData(
-                    past_seen_token_num=0,
-                    chunk_end_pos=1,
-                    embed_mask_cumsum=torch.tensor([1], dtype=torch.int64),
-                ),
-            ),
+            )
+            for modality, value in (("video", 2.0), ("image", 1.0), ("video", 3.0))
         ]
 
         with unittest.mock.patch.object(
@@ -1816,7 +2140,7 @@ class TestGemma4EncoderItems(unittest.TestCase):
                     max_num_encoder_tokens=budget, mm_counts={modality: num_items}
                 )
 
-                metadata = processor.get_mm_item_metadata([], dummy)
+                metadata = dummy[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
 
                 self.assertEqual(list(metadata.encoder_token_lengths), [item_tokens] * num_items)
                 # Every patch slot or mel frame holds valid input.
@@ -1870,6 +2194,10 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertIsNone(
             unified.get_mm_item_metadata([], {"image": {"pixel_values": torch.zeros(1)}})
         )
+        image = {"pixel_values": torch.zeros(2, 4, 6), "image_seq_lens": [2, 4]}
+        metadata = unified.get_mm_item_metadata([], {"image": image})
+        self.assertEqual(metadata.output_embedding_lengths, (2, 4))
+        self.assertIsNone(metadata.encoder_token_lengths)
 
 
 # ---------------------------------------------------------------------------
@@ -2243,8 +2571,8 @@ class TestGemma4InputProcessor(unittest.TestCase):
             proc(inputs, sp)
 
     def test_video_processing_returns_pixel_values(self):
-        """Video input bypasses HF Gemma4Processor and yields per-frame
-        pixel_values + expanded video soft tokens in input_ids.
+        """With sampling disabled, all delivered frames produce pixel values
+        and expanded video soft tokens in input_ids.
         """
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2272,6 +2600,7 @@ class TestGemma4InputProcessor(unittest.TestCase):
         inputs = {
             "prompt": prompt,
             "multi_modal_data": {"video": [vd]},
+            "mm_processor_kwargs": {"do_sample_frames": False},
         }
         sp = SamplingParams(max_tokens=10)
         predicted_video_tokens = proc.get_num_tokens_per_video(video=frames)
@@ -2500,9 +2829,9 @@ class TestGemma4MultimodalE2E(unittest.TestCase):
                 num_blocks,
             ):
                 del dtype, max_seq_len
-                from test_modeling_gemma4 import _build_gemma4_kv_cache_manager
+                from _gemma_test_utils import build_gemma4_kv_cache_manager
 
-                return _build_gemma4_kv_cache_manager(
+                return build_gemma4_kv_cache_manager(
                     config.text_config,
                     num_blocks=num_blocks,
                     tokens_per_block=tokens_per_block,
@@ -2655,6 +2984,205 @@ class TestGemma4VisionHeadDimPadding(unittest.TestCase):
             f"head_dim=72 padded-to-80 diverges from HF: "
             f"max diff={diff.max().item():.4f} mean diff={diff.mean().item():.4f}",
         )
+
+
+def _reference_audio_blocked_mask(
+    output_mask: torch.Tensor,
+    chunk_size: int,
+    ctx_left: int,
+    ctx_right: int,
+) -> torch.Tensor:
+    """Reference O(B*T^2) 4D->5D local attention mask matching HF Gemma4AudioModel."""
+    import torch.nn.functional as F
+
+    batch_size, seq_len = output_mask.shape
+    device = output_mask.device
+    max_past = ctx_left - 1
+    max_future = ctx_right
+
+    valid = output_mask.bool()
+    valid_4d = valid.unsqueeze(1).unsqueeze(2) & valid.unsqueeze(1).unsqueeze(-1)
+    idx = torch.arange(seq_len, device=device)
+    rel = idx.unsqueeze(0) - idx.unsqueeze(1)
+    window = (rel >= -max_past) & (rel <= max_future)
+    mask_4d = valid_4d & window.unsqueeze(0).unsqueeze(0)
+
+    num_blocks = (seq_len + chunk_size - 1) // chunk_size
+    padded_seq_len = num_blocks * chunk_size
+    pad_amount = padded_seq_len - seq_len
+    mask_4d = F.pad(mask_4d, (0, pad_amount, 0, pad_amount), value=False)
+    mask_5d = mask_4d.reshape(batch_size, 1, num_blocks, chunk_size, padded_seq_len)
+    mask_5d = F.pad(mask_5d, (max_past, max_future), value=False)
+    block_starts = torch.arange(num_blocks, device=device) * chunk_size
+    offsets = torch.arange(chunk_size + max_past + max_future, device=device)
+    kv_indices = (block_starts[:, None] + offsets[None, :])[None, None, :, None, :].expand(
+        batch_size, 1, -1, chunk_size, -1
+    )
+    return mask_5d.gather(-1, kv_indices)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("seq_len", "chunk_size", "ctx_left", "ctx_right"),
+    [
+        (1, 4, 1, 0),
+        (5, 4, 3, 2),
+        (12, 4, 5, 0),
+        (17, 6, 8, 3),
+        (25, 12, 13, 0),
+    ],
+)
+def test_gemma4_audio_blocked_local_mask_matches_4d_reference(
+    seq_len: int, chunk_size: int, ctx_left: int, ctx_right: int
+) -> None:
+    """Direct 5D local mask matches dense 4D->5D semantics across padding and window bounds."""
+    from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
+
+    model = Gemma4AudioModel.__new__(Gemma4AudioModel)
+    model.config = SimpleNamespace(
+        attention_chunk_size=chunk_size,
+        attention_context_left=ctx_left,
+        attention_context_right=ctx_right,
+    )
+    rng = torch.Generator().manual_seed(seq_len * 31 + chunk_size * 7 + ctx_left * 3 + ctx_right)
+    # Include mixed valid/invalid frames, trailing pad, and an all-False sequence.
+    output_mask = torch.rand((3, seq_len), generator=rng) > 0.3
+    output_mask[0, :] = True
+    output_mask[1, seq_len // 2 :] = False
+    output_mask[2, :] = False
+
+    actual = model._build_blocked_local_mask(
+        output_mask, seq_len=seq_len, device=output_mask.device
+    )
+    expected = _reference_audio_blocked_mask(output_mask, chunk_size, ctx_left, ctx_right)
+    assert actual.dtype == torch.bool
+    assert actual.shape == expected.shape
+    assert torch.equal(actual, expected)
+
+
+class _TrackMaxNumel(torch.utils._python_dispatch.TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_numel = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor):
+            self.max_numel = max(self.max_numel, out.numel())
+        elif isinstance(out, (tuple, list)):
+            for item in out:
+                if isinstance(item, torch.Tensor):
+                    self.max_numel = max(self.max_numel, item.numel())
+        return out
+
+
+@pytest.mark.cpu_only
+def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> None:
+    """Direct 5D mask never allocates an O(B * T^2) dense matrix for long audio sequences."""
+    from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
+
+    model = Gemma4AudioModel.__new__(Gemma4AudioModel)
+    model.config = SimpleNamespace(
+        attention_chunk_size=12,
+        attention_context_left=13,
+        attention_context_right=0,
+    )
+    seq_len = 512
+    output_mask = torch.ones((2, seq_len), dtype=torch.bool)
+    tracker = _TrackMaxNumel()
+    with tracker:
+        mask_5d = model._build_blocked_local_mask(
+            output_mask, seq_len=seq_len, device=torch.device("cpu")
+        )
+    num_blocks = (seq_len + 11) // 12
+    assert mask_5d.shape == (2, 1, num_blocks, 12, 24)
+    # Dense 4D [2, 1, 512, 512] would allocate 524,288 elements; every intermediate
+    # stays strictly bounded by the 5D output size (~25K elements).
+    assert tracker.max_numel == mask_5d.numel()
+    assert tracker.max_numel < seq_len * seq_len
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("k", [2, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gemma4_vision_pooler_matches_one_hot_reference(
+    monkeypatch, k: int, dtype: torch.dtype
+) -> None:
+    """Linear index_add_ vision pooler matches one-hot matmul reference without calling F.one_hot."""
+    import torch.nn.functional as F
+
+    from tensorrt_llm._torch.models.modeling_gemma4_vision import Gemma4VisionPooler
+
+    pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=16))
+    grid_w, grid_h = 2 * k, 3 * k
+    seq_len = grid_w * grid_h
+    output_length = seq_len // (k * k)
+
+    # Batch item 0: full valid grid. Batch item 1: smaller valid sub-grid with -1 padding.
+    xs = torch.arange(grid_w).repeat(grid_h)
+    ys = torch.arange(grid_h).repeat_interleave(grid_w)
+    full_pos = torch.stack([xs, ys], dim=-1)
+
+    sub_w, sub_h = k, 2 * k
+    sub_xs = torch.arange(sub_w).repeat(sub_h)
+    sub_ys = torch.arange(sub_h).repeat_interleave(sub_w)
+    sub_valid = torch.stack([sub_xs, sub_ys], dim=-1)
+    padded_pos = torch.full((seq_len, 2), -1, dtype=torch.long)
+    padded_pos[: sub_valid.shape[0]] = sub_valid
+
+    pixel_position_ids = torch.stack([full_pos, padded_pos], dim=0)
+    padding_positions = (pixel_position_ids == -1).all(dim=-1)
+
+    rng = torch.Generator().manual_seed(123 + k)
+    hidden_states = torch.randn((2, seq_len, 16), generator=rng).to(dtype)
+
+    # Compute dense one-hot reference before disabling F.one_hot.
+    masked_hidden = hidden_states.masked_fill(padding_positions.unsqueeze(-1), 0.0)
+    clamped = pixel_position_ids.clamp(min=0)
+    max_x = clamped[..., 0].max(dim=-1, keepdim=True)[0] + 1
+    kidx = torch.div(clamped, k, rounding_mode="floor")
+    kidx = kidx[..., 0] + (max_x // k) * kidx[..., 1]
+    ref_weights = F.one_hot(kidx.long(), output_length).float() / (k * k)
+    ref_out = (ref_weights.transpose(1, 2) @ masked_hidden.float()).to(
+        dtype
+    ) * pooler.root_hidden_size
+    ref_mask = torch.logical_not((ref_weights == 0).all(dim=1))
+
+    def forbid_one_hot(*args, **kwargs):
+        raise AssertionError("Gemma4VisionPooler must not materialize a dense F.one_hot matrix")
+
+    monkeypatch.setattr(F, "one_hot", forbid_one_hot)
+    actual_out, actual_mask = pooler(
+        hidden_states, pixel_position_ids, padding_positions, output_length=output_length
+    )
+
+    assert actual_out.dtype == dtype
+    assert torch.equal(actual_mask, ref_mask)
+    # Item 1 only populates (sub_h // k) * (sub_w // k) = 2 bins (bin 0 also gets padded (-1->0)
+    # slots, matching HF's clamp(min=0) behavior); remaining bins must stay False in mask and 0
+    # in output.
+    assert not actual_mask[1, 2:].any()
+    assert torch.all(actual_out[1, 2:] == 0)
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    rtol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(actual_out, ref_out, atol=atol, rtol=rtol)
+
+    # Guard against any O(B * N * output_length) dense-weights intermediate (not just F.one_hot):
+    # on a 16x16 grid with k=2 and H=16, input has 8,192 elems while dense weights need 32,768.
+    if k == 2 and dtype == torch.float32:
+        lg_w = lg_h = 16
+        lg_n = lg_w * lg_h
+        lg_len = lg_n // (k * k)
+        lg_xs = torch.arange(lg_w).repeat(lg_h)
+        lg_ys = torch.arange(lg_h).repeat_interleave(lg_w)
+        lg_pos = torch.stack([lg_xs, lg_ys], dim=-1).unsqueeze(0).expand(2, -1, -1).contiguous()
+        lg_pad = torch.zeros((2, lg_n), dtype=torch.bool)
+        lg_hidden = torch.randn((2, lg_n, 16), dtype=torch.float32)
+        lg_tracker = _TrackMaxNumel()
+        with lg_tracker:
+            pooler(lg_hidden, lg_pos, lg_pad, output_length=lg_len)
+        assert lg_tracker.max_numel <= lg_hidden.numel()
+        assert lg_tracker.max_numel < 2 * lg_n * lg_len
 
 
 if __name__ == "__main__":

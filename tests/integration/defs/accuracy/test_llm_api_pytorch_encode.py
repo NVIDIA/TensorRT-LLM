@@ -25,10 +25,15 @@ Note: encode() is single-GPU only (no TP/PP). Every listed model is
 architecturally required to fit on one GPU for these tests.
 """
 
+import json
+from pathlib import Path
+from typing import Any
+
 import pytest
 import torch
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import EncoderCUDAGraphRunner
 from tensorrt_llm.llmapi import EncodeCudaGraphConfig, EncodeExtraInputSpec
 
@@ -93,6 +98,25 @@ TEXT_EMBEDDING_MODELS = [
         marks=pytest.mark.skip_less_device_memory(32000),
         id="qwen3-embedding-8b",
     ),
+]
+
+RERANKER_MODELS = [
+    pytest.param(
+        "Qwen/Qwen3-Reranker-0.6B",
+        f"{llm_models_root()}/Qwen3/Qwen3-Reranker-0.6B",
+        id="qwen3-reranker-0.6b",
+    ),
+    pytest.param(
+        "Qwen/Qwen3-Reranker-8B",
+        f"{llm_models_root()}/Qwen3/Qwen3-Reranker-8B",
+        marks=pytest.mark.skip_less_device_memory(32000),
+        id="qwen3-reranker-8b",
+    ),
+]
+
+RERANK_PAIRS = [
+    ("What is the capital of China?", "The capital of China is Beijing."),
+    ("What is gravity?", "Bananas grow in tropical climates."),
 ]
 
 # Encoder CUDA graph configs for parametrization. PROMPTS tokenize to short
@@ -367,15 +391,93 @@ class TestEncoderEncode(LlmapiAccuracyTestHarness):
             # Embeddings must be unit-norm.
             assert abs(tllm_emb.norm().item() - 1.0) < 1e-2
 
+    @pytest.mark.parametrize("model_name,model_path", RERANKER_MODELS)
+    def test_qwen3_reranker_matches_huggingface(self, model_name, model_path):
+        """Derived scalar head matches HF's last-token yes-minus-no logit."""
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        from tensorrt_llm.serve.reranker import format_qwen3_rerank_prompt
+
+        torch_dtype, llm_dtype = _resolve_checkpoint_dtype(model_path)
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        score_config_path = Path(model_path) / "1_LogitScore" / "config.json"
+        if score_config_path.is_file():
+            with score_config_path.open(encoding="utf-8") as config_file:
+                logit_score_config = json.load(config_file)
+            yes_token_id = logit_score_config["true_token_id"]
+            no_token_id = logit_score_config["false_token_id"]
+        else:
+            yes_token_id = tokenizer.convert_tokens_to_ids("yes")
+            no_token_id = tokenizer.convert_tokens_to_ids("no")
+        prompts = [format_qwen3_rerank_prompt(query, document) for query, document in RERANK_PAIRS]
+
+        with LLM(
+            model_path,
+            encode_only=True,
+            dtype=llm_dtype,
+            model_kwargs={"architectures": ["Qwen3ForTextReranking"]},
+        ) as llm:
+            outputs = llm.encode(prompts)
+
+        hf_model = (
+            AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch_dtype).cuda().eval()
+        )
+
+        for index, prompt in enumerate(prompts):
+            with torch.inference_mode():
+                inputs = tokenizer(prompt, return_tensors="pt").to(hf_model.device)
+                hf_last = hf_model(**inputs, logits_to_keep=1).logits[0, -1].float().cpu()
+            hf_score = hf_last[yes_token_id] - hf_last[no_token_id]
+            assert outputs[index].logits.numel() == 1
+            trtllm_score = outputs[index].logits.flatten()[0].float().cpu()
+
+            torch.testing.assert_close(
+                trtllm_score,
+                hf_score,
+                rtol=1.5e-2,
+                atol=2.5e-1,
+                msg=lambda message: (
+                    f"[{model_name}] pair#{index} scalar logit mismatch\n{message}"
+                ),
+            )
+
     @pytest.mark.parametrize("model_name,model_path", TEXT_EMBEDDING_MODELS)
     def test_qwen3_text_embedding_cuda_graph_matches_eager(
-        self, model_name, model_path, graph_replays
+        self, model_name, model_path, graph_replays, monkeypatch
     ):
         """Graph replay must pool each prompt's own last token.
 
         The prompts have different lengths and are packed into one batch; the
         reversed three-prompt call replays a padded bucket with other lengths.
+        Every captured attention output is NaN before each replay, as stale
+        graph-pool memory can be, so a replay must write each row it reads.
         """
+        captured_outputs: list[torch.Tensor] = []
+        create_output = TrtllmAttention.create_output
+
+        def recording_create_output(
+            attention: TrtllmAttention, q: torch.Tensor, **kwargs: Any
+        ) -> list[torch.Tensor]:
+            outputs = create_output(attention, q, **kwargs)
+            if torch.cuda.is_current_stream_capturing():
+                captured_outputs.extend(outputs)
+            return outputs
+
+        replay = EncoderCUDAGraphRunner.replay
+
+        def poisoned_replay(
+            runner: EncoderCUDAGraphRunner,
+            key: tuple[int, int, int],
+            inputs: dict[str, Any],
+        ) -> Any:
+            assert captured_outputs, "expected attention outputs allocated during capture"
+            for output in captured_outputs:
+                output.fill_(float("nan"))
+            return replay(runner, key, inputs)
+
+        monkeypatch.setattr(TrtllmAttention, "create_output", recording_create_output)
+        monkeypatch.setattr(EncoderCUDAGraphRunner, "replay", poisoned_replay)
+
         _, llm_dtype = _resolve_checkpoint_dtype(model_path)
         batches = [PROMPTS, PROMPTS[:0:-1]]
         model_kwargs = {"architectures": ["Qwen3ForTextEmbedding"]}

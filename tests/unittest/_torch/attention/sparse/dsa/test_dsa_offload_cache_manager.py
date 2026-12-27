@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.sparse.offload import (
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import merge_sparse_arena_indices
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
+from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -28,7 +29,11 @@ from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode, _introspection
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    PageIndexMode,
+    _introspection,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
@@ -115,6 +120,13 @@ def _request(request_id: int, prompt_len: int) -> LlmRequest:
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
+
+
+@pytest.fixture(autouse=True)
+def _ample_host_memory(monkeypatch):
+    # The manager rejects a host_history_size above this rank's share of the node's
+    # available memory, which a shared CI node cannot promise.
+    monkeypatch.setattr(rank_striped_read_ahead, "effective_available_host_memory", lambda: 1 << 40)
 
 
 @pytest.fixture
@@ -223,6 +235,8 @@ def test_a_model_without_indexer_sharing_shares_no_selection():
     try:
         assert set(manager._selection_leaders().values()) == {None}
         for layer in manager.kv_cache_manager_py_config.layers:
+            assert isinstance(layer, AttentionLayerConfig)
+            assert layer.sparse_cache is not None
             assert layer.sparse_cache.selection_id is None
         for descriptor in manager.get_sparse_offload_descriptors().values():
             assert descriptor.selection_owner is None

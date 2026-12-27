@@ -15,8 +15,9 @@ resolves to the exact pre-dspark behavior (slots 1..K, no window, no
 Markov bias). CPU-only where possible; the tiny end-to-end block-decode
 parity test needs CUDA + flash_attn and is skip-guarded.
 
-Confidence-scheduled verification is MR B: here we only check that
-confidence_proj weights load without being used.
+Confidence-scheduled verification is covered elsewhere: here we check how
+the confidence head is built from the confidence_proj weights and which
+previous token each of its positions reads.
 """
 
 import math
@@ -31,7 +32,10 @@ from _torch.helpers import dspark_markov_chain_logits_reference
 
 from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM, dspark_layer_window_size
 from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
-from tensorrt_llm._torch.models.modeling_speculative import dspark_markov_step_bias
+from tensorrt_llm._torch.models.modeling_speculative import (
+    DSparkConfidenceHead,
+    dspark_markov_step_bias,
+)
 from tensorrt_llm._torch.speculative.dflash import dflash_draft_slot_ids
 
 needs_cuda = pytest.mark.skipif(
@@ -44,9 +48,7 @@ def _has_absorbed_mla_kernel() -> bool:
 
     This directory is mapped to the CPU and H100 stages, so a plain
     torch.cuda.is_available() gate sends the paged variant to sm90, where the
-    kernel does not exist -- it either raises inside flashinfer or falls back
-    to eager and trips the branch assertion. Either way the failure is about
-    the stage, not the code.
+    kernel does not exist.
     """
     if not torch.cuda.is_available():
         return False
@@ -483,17 +485,20 @@ needs_gpu = pytest.mark.skipif(
 def test_dspark_drafter_loads_head_weights_and_parses_config():
     weights = _tiny_weights()
     drafter = _build_drafter(True, weights)
-    assert drafter._dspark_shift_label and drafter._use_swa
+    assert drafter.shift_label and drafter._use_swa
     assert drafter._swa_window == SWA_WINDOW
     assert drafter._layer_windows == [(SWA_WINDOW - 1, SWA_WINDOW - 1)] * 2
     assert drafter.has_markov_head
     torch.testing.assert_close(drafter.markov_w1.cpu(), weights["markov_w1.weight"])
     torch.testing.assert_close(drafter.markov_w2.cpu(), weights["markov_w2.weight"])
-    # Confidence weights loaded for MR B, but never consumed here.
+    head = drafter.confidence_head
+    assert head.with_markov
     torch.testing.assert_close(
-        drafter.confidence_proj_weight.cpu(), weights["confidence_proj.weight"]
+        head.proj.weight.cpu(), weights["confidence_proj.weight"].float(), rtol=0, atol=0
     )
-    assert drafter.confidence_proj_bias is not None
+    torch.testing.assert_close(
+        head.proj.bias.cpu(), weights["confidence_proj.bias"].float(), rtol=0, atol=0
+    )
 
 
 @needs_gpu
@@ -622,7 +627,11 @@ def test_gqa_dspark_keeps_the_trained_row_of_the_speculative_configs_mask_id():
     pretrained = _tiny_config(True, mask_token_id=None)
     pretrained.dspark_noise_token_id = mask_id
     spec = SimpleNamespace(
-        mask_token_id=mask_id, attention_backend="VANILLA", draft_is_embedded_in_target=False
+        mask_token_id=mask_id,
+        attention_backend="VANILLA",
+        draft_is_embedded_in_target=False,
+        max_draft_len=TINY["block_size"],
+        enable_confidence_scheduling=False,
     )
     drafter = _build_dspark_draft(
         SimpleNamespace(spec_config=spec),
@@ -658,9 +667,63 @@ def test_published_drafter_spelling_activates_the_heads():
     # Declared nowhere in the published config, so it rides on the DSpark
     # default. False would run slots 1..K on a block_size-K drafter and read
     # the next request's anchor slot.
-    assert drafter._dspark_shift_label
+    assert drafter.shift_label
     torch.testing.assert_close(drafter.markov_w1.cpu(), weights["markov_head.markov_w1.weight"])
-    assert drafter.confidence_proj_bias is not None
+    torch.testing.assert_close(
+        drafter.confidence_head.proj.weight.cpu(),
+        weights["confidence_head.proj.weight"].float(),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        drafter.confidence_head.proj.bias.cpu(),
+        weights["confidence_head.proj.bias"].float(),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("confidence_scheduling", [False, True])
+def test_confidence_head_of_an_unknown_width_fails_only_under_confidence_scheduling(
+    confidence_scheduling,
+):
+    """Drafting never reads the head, so a width the runtime does not know matters only to the
+    verification scheduler."""
+    drafter = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=TINY["hidden_size"]),
+        has_markov_head=True,
+        _dspark_markov_rank=RANK,
+        _dspark_confidence_scheduling=confidence_scheduling,
+    )
+    weight = torch.zeros(1, TINY["hidden_size"] + RANK + 1)
+    build = GQADSparkForCausalLM._build_confidence_head
+    if confidence_scheduling:
+        with pytest.raises(ValueError, match="Confidence scheduling cannot score drafts with it"):
+            build(drafter, weight, None)
+    else:
+        assert build(drafter, weight, None) is None
+
+
+def test_confidence_logits_pair_each_position_with_its_previous_token():
+    """A head trained with the Markov feature reads the anchor's row for the first drafted
+    position and the previous draft's row for every later one."""
+    hidden_size = TINY["hidden_size"]
+    generator = torch.Generator().manual_seed(11)
+    head = DSparkConfidenceHead(
+        hidden_size=hidden_size, markov_rank=RANK, with_markov=True, bias=True
+    )
+    markov_w1 = torch.randn(VOCAB, RANK, generator=generator)
+    drafter = SimpleNamespace(confidence_head=head, markov_w1=markov_w1)
+    block_hidden = torch.randn(2, 3, hidden_size, generator=generator)
+    anchors = torch.tensor([3, 5])
+    drafts = torch.tensor([[1, 2, 4], [6, 7, 8]])
+
+    logits = GQADSparkForCausalLM.draft_confidence_logits(drafter, block_hidden, anchors, drafts)
+
+    previous_tokens = torch.tensor([[3, 1, 2], [5, 6, 7]])
+    features = torch.cat([block_hidden, markov_w1[previous_tokens]], dim=-1)
+    expected = F.linear(features, head.proj.weight, head.proj.bias).squeeze(-1)
+    torch.testing.assert_close(logits, expected)
 
 
 @needs_gpu
@@ -743,11 +806,11 @@ def test_plain_dflash_drafter_keeps_old_gates():
     drafter = _build_drafter(False, _tiny_weights())
     assert not drafter._use_swa
     assert drafter._layer_windows == [(-1, -1)] * 2
+    assert drafter.shift_label is False
     for absent in (
-        "_dspark_shift_label",
         "has_markov_head",
         "markov_w1",
-        "confidence_proj_weight",
+        "confidence_head",
         "apply_markov_chain_logits",
     ):
         assert not hasattr(drafter, absent), f"DFlash base still carries {absent}"
@@ -1448,7 +1511,7 @@ def test_mla_dspark_loads_the_torchspec_spelling_and_keeps_its_embedding():
     weights = _tiny_mla_weights()
     drafter = _build_mla_drafter(weights)
 
-    assert drafter._dspark_shift_label
+    assert drafter.shift_label
     assert drafter.has_markov_head
     assert drafter._kv_factor == 1, "the MLA cache stores one latent, not K and V"
     assert (drafter._num_kv_heads, drafter._head_dim) == (1, MLA_LATENT)
@@ -1851,44 +1914,19 @@ def test_mla_drafter_rejects_a_partial_fused_component_set():
         drafter.load_weights(truncated)
 
 
-def test_mla_dspark_raises_when_the_requested_backend_cannot_run(monkeypatch):
-    """An explicit backend the build cannot serve must not degrade silently.
-
-    The old behaviour fell through ``_mla_block_decode_variant`` to the eager
-    reference: identical output, orders slower, nothing raised. Only a log line
-    distinguished it, and that line named the GQA op set this drafter never
-    loads.
-    """
-    from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.models.modeling_dspark import MLADSparkForCausalLM
-
-    monkeypatch.setattr(MLADSparkForCausalLM, "_mla_decode_op", staticmethod(lambda: None))
-    model_config = ModelConfig(pretrained_config=_tiny_mla_config(), attn_backend="VANILLA")
-    with pytest.raises(ValueError, match="trtllm_batch_decode_with_kv_cache_mla"):
-        MLADSparkForCausalLM(model_config, dflash_attention_backend="TRTLLM")
-
-
-def test_mla_dspark_auto_does_not_degrade_to_the_eager_reference(monkeypatch):
-    """AUTO on this family propagates the reason instead of falling back.
-
-    The GQA drafter degrades because VANILLA/FlashAttention is a real path on a
-    smaller part. This drafter needs a 288 GB Blackwell part to hold the target
-    at all, so the eager reference is never the answer -- see
-    ``_auto_fallback_attention_backend = None``.
-    """
-    from tensorrt_llm._torch.model_config import ModelConfig
+def test_mla_dspark_backend_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing CuTe DSL prevents both explicit and AUTO selection but leaves TRTLLM usable."""
     from tensorrt_llm._torch.models import modeling_dspark
     from tensorrt_llm._torch.models.modeling_dspark import MLADSparkForCausalLM
 
-    # AUTO's pick is CUTEDSL; make it unavailable, and TRTLLM too, so a
-    # degrade to either kernel backend would also be caught.
     monkeypatch.setattr(
         modeling_dspark, "cute_dsl_mla_decode_unavailability_reason", lambda: "probe says no"
     )
-    monkeypatch.setattr(MLADSparkForCausalLM, "_mla_decode_op", staticmethod(lambda: None))
-    model_config = ModelConfig(pretrained_config=_tiny_mla_config(), attn_backend="VANILLA")
+    MLADSparkForCausalLM.check_valid_attention_backend("TRTLLM")
+    with pytest.raises(ValueError, match="probe says no"):
+        MLADSparkForCausalLM.check_valid_attention_backend("CUTEDSL")
     with pytest.raises(ValueError, match="does not degrade"):
-        MLADSparkForCausalLM(model_config, dflash_attention_backend="AUTO")
+        MLADSparkForCausalLM._resolve_auto_attention_backend()
 
 
 def test_gqa_dspark_auto_still_degrades(monkeypatch):

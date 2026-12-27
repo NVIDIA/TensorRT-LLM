@@ -55,9 +55,12 @@ OUT_OF_SCOPE_EXACT_PATHS: tuple[str, ...] = (
     "legacy-files.txt",
     "ruff-legacy.toml",
     "ruff-legacy-baseline.json",
+    "scripts/check_mock_interfaces.py",
     "scripts/templates/precommit-legacy-files.j2",
     "scripts/templates/pyproject-format-exclude.j2",
     "scripts/templates/ruff-legacy.toml.j2",
+    "tests/test_common/interface_checks.py",
+    "tests/test_common/interface_checks.md",
 )
 
 # Git uses this exact basename at every repository depth.
@@ -71,15 +74,26 @@ OUT_OF_SCOPE_DIRECTORY_FILENAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _STATIC_CHECK_TABLES = frozenset(
-    {"tool.ruff", "tool.isort", "tool.yapf", "tool.codespell", "tool.autoflake", "tool.pyrefly"}
+    {
+        "tool.ruff",
+        "tool.isort",
+        "tool.yapf",
+        "tool.codespell",
+        "tool.autoflake",
+        "tool.pyrefly",
+        "tool.pyrefly-tests",
+        "tool.pyrefly-exclusions",
+    }
 )
 _TABLE_RE = re.compile(r"^\s*(\[\[?)([\w.-]+)(\]\]?)\s*(?:#.*)?$")
 
 
 # Path prefixes whose changes neither pre-merge nor post-merge L0 consumes.
 # - .github/ISSUE_TEMPLATE/           : issue intake forms and guidance.
-# - .codex/ and .claude/              : developer assistant configuration,
+# - .agents/ and .claude/ and .codex/ : developer assistant configuration,
 #   instructions, and local tooling.
+# - skills/                           : agent skills published to the
+#   NVIDIA skills catalog; validated and signed by NVSkills CI, not by L0.
 # - tests/integration/test_lists/qa/   : QA test lists, run by separate
 #   nightly QA workflows.
 # - tests/integration/test_lists/dev/  : developer-side artifacts, not
@@ -88,6 +102,8 @@ _TABLE_RE = re.compile(r"^\s*(\[\[?)([\w.-]+)(\]\]?)\s*(?:#.*)?$")
 #   used at runtime, doesn't affect test selection.
 # - tests/integration/defs/.test_durations_* : per-cluster timing caches
 #   (e.g. .test_durations_aws_dfw); same rationale as above.
+# - tests/integration/defs/test_durations/ : per-cluster timing files;
+#   same rationale as above.
 # - tests/integration/defs/agg_unit_mem_df.csv : per-(gpu, case)
 #   pytest-xdist parallel_factor table consumed by test_unittests.py;
 #   tunes worker count only, no impact on which tests run or their
@@ -97,12 +113,15 @@ _TABLE_RE = re.compile(r"^\s*(\[\[?)([\w.-]+)(\]\]?)\s*(?:#.*)?$")
 # - jenkins/scripts/cbts/              : CBTS infrastructure, validated by
 #   the CPU scripts suite rather than product test stages.
 OUT_OF_SCOPE_PREFIXES: tuple[str, ...] = (
+    ".agents/",
     ".github/ISSUE_TEMPLATE/",
     ".codex/",
     ".claude/",
+    "skills/",
     "tests/integration/test_lists/qa/",
     "tests/integration/test_lists/dev/",
     "tests/integration/defs/.test_durations",
+    "tests/integration/defs/test_durations/",
     "tests/integration/defs/agg_unit_mem_df.csv",
     "tests/microbenchmarks/",
     "jenkins/scripts/cbts/",

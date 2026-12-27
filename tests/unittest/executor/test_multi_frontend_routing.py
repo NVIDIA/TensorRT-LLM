@@ -19,7 +19,9 @@ executor path. Covers client-id namespacing, worker-side response-lane routing, 
 attached-frontend proxy lifecycle over real ipc:// sockets.
 """
 
+import gc
 import os
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -163,11 +165,18 @@ class TestClassicFrontendProxyEndToEnd:
     """
 
     @staticmethod
-    def _make_proxy_and_fake_worker(tmpdir, frontend_id=1, num_frontends=2):
+    def _make_proxy_and_fake_worker(
+        tmpdir,
+        frontend_id=1,
+        num_frontends=2,
+        *,
+        serve_engine_wire_enabled: bool = False,
+        serve_engine_wire_strict: bool = False,
+    ):
         import zmq
 
         from tensorrt_llm.executor.ipc import IpcQueue
-        from tensorrt_llm.executor.proxy import GenerationExecutorFrontendProxy
+        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
 
         hmac_key = os.urandom(32)
         request_addr = f"ipc://{os.path.join(tmpdir, 'request.sock')}"
@@ -181,6 +190,8 @@ class TestClassicFrontendProxyEndToEnd:
             is_server=True,
             socket_type=zmq.PULL,
             name="fake_worker_request_queue",
+            serve_engine_wire_enabled=serve_engine_wire_enabled,
+            serve_engine_wire_strict=serve_engine_wire_strict,
         )
         proxy = GenerationExecutorFrontendProxy(
             {
@@ -194,7 +205,9 @@ class TestClassicFrontendProxyEndToEnd:
         return proxy, worker_ingress, hmac_key, result_addrs
 
     @staticmethod
-    def _stop_dispatch_thread(proxy, result_addrs, hmac_key):
+    def _stop_dispatch_thread(
+        proxy, result_addrs, hmac_key, *, serve_engine_wire_strict: bool = False
+    ):
         """End the dispatch thread the way the worker does at engine teardown.
 
         The worker fans a per-lane None sentinel to every frontend (see
@@ -212,12 +225,27 @@ class TestClassicFrontendProxyEndToEnd:
             fuse_message=False,
             socket_type=zmq.PUSH,
             name="fake_worker_shutdown_lane",
+            serve_engine_wire_enabled=serve_engine_wire_strict,
+            serve_engine_wire_strict=serve_engine_wire_strict,
         )
-        worker_lane.put(None)
-        proxy.dispatch_result_thread.join(timeout=10)
-        assert not proxy.dispatch_result_thread.is_alive()
+        try:
+            if serve_engine_wire_strict:
+                from tensorrt_llm.executor.zmq_wire.worker_bridge import send_shutdown_sentinel
 
-    def test_submit_namespaces_and_shutdown_never_sends_sentinel(self):
+                send_shutdown_sentinel(worker_lane, sub_tag=proxy._frontend_id, strict=True)
+            else:
+                worker_lane.put(None)
+            proxy.dispatch_result_thread.join(timeout=10)
+            assert not proxy.dispatch_result_thread.is_alive()
+        finally:
+            worker_lane.close()
+
+    def test_submit_namespaces_and_shutdown_never_sends_sentinel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")
+
         from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -247,7 +275,12 @@ class TestClassicFrontendProxyEndToEnd:
             )
             self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
 
-    def test_check_health_and_submit_reflect_fatal_error(self):
+    def test_check_health_and_submit_reflect_fatal_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")
+
         from tensorrt_llm.executor.request import GenerationRequest
         from tensorrt_llm.executor.utils import EngineDeadError
         from tensorrt_llm.sampling_params import SamplingParams
@@ -267,7 +300,10 @@ class TestClassicFrontendProxyEndToEnd:
             with pytest.raises(EngineDeadError):
                 proxy.submit(GenerationRequest([1], SamplingParams()))
 
-    def test_dispatch_routes_own_lane_responses(self):
+    def test_dispatch_routes_own_lane_responses(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")
+
         import zmq
 
         from tensorrt_llm.executor.ipc import FusedIpcQueue
@@ -298,3 +334,174 @@ class TestClassicFrontendProxyEndToEnd:
             assert client_id not in proxy._results
 
             self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
+
+    @pytest.mark.parametrize("batch_requests", ["0", "1"])
+    def test_strict_wire_submit_result_cancel_and_no_sentinel(
+        self, monkeypatch: pytest.MonkeyPatch, batch_requests: str
+    ) -> None:
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+        monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", batch_requests)
+
+        import zmq
+
+        from tensorrt_llm.executor.ipc import FusedIpcQueue, RawServeEngineFrame
+        from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+        from tensorrt_llm.executor.zmq_wire.codec import (
+            ZmqFinishReason,
+            ZmqStepResponse,
+            ZmqStepResult,
+            encode_step_responses_bytes,
+        )
+        from tensorrt_llm.executor.zmq_wire.transport import ChannelTag, pack_raw_frame
+        from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
+        from tensorrt_llm.sampling_params import SamplingParams
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proxy, worker_ingress, hmac_key, result_addrs = self._make_proxy_and_fake_worker(
+                tmpdir,
+                serve_engine_wire_enabled=True,
+                serve_engine_wire_strict=True,
+            )
+            worker_lane = FusedIpcQueue(
+                (result_addrs[1], hmac_key),
+                is_server=False,
+                fuse_message=False,
+                socket_type=zmq.PUSH,
+                name="fake_worker_strict_result_lane",
+                serve_engine_wire_enabled=True,
+                serve_engine_wire_strict=True,
+            )
+            try:
+                # 1. Submit first request -> fake worker decodes RawServeEngineFrame.
+                res1 = proxy.submit(GenerationRequest([10, 20, 30], SamplingParams()))
+                assert get_frontend_id(res1.request_id) == 1
+                assert res1.request_id in proxy._results
+
+                assert worker_ingress.poll(5)
+                frame1 = worker_ingress.get()
+                assert isinstance(frame1, RawServeEngineFrame)
+                decoded1 = worker_decode_raw_frame(frame1.data, hmac_key, strict=True)
+                assert len(decoded1) == 1
+                assert isinstance(decoded1[0], GenerationRequest)
+                assert decoded1[0].id == res1.request_id
+                assert list(decoded1[0].prompt_token_ids) == [10, 20, 30]
+
+                # 2. Send a signed ServerMessage response on lane 1 -> dispatcher retires res1.
+                step_rsp = ZmqStepResponse(
+                    client_id=res1.request_id,
+                    request_id=res1.request_id,
+                    result=ZmqStepResult(
+                        output_token_ids=[[42, 43]],
+                        finish_reasons=[ZmqFinishReason.LENGTH],
+                        is_final=True,
+                        is_request_done=True,
+                    ),
+                )
+                smsg_bytes = encode_step_responses_bytes([step_rsp], frame_seq=1)
+                raw_rsp = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 1, smsg_bytes, hmac_key)
+                worker_lane.queue.send_raw(raw_rsp)
+
+                deadline = time.time() + 5
+                while res1.request_id in proxy._results and time.time() < deadline:
+                    time.sleep(0.01)
+                assert res1.request_id not in proxy._results
+                final_out = res1.result(timeout=5)
+                assert final_out.outputs[0].token_ids == [42, 43]
+
+                # 3. Submit second request, then shutdown attached frontend -> cancel frame is sent
+                # and NO SHUTDOWN_SENTINEL (None) is emitted.
+                res2 = proxy.submit(GenerationRequest([4, 5], SamplingParams()))
+                assert get_frontend_id(res2.request_id) == 1
+                assert worker_ingress.poll(5)
+                frame2 = worker_ingress.get()
+                assert isinstance(frame2, RawServeEngineFrame)
+                decoded2 = worker_decode_raw_frame(frame2.data, hmac_key, strict=True)
+                assert len(decoded2) == 1
+                assert isinstance(decoded2[0], GenerationRequest)
+                assert decoded2[0].id == res2.request_id
+
+                proxy.shutdown()
+                assert worker_ingress.poll(5)
+                cancel_frame = worker_ingress.get()
+                assert isinstance(cancel_frame, RawServeEngineFrame)
+                decoded_cancel = worker_decode_raw_frame(cancel_frame.data, hmac_key, strict=True)
+                assert len(decoded_cancel) == 1
+                assert isinstance(decoded_cancel[0], CancellingRequest)
+                assert decoded_cancel[0].id == res2.request_id
+                assert not worker_ingress.poll(1), (
+                    "an attached frontend must never send the engine-shutdown sentinel"
+                )
+            finally:
+                try:
+                    if (
+                        proxy.dispatch_result_thread is not None
+                        and proxy.dispatch_result_thread.is_alive()
+                    ):
+                        self._stop_dispatch_thread(
+                            proxy, result_addrs, hmac_key, serve_engine_wire_strict=True
+                        )
+                finally:
+                    try:
+                        worker_lane.close()
+                    finally:
+                        worker_ingress.close()
+
+    def test_strict_wire_postproc_init_failure_has_no_unraisable_gc_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+
+        from tensorrt_llm.executor.utils import PostprocWorkerConfig
+        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
+
+        unraisables: list[object] = []
+        orig_hook = sys.unraisablehook
+
+        def _capture_unraisable(unraisable: object) -> None:
+            unraisables.append(unraisable)
+
+        sys.unraisablehook = _capture_unraisable
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                attach_info = {
+                    "mode": "classic",
+                    "request_addr": f"ipc://{os.path.join(tmpdir, 'request.sock')}",
+                    "result_addrs": [
+                        f"ipc://{os.path.join(tmpdir, 'result_0.sock')}",
+                        f"ipc://{os.path.join(tmpdir, 'result_1.sock')}",
+                    ],
+                    "hmac_key": os.urandom(32).hex(),
+                }
+                # Strict mode supports frontend postprocessing directly; verify both
+                # clean startup/shutdown and control-negotiation init failure leave no
+                # unraisable GC exceptions.
+                proxy = GenerationExecutorFrontendProxy(
+                    attach_info,
+                    frontend_id=1,
+                    postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
+                )
+                proxy.shutdown()
+                del proxy
+
+                from tensorrt_llm.llmapi.engine_client.zmq_wire import StrictProtoWireError
+
+                attach_info["control_addr"] = f"ipc://{os.path.join(tmpdir, 'control.sock')}"
+                attach_info["rpc_hmac_key"] = attach_info["hmac_key"]
+                monkeypatch.setattr(
+                    GenerationExecutorFrontendProxy,
+                    "_connect_control",
+                    lambda self, addr, key: (_ for _ in ()).throw(
+                        StrictProtoWireError("negotiation failed")
+                    ),
+                )
+                with pytest.raises(StrictProtoWireError, match="negotiation failed"):
+                    GenerationExecutorFrontendProxy(
+                        attach_info,
+                        frontend_id=1,
+                        postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
+                    )
+            gc.collect()
+        finally:
+            sys.unraisablehook = orig_hook
+
+        assert unraisables == [], f"Unexpected unraisable GC exceptions: {unraisables!r}"

@@ -3,7 +3,7 @@
 """The task graph: the planner's output, validated and scheduled here.
 
 Admissible means: known kinds, unique ids, dependencies that exist and form
-no cycle, every required contract check claimed by some task, paths inside
+no cycle, valid kernel references, paths inside
 what the commit policy allows, no task asking for more devices than the
 site has.
 
@@ -11,39 +11,30 @@ Scheduling means: among tasks whose dependencies are done, first any task
 that was running when the last process stopped, then required tasks on the
 critical path, then other required tasks, then ``nice_to_have``
 tasks only on devices no waiting required task could use; never two running
-tasks that declare the same file, and nothing beside an ``exclusive`` task;
-and no task of a gated kind (``tune``, until the core's correctness checks
-hold) at all.
+tasks that declare the same file, and nothing beside an ``exclusive`` task.
 
 A soft dependency (``depends_on_soft``) lets a task start once the task it
 names has started; it is held back only at its integration (:func:`ready`).
-A ``check`` task's work is only contract checks, run with no agent turn. A
-regression check is a ``check`` task with ``regression: true``: it runs the
-modeling_v2 package tests after the changes to shared code it covers
-(:func:`regression_batch`).
+A ``check`` task's work is only contract checks, run with no agent turn.
 """
 
 from __future__ import annotations
 
-import copy
 import posixpath
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
 from ..infra.files import write_text_atomic
-from ..operators.coverage import model_ops_tests_dir
+from ..operators.coverage import model_ops_tests_dir, queue_item_from_ref
+from ..spec.schema_keys import reject_unknown_keys
 from .workspace.integration import INTEGRATED_KINDS
 
 #: A task whose work is only contract checks, run with no agent turn.
 CHECK_KIND = "check"
-#: Task kinds that run for hours beside the graph on idle capacity: a performance
-#: campaign. Its result is an artifact of the run, never a step another task builds
-#: on, and it gives way to every other task (:func:`touches_conflict`).
-BACKGROUND_KINDS = frozenset({"tune"})
 KINDS: tuple[str, ...] = (
     "survey",
     "kernel",
@@ -51,7 +42,6 @@ KINDS: tuple[str, ...] = (
     "feature",
     "integrate",
     "investigate",
-    "tune",
     CHECK_KIND,
 )
 #: What a worker's task can be tagged with: every kind an agent's turn serves. A
@@ -90,25 +80,39 @@ class Task:
     #: The task runs alone: no other task runs beside it. For work that needs a
     #: stable tree, such as a native rebuild every worktree's build links to.
     exclusive: bool = False
-    #: A ``check`` the orchestrator adds after changes to shared code: it runs the
-    #: modeling_v2 package tests on them (:func:`add_regression_check`).
-    regression: bool = False
-    #: Of a regression check that has started, the changes to shared code it
-    #: covers: those that had landed, uncovered, when it started
-    #: (:func:`regression_batch`). The orchestrator's to write; ``None`` until then.
-    covers: list[str] | None = None
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Task":
+    def from_dict(cls, data: Mapping[str, Any], *, strict: bool = False) -> "Task":
+        if not isinstance(data, Mapping):
+            raise TypeError(f"task entry must be a mapping, got {type(data).__name__}")
+        if strict:
+            where = f"task {data.get('id', '')!r}"
+            errors: list[str] = []
+            reject_unknown_keys(
+                data, [f.name for f in fields(cls)] + ["resources"], errors, where=where
+            )
+            resources = data.get("resources", {})
+            if not isinstance(resources, Mapping):
+                raise ValueError(f"{where}: resources must be a mapping")
+            reject_unknown_keys(
+                resources, ("gpus", "est_minutes"), errors, where=f"{where}.resources"
+            )
+            for key in ("depends_on", "depends_on_soft", "touches", "satisfies", "tags"):
+                if key in data and not isinstance(data[key], list):
+                    errors.append(f"{where}: {key} must be a YAML list")
+            if errors:
+                raise ValueError("; ".join(errors))
         resources = dict(data.get("resources") or {})
-        covers = data.get("covers")
         return cls(
             id=str(data.get("id", "")),
             kind=str(data.get("kind", "")),
             goal=str(data.get("goal", "")),
             depends_on=[str(d) for d in data.get("depends_on") or []],
             depends_on_soft=[str(d) for d in data.get("depends_on_soft") or []],
-            touches=[str(t) for t in data.get("touches") or []],
+            touches=[
+                str(PurePosixPath(str(t))) + ("/" if str(t).endswith("/") else "")
+                for t in data.get("touches") or []
+            ],
             gpus=int(resources.get("gpus", data.get("gpus", 0)) or 0),
             est_minutes=int(resources.get("est_minutes", data.get("est_minutes", 60)) or 60),
             satisfies=[str(s) for s in data.get("satisfies") or []],
@@ -116,17 +120,13 @@ class Task:
             status=str(data.get("status", "pending")),
             attempts=int(data.get("attempts", 1) or 1),
             tags=[str(s) for s in data.get("tags") or []],
-            ref=str(data.get("ref", "")),
+            ref=str(data.get("ref", "")).strip(),
             exclusive=_flag(data.get("exclusive", False)),
-            regression=_flag(data.get("regression", False)),
-            covers=None if covers is None else [str(c) for c in covers],
         )
 
     def as_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["resources"] = {"gpus": out.pop("gpus"), "est_minutes": out.pop("est_minutes")}
-        if out["covers"] is None:
-            del out["covers"]
         if not out["tags"]:
             del out["tags"]
         return out
@@ -151,10 +151,12 @@ class Graph:
         return {t.id: t for t in self.tasks}
 
     @classmethod
-    def load(cls, path: Path) -> "Graph":
+    def load(cls, path: Path, *, strict: bool = False) -> "Graph":
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        if strict and (not isinstance(data, Mapping) or not isinstance(data.get("tasks"), list)):
+            raise ValueError("expected a YAML mapping with a `tasks` list")
         return cls(
-            tasks=[Task.from_dict(t) for t in data.get("tasks") or []],
+            tasks=[Task.from_dict(t, strict=strict) for t in data.get("tasks") or []],
             revisions=[Revision(**r) for r in data.get("revisions") or []],
         )
 
@@ -199,10 +201,9 @@ def touches_conflict(a: Task, b: Task) -> bool:
 
     Either is ``exclusive``, or both declare the very same file. Directories
     never conflict: each task commits on its own branch and is rebased onto the
-    checkout when it finishes. A background campaign works on its own branches
-    from the commit it pinned, so an ``exclusive`` task does not wait for it.
+    checkout when it finishes.
     """
-    if (a.exclusive or b.exclusive) and not {a.kind, b.kind} & BACKGROUND_KINDS:
+    if a.exclusive or b.exclusive:
         return True
     return bool(_files(a) & _files(b))
 
@@ -210,34 +211,12 @@ def touches_conflict(a: Task, b: Task) -> bool:
 def own_paths(target_rel: str) -> tuple[str, ...]:
     """The run's own paths: its target's directory, and the one its tests mirror it in.
 
-    Every other path a task may change is shared: code another model runs too.
     None without a target.
     """
     if not target_rel.strip():
         return ()
     target = posixpath.normpath(target_rel)
     return (target, model_ops_tests_dir(target))
-
-
-def shared_touches(task: Task, own: Sequence[str]) -> list[str]:
-    """The paths of ``task``'s ``touches`` outside ``own``, the run's own paths (:func:`own_paths`).
-
-    A directory that holds an own path, such as the target's family, is outside it.
-    """
-    roots = [posixpath.normpath(o) for o in own]
-    return [p for p in task.touches if not any(_within(posixpath.normpath(p), r) for r in roots)]
-
-
-def _ancestors(tasks: Mapping[str, Task], tid: str) -> set[str]:
-    """Every task ``tid`` depends on, directly or through others."""
-    seen: set[str] = set()
-    stack = list(tasks[tid].depends_on)
-    while stack:
-        dep = stack.pop()
-        if dep in tasks and dep not in seen:
-            seen.add(dep)
-            stack.extend(tasks[dep].depends_on)
-    return seen
 
 
 def builds_on(tasks: Mapping[str, Task], tid: str, roots: Iterable[str]) -> bool:
@@ -255,149 +234,6 @@ def builds_on(tasks: Mapping[str, Task], tid: str, roots: Iterable[str]) -> bool
                 seen.add(dep)
                 stack.append(dep)
     return False
-
-
-#: The statuses of a task whose change is on the target, or will be.
-_LIVE = ("pending", "running", "done")
-
-
-def is_regression_check(task: Task) -> bool:
-    """Whether ``task`` is a required regression check that has not failed."""
-    return (
-        task.kind == CHECK_KIND
-        and task.regression
-        and task.priority == "required"
-        and task.status in _LIVE
-    )
-
-
-def changes_shared_code(task: Task, own: Sequence[str]) -> bool:
-    """Whether ``task``'s commits land on the target and its ``touches`` reach outside ``own``."""
-    return task.kind in INTEGRATED_KINDS and bool(shared_touches(task, own))
-
-
-def landing(task: Task) -> str:
-    """How a regression check's batch names ``task``'s latest run: ``<id>@<attempt>``.
-
-    A retry that lands again is a change no earlier check covered.
-    """
-    return f"{task.id}@{task.attempts}"
-
-
-def regression_batch(
-    graph: Graph, own: Sequence[str], landed: Mapping[str, int] | None = None
-) -> list[str]:
-    """The changes to shared code a regression check starting now would cover, as task ids.
-
-    Every task that changes shared code (:func:`changes_shared_code`) and
-    has landed, in graph order, whose landing no regression check that has
-    started and not failed covers, whatever its ``depends_on``. A done task
-    has landed, and so has any other whose ``landed`` attempt (task id to
-    attempt, the orchestrator's record) is its latest.
-    """
-    landed = landed or {}
-    covered: set[str] = set()
-    for review in graph.tasks:
-        if is_regression_check(review) and review.status != "pending":
-            covered |= set(review.covers or ())
-    return [
-        t.id
-        for t in graph.tasks
-        if (t.status == "done" or landed.get(t.id) == t.attempts)
-        and landing(t) not in covered
-        and changes_shared_code(t, own)
-    ]
-
-
-def unreviewed_shared_changes(graph: Graph, own: Sequence[str]) -> dict[str, list[str]]:
-    """Per task that changes shared code with no regression check after it, its shared paths.
-
-    A regression check follows a task:
-
-    - when it has not started and depends on the task, directly or through
-      other tasks;
-    - when the task is done and the check has started and covers its
-      landing (its batch, :attr:`Task.covers`);
-    - when the task is done and the check has not started: whatever its
-      ``depends_on``, its batch takes every change landed before it starts.
-
-    A failed task is not counted: whatever of it landed is in the batch of the
-    next regression check (:func:`regression_batch`).
-    """
-    tasks = graph.by_id()
-    followed: set[str] = set()
-    covered: set[str] = set()
-    waiting = False
-    for review in graph.tasks:
-        if not is_regression_check(review):
-            continue
-        if review.status == "pending":
-            followed |= _ancestors(tasks, review.id)
-            waiting = True
-        else:
-            covered |= set(review.covers or ())
-    unreviewed: dict[str, list[str]] = {}
-    for task in graph.tasks:
-        if task.kind not in INTEGRATED_KINDS or task.status not in _LIVE:
-            continue
-        if task.id in followed:
-            continue
-        if task.status == "done" and (waiting or landing(task) in covered):
-            continue
-        shared = shared_touches(task, own)
-        if shared:
-            unreviewed[task.id] = shared
-    return unreviewed
-
-
-#: The id of the first regression check the orchestrator adds; later ones are numbered.
-REGRESSION_CHECK_ID = "regression"
-
-
-def add_regression_check(graph: Graph, own: Sequence[str]) -> Task | None:
-    """Make every change to shared code followed by a regression check; the task added, or ``None``.
-
-    The orchestrator's, not the planner's: a pending regression check takes,
-    in its ``depends_on``, each task that changes shared code and has not
-    landed yet; with none pending and a change no check follows, one is
-    added. Without ``own`` paths nothing is shared, and nothing is added.
-    After a regression check failed, nothing is added for what already landed:
-    the same tree would fail the same way.
-    """
-    if not own:
-        return None
-    unreviewed = unreviewed_shared_changes(graph, own)
-    if not unreviewed:
-        return None
-    tasks = graph.by_id()
-    later = [tid for tid in unreviewed if tasks[tid].status != "done"]
-    for check in graph.tasks:
-        if is_regression_check(check) and check.status == "pending":
-            check.depends_on += [tid for tid in later if tid not in check.depends_on]
-            return None
-    failed = any(
-        t.kind == CHECK_KIND and t.regression and t.status == "failed" for t in graph.tasks
-    )
-    if failed and not later:
-        return None
-    number = 1 + sum(1 for t in graph.tasks if t.regression)
-    tid = REGRESSION_CHECK_ID if number == 1 else f"{REGRESSION_CHECK_ID}-{number}"
-    while tid in tasks:
-        number += 1
-        tid = f"{REGRESSION_CHECK_ID}-{number}"
-    task = Task(
-        id=tid,
-        kind=CHECK_KIND,
-        goal=(
-            "run every modeling_v2 package test on the landed changes to shared code "
-            "(source-level gates, the catalog's and the other targets' GPU tests), against the "
-            "results at the base"
-        ),
-        depends_on=later,
-        regression=True,
-    )
-    graph.tasks.append(task)
-    return task
 
 
 def _cycle(tasks: Mapping[str, Task]) -> list[str]:
@@ -432,28 +268,35 @@ def _cycle(tasks: Mapping[str, Task]) -> list[str]:
 def validate(
     graph: Graph,
     *,
-    required_checks: Iterable[str] = (),
     allowed_paths: Sequence[str] = (),
     max_gpus: int | None = None,
-    required_kinds: Iterable[str] = (),
     known_checks: Iterable[str] | None = None,
 ) -> list[str]:
     """Every reason ``graph`` is not admissible, batched.
 
-    ``required_kinds`` are kinds the run's goals need a task of, such as
-    ``tune`` when the task asks for performance work. ``known_checks`` are the
-    contract's checks: a ``check`` task names only those, as it has nothing
-    else to run, unless it is a regression check.
+    ``known_checks`` are the contract's checks: a ``check`` task names only those, as it has nothing
+    else to run.
     """
     errors: list[str] = []
     ids = [t.id for t in graph.tasks]
     for tid in sorted({i for i in ids if ids.count(i) > 1}):
         errors.append(f"task id {tid!r} is used more than once")
+    active_surveys = [
+        t.id for t in graph.tasks if t.kind == "survey" and t.status in ("pending", "running")
+    ]
+    if len(active_surveys) > 1:
+        errors.append(
+            f"at most one active `survey` task may run or wait at a time (got {active_surveys}): "
+            "surveys share `plan.md` and `vocabulary.yaml`"
+        )
     tasks = graph.by_id()
+    keys = set(known_checks) if known_checks is not None else None
     for t in graph.tasks:
         where = f"task {t.id!r}"
         if not t.id:
             errors.append("a task has no id")
+        elif "/" in t.id or t.id in (".", ".."):
+            errors.append(f"{where}: use a single file name as the task id")
         if t.kind not in KINDS:
             errors.append(f"{where}: kind {t.kind!r} is not one of {list(KINDS)}")
         if t.priority not in PRIORITIES:
@@ -462,43 +305,46 @@ def validate(
             errors.append(f"{where}: status {t.status!r} is not one of {list(STATUSES)}")
         if not t.goal.strip():
             errors.append(f"{where}: no goal")
+        if (
+            t.kind == "kernel"
+            and t.status == "pending"
+            and not t.ref.isdecimal()
+            and queue_item_from_ref(t.ref, t.id) is None
+        ):
+            errors.append(
+                f"{where}: kernel ref {t.ref!r} must be a survey queue row integer or "
+                "`onboard:` or `verify:` followed by `category/name` or `ops/category/name`. "
+                "Use `feature` for a whole feature, not `kernel`."
+            )
         for dep in t.depends_on:
             if dep not in tasks:
                 errors.append(f"{where}: depends on unknown task {dep!r}")
-        for dep in [*t.depends_on, *t.depends_on_soft]:
-            if dep in tasks and tasks[dep].kind in BACKGROUND_KINDS:
-                errors.append(
-                    f"{where}: depends on {dep!r}, a `{tasks[dep].kind}` task; its result is "
-                    "an artifact of the run that no task builds on or integrates"
-                )
         errors += [f"{where}: {e}" for e in _soft_errors(t, tasks)]
         errors += [f"{where}: {e}" for e in _gating_errors(t, tasks)]
         if t.kind == CHECK_KIND:
-            errors += [f"{where}: {e}" for e in _check_task_errors(t, known_checks)]
+            errors += [f"{where}: {e}" for e in _check_task_errors(t)]
+        if keys is not None and (t.kind == CHECK_KIND or t.status == "pending"):
+            unknown_keys = set(t.satisfies) - keys
+            if unknown_keys:
+                errors.append(
+                    f"{where}: unknown contract keys {sorted(unknown_keys)}; use contract.yaml"
+                )
         unknown = [tag for tag in t.tags if tag not in WORKER_TAGS]
         if unknown:
             errors.append(f"{where}: tags {unknown} are not among {list(WORKER_TAGS)}")
         for path in t.touches:
-            if not inside(path, allowed_paths):
+            rel = PurePosixPath(path)
+            if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+                errors.append(f"{where}: touches {path!r} must name a repository path")
+            elif not inside(path, allowed_paths):
                 errors.append(f"{where}: touches {path!r}, outside {list(allowed_paths)}")
+        if t.gpus < 0:
+            errors.append(f"{where}: resources.gpus cannot be negative")
         if max_gpus is not None and t.gpus > max_gpus:
             errors.append(f"{where}: asks for {t.gpus} GPUs; the site has {max_gpus}")
-        if t.regression and t.kind != CHECK_KIND:
-            errors.append(
-                f"{where}: `regression: true` marks a regression check, and a {t.kind!r} task "
-                "is not a `check`"
-            )
     cycle = _cycle(tasks)
     if cycle:
         errors.append("dependency cycle: " + " -> ".join(cycle))
-    claimed = {c for t in graph.tasks if t.status != "abandoned" for c in t.satisfies}
-    for check in required_checks:
-        if check not in claimed:
-            errors.append(f"required check {check!r} is in no task's `satisfies`")
-    kinds = {t.kind for t in graph.tasks if t.status != "abandoned"}
-    for kind in required_kinds:
-        if kind not in kinds:
-            errors.append(f"the task asks for `{kind}` work and the graph has no `{kind}` task")
     return errors
 
 
@@ -509,16 +355,15 @@ def _gating_errors(task: Task, tasks: Mapping[str, Task]) -> list[str]:
     never waits for an ``investigate`` task or a ``nice_to_have`` one: an
     investigation informs the checks, it does not gate them, and a strict
     diagnosis held as a precondition kept every benchmark of a run from running.
-    A regression check owes none: it waits for the shared code it reviews, a
-    ``nice_to_have`` task's included. A ``kernel`` task never waits for a
+    A ``kernel`` task never waits for a
     ``check``: kernel certification runs on its own, whatever an integration
     check is doing.
     """
     errors = []
-    owes = (task.kind == CHECK_KIND and not task.regression) or bool(task.satisfies)
+    owes = task.kind == CHECK_KIND or bool(task.satisfies)
     for dep in task.depends_on:
         other = tasks.get(dep)
-        if other is None or other.regression:
+        if other is None:
             continue
         if owes and (other.kind == "investigate" or other.priority == "nice_to_have"):
             what = "an `investigate`" if other.kind == "investigate" else "a nice_to_have"
@@ -564,24 +409,11 @@ def _soft_errors(task: Task, tasks: Mapping[str, Task]) -> list[str]:
     return errors
 
 
-def _check_task_errors(task: Task, known_checks: Iterable[str] | None) -> list[str]:
+def _check_task_errors(task: Task) -> list[str]:
     """Why a ``check`` task is not admissible: it runs contract checks and nothing else."""
     errors = []
-    if task.regression and task.satisfies:
-        errors.append(
-            "a regression check runs the package tests on its batch, not contract "
-            "checks: its `satisfies` stays empty"
-        )
-    if not task.satisfies and not task.regression:
+    if not task.satisfies:
         errors.append("a `check` task runs the contract checks in its `satisfies`, and names none")
-    if known_checks is not None:
-        known = set(known_checks)
-        unknown = [key for key in task.satisfies if key not in known]
-        if unknown:
-            errors.append(
-                f"a `check` task runs contract checks, and {', '.join(unknown)} "
-                "is no check of the contract"
-            )
     if task.touches:
         errors.append("a `check` task changes nothing: its `touches` stay empty")
     if task.tags:
@@ -622,9 +454,7 @@ def ready(graph: Graph, receipts_landed: Mapping[str, int] | None = None) -> lis
 
     A dependency is met once it is done, or once it failed with a receipt
     whose commits landed on the target: ``receipts_landed`` maps such a task
-    to the attempt that landed them, and only its latest attempt counts. A
-    regression check's dependency is met once it failed at all: what it
-    landed is there to review, and a task that landed nothing left nothing.
+    to the attempt that landed them, and only its latest attempt counts.
 
     A soft dependency that is running, has landed or has ended without
     landing lets its dependent start; one still pending, or no longer in
@@ -633,18 +463,17 @@ def ready(graph: Graph, receipts_landed: Mapping[str, int] | None = None) -> lis
     tasks = graph.by_id()
     landed = receipts_landed or {}
 
-    def met(dep: str, reviews: bool) -> bool:
+    def met(dep: str) -> bool:
         task = tasks.get(dep)
         return task is not None and (
-            task.status == "done"
-            or (task.status == "failed" and (reviews or landed.get(dep) == task.attempts))
+            task.status == "done" or (task.status == "failed" and landed.get(dep) == task.attempts)
         )
 
     return [
         t
         for t in graph.tasks
         if t.status == "pending"
-        and all(met(d, t.regression) for d in t.depends_on)
+        and all(met(d) for d in t.depends_on)
         and all(d not in tasks or tasks[d].status != "pending" for d in t.depends_on_soft)
     ]
 
@@ -657,7 +486,6 @@ def _id_order(tid: str) -> tuple[str | int, ...]:
 def next_to_start(
     graph: Graph,
     free_gpus: int,
-    gated_kinds: Iterable[str] = (),
     resumed: Iterable[str] = (),
     held: Callable[[Task], int] | None = None,
     held_back: Iterable[str] = (),
@@ -670,25 +498,21 @@ def next_to_start(
     (:func:`ready`).
 
     ``held(task)`` is what a task takes of them while it runs (its ``gpus`` without it).
-    ``held_back`` are ready tasks the caller keeps waiting, such as a regression
-    check whose batch is still open; they claim nothing.
+    ``held_back`` are ready tasks the caller keeps waiting; they claim nothing.
 
     Tasks in ``resumed``, those running when the last process stopped, go
     first; one that cannot start yet keeps its claim: nothing that conflicts
     with it starts before it does.
 
-    Then required tasks, a background campaign after the rest, longest
-    critical path first, a task's minutes waiting ready (``waited``) counting
+    Then required tasks, longest critical path first, a task's minutes waiting ready (``waited``) counting
     as path so a short one is not passed over for ever; on equal paths, in
     the order the ids number them (:func:`_id_order`). The caller starts only
     as many as it has slots, so this order decides which run. A
     ``nice_to_have`` task starts only while no ready required task is waiting
     for devices. No two running or starting tasks may conflict
-    (:func:`touches_conflict`), and no task of a kind in ``gated_kinds``
-    starts. An ``exclusive`` task that must wait for others to finish holds
+    (:func:`touches_conflict`). An ``exclusive`` task that must wait for others to finish holds
     back every task ranked after it, or the run would never empty for it.
     """
-    gated = set(gated_kinds)
     first = set(resumed)
     waiting = set(held_back)
     if _cycle(graph.by_id()):
@@ -701,7 +525,6 @@ def next_to_start(
         key=lambda t: (
             t.id not in first,
             t.priority != "required",
-            t.kind in BACKGROUND_KINDS,
             -(path.get(t.id, 0) + aged.get(t.id, 0.0)),
             _id_order(t.id),
         ),
@@ -711,7 +534,7 @@ def next_to_start(
     claimed: list[Task] = []
     waiting_required = False
     for task in candidates:
-        if task.kind in gated or task.id in waiting:
+        if task.id in waiting:
             continue
         if task.priority != "required" and waiting_required:
             continue
@@ -737,10 +560,6 @@ def next_to_start(
 ORCHESTRATOR_STATUSES = frozenset({"running", "done", "failed", "split"})
 #: How many worker runs one task id gets: the first, and each retry the planner asks for.
 MAX_ATTEMPTS = 3
-#: The longest goal a planner should write or rewrite: what to do and how it is
-#: judged. Evidence, logs and the operator's messages stay in files the goal cites.
-#: A longer one is adopted, and the planner is told (:func:`long_goals`).
-MAX_GOAL_CHARS = 2000
 
 
 def apply_revision(
@@ -756,9 +575,7 @@ def apply_revision(
 
     Statuses the orchestrator owns are carried over: a task that is running,
     done or failed stays so whatever the planner wrote, and a running task the
-    proposal drops is kept, and so is a started regression check's batch
-    (:attr:`Task.covers`); a pending regression check the proposal leaves out
-    is kept too. A planner that writes one of those three statuses for any
+    proposal drops is kept. A planner that writes one of those three statuses for any
     other task gets ``pending``, as a task marked running that no worker runs
     never finishes.
 
@@ -767,7 +584,8 @@ def apply_revision(
     orchestrator's count. A task whose ``max_attempts``-th worker run
     failed is not retried, and the revision is refused; an attempt in
     ``not_started_attempts`` (its worktree could not be prepared, so no worker
-    ran) keeps its number but is not counted. Returns the adopted graph
+    ran, or the run's environment ended it) keeps its number but is not
+    counted. Returns the adopted graph
     (``current`` on refusal) and the reasons for refusal.
     """
     if not reason.strip():
@@ -778,6 +596,11 @@ def apply_revision(
     refused: list[str] = []
     for task in proposed.tasks:
         before = known.get(task.id)
+        if before is not None and before.status == "running":
+            # The worker holds this object and updates its checks when it lands. Its
+            # file and device reservations cannot change under a running turn.
+            merged.append(before)
+            continue
         task.attempts = before.attempts if before is not None else 1
         if before is not None and before.status == "failed" and task.status == "pending":
             unstarted = set((not_started_attempts or {}).get(task.id, ()))
@@ -792,40 +615,15 @@ def apply_revision(
             task.status = owned[task.id].status
         elif task.status in ORCHESTRATOR_STATUSES:
             task.status = "pending"
-        # What a regression check covered is recorded as it starts; a retry records anew.
-        task.covers = before.covers if before is not None and task.status != "pending" else None
         merged.append(task)
     kept = {t.id for t in merged}
     merged += [t for tid, t in owned.items() if t.status == "running" and tid not in kept]
-    merged += [
-        copy.deepcopy(t)
-        for t in current.tasks
-        if is_regression_check(t) and t.status == "pending" and t.id not in kept
-    ]
-    ids = {t.id for t in merged}
-    for task in merged:
-        if is_regression_check(task):
-            task.depends_on = [d for d in task.depends_on if d in ids]
     candidate = Graph(
         tasks=merged,
         revisions=[*current.revisions, Revision(len(current.revisions) + 1, reason.strip())],
     )
     errors = refused + validate(candidate, **validation)
     return (current, errors) if errors else (candidate, [])
-
-
-def long_goals(current: Graph, proposed: Graph) -> list[str]:
-    """The goals ``proposed`` writes or changes past :data:`MAX_GOAL_CHARS`, one note each."""
-    known = current.by_id()
-    return [
-        f"task {task.id!r}: its goal is {len(task.goal)} characters, over {MAX_GOAL_CHARS}; "
-        "it was adopted, but every worker turn of the task carries it: keep a goal to what to "
-        "do and how it is judged, and cite evidence, logs and operator messages by the path of "
-        "the file that holds them"
-        for task in proposed.tasks
-        if len(task.goal) > MAX_GOAL_CHARS
-        and (task.id not in known or known[task.id].goal != task.goal)
-    ]
 
 
 def stalled(revisions_since_progress: int, cap: int) -> bool:
@@ -838,32 +636,21 @@ def stalled(revisions_since_progress: int, cap: int) -> bool:
 
 
 __all__ = [
-    "BACKGROUND_KINDS",
     "CHECK_KIND",
     "GRAPH_FILENAME",
     "Graph",
     "KINDS",
-    "MAX_GOAL_CHARS",
-    "REGRESSION_CHECK_ID",
     "Revision",
     "Task",
     "WORKER_TAGS",
-    "add_regression_check",
     "apply_revision",
     "builds_on",
-    "changes_shared_code",
     "critical_path_minutes",
     "inside",
-    "is_regression_check",
-    "landing",
-    "long_goals",
     "next_to_start",
     "own_paths",
     "ready",
-    "regression_batch",
-    "shared_touches",
     "stalled",
     "touches_conflict",
-    "unreviewed_shared_changes",
     "validate",
 ]

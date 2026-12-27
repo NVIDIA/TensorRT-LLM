@@ -181,13 +181,21 @@ def test_fifo_v2_receives_bit_exact_entries(zero_kv_rows: bool) -> None:
     torch.manual_seed(0)
     cp, tokens = CP_SIZE, NUM_TOKENS
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    # computeHelixMaxChannelCount; the kernel runs this many channels when shared memory allows
-    # min(cp, 8) groups per CTA, which K3 entries do.
-    channels = max(sm_count // (2 * -(-cp // 8)), 1)
+
+    def max_channels(cp_size: int) -> int:
+        # computeHelixMaxChannelCount; the kernel runs this many channels when shared memory allows
+        # min(cp, 8) groups per CTA, which K3 entries do.
+        return max(sm_count // (2 * -(-cp_size // 8)), 1)
+
+    def expected_per_rank_bytes(cp_size: int) -> int:
+        # Per (peer, channel): one 512 KiB FIFO plus sender and receiver HelixFifoInfo (256 B each).
+        return cp_size * max_channels(cp_size) * (512 * 1024 + 2 * 256)
+
+    channels = max_channels(cp)
+    # Query a larger cp_size (> 8) before CP_SIZE to verify channel counts are not cached statically.
+    assert _tllm_internal.thop.get_helix_workspace_size_per_rank(16) == expected_per_rank_bytes(16)
     per_rank_bytes = _tllm_internal.thop.get_helix_workspace_size_per_rank(cp)
-    # The FIFO alone is 512 KiB per (peer, channel). A smaller size means the cached channel count of
-    # another cp_size leaked into this one.
-    assert per_rank_bytes >= 512 * 1024 * cp * channels
+    assert per_rank_bytes == expected_per_rank_bytes(cp)
     workspace = torch.empty((cp, per_rank_bytes // 8), dtype=torch.uint64, device=device)
     for rank in range(cp):
         torch.ops.trtllm.initialize_helix_workspace(workspace, rank, cp)

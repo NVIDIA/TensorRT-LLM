@@ -1,3 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from typing import Optional, Tuple
 
 import torch
@@ -47,6 +61,8 @@ class Exaone4Attention(QKNormRoPEAttention):
                  layer_idx: Optional[int] = None,
                  fuse_qk_norm_rope: bool = False,
                  disable_deep_gemm: bool = False):
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LoRA is not supported for Exaone4Attention.")
         config = model_config.pretrained_config
 
         self.attention_window_size = None
@@ -243,6 +259,8 @@ class Exaone4Model(DecoderModel):
 
 @register_auto_model("Exaone4ForCausalLM")
 class Exaone4ForCausalLM(DecoderModelForCausalLM[Exaone4Model, Exaone4Config]):
+
+    supports_prompt_embeds = True
 
     def __init__(
         self,

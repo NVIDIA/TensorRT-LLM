@@ -46,6 +46,7 @@ def _make_helix_mapping(tp_size=4, cp_size=2, rank=0, enable_attention_dp=False)
         rank=rank,
         tp_size=tp_size,
         cp_size=cp_size,
+        cp_config={"cp_type": CpType.HELIX},
         enable_attention_dp=enable_attention_dp,
     )
     return mapping
@@ -80,9 +81,8 @@ def test_setup_helix_mappings_precondition_validation():
     model_config = _make_model_config(mapping)
     cfg = _make_cfg(num_attention_heads=96, kda_num_heads=96)
     obj = _FakeSelf()
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(NotImplementedError, match="requires tp_size=1"):
-            setup(obj, model_config, cfg, None)
+    with pytest.raises(NotImplementedError, match="requires tp_size=1"):
+        setup(obj, model_config, cfg, None)
 
     # a non-DSpark spec_config raises: helix now supports DSpark, so the
     # rejection is mode-specific rather than "any spec_config".
@@ -94,27 +94,24 @@ def test_setup_helix_mappings_precondition_validation():
         spec_dec_mode=SimpleNamespace(is_dspark=lambda: False),
         decoding_type="MTP",
     )
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(ValueError, match="speculative"):
-            setup(obj, model_config, cfg, spec_config)
+    with pytest.raises(ValueError, match="speculative"):
+        setup(obj, model_config, cfg, spec_config)
 
     # num_attention_heads not divisible by tp*cp raises
     mapping = _make_helix_mapping(tp_size=4, cp_size=2)
     model_config = _make_model_config(mapping)
     cfg = _make_cfg(num_attention_heads=7, kda_num_heads=96)
     obj = _FakeSelf()
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(ValueError, match="MLA head count"):
-            setup(obj, model_config, cfg, None)
+    with pytest.raises(ValueError, match="MLA head count"):
+        setup(obj, model_config, cfg, None)
 
     # KDA num_heads not divisible by tp*cp raises
     mapping = _make_helix_mapping(tp_size=4, cp_size=2)
     model_config = _make_model_config(mapping)
     cfg = _make_cfg(num_attention_heads=96, kda_num_heads=7)
     obj = _FakeSelf()
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(ValueError, match="KDA head count"):
-            setup(obj, model_config, cfg, None)
+    with pytest.raises(ValueError, match="KDA head count"):
+        setup(obj, model_config, cfg, None)
 
     # moe_tp*moe_ep != tp*cp raises
     mapping = _make_helix_mapping(tp_size=4, cp_size=2)
@@ -122,18 +119,16 @@ def test_setup_helix_mappings_precondition_validation():
     model_config = _make_model_config(mapping)
     cfg = _make_cfg(num_attention_heads=96, kda_num_heads=96, num_experts=896)
     obj = _FakeSelf()
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(ValueError, match="moe_tensor_parallel_size"):
-            setup(obj, model_config, cfg, None)
+    with pytest.raises(ValueError, match="moe_tensor_parallel_size"):
+        setup(obj, model_config, cfg, None)
 
     # num_experts not divisible by moe_ep raises (default EP = tp*cp = 8)
     mapping = _make_helix_mapping(tp_size=4, cp_size=2)
     model_config = _make_model_config(mapping)
     cfg = _make_cfg(num_attention_heads=96, kda_num_heads=96, num_experts=7)
     obj = _FakeSelf()
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with pytest.raises(ValueError, match="MoE EP size"):
-            setup(obj, model_config, cfg, None)
+    with pytest.raises(ValueError, match="MoE EP size"):
+        setup(obj, model_config, cfg, None)
 
     # non-helix returns without raising, leaves None
     mapping = _make_non_helix_mapping()
@@ -216,9 +211,8 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
         repurposed.moe_tp_ep_user_specified = True
         return repurposed
 
-    with patch.object(type(mapping), "has_cp_helix", return_value=True):
-        with patch.object(type(mapping), "repurpose_helix_cp_to_tp", fake_repurpose):
-            setup(obj, model_config, cfg, None)
+    with patch.object(type(mapping), "repurpose_helix_cp_to_tp", fake_repurpose):
+        setup(obj, model_config, cfg, None)
 
     # After _setup_helix_mappings, model_config.mapping is the repurposed mapping
     assert model_config.mapping.tp_size == repurposed_tp
@@ -246,7 +240,7 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
     assert obj._repurposed_tp_mapping.moe_tp_ep_user_specified == original_moe_tp_ep_user_specified
 
     # --- _load_trunk_params tp_rank selection via production code ---
-    import tensorrt_llm._torch.models.modeling_kimi_linear as prod_mod
+    import tensorrt_llm._torch.models.modeling_kimi_k3_loader as loader_mod
 
     def _capture_run_concurrently(fn, jobs, *args, **kwargs):
         for job in jobs:
@@ -273,8 +267,8 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
 
     instance_helix = _MinimalInstanceHelix()
 
-    with patch.object(prod_mod, "run_concurrently", _capture_run_concurrently):
-        prod_mod.KimiLinearForCausalLM._load_trunk_params(
+    with patch.object(loader_mod, "run_concurrently", _capture_run_concurrently):
+        loader_mod.KimiK3WeightLoaderMixin._load_trunk_params(
             instance_helix,
             fake_weights,
             {sharded_name: sharded_param_helix},
@@ -299,8 +293,8 @@ def test_setup_helix_mappings_dual_mapping_swap_restore():
 
     instance_no_helix = _MinimalInstanceNoHelix()
 
-    with patch.object(prod_mod, "run_concurrently", _capture_run_concurrently):
-        prod_mod.KimiLinearForCausalLM._load_trunk_params(
+    with patch.object(loader_mod, "run_concurrently", _capture_run_concurrently):
+        loader_mod.KimiK3WeightLoaderMixin._load_trunk_params(
             instance_no_helix,
             fake_weights,
             {sharded_name: sharded_param_no_helix},

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+import json
 import os
 import pickle
 import sys
@@ -19,6 +20,7 @@ import torch
 from mpi4py import MPI
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead as read_ahead
 from tensorrt_llm._torch.models.checkpoints.hf import weight_loader as weight_loader_module
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
@@ -32,6 +34,10 @@ MPI.pickle.__init__(
     cloudpickle.loads,
     pickle.HIGHEST_PROTOCOL,
 )
+
+
+# The real function, which `_isolated_loader_environment` replaces in every test.
+_EFFECTIVE_AVAILABLE_HOST_MEMORY = read_ahead.effective_available_host_memory
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +55,11 @@ def _write_checkpoint(tmp_path: Path) -> tuple[Path, dict[str, torch.Tensor]]:
     expected = {
         "model.embed_tokens.weight": torch.arange(24, dtype=torch.float32).reshape(6, 4),
         "model.norm.weight": torch.linspace(0.0, 1.0, 4),
+        "model.layers.0.weight": torch.linspace(0.0, 1.0, 6, dtype=torch.bfloat16),
+        "model.layers.0.packed": torch.arange(3, dtype=torch.uint8),
+        "model.layers.0.scale": torch.tensor(7, dtype=torch.int64),
+        "model.layers.0.block_scale": torch.ones(4, dtype=torch.float8_e8m0fnu),
+        "model.layers.0.empty": torch.empty(0, 4),
     }
     save_file(expected, str(checkpoint_dir / "model.safetensors"))
     return checkpoint_dir, expected
@@ -148,7 +159,7 @@ def test_extent_plan_is_complete_disjoint_and_fair(tmp_path, monkeypatch):
     monkeypatch.setattr(read_ahead, "_CHUNK_SIZE", 4)
     monkeypatch.setattr(read_ahead, "_WORKERS_PER_LOAD_GROUP", 3)
     monkeypatch.setattr(read_ahead, "_WORKERS_PER_RANK", 2)
-    files = [(str(tmp_path / "a"), 10), (str(tmp_path / "b"), 7)]
+    files = [(str(tmp_path / "a"), 0, 10), (str(tmp_path / "b"), 0, 7)]
     plans = [read_ahead.build_local_plan(files, rank, 4) for rank in range(4)]
 
     expected = {
@@ -195,15 +206,223 @@ def test_extent_plan_is_complete_disjoint_and_fair(tmp_path, monkeypatch):
     ],
 )
 def test_cgroup_admission_honors_high_ancestors_and_namespaces(monkeypatch, cgroup, expected):
+    _fake_files(monkeypatch, cgroup)
+    assert read_ahead.cgroup_available_host_memory() == expected
+
+
+def _fake_files(monkeypatch, files):
+    """Serve `files` through `Path`: a file's text, or an exception that reading it raises.
+
+    A key ending in `/` holds an exception that listing that directory raises.
+    """
+
     def read_text(path, *args, **kwargs):
         del args, kwargs
         try:
-            return cgroup[str(path)]
+            content = files[str(path)]
         except KeyError as error:
             raise FileNotFoundError(path) from error
+        if isinstance(content, BaseException):
+            raise content
+        return content
+
+    def iterdir(path):
+        prefix = f"{path}/"
+        if isinstance(files.get(prefix), BaseException):
+            raise files[prefix]
+        names = {name[len(prefix) :].split("/", 1)[0] for name in files if name.startswith(prefix)}
+        if not names:
+            raise FileNotFoundError(path)
+        return iter(sorted(path / name for name in names))
 
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+
+
+@pytest.mark.parametrize(
+    ("cgroup", "expected"),
+    [
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/worker/memory.current": "500\n",
+                "/sys/fs/cgroup/jobs/worker/memory.max": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.stat": (
+                    "anon 100\nactive_file 150\ninactive_file 200\nshmem 50\n"
+                ),
+                "/sys/fs/cgroup/jobs/memory.current": "800\n",
+                "/sys/fs/cgroup/jobs/memory.max": "900\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 300\ninactive_file 100\n",
+            },
+            500,
+            id="v2-leaf-and-ancestor",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "5:memory:/host/path\n",
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes": "300\n",
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes": "750\n",
+                "/sys/fs/cgroup/memory/memory.stat": (
+                    "active_file 5\ninactive_file 5\ntotal_active_file 40\ntotal_inactive_file 60\n"
+                ),
+            },
+            550,
+            id="v1-hierarchical-totals",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "5:memory:/host/path\n",
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes": "300\n",
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes": "750\n",
+                "/sys/fs/cgroup/memory/memory.stat": "active_file 20\ninactive_file 30\n",
+            },
+            500,
+            id="v1-without-totals",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/worker/memory.current": "500\n",
+                "/sys/fs/cgroup/jobs/worker/memory.max": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.stat": "active_file x\ninactive_file 100\n",
+            },
+            600,
+            id="malformed-entry-ignored",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/worker/memory.current": "500\n",
+                "/sys/fs/cgroup/jobs/worker/memory.max": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.stat": "active_file 400\ninactive_file 400\n",
+            },
+            1000,
+            id="usage-never-below-zero",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                # Under the limit of `jobs`, the process's own cgroup protects all 200 of its page
+                # cache, and the sibling protects 600 of its 800.
+                "/sys/fs/cgroup/jobs/worker/memory.min": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.current": "300\n",
+                "/sys/fs/cgroup/jobs/worker/memory.stat": "active_file 200\n",
+                "/sys/fs/cgroup/jobs/memory.current": "1100\n",
+                "/sys/fs/cgroup/jobs/memory.max": "1280\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 700\ninactive_file 300\n",
+                "/sys/fs/cgroup/jobs/sibling/memory.min": "600\n",
+                "/sys/fs/cgroup/jobs/sibling/memory.stat": "active_file 800\n",
+            },
+            380,
+            id="v2-protected-child-cache-not-credited",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                # Reclaim for the cgroup's own limit ignores the cgroup's own protection.
+                "/sys/fs/cgroup/jobs/worker/memory.min": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.current": "500\n",
+                "/sys/fs/cgroup/jobs/worker/memory.max": "1000\n",
+                "/sys/fs/cgroup/jobs/worker/memory.stat": "active_file 150\ninactive_file 200\n",
+            },
+            850,
+            id="v2-own-limit-ignores-own-protection",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/memory.current": "1500\n",
+                "/sys/fs/cgroup/jobs/memory.max": "1600\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 900\ninactive_file 300\n",
+                "/sys/fs/cgroup/jobs/a/memory.low": "max\n",
+                "/sys/fs/cgroup/jobs/a/memory.stat": "active_file 500\ninactive_file 100\n",
+                "/sys/fs/cgroup/jobs/b/memory.min": "100\n",
+                "/sys/fs/cgroup/jobs/b/memory.low": "50\n",
+                "/sys/fs/cgroup/jobs/b/memory.stat": "inactive_file 300\n",
+                "/sys/fs/cgroup/jobs/c/memory.stat": "inactive_file 300\n",
+            },
+            600,
+            id="v2-protection-up-to-min-low-or-max",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/memory.current": "1100\n",
+                "/sys/fs/cgroup/jobs/memory.max": "1280\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 700\ninactive_file 300\n",
+                # Without the sibling's protection, none of the page cache counts.
+                "/sys/fs/cgroup/jobs/sibling/memory.min": PermissionError("memory.min"),
+                "/sys/fs/cgroup/jobs/sibling/memory.stat": "active_file 800\n",
+            },
+            180,
+            id="v2-unreadable-protection-gives-no-credit",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                "/sys/fs/cgroup/jobs/memory.current": "1100\n",
+                "/sys/fs/cgroup/jobs/memory.max": "1280\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 700\ninactive_file 300\n",
+                "/sys/fs/cgroup/jobs/sibling/memory.min": "600\n",
+                "/sys/fs/cgroup/jobs/sibling/memory.stat": PermissionError("memory.stat"),
+            },
+            180,
+            id="v2-unreadable-protected-cache-gives-no-credit",
+        ),
+        pytest.param(
+            {
+                "/proc/self/cgroup": "0::/jobs/worker\n",
+                # The children's protection is unknown when they cannot be listed.
+                "/sys/fs/cgroup/jobs/": PermissionError("jobs"),
+                "/sys/fs/cgroup/jobs/memory.current": "1100\n",
+                "/sys/fs/cgroup/jobs/memory.max": "1280\n",
+                "/sys/fs/cgroup/jobs/memory.stat": "active_file 700\ninactive_file 300\n",
+            },
+            180,
+            id="v2-unlistable-children-give-no-credit",
+        ),
+    ],
+)
+def test_cgroup_admission_counts_reclaimable_file_cache(monkeypatch, cgroup, expected):
+    _fake_files(monkeypatch, cgroup)
     assert read_ahead.cgroup_available_host_memory() == expected
+
+
+def test_kv_cache_host_tier_counts_reclaimable_file_cache(monkeypatch):
+    # KV cache manager V2 sizes its automatic pinned host tier with the same accounting, so the
+    # job's cached checkpoints count as available under its cgroup limit there too.
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+    monkeypatch.setattr(
+        read_ahead, "effective_available_host_memory", _EFFECTIVE_AVAILABLE_HOST_MEMORY
+    )
+    gib = 1 << 30
+    monkeypatch.setattr(
+        read_ahead.psutil, "virtual_memory", lambda: SimpleNamespace(available=4096 * gib)
+    )
+    monkeypatch.setattr(
+        kv_cache_manager_v2,
+        "Distributed",
+        SimpleNamespace(get=lambda mapping: SimpleNamespace(local_world_size=4)),
+    )
+    _fake_files(
+        monkeypatch,
+        {
+            "/proc/self/cgroup": "0::/job\n",
+            "/sys/fs/cgroup/job/memory.current": f"{900 * gib}\n",
+            "/sys/fs/cgroup/job/memory.max": f"{1000 * gib}\n",
+            "/sys/fs/cgroup/job/memory.stat": (
+                f"active_file {500 * gib}\ninactive_file {300 * gib}\n"
+            ),
+        },
+    )
+
+    limits = kv_cache_manager_v2.get_host_memory_limits(Mapping())
+
+    # 800 of the 900 GiB charged to the job are page cache, so 900 GiB of its 1000 GiB limit
+    # remain available, not 100 GiB.
+    assert limits.mem_available == 900 * gib
+    assert limits.local_ranks == 4
 
 
 def test_mapping_mismatch_coordinates_fallback_before_reader_setup(monkeypatch):
@@ -238,6 +457,9 @@ def test_mapping_mismatch_coordinates_fallback_before_reader_setup(monkeypatch):
     assert status.selected == "native"
     assert status.effective == "native"
     assert "mapping.world_size" in status.fallback_reason
+    # The fallback load is preparation; without read-ahead there is nothing to finish.
+    assert status.preparation_seconds > 0
+    assert status.finalization_seconds == 0.0
     reader_start.assert_not_called()
     warning.assert_called_once()
 
@@ -369,6 +591,9 @@ def test_ineligible_request_uses_exact_native_fallback(
     assert not status.activated
     assert status.effective == "native"
     assert status.fallback_reason
+    # The fallback load is preparation; without read-ahead there is nothing to finish.
+    assert status.preparation_seconds > 0
+    assert status.finalization_seconds == 0.0
     reader_start.assert_not_called()
     if requested_policy == "rank_striped_read_ahead":
         warning.assert_called_once()
@@ -450,7 +675,11 @@ def test_session_overlaps_materialization_and_cancels_tail(tmp_path, monkeypatch
         assert "model.norm.weight" in weights
 
     assert stopped.is_set()
-    assert loader.last_checkpoint_io_status.effective == "rank_striped_read_ahead"
+    status = loader.last_checkpoint_io_status
+    assert status.effective == "rank_striped_read_ahead"
+    # Preparation started the readers; finalization waited for them to stop.
+    assert status.preparation_seconds > 0
+    assert status.finalization_seconds > 0
 
 
 def test_node_major_page_faults_reads_vmstat(monkeypatch):
@@ -904,7 +1133,7 @@ def test_mapping_and_materialization_failures_never_retry(tmp_path, monkeypatch)
     native_load = mock.Mock(side_effect=AssertionError("must not reload"))
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
     monkeypatch.setattr(
-        loader, "_load_weights_in_parallel", mock.Mock(side_effect=RuntimeError("mapping failed"))
+        loader, "_map_safetensors_files", mock.Mock(side_effect=RuntimeError("mapping failed"))
     )
 
     with pytest.raises(RuntimeError, match="mapping failed"):
@@ -926,6 +1155,8 @@ def test_mapping_and_materialization_failures_never_retry(tmp_path, monkeypatch)
     assert status.fallback_reason == (
         "model materialization failed: RuntimeError: materialization failed"
     )
+    # Finishing read-ahead is timed even when the with-block fails.
+    assert status.finalization_seconds > 0
     assert "model materialization failed" in error_log.call_args.args[0]
     assert "cleanup failure" not in error_log.call_args.args[0]
 
@@ -952,6 +1183,31 @@ def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
         assert torch.equal(native[name], expected_tensor)
         assert torch.equal(striped[name], expected_tensor)
 
+    # The lazy loader's pread slices (whole, rows, a column shard); only partial row reads drop pages.
+    advised = []
+    monkeypatch.setattr(
+        os, "posix_fadvise", lambda fd, offset, length, advice: advised.append(length)
+    )
+    lazy = native_loader._load_lazy_safetensors(str(checkpoint_dir))
+    for name, tensor in expected.items():
+        rows = slice(1, None) if tensor.dim() else ...
+        assert torch.equal(lazy[name][...], tensor) and torch.equal(lazy[name][rows], tensor[rows])
+    embed = expected["model.embed_tokens.weight"]
+    assert torch.equal(lazy["model.embed_tokens.weight"][:, 1:3], embed[:, 1:3])
+    assert advised == [t[1:].nbytes for t in expected.values() if t.dim() and len(t) > 1]
+
+    # Lazily loaded families are read ahead too, and their pages are kept while the session runs.
+    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "kimi_linear"}))
+    shard = [str(checkpoint_dir / "model.safetensors")]
+    with _rank_striped_loader().open_weight_session(str(checkpoint_dir), mapping=Mapping()) as lazy:
+        assert torch.equal(lazy["model.norm.weight"][...], expected["model.norm.weight"])
+        assert mmap_utils.release_file_page_cache(shard) == 0
+        # A second session on the same directory closes first. The first session keeps the pages.
+        with _rank_striped_loader().open_weight_session(str(checkpoint_dir), mapping=Mapping()):
+            assert mmap_utils.release_file_page_cache(shard) == 0
+        assert mmap_utils.release_file_page_cache(shard) == 0
+    assert mmap_utils.release_file_page_cache(shard) > 0
+
 
 def test_loader_passes_full_checkpoint_bytes_to_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -974,6 +1230,73 @@ def test_loader_passes_full_checkpoint_bytes_to_reader(
     plan = session_factory.call_args.args[2]
     assert plan.assigned_bytes < checkpoint_bytes
     assert session_factory.call_args.kwargs["checkpoint_bytes"] == checkpoint_bytes
+
+
+@pytest.mark.parametrize("checkpoint_fits", [True, False])
+def test_read_ahead_reads_only_the_node_ranks_stages_and_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_fits: bool
+) -> None:
+    # PP2 x EP2: this node holds rank 0 (layers 0-1, experts 0-1) and rank 3 (layers 2-3, experts 2-3).
+    # Shard names sort layer 2 before layer 0.
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    for shard, layers in {"model-1": [2, 3], "model-2": [0, 1]}.items():
+        tensors = {"model.embed_tokens.weight": torch.ones(64)} if 0 in layers else {}
+        for layer in layers:
+            tensors[f"model.layers.{layer}.input_layernorm.weight"] = torch.ones(64)
+            for expert in range(4):
+                tensors[f"model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"] = torch.ones(
+                    64
+                )
+        save_file(tensors, str(checkpoint_dir / f"{shard}.safetensors"))
+    whole, node = [], []  # every byte, and the bytes ranks 0 and 3 load, in layer order
+    for shard in ["model-2", "model-1"]:
+        path = str(checkpoint_dir / f"{shard}.safetensors")
+        file_size, header_bytes, header = weight_loader_module._read_safetensors_header(path)
+        whole += [(path, offset) for offset in range(file_size)]
+        offsets = []
+        for name, info in header.items():
+            parts = name.split(".")
+            if name != "__metadata__" and (
+                "experts" not in parts or (parts[2] < "2") == (parts[5] < "2")
+            ):
+                offsets += range(*(8 + header_bytes + offset for offset in info["data_offsets"]))
+        node += [(path, offset) for offset in sorted(offsets)]
+
+    config = SimpleNamespace(num_hidden_layers=4)
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=config, moe_load_balancer=None)
+    )
+
+    def mapping(rank: int) -> Mapping:
+        return Mapping(world_size=4, rank=rank, tp_size=2, pp_size=2, moe_ep_size=2)
+
+    peer = weight_loader_module._rank_read_set(mapping(3), model)
+    node_communicator = mock.Mock()
+    node_communicator.Get_rank.return_value = 0
+    node_communicator.Get_size.return_value = 2
+    node_communicator.allgather.side_effect = lambda value: [value, (*value[:2], peer)]
+    active_communicator = mock.Mock()
+    active_communicator.Get_size.return_value = 4
+    active_communicator.allgather.side_effect = lambda value: [value] * 4
+    active_communicator.Split_type.return_value = node_communicator
+    monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(weight_loader_module, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(weight_loader_module, "mpi_comm", lambda: active_communicator)
+    # Whole files when the checkpoint fits, else only the node's share; either way in layer order.
+    read_offsets = whole if checkpoint_fits else node
+    available = len(read_offsets) + read_ahead._HOST_MEMORY_HEADROOM_BYTES
+    monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: available)
+    plan_factory = mock.Mock(wraps=read_ahead.build_local_plan)
+    monkeypatch.setattr(weight_loader_module, "build_local_plan", plan_factory)
+
+    loader = _rank_striped_loader()
+    with loader.open_weight_session(str(checkpoint_dir), mapping=mapping(0), model=model):
+        pass
+
+    assert loader.last_checkpoint_io_status.activated
+    plan = plan_factory.call_args.args[0]
+    assert [(p, o) for p, start, n in plan for o in range(start, start + n)] == read_offsets
 
 
 def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
@@ -1014,6 +1337,8 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
 
     subgroup = communicator.Split(color=rank, key=0)
     set_thread_local_mpi_comm(subgroup)
+    subgroup_effective = None
+    subgroup_weights = None
     subgroup_error = None
     try:
         subgroup_loader = _rank_striped_loader(partial_model_loading=rank == 0)
@@ -1070,6 +1395,25 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
         rank_striped_read_ahead.RankStripedReadAheadSession._run = original_run
     communicator.Barrier()
 
+    # Only one of the two files holds the prefix; a rank that cannot read headers reads both.
+    original_read_header = weight_loader._read_safetensors_header
+    if rank == world_size - 1:
+
+        def fail_header(_path):
+            raise ValueError("rank-local header failure")
+
+        weight_loader._read_safetensors_header = fail_header
+    header_loader = _rank_striped_loader()
+    try:
+        with header_loader.open_weight_session(
+            checkpoint_dir, mapping=mapping, key_prefixes=("model.norm.",)
+        ) as header_weights:
+            pass
+        header_status = header_loader.last_checkpoint_io_status
+    finally:
+        weight_loader._read_safetensors_header = original_read_header
+    communicator.Barrier()
+
     return {
         "rank": rank,
         "success": success,
@@ -1081,6 +1425,10 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
         "read_effective": read_status.effective,
         "read_reason": read_status.fallback_reason,
         "read_sum": float(read_weights["model.norm.weight"].sum()),
+        "header_effective": header_status.effective,
+        "header_reason": header_status.fallback_reason,
+        "header_sum": float(header_weights["model.norm.weight"].sum()),
+        "header_read_both_files": "lm_head.weight" in header_weights,
     }
 
 
@@ -1091,6 +1439,9 @@ def _run_real_mpi_scenarios(checkpoint_dir: str) -> dict:
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     checkpoint_dir, expected = _write_checkpoint(tmp_path)
+    save_file(
+        {"lm_head.weight": torch.ones(6, 4)}, str(checkpoint_dir / "model-lm-head.safetensors")
+    )
     results = list(
         mpi_pool_executor.map(
             _run_real_mpi_scenarios,
@@ -1115,3 +1466,10 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
     assert all(result["read_effective"] == "native" for result in results)
     assert all("rank-local read failure" in result["read_reason"] for result in results)
     assert all(result["read_sum"] == expected_sum for result in results)
+    assert all(result["header_effective"] == "native" for result in results)
+    assert all("rank-local header failure" in result["header_reason"] for result in results)
+    assert all(result["header_sum"] == expected_sum for result in results)
+    assert {result["rank"]: result["header_read_both_files"] for result in results} == {
+        0: False,
+        1: True,
+    }
