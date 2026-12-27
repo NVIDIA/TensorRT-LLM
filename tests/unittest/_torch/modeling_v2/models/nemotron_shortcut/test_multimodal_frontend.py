@@ -472,6 +472,11 @@ def test_chat_placeholder_and_disabled_encoder(
     assert model.embedding_dim == text.hidden_size
     assert model.embedding_dtype == torch.bfloat16
     assert model.text_embedding_layer.weight is model.llm.model.w["embed"]
+    embed = model.llm.model.w["embed"]
+    with torch.no_grad():
+        embed.copy_(
+            torch.arange(embed.numel(), dtype=torch.float32).reshape(embed.shape).to(embed.dtype)
+        )
     assert model.text_embedding_layer(torch.tensor([1])).shape == (1, text.hidden_size)
     assert model.llm.model.supports_prefill_cuda_graph is True
     text_only = model.prepare_breakable_cuda_graph_inputs({"input_ids": torch.tensor([1, 2])})
@@ -588,6 +593,228 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
         ShortcutNvfp4Sm90ForConditionalGenerationV2,
     ):
         assert vars(cls)["supports_multimodal_breakable_cuda_graph"] is True
+
+
+def _encoder_dp_text_config(num_layers: int = 1) -> NemotronShortcutTextConfig:
+    text = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=["shortcut_moe_attn"] * num_layers,
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    text.media_config = {
+        "vision_config": _small_media_config().vision_config.to_dict(),
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+        "projector_norm_eps": 1e-5,
+        "spatial_merge_size": 2,
+        "image_token_id": 1,
+    }
+    return text
+
+
+def _make_encoder_dp_model(
+    rank: int,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    attention_dp: bool = False,
+    disable_encoder: bool = False,
+    pp_size: int = 1,
+    encoder_dp_size: int | None = 2,
+    encoder_cache_max_bytes: int | None = None,
+):
+    from types import SimpleNamespace
+
+    import tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder as dec_mod
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda mapping, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(
+            multi_processor_count=1, major=10, minor=3, name="NVIDIA GB300"
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    model_config = ModelConfig(
+        pretrained_config=_encoder_dp_text_config(num_layers=pp_size),
+        mapping=Mapping(
+            world_size=2 * pp_size,
+            rank=rank,
+            tp_size=2,
+            pp_size=pp_size,
+            moe_tp_size=2,
+            moe_ep_size=1,
+            enable_attention_dp=attention_dp,
+        ),
+        multimodal_config=MultimodalConfig(
+            encoder_data_parallel_size=encoder_dp_size,
+            **(
+                {"encoder_cache_max_bytes": encoder_cache_max_bytes}
+                if encoder_cache_max_bytes is not None
+                else {}
+            ),
+        ),
+        disable_mm_encoder=disable_encoder,
+        modeling_v2_target=ShortcutBf16ForConditionalGenerationV2,
+    )
+    return ShortcutBf16ForConditionalGenerationV2(model_config)
+
+
+def _initialize_shared_vision_weights(model) -> None:
+    generator = torch.Generator().manual_seed(23)
+    with torch.no_grad():
+        for name, parameter in model.mm_encoders["vision"].w.items():
+            base = (
+                torch.ones(parameter.shape, dtype=torch.float32)
+                if name == "ln_pre" or name.endswith("norm")
+                else torch.zeros(parameter.shape, dtype=torch.float32)
+            )
+            noise = torch.randn(parameter.shape, generator=generator, dtype=torch.float32) * 0.02
+            parameter.copy_((base + noise).to(torch.bfloat16))
+    model.mm_encoders["vision"].cache_derived_state()
+
+
+def test_encoder_data_parallel_splits_items_and_restores_prompt_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    models = [_make_encoder_dp_model(rank, monkeypatch) for rank in (0, 1)]
+    for model in models:
+        assert model._encoder_dp_configured is True
+        layout = model.model_config._mm_encoder_parallel_layout
+        assert layout is not None
+        assert layout.dp_size == 2
+        assert layout.tp_size == 1
+        assert layout.distributes_items is True
+        assert layout.collective is False
+        _initialize_shared_vision_weights(model)
+
+    generator = torch.Generator().manual_seed(31)
+
+    def patches(rows: int) -> torch.Tensor:
+        return torch.randn((rows, 12), generator=generator, dtype=torch.float32).to(torch.bfloat16)
+
+    image_large = _param("image", patches(8), size=(4, 8))
+    video = _param("video", patches(8), size=(4, 4), frames=2)
+    image_small = _param("image", patches(4), size=(4, 4))
+    params = [image_large, video, image_small]
+
+    replicated = models[0].encode_multimodal_inputs(params)
+    expected_local = [
+        models[0].encode_multimodal_inputs([image_large, image_small]),
+        models[1].encode_multimodal_inputs([video]),
+    ]
+    gathered = torch.cat(expected_local)
+    expected_calls = [
+        [((("image", 0),), (8,)), ((("image", 0),), (4,))],
+        [((("video", 0),), (8,))],
+    ]
+
+    for rank, model in enumerate(models):
+        calls = []
+        group = model.mm_encoder_groups[0]
+        original_builder = group.build_batched_input
+
+        def build_batched_input(batch, original_builder=original_builder, calls=calls):
+            calls.append(
+                [
+                    (param.item_metadata.item_refs, param.item_metadata.encoder_token_lengths)
+                    for param in batch
+                ]
+            )
+            return original_builder(batch)
+
+        model.mm_encoder_groups = (replace(group, build_batched_input=build_batched_input),)
+
+        def exchange(values, rank=rank):
+            rows = [[0] * len(values) for _ in range(2)]
+            rows[rank] = list(values)
+            return rows
+
+        def allgather(tensor, row_counts, rank=rank):
+            assert row_counts == [3, 2]
+            torch.testing.assert_close(tensor, expected_local[rank], rtol=0, atol=0)
+            return gathered
+
+        monkeypatch.setattr(model, "_exchange_encoder_status", exchange)
+        monkeypatch.setattr(model, "_allgather_encoder_dp_output", allgather)
+        output = model._run_multimodal_encoder(params)
+        assert calls == [expected_calls[rank]]
+        torch.testing.assert_close(output, replicated, rtol=0, atol=0)
+
+
+def test_encoder_data_parallel_attention_dp_layout_and_disabled_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import _active_encoder_layout
+
+    attention_dp_model = _make_encoder_dp_model(0, monkeypatch, attention_dp=True)
+    layout = attention_dp_model.model_config._mm_encoder_parallel_layout
+    assert layout is not None
+    assert layout.dp_size == 2
+    assert layout.tp_size == 1
+    assert layout.distributes_items is False
+    assert layout.collective is False
+
+    disabled = _make_encoder_dp_model(0, monkeypatch, disable_encoder=True)
+    assert disabled.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(disabled) is None
+
+    disabled_mismatch = _make_encoder_dp_model(
+        0, monkeypatch, disable_encoder=True, encoder_dp_size=1
+    )
+    assert disabled_mismatch.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(disabled_mismatch) is None
+
+    pp1_stage = _make_encoder_dp_model(2, monkeypatch, pp_size=2, encoder_dp_size=2)
+    assert not pp1_stage.mm_encoders
+    assert pp1_stage.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(pp1_stage) is None
+
+
+def test_replicated_vision_frontend_rejects_encoder_tensor_parallelism() -> None:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    model_config = ModelConfig(
+        pretrained_config=_encoder_dp_text_config(),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2, moe_tp_size=2, moe_ep_size=1),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=1),
+        modeling_v2_target=ShortcutBf16ForConditionalGenerationV2,
+    )
+    with pytest.raises(ValueError, match="encoder_data_parallel_size == tensor_parallel_size"):
+        ShortcutBf16ForConditionalGenerationV2(model_config)
 
 
 def _small_media_config() -> NemotronShortcutConfig:
@@ -1124,3 +1351,434 @@ def test_small_tower_matches_independent_conv2d_and_axial_rope_reference() -> No
     )
     # Reference runs in FP32 while the vision tower runs in BF16.
     torch.testing.assert_close(actual.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def _encoder_cache_test_model(*, max_bytes: int, disable_encoder: bool = False):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+
+    model = ShortcutBf16ForConditionalGenerationV2.__new__(ShortcutBf16ForConditionalGenerationV2)
+    torch.nn.Module.__init__(model)
+    frontend = _initialized_frontend()
+    embedding = torch.nn.Embedding(16, 8, dtype=torch.bfloat16)
+    with torch.no_grad():
+        embedding.weight.copy_(
+            torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8).to(torch.bfloat16) / 256
+        )
+    frontend.set_text_embedding(embedding)
+    model.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding))
+    model.mm_encoders = torch.nn.ModuleDict({"vision": frontend})
+    model.mm_encoder_groups = (
+        EncoderGroup(("image", "video"), frontend, frontend.build_batched_input),
+    )
+    model.model_config = SimpleNamespace(
+        multimodal_config=MultimodalConfig(encoder_cache_max_bytes=max_bytes),
+        disable_mm_encoder=disable_encoder,
+        torch_dtype=torch.bfloat16,
+        extra_attrs={},
+    )
+    model._image_token_ids = torch.tensor([1], dtype=torch.int)
+    return model
+
+
+def _processed_media_param(process, prompt: str, media: dict) -> tuple[list[int], MultimodalParams]:
+    from tensorrt_llm.inputs.multimodal import MultimodalRuntimeData
+
+    ids, extra = process(
+        {"prompt": prompt, "multi_modal_data": media},
+        SamplingParams(),
+    )
+    multimodal_data = extra["multimodal_data"]
+    runtime = MultimodalRuntimeData(
+        past_seen_token_num=0,
+        chunk_end_pos=len(ids),
+        embed_mask_cumsum=multimodal_data["multimodal_embed_mask_cumsum"],
+    )
+    return ids, MultimodalParams(
+        multimodal_input=extra["multimodal_input"],
+        multimodal_data=multimodal_data,
+        multimodal_runtime=runtime,
+    )
+
+
+def _prepare_media(model, ids: list[int], param: MultimodalParams) -> torch.Tensor:
+    prepared = model.prepare_multimodal_inputs(
+        input_ids=torch.tensor(ids),
+        positions=None,
+        multimodal_params=[param],
+        num_context_requests=1,
+    )
+    assert prepared.input_ids is None
+    assert prepared.inputs_embeds is not None
+    return prepared.inputs_embeds
+
+
+def _count_encoder_items(model) -> list[list[int]]:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup
+
+    frontend = model.mm_encoders["vision"]
+    original = frontend.build_batched_input
+    calls = []
+
+    def build(params):
+        calls.append([len(param.item_metadata.item_refs) for param in params])
+        return original(params)
+
+    model.mm_encoder_groups = (EncoderGroup(("image", "video"), frontend, build),)
+    return calls
+
+
+def test_encoder_cache_declarations_and_activation() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.multimodal import (
+        ShortcutMultimodalModel,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.multimodal import (
+        ShortcutNvfp4ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.vision import (
+        ShortcutVisionFrontend,
+    )
+
+    assert ShortcutVisionFrontend.supports_encoder_cache is True
+    assert ShortcutMultimodalModel.supports_encoder_cache is True
+    assert ShortcutBf16ForConditionalGenerationV2.supports_encoder_cache is True
+    assert ShortcutNvfp4ForConditionalGenerationV2.supports_encoder_cache is True
+
+    assert _encoder_cache_test_model(max_bytes=16).encoder_cache_active is True
+    assert _encoder_cache_test_model(max_bytes=0).encoder_cache_active is False
+    assert (
+        _encoder_cache_test_model(max_bytes=16, disable_encoder=True).encoder_cache_active is False
+    )
+
+
+@pytest.mark.parametrize("vision_gpu_normalize", [False, True])
+def test_encoder_cache_real_hash_full_and_partial_image_hits(
+    tmp_path: Path, vision_gpu_normalize: bool
+) -> None:
+    processor = _make_processor(tmp_path, vision_gpu_normalize=vision_gpu_normalize)
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    model = _encoder_cache_test_model(max_bytes=4096)
+    cache = model._initialize_multimodal_encoder_cache(4096)
+    calls = _count_encoder_items(model)
+    image_a = Image.new("RGB", (4, 4), (0, 0, 0))
+    image_b = Image.new("RGB", (4, 4), (96, 96, 96))
+    image_c = Image.new("RGB", (4, 4), (192, 192, 192))
+    prompt = "<nemo:img><nemo:img>"
+
+    ids, first_param = _processed_media_param(process, prompt, {"image": [image_a, image_b]})
+    if vision_gpu_normalize:
+        assert first_param.multimodal_data["image"]["patches"].dtype == torch.uint8
+        assert "vision_normalization" in first_param.multimodal_data["image"]
+    first = _prepare_media(model, ids, first_param)
+    assert calls == [[2]]
+
+    repeat_ids, repeat_param = _processed_media_param(
+        process, prompt, {"image": [image_b, image_a]}
+    )
+    assert repeat_ids == ids
+    repeat = _prepare_media(model, repeat_ids, repeat_param)
+    assert calls == [[2]]
+    assert cache.stats().hits == 2
+    positions = (torch.tensor(ids) == 1).nonzero().flatten()
+    expected_repeat = first.clone()
+    expected_repeat[positions] = first[positions.flip(0)]
+    assert torch.equal(repeat, expected_repeat)
+
+    partial_ids, partial_param = _processed_media_param(
+        process, prompt, {"image": [image_a, image_c]}
+    )
+    partial = _prepare_media(model, partial_ids, partial_param)
+    assert calls == [[2], [1]]
+    assert cache.stats().hits == 3
+
+    reference = _encoder_cache_test_model(max_bytes=0)
+    reference_ids, reference_param = _processed_media_param(
+        process, prompt, {"image": [image_a, image_c]}
+    )
+    assert reference_ids == partial_ids
+    uncached = _prepare_media(reference, reference_ids, reference_param)
+    assert torch.equal(partial, uncached)
+
+
+def test_encoder_cache_lru_eviction_reencodes_real_image(tmp_path: Path) -> None:
+    processor = _make_processor(tmp_path)
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    row_bytes = 8 * torch.bfloat16.itemsize
+    model = _encoder_cache_test_model(max_bytes=row_bytes)
+    cache = model._initialize_multimodal_encoder_cache(row_bytes)
+    calls = _count_encoder_items(model)
+    prompt = "<nemo:img>"
+    image_a = Image.new("RGB", (4, 4), (0, 0, 0))
+    image_b = Image.new("RGB", (4, 4), (255, 255, 255))
+
+    outputs = []
+    for image in (image_a, image_b, image_a):
+        ids, param = _processed_media_param(process, prompt, {"image": image})
+        assert param.item_metadata.output_embedding_lengths == (1,)
+        outputs.append(_prepare_media(model, ids, param))
+
+    assert calls == [[1], [1], [1]]
+    stats = cache.stats()
+    assert stats.hits == 0 and stats.misses == 3
+    assert stats.evictions == 2 and stats.item_count == 1
+    assert torch.equal(outputs[2], outputs[0])
+
+
+def test_encoder_cache_real_hash_video_hit_and_fps_miss(tmp_path: Path) -> None:
+    processor = _make_processor(tmp_path)
+    processor._supports_video = True
+    processor.video_pruning_rate = 0.5
+
+    class VideoPromptProcessor:
+        def get_video_prompt(
+            self, timestamps, temporal_patch_size: int, frame_size: tuple[int, int]
+        ) -> str:
+            assert temporal_patch_size == 1
+            block = processor._image_block(*frame_size)
+            pieces = [block]
+            for timestamp in timestamps[1:]:
+                pieces.append("<row>" * (int(round(timestamp * 10)) + 1))
+                pieces.append(block)
+            return "".join(pieces)
+
+    processor._video_prompt_processor = VideoPromptProcessor()
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    model = _encoder_cache_test_model(max_bytes=4096)
+    cache = model._initialize_multimodal_encoder_cache(4096)
+    calls = _count_encoder_items(model)
+
+    def video(fps: float, *, copy_frames: bool = False) -> VideoData:
+        frames = [
+            Image.new("RGB", (4, 4), (32 * i, 8, 4)) if copy_frames else frame
+            for i, frame in enumerate(
+                [Image.new("RGB", (4, 4), (0, 8, 4)), Image.new("RGB", (4, 4), (32, 8, 4))]
+            )
+        ]
+        return VideoData(
+            frames=frames,
+            metadata={
+                "fps": fps,
+                "frames_indices": [0, 1],
+                "total_num_frames": 2,
+                "duration": 1.0,
+            },
+        )
+
+    ids, first_param = _processed_media_param(process, "<nemo:video>", {"video": [video(2.0)]})
+    first = _prepare_media(model, ids, first_param)
+    assert calls == [[1]]
+    assert cache.stats().misses == 1
+
+    repeat_ids, repeat_param = _processed_media_param(
+        process, "<nemo:video>", {"video": [video(2.0, copy_frames=True)]}
+    )
+    assert repeat_ids == ids
+    repeat = _prepare_media(model, repeat_ids, repeat_param)
+    assert calls == [[1]]
+    assert cache.stats().hits == 1
+    assert torch.equal(repeat, first)
+
+    fps_ids, fps_param = _processed_media_param(
+        process, "<nemo:video>", {"video": [video(4.0, copy_frames=True)]}
+    )
+    assert fps_ids != ids
+    assert (
+        fps_param.multimodal_input.multimodal_hashes
+        != first_param.multimodal_input.multimodal_hashes
+    )
+    _prepare_media(model, fps_ids, fps_param)
+    assert calls == [[1], [1]]
+    stats = cache.stats()
+    assert stats.hits == 1 and stats.misses == 2
+
+
+def test_encoder_cache_real_hash_non_evs_video_metadata_and_partial_hit(tmp_path: Path) -> None:
+    processor = _make_processor(tmp_path)
+    _enable_video(processor)
+    assert processor.video_pruning_rate == 0.0
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    model = _encoder_cache_test_model(max_bytes=4096)
+    cache = model._initialize_multimodal_encoder_cache(4096)
+    calls = _count_encoder_items(model)
+
+    def video(fps: float, frames_indices: list[int], *, color_offset: int = 0) -> VideoData:
+        frames = [Image.new("RGB", (4, 4), (color_offset + 32 * i, 8, 4)) for i in range(2)]
+        return VideoData(
+            frames=frames,
+            metadata={
+                "fps": fps,
+                "frames_indices": frames_indices,
+                "total_num_frames": 4,
+                "duration": 1.0,
+            },
+        )
+
+    ids, first_param = _processed_media_param(
+        process, "<nemo:video>", {"video": [video(2.0, [0, 1])]}
+    )
+    first = _prepare_media(model, ids, first_param)
+    assert calls == [[1]]
+    assert cache.stats().misses == 1
+
+    repeat_ids, repeat_param = _processed_media_param(
+        process, "<nemo:video>", {"video": [video(2.0, [0, 1])]}
+    )
+    assert repeat_ids == ids
+    repeat = _prepare_media(model, repeat_ids, repeat_param)
+    assert calls == [[1]]
+    assert cache.stats().hits == 1
+    assert torch.equal(repeat, first)
+
+    for variant in (video(4.0, [0, 1]), video(2.0, [0, 2])):
+        variant_ids, variant_param = _processed_media_param(
+            process, "<nemo:video>", {"video": [variant]}
+        )
+        assert variant_ids == ids
+        assert (
+            variant_param.item_metadata.output_embedding_lengths
+            == first_param.item_metadata.output_embedding_lengths
+        )
+        assert (
+            variant_param.multimodal_input.multimodal_hashes
+            != first_param.multimodal_input.multimodal_hashes
+        )
+        _prepare_media(model, variant_ids, variant_param)
+
+    assert calls == [[1], [1], [1]]
+    assert cache.stats().hits == 1 and cache.stats().misses == 3
+
+    partial_media = {"video": [video(2.0, [0, 1]), video(2.0, [0, 1], color_offset=64)]}
+    partial_ids, partial_param = _processed_media_param(
+        process, "<nemo:video><nemo:video>", partial_media
+    )
+    partial = _prepare_media(model, partial_ids, partial_param)
+    assert calls == [[1], [1], [1], [1]]
+    assert cache.stats().hits == 2 and cache.stats().misses == 4
+
+    reference = _encoder_cache_test_model(max_bytes=0)
+    ref_ids, ref_param = _processed_media_param(process, "<nemo:video><nemo:video>", partial_media)
+    assert ref_ids == partial_ids
+    assert torch.equal(partial, _prepare_media(reference, ref_ids, ref_param))
+
+
+def test_encoder_cache_with_encoder_dp_partial_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    processor = _make_processor(tmp_path)
+    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+
+    embed_weight = (
+        torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64).to(torch.bfloat16) / 256
+    )
+
+    def init_weights(model) -> None:
+        _initialize_shared_vision_weights(model)
+        with torch.no_grad():
+            model.llm.model.w["embed"].copy_(embed_weight)
+
+    models = [_make_encoder_dp_model(rank, monkeypatch) for rank in (0, 1)]
+    caches = []
+    calls = []
+    for model in models:
+        init_weights(model)
+        caches.append(model._initialize_multimodal_encoder_cache(65536))
+        calls.append(_count_encoder_items(model))
+
+    reference = _make_encoder_dp_model(
+        0, monkeypatch, encoder_dp_size=None, encoder_cache_max_bytes=0
+    )
+    init_weights(reference)
+
+    image_a = Image.new("RGB", (4, 4), (0, 0, 0))
+    image_b = Image.new("RGB", (8, 4), (96, 96, 96))
+    image_c = Image.new("RGB", (4, 4), (192, 192, 192))
+
+    _, param_a = _processed_media_param(process, "<nemo:img>", {"image": [image_a]})
+    _, param_b = _processed_media_param(process, "<nemo:img>", {"image": [image_b]})
+    _, param_c = _processed_media_param(process, "<nemo:img>", {"image": [image_c]})
+    expected_a = reference.encode_multimodal_inputs([param_a])
+    expected_b = reference.encode_multimodal_inputs([param_b])
+    expected_c = reference.encode_multimodal_inputs([param_c])
+
+    def run_dp_step(
+        prompt: str,
+        images: list[Image.Image],
+        expected_row_counts: list[int],
+        expected_local: list[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        gathered = torch.cat(expected_local)
+        outputs = []
+        for rank, model in enumerate(models):
+            ids, param = _processed_media_param(process, prompt, {"image": images})
+
+            def exchange(values, rank=rank):
+                rows = [[0] * len(values) for _ in range(2)]
+                rows[rank] = list(values)
+                return rows
+
+            def allgather(tensor, row_counts, rank=rank):
+                assert row_counts == expected_row_counts
+                torch.testing.assert_close(tensor, expected_local[rank], rtol=0, atol=0)
+                return gathered
+
+            monkeypatch.setattr(model, "_exchange_encoder_status", exchange)
+            monkeypatch.setattr(model, "_allgather_encoder_dp_output", allgather)
+            outputs.append(_prepare_media(model, ids, param))
+        return outputs
+
+    empty = torch.empty((0, 64), dtype=torch.bfloat16)
+    warm_outputs = run_dp_step("<nemo:img>", [image_a], [1, 0], [expected_a, empty])
+    assert calls == [[[1]], []]
+    assert all(cache.stats().item_count == 1 for cache in caches)
+    assert torch.equal(warm_outputs[0], warm_outputs[1])
+
+    partial_images = [image_a, image_b, image_c]
+    partial_outputs = run_dp_step(
+        "<nemo:img><nemo:img><nemo:img>",
+        partial_images,
+        [2, 1],
+        [expected_b, expected_c],
+    )
+    assert calls == [[[1], [1]], [[1]]]
+    assert all(
+        cache.stats().hits == 1 and cache.stats().misses == 3 and cache.stats().item_count == 3
+        for cache in caches
+    )
+
+    ref_ids, ref_param = _processed_media_param(
+        process, "<nemo:img><nemo:img><nemo:img>", {"image": partial_images}
+    )
+    uncached = _prepare_media(reference, ref_ids, ref_param)
+    for output in partial_outputs:
+        assert torch.equal(output, uncached)
+
+    for rank, model in enumerate(models):
+        rev_ids, rev_param = _processed_media_param(
+            process, "<nemo:img><nemo:img><nemo:img>", {"image": [image_c, image_b, image_a]}
+        )
+
+        def fail_allgather(*_args, **_kwargs):
+            raise AssertionError("All items should hit the encoder cache on every rank.")
+
+        monkeypatch.setattr(model, "_allgather_encoder_dp_output", fail_allgather)
+        rev_out = _prepare_media(model, rev_ids, rev_param)
+        if rank == 0:
+            rev_rank0 = rev_out
+        else:
+            assert torch.equal(rev_out, rev_rank0)
+
+    rev_ref_ids, rev_ref_param = _processed_media_param(
+        process, "<nemo:img><nemo:img><nemo:img>", {"image": [image_c, image_b, image_a]}
+    )
+    assert torch.equal(rev_rank0, _prepare_media(reference, rev_ref_ids, rev_ref_param))
+
+    assert calls == [[[1], [1]], [[1]]]
+    assert all(cache.stats().hits == 4 and cache.stats().misses == 3 for cache in caches)

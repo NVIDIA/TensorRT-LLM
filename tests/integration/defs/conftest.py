@@ -1060,10 +1060,10 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt when a test overruns its "
-        "timeout or the process is signalled (default: False). This turns an empty "
-        "'Test terminated unexpectedly' record into a diagnosable hang stack. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "when a test overruns its timeout or the process receives a signal "
+        "(default: False). This turns an empty 'Test terminated unexpectedly' "
+        "record into a diagnosable hang stack. Only used with --periodic-junit.",
     )
 
 
@@ -1192,6 +1192,7 @@ def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
     _split_by_model.register_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # avoid thread leak of tqdm's TMonitor
     tqdm.tqdm.monitor_interval = 0
