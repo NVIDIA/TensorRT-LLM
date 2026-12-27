@@ -21,6 +21,7 @@
 #   FAT_SQSH_PATH           - fat .sqsh path, named by computeFatSqshPath() in L0_Test.groovy
 #   FAT_BUILD_SBATCH_PATH   - path to the fat_build_sbatch.sh wrapper on the login node
 #   FAT_BUILD_LOG_TEMPLATE  - SLURM log path template (may contain %j for job ID)
+#   FAT_ENROOT_CONFIG_PATH  - private directory for the registry entry from stdin
 #   FAT_ARTIFACTORY_NETRC   - netrc that the builder this stage submits reads the tarball with
 #
 # With FAT_BUILD_SUBMIT_ONLY=1 it makes the same decisions but does not poll: it submits a
@@ -48,6 +49,11 @@ removeUnusedNetrc() {
     if [ -n "${FAT_ARTIFACTORY_NETRC:-}" ]; then
         rm -f "$FAT_ARTIFACTORY_NETRC"
     fi
+}
+
+removeBuilderConfig() {
+    rm -f "${FAT_ENROOT_CONFIG_PATH:?}/.credentials"
+    rmdir "$FAT_ENROOT_CONFIG_PATH" 2>/dev/null || [ ! -d "$FAT_ENROOT_CONFIG_PATH" ]
 }
 
 fatSqshPath="${FAT_SQSH_PATH}"
@@ -178,6 +184,17 @@ else
         echo "=== [Prepare Container] STAGE END (no builder netrc): $(date '+%Y-%m-%d %H:%M:%S') ==="
         exit 0
     fi
+    # Only the submitter reads stdin. A retry must not overwrite a live reader's file.
+    mkdir -m 700 "${FAT_ENROOT_CONFIG_PATH:?}"
+    trap 'removeBuilderConfig; removeUnusedNetrc' EXIT
+    (
+        set +x
+        umask 077
+        IFS= read -r entry
+        [ -n "$entry" ]
+        printf '%s\n' "$entry" > "$FAT_ENROOT_CONFIG_PATH/.credentials"
+    )
+
     # An interruption after Slurm accepts the job must not revoke its credential.
     trap - EXIT
     BUILDER_RC=0
@@ -190,6 +207,7 @@ else
     # Both modes can recover a lost reply by matching this stage's exact wrapper.
     if [ -z "$BUILDER_ID" ] && lookupFatBuilders; then
         if [ -z "$OWN_BUILDER_ID" ]; then
+            removeBuilderConfig
             removeUnusedNetrc
         else
             echo "Recovered fat sqsh builder $OWN_BUILDER_ID from the queue (sbatch rc=$BUILDER_RC)"
@@ -316,6 +334,7 @@ if [ -n "$OWN_BUILDER_ID" ]; then
         if scancel --ctld --state=PENDING "$OWN_BUILDER_ID" &&
             lookupFatBuilders "$OWN_BUILDER_ID" &&
             [ -z "$OWN_BUILDER_ID" ]; then
+            removeBuilderConfig
             removeUnusedNetrc
         fi
     fi

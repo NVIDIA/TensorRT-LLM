@@ -856,10 +856,36 @@ ${pipIndexExport}bash "${args.fatBuildBodyPathNode}"
 """.stripIndent()
 }
 
+// Both GPU paths mount bloom/scripts and scratch. Keep the CPU import credential outside both.
+def fatEnrootConfigPath(String stageId) {
+    if (!(stageId ==~ /[A-Za-z0-9._+-]+/)) {
+        throw new IllegalArgumentException("Invalid fat builder stage ID")
+    }
+    return "/home/svc_tensorrt/bloom/fat-enroot-${stageId}"
+}
+
+// Give the command one registry entry on stdin. Jenkins expands the secret only in the local shell.
+def runWithEnrootCredentials(Map options = [:], pipeline, String command) {
+    withCredentials([usernamePassword(
+        credentialsId: ARTIFACTORY_CREDENTIALS_ID,
+        usernameVariable: 'ARTIFACTORY_USER',
+        passwordVariable: 'ARTIFACTORY_PASSWORD'
+    )]) {
+        withEnv(["ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}"]) {
+            def script = "set +x\numask 077\n" + command + ''' <<EOF
+machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
+EOF
+'''
+            Utils.exec(options + [script: script], pipeline)
+        }
+    }
+}
+
 def generateFatPrepareScript(Map args) {
     return """\
 #!/bin/bash
 export FAT_SQSH_PATH="${args.fatSqshPath}"
+export FAT_ENROOT_CONFIG_PATH="${fatEnrootConfigPath(args.stageId)}"
 export FAT_BUILD_SBATCH_PATH="${args.fatBuildSbatchPathNode}"
 export FAT_BUILD_LOG_TEMPLATE="${args.fatBuildLogPath}"
 export FAT_ARTIFACTORY_NETRC="${args.artifactoryNetrcPathNode}"
@@ -963,9 +989,9 @@ def submitFatBuilderEarly(pipeline, def remote, String preparePathNode, String p
         return null
     }
     try {
-        def output = Utils.exec(
+        def output = runWithEnrootCredentials(
             pipeline,
-            script: "timeout 120 " + Utils.sshUserCmd(remote, "\"env FAT_BUILD_SUBMIT_ONLY=1 ${preparePathNode}\""),
+            "timeout 120 " + Utils.sshUserCmd(remote, "\"env FAT_BUILD_SUBMIT_ONLY=1 ${preparePathNode}\""),
             returnStdout: true,
             numRetries: 2
         )
@@ -1034,6 +1060,25 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
     }
 }
 
+// An interrupted Prepare Container can leave a pending or running builder behind.
+// Only query Slurm if the builder has not removed its private configuration.
+def cleanUpFatEnroot(String stageId) {
+    def dir = fatEnrootConfigPath(stageId)
+    def wrapper = "/home/svc_tensorrt/bloom/scripts/${stageId}/${stageId}-fat_build_sbatch.sh"
+    // The remote login shell can be tcsh. Pass a single line to bash.
+    return """\
+        if [ -d '${dir}' ]; then
+            jobs=\$(squeue -h -u "\$(id -un)" -o '%j %o') || exit 1;
+            while read -r name command; do
+                if [[ "\$name" == fat_build_* && ( "\$command" == '${wrapper}' || "\$command" != /* ) ]]; then
+                    exit 0;
+                fi;
+            done <<< "\$jobs";
+            rm -f '${dir}/.credentials' && (rmdir '${dir}' 2>/dev/null || [ ! -d '${dir}' ]);
+        fi
+    """.stripIndent().replace('\n', ' ')
+}
+
 def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
     CloudManager.withSlurmFrontendFailover(pipeline, clusterName, cluster) { remote ->
         def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
@@ -1096,7 +1141,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         def cleanupCommands = "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key " +
             "${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config " +
             "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc " +
-            "${jobWorkspace}/fat-artifactory-netrc || true"
+            "${jobWorkspace}/fat-artifactory-netrc || true; " + cleanUpFatEnroot(jobUID)
         LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(
@@ -1146,6 +1191,7 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
             // The fat sqsh builder's netrc, in case neither the builder nor Prepare Container
             // removed it.
             "rm -f /home/svc_tensorrt/bloom/scripts/${nodeName}/fat-artifactory-netrc || true",
+            cleanUpFatEnroot(nodeName),
         ].join(" ; ")
         LocalTimeout.convert("clean up the node workspace") { Utils.exec(
             pipeline,
@@ -1441,6 +1487,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildSbatchPathLocal, scriptFatBuildSbatchPathNode, true)
 
                     def scriptPrepareContent = generateFatPrepareScript(
+                        stageId: nodeName,
                         fatSqshPath: fatSqshPath,
                         fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
                         fatBuildLogPath: fatBuildLogPath,
@@ -1461,11 +1508,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             stage("[${stageName}] Prepare Container") {
                 if (cluster.fatBuilderArgs != null) {
                     try {
-                        Utils.exec(
-                            pipeline,
-                            timeout: false,
-                            script: Utils.sshUserCmd(remote, scriptPreparePathNode),
-                            numRetries: 3
+                        runWithEnrootCredentials(
+                            pipeline, Utils.sshUserCmd(remote, scriptPreparePathNode), timeout: false, numRetries: 3
                         )
                     } catch (InterruptedException e) {
                         throw e
@@ -1493,31 +1537,13 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 def enrootConfigDir = null
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     enrootConfigDir = "${cluster.scratchPath}/users/svc_tensorrt/enroot-config-${nodeName}"
-                    withCredentials([usernamePassword(
-                        credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                        usernameVariable: 'ARTIFACTORY_USER',
-                        passwordVariable: 'ARTIFACTORY_PASSWORD'
-                    )]) {
-                        def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials_slurm-${nodeName}")
-                        withEnv([
-                            "ENROOT_CREDS_PATH=${credsLocal}",
-                            "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
-                        ]) {
-                            Utils.exec(pipeline, script: '''
-                                set +x
-                                umask 077
-                                cat > "$ENROOT_CREDS_PATH" <<EOF
-                                machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
-                                EOF
-                            '''.replaceAll("\\n\\s*", "\n"))
-                        }
+                    def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials_slurm-${nodeName}")
+                    try {
+                        runWithEnrootCredentials(pipeline, "cat > '${credsLocal}'")
                         LocalTimeout.convert("create the enroot config directory") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'"))) }
-                        Utils.copyFileToRemoteHost(
-                            pipeline,
-                            remote,
-                            credsLocal,
-                            "${enrootConfigDir}/.credentials"
-                        )
+                        Utils.copyFileToRemoteHost(pipeline, remote, credsLocal, "${enrootConfigDir}/.credentials")
+                    } finally {
+                        sh(label: "Remove local Enroot credentials", script: "rm -f '${credsLocal}'")
                     }
                 }
 
@@ -2607,6 +2633,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // returns, so the fat sqsh is already on disk when the GPU job starts and the
                     // srunPrologue can reuse it (SKIP_INSTALL=1).
                     def scriptPrepareContent = generateFatPrepareScript(
+                        stageId: jobUID,
                         fatSqshPath: fatSqshPath,
                         fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
                         fatBuildLogPath: fatBuildLogPath,
@@ -3214,24 +3241,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         jobFiles += [[local: s3SecretKeyPathLocal, remote: s3SecretKeyPathNode, mode: "600"]]
                     }
                     if (cluster.containerRuntime.toString() == "ENROOT") {
-                        withCredentials([usernamePassword(
-                            credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                            usernameVariable: 'ARTIFACTORY_USER',
-                            passwordVariable: 'ARTIFACTORY_PASSWORD'
-                        )]) {
-                            withEnv([
-                                "ENROOT_CREDS_PATH=${credsLocal}",
-                                "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
-                            ]) {
-                                Utils.exec(pipeline, script: '''
-                                    set +x
-                                    umask 077
-                                    cat > "$ENROOT_CREDS_PATH" <<EOF
-                                    machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
-                                    EOF
-                                '''.replaceAll("\\n\\s*", "\n"))
-                            }
-                        }
+                        runWithEnrootCredentials(pipeline, "cat > '${credsLocal}'")
                         jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
                         // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
                         // rejects the credentials it is sent fails the pull, even one that allows
@@ -3258,12 +3268,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // died before the build still needs one.
             stage("[${stageName}] Prepare Container") {
                 try {
-                    Utils.exec(
-                        pipeline,
-                        timeout: false,
-                        script: Utils.sshUserCmd(remote, scriptPreparePathNode),
-                        numRetries: 3
-                    )
+                    def command = Utils.sshUserCmd(remote, scriptPreparePathNode)
+                    if (cluster.fatBuilderArgs != null) {
+                        runWithEnrootCredentials(pipeline, command, timeout: false, numRetries: 3)
+                    } else {
+                        Utils.exec(pipeline, script: command, timeout: false, numRetries: 3)
+                    }
                 } catch (InterruptedException e) {
                     throw e
                 } catch (Exception e) {

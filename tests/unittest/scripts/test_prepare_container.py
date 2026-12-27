@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PREPARE_CONTAINER = REPO_ROOT / "jenkins" / "scripts" / "prepare_container.sh"
 FAT_NAME = "fat-commit-0a1b2c3d-image-4e5f6a7b-TensorRT-LLM-script-8c9d0e1f"
 JOB_NAME = f"fat_build_{FAT_NAME}"
+REGISTRY_LINE = "machine registry.example login ci password registry-test-only\n"
 NETRC_PASSWORD = "netrc-password-7f3a2b1c"
 
 # Stands in for squeue, scontrol, sbatch, sacct and scancel, as prepare_container.sh calls them.
@@ -189,6 +190,7 @@ class _Stage:
         self.workspace.mkdir(parents=True)
         self.sbatch_wrapper = self.workspace / f"{stage_id}-fat_build_sbatch.sh"
         self.sbatch_wrapper.write_text("#!/bin/bash\n", encoding="utf-8")
+        self.config = tmp_path / f"fat-enroot-{stage_id}"
         self.netrc = self.workspace / "fat-artifactory-netrc"
         self.netrc.write_text(
             f"machine artifactory.nvidia.com login ci-reader password {NETRC_PASSWORD}\n",
@@ -277,6 +279,7 @@ class _Stage:
                 "FAT_SQSH_PATH": str(fat_sqsh_path or self.fat_sqsh),
                 "FAT_BUILD_SBATCH_PATH": str(self.sbatch_wrapper),
                 "FAT_BUILD_LOG_TEMPLATE": self.log_template,
+                "FAT_ENROOT_CONFIG_PATH": str(self.config),
                 "FAT_ARTIFACTORY_NETRC": str(self.netrc),
                 "SLURM_STUB_STATE": str(self.state),
                 "SLURM_STUB_LOG": str(self.log),
@@ -288,6 +291,7 @@ class _Stage:
             ["bash", str(PREPARE_CONTAINER)],
             env=env,
             stdin=gate,
+            input=REGISTRY_LINE if gate is None else None,
             capture_output=True,
             text=True,
             timeout=90,
@@ -300,6 +304,7 @@ class _Stage:
         run = _Run(result.returncode, result.stdout, result.stderr, calls)
         # The netrc reaches the builder only by path.
         assert NETRC_PASSWORD not in run.stdout + run.stderr
+        assert "registry-test-only" not in run.stdout + run.stderr + str(calls)
         assert run.returncode == 0, run.stdout + run.stderr
         return run
 
@@ -346,6 +351,7 @@ def test_cache_hit_skips_slurm_and_the_submit_lock(tmp_path: Path, submit_only: 
     run = stage.run(submit_only=submit_only)
 
     assert not run.calls
+    assert not stage.config.exists()
     assert not stage.fat_sqsh.with_suffix(".sqsh.lock").exists()
     assert stage.fat_sqsh.stat().st_mtime > 1
     assert not stage.netrc.exists()
@@ -413,6 +419,7 @@ def test_submit_only_reports_a_failed_submission(tmp_path: Path) -> None:
 
     _assert_submit_only(run, "failed")
     assert len(run.called("sbatch")) == 1
+    assert not stage.config.exists()
     assert not stage.netrc.exists()
 
 
@@ -507,6 +514,9 @@ def test_prepare_container_cancels_its_queued_builder_after_another_one_publishe
         publish=True,
         cancel=cancel,
     )
+    stage.config.mkdir()
+    creds = stage.config / ".credentials"
+    creds.write_text(REGISTRY_LINE)
 
     run = stage.run(submit_only=False)
 
@@ -515,6 +525,7 @@ def test_prepare_container_cancels_its_queued_builder_after_another_one_publishe
     assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
     assert run.called("scancel") == [["--ctld", "--state=PENDING", "201"]]
     assert stage.netrc.exists() == (cancel != "success")
+    assert creds.exists() == (cancel != "success")
 
 
 def test_prepare_container_leaves_its_running_builder_alone(tmp_path: Path) -> None:
@@ -614,6 +625,7 @@ def test_failed_lookup_after_early_submission_keeps_the_netrc(tmp_path: Path) ->
     assert "GPU job will fall back" in run.stdout
     assert not run.called("sbatch") and not run.called("scancel")
     assert stage.netrc.exists()
+    assert (stage.config / ".credentials").read_text() == REGISTRY_LINE
 
 
 @contextmanager
@@ -626,6 +638,7 @@ def _hold_submission(owner: _Stage, *, submit_only: bool):
     with left, ThreadPoolExecutor(max_workers=1) as pool, right:
         right.settimeout(30)
         pending = pool.submit(owner.run, submit_only=submit_only, gate=left)
+        right.sendall(REGISTRY_LINE.encode())
         assert right.recv(1) == b"S"
         yield right, pending
 
@@ -642,6 +655,7 @@ def test_same_stage_retry_keeps_netrc_during_submission(tmp_path: Path) -> None:
         assert not pending.done()
         assert run.called("squeue") and not run.called("sbatch")
         assert stage.netrc.exists()
+        assert (stage.config / ".credentials").read_text() == REGISTRY_LINE
         gate.sendall(b"ready\n")
 
     assert len(pending.result().called("sbatch")) == 1
@@ -679,6 +693,11 @@ def test_concurrent_stages_share_one_builder(tmp_path: Path, first: str, second:
 
     assert len(owner_run.called("sbatch")) == 1 and not peer_run.called("sbatch")
     assert owner.netrc.exists() and not peer.netrc.exists()
+    assert not peer.config.exists()
+    creds = owner.config / ".credentials"
+    assert creds.read_text() == REGISTRY_LINE
+    assert creds.stat().st_mode & 0o777 == 0o600
+    assert owner.config.stat().st_mode & 0o777 == 0o700
     for flow, run, result in ((first, owner_run, "submitted"), (second, peer_run, "waiting")):
         assert not run.called("scancel")
         if flow == "sbatch":
@@ -710,3 +729,59 @@ def test_builder_lock_released_before_polling(tmp_path: Path) -> None:
     )
     run = stage.run(submit_only=False)
     assert "final_status=COMPLETED" in run.stdout
+
+
+@pytest.mark.parametrize("outcome", ["import", "cached", "failure"])
+def test_builder_releases_registry_credentials_before_package_download(
+    tmp_path: Path, outcome: str
+):
+    stage = _Stage(tmp_path)
+    stage.config.mkdir()
+    (stage.config / ".credentials").write_text(REGISTRY_LINE)
+    base = tmp_path / "container-abc.sqsh"
+    if outcome == "cached":
+        base.touch()
+    stage._executable(
+        "enroot",
+        r"""
+        if [ "$1" = info ]; then
+            echo "ENROOT_DATA_PATH=$FAT_CONTAINER_DIR"
+            exit 0
+        fi
+        echo import >> "$FAT_CONTAINER_DIR/calls"
+        test "$ENROOT_CONFIG_PATH" = "$FAT_ENROOT_CONFIG_PATH" || exit 2
+        grep -q registry-test-only "$ENROOT_CONFIG_PATH/.credentials" || exit 3
+        test "$OUTCOME" != failure || exit 4
+        touch "$3"
+        """,
+    )
+    stage._executable("sleep", "exit 0\n")
+    build = tmp_path / "inline.sh"
+    build.write_text(
+        'test ! -e "$FAT_ENROOT_CONFIG_PATH" && test -s "$ARTIFACTORY_NETRC" && touch "$1"\n'
+    )
+    env = dict(
+        os.environ,
+        PATH=f"{stage.bin_dir}:{os.environ['PATH']}",
+        OUTCOME=outcome,
+        FAT_CONTAINER_DIR=str(tmp_path),
+        FAT_CONTAINER="registry.example#image@sha256:abc",
+        FAT_ENROOT_CONFIG_PATH=str(stage.config),
+        ARTIFACTORY_NETRC=str(stage.netrc),
+        FAT_SQSH_PATH=str(stage.fat_sqsh),
+        FAT_BUILD_SCRIPT_PATH=str(build),
+        FAT_LLM_TAR_ARTIFACT_PATH="test",
+        FAT_TAR_NAME="test.tar.gz",
+    )
+    result = subprocess.run(
+        ["bash", str(PREPARE_CONTAINER.with_name("fat_build_sbatch_body.sh"))],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (result.returncode == 0) == (outcome != "failure"), result.stderr
+    assert (tmp_path / "calls").exists() == (outcome != "cached")
+    assert stage.fat_sqsh.exists() == (outcome != "failure")
+    assert not stage.config.exists()
+    assert not stage.netrc.exists()
