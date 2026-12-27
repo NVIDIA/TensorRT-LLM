@@ -13343,6 +13343,18 @@ class KVCacheManagerV2(BaseResourceManager):
             and not request.is_context_only_request
         )
 
+    @staticmethod
+    def _received_prompt_unverified(request: LlmRequest) -> bool:
+        """Whether a generation-only request's received prompt is not verified as written.
+
+        KvCacheTransceiverV2.commit_blocks_for_reuse admits a received prompt to the
+        reuse tree only on a verified receive (py_kv_transfer_verified). No other
+        commit path may publish it.
+        """
+        return getattr(request, "is_generation_only_request", False) and not getattr(
+            request, "py_kv_transfer_verified", False
+        )
+
     def try_commit_generation_blocks(self, request: LlmRequest) -> None:
         """Commit the stable KV prefix produced by generation forwards."""
         should_commit = (
@@ -13367,6 +13379,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 tokens = tokens[start:stable_token_count]
             else:
                 # A generation-only request may still have an uncommitted prompt suffix.
+                if self._received_prompt_unverified(request):
+                    return
                 tokens = self._augment_tokens_for_block_reuse(
                     tokens, request, start=start, end=stable_token_count
                 )

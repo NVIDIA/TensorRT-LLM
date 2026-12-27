@@ -4238,6 +4238,28 @@ def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
     kv_cache.stop_committing.assert_called_once_with()
 
 
+# KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
+# as written out of the reuse tree; the release-time commit must not publish it either.
+@pytest.mark.parametrize("verified", [False, True])
+def test_v2_hybrid_free_resources_commits_received_prompt_only_if_verified(mocker, verified):
+    mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_cache_map = {7: SimpleNamespace(is_active=True)}
+    mgr.try_commit_blocks = MagicMock()
+    mgr._request_id_to_state_index = {}
+    mgr._request_id_to_is_dummy = {}
+    mgr._branch_snapshot_points = {}
+    mgr._context_fork_hints = {}
+    base_free_resources = mocker.patch.object(KVCacheManagerV2, "free_resources")
+    request = SimpleNamespace(
+        py_request_id=7, is_generation_only_request=True, py_kv_transfer_verified=verified
+    )
+
+    mgr.free_resources(request)
+
+    assert mgr.try_commit_blocks.called is verified
+    base_free_resources.assert_called_once_with(request, False)
+
+
 def test_v2_hybrid_add_dummy_requests_forwards_encoder_output_lens(mocker):
     mgr = object.__new__(MambaHybridCacheManagerV2)
     mgr.kv_connector_manager = None

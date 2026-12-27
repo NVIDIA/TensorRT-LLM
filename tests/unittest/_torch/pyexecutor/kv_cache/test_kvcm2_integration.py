@@ -9369,6 +9369,39 @@ def test_try_commit_generation_blocks_commits_only_materialized_prefix(
     assert not kv_cache.commit_is_end
 
 
+# KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
+# as written out of the reuse tree; the decode commit must not publish it either.
+@pytest.mark.parametrize("verified", [False, True])
+def test_try_commit_generation_blocks_publishes_received_prompt_only_if_verified(
+    verified: bool,
+) -> None:
+    request = SimpleNamespace(
+        py_request_id=1,
+        is_dummy_request=False,
+        is_context_only_request=False,
+        is_generation_only_request=True,
+        py_kv_transfer_verified=verified,
+        prompt_len=12,
+        max_beam_num_tokens=15,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        get_tokens_view=lambda beam_id: np.arange(15, dtype=np.int32),
+    )
+    kv_cache = _FakeKVCache(num_committed_tokens=0)
+    manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
+    manager.kv_cache_map = {request.py_request_id: kv_cache}
+    manager._augment_tokens_for_block_reuse = Mock(
+        side_effect=lambda tokens, request, start, end: tokens[start:end]
+    )
+
+    manager.try_commit_generation_blocks(request)
+
+    if verified:
+        assert list(kv_cache.committed_tokens) == list(range(14))
+    else:
+        assert kv_cache.committed_tokens is None
+        assert kv_cache.num_committed_tokens == 0
+
+
 def test_try_commit_generation_blocks_finalizes_without_new_tokens() -> None:
     request = SimpleNamespace(
         py_request_id=1,

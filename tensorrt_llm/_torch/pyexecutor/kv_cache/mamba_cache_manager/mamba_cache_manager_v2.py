@@ -1840,7 +1840,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         kv_cache = self.kv_cache_map.get(request.py_request_id)
-        if kv_cache is not None and kv_cache.is_active:
+        if (
+            kv_cache is not None
+            and kv_cache.is_active
+            and not self._received_prompt_unverified(request)
+        ):
             self.try_commit_blocks(request, kv_cache)
         self._forget_state_index(request.py_request_id)
         self._request_id_to_is_dummy.pop(request.py_request_id, None)
