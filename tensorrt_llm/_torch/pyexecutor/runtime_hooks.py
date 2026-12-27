@@ -19,7 +19,7 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     import torch
@@ -198,6 +198,27 @@ class SparseAttentionClasses:
     warmup_scope: Optional[Callable[[Any], Any]] = None
     # Replaces the sparse indexer prewarm the decoder warmup runs (called with the runner and its KV cache manager).
     indexer_prewarm: Optional[Callable[[Any, Any], None]] = None
+
+
+@dataclass(frozen=True)
+class CtxSrptAging:
+    """Shortest-uncached-first aging a model sets in place of ``RuntimeHooks.ctx_srpt_aging=True`` (see it)."""
+
+    # The scheduling passes after which a waiting context request ages. TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
+    max_wait_passes: int = 600
+    # Count the wait from the request's last prefill advance instead of from its arrival (see
+    # KVCacheV2Scheduler._order_ctx_aged_from_progress).
+    from_progress: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_wait_passes, bool)
+            or not isinstance(self.max_wait_passes, int)
+            or (self.max_wait_passes < 1)
+        ):
+            raise ValueError(
+                f"CtxSrptAging.max_wait_passes must be an integer >= 1, got {self.max_wait_passes!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -537,10 +558,11 @@ class RuntimeHooks:
     ctx_only_preemption: bool = False
     # Shortest-uncached-first aging (from arrival: 600 passes or 120 s, one aged slot) and protection of started
     # context requests from first-chunk preemption. Passed to the KV cache manager V2 scheduler;
-    # TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it either way (0 turns it off).
+    # TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it either way (0 turns it off). A CtxSrptAging sets the threshold and
+    # whether the wait counts from arrival or from the last prefill advance.
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
-    ctx_srpt_aging: bool = False
+    ctx_srpt_aging: Union[bool, CtxSrptAging] = False
     # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
     # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
     # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.

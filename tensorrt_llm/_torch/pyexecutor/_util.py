@@ -124,7 +124,7 @@ from .py_executor import PyExecutor, PyExecutorResources
 from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                KVCacheManager, PeftCacheManager,
                                ResourceManager, ResourceManagerType)
-from .runtime_hooks import runtime_hooks_of
+from .runtime_hooks import CtxSrptAging, runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
@@ -6538,7 +6538,13 @@ def create_py_executor_resources(
             # (a disaggregated context worker).
             preempt_least_prefill_progress=model_hooks.ctx_only_preemption
             and is_disagg,
-            srpt_aging=model_hooks.ctx_srpt_aging,
+            srpt_aging=model_hooks.ctx_srpt_aging is not False,
+            srpt_max_wait_passes=(model_hooks.ctx_srpt_aging.max_wait_passes
+                                  if isinstance(model_hooks.ctx_srpt_aging,
+                                                CtxSrptAging) else None),
+            srpt_aging_from_progress=(
+                isinstance(model_hooks.ctx_srpt_aging, CtxSrptAging)
+                and model_hooks.ctx_srpt_aging.from_progress),
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
