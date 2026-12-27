@@ -463,6 +463,8 @@ class ErgoDSparkWorker(DSparkWorker):
         sharded = self._sharded
         return (
             sharded is not None
+            # Captured steps only: an eager step could compile a kernel on one rank while its peers wait.
+            and attn_metadata.is_cuda_graph
             and spec_metadata.is_all_temperature_only
             and attn_metadata.num_contexts == 0
             and 1 <= attn_metadata.num_seqs <= sharded.max_rows
