@@ -161,6 +161,39 @@ def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
+def test_context_promotion_preserves_mamba2_state_reset(zero_draft_spec: bool) -> None:
+    """Only Nemotron-H's context forward starts a fresh slot from zero Mamba2 state, so a
+    one-token prompt stays a context row instead of decoding from the slot's previous state."""
+    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
+
+    model = NemotronHForCausalLM.__new__(NemotronHForCausalLM)
+    torch.nn.Module.__init__(model)
+
+    spec_config = (
+        MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
+        if zero_draft_spec
+        else None
+    )
+    graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+    batch.generation_requests = [_make_request_stub(11)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None),
+        enable_spec_decode=zero_draft_spec,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == frozenset()
+    assert graph_batch is batch
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("runner_type", "graphs_path"),
     [
