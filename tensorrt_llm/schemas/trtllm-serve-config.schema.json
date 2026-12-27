@@ -1479,7 +1479,7 @@
             }
           ],
           "default": null,
-          "description": "List of target model layer indices whose hidden states are captured for cross-attention in the draft model. If None, read from the draft model config (dflash_config.target_layer_ids).",
+          "description": "List of target model layer indices whose hidden states are captured for cross-attention in the draft model. If None, read from the draft model config (dflash_config.target_layer_ids). Must be a non-empty list of unique non-negative integer literals (booleans and floats are rejected).",
           "title": "Target Layer Ids"
         },
         "use_rejection_sampling": {
@@ -1899,7 +1899,7 @@
             }
           ],
           "default": null,
-          "description": "Target model layer indices whose hidden states are captured for cross-attention in the draft model. If None, read from the draft model config (dspark_target_layer_ids).",
+          "description": "Target model layer indices whose hidden states are captured for cross-attention in the draft model. If None, read from the draft model config (dspark_target_layer_ids). Must be a non-empty list of unique non-negative integer literals (booleans and floats are rejected).",
           "title": "Target Layer Ids"
         },
         "use_ancestral_draft_sampling": {

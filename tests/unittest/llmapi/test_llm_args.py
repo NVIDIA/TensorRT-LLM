@@ -1997,7 +1997,7 @@ def test_dspark_target_layer_ids_order_mismatch_rejected(tmp_path):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cfg_cls", [DFlashDecodingConfig, DSparkDecodingConfig])
-@pytest.mark.parametrize("bad_ids", [[], [1, 1], [-1], [True]])
+@pytest.mark.parametrize("bad_ids", [[], [1, 1], [-1], [True], [2.0]])
 def test_target_layer_ids_invalid_config_rejected(cfg_cls, bad_ids) -> None:
     with pytest.raises(ValueError):
         cfg_cls(max_draft_len=5, target_layer_ids=bad_ids)
@@ -2016,20 +2016,22 @@ def test_dflash_target_layer_ids_resolved_from_checkpoint(tmp_path) -> None:
 
 
 @pytest.mark.cpu_only
-def test_dflash_target_layer_ids_matching_override_accepted(tmp_path) -> None:
+@pytest.mark.parametrize("override", [[2, 9], [9, 2]])
+def test_dflash_target_layer_ids_matching_override_accepted(
+        tmp_path, override) -> None:
     (tmp_path / "config.json").write_text(
         json.dumps({"dflash_config": {
             "target_layer_ids": [2, 9]
         }}))
     spec_cfg = DFlashDecodingConfig(max_draft_len=3,
                                     speculative_model=str(tmp_path),
-                                    target_layer_ids=[2, 9])
+                                    target_layer_ids=override)
     spec_cfg.resolve_from_checkpoint()
     assert spec_cfg.target_layer_ids == [2, 9]
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("override", [[2], [1, 8], [9, 2]])
+@pytest.mark.parametrize("override", [[2], [1, 8]])
 def test_dflash_target_layer_ids_checkpoint_mismatch_rejected(
         tmp_path, override) -> None:
     (tmp_path / "config.json").write_text(

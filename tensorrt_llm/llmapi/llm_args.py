@@ -5308,7 +5308,9 @@ class DFlashDecodingConfig(DecodingBaseConfig):
         description=
         "List of target model layer indices whose hidden states are captured "
         "for cross-attention in the draft model. If None, read from the draft "
-        "model config (dflash_config.target_layer_ids).")
+        "model config (dflash_config.target_layer_ids). Must be a non-empty "
+        "list of unique non-negative integer literals (booleans and floats "
+        "are rejected).")
 
     context_recompute_tail: Optional[int] = Field(
         default=0,
@@ -5398,15 +5400,19 @@ class DFlashDecodingConfig(DecodingBaseConfig):
         if self.target_layer_ids is None:
             if ckpt_layer_ids is not None:
                 self.target_layer_ids = ckpt_layer_ids
-        elif ckpt_layer_ids is not None and list(
-                self.target_layer_ids) != ckpt_layer_ids:
-            raise ValueError(
-                "DFlash target_layer_ids must match the checkpoint's "
-                "dflash_config.target_layer_ids exactly (the draft "
-                "projection weights are trained for that specific layer set); "
-                f"got override {self.target_layer_ids} but the checkpoint "
-                f"specifies {ckpt_layer_ids}. Leave target_layer_ids unset to "
-                "use the checkpoint value.")
+        elif ckpt_layer_ids is not None:
+            if sorted(self.target_layer_ids) != sorted(ckpt_layer_ids):
+                raise ValueError(
+                    "DFlash target_layer_ids must match the checkpoint's "
+                    "dflash_config.target_layer_ids layer set (the draft "
+                    "projection weights are trained for that specific layer "
+                    f"set); got override {self.target_layer_ids} but the "
+                    f"checkpoint specifies {ckpt_layer_ids}. Leave "
+                    "target_layer_ids unset to use the checkpoint value.")
+            # Generic DFlash sorts layers_to_capture (project_captures is
+            # DSpark-only), so a reordered override selects the same layers;
+            # canonicalize to checkpoint order.
+            self.target_layer_ids = ckpt_layer_ids
         if self.mask_token_id is None:
             mask_id = dflash_cfg.get("mask_token_id")
             if mask_id is not None:
@@ -5502,7 +5508,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         description=
         "Target model layer indices whose hidden states are captured for "
         "cross-attention in the draft model. If None, read from the draft model "
-        "config (dspark_target_layer_ids).")
+        "config (dspark_target_layer_ids). Must be a non-empty list of unique "
+        "non-negative integer literals (booleans and floats are rejected).")
 
     @field_validator("target_layer_ids", mode="before")
     @classmethod
