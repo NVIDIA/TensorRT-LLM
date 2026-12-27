@@ -45,11 +45,12 @@ def cluster_sync(*, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def st_pkt(addr, word, tag, *, loc=None, ip=None) -> None:
-    """One 8-byte packet: a 32-bit word and the epoch tag that marks it valid."""
+    """One 8-byte packet: a 32-bit word and the epoch tag that marks it valid, in one single-copy-atomic store
+    (a two-element vector store is two accesses, so a poll could pair the new tag with the old word)."""
     _asm(
         None,
         [_l(addr, loc, ip), _i(word, loc, ip), _i(tag, loc, ip)],
-        "st.volatile.global.v2.b32 [$0], {$1, $2};",
+        "{\n\t.reg .b64 v;\n\tmov.b64 v, {$1, $2};\n\tst.relaxed.sys.global.b64 [$0], v;\n\t}",
         "l,r,r,~{memory}",
         True,
         loc,
@@ -63,10 +64,11 @@ def poll_pkt(addr, tag, timeout_ns, *, loc=None, ip=None):
     out = _asm(
         llvm.StructType.get_literal([T.i32()] * 2),
         [_l(addr, loc, ip), _i(tag, loc, ip), _l(timeout_ns, loc, ip)],
-        "{\n\t.reg .pred p, q;\n\t.reg .u64 t0, t1;\n\t.reg .b32 lo, hi;\n\t"
+        "{\n\t.reg .pred p, q;\n\t.reg .u64 t0, t1;\n\t.reg .b64 w;\n\t.reg .b32 lo, hi;\n\t"
         "mov.u64 t0, %globaltimer;\n"
         "SHARD_PPOLL:\n\t"
-        "ld.volatile.global.v2.b32 {lo, hi}, [$2];\n\t"
+        "ld.volatile.global.b64 w, [$2];\n\t"
+        "mov.b64 {lo, hi}, w;\n\t"
         "setp.eq.b32 p, hi, $3;\n\t"
         "@p bra SHARD_PDONE;\n\t"
         "mov.u64 t1, %globaltimer;\n\t"
