@@ -317,7 +317,8 @@ def test_forward_async_uses_tp_local_heads_for_qkv_gates_and_output() -> None:
     attention.to_q = torch.nn.Linear(12, 8, bias=False)
     attention.to_k = torch.nn.Linear(12, 8, bias=False)
     attention.to_v = torch.nn.Linear(12, 8, bias=False)
-    attention._attn = _CaptureAsyncAttention()
+    captured = _CaptureAsyncAttention()
+    attention._attn = captured
     attention._bf16_attn = None
     output_projection = _CaptureOutputProjection()
     attention.to_out = torch.nn.ModuleList([output_projection])
@@ -331,15 +332,13 @@ def test_forward_async_uses_tp_local_heads_for_qkv_gates_and_output() -> None:
     )
 
     expected_shape = (1, 3, 2, 4)
-    assert attention.attn.q.shape == expected_shape
-    assert attention.attn.k.shape == expected_shape
-    assert attention.attn.v.shape == expected_shape
-    assert attention.attn.kwargs["gate_compress"].shape == expected_shape
-    assert attention.attn.kwargs["gate_fine"].shape == expected_shape
-    torch.testing.assert_close(
-        attention.attn.kwargs["gate_compress"], gate_compress.view(expected_shape)
-    )
-    torch.testing.assert_close(attention.attn.kwargs["gate_fine"], gate_fine.view(expected_shape))
+    assert captured.q.shape == expected_shape
+    assert captured.k.shape == expected_shape
+    assert captured.v.shape == expected_shape
+    assert captured.kwargs["gate_compress"].shape == expected_shape
+    assert captured.kwargs["gate_fine"].shape == expected_shape
+    torch.testing.assert_close(captured.kwargs["gate_compress"], gate_compress.view(expected_shape))
+    torch.testing.assert_close(captured.kwargs["gate_fine"], gate_fine.view(expected_shape))
     assert output_projection.input.shape == (1, 3, 8)
     assert output.shape == (1, 3, 8)
 

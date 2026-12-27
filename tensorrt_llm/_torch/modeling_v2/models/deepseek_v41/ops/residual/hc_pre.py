@@ -14,7 +14,7 @@ _TILE = 4096
 class HcPre(OpWrapper):
     """`[n, hc, d] x [n, hc] -> [n, d]`: sum over copies of `pre_mix * x`, fp32 accumulate, cast to `x.dtype`."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="decode token, bf16 stream at the model's width",

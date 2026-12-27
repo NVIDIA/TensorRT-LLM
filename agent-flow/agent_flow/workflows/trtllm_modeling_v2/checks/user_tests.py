@@ -146,6 +146,7 @@ def run_user_test(
             unit=test.feature if len(nodes) == 1 else f"{test.feature}.part{index}",
             member=member,
             what="the test's pytest",
+            capture=False,
             launch_world=test.whole_model,
             target_rel=target_rel if test.whole_model else "",
         )

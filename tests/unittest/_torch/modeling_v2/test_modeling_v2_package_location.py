@@ -43,6 +43,7 @@ def _is_git_work_tree_root() -> bool:
             ["git", "-C", str(_REPO), "rev-parse", "--show-toplevel"],
             capture_output=True,
             check=True,
+            timeout=60,
         ).stdout.decode()
     except (OSError, subprocess.CalledProcessError):
         return False
@@ -63,6 +64,7 @@ def _files_mentioning_experimental():
             + ["--", "."]
             + excludes,
             capture_output=True,
+            timeout=60,
         )
         assert listed.returncode in (0, 1), listed.stderr.decode()  # 1: no file matched
         return [_REPO / name for name in listed.stdout.decode().split("\0") if name]

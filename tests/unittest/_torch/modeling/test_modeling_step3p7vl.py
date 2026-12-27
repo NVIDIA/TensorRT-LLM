@@ -49,8 +49,14 @@ text decoder differs.
 import json
 import os
 import unittest
+from unittest.mock import MagicMock
 
+import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    check_multimodal_constructor_admission,
+    tiny_text_config,
+)
 from parameterized import parameterized
 from PIL import Image
 from transformers import PretrainedConfig
@@ -692,6 +698,24 @@ class TestStep3p7VisionTower(unittest.TestCase):
         )
 
 
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models import modeling_step3p7vl
+
+    monkeypatch.setattr(modeling_step3p7vl, "Step3p7ForCausalLM", MagicMock())
+    # The loader builds the vision tower and then moves it to CUDA.
+    monkeypatch.setattr(modeling_step3p7vl.Step3p7VisionTower, "to", lambda tower, device: tower)
+    config = PretrainedConfig(
+        text_config=PretrainedConfig(**tiny_text_config()),
+        vision_config=_make_tiny_vision_config(
+            width=16, heads=1, layers=0, patch_size=2, image_size=4
+        ),
+    )
+    check_multimodal_constructor_admission(
+        "Step3p7ForConditionalGeneration", config, deferred_encoder=True
+    )
+
+
 class TestStep3p7VLRegistration(unittest.TestCase):
     """Verify the Step3p7 multimodal architecture and its encoder are registered."""
 
@@ -719,7 +743,7 @@ class TestStep3p7VLRegistration(unittest.TestCase):
 
         # ``register_input_processor`` stamps the model_type onto the processor
         # class; the placeholder is the OOV-rewritten ``<im_patch>`` token.
-        self.assertEqual(Step3p7VLInputProcessor._registered_model_type, "step3p7")
+        self.assertEqual(vars(Step3p7VLInputProcessor)["_registered_model_type"], "step3p7")
 
 
 class TestStep3p7VLCheckpoint(unittest.TestCase):

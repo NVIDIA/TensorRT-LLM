@@ -53,11 +53,15 @@ from ...common.expmath import (
 )
 from ...common.mem import sptr, store_vector
 from ...constants import SUBNORMAL_ULPS
+from ..ptx import opaque_i32
 from ..tmem import ld_tmem_f32, st_tmem_f32
 
 # The score-scale floor of this family: log2 of the smallest multiplier of the raw scores the landing takes exactly,
 # a power of two from 1 / SUBNORMAL_ULPS up (I-ExpCast above); the preparation raises the score scale to at least it.
 MIN_SCORE_LOG2 = -(SUBNORMAL_ULPS.bit_length() - 1)
+# A far anchor is an anchor at least 2^16 log2 units from zero, the ONE_FMA_ANCHOR_LIMIT of sm120. The subnormal
+# anchor bias of a far anchor is not exact, so softmax_step subtracts the anchor from the scores of the row first.
+FAR_ANCHOR_LOG2 = 2.0**16
 
 
 class SoftmaxRole:
@@ -156,10 +160,20 @@ class SoftmaxRole:
         row_max_safe = cutlass.select_(moved, tile_row_max, old_row_max)
         # the addend takes the subnormal multiplier of the exp, and 15 is the exponent bias of the f16 pattern: the
         # anchor score maps exactly onto s_P = 2^p_prescale_log2 (exact in the P format)
+        anchor_bias = subnormal_anchor_bias(row_max_safe, scale_sub, self.p_prescale_log2)
+        far = (row_max_safe - row_max_safe == Float32(0.0)) & (
+            cute.math.absf(row_max_safe) * score_scale >= Float32(FAR_ANCHOR_LOG2)
+        )
+        if cute.arch.vote_ballot_sync(far) != 0:
+            origin = Float32(cutlass.select_(far, row_max_safe, Float32(0.0)))
+            for i in cutlass.range_constexpr(cute.size(tTMEM_LOADrS)):
+                tTMEM_LOADrS[i] = tTMEM_LOADrS[i] - origin
+            bias = Float32((15 + self.p_prescale_log2) * SUBNORMAL_ULPS * 2.0**-149)
+            anchor_bias = Float32(cutlass.select_(far, bias, anchor_bias))
         self.exp_cast(
             tTMEM_LOADrS,
             tTMEM_STORErS_x4,
-            (scale_sub, subnormal_anchor_bias(row_max_safe, scale_sub, self.p_prescale_log2)),
+            (scale_sub, anchor_bias),
         )
         # Rare: the anchor moved for a row of this warp -> rescale O_j once PV_j(i-1) has landed, before P_j(i) is
         # published (PV_j(i) accumulates on top of it). Rows that kept their anchor, or start a work tile, use 1.
@@ -467,10 +481,14 @@ class SoftmaxRole:
                 )
             _, mma_si_consumer, si_epi_producer, pi_mma_producer, o_phase = pipeline_args_
             # the open batch's block sums once the last PV completed, for the means MMA of the last batch, and the
-            # row sum of P into column 128 of O_j for the epilogue
+            # row sum of P into column 128 of O_j for the epilogue (with lse, the final anchor first, into column
+            # 136, where the PVs add zero)
             cute.arch.mbarrier_wait(o_done_ptr, o_phase ^ 1)
             tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
             row_max, row_sum = stats_args
+            if cutlass.const_expr(self.lse and not self.split):
+                # from an opaque address: the compiler does not keep it live across work tiles
+                st_tmem_f32(opaque_i32(vs_row[2]) + 8, [row_max])
             sums = self.vs_load(vs_row)
             self.vs_put(vs_row, sums)
             cute.arch.fence_view_async_shared()

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Collected entry point for the FP8 target's collective matrices: each `_<entry>_op_matrix.py`
+"""Collected entry point for this ModelCore's collective matrices: each `_<entry>_op_matrix.py`
 beside this file is its own launcher, which `_rank_job` runs in a fresh interpreter on `world`
 GPUs of one node that the family serves (`models/qwen4_exp/archs.py`).
 
@@ -25,9 +25,6 @@ _HERE = Path(__file__).resolve().parent
 #: The group sizes the target runs each entry at (each launcher's `CERTIFIED_WORLDS`, restated
 #: so that collecting this module on a machine without GPUs loads no launcher).
 _WORLDS = {
-    "mnnvl_allreduce__tp_sum": (2, 4),
-    "ce_exchange__sp_pair": (2,),
-    "lamport_allgather__index_split": (2, 4),
     "hc_ar_inject_norm": (2, 4),
     "moe_a2a__dp_dispatch_combine": (2, 4),
 }

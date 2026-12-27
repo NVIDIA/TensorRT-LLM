@@ -59,15 +59,18 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
     DeepSeekSparseAttentionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    SchedulerConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
 )
@@ -282,14 +285,15 @@ def _make_reserve_creator(
     )
     # Match ModelLoader: the model receives the effective, normalized config
     # from TorchLlmArgs rather than retaining the caller's input object.
-    model.model_config.multimodal_config = llm_args.multimodal_config
+    model.model_config = model.model_config.copy_with(
+        multimodal_config=llm_args.multimodal_config, disable_mm_encoder=disable_mm_encoder
+    )
     if isinstance(model, MultimodalModelMixin):
         cache_bytes = mm_encoder_output_budget_bytes or 0
         if model.encoder_cache_active:
-            cache_bytes = max(
-                cache_bytes,
-                model.model_config.multimodal_config.encoder_cache_max_bytes,
-            )
+            multimodal_config = model.model_config.multimodal_config
+            assert multimodal_config is not None
+            cache_bytes = max(cache_bytes, multimodal_config.encoder_cache_max_bytes)
         model._initialize_multimodal_encoder_cache(cache_bytes)
     item_scheduling = mm_encoder_output_budget_bytes is not None
     model_engine = _ModelEngine(
@@ -582,7 +586,7 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
 def test_encoder_profiling_counts_gathered_inputs_of_shared_encoder_tp(collective, monkeypatch):
     input_bytes = 4 << 20
 
-    class _Model(MultimodalModelMixin):
+    class _Model(MultimodalModelMixin, torch.nn.Module):
         def encode_multimodal_inputs(self, multimodal_params):
             self.allocated_in_forward = torch.cuda.memory_allocated()
             return torch.zeros(4, 4, device="cuda")
@@ -632,7 +636,9 @@ def _make_creator(
     c._speculative_config = None
     c._dummy_reqs = dummy_reqs
 
-    c._mapping = Mock(enable_attention_dp=enable_attention_dp, tp_size=tp_size, cp_config={})
+    c._mapping = Mapping(
+        world_size=tp_size, tp_size=tp_size, enable_attention_dp=enable_attention_dp
+    )
 
     c._llm_args = Mock(disable_overlap_scheduler=True)
 
@@ -1224,8 +1230,7 @@ def test_v2_cache_size_per_token_models_generation_swa_cost(preemption):
         def get_num_attention_layers(self):
             return 3
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [0, 1, 2]
+    mapping = Mapping()
 
     no_scratch_size_per_token = CacheCost.from_raw(
         KVCacheManagerV2.get_cache_size_per_token(
@@ -1276,8 +1281,7 @@ def test_v2_static_cache_size_preserves_window_pattern_phase_across_pp(max_seq_l
         def get_num_attention_layers(self) -> int:
             return 5
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [3]
+    mapping = Mapping(world_size=5, pp_size=5, rank=3)
 
     cache_cost = CacheCost.from_raw(
         KVCacheManagerV2.get_cache_size_per_token(
@@ -1310,8 +1314,7 @@ def test_v2_cache_size_per_token_charges_reuse_window_lookahead():
     class UnsupportedKVCacheManagerV2(KVCacheManagerV2):
         _supports_reuse_match_backoff = False
 
-    mapping = Mock(enable_attention_dp=False, tp_size=1)
-    mapping.pp_layers.return_value = [0]
+    mapping = Mapping()
     spec_config = MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True)
     kwargs = dict(
         tokens_per_block=64,
@@ -1527,6 +1530,7 @@ def test_v2_layer_spec_costing_preserves_sink_and_reuse_policy() -> None:
     manager._has_cp_helix = False
     manager.max_attention_window_vec = [128, 128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 2
     manager.max_num_tokens = 256
     manager._generation_kv_capacity_headroom = 1
@@ -1639,6 +1643,7 @@ def test_v2_quota_from_max_tokens_models_context_swa_scratch(preemption):
     manager.pp_layers = [4, 5, 6]
     manager.max_attention_window_vec = [128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 4
     manager.gen_preemption_headroom = 2 if preemption else 0
     manager.max_num_tokens = 1000
@@ -2319,9 +2324,12 @@ def test_manager_estimation_clamps_only_temporary_avg_seq_len(
     assert kv_cache_config.avg_seq_len == 2055
 
 
-def _one_model_draft_creator(target_pool_ratio, mapping, draft_config) -> KvCacheCreator:
+def _one_model_draft_creator(
+    target_pool_ratio, mapping, draft_config, *, hooks: RuntimeHooks | None = None
+) -> KvCacheCreator:
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = Mock(max_cuda_graph_batch_size=4)
+    creator._model_engine.model.runtime_hooks = hooks
     # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
     creator._model_engine.model.draft_model.draft_kv_dtype = None
     creator._kv_cache_config = KvCacheConfig(
@@ -2381,6 +2389,30 @@ def _create_one_model_draft_manager(creator: KvCacheCreator, **kwargs) -> Mock:
     ):
         creator._create_one_model_draft_kv_cache_manager(creator._max_seq_len, **kwargs)
     return create_manager
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_target_and_separate_draft_share_the_numa_hook(enabled: bool) -> None:
+    creator = _one_model_draft_creator(
+        None, Mapping(), None, hooks=RuntimeHooks(numa_local_pinned_buffers=enabled)
+    )
+    creator._model_engine.model.model_config.pretrained_config.num_hidden_layers = 1
+    creator._sparse_attention_config = None
+    with (
+        patch.object(creator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2),
+        patch.object(creator, "_should_create_separate_draft_kv_cache", return_value=True),
+        patch.object(creator, "_should_unify_dflash_kv_cache", return_value=False),
+        patch.object(creator, "_enable_kv_cache_stats", return_value=False),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util._create_kv_cache_manager", return_value=None
+        ) as target,
+    ):
+        creator._create_kv_cache_manager(estimating_kv_cache=True)
+    draft = _create_one_model_draft_manager(creator, estimating_kv_cache=True)
+
+    assert target.call_args.kwargs["numa_local_pinned_buffers"] is enabled
+    assert draft.call_args.kwargs["model_engine"] is None
+    assert draft.call_args.kwargs["numa_local_pinned_buffers"] is enabled
 
 
 def test_separate_one_model_draft_normalizes_target_pool_ratio() -> None:
@@ -2484,6 +2516,10 @@ def _create_manager_and_capture_config(
             assert kwargs.get("shared_draft_block_width") == factory_overrides.get(
                 "shared_draft_block_width"
             )
+            if factory_overrides.get("numa_local_pinned_buffers"):
+                assert kwargs["numa_local_pinned_buffers"] is True
+            else:
+                assert "numa_local_pinned_buffers" not in kwargs
 
     model_config = Mock()
     model_config.pretrained_config = pretrained
@@ -2535,6 +2571,16 @@ def _mixed_schedule_pretrained(layer_types: list[str], **overrides: object) -> S
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_v2_factory_forwards_numa_only_when_enabled(enabled: bool) -> None:
+    _create_manager_and_capture_config(
+        _mixed_schedule_pretrained([_FULL]),
+        KvCacheConfig(),
+        max_seq_len=128,
+        numa_local_pinned_buffers=enabled,
+    )
 
 
 @pytest.mark.parametrize("publish_model_geometry", [False, True])
@@ -2882,8 +2928,12 @@ def test_create_kv_cache_manager_preserves_explicit_storage_specs(
     )
 
 
-@pytest.mark.parametrize("attention_dp", [False, True])
-def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None:
+@pytest.mark.parametrize(
+    "attention_dp,cp_size,local_heads", [(False, 1, 2), (True, 1, 4), (False, 2, 1)]
+)
+def test_unified_layout_uses_model_provided_geometry(
+    attention_dp: bool, cp_size: int, local_heads: int
+) -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(
             num_attention_heads=16, num_key_value_heads=8, head_dim=128
@@ -2893,10 +2943,12 @@ def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None
         * 3,
     )
     creator = object.__new__(KvCacheCreator)
-    creator._mapping = SimpleNamespace(tp_size=2, enable_attention_dp=attention_dp)
+    creator._mapping = Mapping(
+        world_size=2 * cp_size, tp_size=2, cp_size=cp_size, enable_attention_dp=attention_dp
+    )
 
     assert creator._dflash_kv_layout(model_config, torch.bfloat16) == (
-        4 if attention_dp else 2,
+        local_heads,
         256,
         DataType.BF16,
         False,
@@ -2910,7 +2962,7 @@ def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None
 
 def test_profiling_failure_releases_resources_and_restores_response_state():
     creator = object.__new__(KvCacheCreator)
-    creator._mapping = SimpleNamespace(cp_config={})
+    creator._mapping = Mapping()
     creator._kv_cache_config = SimpleNamespace(free_gpu_memory_fraction=0.9)
     creator._skip_est = False
     creator._dummy_reqs = []
@@ -2990,6 +3042,7 @@ def _make_v2_field_creator(
     [
         {"remote_cache_config": {"directory": "/shared/dir", "donor": {"size": 1 << 30}}},
         {"defer_generation_only_release": True},
+        {"disagg_gen_prealloc_tokens": 96},
     ],
 )
 def test_v2_only_kv_cache_fields_reject_a_v1_manager(field) -> None:
@@ -3069,9 +3122,7 @@ def _make_helix_estimation_creator(tpb: int, cp: int, is_disagg: bool) -> KvCach
     c = _make_creator(
         tpb, [_make_mock_request(3) for _ in range(2)], enable_attention_dp=False, tp_size=1
     )
-    c._mapping = Mock(
-        enable_attention_dp=False, tp_size=1, cp_size=cp, cp_config={"cp_type": CpType.HELIX}
-    )
+    c._mapping = Mapping(world_size=cp, cp_size=cp, cp_config={"cp_type": CpType.HELIX})
     c._is_disagg = is_disagg
     return c
 
@@ -3087,21 +3138,31 @@ def test_agg_helix_estimation_counts_ledger_blocks() -> None:
 
 
 def test_disagg_helix_estimation_rejected() -> None:
-    """Estimation supports context parallelism only for aggregated Helix."""
+    """Disaggregated Helix uses fraction sizing."""
     c = _make_helix_estimation_creator(4, 2, is_disagg=True)
-    with pytest.raises(ValueError, match="only for aggregated Helix"):
+    with pytest.raises(ValueError, match="Ulysses and aggregated Helix"):
         c._get_token_num_for_estimation()
 
 
-@pytest.mark.parametrize("is_disagg", [False, True])
-def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: bool) -> None:
-    """Aggregated helix sizes the KV budget from the measured peak, like a
-    model without CP; disaggregated helix keeps fraction sizing."""
+@pytest.mark.parametrize(
+    "cp_type,cp_size,is_disagg",
+    [
+        (CpType.HELIX, 2, False),
+        (CpType.HELIX, 2, True),
+        (CpType.HELIX, 1, True),
+        (CpType.RING, 1, False),
+    ],
+)
+def test_cache_estimation_uses_fraction_only_for_active_disagg_helix(
+    cp_type: CpType, cp_size: int, is_disagg: bool
+) -> None:
+    """A CP setting on a single rank must leave profiling enabled."""
     kv_cache_config = KvCacheConfig(enable_block_reuse=False)
     model_engine = Mock()
     model_engine.model.model_config.attn_backend = "TRTLLM"
     model_engine.model.model_config.is_encoder_decoder = False
     model_engine.model.model_config.quant_config = None
+    model_engine.model.model_config.pretrained_config.architectures = None
     model_engine.attn_runtime_features = AttentionRuntimeFeatures(chunked_prefill=True)
     model_engine.mm_encoder_output_budget_bytes = None
     model_engine.mm_encoder_cache = None
@@ -3110,7 +3171,7 @@ def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: 
     ):
         creator = KvCacheCreator(
             model_engine=model_engine,
-            mapping=Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
+            mapping=Mapping(world_size=cp_size, cp_size=cp_size, cp_config={"cp_type": cp_type}),
             net_max_seq_len=4096,
             kv_connector_manager=None,
             max_num_tokens=256,
@@ -3158,7 +3219,7 @@ def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: 
         estimating = creator.try_prepare_estimation()
         creator.configure_kv_cache_capacity(py_executor if estimating else None)
 
-    if is_disagg:
+    if is_disagg and cp_size > 1:
         assert not estimating
         py_executor.start_worker.assert_not_called()
         assert kv_cache_config.max_gpu_total_bytes == int(768 * 0.9)  # fraction of free
@@ -3405,7 +3466,9 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         HostCacheTierConfig,
     )
 
-    def _make_v2_stub(*, with_host_tier: bool = True) -> KVCacheManagerV2:
+    def _make_v2_stub(
+        *, with_host_tier: bool = True, initial_gpu_quota: int = 64 << 20
+    ) -> KVCacheManagerV2:
         mgr = object.__new__(KVCacheManagerV2)
         mgr.mapping = Mapping()
         mgr.is_estimating_kv_cache = True
@@ -3437,7 +3500,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         mgr.conversation_manager = None
         mgr._sharing = None
 
-        quotas = {GPU_LEVEL: 64 << 20}
+        quotas = {GPU_LEVEL: initial_gpu_quota}
         tiers: list[object] = [GpuCacheTierConfig(quota=quotas[GPU_LEVEL])]
         if with_host_tier:
             quotas[CACHE_LEVEL1] = 64 << 20
@@ -3528,7 +3591,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
 
     # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
     #     and credits back the resident host allocation before sizing.
-    igpu_mgr = _make_v2_stub(with_host_tier=True)
+    igpu_mgr = _make_v2_stub(with_host_tier=True, initial_gpu_quota=16 << 30)
     igpu_cfg = KvCacheConfig(
         use_kv_cache_manager_v2=True,
         max_gpu_total_bytes=60 << 30,
@@ -3702,6 +3765,14 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         "tensorrt_llm._torch.pyexecutor._util._derive_v2_layer_type_attention_windows",
         return_value=None,
     ):
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+        # An explicit GUARANTEED_NO_EVICT rebuilds the serving manager, which sets up the
+        # completion ledger at construction; the policy's default value does not.
+        creator._llm_args.scheduler_config = SchedulerConfig(
+            capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+        )
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+        creator._llm_args.scheduler_config = SchedulerConfig()
         assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
 
     # Pool generation bump invalidates cached FMHA pool views on the same manager object.

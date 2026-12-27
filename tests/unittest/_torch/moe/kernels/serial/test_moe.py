@@ -79,7 +79,7 @@ def test_situ_runner_has_valid_configs(num_tokens, get_tactics):
     tactic list here means the whole path is unreachable.
 
     Numerics and launch evidence for both families live in
-    tests/unittest/_torch/moe/test_kimi_k3_situ_moe.py.
+    tests/unittest/_torch/moe/models/kimi_k3/test_kimi_k3_situ_moe.py.
     """
     assert get_tactics(
         num_tokens), f"No valid SiTu tactic for num_tokens={num_tokens}"

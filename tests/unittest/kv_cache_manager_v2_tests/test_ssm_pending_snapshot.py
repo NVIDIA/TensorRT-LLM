@@ -89,8 +89,8 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 with temporary_sys_path(_TEST_DIR):
+    from _kvcm2_test_kernels import fill_values
     from fake_engine import FakeEngine, Step
-    from kernels import fill_values
 
 
 class TestPendingSsmSnapshot(unittest.TestCase):

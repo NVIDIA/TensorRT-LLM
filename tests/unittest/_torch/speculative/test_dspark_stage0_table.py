@@ -4,6 +4,9 @@
 bit for bit and in CUDA-graph replays, what an attention-TP rank's stage 0 computes for one
 request without the table: draft block inputs, entry boundary, ``dspark_attention_forward_tp``."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -201,3 +204,154 @@ def test_stage0_table_gather_matches_production_stage0(monkeypatch, block):
 
         table.q_nope[0, 0, 0] += 1.0
         assert not check_stage0_table(table, w, freqs_cis, noise, block)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Requires SM103",
+)
+@pytest.mark.parametrize("block", [BLOCK, 8])
+@torch.inference_mode()
+def test_sm103_fused_stage0_replay_preserves_inputs(block):
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+        dspark_draft_block_inputs,
+    )
+    from tensorrt_llm._torch.models.dspark_stage0_table import (
+        Stage0Table,
+        stage0_block_inputs,
+        stage0_gather,
+    )
+    from tensorrt_llm._torch.models.modeling_dspark import precompute_dspark_freqs_cis
+
+    vocab = 19
+    noise = vocab - 1
+    gen = torch.Generator(device="cuda").manual_seed(6)
+    table = Stage0Table(vocab, HEADS, HEAD_DIM, ROPE, "cuda", hc_mult=HC)
+    table.modes = dict(q_re=2, q_im=1, kv_re=0, kv_im=2)
+    table.coeff_ready = block != 8
+    for buffer in (table.q_nope, table.q_rope, table.kv_nope, table.kv_rope, table.coeff):
+        buffer.normal_(generator=gen)
+    weights = torch.randn((vocab, HIDDEN), dtype=torch.bfloat16, device="cuda", generator=gen)
+    freqs = precompute_dspark_freqs_cis(ROPE, 128, device="cuda")
+    bonus = torch.zeros(1, dtype=torch.int64, device="cuda")
+    start = torch.zeros_like(bonus)
+
+    if not torch.ops.trtllm.dspark_stage0_sm103_supported():
+        assert stage0_block_inputs(table, bonus, start, weights, freqs, noise, block, HC) is None
+        return
+
+    torch.library.opcheck(
+        torch.ops.trtllm.dspark_stage0_sm103.default,
+        (
+            bonus,
+            start,
+            weights,
+            torch.view_as_real(freqs).flatten(1),
+            table.q_nope,
+            table.q_rope,
+            table.kv_nope,
+            table.kv_rope,
+            table.coeff if table.coeff_ready else None,
+            block,
+            HC,
+            noise,
+            [2, 1, 0, 2],
+            False,
+        ),
+        test_utils=("test_faketensor",),
+    )
+
+    def fused():
+        result = stage0_block_inputs(table, bonus, start, weights, freqs, noise, block, HC)
+        assert result is not None
+        return result
+
+    def assert_same(got, want):
+        if isinstance(want, tuple):
+            for left, right in zip(got, want, strict=True):
+                assert_same(left, right)
+        elif want is None:
+            assert got is None
+        else:
+            assert got.dtype == want.dtype
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+    fused()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        inputs, (query, kv, coeffs), rope = fused()
+    for token, position in ((0, 0), (noise, 17), (-1, 119), (vocab, 43)):
+        bonus.fill_(token)
+        start.fill_(position)
+        graph.replay()
+        expected = dspark_draft_block_inputs(
+            bonus,
+            start,
+            weights,
+            freqs,
+            block_size=block,
+            noise_token_id=noise,
+            hc_mult=HC,
+            pre_mix=True,
+        )
+        assert expected is not None
+        expected_rope = torch.view_as_real(expected[2][1]).reshape(block, ROPE // 2, 2)
+        want_q, want_kv, want_rope, want_coeffs = stage0_gather(
+            table, bonus, expected_rope, noise, block
+        )
+        assert_same(inputs, expected)
+        assert_same((query, kv, coeffs, rope), (want_q, want_kv, want_coeffs, want_rope))
+
+
+@pytest.mark.parametrize("native_available", [True, False])
+def test_sm103_stage0_automatically_dispatches_and_falls_back(monkeypatch, native_available):
+    from tensorrt_llm._torch.models import dspark_stage0_table, modeling_dspark
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
+
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    torch.nn.Module.__init__(model)
+    model.block_size = 1
+    model.hc_mult = 4
+    model.noise_token_id = 0
+    model.embed_tokens = SimpleNamespace(tp_size=1, weight=torch.empty(1, 1))
+    model.mtp_layers = [SimpleNamespace(_dspark_attn={})]
+    model._tp_attention_ready = True
+    model._stage0_table = Mock(spec=dspark_stage0_table.Stage0Table)
+    model._stage0_table_for = Mock(return_value=model._stage0_table)
+    model._fuses_moe_boundary = Mock(return_value=False)
+    model._dspark_freqs_table = Mock()
+    model._tp_attention_step = Mock()
+    model.forward_head = Mock()
+
+    hidden = torch.empty(1, 1, 4, 1)
+    ids = torch.zeros(1, dtype=torch.long, device="cuda")
+    freqs = torch.ones(1, 1, 1, dtype=torch.complex64)
+    mix = torch.ones(1, 1, 4, 1)
+    inputs = (hidden, ids, (freqs, freqs), mix)
+    query, kv, rope = torch.empty(1), torch.empty(1), torch.empty(1)
+    coeffs = (torch.ones(1, 4, 1), torch.ones(1, 4, 1), torch.ones(1, 4, 4))
+    fused = Mock(return_value=(inputs, (query, kv, coeffs), rope) if native_available else None)
+    prepare = Mock(return_value=inputs)
+    gather = Mock(return_value=(query, kv, rope, coeffs))
+    model._forward_stage = Mock(return_value=(hidden, mix))
+    monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(modeling_dspark, "_get_dspark_arch_str", lambda: "sm_103")
+    monkeypatch.setattr(modeling_dspark, "dspark_draft_block_inputs", prepare)
+    monkeypatch.setattr(dspark_stage0_table, "stage0_block_inputs", fused)
+    monkeypatch.setattr(dspark_stage0_table, "stage0_gather", gather)
+
+    model.forward_batched(
+        None,
+        ids,
+        ids,
+        kv_windows=torch.empty(1, 1, 1, 1),
+        block_tables=ids,
+        valid_len=ids,
+        main_kv_written=True,
+    )
+
+    forwarded = model._forward_stage.call_args.kwargs["stage0"]
+    assert forwarded[0] is query and forwarded[1] is kv
+    assert forwarded[2] is coeffs
+    fused.assert_called_once()
+    assert prepare.call_count == gather.call_count == int(not native_available)

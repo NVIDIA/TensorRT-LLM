@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <cuda.h>
 #include <fstream>
@@ -35,6 +36,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -145,9 +147,26 @@ bool hostHasMultipleNumaNodes()
 //! container falls back to first touch.
 void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode, bool allowRemoteFallback)
 {
-    if (numa_available() < 0)
+    bool const available = numa_available() >= 0;
+    int const maxNode = available ? numa_max_node() : -1;
+    int const gpuNode
+        = (available && maxNode >= 1) ? runtime::TopologyDetector::getInstance().getCurrentGpuNumaId() : -1;
+    detail::bindRangeToNumaNode(addr, size, numaNode, allowRemoteFallback, gpuNode,
+        available ? false : hostHasMultipleNumaNodes(), available, maxNode);
+}
+
+} // namespace
+
+namespace detail
+{
+
+NumaPolicyOutcome bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode,
+    bool allowRemoteFallback, int gpuNode, bool hasMultipleNumaNodes, bool libnumaAvailable, int maxNode,
+    MbindFn mbindFn)
+{
+    if (!libnumaAvailable)
     {
-        if (!allowRemoteFallback && hostHasMultipleNumaNodes())
+        if (!allowRemoteFallback && hasMultipleNumaNodes)
         {
             throw LogicError(
                 "KVCM2 host tier: a strict NUMA binding needs the NUMA system calls, which libnuma reports "
@@ -155,13 +174,12 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                 "(allow_remote_numa_fallback=true, kv_cache_config.host_cache_bind_to_gpu_numa_node=false) to accept "
                 "first-touch placement.");
         }
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-    if (numa_max_node() < 1)
+    if (maxNode < 1)
     {
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-    int const gpuNode = runtime::TopologyDetector::getInstance().getCurrentGpuNumaId();
     int const node = numaNode.value_or(gpuNode);
     if (node < 0)
     {
@@ -172,23 +190,57 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                 "(numa_node) or allow a remote fallback (allow_remote_numa_fallback=true).");
         }
         TLLM_LOG_WARNING("KVCM2 host tier: GPU reports no NUMA node; leaving page placement to first touch");
-
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-
-    std::unique_ptr<bitmask, decltype(&numa_free_nodemask)> mask{numa_allocate_nodemask(), &numa_free_nodemask};
-    if (mask == nullptr)
-    {
-        return;
-    }
-    numa_bitmask_setbit(mask.get(), static_cast<unsigned>(node));
 
     // MPOL_BIND fails an allocation the node cannot satisfy; MPOL_PREFERRED
     // takes a remote page instead, trading bandwidth for capacity.
     int const mode = allowRemoteFallback ? MPOL_PREFERRED : MPOL_BIND;
-    if (::mbind(reinterpret_cast<void*>(addr), size, mode, mask->maskp, mask->size + 1, 0) != 0)
+    long mbindResult = 0;
+    int error = 0;
+    if (node > maxNode)
     {
-        int const error = errno;
+        mbindResult = -1;
+        error = EINVAL;
+    }
+    else if (mbindFn != nullptr)
+    {
+        constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8;
+        size_t const maxBit = static_cast<size_t>(maxNode);
+        std::vector<unsigned long> rawMask((maxBit / kBitsPerWord) + 1, 0UL);
+        rawMask[static_cast<size_t>(node) / kBitsPerWord] |= 1UL << (static_cast<size_t>(node) % kBitsPerWord);
+        errno = 0;
+        mbindResult
+            = mbindFn(reinterpret_cast<void*>(addr), size, mode, rawMask.data(), rawMask.size() * kBitsPerWord + 1, 0);
+        error = errno;
+    }
+    else
+    {
+        std::unique_ptr<bitmask, decltype(&numa_free_nodemask)> mask{numa_allocate_nodemask(), &numa_free_nodemask};
+        if (mask == nullptr)
+        {
+            if (!allowRemoteFallback)
+            {
+                throw LogicError("KVCM2 host tier: failed to allocate libnuma nodemask for strict binding to NUMA node "
+                    + std::to_string(node) + ".");
+            }
+            return NumaPolicyOutcome::kSkipped;
+        }
+        if (static_cast<unsigned long>(node) >= mask->size)
+        {
+            mbindResult = -1;
+            error = EINVAL;
+        }
+        else
+        {
+            numa_bitmask_setbit(mask.get(), static_cast<unsigned>(node));
+            mbindResult = ::mbind(reinterpret_cast<void*>(addr), size, mode, mask->maskp, mask->size + 1, 0);
+            error = errno;
+        }
+    }
+
+    if (mbindResult != 0)
+    {
         if (!allowRemoteFallback)
         {
             // First touch prefers the local node but takes a remote page rather
@@ -200,29 +252,36 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                   "fallback (allow_remote_numa_fallback=true, kv_cache_config.host_cache_bind_to_gpu_numa_node="
                   "false) to accept first-touch placement.");
         }
+        char const* const hint
+            = (error == EPERM || error == ENOSYS) ? " (in a container this usually means CAP_SYS_NICE is absent)" : "";
         if (node == gpuNode)
         {
             TLLM_LOG_WARNING(
                 "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; falling back to first-touch placement "
-                "by the fill worker, which is bound to that node (in a container this usually means CAP_SYS_NICE is "
-                "absent). Placement is preserved; no behaviour is lost here.",
-                node, error);
+                "by the fill worker, which is bound to that node%s. Placement is preserved; no behaviour is lost here.",
+                node, error, hint);
+        }
+        else if (gpuNode >= 0)
+        {
+            TLLM_LOG_WARNING(
+                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement by "
+                "the fill worker, which is bound to the GPU's NUMA node %d instead%s.",
+                node, error, gpuNode, hint);
         }
         else
         {
             TLLM_LOG_WARNING(
-                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement by "
-                "the fill worker, which is bound to the GPU's NUMA node %d instead (in a container this usually "
-                "means CAP_SYS_NICE is absent).",
-                node, error, gpuNode);
+                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement%s.",
+                node, error, hint);
         }
-        return;
+        return NumaPolicyOutcome::kFallbackFirstTouch;
     }
     TLLM_LOG_INFO("KVCM2 host tier: pages bound to NUMA node %d (%s)", node,
         allowRemoteFallback ? "remote fallback allowed" : "strict");
+    return NumaPolicyOutcome::kBound;
 }
 
-} // namespace
+} // namespace detail
 
 HostMemBacking::HostMemBacking(size_t vmSize, HostMemBackingOptions const& options)
     : mUnit(hostMemSizeGranularity())
@@ -329,6 +388,42 @@ void HostMemBacking::resizeTo(size_t size)
     }
 }
 
+void HostMemBacking::shrinkToDirectly(size_t size)
+{
+    setTargetSize(size);
+    TLLM_CHECK_WITH_INFO(
+        size <= mCommitted, "HostMemBacking::shrinkToDirectly target %zu exceeds committed %zu", size, mCommitted);
+    if (mCommitted == mTarget)
+    {
+        return;
+    }
+    cuCheck(cuCtxSetCurrent(static_cast<CUcontext>(mContext)));
+    decommitFrom(mTarget);
+}
+
+void HostMemBacking::abortGrowTo(size_t size) noexcept
+{
+    if (mAddr == 0)
+    {
+        return;
+    }
+    size_t const clamped = std::min(size, mCommitted);
+    size_t const uncommittedBegin = mCommitted;
+    size_t const uncommittedSize = mTarget > uncommittedBegin ? mTarget - uncommittedBegin : 0;
+    if (mContext != nullptr)
+    {
+        (void) cuCtxSetCurrent(static_cast<CUcontext>(mContext));
+    }
+    // Discard any pages opened/populated above mCommitted by an interrupted grow step before
+    // decommitting completed speculative steps.
+    if (uncommittedSize > 0)
+    {
+        discardUncommitted(uncommittedBegin, uncommittedSize);
+    }
+    decommitFrom(clamped);
+    mTarget = mCommitted;
+}
+
 void HostMemBacking::commitUpTo(size_t end, bool populated)
 {
     // With `populated` the caller has already opened and populated this range;
@@ -340,6 +435,7 @@ void HostMemBacking::commitUpTo(size_t end, bool populated)
     }
 
     size_t const begin = mCommitted;
+    size_t const beginReg = mRegisteredEnd;
     mCommitted = end;
     try
     {
@@ -347,8 +443,10 @@ void HostMemBacking::commitUpTo(size_t end, bool populated)
     }
     catch (...)
     {
-        // A failed step must take nothing, so what it populated goes back.
-        decommitFrom(begin);
+        // A failed step must take nothing, so what it populated goes back. Roll back to the
+        // pre-step registration boundary `beginReg` so we never call cuMemHostRegister on a
+        // speculative range under OOM and poison KVCM2.
+        decommitFrom(begin, beginReg);
         throw;
     }
 }
@@ -394,6 +492,12 @@ void HostMemBacking::registerUpTo(size_t end, bool allowPartialChunk)
         {
             return;
         }
+        if (mRegisteredEnd % mRegChunk != 0)
+        {
+            // Reserve metadata slot before pinning so recording the start cannot throw after
+            // cuMemHostRegister has succeeded.
+            mUnalignedRegStarts.reserve(mUnalignedRegStarts.size() + 1);
+        }
         CUresult const registered = cuMemHostRegister(reinterpret_cast<void*>(mAddr + mRegisteredEnd),
             chunkEnd - mRegisteredEnd, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
         if (registered == CUDA_ERROR_OUT_OF_MEMORY)
@@ -412,7 +516,7 @@ void HostMemBacking::recordRegistrationStart(size_t start)
     // so remembering it would only duplicate the arithmetic.
     if (start % mRegChunk != 0)
     {
-        mUnalignedRegStarts.push(start);
+        mUnalignedRegStarts.push_back(start);
     }
 }
 
@@ -423,16 +527,16 @@ size_t HostMemBacking::innermostRegistrationStart() const noexcept
     // so the boundary below its last byte is where it began -- unless it began
     // off a boundary, which is the case the stack exists to record.
     size_t const onChunkBoundary = (mRegisteredEnd - 1) / mRegChunk * mRegChunk;
-    return mUnalignedRegStarts.empty() ? onChunkBoundary : std::max(mUnalignedRegStarts.top(), onChunkBoundary);
+    return mUnalignedRegStarts.empty() ? onChunkBoundary : std::max(mUnalignedRegStarts.back(), onChunkBoundary);
 }
 
 size_t HostMemBacking::dropInnermostRegistration() noexcept
 {
     size_t const start = innermostRegistrationStart();
     unregisterAt(start);
-    if (!mUnalignedRegStarts.empty() && mUnalignedRegStarts.top() == start)
+    if (!mUnalignedRegStarts.empty() && mUnalignedRegStarts.back() == start)
     {
-        mUnalignedRegStarts.pop();
+        mUnalignedRegStarts.pop_back();
     }
     // Registrations are contiguous, so the one below ends where this began.
     mRegisteredEnd = start;
@@ -450,6 +554,37 @@ void HostMemBacking::unregisterAt(size_t offset) noexcept
         // pages are about to be freed on the assumption of.
         Poison::set("HostMemBacking::unregisterAt", name != nullptr ? name : "cuMemHostUnregister failed");
     }
+}
+
+size_t HostMemBacking::nextRegistrationBoundary(size_t target) const noexcept
+{
+    if (target >= mRegisteredEnd)
+    {
+        return target;
+    }
+    // Walk registrations downward from mRegisteredEnd using the exact same boundary rules as
+    // unregisterFrom() without allocating or mutating state.
+    size_t regEnd = mRegisteredEnd;
+    size_t unalignedIdx = mUnalignedRegStarts.size();
+    while (regEnd > target)
+    {
+        size_t const onChunkBoundary = (regEnd - 1) / mRegChunk * mRegChunk;
+        size_t const start
+            = unalignedIdx == 0 ? onChunkBoundary : std::max(mUnalignedRegStarts[unalignedIdx - 1], onChunkBoundary);
+        if (unalignedIdx > 0 && mUnalignedRegStarts[unalignedIdx - 1] == start)
+        {
+            --unalignedIdx;
+        }
+        if (start < target)
+        {
+            // This registration spans `target`: shrinking to `target` would have to unregister
+            // [start, regEnd) and re-register [start, target). Retaining up to `regEnd` drops
+            // only whole registrations above it and keeps [start, regEnd) intact.
+            return regEnd;
+        }
+        regEnd = start;
+    }
+    return target;
 }
 
 void HostMemBacking::unregisterFrom(size_t end) noexcept
@@ -482,7 +617,7 @@ void HostMemBacking::unregisterFrom(size_t end) noexcept
     }
 }
 
-void HostMemBacking::decommitFrom(size_t end) noexcept
+void HostMemBacking::decommitFrom(size_t end, std::optional<size_t> exactRegEnd) noexcept
 {
     if (mAddr == 0 || end >= mCommitted)
     {
@@ -491,7 +626,18 @@ void HostMemBacking::decommitFrom(size_t end) noexcept
     // Order matters and nothing enforces it: registration does not hold the
     // pages, so discarding them first destroys memory the GPU still has
     // registered, with every call reporting success.
-    unregisterFrom(end);
+    if (exactRegEnd.has_value())
+    {
+        // Drop only whole registrations strictly above *exactRegEnd (never re-registering).
+        while (mRegisteredEnd > *exactRegEnd)
+        {
+            dropInnermostRegistration();
+        }
+    }
+    else
+    {
+        unregisterFrom(end);
+    }
     auto const [dropAddr, dropSize] = pagesWithin(mAddr + end, mCommitted - end);
     mCommitted = end;
     if (dropSize == 0)

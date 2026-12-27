@@ -8,6 +8,8 @@ from typing import Any
 
 from transformers.activations import ACT2FN
 
+VISION_CALL_MAX_PATCHES = 32768
+
 
 def check_vision_config(config: Any) -> None:
     """Decline unsupported vision geometry before constructing the encoder."""
@@ -28,3 +30,9 @@ def check_vision_config(config: Any) -> None:
         raise ValueError("Axial vision heads must span the hidden dimension in groups of four.")
     if config.projector_hidden_act not in ACT2FN:
         raise ValueError(f"Unsupported projector activation: {config.projector_hidden_act}")
+    side = vision.image_size // vision.patch_size
+    if side * side > VISION_CALL_MAX_PATCHES:
+        raise ValueError(
+            f"Vision frame grid {side}x{side} ({side * side} patches) exceeds "
+            f"max_call_tokens ({VISION_CALL_MAX_PATCHES})."
+        )

@@ -29,7 +29,13 @@ CONSUMER_BLOCK_TOPK_MIN_ROWS = 64
 
 
 def split_row_heads(
-    next_n: int, heads: int, requests: int, width: int, top_k: int, publish_k: int
+    next_n: int,
+    heads: int,
+    requests: int,
+    width: int,
+    top_k: int,
+    publish_k: int,
+    device: torch.device,
 ) -> int:
     """The engine's `split_row_logits_heads`: heads per query row when a decode batch of `requests` requests of
     `next_n` rows runs split-row logits over `width` columns, else 0 (six rows per request from four requests, four
@@ -38,16 +44,18 @@ def split_row_heads(
     logits is the source itself (the later ones consume its candidates)."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import split_row_logits_heads
 
-    return split_row_logits_heads(next_n, heads, requests, width, top_k, publish_k)
+    return split_row_logits_heads(next_n, heads, requests, width, top_k, publish_k, device)
 
 
-def block_select_rows(rows: int, width: int, top_k: int, publish_k: int) -> bool:
+def block_select_rows(
+    rows: int, width: int, top_k: int, publish_k: int, device: torch.device
+) -> bool:
     """The engine's `block_select_batch`: whether a split-row decode batch of `rows` rows over `width` columns selects
     with `csa2_block_select` (`CSA2Indexer._block_select_applies`, whose prior and GVR-emission terms hold in these
     targets: no previous-step Top-K); `publish_k` is the candidate source's block count, else 0."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import block_select_batch
 
-    return block_select_batch(rows, width, top_k, publish_k)
+    return block_select_batch(rows, width, top_k, publish_k, device)
 
 
 def consumer_block_topk(scores: torch.Tensor, top_k: int) -> bool:
@@ -78,8 +86,8 @@ class Csa2BlockSelect(OpWrapper):
             spec=dict(rows=1280, width=498304, publish=0),
         ),
         Cell(
-            why="dep8 FULL layer: 320 rows, 512 picks, unmapped pages",
-            spec=dict(rows=320, width=6000, publish=0),
+            why="Native-only FULL selection at 786,440 columns",
+            spec=dict(rows=256, width=786440, publish=0),
         ),
         Cell(
             why="dep8 candidate source: 160 rows, 512 picks, 2048 published blocks",
@@ -88,6 +96,10 @@ class Csa2BlockSelect(OpWrapper):
         Cell(
             why="dep8 c7000 candidate source: 1280 rows, ratio 1 width, 2048 published blocks",
             spec=dict(rows=1280, width=996600, publish=2048),
+        ),
+        Cell(
+            why="CuTe fallback on a wide candidate source: 160 rows, 2048 published blocks",
+            spec=dict(rows=160, width=996600, publish=2048),
         ),
     )
     note = """
@@ -152,13 +164,13 @@ class Csa2BlockSelect(OpWrapper):
         publish_blocks: int = 0,
     ) -> None:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.block_select import (
-            block_select_supported,
+            block_select_backend,
         )
 
-        assert block_select_supported(
-            logits.shape[1], top_k, publish_blocks if publication is not None else 0
-        ), (
-            "the engine's block selection serves 512 picks (256 without a publication) up to 2^20 columns"
+        rows, width = logits.shape
+        publish_k = publish_blocks if publication is not None else 0
+        assert block_select_backend(rows, width, top_k, publish_k, logits.device) is not None, (
+            "unsupported CSA2 BlockSelect shape or selection size"
         )
         assert logits.dtype == torch.float32 and logits.stride(1) == 1
         assert (

@@ -25,8 +25,10 @@ import pytest
 import yaml
 from defs.trt_test_alternative import check_call, check_output
 
-from .conftest import (get_sm_version, llm_models_root, skip_post_blackwell,
-                       skip_pre_blackwell, skip_pre_hopper, unittest_path)
+from .conftest import (get_sm_version, llm_models_root, skip_no_hopper,
+                       skip_post_blackwell, skip_pre_blackwell, skip_pre_hopper,
+                       unittest_path)
+from .test_unittests import _junit_all_tests_skipped
 
 _MEM_FRACTION_50 = 0.5
 _MEM_FRACTION_80 = 0.8
@@ -501,35 +503,61 @@ def test_trtllm_serve_profile_example(llm_root, llm_venv):
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_completions_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k", filter_expr
+        str(test_root / "_test_openai_completions.py"), "-k", backend
     ])
 
 
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_chat_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", filter_expr
+        str(test_root / "_test_openai_chat.py"), "-k", backend
     ])
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["nvfp4"])
-def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize(
+    ("precision", "tp"),
+    [
+        pytest.param(
+            "nvfp4",
+            4,
+            id="nvfp4",
+            marks=[
+                skip_pre_hopper,
+                pytest.mark.skip_less_device(4),
+                pytest.mark.skip_less_device_memory(100_000),
+            ],
+        ),
+        pytest.param(
+            "nvfp4",
+            8,
+            id="nvfp4-sm90-tp8",
+            marks=[
+                skip_no_hopper,
+                pytest.mark.skip_less_device(8),
+                pytest.mark.skip_less_device_memory(80_000),
+            ],
+        ),
+    ],
+)
+def test_nemotron_shortcut_serving(llm_venv, precision: str, tp: int,
+                                   tmp_path) -> None:
     from .test_unittests import _junit_all_tests_skipped
 
     test_file = unittest_path(
     ) / "llmapi" / "apps" / "_test_nemotron_shortcut_serving.py"
     report = tmp_path / "serving.xml"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-sv",
-        str(test_file), "-k", precision, f"--junitxml={report}"
-    ])
+    llm_venv.run_cmd(
+        [
+            "-m", "pytest", "-sv",
+            str(test_file), "-k", precision, f"--junitxml={report}"
+        ],
+        env={"NEMOTRON_SHORTCUT_SERVING_TP": str(tp)},
+    )
     # Propagate a missing checkpoint or unsupported device to the outer QA result.
     if _junit_all_tests_skipped(str(report)):
         pytest.skip(
@@ -558,23 +586,6 @@ def test_openai_post_processor(llm_root, llm_venv):
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_openai_post_processor.py")
-    ])
-
-
-def test_openai_completions_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k",
-        "logit_bias_effect"
-    ])
-
-
-def test_openai_chat_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", "logit_bias_effect"
     ])
 
 
@@ -612,11 +623,13 @@ def test_anthropic_messages(llm_root, llm_venv):
     ])
 
 
-def test_openai_responses(llm_root, llm_venv):
+@pytest.mark.parametrize("markexpr", ["not post_merge", "post_merge"],
+                         ids=["pre_merge", "post_merge"])
+def test_openai_responses(llm_root, llm_venv, markexpr: str):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_responses.py")
+        str(test_root / "_test_openai_responses.py"), "-m", markexpr
     ])
 
 
@@ -695,26 +708,44 @@ def test_openai_chat_guided_decoding(llm_root, llm_venv, model_name: str):
     ])
 
 
+def _run_pytest_propagating_skip(llm_venv, test_target: str,
+                                 skip_reason: str) -> None:
+    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+        junit_xml = tmp.name
+    try:
+        llm_venv.run_cmd([
+            "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+            f"--junitxml={junit_xml}", test_target
+        ])
+        if _junit_all_tests_skipped(junit_xml):
+            pytest.skip(skip_reason)
+    finally:
+        if os.path.exists(junit_xml):
+            os.remove(junit_xml)
+
+
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.parametrize(
     "model_name", [pytest.param("gpt_oss/gpt-oss-20b", marks=skip_pre_hopper)])
 def test_trtllm_benchmark_serving(llm_venv, model_name):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+    _run_pytest_propagating_skip(
+        llm_venv,
         str(test_root /
             f"_test_trtllm_serve_benchmark.py::test_trtllm_serve_benchmark[{model_name}]"
-            )
-    ])
+            ),
+        f"test_trtllm_serve_benchmark[{model_name}]: inner test skipped",
+    )
 
 
 @pytest.mark.skip_less_device_memory(80000)
 def test_trtllm_multimodal_benchmark_serving(llm_root, llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_trtllm_serve_multimodal_benchmark.py")
-    ])
+    _run_pytest_propagating_skip(
+        llm_venv,
+        str(test_root / "_test_trtllm_serve_multimodal_benchmark.py"),
+        "test_trtllm_serve_multimodal_benchmark: all inner tests skipped",
+    )
 
 
 @skip_pre_hopper

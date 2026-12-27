@@ -1,24 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Kimi K3.1 routed experts (``ops/moe/routed_experts``) against the engine's ConfigurableMoE.
+"""Compare one TEP8 rank of the Kimi MXFP4 experts to ConfigurableMoE.
 
-The engine reference is ``create_moe`` on the TRTLLM-Gen W4A8_MXFP4_MXFP8 backend with DeepSeek-V3 one-group routing
-and SiTU, with the same packed MXFP4 weights (loaded through the engine's packed-expert loader, copied into the family
-module). Outputs are compared bit for bit, for calls in one chunk and for calls split into chunks by a MoE token
-budget (``moe_max_num_tokens``) below the call's rows.
-
-One GPU, attention TP (one rank of TEP8 emulated, MoE EP8 or MoE TP4 x EP2, no collective inside the routed
-experts): the TEP target's experts (the MoE prologue with the runner's weights, the CuTe DSL grouped GEMMs) against
-the engine's routing inside the runner, with a budget below the call's rows: chunks alternate between the
-chunk-overlap stream and the caller's (at MoE TP4 with chunks below 512 rows, two 1-CTA kernels, each stream on its
-own workspace).
+The family and engine use identical packed weights, SiTU caps and routing inputs.
+Token budgets exercise both single calls and alternating streams with separate workspaces.
+The BF16 results can differ at rounding boundaries across GEMM implementations.
 """
 
 import pytest
 import torch
 
-__extra_import_path__ = ["../.."]
-from _k31_utils import on_sm
+__extra_import_path__ = ["../../../..", "../.."]
+from _k31_utils import on_sm  # noqa: E402
+from _validating import assert_within_ulp  # noqa: E402
 
 NUM_EXPERTS, TOP_K, HIDDEN, INTER = 896, 16, 3584, 3072
 CAPS = (4.0, 25.0)
@@ -148,10 +142,6 @@ def _inputs(rows: int, seed: int):
     return x, logits
 
 
-def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.shape == b.shape and torch.equal(a.view(torch.int16), b.view(torch.int16))
-
-
 class _NoAllReduce(torch.nn.Module):
     """The MoE-TP all-reduce handle stand-in: the routed experts return the rank's partial, which the caller reduces;
     one process emulates one rank, so the TP group's handle cannot be built."""
@@ -194,4 +184,19 @@ def test_attention_tp_matches_engine(monkeypatch, split: str) -> None:
         expected = engine(x, logits)
         got = family(x, logits)
         torch.cuda.synchronize()
-        assert _same(got, expected), f"{split} rows {rows}"
+        # Allow one BF16 spacing at the row peak (2 x 2^-8). Bound relative RMS
+        # at 1/2048 so isolated rounding differences cannot hide systematic drift.
+        assert_within_ulp(got, expected, element_ulp=2.0, rms_ulp=0.125)
+
+
+@pytest.mark.cpu_only
+def test_dense_w2_only_allocated_for_sm103_mxfp4_tep() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.modeling import (
+        _K31Mxfp4TepRoutedExperts,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.routed_experts import (
+        K31RoutedExperts,
+    )
+
+    assert K31RoutedExperts._build_dense_w2 is False
+    assert _K31Mxfp4TepRoutedExperts._build_dense_w2 is True

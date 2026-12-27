@@ -12,6 +12,7 @@ hook owns its per-request state, keyed by ``chunk.request_id``.
 Stdlib-only so it can be loaded in the post-processing worker process.
 """
 
+import asyncio
 import dataclasses
 import enum
 import importlib
@@ -181,7 +182,7 @@ def end_post_processor_hook(
         on_request_end = getattr(hook, "on_request_end", None)
         if callable(on_request_end):
             on_request_end(request_id, reason)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         logger.exception("Post-processor hook on_request_end failed for request %s.", request_id)
 
 

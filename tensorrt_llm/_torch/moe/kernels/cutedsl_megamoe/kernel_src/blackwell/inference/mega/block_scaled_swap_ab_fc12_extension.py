@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
 """Block-scaled SwapAb adapter between FC12 scheduling and kernel tensor views."""
 
 import dataclasses
@@ -39,6 +42,7 @@ class BlockScaledSwapAbFc12Extension:
     ring_token_blocks: int = 0
     ring_data_rows_per_block: int = 0
     ring_sf_rows_per_block: int = 0
+    spin_ns_override: int = 150
 
     def __post_init__(self) -> None:
         if self.sf_vec_size <= 0:
@@ -84,6 +88,7 @@ class BlockScaledSwapAbFc12Extension:
             ring_token_blocks=self.ring_token_blocks,
             ring_data_rows_per_block=self.ring_data_rows_per_block,
             ring_sf_rows_per_block=self.ring_sf_rows_per_block,
+            spin_ns_override=self.spin_ns_override,
         )
 
     @cute.jit
@@ -150,6 +155,7 @@ class BlockScaledSwapAbFc12Extension:
             spin_wait(
                 counter_pointer,
                 lambda value: value >= work_tile.valid_tokens_in_cta_tile,
+                sleep_cycles=cutlass.const_expr(self.spin_ns_override),
                 peek_status=work_tile.peek_ready,
                 relaxed_poll=relaxed_poll,
             )

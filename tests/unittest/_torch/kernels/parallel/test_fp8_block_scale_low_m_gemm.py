@@ -23,6 +23,8 @@ architecture's default FP8 block-scale GEMM, which quantizes activations with on
 
 import dataclasses
 import functools
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -1038,6 +1040,176 @@ def test_prequantized_tactic_follows_selected_low_m_tactic(n, k):
         pq = mod.default_prequantized_tactic(m, n, k)
         low = mod.default_tactic(m, n, k)
         assert (pq.mma_n, pq.split_k) == (low.mma_n, low.split_k), m
+
+
+def test_tactic_selection_without_prior_cuda_context():
+    """Occupancy-based tactic selection must succeed in a fresh process and worker threads
+    before any CUDA context is bound, preserve an active caller device on bare HardwareInfo(),
+    key low-M occupancy caches per device, propagate failed context restoration, and stay a
+    no-op when CUDA is unavailable."""
+    script = """
+import threading
+import traceback
+import cutlass.utils
+import torch
+from cuda.bindings import driver
+from tensorrt_llm._torch.kernels.blackwell import fp8_block_scale_low_m_gemm as mod
+
+def current_ctx_handle():
+    err, ctx = driver.cuCtxGetCurrent()
+    assert err == driver.CUresult.CUDA_SUCCESS, err
+    return 0 if ctx is None else int(ctx)
+
+# (256, 2048) is absent from every per-arch table and has 16 K-tiles (>= 2 * 6),
+# so low_m_max_for and default_tactic always query HardwareInfo.get_max_active_clusters.
+assert current_ctx_handle() == 0
+low_max = mod.low_m_max_for(256, 2048)
+tactic = mod.default_tactic(1, 256, 2048)
+assert 32 <= low_max <= mod.LOW_M_MAX
+assert tactic.split_k >= 2
+assert current_ctx_handle() == 0
+
+from tensorrt_llm._torch import cute_dsl_utils
+
+# Populate PyTorch's caching allocator free list on the main thread before spawning a fresh worker.
+cached = torch.empty(1024, device="cuda:0")
+del cached
+
+observed_devices = []
+orig_get_dev_fn = cutlass.utils.HardwareInfo._get_device_function
+
+def recording_get_dev_fn(self):
+    dev_err, dev = driver.cuCtxGetDevice()
+    assert dev_err == driver.CUresult.CUDA_SUCCESS, dev_err
+    observed_devices.append(int(dev))
+    return orig_get_dev_fn(self)
+
+cutlass.utils.HardwareInfo._get_device_function = recording_get_dev_fn
+
+devices = [0, 1] if torch.cuda.device_count() > 1 else [0]
+errors = []
+
+def worker():
+    try:
+        # Fresh worker starts with no thread-local context even when the allocator cache is warm.
+        assert current_ctx_handle() == 0
+        for dev in devices:
+            count = cutlass.utils.HardwareInfo(dev).get_max_active_clusters(1)
+            assert count > 0, (dev, count)
+            assert current_ctx_handle() == 0
+
+        if len(devices) > 1:
+            # Bare HardwareInfo() on an active GPU-1 thread must stay on GPU 1 (not move to GPU 0).
+            torch.cuda.set_device(1)
+            torch.zeros(1, device="cuda:1")
+            prior_ctx1 = current_ctx_handle()
+            assert prior_ctx1 != 0
+            count_bare = cutlass.utils.HardwareInfo().get_max_active_clusters(1)
+            assert count_bare > 0
+            assert current_ctx_handle() == prior_ctx1
+            dev_err, dev_after = driver.cuCtxGetDevice()
+            assert dev_err == driver.CUresult.CUDA_SUCCESS and int(dev_after) == 1
+
+            # Explicit ensure_cuda_context(0) from GPU 1 binds GPU 0 and restores GPU 1 on exit.
+            with cute_dsl_utils.ensure_cuda_context(0):
+                dev_err, dev_in = driver.cuCtxGetDevice()
+                assert dev_err == driver.CUresult.CUDA_SUCCESS and int(dev_in) == 0
+                assert cutlass.utils.HardwareInfo(0).get_max_active_clusters(1) > 0
+            assert current_ctx_handle() == prior_ctx1
+            dev_err, dev_after2 = driver.cuCtxGetDevice()
+            assert dev_err == driver.CUresult.CUDA_SUCCESS and int(dev_after2) == 1
+    except Exception as exc:
+        errors.append(traceback.format_exc())
+
+thread = threading.Thread(target=worker)
+thread.start()
+thread.join(timeout=30)
+assert not thread.is_alive()
+assert not errors, errors
+expected_devices = devices + ([1, 0] if len(devices) > 1 else [])
+assert observed_devices == expected_devices, (observed_devices, expected_devices)
+
+# Low-M occupancy caches must isolate distinct devices (no cross-device cache poisoning).
+from types import SimpleNamespace
+orig_hw_info = mod.utils.HardwareInfo
+orig_cur_dev = torch.cuda.current_device
+orig_dev_props = torch.cuda.get_device_properties
+orig_dev_cap = torch.cuda.get_device_capability
+fake_dev = [0]
+fake_clusters = {0: {2: 64}, 1: {2: 32}}
+fake_sms = {0: 160, 1: 160}
+class _FakeHW:
+    def __init__(self, device_id=0):
+        self.device_id = device_id
+    def get_max_active_clusters(self, cluster_size):
+        return fake_clusters[self.device_id].get(cluster_size, 0)
+mod.utils.HardwareInfo = _FakeHW
+torch.cuda.current_device = lambda: fake_dev[0]
+torch.cuda.get_device_properties = lambda dev: SimpleNamespace(multi_processor_count=fake_sms[dev])
+torch.cuda.get_device_capability = lambda dev: (10, 3)
+mod._device_capability.cache_clear()
+mod._num_sms_for_device.cache_clear()
+mod._max_active_clusters_for_device.cache_clear()
+mod._rule_split.cache_clear()
+mod._default_tactic_for_device.cache_clear()
+try:
+    fake_dev[0] = 0
+    assert mod.low_m_max_for(8192, 2048) == 64
+    assert mod.default_tactic(1, 8192, 2048).split_k == 2
+    fake_dev[0] = 1
+    assert mod.low_m_max_for(8192, 2048) == 32
+    assert mod.default_tactic(1, 8192, 2048).split_k == 1
+finally:
+    mod.utils.HardwareInfo = orig_hw_info
+    torch.cuda.current_device = orig_cur_dev
+    torch.cuda.get_device_properties = orig_dev_props
+    torch.cuda.get_device_capability = orig_dev_cap
+    mod._device_capability.cache_clear()
+    mod._num_sms_for_device.cache_clear()
+    mod._max_active_clusters_for_device.cache_clear()
+    mod._rule_split.cache_clear()
+    mod._default_tactic_for_device.cache_clear()
+
+# Failed context restoration must propagate instead of returning success.
+if len(devices) > 1:
+    torch.zeros(1, device="cuda:0")
+    orig_pop = driver.cuCtxPopCurrent
+    pop_called = [False]
+    def failing_pop():
+        pop_called[0] = True
+        orig_pop()
+        return (driver.CUresult.CUDA_ERROR_INVALID_CONTEXT, None)
+    driver.cuCtxPopCurrent = failing_pop
+    try:
+        raised = False
+        try:
+            with cute_dsl_utils.ensure_cuda_context(1):
+                pass
+        except RuntimeError as exc:
+            raised = "cuCtxPopCurrent" in str(exc)
+        assert pop_called[0] and raised
+    finally:
+        driver.cuCtxPopCurrent = orig_pop
+
+# When CUDA is unavailable, ensure_cuda_context must be a no-op without calling the driver.
+orig_is_available = torch.cuda.is_available
+orig_get_current = driver.cuCtxGetCurrent
+torch.cuda.is_available = lambda: False
+driver.cuCtxGetCurrent = lambda: (_ for _ in ()).throw(AssertionError("driver touched when CUDA unavailable"))
+try:
+    with cute_dsl_utils.ensure_cuda_context(0):
+        pass
+finally:
+    torch.cuda.is_available = orig_is_available
+    driver.cuCtxGetCurrent = orig_get_current
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])

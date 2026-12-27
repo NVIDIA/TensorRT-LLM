@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from enum import Enum
@@ -32,8 +33,16 @@ if TYPE_CHECKING:
 
 @dataclass
 class Task:
+    if TYPE_CHECKING:
+        _profiling_in_progress: bool = field(init=False)
+        _tracing_in_progress: bool = field(init=False)
+
     # Scaffolding delivers the task to the Worker by worker_tag.
-    worker_tag: str = field(default=None)
+    worker_tag: str | Enum | None = field(default=None)
+    worker_failed: bool = field(default=False,
+                                init=False,
+                                repr=False,
+                                compare=False)
 
     # For streaming output.
     streaming_output_flag: bool = field(default=False)
@@ -62,6 +71,16 @@ class TaskStatus(Enum):
     WORKER_EXECEPTION = "worker_exception"
 
 
+REQUEST_METADATA_FIELDS = (
+    "llm_request_params",
+    "request_id",
+    "ttft_s",
+    "latency_s",
+    "usage_prompt_tokens",
+    "usage_completion_tokens",
+)
+
+
 @dataclass
 class GenerationTask(Task):
     # input field
@@ -69,7 +88,6 @@ class GenerationTask(Task):
     input_str: Optional[str] = None
     skip_tokenizer: bool = False
     skip_detokenizer: bool = False
-    # streaming: bool = False
 
     # sampling params for openai
     # Ordered by official OpenAI API documentation
@@ -96,9 +114,8 @@ class GenerationTask(Task):
     top_k: Optional[int] = None
     return_context_logits: Optional[bool] = False
 
-    # suggest to use Controller.WorkerTag
-    # anyway, users need to ensure that the value of the worker_tag can be found in the scaffoldingLlm's workers map
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    # Controllers can use their own enum members as keys in ScaffoldingLlm.workers.
+    worker_tag: str | Enum | None = None
 
     # result field
     output_str: Optional[str] = None
@@ -146,13 +163,56 @@ class GenerationTask(Task):
         task.skip_detokenizer = False
         return task
 
+    def clear_request_metadata(self) -> None:
+        """Discard the result and request metadata from a previous generation."""
+        self.worker_failed = False
+        for name in REQUEST_METADATA_FIELDS:
+            setattr(self, name, None)
+        self.__dict__.pop("result", None)
+
+    def copy_for_generation(self) -> GenerationTask:
+        """Start an independent candidate with the same prompt and settings."""
+        candidate = copy.copy(self)
+        candidate.clear_request_metadata()
+        candidate.output_str = None
+        candidate.output_tokens = None
+        candidate.finish_reason = None
+        candidate.context_logits = None
+        candidate.logprobs = None
+        candidate.custom_output_params = None
+        candidate.customized_result_fields = {}
+        candidate.streaming_output_list = []
+        if isinstance(candidate, StreamGenerationTask):
+            candidate.request_handle = None
+            candidate.end_flag = False
+            candidate.cancel_flag = False
+        return copy.deepcopy(candidate)
+
+    def copy_output_from(self, source: GenerationTask) -> None:
+        """Copy a selected generation without replacing the original prompt."""
+        self.worker_failed = source.worker_failed
+        self.output_str = source.output_str
+        self.output_tokens = source.output_tokens
+        self.finish_reason = source.finish_reason
+        self.context_logits = source.context_logits
+        self.logprobs = source.logprobs
+        for name in REQUEST_METADATA_FIELDS:
+            setattr(self, name, getattr(source, name))
+        self.custom_output_params = copy.copy(source.custom_output_params)
+        self.customized_result_fields = source.customized_result_fields.copy()
+        if hasattr(source, "result"):
+            self.result = source.result
+        else:
+            self.__dict__.pop("result", None)
+
     def create_scaffolding_output(self) -> ScaffoldingOutput:
         meta = None
-        # customized for running swebench
+        # Export only public metadata. Worker objects stay on the task.
         if self.customized_result_fields:
             meta = {
                 key: self.customized_result_fields[key]
-                for key in ("swebench_model_patch", "swebench_summary")
+                for key in ("swebench_model_patch", "swebench_summary",
+                            "vote_policy_to_answer", "output_token_num")
                 if key in self.customized_result_fields
             } or None
         return ScaffoldingOutput(self.output_str, self.output_tokens, meta)
@@ -354,6 +414,9 @@ class OpenAIToolDescription(ToolDescription):
 
 @dataclass
 class ChatTask(StreamGenerationTask):
+    if TYPE_CHECKING:
+        reasoning_tokens_num: int = field(init=False)
+
     messages: list[RoleMessage] = field(default_factory=list)
     tools: Any = field(default=None)
 

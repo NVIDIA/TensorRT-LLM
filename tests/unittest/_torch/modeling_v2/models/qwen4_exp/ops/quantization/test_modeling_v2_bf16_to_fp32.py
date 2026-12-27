@@ -40,6 +40,18 @@ def _bitwise(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.shape == b.shape and torch.equal(a.view(torch.int32), b.view(torch.int32))
 
 
+#: The Qwen4 ModelCores' logits (the same 248320 vocabulary) beyond the entry's one-row cell.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/tp2/dep2/dep4 MTP-3 verify logits, 16 requests x 4 rows",
+        spec=dict(shape=(64, VOCAB)),
+    ),
+    Cell(
+        why="Qwen4 tp1 logits, 640 rows, the largest",
+        spec=dict(shape=(640, VOCAB)),
+    ),
+)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -48,6 +60,8 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(shape=(384, VOCAB)),
         ),
     ),
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 
 CELLS = certified_cells(op, TARGET_CELLS)

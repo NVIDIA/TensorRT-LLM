@@ -16,7 +16,18 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
 import torch
@@ -1726,7 +1737,13 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
-class MiniMaxM3VLInputProcessor:
+if TYPE_CHECKING:
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor as _InputProcessorBase
+else:
+    _InputProcessorBase = object
+
+
+class MiniMaxM3VLInputProcessor(_InputProcessorBase):
     """LLM-API input processor for MiniMax-M3 VL multimodal requests.
 
     Designed to participate in TRT-LLM's multimodal input-processing
@@ -2235,19 +2252,16 @@ class MiniMaxM3VLInputProcessor:
         images = self._coerce_to_list(mm_data.get("image"))
         video_inputs = self._coerce_to_list(mm_data.get("video"))
         if not images and not video_inputs:
+            from tensorrt_llm.inputs.tokenization import tokenize_prompt
+
             ids = self._encode_with_tokenization_cache(text_prompt or "", sampling_params)
             if ids is not None:
                 return ids, None
-            truncate_prompt_tokens = getattr(sampling_params, "truncate_prompt_tokens", None)
-            kwargs = (
-                {}
-                if truncate_prompt_tokens is None
-                else dict(truncation=True, max_length=truncate_prompt_tokens)
-            )
-            token_ids = self._tokenizer.encode(
+            token_ids = tokenize_prompt(
+                self._tokenizer,
                 text_prompt or "",
                 add_special_tokens=getattr(sampling_params, "add_special_tokens", True),
-                **kwargs,
+                truncate_prompt_tokens=getattr(sampling_params, "truncate_prompt_tokens", None),
             )
             return list(token_ids), None
 

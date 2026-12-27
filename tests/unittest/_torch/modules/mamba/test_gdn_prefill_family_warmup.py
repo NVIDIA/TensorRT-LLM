@@ -14,15 +14,14 @@
 # limitations under the License.
 """Triton specialization-family tripwire for the GDN prefill elementwise kernels.
 
-The GDN-prefill family warmup in ``model_engine._run_mamba_hybrid_warmup``
-relies on Triton's int-arg
-specialization policy: kernels re-JIT once per family (``==1`` / ``%16==0`` /
-other) of the packed prefill token count (and the strides equal to it), plus
-the ``HAS_DECODE`` constexpr fork of ``_fused_gdn_post_conv_kernel`` — NOT per
-exact token count. This test warms one representative per family combo and
-asserts that other token counts in the same families are then compile-free.
-If a Triton upgrade changes the specialization policy, this fails and the
-warmup shape list in ``_run_mamba_hybrid_warmup`` must be revisited.
+The GDN mixer separates decode rows and passes ``None`` to
+``fused_gdn_post_conv`` even for mixed batches. This test passes a decode
+tensor directly to exercise the kernel's ``HAS_DECODE=True`` specialization.
+
+Triton specializes token counts and strides into ``==1``, ``%16==0`` and other
+values. After warming a representative of each family, the test checks that
+other counts in that family compile no new kernels. A change to this policy
+may require updating ``GDNMambaMetadata.extra_warmup_shapes``.
 
 NB: the tripwire is strongest when this file runs in a fresh process (Triton's
 in-process kernel cache is shared with any earlier test that compiled these
@@ -57,11 +56,7 @@ QKV_DIM = 2 * NUM_K_HEADS * HEAD_K_DIM + NUM_V_HEADS * HEAD_V_DIM
 WARMUP_TOKEN_COUNTS = (256, 252, 1)
 # Battery: different token counts mapping onto the same three families.
 BATTERY_TOKEN_COUNTS = (4096, 16501, 1)
-# Decode-token counts: the key is the CARTESIAN PRODUCT of the prefill and
-# decode families, so every decode family (none / ==1 / %16!=0 / %16==0)
-# needs a representative per prefill family. Sampling only one decode class
-# is exactly the production bug: the first serving batches of the unwarmed
-# cross-terms re-JIT'd mid-serving (~230 ms, rank-lockstep).
+# Pair each prefill family with each decode family in the direct kernel calls.
 WARMUP_DECODE_COUNTS = (0, 1, 8, 16)
 # Battery includes the token counts of the four mid-serving JITs observed in
 # production (1, 54, 48) mapping onto already-warmed families.
@@ -112,8 +107,7 @@ def _run_post_conv(num_prefill_tokens: int, num_decode_tokens: int) -> None:
 
 @skip_no_cuda
 def test_gdn_prefill_family_warmup_makes_other_token_counts_compile_free():
-    # Simulated warmup: one call per (token-count family x HAS_DECODE) combo,
-    # analogous to the shapes _run_mamba_hybrid_warmup issues.
+    # Exercise both HAS_DECODE branches directly for each prefill family.
     for num_prefill_tokens in WARMUP_TOKEN_COUNTS:
         _run_extract(num_prefill_tokens)
         for num_decode_tokens in WARMUP_DECODE_COUNTS:

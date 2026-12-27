@@ -208,6 +208,30 @@ private:
 // NCCL Version Check
 //==============================================================================
 
+inline constexpr size_t kTunedReduceScatterGroupSize = 8;
+
+//! Eligibility for the opt-in, NVLS-disabled ReduceScatter communicator.
+//! Launch ordering must already be enabled for every communicator in the process.
+constexpr bool isTunedReduceScatterCommEligible(
+    int smVersion, int ncclRuntimeVersion, size_t groupSize, bool launchOrderImplicit, bool nvlsDisabled)
+{
+    constexpr int kTargetSm = 103;
+    constexpr int kMinRuntimeVersion = NCCL_VERSION(2, 31, 0);
+    constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 7);
+    // TODO: Remove this tuning once the upstream ReduceScatter regression is fixed (https://nvbugs/6973280).
+    return smVersion == kTargetSm && ncclRuntimeVersion >= kMinRuntimeVersion
+        && ncclRuntimeVersion < kMaxRuntimeVersionExclusive && groupSize == kTunedReduceScatterGroupSize
+        && launchOrderImplicit && nvlsDisabled;
+}
+
+//! Select equal-split BF16 messages by output bytes, independently of prefill/decode phase.
+constexpr bool isTunedReduceScatterMessage(ncclDataType_t datatype, size_t outputBytes)
+{
+    constexpr size_t kMinOutputBytes = 2 * 1024 * 1024;
+    constexpr size_t kMaxOutputBytes = 16 * 1024 * 1024;
+    return datatype == ncclBfloat16 && outputBytes >= kMinOutputBytes && outputBytes <= kMaxOutputBytes;
+}
+
 // Returns true if NCCL window buffers (ncclMemAlloc / ncclCommWindowRegister)
 // are supported for the given SM version, integrated-device flag, and runtime NCCL version.
 // Exposed for focused unit testing of platform/version gates.

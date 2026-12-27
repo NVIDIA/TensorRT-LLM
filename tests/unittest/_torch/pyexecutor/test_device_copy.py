@@ -826,12 +826,16 @@ def test_a_failed_copy_through_another_view_invalidates_the_old_record(copier, m
 def test_capture_always_copies_and_drops_the_record(copier):
     dst = _zeros(4)
     values = _host([4, 3, 2, 1])
+    slots = device_copy.DeviceCopyBuffer(_zeros(4), site=_Site.H2D)
+    slots.update(values)
+    assert slots.holds_last_upload(values)
     assert _skip_copy(dst, values) is True
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     results = []
     with torch.cuda.graph(graph):
+        assert not slots.holds_last_upload(values)
         results.append(_skip_copy(dst, values))
     assert results == [True]
 
@@ -1286,3 +1290,32 @@ def test_check_mode_verifies_unchanged(monkeypatch):
         device_copy.flush()
     torch.cuda.synchronize()
     assert dst.tolist() == [7, 7, 7]
+
+
+def test_merges_now_and_ull_copy_sites(monkeypatch):
+    ull_h2d_sites = (
+        CopySite.INPUT_IDS,
+        CopySite.INPUT_DRAFT_TOKENS,
+        CopySite.ATTN_HELIX_POSITION_OFFSETS,
+        CopySite.ATTN_HELIX_IS_INACTIVE_RANK,
+        CopySite.ATTN_HELIX_GLOBAL_KV_LENS,
+        CopySite.SPEC_BATCH_SLOT_IDS,
+    )
+    assert all(site.direction is Direction.H2D for site in ull_h2d_sites)
+    assert len({site.key for site in CopySite.__members__.values()}) == len(CopySite.__members__)
+
+    assert not device_copy.merges_now(_Site.H2D)
+    with device_copy.active(_new_copier()):
+        assert not device_copy.merges_now(_Site.H2D)
+        device_copy.begin()
+        assert device_copy.merges_now(_Site.H2D)
+        assert not device_copy.merges_now(_Site.PLAIN)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            assert not device_copy.merges_now(_Site.H2D)
+        device_copy.flush()
+        assert not device_copy.merges_now(_Site.H2D)
+        device_copy.begin()
+        assert device_copy.merges_now(_Site.H2D)
+        device_copy.discard()
+        assert not device_copy.merges_now(_Site.H2D)

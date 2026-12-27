@@ -414,6 +414,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # Build RoPE params per layer type
         rope_params = RopeParams()
         rope_params.max_positions = _gemma4_rope_max_positions(model_config)
+        partial_rotary_factor = 1.0
         if is_sliding:
             # Sliding: default RoPE, theta=10K, full rotation
             rope_config = (
@@ -521,7 +522,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # elsewhere. The TRTLLM backend selects phased FMHA directly and does
         # not expose this FlashInfer option.
         if hasattr(self.attn, "flashinfer_backend"):
-            self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
+            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
 
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.

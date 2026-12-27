@@ -489,7 +489,17 @@ def forward_sparse_mla_kvcache_bf16(
         ),
     )
     assert topk_indices_pool is not None
-    attn_metadata._ensure_pool_view_cached()
+    get_local_layer = getattr(self.mqa, "get_local_layer_idx", None)
+    if callable(get_local_layer):
+        local_layer_idx = get_local_layer(attn_metadata)
+    else:
+        layer_offsets = getattr(attn_metadata.kv_cache_manager, "layer_offsets", None)
+        local_layer_idx = (
+            layer_offsets[self.layer_idx]
+            if layer_offsets is not None and self.layer_idx in layer_offsets
+            else None
+        )
+    attn_metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
     kv_cache_pool = attn_metadata._cached_pool_view
     assert kv_cache_pool is not None
 
