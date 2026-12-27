@@ -798,7 +798,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
     executor = Mock(
         spec=PyExecutor,
         _multistep=policy,
-        dist=Mock(),
+        dist=Mock(tp_size=1),
         device_id=0,
         iter_counter=7,
         is_benchmark_disagg=False,
@@ -826,6 +826,9 @@ def _overlap_executor(monkeypatch, log, declared, policy):
     executor._can_queue.return_value = (False, False)
     batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
     if policy is not None:
+        executor._admit_multistep_batch = types.MethodType(
+            PyExecutor._admit_multistep_batch, executor
+        )
         executor.dist.tp_allgather_int64.side_effect = lambda row, **_: torch.tensor([row])
 
     def schedule(**_: object) -> tuple[types.SimpleNamespace, None]:
@@ -834,6 +837,51 @@ def _overlap_executor(monkeypatch, log, declared, policy):
 
     executor._prepare_and_schedule_batch.side_effect = schedule
     return executor
+
+
+@pytest.mark.parametrize("local_ready", [False, True])
+def test_multistep_agrees_before_scheduled_draft_growth(
+    monkeypatch: pytest.MonkeyPatch, local_ready: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    policy = MultistepDecode()
+    policy.retry_pending = True
+    executor = _overlap_executor(monkeypatch, [], None, policy)
+    executor._is_kv_manager_v2 = True
+    executor._can_pause_for_rebalance.return_value = False
+    executor.dist.tp_size = 2
+    executor.model_engine = types.SimpleNamespace(
+        spec_config=types.SimpleNamespace(
+            draft_len_schedule={1: 3},
+            spec_dec_mode=types.SimpleNamespace(support_dynamic_draft_len=lambda: True),
+        )
+    )
+    request = types.SimpleNamespace(py_request_id=4, py_batch_idx=0)
+    first = Mock(context_requests=[], encoder_requests=[], paused_requests=[])
+    first.all_requests.return_value = [request] if local_ready else []
+    retry = Mock(context_requests=[], generation_requests=[request], paused_requests=[])
+    retry.all_requests.return_value = [request]
+    executor._prepare_and_schedule_batch.side_effect = [(first, None), (retry, None)]
+    executor._can_queue.side_effect = [(local_ready, local_ready), (True, True)]
+    vote = executor.dist.tp_allgather_int64
+    vote.side_effect = [
+        torch.tensor([[1], [0]]),
+        torch.tensor([[1], [1]]),
+        torch.tensor([[1, 4, 0, 0]] * 2),
+    ]
+    executor.resource_manager = Mock()
+    executor.resource_manager.prepare_resources.side_effect = StopIteration
+
+    with pytest.raises(StopIteration):
+        PyExecutor._executor_loop_overlap(executor)
+
+    executor._revert_unexecuted_alloc.assert_called_once_with(first)
+    executor._handle_dynamic_draft_len.assert_called_once_with(retry)
+    assert [call.args[0] for call in vote.call_args_list] == [[int(local_ready)], [1], [1, 4, 0, 0]]
+    executor.resource_manager.prepare_resources.assert_called_once_with(retry)
+    assert not policy.retry_pending
 
 
 def test_overlap_commits_each_group_sample_and_forwards_the_last_device_state(monkeypatch):

@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from tensorrt_llm.bindings import MpiProgressThread
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
@@ -1045,6 +1046,12 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     return without_batch_idx + [
         req for req in requests if req.py_batch_idx is not None
     ]
+
+
+def _uses_draft_len_schedule(spec_config: "DecodingBaseConfig | None") -> bool:
+    return (spec_config is not None
+            and spec_config.draft_len_schedule is not None
+            and spec_config.spec_dec_mode.support_dynamic_draft_len())
 
 
 def _resolve_adp_cuda_graph_batch_sizes(
@@ -7500,9 +7507,7 @@ class PyExecutor:
                 scheduled_batch,
                 speculation_permanently_disabled=self.
                 speculation_permanently_disabled)
-            if (spec_config is not None
-                    and spec_config.draft_len_schedule is not None
-                    and spec_config.spec_dec_mode.support_dynamic_draft_len()):
+            if _uses_draft_len_schedule(spec_config):
                 self._grow_kv_for_longer_drafts(scheduled_batch)
             return
 
@@ -10579,6 +10584,23 @@ class PyExecutor:
             finally:
                 self._loop_on_execution_stream = False
 
+    def _admit_multistep_batch(self, multistep: MultistepDecode,
+                               scheduled_batch: ScheduledRequests,
+                               can_queue: bool) -> tuple[bool, int]:
+        # Pure TP schedules locally. Agree before any rank enters the
+        # draft-length gather or reserves KV for the follow-up steps.
+        if self.dist.tp_size > 1 and _uses_draft_len_schedule(
+                self.model_engine.spec_config):
+            votes = self.dist.tp_allgather_int64([int(can_queue)],
+                                                 prefer_cpu=True)
+            if not (votes == votes[0]).all():
+                # Harvest clears the previous batch. Retry together after it.
+                multistep.retry_pending = True
+                return False, 0
+        if can_queue:
+            self._handle_dynamic_draft_len(scheduled_batch)
+        return multistep.admit(self, scheduled_batch, can_queue)
+
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
@@ -10702,10 +10724,8 @@ class PyExecutor:
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
                 if multistep is not None:
-                    if can_queue:
-                        self._handle_dynamic_draft_len(scheduled_batch)
-                    can_queue, multistep_reservation = multistep.admit(
-                        self, scheduled_batch, can_queue)
+                    can_queue, multistep_reservation = self._admit_multistep_batch(
+                        multistep, scheduled_batch, can_queue)
                     # Under pure TP, all ranks must also harvest together when
                     # a peer could not schedule the next ordinary step.
                     can_queue_this_rank = can_queue
