@@ -304,7 +304,7 @@ class RubinKdaDsaHybridCacheManager(K31HybridCacheManager):
             local_layer_idx
             for local_layer_idx in range(self.num_local_layers)
             if not self._is_standalone_draft_layer(local_layer_idx)
-            and not self._is_local_mamba_layer(local_layer_idx)
+            and not self.is_local_recurrent_layer(local_layer_idx)
         ]
         if not self._attention_local_layers:
             raise ValueError("DSA requires at least one local MLA layer")

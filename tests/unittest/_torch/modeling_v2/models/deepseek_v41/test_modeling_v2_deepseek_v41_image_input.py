@@ -25,6 +25,7 @@ _IMG = 129264
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 _TARGETS = {
     "dep2": ("flash_nvfp4__sm_103__dep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"),
+    "cep2": ("flash_nvfp4__sm_103__cep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Cep2"),
     "dep": ("flash_nvfp4__sm_103__dep", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep"),
     "tep8": (
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
@@ -71,7 +72,7 @@ def test_each_target_refuses_image_context_requests_at_admission(name):
         target.validate_request(text_only, _request(_IMAGE))
     target.validate_request(text_only, _request(_IMAGE, generation_only=True))
     target.validate_request(text_only, _request(None))
-    if name != "default":
+    if name not in ("default", "cep2"):
         with_encoder = SimpleNamespace(model=SimpleNamespace(serves_images=True))
         target.validate_request(with_encoder, _request(_IMAGE))
 

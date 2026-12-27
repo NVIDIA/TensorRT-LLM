@@ -28,8 +28,9 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 namespace
 {
 
-BounceMsgHeader makeHeader(BounceMsgType type, std::uint64_t requestId, std::uint32_t chunkIdx, std::uint32_t numChunks,
-    std::uint64_t regionHandle, std::uint32_t count, std::uint32_t payloadBytes)
+BounceMsgHeader makeHeader(BounceMsgType type, std::uint64_t requestId, ReceiveToken const& receiveToken,
+    RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
+    std::uint32_t count, std::uint32_t payloadBytes)
 {
     BounceMsgHeader header{};
     header.magic = kBounceMagic;
@@ -41,8 +42,13 @@ BounceMsgHeader makeHeader(BounceMsgType type, std::uint64_t requestId, std::uin
     header.regionHandle = regionHandle;
     header.count = count;
     header.payloadBytes = payloadBytes;
+    header.receiveToken = receiveToken;
+    header.requestToken = requestToken;
     return header;
 }
+
+// Replies to a sender carry only the request token; the receive token is for messages to a receiver.
+constexpr ReceiveToken kNoReceiveToken{};
 
 template <typename Entry>
 std::string encodeWithEntries(BounceMsgHeader const& header, std::vector<Entry> const& entries)
@@ -87,14 +93,14 @@ std::string encodeHeaderOnly(BounceMsgHeader const& header)
 
 } // namespace
 
-std::string encodeWant(
-    std::uint64_t requestId, std::vector<std::uint32_t> const& chunkBytes, std::string const& endpoint)
+std::string encodeWant(std::uint64_t requestId, ReceiveToken const& receiveToken, RequestToken const& requestToken,
+    std::vector<std::uint32_t> const& chunkBytes, std::string const& endpoint)
 {
     auto const n = static_cast<std::uint32_t>(chunkBytes.size());
     auto const sizesBytes = static_cast<std::uint32_t>(chunkBytes.size() * sizeof(std::uint32_t));
     auto const epLen = static_cast<std::uint32_t>(endpoint.size());
     auto const payloadBytes = sizesBytes + static_cast<std::uint32_t>(sizeof(std::uint32_t)) + epLen;
-    auto h = makeHeader(BounceMsgType::kWANT, requestId, 0, 0, 0, n, payloadBytes);
+    auto h = makeHeader(BounceMsgType::kWANT, requestId, receiveToken, requestToken, 0, 0, 0, n, payloadBytes);
     std::string blob;
     blob.resize(sizeof(BounceMsgHeader) + payloadBytes);
     std::memcpy(blob.data(), &h, sizeof(BounceMsgHeader));
@@ -111,42 +117,51 @@ std::string encodeWant(
     return blob;
 }
 
-std::string encodeCancel(std::uint64_t requestId, std::string const& endpoint)
+std::string encodeCancel(std::uint64_t requestId, ReceiveToken const& receiveToken, RequestToken const& requestToken,
+    std::string const& endpoint)
 {
     // A cancel IS an empty-chunk WANT (same wire form) — see the header. Keeping it a thin wrapper
     // (rather than a new message type) reuses the receiver's onWant/reclaim path verbatim.
-    return encodeWant(requestId, {}, endpoint);
+    return encodeWant(requestId, receiveToken, requestToken, {}, endpoint);
 }
 
-std::string encodeGrant(std::uint64_t requestId, std::vector<BounceCreditEntry> const& credits)
+std::string encodeGrant(
+    std::uint64_t requestId, RequestToken const& requestToken, std::vector<BounceCreditEntry> const& credits)
 {
     auto const bytes = static_cast<std::uint32_t>(credits.size() * sizeof(BounceCreditEntry));
-    auto h = makeHeader(BounceMsgType::kGRANT, requestId, 0, 0, 0, static_cast<std::uint32_t>(credits.size()), bytes);
+    auto h = makeHeader(BounceMsgType::kGRANT, requestId, kNoReceiveToken, requestToken, 0, 0, 0,
+        static_cast<std::uint32_t>(credits.size()), bytes);
     return encodeWithEntries(h, credits);
 }
 
-std::string encodeData(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint32_t numChunks,
-    std::uint64_t regionHandle, std::vector<BounceScatterRun> const& entries)
+std::string encodeData(std::uint64_t requestId, ReceiveToken const& receiveToken, RequestToken const& requestToken,
+    std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
+    std::vector<BounceScatterRun> const& entries)
 {
     auto const bytes = static_cast<std::uint32_t>(entries.size() * sizeof(BounceScatterRun));
-    auto h = makeHeader(BounceMsgType::kDATA, requestId, chunkIdx, numChunks, regionHandle,
+    auto h = makeHeader(BounceMsgType::kDATA, requestId, receiveToken, requestToken, chunkIdx, numChunks, regionHandle,
         static_cast<std::uint32_t>(entries.size()), bytes);
     return encodeWithEntries(h, entries);
 }
 
-std::string encodeAck(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint64_t regionHandle)
+std::string encodeAck(
+    std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle)
 {
-    return encodeHeaderOnly(makeHeader(BounceMsgType::kACK, requestId, chunkIdx, 0, regionHandle, 0, 0));
+    return encodeHeaderOnly(
+        makeHeader(BounceMsgType::kACK, requestId, kNoReceiveToken, requestToken, chunkIdx, 0, regionHandle, 0, 0));
 }
 
-std::string encodeNack(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint64_t regionHandle)
+std::string encodeNack(
+    std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle)
 {
-    return encodeHeaderOnly(makeHeader(BounceMsgType::kNACK, requestId, chunkIdx, 0, regionHandle, 0, 0));
+    return encodeHeaderOnly(
+        makeHeader(BounceMsgType::kNACK, requestId, kNoReceiveToken, requestToken, chunkIdx, 0, regionHandle, 0, 0));
 }
 
-std::string encodeDrainAck(std::uint64_t requestId)
+std::string encodeDrainAck(std::uint64_t requestId, RequestToken const& requestToken)
 {
-    return encodeHeaderOnly(makeHeader(BounceMsgType::kDRAIN_ACK, requestId, 0, 0, 0, 0, 0));
+    return encodeHeaderOnly(
+        makeHeader(BounceMsgType::kDRAIN_ACK, requestId, kNoReceiveToken, requestToken, 0, 0, 0, 0, 0));
 }
 
 bool decodeHeader(std::string const& blob, BounceMsgHeader& outHeader)
@@ -186,7 +201,7 @@ namespace
 // layout (so the handshake itself can evolve); `wireVersion` inside is the control-message codec
 // version being negotiated.
 constexpr std::uint32_t kHandshakeMagic = 0x424E4853U; // 'B''N''H''S'
-constexpr std::uint16_t kHandshakeFormatVersion = 1U;
+constexpr std::uint16_t kHandshakeFormatVersion = 2U;
 } // namespace
 
 std::string encodeHandshake(BounceHandshake const& handshake)
@@ -200,6 +215,7 @@ std::string encodeHandshake(BounceHandshake const& handshake)
     su::serialize(handshake.arenaUsableCapacityBytes, os);
     su::serialize(handshake.maxChunkSizeBytes, os);
     su::serialize(handshake.requestTimeoutMs, os);
+    su::serialize(handshake.receiveToken.bytes, os);
     su::serialize(handshake.endpoint, os);
     return os.str();
 }
@@ -212,13 +228,14 @@ bool decodeHandshake(std::string const& blob, BounceHandshake& out)
     auto const formatVersion = su::deserialize<std::uint16_t>(is);
     if (is.fail() || magic != kHandshakeMagic || formatVersion != kHandshakeFormatVersion)
     {
-        return false; // absent / foreign / future-format blob -> peer treated as non-bounce
+        return false; // absent / foreign / other-format blob -> peer treated as non-bounce
     }
     out.wireVersion = su::deserialize<std::uint16_t>(is);
     out.controlKind = static_cast<BounceControlKind>(su::deserialize<std::uint8_t>(is));
     out.arenaUsableCapacityBytes = su::deserialize<std::uint64_t>(is);
     out.maxChunkSizeBytes = su::deserialize<std::uint64_t>(is);
     out.requestTimeoutMs = su::deserialize<std::int32_t>(is);
+    out.receiveToken.bytes = su::deserialize<TokenBytes>(is);
     auto const endpointLen = su::deserialize<std::size_t>(is);
     if (is.fail())
     {

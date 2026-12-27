@@ -264,7 +264,9 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants import (
+        q_token_kv_block_sparse_metadata as fi_metadata,
+    )
 
     kwargs = dict(
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
@@ -305,14 +307,14 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     ]
     assert route_builder.call_count == 2
     prepares = 0
-    original = fi_metadata._prepare_q_token_kv_block_sparse_attention
+    original = fi_metadata.prepare_q_token_kv_block_sparse_attention
 
     def counted(*args, **kw):
         nonlocal prepares
         prepares += 1
         return original(*args, **kw)
 
-    fi_metadata._prepare_q_token_kv_block_sparse_attention = counted
+    fi_metadata.prepare_q_token_kv_block_sparse_attention = counted
     try:
         outputs = [run(case, lens).clone() for case, lens in zip(cases, layouts)]
         assert route_builder.call_count == 2
@@ -329,7 +331,7 @@ def test_route_offsets_follow_layout_changes_without_replanning(
         control = _make_case([38, 92], seed=50)
         run(control, [38, 92])
     finally:
-        fi_metadata._prepare_q_token_kv_block_sparse_attention = original
+        fi_metadata.prepare_q_token_kv_block_sparse_attention = original
     torch.cuda.synchronize()
     assert prepares == 1
     assert route_builder.call_count == 5
@@ -380,7 +382,9 @@ def test_qsa_clamp_cast_fp8_matches_torch_for_packed_queries(dtype: torch.dtype)
 
 def test_repeat_runs_skip_wrapper_validation() -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants import (
+        q_token_kv_block_sparse_metadata as fi_metadata,
+    )
 
     kwargs = dict(
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
@@ -618,8 +622,8 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
     )
     expected = _sparse_gqa(*case[:7], **kwargs)
     workspace = core._workspace
-    prepared = next(iter(core._plans.values())).wrapper._prepared_plan
-    offsets = prepared._attention_plan._qo_indptr
+    prepared = next(iter(core._plans.values())).wrapper.prepared_plan
+    offsets = prepared.attention_plan.qo_indptr
     assert workspace is not None and offsets is not None
     workspace_ptr, offsets_ptr = workspace.data_ptr(), offsets.data_ptr()
     workspace_size, device = workspace.numel(), workspace.device
@@ -669,7 +673,7 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     core = prims_ts_core._PrimsTSSparseCore()
     monkeypatch.setattr(prims_ts_core, "_CORE", core)
     _sparse_gqa(*small_prefill[:7], is_decode=False, **kwargs)
-    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper._prepared_plan)
+    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper.prepared_plan)
     out = torch.empty_like(q)
 
     def forward(_inputs: dict[str, object]) -> torch.Tensor:
@@ -714,13 +718,13 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     assert core._workspace is not None
     workspace = weakref.ref(core._workspace)
     wrapper = next(reversed(core._plans.values())).wrapper
-    prepared = weakref.ref(wrapper._prepared_plan)
+    prepared = weakref.ref(wrapper.prepared_plan)
     # A later eager ABI can replace the wrapper's prepared state before growth.
     _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions.to(torch.int64),
         out=out, is_decode=True, **kwargs,
     )  # fmt: skip
-    assert wrapper._prepared_plan is not prepared()
+    assert wrapper.prepared_plan is not prepared()
     del wrapper
     drops = prims_ts_core.plan_drops()
     _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
@@ -850,7 +854,9 @@ def _metadata_module_raising(message: str, error_type: type[Exception]):
 
 
 def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     cases = (
@@ -862,7 +868,7 @@ def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
         for message, error_type, expected in cases:
             monkeypatch.setattr(
                 fi_metadata,
-                "_get_prims_ts_q_token_kv_block_sparse_metadata_module",
+                "get_metadata_module",
                 _metadata_module_raising(message, error_type),
             )
             prims_ts_core._metadata_module_reason.cache_clear()
@@ -876,15 +882,15 @@ def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
 
 
 def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     def build_and_load():
         raise OSError("nvcc not found")
 
-    monkeypatch.setattr(
-        fi_metadata, "_get_prims_ts_q_token_kv_block_sparse_metadata_module", build_and_load
-    )
+    monkeypatch.setattr(fi_metadata, "get_metadata_module", build_and_load)
     prims_ts_core._metadata_module_reason.cache_clear()
     try:
         reason = prims_ts_core._metadata_module_reason()
@@ -895,7 +901,9 @@ def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
 
 def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     warnings = []
@@ -906,7 +914,7 @@ def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         fi_metadata,
-        "_get_prims_ts_q_token_kv_block_sparse_metadata_module",
+        "get_metadata_module",
         _metadata_module_raising(_ARITY_ERROR.format(13), TypeError),
     )
     device = torch.device("cuda")
@@ -932,3 +940,164 @@ def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
             resolve("prims_ts")
     finally:
         prims_ts_core._metadata_module_reason.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_qsa_prims_ts_core_clear_and_unbounded_plans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_PrimsTSSparseCore releases device state on clear() and retains steady-state plans."""
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+
+    recorded_streams: list[object] = []
+
+    class _FakeOffsets:
+        def record_stream(self, stream: object) -> None:
+            recorded_streams.append(stream)
+
+    class _FakeWrapper:
+        def __init__(self) -> None:
+            self.prepared_plan = SimpleNamespace(
+                attention_plan=SimpleNamespace(qo_indptr=_FakeOffsets())
+            )
+
+        def plan(self, *args, **kwargs) -> None:
+            pass
+
+        def run(self, *args, **kwargs) -> None:
+            pass
+
+    class _FakeDev:
+        def __init__(self, index: int) -> None:
+            self.index = index
+            self.type = "cuda"
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _FakeDev) and self.index == other.index
+
+    class _FakeTensor:
+        def __init__(self, dev_idx: int, numel: int = 16) -> None:
+            self.device = _FakeDev(dev_idx)
+            self._numel = numel
+
+        def numel(self) -> int:
+            return self._numel
+
+        def record_stream(self, stream: object) -> None:
+            recorded_streams.append(stream)
+
+    # 1. Device-filtered and full clear() release workspace, plans, route offsets, and unmanaged refs.
+    core._workspace = _FakeTensor(0, 64)
+    core._plans[(0, 1)] = prims_ts_core._Plan(_FakeWrapper())
+    core._plans[(1, 2)] = prims_ts_core._Plan(_FakeWrapper())
+    core._qo_indptr[(0, 8)] = _FakeTensor(0, 8)
+    core._qo_indptr[(1, 8)] = _FakeTensor(1, 8)
+    core._qo_indptr_key = (0, 8, (0, 8))
+    core._qo_indptr_buffer_key = (0, 8)
+    core._unmanaged_graph_resources[10] = (object(), _FakeTensor(0, 32))
+    core._unmanaged_graph_resources[11] = (object(), _FakeTensor(1, 32))
+
+    prims_ts_core.clear_prims_ts_core(device_index=0)
+    assert core._workspace is None
+    assert list(core._plans) == [(1, 2)]
+    assert list(core._qo_indptr) == [(1, 8)]
+    assert core._qo_indptr_key is None
+    assert core._qo_indptr_buffer_key is None
+    assert list(core._unmanaged_graph_resources) == [11]
+    assert core.plan_drops == 1
+
+    prims_ts_core.clear_prims_ts_core()
+    assert core._plans == {}
+    assert core._qo_indptr == {}
+    assert core._unmanaged_graph_resources == {}
+    assert core.plan_drops == 2
+
+    # 2. Steady-state runs do not evict earlier plans or bump plan_drops under a count cap.
+    drops_before_runs = core.plan_drops
+    orig_zeros = torch.zeros
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        prims_ts_core, "_prims_ts_api", lambda: (_FakeWrapper, lambda *a, **k: 16, None)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: "stream-0")
+    monkeypatch.setattr(
+        torch, "zeros", lambda n, *, dtype=torch.uint8, device=None: orig_zeros(n, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, *, dtype=torch.bfloat16, device=None: orig_empty(shape, dtype=dtype),
+    )
+    core._workspace = orig_empty(16, dtype=torch.uint8)
+    q = orig_zeros((4, 2, 16), dtype=torch.bfloat16)
+    k1 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
+    v1 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
+    bt = orig_zeros((4, 1), dtype=torch.int32)
+    bids = orig_zeros((4, 1), dtype=torch.int32)
+    seq_lens = torch.ones((4,), dtype=torch.int32)
+    out = torch.zeros_like(q)
+    first_plan = None
+    for idx in range(520):
+        core.run(
+            q,
+            k1,
+            v1,
+            bt,
+            bids,
+            page_size=4,
+            max_seq_len_kv=64 + idx * 4,
+            softmax_scale=0.25,
+            is_decode=True,
+            seq_lens=seq_lens,
+            out=out,
+        )
+        if idx == 0:
+            first_plan = next(iter(core._plans.values()))
+    assert len(core._plans) == 520
+    assert first_plan in core._plans.values()
+    assert core.plan_drops == drops_before_runs
+
+
+@pytest.mark.cpu_only
+def test_dsa_mqa_logits_pools_register_with_memory_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_mqa_logits_pool creates one MemPool per device and registers it with the memory monitor."""
+    import contextlib
+    from collections.abc import Iterator
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
+    from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+    created_pools: list[object] = []
+    registered: list[tuple[object, str]] = []
+    used_pools: list[tuple[object, object]] = []
+
+    class _FakeMemPool:
+        def __init__(self) -> None:
+            self.id = (0, 700 + len(created_pools))
+            created_pools.append(self)
+
+    @contextlib.contextmanager
+    def _fake_use_mem_pool(pool: object, *, device: object = None) -> Iterator[None]:
+        used_pools.append((pool, device))
+        yield
+
+    monkeypatch.setattr(dsa_indexer, "_MQA_LOGITS_POOLS", {})
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _fake_use_mem_pool)
+    monkeypatch.setattr(
+        monitor_pools,
+        "register_pool",
+        lambda pool_id, label, sleep_tag=None: registered.append((pool_id, label)),
+    )
+
+    dev0 = SimpleNamespace(index=0)
+    dev1 = SimpleNamespace(index=1)
+    sentinel = object()
+    assert dsa_indexer._run_mqa_logits(dev0, max_seqlen_k=128, run=lambda: sentinel) is sentinel
+    assert dsa_indexer._run_mqa_logits(dev0, max_seqlen_k=256, run=lambda: sentinel) is sentinel
+    assert dsa_indexer._run_mqa_logits(dev1, max_seqlen_k=128, run=lambda: sentinel) is sentinel
+
+    assert len(created_pools) == 2
+    assert registered == [((0, 700), "dsa_mqa_logits"), ((0, 701), "dsa_mqa_logits")]
+    assert len(used_pools) == 3

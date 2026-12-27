@@ -14,11 +14,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.gelu_erf import (  # noqa: E501
     gelu_erf as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "gelu_erf requires a CUDA device"
@@ -71,7 +73,26 @@ def _build(spec, seed):
     return _uniform(shape, lo, hi, dtype, seed)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The Qwen4 vision merger's calls (the tower is the same at every layout, and the FP8 and the
+#: BF16 ModelCore share it): its fc1 activand is 4 x 1152 = 4608 wide, as the entry's own cells.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 every layout, vision merger: {rows} merged row(s) x 4608 bf16",
+        spec=dict(shape=(rows, MERGER_WIDTH), dtype=torch.bfloat16, lo=-16.0, hi=16.0),
+    )
+    for rows in (1, 4)
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     x = _build(cell.spec, seed=_seed(cell.why))

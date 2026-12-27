@@ -218,15 +218,20 @@ def helix_gqa_window_partial(
     block_rows: torch.Tensor,
     num_kv_heads: int,
     head_dim: int,
+    kv_head_start: int = 0,
+    num_local_kv_heads: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """One Helix CP rank's partial of the block decode over the rows it owns, in FP32.
 
     Args:
-        query: ``[B * block, H, head_dim]`` normalized, rotated queries of every query head.
+        query: ``[B * block, H, head_dim]`` normalized, rotated queries of this rank's ``H`` query heads: every
+            query head at TP 1, this TP rank's share of them above it.
         pool: ``[pages, page_size, 2 * num_kv_heads * head_dim]`` this rank's pages of rows ``[K | V]``.
         plan: the step's rows on this rank (:func:`helix_gqa_window_plan`).
         block_rows: ``[B * block, 2 * num_kv_heads * head_dim]`` the block's rows.
         num_kv_heads, head_dim: the layout of a row.
+        kv_head_start: first KV head this rank's query heads read (their heads are consecutive).
+        num_local_kv_heads: KV heads this rank's query heads read; every KV head by default.
 
     Returns:
         ``(partial, lse)``: ``[B * block, H, head_dim]`` this rank's attention output in the query's dtype (zeros
@@ -236,13 +241,19 @@ def helix_gqa_window_partial(
     pages, offsets, stored, visible = plan
     batch, block = visible.shape[:2]
     num_heads = query.shape[1]
-    group = num_heads // num_kv_heads
-    context = pool[pages, offsets].float()
+    local = num_kv_heads if num_local_kv_heads is None else num_local_kv_heads
+    if num_heads % local:
+        raise ValueError(f"{num_heads} query heads do not group over {local} KV heads")
+    group = num_heads // local
+    heads = slice(kv_head_start, kv_head_start + local)
+    # This rank's KV heads are sliced out of the pool before the gather, which then copies them alone.
+    context = pool.view(*pool.shape[:2], 2, num_kv_heads, head_dim)[:, :, :, heads]
+    context = context[pages, offsets].float()  # [B, R, 2, local, head_dim]
     # A slot past the rank's run holds another position's row, or none: it adds nothing, whatever it holds.
-    context.masked_fill_(~stored[..., None], 0)
-    rows = torch.cat((context, block_rows.float().view(batch, block, -1)), dim=1)
-    kv = rows.view(batch, rows.shape[1], 2, num_kv_heads, head_dim)
-    grouped = query.float().view(batch, block, num_kv_heads, group, head_dim)
+    context.masked_fill_(~stored[..., None, None, None], 0)
+    block_kv = block_rows.view(batch, block, 2, num_kv_heads, head_dim)[:, :, :, heads]
+    kv = torch.cat((context, block_kv.float()), dim=1)
+    grouped = query.float().view(batch, block, local, group, head_dim)
     scores = torch.einsum("bqngd,bknd->bqngk", grouped, kv[:, :, 0]) / math.sqrt(head_dim)
     scores.masked_fill_(~visible[:, :, None, None], -torch.inf)
     probs = scores.softmax(-1).nan_to_num(0)
@@ -260,19 +271,26 @@ def helix_gqa_window_attention(
     num_kv_heads: int,
     head_dim: int,
     mapping,
+    kv_head_start: int = 0,
+    num_local_kv_heads: Optional[int] = None,
 ) -> torch.Tensor:
     """The block decode over a context page-sharded over the Helix CP ranks: this rank's partial
     (:func:`helix_gqa_window_partial`), all-gathered over the CP group and merged by log-sum-exp.
 
-    Eager FP32 attention and a CP all-gather, as the DFlash2 drafter's Helix decode (``ops/attention/helix``): not
-    CUDA-graph capturable. Returns ``[B * block, H, head_dim]`` in the query's dtype, every query head.
+    The ranks of a CP group hold the same query heads (``query``'s, with their KV heads ``kv_head_start`` and
+    ``num_local_kv_heads``) and disjoint pages, so the merge is over ``mapping``'s CP group alone, whatever its TP
+    size. Eager FP32 attention and a CP all-gather, as the DFlash2 drafter's Helix decode
+    (``ops/attention/helix``): not CUDA-graph capturable. Returns ``[B * block, H, head_dim]`` in the query's
+    dtype, every query head of ``query``.
     """
     from tensorrt_llm._torch.distributed.ops import cp_allgather
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
         combine_helix_partials,
     )
 
-    partial, lse = helix_gqa_window_partial(query, pool, plan, block_rows, num_kv_heads, head_dim)
+    partial, lse = helix_gqa_window_partial(
+        query, pool, plan, block_rows, num_kv_heads, head_dim, kv_head_start, num_local_kv_heads
+    )
     return combine_helix_partials(
         cp_allgather(partial[None], mapping, dim=0), cp_allgather(lse[None], mapping, dim=0)
     )

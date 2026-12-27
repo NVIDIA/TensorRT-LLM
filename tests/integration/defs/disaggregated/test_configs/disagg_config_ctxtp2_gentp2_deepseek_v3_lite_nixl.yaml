@@ -2,6 +2,7 @@ hostname: localhost
 model: DeepSeek-V3-Lite/fp8
 free_gpu_memory_fraction: 0.25
 backend: pytorch
+enable_autotuner: false
 disable_overlap_scheduler: true
 context_servers:
   num_instances: 1

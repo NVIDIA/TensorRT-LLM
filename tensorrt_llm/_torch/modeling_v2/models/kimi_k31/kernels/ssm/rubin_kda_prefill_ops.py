@@ -48,7 +48,12 @@ def _kda_snapshot_checkpoints(
 
 
 @lru_cache(maxsize=32)
-def _compile_prefill(device: torch.device, state_dtype: torch.dtype, lower_bound: float):
+def _compile_prefill(
+    device: torch.device,
+    state_dtype: torch.dtype,
+    lower_bound: float,
+    indexed_checkpoints: bool = False,
+):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm KDA prefill before CUDA graph capture")
     import cutlass
@@ -65,6 +70,8 @@ def _compile_prefill(device: torch.device, state_dtype: torch.dtype, lower_bound
             has_state_in=True,
             has_state_out=True,
             has_state_indices=True,
+            has_state_ckpt=indexed_checkpoints,
+            has_checkpoint_state_indices=indexed_checkpoints,
             mode="auto",
         )
 
@@ -86,6 +93,11 @@ def kda_prefill(
     cu_chunks: torch.Tensor | None = None,
     snapshot_rows: torch.Tensor | None = None,
     snapshot_chunks: torch.Tensor | None = None,
+    *,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
+    checkpoint_interval: int = 0,
+    checkpoint_pool: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Update unique selected V-first state rows using packed raw Q/K/V.
 
@@ -106,7 +118,8 @@ def kda_prefill(
     after its first ``KDA_PREFILL_SNAPSHOT_CHUNK * c`` tokens into
     ``state_pool[snapshot_rows[b]]`` (``-1``: no snapshot for ``b``). Snapshot
     rows must be distinct from ``state_indices``; BT16 stores them through its
-    state checkpoints.
+    state checkpoints. A prepared indexed plan supplies the compact checkpoint pool, interval,
+    cumulative per-sequence checkpoint counts and physical row map once for every layer.
     """
     device = q.device
     if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3), (10, 7)):
@@ -207,7 +220,9 @@ def kda_prefill(
     # Torch allocations belong to the CUDA graph's private memory pool during
     # capture. Keeping scratch per layer would otherwise retain O(layers*T*H)
     # memory; eager execution reuses allocator storage between layer calls.
-    compiled = _compile_prefill(device, state_pool.dtype, lower_bound)
+    compiled = _compile_prefill(
+        device, state_pool.dtype, lower_bound, indexed_checkpoints=checkpoint_cu_starts is not None
+    )
     nonempty = min(q.shape[1], n)
     capacity = nonempty + (q.shape[1] - nonempty) // 16
     size = compiled.workspace_size_from_total_chunks(n, heads, capacity, device)
@@ -217,6 +232,14 @@ def kda_prefill(
         seq_order = torch.empty(n, dtype=torch.int32, device=device)
         cu_chunks = torch.empty(n + 1, dtype=torch.int32, device=device)
     snapshot_kwargs = {}
+    if checkpoint_cu_starts is not None:
+        assert not has_snapshot and checkpoint_pool is not None
+        snapshot_kwargs = dict(
+            state_ckpt=checkpoint_pool,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_state_indices=checkpoint_state_indices,
+            ckpt_interval=checkpoint_interval,
+        )
     if has_snapshot:
         cu_ckpts, ckpt_rows = _kda_snapshot_checkpoints(
             cu_seqlens, snapshot_rows, snapshot_chunks, q.shape[1]
@@ -261,6 +284,8 @@ def kda_prefill_conv(
     slots: torch.Tensor,
     has_init: torch.Tensor,
     max_seqlen: int,
+    *,
+    retain_accumulators: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse short convolution, SiLU and raw Q/K/V layout conversion."""
     from .rubin_fused_prefill_conv import fused_prefill_conv
@@ -268,5 +293,17 @@ def kda_prefill_conv(
     shape = (1, src.shape[0], weight.shape[0] // 384, 128)
     q, k, v = (src.new_empty(shape) for _ in range(3))
     with torch.cuda.device(src.device):
-        fused_prefill_conv(src, weight, conv_state, starts, slots, has_init, max_seqlen, q, k, v)
+        fused_prefill_conv(
+            src,
+            weight,
+            conv_state,
+            starts,
+            slots,
+            has_init,
+            max_seqlen,
+            q,
+            k,
+            v,
+            retain_accumulators=retain_accumulators,
+        )
     return q, k, v

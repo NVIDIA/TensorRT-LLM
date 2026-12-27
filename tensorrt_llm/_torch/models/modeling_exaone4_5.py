@@ -9,7 +9,6 @@ from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrained
 from transformers.models.auto import CONFIG_MAPPING
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm.logger import logger
 
 from ...inputs import (
@@ -227,7 +226,7 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
         llm_model_config.pretrained_config = llm_model_config.pretrained_config.text_config
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
-        if not _is_mm_disagg():
+        if not model_config.disable_mm_encoder:
             mm_encoder_config = make_multimodal_encoder_model_config(model_config)
             self.mm_encoder = Exaone4_5_VisionModel(mm_encoder_config, Qwen2_5_VisionModel)
         else:
@@ -263,7 +262,7 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
         mm_multimodal_params = self._get_requests_with_mm_data(multimodal_params)
 
         if len(mm_multimodal_params) > 0:
-            if not _is_mm_disagg():
+            if not self.model_config.disable_mm_encoder:
                 mm_embeds = _get_per_modality_tower_embeddings(
                     self,
                     encoder_forward_fn=self._run_multimodal_encoder,
@@ -271,8 +270,7 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
                 )
             else:
                 raise NotImplementedError(
-                    "Exaone4.5-VL does not support disaggregated inference yet. "
-                    "Unset TLLM_MULTIMODAL_DISAGGREGATED or set it to '0'."
+                    "Exaone4.5-VL cannot encode media with disable_mm_encoder=True."
                 )
             mm_embeds = find_input_mm_embeds(mm_embeds, mm_multimodal_params)
 
@@ -295,6 +293,6 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
     def load_weights(self, weights, weight_mapper: BaseWeightMapper):
         assert isinstance(weight_mapper, Exaone4_5HfWeightMapper)
         weights = weight_mapper.preprocess_weights(weights)
-        if not _is_mm_disagg():
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
         self.llm.load_weights(weights, weight_mapper)

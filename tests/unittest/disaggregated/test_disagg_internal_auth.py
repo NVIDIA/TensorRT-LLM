@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.conversation_id import SUBAGENT_AFFINITY_HEADER
@@ -274,6 +275,7 @@ def test_completion_handler_passes_affinity_to_generate(tmp_path) -> None:
             headers={"content-type": "application/json", **headers},
         )
         assert response.status_code == 200, response.text
+        assert isinstance(server.generator, FakeLLM)
         (call,) = server.generator.generate_calls
         assert call.kwargs["scheduling_params"].subagent_affinity_id == "parent"
 
@@ -506,6 +508,7 @@ def test_routes_reject_disaggregated_request_types_without_cache_transceiver_con
         )
         assert response.status_code == 400, response.text
         assert "cache_transceiver_config" in response.text
+        assert isinstance(server.generator, FakeLLM)
         assert server.generator.generate_calls == []
 
 
@@ -543,6 +546,7 @@ def test_routes_allow_aggregated_requests_without_cache_transceiver_config(
             ),
         )
         assert response.status_code == 200, response.text
+        assert isinstance(server.generator, FakeLLM)
         assert len(server.generator.generate_calls) == 1
 
 
@@ -566,6 +570,7 @@ def test_routes_accept_disaggregated_request_types_with_cache_transceiver_config
             json=_route_payload(route, stream=False, disaggregated_params=params),
         )
         assert response.status_code == 200, response.text
+        assert isinstance(server.generator, FakeLLM)
         (call,) = server.generator.generate_calls
         disagg = call.kwargs["disaggregated_params"]
         assert disagg.request_type == request_type

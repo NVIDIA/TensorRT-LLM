@@ -170,6 +170,7 @@ def route_client(tmp_path):
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
+    assert isinstance(server.generator, SimpleNamespace)
     server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(return_value=_stub_response())

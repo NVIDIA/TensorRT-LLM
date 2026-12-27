@@ -9,7 +9,7 @@ The routed generation-phase kernel launches 184 CTAs, so 28 SMs sit idle under i
 shared expert can never take an SM the persistent routed grid needs: its 184 CTAs always fit beside it. The routed
 chain (router, route-quant, MegaMoE) keeps the main stream and its PDL chain. The shared expert forks after the
 post-attention norm (its MXFP8 hand-off is published by then) and joins before the tail's add, as the co-run band's
-aux-stream path does (``tail._routed_and_shared``).
+aux-stream path does (``DepMoE.forward``).
 
 The backends take the co-run band ``CORUN_BAND`` (``corun_band.install``), so those buckets run the shared expert beside
 the launch everywhere: the fenceless top-k exchange and the token-comm PDL are off there, on every rank, as for any
@@ -20,8 +20,8 @@ shared expert's hand-off GEMMs take the 2-CTA-cluster entries of the pinned tabl
 4-CTA gate_up tactic cannot launch on 28 SMs) and DEP_GEMM_PROVIDER's cuBLASLt at 65..128 rows. Every one of those is
 the default tactic bit for bit, so the outputs are the serial path's.
 
-The install is all or nothing across ranks: every rank must split its device (184 / 28, disjoint) and serve every MoE
-layer through the tail's MoE forward, else no rank engages (the co-run band changes a cross-rank kernel protocol).
+Every rank must split its device (184 / 28, disjoint) and use the local runner
+for every MoE layer, else no rank engages (the co-run band changes a cross-rank kernel protocol).
 Built in ``cache_derived_state``, before any capture. ``TRTLLM_M31_DISABLE_DEP_SE_SIDE=1`` installs nothing: the band
 stays DEP_CORUN_BAND's and those buckets stay serial. Read at import.
 """
@@ -79,50 +79,33 @@ def side_calls() -> Iterator[None]:
         _ON_SIDE.reset(token)
 
 
-def _moe_backend(layer: torch.nn.Module):
+def layer_decline_reason(layer: torch.nn.Module) -> Optional[str]:
+    """A dense layer has no placement requirements."""
     moe = getattr(layer, "block_sparse_moe", None)
-    experts = getattr(moe, "experts", None)
-    return moe, getattr(experts, "backend", experts)
-
-
-def layer_decline_reason(
-    layer: torch.nn.Module, serves: Callable[[torch.nn.Module], bool]
-) -> Optional[str]:
-    """Why a decoder layer's MoE block cannot take the side stream, or None. A layer without a MoE block is not one."""
-    from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
-
-    moe, backend = _moe_backend(layer)
     if moe is None:
         return None
-    if getattr(moe, "shared_experts", None) is None:
+    if moe.shared_experts is None:
         return "the MoE block has no shared expert"
-    if not isinstance(backend, TrtllmCutedslMegaMoeNvfp4Impl) or backend.ep_size != EP_SIZE:
-        return f"the MoE backend is not the {EP_SIZE}-way MegaMoE"
-    if not serves(moe):
-        return "the MoE forward is not DEP_TAIL's (the stock forward would co-run on the plain aux stream)"
-    if not hasattr(backend, "shared_corun_band") or not hasattr(backend, "_lever_environ"):
-        return "the MoE backend has no shared-expert co-run band on this runtime"
+    if not moe.local or moe.ep_size != EP_SIZE:
+        return f"the MoE block is not the {EP_SIZE}-way local MegaMoE"
     from ..ops.moe.megamoe_local import local_plan as plan
 
-    if (
-        plan.SHARED_CORUN_BAND_ENV in backend._lever_environ
-        or backend.shared_corun_band() is not None
-    ):
+    if plan.SHARED_CORUN_BAND_ENV in moe._lever_environ or moe.shared_corun_band() is not None:
         return "the backend was built with an explicit co-run band"
-    if backend._lever_environ.get(plan.SHARED_CORUN_BAND_DISABLE_ENV) == "1":
+    if moe._lever_environ.get(plan.SHARED_CORUN_BAND_DISABLE_ENV) == "1":
         return f"the backend was built with {plan.SHARED_CORUN_BAND_DISABLE_ENV}=1"
     return None
 
 
 def local_decline_reason(
-    layers: Iterable[torch.nn.Module], serves: Callable[[torch.nn.Module], bool], device: int
+    layers: Iterable[torch.nn.Module], device: int
 ) -> Tuple[Optional[str], Optional[object]]:
     """This rank's reason not to engage (or None) and, where it can, its device's partition."""
     if not DEP_SE_SIDE:
         return "off (TRTLLM_M31_DISABLE_DEP_SE_SIDE=1)", None
     moes = 0
     for layer in layers:
-        reason = layer_decline_reason(layer, serves)
+        reason = layer_decline_reason(layer)
         if reason is not None:
             return reason, None
         moes += getattr(layer, "block_sparse_moe", None) is not None
@@ -156,7 +139,6 @@ def _all_ranks(ok: bool) -> bool:
 
 def install(
     layers: Iterable[torch.nn.Module],
-    serves: Callable[[torch.nn.Module], bool],
     device: Optional[int] = None,
     all_ranks: Callable[[bool], bool] = _all_ranks,
 ) -> Tuple[int, Optional[str], Optional[object]]:
@@ -164,31 +146,35 @@ def install(
     the partition or None). A collective: every rank of the model calls it once, before any capture."""
     layers = list(layers)
     device = torch.cuda.current_device() if device is None else device
-    reason, part = local_decline_reason(layers, serves, device)
+    reason, part = local_decline_reason(layers, device)
     # A disabled rank still joins the agreement (contributing False) so a mixed kill switch cannot hang the others.
     if not all_ranks(reason is None):
         return 0, reason or "another rank declined", None
     count = 0
     for layer in layers:
-        moe, _ = _moe_backend(layer)
+        moe = getattr(layer, "block_sparse_moe", None)
         if moe is not None:
             moe._dep_se_side_stream = part.side_stream
             count += 1
     return count, None, part
 
 
-def placement(moe: torch.nn.Module, backend, max_rows: Optional[int], rows: int):
+def placement(moe: torch.nn.Module, max_rows: Optional[int], rows: int):
     """The side stream, ``SERIAL`` or None (the step keeps its other placement) for one MoE forward."""
     stream = getattr(moe, "_dep_se_side_stream", None)
     if stream is None or max_rows is None:
         return None
-    bucket = backend.megamoe_launch_bucket(max_rows)
+    bucket = moe.megamoe_launch_bucket(max_rows)
     if (
         bucket is None
         or not SIDE_BAND[0] < bucket <= SIDE_BAND[1]
-        or backend.shared_expert_serial(max_rows)
+        or moe.shared_expert_serial(max_rows)
     ):
         return None
+    # On split steps the bucket estimate can undershoot a launch. The shared expert
+    # still processes all local rows and cannot use the side stream's fixed partition.
+    if max_rows > moe.moe_max_num_tokens:
+        return SERIAL
     if rows < MIN_SIDE_ROWS:
         _log_once(
             "serial",

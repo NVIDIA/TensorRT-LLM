@@ -60,6 +60,7 @@ def _request(mm_data=None):
         sampling_config=None,
         py_multimodal_data=mm_data,
         raise_if_validation_failed=Mock(),
+        child_requests=[],
     )
 
 
@@ -164,6 +165,8 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
         "_handle_canceled_requests",
         "_handle_responses",
         "_handle_guided_decoder_errors",
+        "_handle_nonfinite_logits",
+        "_merge_pending_transfer_responses",
         "_maybe_prefetch_next_iter_mm_encoders",
         "_submit_encoder_step",
         "_run_encoder_step",

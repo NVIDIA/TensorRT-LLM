@@ -71,6 +71,16 @@ bool ub_supported()
         &mc_support, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, cur_dev));
     return mc_support;
 }
+
+bool ub_mc_supported()
+{
+    if (!ub_is_initialized())
+    {
+        return false;
+    }
+    auto* comm = ub_comm();
+    return comm != nullptr && comm->use_mc != 0;
+}
 }; // namespace tensorrt_llm::runtime::ub
 
 using namespace tensorrt_llm::runtime::ub;
@@ -154,6 +164,11 @@ communicator* ub_comm()
 }
 
 bool ub_supported()
+{
+    return false;
+}
+
+bool ub_mc_supported()
 {
     return false;
 }

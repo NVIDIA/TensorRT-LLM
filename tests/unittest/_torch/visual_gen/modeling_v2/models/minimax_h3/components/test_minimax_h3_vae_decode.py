@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from diffusers import AutoencoderKLMiniMaxH3
+from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import AutoencoderKLMiniMaxH3
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import tiled_vae
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
@@ -51,7 +51,7 @@ def _latent(vae: AutoencoderKLMiniMaxH3, frames: int, tiles: int, batch: int = 1
     ratio = vae.spatial_compression_ratio
     side = vae.tile_sample_min_height * tiles // ratio
     torch.manual_seed(1)
-    return torch.randn((batch, vae.config.latent_channels, frames, side, side), device="cuda")
+    return torch.randn((batch, vae.config["latent_channels"], frames, side, side), device="cuda")
 
 
 def _reference_decode_clip(vae: AutoencoderKLMiniMaxH3, z: torch.Tensor) -> torch.Tensor:

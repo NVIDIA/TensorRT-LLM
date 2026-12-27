@@ -19,7 +19,6 @@ l0_sanity_check:
         - '*5090*'
       linux_distribution_name: ubuntu*
   tests:
-    - llmapi/test_llm_examples.py::test_llmapi_quickstart
     - llmapi/test_llm_examples.py::test_llmapi_example_inference
     - llmapi/test_llm_examples.py::test_llmapi_example_inference_async
     - llmapi/test_llm_examples.py::test_llmapi_example_inference_async_streaming

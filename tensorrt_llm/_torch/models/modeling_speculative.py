@@ -1507,6 +1507,11 @@ class MTPForCausalLM(nn.Module):
         self.folds_kv_lens_increment = folds_kv_lens_increment
         self.takes_kept_rows = takes_kept_rows
         self.promotes_target_state_beside = promotes_target_state_beside
+        # Whether draft step 0 reads prompt-embedding rows: only the MTP-Eagle
+        # loop hands them to a layer that declares it takes them.
+        self.takes_prompt_embeds_rows = (
+            spec_dec_mode.is_mtp_eagle_one_model()
+            and getattr(mtp_layer, "takes_prompt_embeds_rows", False))
         dwdp_manager = get_global_dwdp_manager()
         if dwdp_manager is not None and mtp_repeat_count > 1:
             for layer_idx in range(mtp_num_layers):
@@ -1813,12 +1818,11 @@ def external_drafter_config_kwargs(model_config, spec_config) -> dict:
         # this and never writes back, so drafters read _runtime_position_ceiling.
         # None sizes position tables from max_position_embeddings: 1M for K3.
         max_seq_len=model_config.max_seq_len,
-        # The MoE combine wire format is an engine setting (moe_config), not a
-        # checkpoint property: a drafter's expert-parallel MoE communication uses
-        # the same format as the target's.
+        # Only MegaMoE ignores the engine flag and overrides on a draft.
+        is_speculative_draft=True,
         use_low_precision_moe_combine=model_config.
         use_low_precision_moe_combine,
-        # A MEGAMOE_CUTEDSL drafter shares the target's bucket workspaces, so its kernels must match.
+        # Only matching layouts and combine formats share bucket workspaces.
         megamoe_fuse_shared_expert=model_config.megamoe_fuse_shared_expert,
     )
     if shares_load_balancer:
@@ -1870,6 +1874,8 @@ def _build_mtp_one_model_draft(model_config, draft_config, lm_head, model):
                 f"while the target runs {model_config.moe_backend}.")
         _enable_trtllm_moe_preload_for_draft(model,
                                              mtp_model_config.moe_backend)
+    if mtp_model_config.moe_backend == "MEGAMOE_CUTEDSL":
+        mtp_model_config = mtp_model_config.copy_with(is_speculative_draft=True)
     return MTPForCausalLM(mtp_model_config,
                           model_config.pretrained_config.num_hidden_layers,
                           lm_head, model)
@@ -2114,6 +2120,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                             spec_config.speculative_model,
                             mapping=model_config.mapping.mapping_for_full_rows(
                             ),
+                            is_speculative_draft=True,
                             **draft_loader_moe_kwargs,
                             moe_max_num_tokens=model_config.moe_max_num_tokens,
                             max_num_tokens=model_config.max_num_tokens,
@@ -2134,6 +2141,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                             model_config.spec_config.speculative_model,
                             trust_remote_code=True,
                             attn_backend=model_config.attn_backend,
+                            is_speculative_draft=True,
                             **draft_loader_moe_kwargs,
                             mapping=model_config.mapping.mapping_for_full_rows(
                             ),
@@ -2153,6 +2161,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                         spec_config.speculative_model,
                         trust_remote_code=True,
                         attn_backend=model_config.attn_backend,
+                        is_speculative_draft=True,
                         **_draft_loader_moe_kwargs(
                             model_config,
                             _draft_moe_selection(model_config,
@@ -2378,6 +2387,17 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         )
         return logits, vocab_sharded
 
+    def prompt_embeds_model_inputs(
+            self, input_ids: torch.Tensor,
+            embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Also hand the drafter the ids (placeholders at ``embed_rows``); it
+        reads the rows from ``SpecMetadata.prompt_embeds_draft_rows``."""
+        return {
+            **super().prompt_embeds_model_inputs(input_ids, embed_rows),
+            "draft_input_ids":
+            input_ids,
+        }
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -2389,6 +2409,8 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         resource_manager=None,
         **kwargs,
     ) -> torch.Tensor:
+        # Ids of a pass that takes prompt embeddings, for the drafter only.
+        draft_input_ids = kwargs.pop("draft_input_ids", None)
         # A padded generation batch's (mrope) positions are a strided view; one
         # copy here instead of one per attention layer that needs them dense.
         # Not with context requests: a breakable prefill CUDA graph replays its
@@ -2442,7 +2464,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             # they forward via `orig_input_ids` so MTP / Eagle drafters
             # can still access the prompt tokens.
             spec_input_ids = input_ids if input_ids is not None else kwargs.get(
-                "orig_input_ids")
+                "orig_input_ids", draft_input_ids)
             spec_position_ids = position_ids
             if attn_metadata.padded_num_tokens is not None:
                 if spec_input_ids is not None:

@@ -51,6 +51,12 @@ RANK = 320
 #: Rows a launch serves (one m16 MMA tile); the forward sends 2..MAX_ROWS-row sites here.
 MAX_ROWS = 16
 M = 16
+#: Rows the two-group form serves (`groups=2`): `_First2` runs the rows as two equal groups of
+#: at most MAX_ROWS on twice the CTAs (one cluster grid a group, side by side), `_Mix2` as one
+#: 32-row MMA tile a CTA (the up weight's fragments read once for both m16 halves). Rows are
+#: independent in both launches, so each output row is bitwise the one-group launch's on that
+#: row's group. Even row counts only (four verify rows a request).
+MAX_ROWS_GROUPED = 2 * MAX_ROWS
 VEC = 8
 PAD = 8
 KH = 2  # K halves
@@ -155,9 +161,17 @@ def _bf16x2(lo, hi, *, loc=None, ip=None):
 
 
 class _First2:
-    def __init__(self, *, hidden, rank, n_cols, rows, inject, combine, pdl, topk=0):
-        assert hidden == KH * KHW and n_cols <= NC * NCH and rows <= M
+    def __init__(self, *, hidden, rank, n_cols, rows, inject, combine, pdl, topk=0, groups=1):
+        assert hidden == KH * KHW and n_cols <= NC * NCH and rows <= MAX_ROWS_GROUPED
         assert topk == 0 or combine, "the finalize fold needs the combine"
+        # `rows` is a group's: the launch serves `groups * rows` rows (the fold stays one-group).
+        assert groups in (1, 2) and (groups == 1 or topk == 0)
+        self.groups = groups
+        # The MMA's M (and a cluster rank's share of the rows): one m16 tile up to 16 rows a
+        # group; past them (one group of 17..32 rows, the `tile32` form) two m16 tiles a CTA.
+        self.mt = M if rows <= M else 2 * M
+        self.rpo = self.mt // CL
+        assert groups == 1 or self.mt == M
         self.hidden, self.rank, self.n_cols, self.rows = hidden, rank, n_cols, rows
         self.inject, self.combine, self.pdl, self.topk = inject, combine, pdl, topk
         self.ld = KHW + PAD
@@ -167,10 +181,11 @@ class _First2:
         def r(n):
             return -(-n // 128) * 128
 
-        assert WARPS * M * NC * 4 + M * NC * 4 <= NC * self.ld * 2
+        mt, rpo = self.mt, self.rpo
+        assert WARPS * mt * NC * 4 + mt * NC * 4 <= NC * self.ld * 2
         b = r(max(self.rows, A_MIN_ROWS) * self.ld * 2) + r(NC * self.ld * 2)
         b += r(self.rows * (KHW // VEC) * 4)
-        b += r(CL * RPO * self.rld * 4) + r(M * 4)
+        b += r(CL * rpo * self.rld * 4) + r(mt * 4)
         b += r(KHW * 2)  # the norm-weight slice
         if self.topk:
             b += 2 * r(self.rows * self.topk * 4)  # the fold's slot rows and weights
@@ -220,7 +235,7 @@ class _First2:
             mma,
             g2s,
         ).launch(
-            grid=[KH, 4, NCH],
+            grid=[KH, 4, NCH * self.groups],
             block=[THREADS, 1, 1],
             cluster=[KH, 4, 1],
             smem=self.smem_bytes(),
@@ -251,6 +266,11 @@ class _First2:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         kh, s, nc = cute.arch.block_idx()
+        # The row group (`groups`): its first row; one group runs the original launch exactly.
+        r0 = cutlass.Int32(0)
+        if const_expr(self.groups > 1):
+            r0 = (nc // NCH) * self.rows
+            nc = nc % NCH
         warp_i = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
         rows: cutlass.Constexpr = self.rows
@@ -259,6 +279,8 @@ class _First2:
         n_cols: cutlass.Constexpr = self.n_cols
         ld: cutlass.Constexpr = self.ld
         rld: cutlass.Constexpr = self.rld
+        M: cutlass.Constexpr = self.mt  # noqa: N806 - the module constant's role, per launch
+        RPO: cutlass.Constexpr = self.rpo  # noqa: N806
         nvec: cutlass.Constexpr = KHW // VEC
         k0 = kh * KHW
         n0 = nc * NC
@@ -484,7 +506,7 @@ class _First2:
                 c = cutlass.min(tidx + (g0 + k) * THREADS, cutlass.Int32(items - 1))
                 r = c // nvec
                 p = c % nvec
-                cute.autovec_copy(hc_vec[r, (None, col0 + p)], xg[k, None])
+                cute.autovec_copy(hc_vec[r + r0, (None, col0 + p)], xg[k, None])
                 if const_expr(self.inject):
                     if const_expr(topk > 0):
                         # The finalize's slot rows of the permuted FC2 output (a -1 slot reads
@@ -498,11 +520,11 @@ class _First2:
                                 fg[k, j, None],
                             )
                     else:
-                        cute.autovec_copy(b_vec[r, (None, k0 // VEC + p)], bg[k, None])
-                    ig[k] = mInj[r, s].to(cutlass.Float32)
+                        cute.autovec_copy(b_vec[r + r0, (None, k0 // VEC + p)], bg[k, None])
+                    ig[k] = mInj[r + r0, s].to(cutlass.Float32)
                     if const_expr(self.combine):
-                        cute.autovec_copy(sh_vec[r, (None, k0 // VEC + p)], shg[k, None])
-                        zg[k] = mGate[r].to(cutlass.Float32)
+                        cute.autovec_copy(sh_vec[r + r0, (None, k0 // VEC + p)], shg[k, None])
+                        zg[k] = mGate[r + r0].to(cutlass.Float32)
             if const_expr(split and g0 == 0):
                 # The K half's block rows have landed: the peers pushed them by st.async, whose
                 # complete-tx releases at cluster scope, so a relaxed cluster-scope wait followed
@@ -554,7 +576,7 @@ class _First2:
                                 cutlass.BFloat16
                             )
                         if nc == 0:
-                            cute.autovec_copy(outr, o_vec[r, (None, col0 + p)])
+                            cute.autovec_copy(outr, o_vec[r + r0, (None, col0 + p)])
                     else:
                         for v in cutlass.range_constexpr(VEC):
                             outr[v] = xg[k, v]
@@ -686,9 +708,9 @@ class _First2:
                         z = z * 0.25
                         sig = 1.0 / (1.0 + cute.math.exp(-z))
                         if col < rank:
-                            mLow[rr, col] = (z * sig).to(cutlass.BFloat16)
+                            mLow[rr + r0, col] = (z * sig).to(cutlass.BFloat16)
                         else:
-                            mInjOut[rr, col - rank] = (2.0 * sig).to(cutlass.BFloat16)
+                            mInjOut[rr + r0, col - rank] = (2.0 * sig).to(cutlass.BFloat16)
         if nc == 0:
             if tidx < RPO * 4:
                 rl = tidx // 4
@@ -696,7 +718,7 @@ class _First2:
                 rr = me * RPO + rl
                 if rr < rows:
                     ssv = sRed[KH * st, rl, NC] + sRed[KH * st + 1, rl, NC]
-                    mRstd[rr, st] = cute.math.rsqrt(ssv / hidden + eps)
+                    mRstd[rr + r0, st] = cute.math.rsqrt(ssv / hidden + eps)
 
 
 def _dl(t: torch.Tensor, align: int = 16):
@@ -719,16 +741,19 @@ def _compiled_first(
     topk=0,
     n_perm=0,
     gate_stride=1,
+    groups=1,
 ):
+    """`rows` the launch's (all groups'); the kernel is compiled for `rows // groups` a group."""
     kern = _First2(
         hidden=hidden,
         rank=rank,
         n_cols=n_cols,
-        rows=rows,
+        rows=rows // groups,
         inject=inject,
         combine=combine,
         pdl=pdl,
         topk=topk,
+        groups=groups,
     )
     dev, bf = "cuda", torch.bfloat16
     width = hidden * hc_count
@@ -781,12 +806,19 @@ def first_rows(
     topk_weights=None,
     topk_rows=None,
     rank=320,
+    groups=1,
 ):
     """Returns `(hc_out, low [R, rank] bf16, inject_out [R, C] bf16 or None, rstd [R, C] fp32)`;
     `n_cols` = rank + C with the injection, rank without (the stack-final mixer). With
     `topk_weights` / `topk_rows` (the runner left unfinalized), `block_out` is its permuted FC2
-    output `[P, H]` and the routed rows are its finalize, formed here."""
+    output `[P, H]` and the routed rows are its finalize, formed here. Past MAX_ROWS rows (no
+    fold, up to `MAX_ROWS_GROUPED`): `groups=2` runs the R rows as two equal groups of at most
+    MAX_ROWS side by side in one launch (each row bitwise the one-group launch's); `groups=1`
+    runs them on two m16 tiles a CTA (the sums of squares then fold in another order)."""
     rows, width = hyper_input.shape
+    assert groups == 1 or (
+        groups == 2 and rows % 2 == 0 and rows // 2 <= MAX_ROWS and topk_rows is None
+    ), (rows, groups)
     hidden = width // hc_count
     dev = hyper_input.device
     has_inject = block_out is not None
@@ -821,6 +853,7 @@ def first_rows(
         top_k,
         block_out.shape[0] if top_k else 0,
         gate.stride(0),
+        groups,
     )
     blk = block_out if has_inject else hyper_input.new_empty(rows, hidden)
     inj = inject if has_inject else hyper_input.new_empty(rows, hc_count)
@@ -850,7 +883,9 @@ def first_rows(
 
 class _Mix2:
     def __init__(self, *, hidden, streams, rank, rows, fp4, pdl):
-        assert streams * BLOCK_H == WARPS * 8 and rows <= M and rank % 16 == 0
+        assert streams * BLOCK_H == WARPS * 8 and rows <= MAX_ROWS_GROUPED and rank % 16 == 0
+        # The MMA's M: one m16 tile up to MAX_ROWS rows, two (the grouped form) past them.
+        self.m = M if rows <= M else 2 * M
         self.hidden, self.streams, self.rank, self.rows, self.fp4, self.pdl = (
             hidden,
             streams,
@@ -866,8 +901,9 @@ class _Mix2:
             return -(-n // 128) * 128
 
         nrow = self.streams * BLOCK_H
-        b = r(nrow * self.ld * 2) + r(M * self.ld * 2)
-        b += r(M * nrow * 4) + r(M * nrow * 2) + r(M * self.streams * 4) + r(nrow * 4)
+        m = self.m
+        b = r(nrow * self.ld * 2) + r(m * self.ld * 2)
+        b += r(m * nrow * 4) + r(m * nrow * 2) + r(m * self.streams * 4) + r(nrow * 4)
         return b + 256
 
     @cute.jit
@@ -913,6 +949,7 @@ class _Mix2:
         rows: cutlass.Constexpr = self.rows
         ld: cutlass.Constexpr = self.ld
         nrow: cutlass.Constexpr = streams * BLOCK_H
+        mt: cutlass.Constexpr = self.m
         i0 = bidx * BLOCK_H
 
         smem = cutlass.utils.SmemAllocator()
@@ -920,16 +957,18 @@ class _Mix2:
             cutlass.BFloat16, cute.make_layout((nrow, rank), stride=(ld, 1)), byte_alignment=128
         )
         sL = smem.allocate_tensor(
-            cutlass.BFloat16, cute.make_layout((M, rank), stride=(ld, 1)), byte_alignment=128
+            cutlass.BFloat16, cute.make_layout((mt, rank), stride=(ld, 1)), byte_alignment=128
         )
         sV = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout((M, nrow), stride=(nrow, 1)), byte_alignment=128
+            cutlass.Float32, cute.make_layout((mt, nrow), stride=(nrow, 1)), byte_alignment=128
         )
         sX = smem.allocate_tensor(
-            cutlass.BFloat16, cute.make_layout((M, nrow), stride=(nrow, 1)), byte_alignment=128
+            cutlass.BFloat16, cute.make_layout((mt, nrow), stride=(nrow, 1)), byte_alignment=128
         )
         sR = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout((M, streams), stride=(streams, 1)), byte_alignment=128
+            cutlass.Float32,
+            cute.make_layout((mt, streams), stride=(streams, 1)),
+            byte_alignment=128,
         )
         sG = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout((nrow,), stride=(1,)), byte_alignment=128
@@ -1009,10 +1048,10 @@ class _Mix2:
         )
         cpa = ldsm_a.get_slice(tidx)
         cute.copy(ldsm_a, cpa.partition_S(sL), cpa.retile(tCrA))
-        acc = cute.make_rmem_tensor(thr.partition_shape_C((M, nrow)), cutlass.Float32)
+        acc = cute.make_rmem_tensor(thr.partition_shape_C((mt, nrow)), cutlass.Float32)
         acc.fill(0.0)
         cute.gemm(mma, acc, tCrA, tCrB, acc)
-        co = thr.partition_C(cute.make_identity_tensor((M, nrow)))
+        co = thr.partition_C(cute.make_identity_tensor((mt, nrow)))
         for j in cutlass.range_constexpr(cute.size(acc)):
             rr, n = co[j]
             if rr < rows:
@@ -1213,6 +1252,14 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
             why="norm-only site (stack start, MTP head), 16 rows, 320 cols",
             spec=dict(rows=16, site="norm"),
         ),
+        Cell(
+            why="tep4 combine site, 24 rows as two 12-row groups (6 requests, MTP3 verify)",
+            spec=dict(rows=24, site="combine", groups=2),
+        ),
+        Cell(
+            why="tep4 MoE site, 32 rows as two 16-row groups (8 requests, MTP3 verify)",
+            spec=dict(rows=32, site="inject", groups=2),
+        ),
     )
     note = """
     Metadata consumed: none. Call sites: `DecodeTarget._hc_site` / `_hc_moe_site` at 2..16 rows
@@ -1238,6 +1285,7 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
         gate_logits=None,
         topk_weights=None,
         topk_rows=None,
+        groups=1,
     ):
         return first_rows(
             hyper_input,
@@ -1252,6 +1300,7 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
             gate_logits,
             topk_weights,
             topk_rows,
+            groups=groups,
         )
 
     def reference(
@@ -1268,6 +1317,7 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
         gate_logits=None,
         topk_weights=None,
         topk_rows=None,
+        groups=1,
     ):
         return _reference_first(
             hyper_input,
@@ -1298,9 +1348,16 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
         gate_logits=None,
         topk_weights=None,
         topk_rows=None,
+        groups=1,
     ) -> None:
         rows, width = hyper_input.shape
-        assert 1 <= rows <= MAX_ROWS, f"1..{MAX_ROWS} rows"
+        assert groups in (1, 2)
+        if groups == 1:
+            # Past MAX_ROWS rows: one launch of two m16 tiles a CTA.
+            assert 1 <= rows <= MAX_ROWS_GROUPED, f"1..{MAX_ROWS_GROUPED} rows"
+        else:
+            assert rows % 2 == 0 and 2 <= rows <= MAX_ROWS_GROUPED, "even rows up to 32"
+            assert topk_rows is None, "the grouped form takes no finalize fold"
         assert hyper_input.dtype == torch.bfloat16 and hyper_input.stride(1) == 1
         assert width // hc_count == KH * KHW, "hidden 2560"
         assert first.stride(0) == 1 and first.shape[1] >= NC * NCH, (
@@ -1335,6 +1392,11 @@ class Qwen4ExpHcDecodeRowsMix(OpWrapper):
         Cell(why="MoE site with NVFP4 output, 8 rows", spec=dict(rows=8, site="inject")),
         Cell(why="plain mix, 2 rows", spec=dict(rows=2, site="combine")),
         Cell(why="plain mix, 16 rows", spec=dict(rows=16, site="norm")),
+        Cell(
+            why="MoE site with NVFP4 output, 32 rows (two m16 tiles)",
+            spec=dict(rows=32, site="inject"),
+        ),
+        Cell(why="plain mix, 20 rows (two m16 tiles)", spec=dict(rows=20, site="combine")),
     )
     note = """
     Metadata consumed: none. Call sites: after `qwen4_exp_hc_decode_rows_first`. 160 CTAs of 8
@@ -1356,7 +1418,8 @@ class Qwen4ExpHcDecodeRowsMix(OpWrapper):
 
     def is_valid(self, low, rstd, up, hc_out, norm_weight, hc_count, global_scale=None) -> None:
         rows = hc_out.shape[0]
-        assert 1 <= rows <= MAX_ROWS and low.shape[0] == rows and rstd.shape == (rows, hc_count)
+        assert 1 <= rows <= MAX_ROWS_GROUPED and low.shape[0] == rows
+        assert rstd.shape == (rows, hc_count)
         assert up.t().is_contiguous(), "up the [R, width] view of a row-major [width, R] weight"
         assert global_scale is None or global_scale.numel() == 1
 

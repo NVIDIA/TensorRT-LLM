@@ -41,8 +41,6 @@ except ImportError:
 else:
     _HAS_CUTE_DSL = True
 
-if _HAS_CUTE_DSL:
-
     @dsl_user_op
     def _float_bits(value, *, loc=None, ip=None):
         """The int32 with the same bit pattern as an FP32 value."""

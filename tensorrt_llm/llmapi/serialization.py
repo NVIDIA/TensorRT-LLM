@@ -18,6 +18,7 @@ import io
 # possible to mitigate the primary risk of code injection via pickle.
 import pickle  # nosec B403
 import re
+from collections.abc import Callable
 from functools import partial
 
 # This is an example class (white list) to showcase how to guard serialization with approved classes.
@@ -111,7 +112,8 @@ BASE_EXAMPLE_CLASSES = {
         "_ParallelConfig", "CalibConfig", "CapacitySchedulerPolicy",
         "CheckpointIOPolicy", "KvCacheConfig", "SchedulerConfig", "LoadFormat",
         "DynamicBatchConfig", "MoeLoadBalancerConfig",
-        "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig"
+        "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig",
+        "MoeAdaptiveLoadBalancerConfig"
     ],
     "tensorrt_llm.llmapi.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
     "tensorrt_llm.llmapi.tokenizer": ["TransformersTokenizer"],
@@ -146,7 +148,8 @@ def _register_class(dict, obj):
     name = getattr(obj, '__qualname__', None)
     if name is None:
         name = obj.__name__
-    module = pickle.whichmodule(obj, name)
+    whichmodule: Callable[[object, str], str] = getattr(pickle, "whichmodule")
+    module = whichmodule(obj, name)
     if module not in dict.keys():
         dict[module] = []
     dict[module].append(name)

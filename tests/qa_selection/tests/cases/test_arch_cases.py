@@ -19,7 +19,12 @@ Each test name says what its decorator keeps.
 requirement, so it survives on every machine.
 """
 
-from conftest import skip_arm, skip_pre_blackwell
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from qa_selection.tests.cases.conftest import skip_arm, skip_pre_blackwell
+else:
+    from conftest import skip_arm, skip_pre_blackwell
 
 
 def test_unmarked():

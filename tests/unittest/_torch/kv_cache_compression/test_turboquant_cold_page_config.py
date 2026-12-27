@@ -136,6 +136,7 @@ kv_cache_compression_config:
         TorchLlmArgs(**serve_args).kv_cache_compression_config,
     )
     for config in configs:
+        assert isinstance(config, ColdPageQuantizationCompressionConfig)
         assert config == configs[0]
         assert (config.quant, config.turboquant_bits) == ("turboquant", bits)
         assert type(config.turboquant_bits) is float

@@ -17,10 +17,17 @@ from .allreduce import allreduce as _allreduce
 #: The one fusion this entry certifies.
 RESIDUAL_RMS_NORM = int(AllReduceFusionOp.RESIDUAL_RMS_NORM)
 
-#: The op's one-shot / two-shot switch, in bytes of `rows * hidden * world`.
-#: Mirrors `kOneShotSizeThreshold` in thop/allreduceOp.cpp; the workspace size
-#: below depends on which kernel runs.
-_ONE_SHOT_BYTES = 64 * 1024 * 8 * 2
+
+def one_shot_bytes() -> int:
+    """The op's one-shot / two-shot switch, in bytes of `rows * hidden * world`.
+
+    The value the built-in module sizes its workspace by: `kOneShotSizeThreshold`
+    in thop/allreduceOp.cpp, or the `TLLM_MNNVL_ONESHOT_THRESHOLD_BYTES` override
+    the kernel reads too. The workspace size below depends on which kernel runs.
+    """
+    from tensorrt_llm._torch.distributed import ops
+
+    return ops._MNNVL_ONE_SHOT_THRESHOLD_BYTES
 
 
 def workspace_bytes(rows: int, hidden: int, world: int, dtype: torch.dtype) -> int:
@@ -31,7 +38,7 @@ def workspace_bytes(rows: int, hidden: int, world: int, dtype: torch.dtype) -> i
     a world-aligned share.
     """
     elem = torch.empty((), dtype=dtype).element_size()
-    if rows * hidden * world * elem <= _ONE_SHOT_BYTES:
+    if rows * hidden * world * elem <= one_shot_bytes():
         return rows * hidden * world * elem
     return 2 * -(-rows // world) * world * hidden * elem
 
@@ -46,7 +53,7 @@ def workspace_bytes_up_to(max_rows: int, hidden: int, world: int, dtype: torch.d
     larger of the two kernels' largest calls covers the range.
     """
     elem = torch.empty((), dtype=dtype).element_size()
-    one_shot_rows = min(max_rows, _ONE_SHOT_BYTES // (hidden * world * elem))
+    one_shot_rows = min(max_rows, one_shot_bytes() // (hidden * world * elem))
     return max(
         workspace_bytes(max_rows, hidden, world, dtype),
         workspace_bytes(one_shot_rows, hidden, world, dtype),

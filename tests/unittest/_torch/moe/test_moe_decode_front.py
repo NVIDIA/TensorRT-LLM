@@ -15,6 +15,7 @@
 """TRTLLM-gen NVFP4 MoE decode front (trtllm_gen/decode_front.py): router GEMM, route + tables, the
 one-launch fused front and the route front against reference routing, and the pre-routed MoE output."""
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
@@ -79,8 +80,16 @@ def _bits(t):
     return t.view(torch.int16) if t.element_size() == 2 else t
 
 
-def _check_tables(got, ref, tile, tag, token_order=False):
-    """Same layout up to the row order inside an expert's block (the finalize does not depend on it)."""
+def _check_tables(
+    got: Sequence[torch.Tensor],
+    ref: Sequence[torch.Tensor]
+    | tuple[torch.Tensor, None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tile: int,
+    tag: object,
+    token_order: bool = False,
+    padding_value: int = -1,
+) -> None:
+    """Compare layout up to per-expert row order, checking only got's padding and inverse map, not ref's p2t."""
     e2p, p2t, cte, ctl, nct, npd = got
     r_e2p, _, r_cte, r_ctl, r_nct, r_npd = ref
     nt = int(r_nct.item())
@@ -101,10 +110,20 @@ def _check_tables(got, ref, tile, tag, token_order=False):
         assert torch.equal(got_p2e[lo:hi].sort().values, ref_p2e[lo:hi].sort().values), (tag, t)
         t = t1 + 1
     assert torch.equal(p2t[e2p[valid].long()], (valid // K).to(torch.int32)), (tag, "p2t")
+    p2t_cpu, ctl_cpu = p2t.cpu(), ctl.cpu()
+    for c in range(nt):
+        lim = int(ctl_cpu[c].item())
+        pad = p2t_cpu[lim : (c + 1) * tile]
+        assert pad.numel() == 0 or torch.all(pad == padding_value), (
+            tag,
+            "p2t padding",
+            padding_value,
+            c,
+            pad.tolist(),
+        )
     if token_order:
-        p2t, ctl = p2t.cpu(), ctl.cpu()
         for c in range(nt):
-            rows = p2t[c * tile : int(ctl[c].item())].tolist()
+            rows = p2t_cpu[c * tile : int(ctl_cpu[c].item())].tolist()
             assert rows == sorted(rows), (tag, "block rows not in token order", c)
 
 
@@ -123,9 +142,9 @@ def _two_launch(x, w, gs, ls, nl, tile):
     return logits, out[8], out[9], out[0], out[1], flat
 
 
-def _route_front(x, w, gs, flat, ls, nl, tile, lean=False):
+def _route_front(x, w, gs, flat, ls, nl, tile, lean=False, fill_padding=True):
     front = df.RouteFront(lean=lean)
-    fn = front.compiled(x, E, tile, nl, K)
+    fn = front.compiled(x, E, tile, nl, K, fill_padding=fill_padding)
     assert fn is not None, "route front does not apply"
     logits = _cublas(x, w)
     return (logits,) + front(fn, logits, x, gs, flat, tile, ls, nl, K)
@@ -212,7 +231,7 @@ def test_route_front_router_gemm(m):
     x, w, _ = _inputs(m, seed=21 + m)
     rg = df.RouteFrontRouterGemm()
     a = rg(x, w)
-    assert a is not None and torch.equal(a, rg(x, w))
+    assert isinstance(a, torch.Tensor) and torch.equal(a, rg(x, w))
     exact = x.float() @ w.float().t()
     err = (a.float() - exact).abs().max().item()
     err_ref = (_cublas(x, w).float() - exact).abs().max().item()
@@ -460,6 +479,7 @@ def test_route_front_parity(m, nl, ls, tile, dup, crowd, lean):
     _check_tables(
         _tables(flat, m, nl, tile), _tables(flat_r, m, nl, tile), tile, tag, token_order=True
     )
+    _check_tables(_tables(flat_r, m, nl, tile), _tables(flat, m, nl, tile), tile, tag)
     if crowd:
         lane1 = ((ids_r >= 16) & (ids_r < 32)).sum(-1)
         assert int((lane1 >= 5).sum().item()) > 0, (tag, "the crowd case misses the fallback")
@@ -876,7 +896,15 @@ def test_decode_front_hidden_size(
             return torch.zeros((x.shape[0], E), dtype=torch.bfloat16)
 
     class RouteFront:
-        def compiled(self, x: torch.Tensor, n: int, tile: int, num_local: int, top_k: int) -> str:
+        def compiled(
+            self,
+            x: torch.Tensor,
+            n: int,
+            tile: int,
+            num_local: int,
+            top_k: int,
+            fill_padding: bool = True,
+        ) -> str:
             return "compiled"
 
         def __call__(
@@ -990,14 +1018,14 @@ def test_engine_routes_top_k_and_lists(top_k: int, num_experts: int, routes: boo
 
 
 @pytest.mark.parametrize(
-    "engine_route,finalize,backend_kw,path",
+    "engine_route,finalize,backend_kw,path,expected_fill",
     [
-        (True, False, {}, ["engine_router", "moe"]),
-        (True, True, {}, _TODAY),
-        (False, False, {}, _TODAY),
-        (True, False, dict(engine_state=False), _TODAY),
-        (True, False, dict(decode_tuning=False), _TODAY),
-        (True, False, dict(num_local=256), _TODAY),
+        (True, False, {}, ["engine_router", "moe"], None),
+        (True, True, {}, _TODAY, True),
+        (False, False, {}, _TODAY, False),
+        (True, False, dict(engine_state=False), _TODAY, True),
+        (True, False, dict(decode_tuning=False), _TODAY, True),
+        (True, False, dict(num_local=256), _TODAY, True),
     ],
     ids=["engine", "finalized", "not_declared", "no_engine_state", "no_decode_tuning", "256_local"],
 )
@@ -1007,6 +1035,7 @@ def test_decode_front_engine_route_gate(
     finalize: bool,
     backend_kw: dict,
     path: list[str],
+    expected_fill: bool | None,
 ) -> None:
     """A step of 35 rows routes in the MoE engine (the epilogue router GEMM, then the MoE with the candidates and no
     route launch) only where the front declares ``engine_route`` and the call is un-finalized and runs the engine;
@@ -1028,8 +1057,11 @@ def test_decode_front_engine_route_gate(
             calls.append("gate")
             return logits
 
+    fill_flags: list[bool] = []
+
     class RouteFront:
-        def compiled(self, x, n, tile, num_local, top_k):
+        def compiled(self, x, n, tile, num_local, top_k, fill_padding=True):
+            fill_flags.append(fill_padding)
             return "compiled"
 
         def __call__(self, fn, lg, x, gs, flat, tile, local_start, num_local, top_k):
@@ -1064,7 +1096,105 @@ def test_decode_front_engine_route_gate(
     engine = path[0] == "engine_router"
     # The engine's hand-off is an EngineRouting carrying the candidates; otherwise a plain PreroutedRouting.
     assert isinstance(seen[0], EngineRouting) == engine
-    assert not engine or seen[0].candidates is cand
+    if isinstance(seen[0], EngineRouting):
+        assert seen[0].candidates is cand
+    assert fill_flags == ([] if expected_fill is None else [expected_fill])
+
+
+def test_front_runner_cache_separates_fill_padding_policies() -> None:
+    """``FrontRunner`` keys the AutoTuner cache on a single canonical ``fill_padding`` boolean."""
+    gate = SimpleNamespace(weight=torch.zeros((E, H), dtype=torch.bfloat16, device="cuda"))
+    front = df.DecodeFront(frozenset())
+    r_default = df.FrontRunner(front, gate, 64, 0, K, lambda m: 8, do_finalize=False)
+    r_fill = df.FrontRunner(
+        front, gate, 64, 0, K, lambda m: 8, do_finalize=False, fill_padding=True
+    )
+    r_nofill = df.FrontRunner(
+        front, gate, 64, 0, K, lambda m: 8, do_finalize=False, fill_padding=False
+    )
+    assert r_default.unique_id() == r_fill.unique_id()
+    assert r_fill.unique_id() != r_nofill.unique_id()
+
+
+@pytest.mark.parametrize(
+    "front_name,num_rows",
+    [("route_tables", 8), ("fused_front", 8), ("route_front", 64), ("lean_route_front", 64)],
+)
+def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows: int) -> None:
+    """Fill policies preserve routing, including token order for deterministic fronts."""
+    num_local, local_start, tile = 64, 0, 8
+    inputs, weights, global_scale = _inputs(num_rows, seed=901)
+    logits = _cublas(inputs, weights)
+    tables = []
+    outputs = []
+    for fill_padding in (False, True):
+        flat = _flat(num_rows, num_local, tile)
+        if front_name == "route_tables":
+            result = df.RouteTables()(
+                logits,
+                K,
+                local_start,
+                num_local,
+                tile,
+                flat=flat,
+                x=inputs,
+                global_scale=global_scale,
+                fill_padding=fill_padding,
+            )
+            returned = result[:2] + result[-2:]
+        elif front_name == "fused_front":
+            result = df.FusedFront()(
+                inputs,
+                weights,
+                global_scale,
+                flat,
+                tile,
+                local_start,
+                num_local,
+                K,
+                _K_WARPS,
+                fill_padding=fill_padding,
+            )
+            assert result is not None
+            returned = (result[3], result[4], result[1], result[2])
+        else:
+            result = _route_front(
+                inputs,
+                weights,
+                global_scale,
+                flat,
+                local_start,
+                num_local,
+                tile,
+                lean=front_name == "lean_route_front",
+                fill_padding=fill_padding,
+            )
+            returned = (result[3], result[4], result[1], result[2])
+        tables.append(tuple(view.cpu() for view in _tables(flat, num_rows, num_local, tile)))
+        outputs.append(tuple(value.cpu() for value in returned))
+
+    for without, with_padding in zip(*outputs):
+        assert torch.equal(_bits(without), _bits(with_padding))
+
+    without_fill, with_fill = tables
+    _, token_map, _, row_limits, num_ctas, _ = without_fill
+    assert int(num_ctas.item()) > 0
+    padding_mask = torch.zeros_like(token_map, dtype=torch.bool)
+    for cta_index in range(int(num_ctas.item())):
+        padding_begin = int(row_limits[cta_index].item())
+        padding_mask[padding_begin : (cta_index + 1) * tile] = True
+    assert padding_mask.any()
+    token_order = front_name != "route_tables"
+    _check_tables(with_fill, without_fill, tile, front_name, token_order=token_order)
+    _check_tables(
+        without_fill, with_fill, tile, front_name, token_order=token_order, padding_value=-7
+    )
+    inactive_rows = without_fill[0] < 0
+    assert torch.equal(without_fill[0][inactive_rows], with_fill[0][inactive_rows])
+    padded_count = int(without_fill[-1].item())
+    assert torch.equal(without_fill[1][padded_count:], with_fill[1][padded_count:])
+    for without, with_padding in zip(without_fill[2:], with_fill[2:]):
+        assert torch.equal(without, with_padding)
 
 
 def test_engine_route_decision_is_kept_per_token_count(monkeypatch: pytest.MonkeyPatch) -> None:

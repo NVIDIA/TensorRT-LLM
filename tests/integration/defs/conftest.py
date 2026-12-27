@@ -49,6 +49,7 @@ from _pytest.mark import ParameterSet
 # is harmless.
 from test_common import disagg_timeout as _disagg_timeout
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import split_by_model as _split_by_model
 
 from .perf.gpu_clock_lock import GPUClockLock
 from .perf.session_data_writer import SessionDataWriter
@@ -887,6 +888,7 @@ def get_device_memory():
 
 def pytest_addoption(parser):
     _get_s3_output().add_options(parser)
+    _split_by_model.add_option(parser)
     parser.addoption(
         "--test-list",
         "-F",
@@ -1058,10 +1060,10 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt when a test overruns its "
-        "timeout or the process is signalled (default: False). This turns an empty "
-        "'Test terminated unexpectedly' record into a diagnosable hang stack. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "when a test overruns its timeout or the process receives a signal "
+        "(default: False). This turns an empty 'Test terminated unexpectedly' "
+        "record into a diagnosable hang stack. Only used with --periodic-junit.",
     )
 
 
@@ -1188,7 +1190,9 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
+    _split_by_model.register_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # avoid thread leak of tqdm's TMonitor
     tqdm.tqdm.monitor_interval = 0

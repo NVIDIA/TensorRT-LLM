@@ -316,6 +316,28 @@ class TestConfigDatabaseSync(unittest.TestCase):
                     "Please run 'python scripts/generate_config_database_tests.py' from the repo root.",
                 )
 
+    def test_config_database_omits_inert_match_mode(self):
+        """Generated config database YAML structures must not emit the inert match_mode key."""
+
+        def _assert_no_match_mode_key(node, source):
+            if isinstance(node, dict):
+                self.assertNotIn("match_mode", node, f"Inert match_mode key in {source}")
+                for value in node.values():
+                    _assert_no_match_mode_key(value, source)
+            elif isinstance(node, list):
+                for item in node:
+                    _assert_no_match_mode_key(item, source)
+
+        test_list_data = yaml.safe_load(TEST_LIST_PATH.read_text(encoding="utf-8"))
+        _assert_no_match_mode_key(test_list_data, TEST_LIST_PATH)
+
+        config_paths = sorted(PERF_SANITY_DIR.glob("config_database_*.yaml"))
+        self.assertTrue(config_paths, f"No config_database_*.yaml found in {PERF_SANITY_DIR}")
+        for config_path in config_paths:
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            for server_cfg in data.get("server_configs", []):
+                self.assertNotIn("match_mode", server_cfg, f"Inert match_mode in {config_path}")
+
 
 if __name__ == "__main__":
     unittest.main()
