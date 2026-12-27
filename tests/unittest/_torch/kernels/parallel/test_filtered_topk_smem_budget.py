@@ -3,6 +3,8 @@
 
 """CPU-runnable unit tests for device-aware SMEM budgeting in filtered top-k kernels."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -326,3 +328,43 @@ def test_sm120_occupancy_fallback_steps_down_blocks_per_sm(
         input_fp16, row_starts, row_ends, top_k=8192, overflow_policy="TRUNCATE"
     )
     assert seen_min_blocks == [2]
+
+
+def test_get_max_smem_per_block_uses_explicit_device_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit torch.device('cuda:1') queries device 1 rather than current device 0."""
+    queried_devices: list[int] = []
+    props_by_device = {
+        0: SimpleNamespace(shared_memory_per_block_optin=_SM100_MAX_SMEM),
+        1: SimpleNamespace(shared_memory_per_block_optin=_SM120_MAX_SMEM),
+    }
+
+    def _fake_get_device_properties(device_idx: int) -> SimpleNamespace:
+        queried_devices.append(device_idx)
+        return props_by_device[device_idx]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_get_device_properties)
+
+    filtered_top_k_varlen_util._query_max_smem_per_block.cache_clear()
+    try:
+        assert (
+            filtered_top_k_varlen_util._get_max_smem_per_block(torch.device("cuda:1"))
+            == _SM120_MAX_SMEM
+        )
+        # Repeat query on device 1 hits the per-device LRU cache.
+        assert (
+            filtered_top_k_varlen_util._get_max_smem_per_block(torch.device("cuda:1"))
+            == _SM120_MAX_SMEM
+        )
+        # None and index-less torch.device("cuda") fall back to current_device() (0).
+        assert filtered_top_k_varlen_util._get_max_smem_per_block(None) == _SM100_MAX_SMEM
+        assert (
+            filtered_top_k_varlen_util._get_max_smem_per_block(torch.device("cuda"))
+            == _SM100_MAX_SMEM
+        )
+        assert queried_devices == [1, 0]
+    finally:
+        filtered_top_k_varlen_util._query_max_smem_per_block.cache_clear()
