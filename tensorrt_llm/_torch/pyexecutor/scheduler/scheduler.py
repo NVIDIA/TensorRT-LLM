@@ -292,6 +292,10 @@ class ScheduledRequests:
         self.recompute_paused_requests: RequestList = []
         self.failed_requests: RequestList = []
         self.added_inflight_req_ids: list[int] = []
+        # Widths before input preparation advances each request to the next step.
+        self.gate_draft_lens: dict[int, int] | None = None
+        # Uniform verification width from this batch's completed forward.
+        self.gate_verify_draft_len: int = 0
         self.scheduled_mm_encoder_items: dict[int, list[int]] | None = None
         self.paused_in_place_ids: frozenset[int] = frozenset()
 
@@ -425,11 +429,13 @@ class RequestScheduler(ABC):
         pass
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests whose KV pages a failed remote cache level took, which the
-        executor must fail, with their error messages.
+        """Requests the scheduler could not schedule, which the executor must
+        fail one by one, with their error messages: requests whose KV pages a
+        failed remote cache level took, and requests whose completion no longer
+        fits the KV cache.
 
-        Only the KV cache manager V2 scheduler loses pages this way; the
-        default has none.
+        Only the KV cache manager V2 scheduler reports these; the default has
+        none.
         """
         return []
 
@@ -464,6 +470,16 @@ class RequestScheduler(ABC):
     def ctx_demote_uncached_tokens(self) -> int:
         """Long-prefill demotion threshold in uncached tokens; 0 (the default) when off."""
         return 0
+
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        """Ids of the context requests that the last pass admitted with a 0-token charge.
+
+        Each one parks for an asynchronous KV connector load and leaves the batch
+        before the forward pass. Only the KV cache manager V2 scheduler admits
+        such requests; the default has none.
+        """
+        return frozenset()
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         """Return and reset the holds since the last call: gen-init cap, gen-init transfer budget,
@@ -850,6 +866,10 @@ class MultimodalScheduler(RequestScheduler):
     @property
     def ctx_demote_uncached_tokens(self) -> int:
         return self.scheduler.ctx_demote_uncached_tokens
+
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        return self.scheduler.uncharged_park_ids
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()

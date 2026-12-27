@@ -27,6 +27,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.typing import Int32
 
+from ...constants import Lens
 from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms
 from .kernel import NTHREADS, RECORD_BYTES, SMEM_BYTES, attn_kernel
 from .layout import key_tiles
@@ -51,8 +52,8 @@ def attn_launch(
     stream: cuda.CUstream,
     rescale_threshold: cutlass.Constexpr,
 ):
-    # lens_ptr: None, or the valid prefix lengths, which the kernel reads in place; nfull, rsplit, kmid: split_plan;
-    # rescale_threshold: the rescale threshold of the softmax
+    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernel reads in place; nfull, rsplit, kmid:
+    # split_plan; rescale_threshold: the rescale threshold of the softmax
     attn_kernel(
         q_ptr,
         qsf_ptr,
@@ -108,12 +109,12 @@ def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
     SK: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
 ) -> None:
     """Run the attention on the current stream: BF16 o [B, SQ, H, 128] from the operands in the buffers of the call.
-    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the int32
-    valid prefix lengths [B], read in place by the kernel variant with lengths; the plan follows the padded SQ.
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the valid
+    lengths, read in place by the kernel variant with lengths; the plan follows the padded SQ.
     rescale_threshold: one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
@@ -131,8 +132,8 @@ def run(
             (cutlass.Uint8, buffers["split"]),
         )
     ]
-    lens_ptr = gmem_ptr(cutlass.Int32, lens, 4) if lens is not None else None
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
     plan = split_plan(B, SQ, SK, H, num_sms(dev))
     args = (*ptrs, lens_ptr, *(Int32(x) for x in (SQ, SK, H, *plan)), stream)
-    key = (dev.index, lens is not None, rescale_threshold)
+    key = (dev.index, lens and lens.map(lambda t: True), rescale_threshold)
     compiled(_compiled, key, lambda: (attn_launch, *args, rescale_threshold))(*args)

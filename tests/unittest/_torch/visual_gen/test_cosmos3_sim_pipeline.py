@@ -33,7 +33,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.interface import (
     AttentionBackend,
     AttentionTensorLayout,
 )
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
+from tensorrt_llm._torch.visual_gen.cache import PagedRolloutKVCache, RolloutSpec
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3Embodiment,
@@ -158,14 +158,14 @@ def test_window_tokens_invert_the_pool_size():
         max_pin_tokens=520,
     )
     # The spec's own window is ignored; the smallest pool is one with a one-token window.
-    least = BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=tpp)
+    least = PagedRolloutKVCache.pool_tokens_for(spec, tokens_per_page=tpp)
     for pool in range(least, least + 40 * tpp, tpp):
-        window = BlockCausalKVCacheManager.window_tokens_for(pool, spec, tokens_per_page=tpp)
+        window = PagedRolloutKVCache.window_tokens_for(pool, spec, tokens_per_page=tpp)
         fits = replace(spec, window_tokens=window)
-        assert BlockCausalKVCacheManager.pool_tokens_for(fits, tokens_per_page=tpp) <= pool
+        assert PagedRolloutKVCache.pool_tokens_for(fits, tokens_per_page=tpp) <= pool
         wider = replace(spec, window_tokens=window + 1)
-        assert BlockCausalKVCacheManager.pool_tokens_for(wider, tokens_per_page=tpp) > pool
-    assert BlockCausalKVCacheManager.window_tokens_for(least - tpp, spec, tokens_per_page=tpp) == 0
+        assert PagedRolloutKVCache.pool_tokens_for(wider, tokens_per_page=tpp) > pool
+    assert PagedRolloutKVCache.window_tokens_for(least - tpp, spec, tokens_per_page=tpp) == 0
 
 
 def test_settings_require_the_checkpoint_keys():
@@ -986,8 +986,8 @@ def test_pool_built_without_warmup_takes_its_share_of_free_memory(monkeypatch):
     free then, and built once over the transformer's K/V geometry. An attention
     backend with no kernel for the page size gets no pool."""
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args, **kwargs: (40 * GIB, 80 * GIB))
-    build = Mock(wraps=pipeline_sim.BlockCausalKVCacheManager, return_value=object())
-    monkeypatch.setattr(pipeline_sim, "BlockCausalKVCacheManager", build)
+    build = Mock(wraps=pipeline_sim.PagedRolloutKVCache, return_value=object())
+    monkeypatch.setattr(pipeline_sim, "PagedRolloutKVCache", build)
 
     def pipe_on_backend(reads_pages):
         pipe = _sizing_pipe(fraction=0.5)
@@ -1830,3 +1830,55 @@ def test_decode_gpu_needs_the_chunks_decoded_during_the_rollout():
     for conflict in (dict(offloaded=["vae"]), dict(parallel_vae_size=2)):
         with pytest.raises(ValueError, match="needs the chunks decoded during the rollout"):
             pipe_with(gpu1, **conflict)._check_decode_device()
+
+
+def _chunk_pipe():
+    """A pipeline with what ``_rollout_chunk`` reads: a transformer that returns ones,
+    the profiler off, and a request's work log."""
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe._profiler = SimpleNamespace(enabled=False)
+    pipe._is_warmup = False
+    pipe.denoise_progress = []
+    # Read through the real ``_tf`` property.
+    pipe.transformer = Mock()
+    pipe.transformer.forward_causal.side_effect = lambda x, t, **kw: SimpleNamespace(
+        video=torch.ones_like(x)
+    )
+    return pipe
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["last", "committed"])
+def test_rollout_chunk_records_each_generated_chunk_once(commit):
+    """A generated chunk records one loop of the whole schedule; its clean pass is not a
+    step. A first frame the request gives records nothing."""
+    pipe = _chunk_pipe()
+    steps = SimpleNamespace(
+        timesteps=torch.tensor([900.0, 500.0, 100.0]), step=lambda i, v, x, g: x + v
+    )
+    ro = SimpleNamespace(
+        kv_cache=Mock(),
+        request=SimpleNamespace(frame_rate=24.0, action_fps=24.0),
+        steps=steps,
+        text_len=3,
+        null_actions=False,
+        offload=None,
+        first_frame=None,
+        latent_shape=(2, 2, 2),
+        seed=0,
+    )
+    action = torch.zeros(1, 4, 8)
+
+    x = pipe._rollout_chunk(ro, 1, 3, action, commit=commit)
+    assert x.shape == (1, 2, 2, 2, 2)
+    assert pipe.denoise_progress == [[3, 3]]
+    assert pipe._tf.forward_causal.call_count == 3 + commit
+    assert ro.kv_cache.commit.call_count == commit
+
+    pipe.denoise_progress.clear()
+    pipe._tf.forward_causal.reset_mock()
+    ro.first_frame = torch.zeros(1, 2, 1, 2, 2)
+    assert pipe._rollout_chunk(ro, 0, 1, action, commit=commit) is ro.first_frame
+    assert pipe.denoise_progress == []
+    assert pipe._tf.forward_causal.call_count == commit

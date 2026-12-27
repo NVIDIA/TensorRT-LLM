@@ -315,20 +315,34 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
     mamba_metadata = SimpleNamespace(
         has_initial_states=torch.ones(len(lengths), device="cuda", dtype=torch.bool),
         state_indices=indices,
+        replay_state_indices=indices,
         query_start_loc=positions,
         query_start_loc_long=positions.long(),
         arange_long=lambda n: torch.arange(n + 1, device="cuda", dtype=torch.int64),
         replay_work_items=None,
         replay_n_writes=None,
+        prefill_needs_state_reset=True,
+        state_reset_done=False,
+        state_indices_decode=None,
+        gdn_iteration_context=None,
+        inforward_split=None,
     )
     state_bytes = state[0].numel() * torch.float32.itemsize
 
     def run(workspace_states: int):
+        mamba_metadata.gdn_iteration_context = None
+        mamba_metadata.state_reset_done = False
         monkeypatch.setattr(
             gdn_mixer, "_PREFILL_STATE_WORKSPACE_BYTES", workspace_states * state_bytes
         )
         layer.model_config = SimpleNamespace(extra_attrs={})
-        cache = SimpleNamespace(conv=conv.clone(), temporal=state.clone())
+        from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
+
+        cache = SimpleNamespace(
+            conv=conv.clone(),
+            temporal=state.clone(),
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
+        )
         attn_metadata = SimpleNamespace(
             num_contexts=num_prefills,
             seq_lens=torch.tensor(lengths, dtype=torch.int32),
@@ -337,7 +351,14 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
             max_num_sequences=len(lengths),
             max_num_requests=len(lengths),
             max_num_tokens=num_tokens,
-            kv_cache_manager=SimpleNamespace(mamba_layer_cache=lambda _layer_idx: cache),
+            kv_cache_manager=SimpleNamespace(
+                mamba_layer_cache=lambda _layer_idx: cache,
+                gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
+                gdn_fused_verify=False,
+                use_gdn_cached_replay_all_layer_commit=False,
+                intermediate_state_indices=None,
+                all_layer_state_pools=lambda: None,
+            ),
         )
         # The decode convolution writes into its input, so each run gets fresh inputs.
         mixed_qkv = projected.clone()[:, :2048]

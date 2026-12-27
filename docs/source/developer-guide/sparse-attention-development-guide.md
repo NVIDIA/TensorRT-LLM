@@ -178,10 +178,12 @@ block_sparse_inputs = self.block_sparse_attn_predict(q, k, v, metadata, forward_
 ```
 
 `prepare_sparse_runtime_params` in `sparse/hooks.py` runs all three hooks once
-per call regardless of whether the backend carries `SparseParams`, applies the
-SkipSoftmax threshold schedule when the backend carries `SkipSoftmaxParams`,
-and returns a new per-call `SparseRuntimeParams` built from the caller's
-`AttentionForwardArgs.sparse_runtime_params` plus the hook results. The core
+per call regardless of whether the backend carries `SparseParams`, returns
+`AttentionForwardArgs.sparse_runtime_params` directly when `SkipSoftmaxParams`
+is inactive and no hook result or `indices_block_size` differs, and otherwise
+returns a new `SparseRuntimeParams` carrying over non-hook fields and applying
+the SkipSoftmax threshold schedule last (treat the returned carrier as borrowed
+and copy with `dataclasses.replace(result)` before reassigning fields). The core
 forward assigns the returned carrier back to that field before FMHA dispatch.
 Backends that need runtime state outside the three hooks (DSA's auxiliary pool
 pointer, DeepSeek-V4's per-token KV lengths) write it into the caller's carrier

@@ -29,8 +29,8 @@ namespace kernels::csa2Indexer
 
 //! Bitwise-exact SM103 (GB300) CSA2 sparse indexer, Top-K, metadata, and KV staging suite.
 //!
-//! Every entry point is fail-closed on non-SM103 GPUs or builds without sm_103a: callers check
-//! isSupported() and fall back to the architecture-portable CuTe-DSL / PyTorch path when false.
+//! Callers check isSupported() before dispatch and otherwise use CuTe DSL or PyTorch.
+//! The AOT paged scorer uses sparsePagedMqaSupported() and falls back to DeepGEMM.
 
 constexpr int kSparseTopkWidth = 16384;
 constexpr int kSparseTopkK = 512;
@@ -39,6 +39,81 @@ constexpr int kReindexWidth = 16384;
 constexpr int kReindexTopK = 512;
 constexpr int kReindexHeads = 32;
 constexpr int kIndexPageRows = 64;
+
+constexpr int kBlockSelectTopK = 512;
+constexpr int kBlockSelectPublishK = 2048;
+constexpr int kBlockSelectMaxWidth = 1 << 20;
+
+struct BlockSelectParams
+{
+    float const* logits;     //!< FP32 scores, [rows, width], 16-byte aligned.
+    float const* maxima;     //!< FP32 maxima per 32 columns, 16-byte aligned.
+    uint8_t const* valid;    //!< Backed-page flag per 64 columns.
+    int32_t const* visible;  //!< Contiguous visible position count per row.
+    int32_t* output;         //!< 512 ascending positions per row, padded with -1.
+    int32_t* published;      //!< Optional published positions, [rows, publishedWidth].
+    int32_t* sparseIds;      //!< Optional published 8-position block IDs.
+    int32_t* sparseCounts;   //!< Optional count of published positions per row, excluding padding.
+    int64_t logitsStride;    //!< Logit row stride in elements.
+    int64_t maximaStride;    //!< Maxima row stride in elements.
+    int64_t validStride;     //!< Page flag row stride in elements.
+    int64_t outputStride;    //!< Selection row stride in elements.
+    int64_t publishedStride; //!< Publication row stride in elements.
+    int64_t sparseStride;    //!< Published block ID row stride in elements.
+    int32_t rows;            //!< Number of queries.
+    int32_t width;           //!< Number of allocated logit columns.
+    int32_t publishedWidth;  //!< Number of allocated publication columns, or 0.
+    bool enablePdl;          //!< Wait for the scorer and trigger dependents through PDL.
+};
+
+//! Select exact FP32 positions with optional 8-position candidate publication on SM103.
+void runBlockSelect(BlockSelectParams const& params, cudaStream_t stream);
+
+constexpr int kCandBucketedTopkMaxWidth = 4096;
+
+struct CandBucketedTopkParams
+{
+    float const* logits;    //!< FP32 scores with contiguous columns.
+    bool const* validPages; //!< One flag per 64-column page.
+    int32_t const* visible; //!< Visible column count per row.
+    int32_t* out;           //!< Ascending selected columns with -1 padding.
+    int64_t logitStride;    //!< Score row stride in elements.
+    int64_t validStride;    //!< Page-mask row stride in elements.
+    int64_t outStride;      //!< Output row stride in elements.
+    int32_t rows;           //!< Number of query rows.
+    int32_t width;          //!< Score columns per row.
+    int32_t topK;           //!< Output width.
+    bool enablePdl;         //!< Enable programmatic dependent launch.
+};
+
+//! Select exact FP32 Top-K over backed, visible columns, in ascending column order.
+void runCandBucketedTopk(CandBucketedTopkParams const& params, cudaStream_t stream);
+
+struct SparsePagedMqaParams
+{
+    uint8_t const* q;        //!< Packed FP4 queries.
+    int32_t const* scales;   //!< Packed query scales.
+    uint16_t const* weights; //!< BF16 head weights.
+    uint8_t const* pages;    //!< Packed FP4 key pages with scales.
+    uint8_t const* schedule; //!< DeepGEMM paged sparse schedule.
+    uint16_t* logits;        //!< BF16 output scores.
+    uint32_t* tailCursor;    //!< Zeroed for each launch.
+    int32_t rows;            //!< Number of query rows.
+    int32_t logitsStride;    //!< Output row stride in elements.
+    int32_t pageStride;      //!< Bytes between pages.
+    int32_t blocks;          //!< Maximum number of 8-token candidate blocks per row.
+    int64_t weightStride;    //!< Weight row stride in elements.
+    bool enablePdl;          //!< Enable programmatic dependent launch.
+};
+
+//! Whether this SM103 build includes the DeepGEMM-based AOT paged scorer.
+bool sparsePagedMqaSupported();
+
+//! Byte count of the pinned DeepGEMM schedule for the validated scorer geometry.
+int64_t sparsePagedMqaScheduleBytes(int64_t rows, int64_t blocks, int64_t numSms);
+
+//! Score an existing DeepGEMM schedule without changing the MMA or reduction.
+void runSparsePagedMqa(SparsePagedMqaParams const& params, int32_t numSms, cudaStream_t stream);
 
 struct SparseTopkBlocksParams
 {

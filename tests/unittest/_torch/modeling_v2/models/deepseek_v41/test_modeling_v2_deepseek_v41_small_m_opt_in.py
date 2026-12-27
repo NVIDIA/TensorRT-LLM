@@ -77,6 +77,8 @@ def test_every_linear_opts_in(target, monkeypatch):
     else:
         monkeypatch.setattr(mod, "ModelingV2Core", stub_core)
         mapping = Mapping(world_size=8, tp_size=8, moe_tp_size=4, moe_ep_size=2, gpus_per_node=4)
+    # This single-process shell test has a synthetic TP mapping and no peer ranks.
+    monkeypatch.setattr(mod, "require_peer_memory", lambda cfg: None)
     monkeypatch.setattr(mod, "text_model_config", lambda cfg: cfg)
     cfg = SimpleNamespace(
         pretrained_config=SimpleNamespace(

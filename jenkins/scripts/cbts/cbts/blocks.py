@@ -515,8 +515,6 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
 
     if "-DeepSeek-" in stage_name:
         mako["auto_trigger"] = "deepseek"
-    elif "-GptOss-" in stage_name:
-        mako["auto_trigger"] = "gpt_oss"
     else:
         mako["auto_trigger"] = "others"
 

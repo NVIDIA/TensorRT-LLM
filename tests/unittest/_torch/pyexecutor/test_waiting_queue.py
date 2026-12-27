@@ -726,6 +726,21 @@ class TestQueuedLoadTracker:
         assert len(queue) == 0 and 4 not in queue.queued_load
         assert queue.queued_load.totals() == (0, 0, 0, 0)
 
+        # An id first queued unreadable stays uncounted, and queued until its
+        # last item leaves.
+        unreadable = RequestQueueItem(
+            4,
+            Mock(
+                num_input_tokens=None, py_prompt_trimmed_prefix=0, priority=DEFAULT_REQUEST_PRIORITY
+            ),
+        )
+        queue.add_requests([unreadable, _load_item(4, 100)])
+        assert queue.queued_load.totals() == (0, 0, 0, 0)
+        queue.pop_request()
+        assert 4 in queue.queued_load
+        queue.pop_request()
+        assert 4 not in queue.queued_load
+
     def test_totals_excludes_ids_without_mutating(self, make_queue):
         queue = make_queue()
         queue.add_requests([_load_item(0, 100), _load_item(1, 50, generation_only=True)])
@@ -744,8 +759,22 @@ class TestQueuedLoadTracker:
                 priority=DEFAULT_REQUEST_PRIORITY,
             ),
         )
-        queue.add_requests([control, unreadable])
-        assert queue.queued_load.totals() == (0, 0, 0, 0)
+        empty = RequestQueueItem(7, None)
+        queue.add_requests([control, unreadable, empty, _load_item(0, 100)])
+        assert queue.queued_load.totals() == (1, 100, 0, 0)
+        # All stay findable by id for cancellation, and excluding them
+        # subtracts nothing they never added.
+        assert queue.queued_load.queued({5, 6, 7, 9}) == {5, 6, 7}
+        assert queue.queued_load.totals({5, 6, 7}) == (1, 100, 0, 0)
+        queue.remove_by_ids({5, 6, 7})
+        assert [item.id for item in queue] == [0]
+        assert queue.queued_load.totals() == (1, 100, 0, 0)
+        assert queue.queued_load.queued({5, 6, 7}) == set()
+        # A popped uncounted item leaves the index too.
+        queue.prepend_requests([unreadable])
+        while queue:
+            queue.pop_request()
+        assert queue.queued_load.queued({0, 6}) == set()
 
 
 def test_fcfs_queue_built_from_items_tracks_them():
@@ -987,9 +1016,15 @@ class TestAgingPriorityWaitingQueue:
         queue.add_requests([create_aging_request_item(i, 1.0 / i, 0.0) for i in range(1, 5)])
         queue.set_now(60.0)
         queue.remove_by_ids({2, 3})
+        assert queue._seq.keys() == {1, 4}
+        assert queue._aged == {queue._seq[1], queue._seq[4]}
         assert len(queue) == 2 and [item.id for item in queue] == [1, 4]
         assert [queue.pop_request().id for _ in range(2)] == [1, 4]
         assert not queue
+        # Cancelling a popped, not yet admitted request drops its arrival
+        # sequence, so a reused id is not put back at the old position.
+        queue.remove_by_ids({1})
+        assert 1 not in queue._seq and 4 in queue._seq
 
     def test_factory(self):
         queue = create_waiting_queue(WaitingQueuePolicy.PRIORITY, max_wait_s=120.0)

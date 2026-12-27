@@ -20,6 +20,7 @@ cross-cutting sub-configs it composes. All fields carry
 subject to breaking changes.
 """
 
+import re
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -727,6 +728,15 @@ class VAEConfig(StrictBaseModel):
     )
 
 
+_HEAD_WIDTH = r"0*[1-9][0-9]*"
+_HEAD_WIDTH_LIST = rf"{_HEAD_WIDTH}(?:\s*,\s*{_HEAD_WIDTH})*"
+# An explicit plan needs at least one positive width and may include "rest" once.
+_HEAD_PLAN = re.compile(
+    rf"^\s*(?:auto|whole|per_head|rest\s*,\s*{_HEAD_WIDTH_LIST}|"
+    rf"{_HEAD_WIDTH_LIST}(?:\s*,\s*rest(?:\s*,\s*{_HEAD_WIDTH_LIST})?)?)\s*$"
+)
+
+
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
 
@@ -762,13 +772,27 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=("Ulysses head-sharding degree. Heads are sharded across ulysses_size GPUs."),
     )
+    ulysses_head_plan: str | None = Field(
+        None,
+        status="prototype",
+        json_schema_extra={"pattern": _HEAD_PLAN.pattern},
+        description=(
+            "Head plan for copy-engine Ulysses on supported attention paths. None (default) uses "
+            "the existing NCCL all-to-all; 'auto' chooses groups from the shape and GPU, "
+            "falling back to NCCL all-to-all when copy engines are "
+            "ineligible. 'whole', 'per_head', or ordered widths such as "
+            "'2,3,2' request copy engines and fail if an eligible call cannot run. Widths must "
+            "cover the local heads and may include one 'rest', as in '1,rest'. Requires "
+            "ulysses_size > 1 and async_ulysses=False."
+        ),
+    )
     async_ulysses: bool = Field(
         False,
         status="prototype",
         description=(
             "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute "
             "with cross-rank symm-mem all-to-all on a dedicated side stream. "
-            "Requires ulysses_size > 1. Defaults to False."
+            "Requires ulysses_size > 1 and ulysses_head_plan=None. Defaults to False."
         ),
     )
     ring_size: int = Field(
@@ -853,9 +877,29 @@ class ParallelConfig(StrictBaseModel):
     def total_parallel_size(self) -> int:
         return self.cfg_size * self.seq_parallel_size
 
+    @staticmethod
+    def _normalize_ulysses_head_plan(value: str) -> str:
+        """Normalize widths before the model's local head count is known."""
+        if not _HEAD_PLAN.fullmatch(value):
+            raise ValueError(
+                "Use 'auto', 'whole', 'per_head', or a split with at least one positive width "
+                "and at most one 'rest'."
+            )
+        return ",".join(part.strip().lstrip("0") for part in value.split(","))
+
+    @field_validator("ulysses_head_plan")
+    @classmethod
+    def _validate_ulysses_head_plan(cls, value: str | None) -> str | None:
+        return None if value is None else cls._normalize_ulysses_head_plan(value)
+
     @model_validator(mode="after")
-    def _validate_async_ulysses(self) -> "ParallelConfig":
+    def _validate_ulysses(self) -> "ParallelConfig":
         if self.async_ulysses:
+            if self.ulysses_head_plan is not None:
+                raise ValueError(
+                    "async_ulysses=True requires ulysses_head_plan=None; got "
+                    f"ulysses_head_plan={self.ulysses_head_plan!r}."
+                )
             if self.ulysses_size == 1:
                 raise ValueError(
                     "async_ulysses=True requires ulysses_size > 1; got "
@@ -868,6 +912,8 @@ class ParallelConfig(StrictBaseModel):
                     "RingAttention wrapper. Set ring_size=1 or async_ulysses=False "
                     f"(got ring_size={self.ring_size})."
                 )
+        if self.ulysses_head_plan is not None and self.ulysses_size == 1:
+            raise ValueError("ulysses_head_plan requires ulysses_size > 1; got ulysses_size=1.")
         return self
 
     @model_validator(mode="after")

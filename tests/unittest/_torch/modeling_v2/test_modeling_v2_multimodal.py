@@ -11,11 +11,13 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec, ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
 from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalEncoderSpec,
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     _validate_multimodal_input,
     setup_mm_encoder_attn_metadata,
@@ -26,7 +28,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalParams,
 )
-from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -347,3 +349,180 @@ def test_caller_and_multimodal_embeddings_conflict():
 def test_the_multimodal_token_count_must_match_the_placeholder_indices():
     with pytest.raises(ValueError, match="Multimodal token count mismatch"):
         _forward(_model(), _params(8, 9), indices=(1,))
+
+
+def test_composite_forwards_vocab_shard_hooks_and_recurrent_class_flags():
+    hooks = object()
+
+    class _ShardedRecurrentLlm(_TinyLlm):
+        resets_recurrent_state_in_context = True
+        inforward_snapshot_min_main = 1
+        inforward_snapshot_max_tail = 64
+
+        def __init__(self, model_config):
+            super().__init__(model_config)
+            self._sharded = True
+            self.runtime_hooks = hooks
+
+        @property
+        def samples_from_vocab_shards(self) -> bool:
+            return self._sharded
+
+    class _ShardedRecurrentModel(MultimodalModelForCausalLM):
+        llm_class = _ShardedRecurrentLlm
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))
+        }
+
+    assert _TinyModel.resets_recurrent_state_in_context is False
+    assert _TinyModel.inforward_snapshot_min_main == 0
+    assert _TinyModel.inforward_snapshot_max_tail == 0
+
+    assert _ShardedRecurrentModel.resets_recurrent_state_in_context is True
+    assert _ShardedRecurrentModel.inforward_snapshot_min_main == 1
+    assert _ShardedRecurrentModel.inforward_snapshot_max_tail == 64
+
+    default_model = _model()
+    assert default_model.samples_from_vocab_shards is False
+    assert default_model.runtime_hooks is None
+
+    model = _model(_ShardedRecurrentModel)
+    assert model.samples_from_vocab_shards is True
+    assert model.runtime_hooks is hooks
+    model.llm._sharded = False
+    assert model.samples_from_vocab_shards is False
+
+
+def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:
+    from tensorrt_llm._torch.models.modeling_utils import (
+        resolve_language_model_config,
+        resolve_mamba_lora_projection_dims,
+        resolve_mtp_hidden_size,
+        resolve_num_mtp_layers,
+    )
+
+    class _DeclaredLlm(nn.Module):
+        @staticmethod
+        def get_num_mtp_layers(pretrained_config: PretrainedConfig) -> int:
+            return pretrained_config.num_nextn_predict_layers
+
+        @staticmethod
+        def get_mtp_hidden_size(pretrained_config: PretrainedConfig) -> int:
+            return pretrained_config.hidden_size * 4
+
+        @staticmethod
+        def get_mamba_lora_projection_dims(
+            pretrained_config: PretrainedConfig,
+        ) -> tuple[int, int]:
+            return (pretrained_config.hidden_size * 2, pretrained_config.hidden_size)
+
+    class _DeclaredVlm(MultimodalModelForCausalLM):
+        llm_class = _DeclaredLlm
+        mm_encoder_specs = _TinyModel.mm_encoder_specs
+
+    class _CustomConfigLlm(_DeclaredLlm):
+        @staticmethod
+        def get_language_model_config(pretrained_config: PretrainedConfig) -> PretrainedConfig:
+            return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    class _CustomConfigVlm(MultimodalModelForCausalLM):
+        llm_class = _CustomConfigLlm
+        mm_encoder_specs = _TinyModel.mm_encoder_specs
+
+    text_config = PretrainedConfig(hidden_size=64, num_nextn_predict_layers=1)
+    llm_config = PretrainedConfig(hidden_size=32, num_nextn_predict_layers=2)
+    composite = PretrainedConfig(text_config=text_config, llm_config=llm_config)
+
+    assert resolve_language_model_config(composite, model_cls=_DeclaredVlm) is text_config
+    assert resolve_num_mtp_layers(composite, model_cls=_DeclaredVlm) == 1
+    assert resolve_num_mtp_layers(text_config, model_cls=_DeclaredVlm) == 1
+    assert resolve_mtp_hidden_size(composite, model_cls=_DeclaredVlm) == 256
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_DeclaredVlm) == (128, 64)
+
+    assert resolve_language_model_config(composite, model_cls=_CustomConfigVlm) is llm_config
+    assert resolve_num_mtp_layers(composite, model_cls=_CustomConfigVlm) == 2
+    assert resolve_mtp_hidden_size(composite, model_cls=_CustomConfigVlm) == 128
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_CustomConfigVlm) == (64, 32)
+
+    assert resolve_num_mtp_layers(composite, model_cls=_TinyModel) is None
+    assert resolve_mtp_hidden_size(composite, model_cls=_TinyModel) is None
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_TinyModel) is None
+
+
+@pytest.mark.parametrize(
+    ("mm_config_kwargs", "match"),
+    [
+        pytest.param({"encoder_data_parallel_size": 2}, "encoder_data_parallel_size", id="dp"),
+        pytest.param(
+            {"encoder_cuda_graph": {"vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}},
+            "encoder_cuda_graph",
+            id="cuda-graph",
+        ),
+        pytest.param({"vision_gpu_normalize": True}, "vision_gpu_normalize", id="gpu-normalize"),
+        pytest.param(
+            {"encoder_attention_backend": {"vision": "TRTLLM"}},
+            "attention backend",
+            id="attn-backend",
+        ),
+        pytest.param(
+            {"encoder_side_stream_max_ahead": 1},
+            "multimodal_data_device_paths",
+            id="side-stream",
+        ),
+    ],
+)
+def test_router_checks_encoder_features_on_direct_multimodal_mixin_targets(mm_config_kwargs, match):
+    class DirectMixinTarget(MultimodalModelMixin, nn.Module):
+        supported_encoder_attention_backends = {"vision": frozenset()}
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(),
+        multimodal_config=MultimodalConfig(**mm_config_kwargs),
+    )
+    with pytest.raises(NoTarget, match=match):
+        _check_encoder_features(config, DirectMixinTarget)
+
+
+@pytest.mark.parametrize(
+    "mm_config_kwargs",
+    [
+        pytest.param(
+            {
+                "encoder_data_parallel_size": 2,
+                "encoder_cuda_graph": {
+                    "vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)
+                },
+                "vision_gpu_normalize": True,
+                "encoder_attention_backend": {"vision": "TRTLLM"},
+            },
+            id="cuda-graph",
+        ),
+        pytest.param(
+            {
+                "encoder_data_parallel_size": 2,
+                "encoder_side_stream_max_ahead": 1,
+                "vision_gpu_normalize": True,
+                "encoder_attention_backend": {"vision": "TRTLLM"},
+            },
+            id="side-stream",
+        ),
+    ],
+)
+def test_router_accepts_supported_encoder_features_on_direct_multimodal_mixin_targets(
+    mm_config_kwargs,
+):
+    class DirectMixinTarget(MultimodalModelMixin, nn.Module):
+        supports_mm_encoder_data_parallel = True
+        encoder_cuda_graph_modality = "vision"
+        supports_vision_gpu_normalize = True
+        supported_encoder_attention_backends = {"vision": frozenset({"TRTLLM"})}
+
+        @property
+        def multimodal_data_device_paths(self):
+            return ("image.pixel_values",)
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(),
+        multimodal_config=MultimodalConfig(**mm_config_kwargs),
+    )
+    _check_encoder_features(config, DirectMixinTarget)

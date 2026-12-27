@@ -1,0 +1,2982 @@
+diff --git a/inference/msa_v1/__init__.py b/inference/msa_v1/__init__.py
+index 1d5c4bb..bc1af89 100644
+--- a/inference/msa_v1/__init__.py
++++ b/inference/msa_v1/__init__.py
+@@ -1,3 +1,7 @@
+ """MiniMax MSA v1 inference kernels."""
+ 
++# MV2-EXCEPTION(kernel): MiniMax MSA v1 (MIT; LICENSE and NOTICE in this directory) with the edits the
++# minimax_m3 ModelCores build on. Every build and schedule option is an explicit parameter of this package's
++# Python API (attention.decode.q8kv4.DecodeBuildOptions); its defaults are the upstream build.
++
+ __all__ = ["attention", "indexer"]
+diff --git a/inference/msa_v1/_build_utils.py b/inference/msa_v1/_build_utils.py
+index 2a1238b..06885b0 100644
+--- a/inference/msa_v1/_build_utils.py
++++ b/inference/msa_v1/_build_utils.py
+@@ -2,15 +2,12 @@
+ 
+ from __future__ import annotations
+ 
+-import os
+ import re
+ import shutil
+-import subprocess
++import subprocess  # nosec B404
+ from functools import lru_cache
+ from pathlib import Path
+ 
+-_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+-MM_SPARSE_TARGET_ARCH = "MM_SPARSE_TARGET_ARCH"
+ 
+ 
+ def normalize_target_arch(
+@@ -30,10 +27,9 @@ def normalize_target_arch(
+ def target_arch(
+     device=None, *, component: str = "MM-Sparse", supported_arches=("100a", "103a")
+ ) -> str:
+-    """Select an architecture from a tensor device or the offline-build override.
++    """Select an architecture from a tensor device, else the current device.
+ 
+-    Runtime callers must pass the device of an input tensor. The environment
+-    variable is intentionally considered only when no device is available.
++    Runtime callers must pass the device of an input tensor.
+     """
+ 
+     import torch
+@@ -51,19 +47,13 @@ def target_arch(
+             f"{major}{minor}a", component=component, supported_arches=supported_arches
+         )
+ 
+-    if value := os.environ.get(MM_SPARSE_TARGET_ARCH):
+-        return normalize_target_arch(
+-            value, component=component, supported_arches=supported_arches
+-        )
+-
+     if torch.cuda.is_available():
+         major, minor = torch.cuda.get_device_capability()
+         return normalize_target_arch(
+             f"{major}{minor}a", component=component, supported_arches=supported_arches
+         )
+ 
+-    # Preserve the historical offline default. Reproducible AOT builds should
+-    # always set MM_SPARSE_TARGET_ARCH explicitly.
++    # No CUDA device: the offline default.
+     return "103a"
+ 
+ 
+@@ -107,14 +97,10 @@ def _nvcc_version(root: Path) -> tuple[int, int] | None:
+ 
+ @lru_cache(maxsize=1)
+ def cuda_home() -> Path:
+-    """Return the first runnable CUDA toolkit selected through public mechanisms."""
++    """Return the first runnable CUDA toolkit: PyTorch's extension builder's (its CUDA_HOME), else nvcc on the
++    path, else /usr/local/cuda."""
+ 
+     candidates = []
+-    if value := os.environ.get("CUDA_HOME"):
+-        candidates.append(Path(value))
+-    if value := os.environ.get("CUDACXX"):
+-        candidates.append(Path(value).parent.parent)
+-
+     try:
+         from torch.utils import cpp_extension
+ 
+@@ -133,8 +119,9 @@ def cuda_home() -> Path:
+         if _nvcc_version(candidate) is not None:
+             return candidate
+     raise RuntimeError(
+-        "No runnable CUDA toolkit was found. Set CUDA_HOME or CUDACXX to a "
+-        f"toolkit containing a host-compatible bin/nvcc. Tried: {attempted}"
++        "No runnable CUDA toolkit was found (a toolkit containing a host-compatible bin/nvcc). The toolkit comes "
++        "from PyTorch's extension builder (CUDA_HOME), else nvcc on PATH, else /usr/local/cuda. "
++        f"Tried: {attempted}"
+     )
+ 
+ 
+@@ -162,13 +149,11 @@ def require_cuda_version(
+ 
+ @lru_cache(maxsize=1)
+ def cutlass_root() -> Path:
+-    """Locate public CUTLASS headers from the environment or repository submodule."""
++    """Locate the CUTLASS headers TensorRT-LLM ships with its packaged MSA module (fmha_sm100)."""
+ 
+-    candidates = []
+-    for variable in ("CUTLASS_ROOT", "CUTLASS_PATH"):
+-        if value := os.environ.get(variable):
+-            candidates.append(Path(value))
+-    candidates.append(_REPOSITORY_ROOT / "third_party/cutlass")
++    import fmha_sm100
++
++    candidates = [Path(fmha_sm100.__file__).resolve().parent / "cutlass"]
+ 
+     attempted = []
+     for candidate in _unique_paths(candidates):
+@@ -176,13 +161,22 @@ def cutlass_root() -> Path:
+         if (candidate / "include/cutlass/cutlass.h").is_file():
+             return candidate
+     raise RuntimeError(
+-        "CUTLASS headers were not found. Initialize third_party/cutlass or set "
+-        f"CUTLASS_ROOT. Tried: {attempted}"
++        "CUTLASS headers were not found. Install a TensorRT-LLM wheel that ships them. "
++        f"Tried: {attempted}"
+     )
+ 
+ 
++def cache_root() -> Path:
++    """The root of the JIT build caches: the directory PyTorch's extension builder gives this package, under the
++    same root as the host extensions it builds."""
++
++    from torch.utils import cpp_extension
++
++    return Path(cpp_extension._get_build_directory("mv2_m31_msa_v1", verbose=False))
++
++
+ __all__ = [
+-    "MM_SPARSE_TARGET_ARCH",
++    "cache_root",
+     "cuda_home",
+     "cuda_version",
+     "cutlass_root",
+diff --git a/inference/msa_v1/attention/__init__.py b/inference/msa_v1/attention/__init__.py
+index 50377da..4639316 100644
+--- a/inference/msa_v1/attention/__init__.py
++++ b/inference/msa_v1/attention/__init__.py
+@@ -1,3 +1,3 @@
+ """MSA v1 inference attention operators."""
+ 
+-__all__ = ["decode", "prefill"]
++__all__ = ["decode"]
+diff --git a/inference/msa_v1/attention/decode/__init__.py b/inference/msa_v1/attention/decode/__init__.py
+index 94b3fac..c806fc8 100644
+--- a/inference/msa_v1/attention/decode/__init__.py
++++ b/inference/msa_v1/attention/decode/__init__.py
+@@ -1,3 +1,3 @@
+ """MSA v1 decode attention operators."""
+ 
+-__all__ = ["q8kv4", "q8kv8"]
++__all__ = ["q8kv4"]
+diff --git a/inference/msa_v1/attention/decode/q8kv4/__init__.py b/inference/msa_v1/attention/decode/q8kv4/__init__.py
+index b148d83..8b025cb 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/__init__.py
++++ b/inference/msa_v1/attention/decode/q8kv4/__init__.py
+@@ -1,8 +1,12 @@
+ """High-performance SM100 Q8KV4 paged sparse decode attention."""
+ 
+ from .interface import BatchDecodeWithPagedKVCacheWrapper
++from .jit import DecodeBuildOptions
+ 
+-__all__ = ["BatchDecodeWithPagedKVCacheWrapper"]
++__all__ = ["BatchDecodeWithPagedKVCacheWrapper", "DecodeBuildOptions"]
++
++# The registry names of the JIT getters one C++ host module calls: one set per DecodeBuildOptions.
++JIT_REGISTRY_PREFIX = "mv2_m31.msa_v1.attention.decode.q8kv4"
+ 
+ try:
+     import ctypes
+@@ -43,42 +47,46 @@ try:
+         get_reduction_module,
+     )
+ 
+-    def _jit_get_fmha_fwd_sparse_variant(
+-        topk,
+-        split_kv=False,
+-        device=None,
+-        gqa_ratio=16,
+-        output_mode="bf16",
+-    ):
+-        return get_fmha_fwd_variant(
+-            topk=int(topk),
+-            split_kv=bool(split_kv),
+-            gqa_ratio=int(gqa_ratio),
+-            output_mode=str(output_mode),
+-            device=None if device is None else int(device),
+-        )._fn
+-
+-    def _jit_get_plan(device=None):
+-        return get_plan_fn(None if device is None else int(device)).plan
+-
+-    def _jit_get_reduction(device=None):
+-        return get_reduction_module(None if device is None else int(device)).reduction
+-
+-    tvm_ffi.register_global_func(
+-        "msa_v1.attention.decode.q8kv4.jit_get_fmha_fwd_sparse_variant",
+-        _jit_get_fmha_fwd_sparse_variant,
+-        override=True,
+-    )
+-    tvm_ffi.register_global_func(
+-        "msa_v1.attention.decode.q8kv4.jit_get_plan",
+-        _jit_get_plan,
+-        override=True,
+-    )
+-    tvm_ffi.register_global_func(
+-        "msa_v1.attention.decode.q8kv4.jit_get_reduction",
+-        _jit_get_reduction,
+-        override=True,
+-    )
++    def register_jit_functions(options: DecodeBuildOptions) -> None:
++        """Register the JIT getters the C++ host module built for ``options`` calls."""
++        prefix = f"{JIT_REGISTRY_PREFIX}.{options.tag}"
++
++        def _jit_get_fmha_fwd_sparse_variant(
++            topk,
++            split_kv=False,
++            device=None,
++            gqa_ratio=16,
++            output_mode="bf16",
++        ):
++            return get_fmha_fwd_variant(
++                topk=int(topk),
++                split_kv=bool(split_kv),
++                gqa_ratio=int(gqa_ratio),
++                output_mode=str(output_mode),
++                device=None if device is None else int(device),
++                options=options,
++            )._fn
++
++        def _jit_get_plan(device=None):
++            return get_plan_fn(None if device is None else int(device), options).plan
++
++        def _jit_get_reduction(device=None):
++            return get_reduction_module(
++                None if device is None else int(device), options
++            ).reduction
++
++        def _jit_get_reduction_mxfp8(device=None):
++            return get_reduction_module(
++                None if device is None else int(device), options
++            ).reduction_mxfp8
++
++        for name, fn in (
++            ("jit_get_fmha_fwd_sparse_variant", _jit_get_fmha_fwd_sparse_variant),
++            ("jit_get_plan", _jit_get_plan),
++            ("jit_get_reduction", _jit_get_reduction),
++            ("jit_get_reduction_mxfp8", _jit_get_reduction_mxfp8),
++        ):
++            tvm_ffi.register_global_func(f"{prefix}.{name}", fn, override=True)
+ 
+ except ImportError:
+     pass
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
+index 54398bb..3b30ca4 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
+@@ -16,11 +16,23 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <numeric>
+ #include <stdexcept>
+ 
++// TensorRT-LLM: the build and schedule options this host module is compiled for (DecodeBuildOptions,
++// set by interface.py), and the registry names of the JIT getters registered for them.
++#ifndef MSA_Q8KV4_OPTIONS_TAG
++#error "the Q8KV4 decode host API is compiled by interface.py, which sets its options"
++#endif
++#define MSA_Q8KV4_STR_(x) #x
++#define MSA_Q8KV4_STR(x) MSA_Q8KV4_STR_(x)
++#define MSA_Q8KV4_JIT_GETTER(name)                                                                  \
++  "mv2_m31.msa_v1.attention.decode.q8kv4." MSA_Q8KV4_STR(MSA_Q8KV4_OPTIONS_TAG) "." name
++
+ namespace minimax::msa_v1::attention::decode::q8kv4 {
+ 
+ // ============================================================================
+@@ -38,10 +50,11 @@ void initialize() {
+     }
+     PyGILState_STATE gstate = PyGILState_Ensure();
+     PyObject *modules = PySys_GetObject("modules");
+-    constexpr char kModuleName[] = "inference.msa_v1.attention.decode.q8kv4";
++    // TensorRT-LLM: the package is installed as msa_v1_q8kv4.
++    constexpr char kModuleName[] = "msa_v1_q8kv4.attention.decode.q8kv4";
+     if (!modules || !PyDict_GetItemString(modules, kModuleName)) {
+-      int const status = PyRun_SimpleString("import inference.msa_v1.attention.decode.q8kv4");
+-      TORCH_CHECK(status == 0, "failed to import inference.msa_v1.attention.decode.q8kv4");
++      int const status = PyRun_SimpleString("import msa_v1_q8kv4.attention.decode.q8kv4");
++      TORCH_CHECK(status == 0, "failed to import ", kModuleName);
+     }
+     PyGILState_Release(gstate);
+     g_initialized = true;
+@@ -130,6 +143,8 @@ static at::Tensor copy_vector_to_gpu(const std::vector<int32_t> &source, int dev
+ // at most kStreamKMergeMaxSlots segments (Traits::kMergeMaxSlots); a slot is the 16 x 256 B
+ // partial O block plus 16 LSE floats (Traits::kMergeSlotBytes).
+ constexpr int kStreamKMergeMaxSlots = 8;
++// The two-CTA kernel stages four slots (Traits::kMergeMaxSlots with kCtasPerSm == 2).
++constexpr int kStreamKMergeMaxSlotsTwoCta = 4;
+ constexpr int64_t kStreamKMergeBytesPerHead = 128 * sizeof(at::BFloat16) + sizeof(float);
+ 
+ struct StreamKSchedule {
+@@ -142,6 +157,11 @@ struct StreamKSchedule {
+   int tail_items = 0;
+ };
+ 
++// TensorRT-LLM: the largest batch index or KV head a packed work item holds (16 bits each).
++constexpr int kMaxPackedWorkIndex = 0xffff;
++// TensorRT-LLM: the largest grid.y of a launch, which the split-KV reductions use for packed rows.
++constexpr int kMaxReductionGridRows = 65535;
++
+ static inline uint64_t pack_work_info_host(int qo_tile, int head, int batch) {
+   return (static_cast<uint64_t>(static_cast<uint32_t>(qo_tile)) << 32) |
+          (static_cast<uint64_t>(head & 0xffff) << 16) | static_cast<uint64_t>(batch & 0xffff);
+@@ -152,10 +172,16 @@ static inline uint64_t pack_work_range_host(int begin, int end) {
+          static_cast<uint64_t>(static_cast<uint32_t>(begin));
+ }
+ 
++// max_pieces: the most segments an item is cut into (at most the kernel's merge slots).
++// split_bounds: cut every tail item into max_pieces segments where the legacy split cuts it (equal
++// ranges of the kv_iters plan tiles of all TopK pages, kv_iters a multiple of max_pieces), so each
++// segment covers what the legacy split's does; the kernel clamps both to the item's valid pages.
+ static StreamKSchedule build_stream_k_schedule(const std::vector<int32_t> &packed_qo_lens,
+                                                const std::vector<int32_t> &kv_lens, int num_heads,
+                                                int num_ctas, int kv_iters, int pack_factor,
+-                                               int page_size, int topk_pages, int kv_tile_size) {
++                                               int page_size, int topk_pages, int kv_tile_size,
++                                               int max_pieces = kStreamKMergeMaxSlots,
++                                               bool split_bounds = false) {
+   // Kernel tiles per item (one per page) and per plan tile.
+   int const kernel_tile = 128;
+   int const tiles_per_plan_tile = kv_tile_size / kernel_tile;
+@@ -192,15 +218,17 @@ static StreamKSchedule build_stream_k_schedule(
+   std::vector<int> segments(tail_items, 0);
+   int const pieces =
+       tail_items > 0
+-          ? std::max(1, std::min({tiles_per_item, kStreamKMergeMaxSlots, num_ctas / tail_items}))
++          ? std::max(1, std::min({tiles_per_item, max_pieces, num_ctas / tail_items}))
+           : 0;
+   bool const split_tail = pieces > 1;
+   for (int local = 0; split_tail && local < tail_items; ++local) {
+     int const tiles = items[first_tail_item + local].tiles;
+-    int const item_pieces = std::min(pieces, tiles);
++    int const item_pieces = split_bounds ? pieces : std::min(pieces, tiles);
+     for (int piece = 0; piece < item_pieces; ++piece) {
+-      int const begin = (piece * tiles) / item_pieces;
+-      int const end = ((piece + 1) * tiles) / item_pieces;
++      int const begin = split_bounds ? (piece * kv_iters / item_pieces) * tiles_per_plan_tile
++                                     : (piece * tiles) / item_pieces;
++      int const end = split_bounds ? ((piece + 1) * kv_iters / item_pieces) * tiles_per_plan_tile
++                                   : ((piece + 1) * tiles) / item_pieces;
+       if (end <= begin)
+         continue;
+       per_cta[local * pieces + piece].push_back(
+@@ -281,6 +309,9 @@ static std::vector<int32_t> tensor_to_vec_i32(const at::Tensor &t) {
+ // ============================================================================
+ // VariantManager — loads and caches JIT-compiled kernel .so files
+ // ============================================================================
++// TensorRT-LLM: internal linkage, so that each host module (one per DecodeBuildOptions) keeps a
++// cache of its own options' kernels instead of sharing one singleton across modules.
++namespace {
+ class VariantManager {
+ public:
+   static VariantManager &instance() {
+@@ -294,7 +325,7 @@ public:
+     if (it != plan_fn_cache_.end())
+       return it->second;
+     auto jit_fn =
+-        tvm::ffi::Function::GetGlobalRequired("msa_v1.attention.decode.q8kv4.jit_get_plan");
++        tvm::ffi::Function::GetGlobalRequired(MSA_Q8KV4_JIT_GETTER("jit_get_plan"));
+     auto fn = jit_fn((int64_t)device).cast<tvm::ffi::Function>();
+     plan_fn_cache_[device] = fn;
+     return fn;
+@@ -305,11 +336,22 @@ public:
+     if (it != reduction_fn_cache_.end())
+       return it->second;
+     auto jit_fn =
+-        tvm::ffi::Function::GetGlobalRequired("msa_v1.attention.decode.q8kv4.jit_get_reduction");
++        tvm::ffi::Function::GetGlobalRequired(MSA_Q8KV4_JIT_GETTER("jit_get_reduction"));
+     auto fn = jit_fn((int64_t)device).cast<tvm::ffi::Function>();
+     reduction_fn_cache_[device] = fn;
+     return fn;
+   }
++  tvm::ffi::Function get_reduction_mxfp8_fn(int device) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = reduction_mxfp8_fn_cache_.find(device);
++    if (it != reduction_mxfp8_fn_cache_.end())
++      return it->second;
++    auto jit_fn = tvm::ffi::Function::GetGlobalRequired(
++        MSA_Q8KV4_JIT_GETTER("jit_get_reduction_mxfp8"));
++    auto fn = jit_fn((int64_t)device).cast<tvm::ffi::Function>();
++    reduction_mxfp8_fn_cache_[device] = fn;
++    return fn;
++  }
+   tvm::ffi::Function get_fmha_fwd_sparse_variant(int topk, bool split_kv, int device,
+                                                  int gqa_ratio, bool output_mxfp8) {
+     uint64_t const split_key = split_kv ? 1 : 0;
+@@ -324,7 +366,7 @@ public:
+         return it->second;
+     }
+     auto jit_fn = tvm::ffi::Function::GetGlobalRequired(
+-        "msa_v1.attention.decode.q8kv4.jit_get_fmha_fwd_sparse_variant");
++        MSA_Q8KV4_JIT_GETTER("jit_get_fmha_fwd_sparse_variant"));
+     auto fn = jit_fn((int64_t)topk, split_kv, (int64_t)device, (int64_t)gqa_ratio,
+                      output_mxfp8 ? "mxfp8" : "bf16")
+                   .cast<tvm::ffi::Function>();
+@@ -340,10 +382,12 @@ private:
+ 
+   std::unordered_map<int, tvm::ffi::Function> plan_fn_cache_;
+   std::unordered_map<int, tvm::ffi::Function> reduction_fn_cache_;
++  std::unordered_map<int, tvm::ffi::Function> reduction_mxfp8_fn_cache_;
+   std::unordered_map<uint64_t, tvm::ffi::Function> fmha_fwd_sparse_variant_cache_;
+ 
+   std::mutex mutex_;
+ };
++} // namespace
+ 
+ static void call_plan(at::Tensor qo_segment_offsets, at::Tensor qo_segment_lens,
+                       at::Tensor kv_segment_lens, at::Tensor packed_work_range,
+@@ -403,6 +447,14 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+   int num_ctas = get_num_cta(device);
+   if (usable_SM_count > 0)
+     num_ctas = std::min(usable_SM_count, num_ctas);
++  // DecodeBuildOptions.ctas_per_sm: the kernel is built for this many resident CTAs per SM.
++  {
++    int const per_sm = MSA_Q8KV4_HOST_CTAS_PER_SM;
++    TORCH_CHECK(per_sm == 1 || per_sm == 2, "ctas_per_sm must be 1 or 2");
++    TORCH_CHECK(per_sm == 1 || split_mode == "legacy",
++                "two CTAs per SM support the legacy schedule only (four merge slots)");
++    num_ctas *= per_sm;
++  }
+ 
+   int orig_num_qo_heads = num_qo_heads;
+   int const pack_factor = num_qo_heads / num_kv_heads;
+@@ -426,6 +478,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+ 
+   // Build offsets
+   int batch_len = qo_lens.size();
++  // TensorRT-LLM: every schedule (static, stream-K and the device planner) packs the batch index and
++  // the KV head of a work item into 16 bits each.
++  TORCH_CHECK(batch_len <= kMaxPackedWorkIndex + 1 && num_qo_heads <= kMaxPackedWorkIndex + 1,
++              "Q8KV4 sparse decode schedules at most ", kMaxPackedWorkIndex + 1,
++              " requests and KV heads; got ", batch_len, " requests and ", num_qo_heads,
++              " KV heads");
+   std::vector<int32_t> qo_offsets(batch_len + 1);
+   qo_offsets[0] = 0;
+   for (int i = 0; i < batch_len; ++i)
+@@ -472,18 +530,50 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+   int64_t lse_total = 0;
+   bool use_stream_k = false;
+ 
+-  if (split_mode == "streamk") {
++  // DecodeBuildOptions.low_row_fold (two CTAs per SM): a legacy split plan whose items, cut into
++  // their segments, all fit one wave of the two-CTA grid runs on the stream-K schedule instead:
++  // each segment runs on a CTA of its own and the last arriving one folds the item in the kernel,
++  // so no reduction launch runs.
++  //   N (2..4, the two-CTA merge slots): at most N equal KV segments of the item's valid pages.
++  //   legacy (low_row_fold_legacy, compiled as -1): the plan's own split count, cut where the
++  //             legacy split cuts (bit for bit its partials and merge).
++  int low_row_fold = 0;
++  bool low_row_fold_legacy = false;
++  if (MSA_Q8KV4_HOST_LOW_ROW_FOLD != 0) {
++    bool const legacy_cut = MSA_Q8KV4_HOST_LOW_ROW_FOLD < 0;
++    int const max_pieces = legacy_cut ? num_kv_splits
++                                      : std::min(MSA_Q8KV4_HOST_LOW_ROW_FOLD, kStreamKMergeMaxSlotsTwoCta);
++    int const plan_kv_iters = kv_block_num * page_size / kv_tile_size;
++    if (max_pieces >= 2 && max_pieces <= kStreamKMergeMaxSlotsTwoCta &&
++        MSA_Q8KV4_HOST_CTAS_PER_SM == 2 && split_mode == "legacy" && num_kv_splits > 1 &&
++        (!legacy_cut || plan_kv_iters % max_pieces == 0)) {
++      int64_t items = 0;
++      for (int32_t packed_q_len : qo_lens)
++        items += static_cast<int64_t>((packed_q_len + plan_qo_tile_size - 1) / plan_qo_tile_size) *
++                 num_qo_heads;
++      if (items * (legacy_cut ? max_pieces : 2) <= num_ctas) {
++        low_row_fold = max_pieces;
++        low_row_fold_legacy = legacy_cut;
++      }
++    }
++  }
++  if (split_mode == "streamk" || low_row_fold > 0) {
+     // The kernel clamps every segment to the pages a request actually has; a segment past the
+     // end runs empty and publishes a zero partial with -inf LSEs, so the fold needs no validity
+     // test.
+     int const kv_iters = kv_block_num * page_size / kv_tile_size;
+     StreamKSchedule schedule =
+-        build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters, pack_factor,
+-                                page_size, kv_block_num, kv_tile_size);
++        low_row_fold > 0
++            ? build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters,
++                                      pack_factor, page_size, kv_block_num, kv_tile_size,
++                                      low_row_fold, low_row_fold_legacy)
++            : build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters,
++                                      pack_factor, page_size, kv_block_num, kv_tile_size);
+     // A whole-wave-only schedule has nothing to merge; the direct grid is cheaper.
+     use_stream_k = schedule.max_splits > 1;
+     if (use_stream_k) {
+-      TORCH_CHECK(schedule.max_splits <= kStreamKMergeMaxSlots,
++      TORCH_CHECK(schedule.max_splits <=
++                      (low_row_fold > 0 ? kStreamKMergeMaxSlotsTwoCta : kStreamKMergeMaxSlots),
+                   "stream-K schedule cut an item into ", schedule.max_splits,
+                   " segments; the in-kernel merge stages at most ", kStreamKMergeMaxSlots);
+       num_kv_splits = schedule.max_splits;
+@@ -510,7 +600,67 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+     // Otherwise the caller's split choice stands and the legacy plan below is used.
+   }
+ 
+-  if (!use_stream_k) {
++  // Balanced static schedule (DecodeBuildOptions.balance_static): item i of the batch-major (batch, q token, KV head) order runs on
++  // CTA i % num_ctas, in order. With two CTAs per SM the first wave of CTA ids lands one per SM
++  // and the next wave on the same SMs, so item i + #CTAs goes to the same lane and the
++  // items beyond one wave spread one per SM instead of two (the hardware work stealing of the
++  // persistent schedule hands them to both CTAs of the same SM). Padding rows come last in the
++  // order, so they trail each lane. Every item runs once, whole: per-item arithmetic and the
++  // output are those of the stock schedule.
++  bool balance_static = false;
++  char const *balance_decline = nullptr;  // reason string for the per-plan log
++  // DecodeBuildOptions.balance_one_wave: a batch of at most one item per SM also takes the static
++  // schedule, on a grid of one CTA per item (item i on CTA i, one per SM as on the direct grid),
++  // instead of the direct grid's path.
++  bool const balance_one_wave = MSA_Q8KV4_HOST_BALANCE_ONE_WAVE != 0;
++  int schedule_ctas = num_ctas;  // CTAs of the static schedule (its grid)
++  if (MSA_Q8KV4_HOST_BALANCE_STATIC != 0) {
++    int const per_sm_env = MSA_Q8KV4_HOST_CTAS_PER_SM;
++    int64_t total_items = 0;  // (batch, q token, KV head) items; a grid of at most one item per SM keeps the stock launch
++    for (int32_t packed_q_len : qo_lens) {
++      total_items += static_cast<int64_t>((packed_q_len + plan_qo_tile_size - 1) / plan_qo_tile_size) * num_qo_heads;
++    }
++    if (use_stream_k) balance_decline = "stream-K plan";
++    else if (num_kv_splits != 1) balance_decline = "kv splits != 1";
++    else if (per_sm_env != 2) balance_decline = "CTAS_PER_SM != 2";
++    else if (total_items <= num_ctas / 2 && !balance_one_wave) balance_decline = "items <= 152 (<= one per SM)";
++    balance_static = balance_decline == nullptr;
++    if (balance_static && total_items <= num_ctas / 2) {
++      schedule_ctas = static_cast<int>(std::max<int64_t>(total_items, 1));
++    }
++  }
++  if (balance_static) {
++    std::vector<std::vector<uint64_t>> per_cta(schedule_ctas);
++    int64_t item = 0;
++    for (int batch = 0; batch < static_cast<int>(qo_lens.size()); ++batch) {
++      int const q_tiles = (qo_lens[batch] + plan_qo_tile_size - 1) / plan_qo_tile_size;
++      for (int q_tile = 0; q_tile < q_tiles; ++q_tile) {
++        for (int head = 0; head < num_qo_heads; ++head, ++item) {
++          per_cta[item % schedule_ctas].push_back(pack_work_info_host(q_tile, head, batch));
++        }
++      }
++    }
++    std::vector<int64_t> range_vec(schedule_ctas), info_vec;
++    int offset = 0;
++    for (int cta = 0; cta < schedule_ctas; ++cta) {
++      int const begin = offset;
++      for (uint64_t packed : per_cta[cta]) {
++        info_vec.push_back(static_cast<int64_t>(packed));
++        ++offset;
++      }
++      range_vec[cta] = static_cast<int64_t>(pack_work_range_host(begin, offset));
++    }
++    if (info_vec.empty()) {
++      info_vec.push_back(0);
++    }
++    packed_work_range = copy_typed_vector_to_gpu<int64_t>(range_vec, torch::kInt64, device,
++                                                          info.host_staging_buffers);
++    packed_work_info = copy_typed_vector_to_gpu<int64_t>(info_vec, torch::kInt64, device,
++                                                         info.host_staging_buffers);
++  }
++  info.balance_static = balance_static;
++
++  if (!use_stream_k && !balance_static) {
+     // ---- Fixed split or no-split plan ----
+     packed_work_range = allocate_plan_buffer(num_ctas, device, torch::kInt64);
+     int64_t query_tiles = 0;
+@@ -546,6 +696,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+               nkv_per_row, ws_lse, lse_total, pack_factor, stream_int, device);
+   }
+   info.stream_k = use_stream_k;
++  // TensorRT-LLM: a split plan that does not merge in the kernel runs a separate reduction launch
++  // with one grid row (grid.y) per packed query row.
++  TORCH_CHECK(num_kv_splits <= 1 || !workspace_o.defined() || use_stream_k ||
++                  total_qo_len <= kMaxReductionGridRows,
++              "Q8KV4 split-KV decode reduces at most ", kMaxReductionGridRows,
++              " packed query rows (query tokens x Q heads per KV head); got ", total_qo_len);
+ 
+   info.packed_work_range = packed_work_range;
+   info.packed_work_info = packed_work_info;
+@@ -612,20 +768,31 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+   // reduction launch is skipped.
+   bool const in_kernel_merge = plan.stream_k;
+   bool const output_mxfp8 = out_scale.numel() != 0;
+-  TORCH_CHECK(!output_mxfp8 || !use_split_kv || in_kernel_merge,
+-              "MXFP8 output requires Stream-K for multiple splits");
++  // MXFP8 output with a separate reduction launch: the split kernel writes only the workspace, so
++  // it runs as the bf16 variant, and the reduction quantizes the merged rows. The bf16 variant's
++  // output argument is a view of the workspace that only carries the output layout.
++  bool const reduce_to_mxfp8 = output_mxfp8 && use_split_kv && !in_kernel_merge;
++  at::Tensor fmha_out = out;
++  if (reduce_to_mxfp8) {
++    int64_t const out_elems = nnz_qo * orig_num_qo_heads * head_dim_vo;
++    TORCH_CHECK(plan.workspace_o.numel() >= out_elems,
++                "split-KV workspace is smaller than the decode output");
++    fmha_out = plan.workspace_o.narrow(0, 0, out_elems)
++                   .view({nnz_qo, (int64_t)orig_num_qo_heads, (int64_t)head_dim_vo});
++  }
+   auto &mgr = VariantManager::instance();
+   int64_t run_kv_page_stride = page_table.size(1);
+ 
+   auto call_fmha_variant = [&](const tvm::ffi::Function &variant_fn, int64_t run_num_kv_splits,
+-                               bool in_kernel_split_kv = false,
+-                               bool use_uniform_full_page_kv_len = false) {
++                               bool in_kernel_split_kv, bool use_uniform_full_page_kv_len,
++                               auto &&...extra) {
+     variant_fn(
+         torch_to_tvm(plan.cute_workspace_buffer), torch_to_tvm(q), torch_to_tvm(k), torch_to_tvm(v),
+         torch_to_tvm(plan.qo_segment_lens), torch_to_tvm(seq_lens),
+         torch_to_tvm(plan.qo_segment_offsets), torch_to_tvm(plan.kv_segment_offsets),
+         torch_to_tvm(plan.packed_work_range), torch_to_tvm(plan.packed_work_info),
+-        torch_to_tvm(out), tensor_or_null(out_scale), (double)sm_scale, (int64_t)max_qo_len,
++        torch_to_tvm(fmha_out), reduce_to_mxfp8 ? tvm::ffi::Tensor(nullptr) : tensor_or_null(out_scale),
++        (double)sm_scale, (int64_t)max_qo_len,
+         tensor_or_null(plan.qo_offset),
+         run_num_kv_splits,
+         in_kernel_split_kv ? tvm::ffi::Tensor(nullptr) : tensor_or_null(plan.kv_tile_begin_indices),
+@@ -638,7 +805,8 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+         torch_to_tvm(topk_indices), torch_to_tvm(k_scale), torch_to_tvm(v_scale),
+         (int64_t)pack_factor, (int64_t)plan.q_tokens_per_batch, plan.qo_len_uniform,
+         use_uniform_full_page_kv_len, tensor_or_null(plan.kv_split_count),
+-        tensor_or_null(plan.merge_counter), plan.merge_item_base, stream_int);
++        tensor_or_null(plan.merge_counter), plan.merge_item_base,
++        static_cast<int64_t>(plan.balance_static ? 1 : 0), stream_int, extra...);
+   };
+ 
+   int fmha_fwd_runtime_topk = static_cast<int>(topk_indices.size(2));
+@@ -668,7 +836,7 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+   if (fmha_fwd_sparse_candidate) {
+     auto variant_fn =
+         mgr.get_fmha_fwd_sparse_variant(fmha_fwd_runtime_topk, use_split_kv, device, pack_factor,
+-                                        output_mxfp8);
++                                        output_mxfp8 && !reduce_to_mxfp8);
+     call_fmha_variant(variant_fn, fmha_fwd_run_kv_splits, fmha_fwd_in_kernel_split,
+                       fmha_fwd_uniform_full_pages);
+   } else {
+@@ -682,7 +850,23 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+   }
+ 
+   // Split-KV reduction (separate launch); the balanced schedule merges in the kernel.
+-  if (use_split_kv && !in_kernel_merge) {
++  if (reduce_to_mxfp8) {
++    float log2_e = std::log2(std::exp(1.0f));
++    float scale_softmax_log2 = sm_scale * log2_e;
++    // DecodeBuildOptions.mxfp8_early_dependent_launch (as for the MXFP8 attention kernel): the
++    // reduction releases its consumer's launch at its start; the consumer still waits on the grid.
++    bool const launch_dependents_early = MSA_Q8KV4_HOST_MXFP8_EARLY_DEPENDENT_LAUNCH != 0;
++
++    auto reduction_fn = mgr.get_reduction_mxfp8_fn(device);
++    reduction_fn(
++        torch_to_tvm(plan.workspace_o), torch_to_tvm(out), torch_to_tvm(out_scale),
++        torch_to_tvm(plan.workspace_lse), torch_to_tvm(plan.num_kv_splits_per_row),
++        (double)scale_softmax_log2, 1.0, (int64_t)plan.num_kv_splits, (int64_t)qo_total_len,
++        (int64_t)num_qo_heads, (int64_t)head_dim_vo, (int64_t)(num_qo_heads * head_dim_vo),
++        (int64_t)head_dim_vo, (int64_t)(num_qo_heads * head_dim_vo), (int64_t)head_dim_vo,
++        (int64_t)orig_num_qo_heads, (int64_t)num_kv_heads, (int64_t)pack_factor,
++        launch_dependents_early, stream_int);
++  } else if (use_split_kv && !in_kernel_merge) {
+     float log2_e = std::log2(std::exp(1.0f));
+     float scale_softmax_log2 = sm_scale * log2_e;
+ 
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.hpp
+index 6b73cd1..82c3864 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.hpp
+@@ -36,6 +36,8 @@ struct PlanData {
+   // KV segments spread across all CTAs; segments merge through the split-KV workspace.
+   bool stream_k = false;
+   int64_t merge_item_base = 0;
++  // Balance: static round-robin schedule (DecodeBuildOptions.balance_static, 2 CTAs per SM, legacy no-split plan).
++  bool balance_static = false;
+ };
+ 
+ struct PlanInfo : PlanData {
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_binding.cpp b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_binding.cpp
+index 408b17a..381a504 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_binding.cpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_binding.cpp
+@@ -8,10 +8,10 @@
+ namespace py = pybind11;
+ using namespace minimax::msa_v1::attention::decode::q8kv4;
+ 
+-PYBIND11_MODULE(_minimax_msa_v1_attention_decode_q8kv4_cpp, module) {
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+   module.doc() = "SM100 Q8KV4 paged sparse decode attention backend";
+ 
+-  py::class_<PlanInfo, std::unique_ptr<PlanInfo>>(module, "_PlanHandle");
++  py::class_<PlanInfo, std::unique_ptr<PlanInfo>>(module, "_PlanHandle", py::module_local());
+ 
+   module.def("plan_decode", &make_decode_plan, py::arg("qo_segment_lens"),
+              py::arg("kv_segment_lens"), py::arg("num_qo_heads"), py::arg("num_kv_heads"),
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_correction_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_correction_tma_warpspecialized.hpp
+index 2aa454b..494d1d5 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_correction_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_correction_tma_warpspecialized.hpp
+@@ -18,6 +18,19 @@
+ #include "sm100_fmha_q8kv4_traits.hpp"
+ #include "sm100_fmha_storage.hpp"
+ 
++// Opt-in (default off): the one-split MXFP8 epilogue reads each thread's 16 bf16 outputs as two
++// 16-byte vectors from bank-distinct chunks and converts them in pairs (quantize_o_smem_lean),
++// instead of sixteen 2-byte loads and sixteen single conversions. Same bf16 values, block amax,
++// E8M0 scale and E4M3 rounding as quantize_o_smem: the same bytes.
++#ifndef MSA_Q8KV4_MXFP8_LEAN_QUANT
++#define MSA_Q8KV4_MXFP8_LEAN_QUANT 0
++#endif
++// Opt-in (default off): release the O accumulator to the next item's first PV MMA as soon as the
++// epilogue has it in registers, so the output conversion and store overlap that MMA. Timing only.
++#ifndef MSA_Q8KV4_EARLY_O_RELEASE
++#define MSA_Q8KV4_EARLY_O_RELEASE 0
++#endif
++
+ namespace cutlass::fmha::collective {
+ 
+ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
+@@ -476,6 +489,80 @@ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
+     }
+   }
+ 
++  // Two E4M3 conversions in one instruction: the same cvt.rn.satfinite.e4m3x2.f32 that
++  // float_e4m3_t(float) issues once per value (with a zero partner), low byte = lo.
++  CUTLASS_DEVICE static uint32_t cvt_e4m3x2(float lo, float hi) {
++    uint16_t packed;
++    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));
++    return packed;
++  }
++
++  // quantize_o_smem for the swizzled 16 x 128 tile store_transposed_smem_16b_128x16 leaves in
++  // smem_o, with the same arithmetic per value: the bf16 value, the 32-value block amax (max is
++  // order independent), the E8M0 scale rounded up from amax / 448 and the E4M3 conversion of
++  // value / scale. A thread owns 16 consecutive columns of one row: lanes l and l ^ 8 hold the two
++  // halves of a block, and the 8 lanes of a quarter-warp take 8 rows of one column group, whose
++  // 16-byte chunks land in 8 distinct bank groups under the tile's XOR swizzle.
++  CUTLASS_DEVICE static void quantize_o_smem_lean(Storage const &storage, Params const &params,
++                                                  int q_token_global, int kv_head_idx,
++                                                  int thread_idx) {
++    static_assert(Traits::kHeadDim == 128 && Traits::kHeadGroup == 16 &&
++                      Traits::kNumCorrectionWarps == 4,
++                  "the lean MXFP8 epilogue is specialized for 16 rows of 128 columns.");
++    constexpr int kChunkBytes = 16;
++    constexpr int kSmemRowBytes = 128;
++    int const lane = thread_idx & (cutlass::NumThreadsPerWarp - 1);
++    int const warp = thread_idx / cutlass::NumThreadsPerWarp;
++    int const row = (lane & 7) + ((warp & 1) << 3);
++    int const group = ((lane >> 3) & 3) + ((warp >> 1) << 2);  // columns 16 * group .. + 15
++    int const smem_row = (group >> 2) * Traits::kHeadGroup + row;
++    int const swizzle = smem_row & 7;
++    uint8_t const *smem_line = storage.smem_o.data + smem_row * kSmemRowBytes;
++    uint4 const lo = *reinterpret_cast<uint4 const *>(
++        smem_line + (((group & 3) * 2) ^ swizzle) * kChunkBytes);
++    uint4 const hi = *reinterpret_cast<uint4 const *>(
++        smem_line + (((group & 3) * 2 + 1) ^ swizzle) * kChunkBytes);
++    uint32_t const words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
++    float values[16];
++    float local_max = 0.f;
++    CUTLASS_PRAGMA_UNROLL
++    for (int i = 0; i < 8; ++i) {
++      values[2 * i] = __uint_as_float(words[i] << 16);
++      values[2 * i + 1] = __uint_as_float(words[i] & 0xffff0000u);
++      local_max = fmaxf(local_max, fabsf(values[2 * i]));
++      local_max = fmaxf(local_max, fabsf(values[2 * i + 1]));
++    }
++    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 8));
++    float const raw_scale = local_max * (1.f / 448.f);
++    uint8_t const sf = __nv_cvt_float_to_e8m0(raw_scale, __NV_SATFINITE, cudaRoundPosInf);
++    __nv_fp8_e8m0 sf_value;
++    sf_value.__x = sf;
++    float const scale = static_cast<float>(sf_value);
++    float const inv_scale = scale != 0.f ? 1.f / scale : 0.f;
++    int const head = kv_head_idx * Traits::kHeadGroup + row;
++    if (head >= params.num_qo_heads_orig) {
++      return;
++    }
++    // FlashInfer layout_128x4: [M/128, K/128, M%32, M%128/32, K/32%4].
++    int64_t const sf_offset =
++        (static_cast<int64_t>(q_token_global) / 128) * params.num_qo_heads_orig * 512 +
++        head * 512 + (q_token_global % 32) * 16 + ((q_token_global % 128) / 32) * 4 + (group >> 1);
++    if ((lane & 8) == 0) {
++      static_cast<uint8_t *>(params.o_sf_ptr)[sf_offset] = sf;
++    }
++    uint32_t packed[4];
++    CUTLASS_PRAGMA_UNROLL
++    for (int i = 0; i < 4; ++i) {
++      packed[i] = cvt_e4m3x2(values[4 * i] * inv_scale, values[4 * i + 1] * inv_scale) |
++                  (cvt_e4m3x2(values[4 * i + 2] * inv_scale, values[4 * i + 3] * inv_scale) << 16);
++    }
++    int64_t const output_row =
++        static_cast<int64_t>(q_token_global) * params.num_qo_heads_orig + head;
++    *reinterpret_cast<uint4 *>(static_cast<uint8_t *>(params.o_ptr) +
++                               output_row * Traits::kHeadDim + group * 16) =
++        make_uint4(packed[0], packed[1], packed[2], packed[3]);
++  }
++
+   // Balanced schedule: the workspace holds the slots of an item contiguously ([item][slot]), each
+   // slot one 16 x 256 B partial O block followed by its 16 row LSEs, so the merge fetches a slot
+   // with one bulk copy. The legacy split path keeps its [slot][packed row][head] layout and the
+@@ -611,9 +698,19 @@ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
+                                warp_group_lane);
+     } else {
+       if constexpr (Traits::kOutputMxfp8) {
+-        quantize_o_smem(storage, params,
+-                        fmha_fwd_q_token_global_index<Traits>(params, batch_idx, q_token_idx),
+-                        kv_head_idx, warp_group_lane, true);
++#if MSA_Q8KV4_MXFP8_LEAN_QUANT
++        if constexpr (Traits::kHeadGroup == 16) {
++          quantize_o_smem_lean(
++              storage, params,
++              fmha_fwd_q_token_global_index<Traits>(params, batch_idx, q_token_idx), kv_head_idx,
++              warp_group_lane);
++        } else
++#endif
++        {
++          quantize_o_smem(storage, params,
++                          fmha_fwd_q_token_global_index<Traits>(params, batch_idx, q_token_idx),
++                          kv_head_idx, warp_group_lane, true);
++        }
+       } else {
+         copy_o_smem_to_global(storage, params, batch_idx, kv_head_idx, q_token_idx,
+                               warp_group_lane);
+@@ -956,6 +1053,11 @@ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
+     }
+     reduce_final_sum(storage, partial_sum, total_sum, warp_group_lane);
+     load_o_regs(tmem_base, regs_o);
++#if MSA_Q8KV4_EARLY_O_RELEASE
++    // load_o_regs waited for its TMEM loads: O is in registers, so the next item's first PV MMA
++    // may overwrite the accumulator while this epilogue scales, converts and stores it.
++    Sm100FmhaBarrier::arrive(o_empty_barrier(storage));
++#endif
+     {
+       make_final_scale(total_sum, output_scale, final_scale);
+     }
+@@ -966,8 +1068,10 @@ template <class Traits> struct Sm100FmhaCorrectionTmaWarpspecialized {
+     store_o_to_global(storage, params, batch_idx, kv_head_idx, q_token_idx, kv_split_idx, regs_o,
+                       final_scale, warp_group_lane, direct_store);
+ 
++#if !MSA_Q8KV4_EARLY_O_RELEASE
+     // O has left TMEM; release it before the merge so the next item's MMA can start.
+     Sm100FmhaBarrier::arrive(o_empty_barrier(storage));
++#endif
+     if (merge_in_kernel) {
+       merge_split_partials(
+           storage, params,
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fp4_transform.cuh b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fp4_transform.cuh
+index 82248aa..0c84cda 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fp4_transform.cuh
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fp4_transform.cuh
+@@ -146,10 +146,19 @@ void convert_e4m3x4_scales_to_f16x2_pair(uint32_t &f16x2_01, uint32_t &f16x2_23,
+ #endif
+ 
+ #if MINIMAX_MSA_Q8KV4_HAS_QMUL4
+-// QMUL4 V path: E4M3 scale word consumed directly.
++// QMUL4 V path: E4M3 scale word consumed directly. fp4x4_0 and fp4x4_1 are ldmatrix
++// .b4x16_p64 words (one E2M1 value in the low nibble of each byte); byte i of both takes scale
++// byte i.
+ CUTLASS_DEVICE
+ void convert_e2m1x4_pair_to_e4m3x4(uint32_t &dst0, uint32_t &dst1, uint32_t fp4x4_0,
+                                    uint32_t fp4x4_1, uint32_t scale_e4m3x4) {
++#if MSA_Q8KV4_V_QMUL_PADDED
++  minimax::msa_v1::attention::decode::q8kv4::sm100::common::nvfp4_e2m1p4x4_mul_e4m3x4(
++      dst0, fp4x4_0, scale_e4m3x4);
++  minimax::msa_v1::attention::decode::q8kv4::sm100::common::nvfp4_e2m1p4x4_mul_e4m3x4(
++      dst1, fp4x4_1, scale_e4m3x4);
++  return;
++#endif
+   uint32_t const fp4x8_interleaved = fp4x4_1 * 16u + fp4x4_0;
+   uint32_t scale_dup01;
+   uint32_t scale_dup23;
+@@ -294,6 +303,13 @@ void tmem_store_32x32b_x8(uint32_t tmem_addr, uint32_t const (&src)[8]) {
+                                          src[7], tmem_addr);
+ }
+ 
++CUTLASS_DEVICE
++void tmem_store_32x32b_x16(uint32_t tmem_addr, uint32_t const (&src)[16]) {
++  cute::SM100_TMEM_STORE_32dp32b16x::copy(src[0], src[1], src[2], src[3], src[4], src[5], src[6],
++                                          src[7], src[8], src[9], src[10], src[11], src[12],
++                                          src[13], src[14], src[15], tmem_addr);
++}
++
+ CUTLASS_DEVICE
+ void store_transposed_smem_8b_8x128(uint8_t *smem_base, uint32_t const (&src)[2],
+                                     int warp_group_lane) {
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
+index 024e81d..731d992 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
+@@ -114,6 +114,15 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
+   }
+ 
+   __syncthreads();
++#if MSA_Q8KV4_MXFP8_EARLY_DEPENDENT_LAUNCH
++  if constexpr (Traits::kOutputMxfp8) {
++    // The MXFP8 output's consumer (the O projection GEMM) waits on this grid before it reads the
++    // output, so its CTAs may launch now and stage their weights while this kernel runs.
++    if (thread_idx == 0) {
++      cudaTriggerProgrammaticLaunchCompletion();
++    }
++  }
++#endif
+ 
+   {
+     bool const workspace_split = use_workspace_split<Traits>(params);
+@@ -462,13 +471,18 @@ template <class Traits> struct Sm100FmhaFwdQ8Kv4MainloopTmaWarpspecialized {
+ 
+   struct Params {
+     Sm100FmhaFwdKernelParams<Traits> kernel;
++    // Host only: the result of building `kernel` (its TMA descriptors); the kernel is not launched
++    // unless it is cudaSuccess.
++    cudaError_t status = cudaSuccess;
+   };
+ 
+   template <class ProblemShape>
+   static Params to_underlying_arguments(ProblemShape const &, Arguments const &args, void *,
+                                         int max_active_ctas) {
+-    return Params{Sm100FmhaLoadTmaWarpspecialized<Traits>::to_underlying_arguments(
+-        args.load, max_active_ctas)};
++    Params params{};
++    params.kernel = Sm100FmhaLoadTmaWarpspecialized<Traits>::to_underlying_arguments(
++        args.load, max_active_ctas, &params.status);
++    return params;
+   }
+ 
+   template <class... Args> CUTLASS_DEVICE void page_offsets(Args &&...args) const {
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp
+index 42f51fc..6a89259 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp
+@@ -10,6 +10,30 @@
+ #include "sm100_fmha_q8kv4_traits.hpp"
+ #include "sm100_fmha_storage.hpp"
+ 
++// V block-scale byte order within a (page, KV head): 0 = token-major [token][col] (default),
++// 1 = quad4 [token / 4][col][token % 4]. Set by jit.py from DecodeBuildOptions.v_scale_layout.
++#ifndef MINIMAX_MSA_Q8KV4_V_SCALE_QUAD4
++#define MINIMAX_MSA_Q8KV4_V_SCALE_QUAD4 0
++#endif
++
++#ifndef MSA_ABL
++#define MSA_ABL 0
++#endif
++
++// 1: with quad4 V scales and the QMUL4 dequant, the V transform reads its scale words straight
++// from the raw stage. Set by jit.py from MSA_Q8KV4_V_SCALE_DIRECT.
++#ifndef MSA_Q8KV4_V_SCALE_DIRECT
++#define MSA_Q8KV4_V_SCALE_DIRECT 0
++#endif
++
++// K dequant (QMUL4 builds). 1: each transform thread converts one token's 128 dims (its TMEM
++// lane) with 16-byte shared loads and 32x32b TMEM stores, instead of 32 dims of four tokens with
++// 4-byte loads and 16x256b stores. Same values in the same TMEM cells. Set by jit.py from
++// MSA_Q8KV4_K_TOKEN_ROWS.
++#ifndef MSA_Q8KV4_K_TOKEN_ROWS
++#define MSA_Q8KV4_K_TOKEN_ROWS 0
++#endif
++
+ namespace cutlass::fmha::collective {
+ 
+ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+@@ -56,6 +80,12 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+       ((Traits::kNumStagesRawKv / 2) % kTransformVTilePeriod) != 0;
+   static constexpr bool kRawVStagesPinOnEmpty =
+       kRawVStagesAlternateGroups && Traits::kNumStagesTransform > Traits::kNumStagesRawKv;
++  // quad4 + QMUL4: the scratch prepare_v_scale_stage would build is a byte-for-byte copy of the
++  // scale stage (same 8-byte word at the same offset for every thread), so transform_v_stage can
++  // read the stage itself and skip the copy and its warpgroup barrier.
++  static constexpr bool kVScaleDirect = MSA_Q8KV4_V_SCALE_DIRECT &&
++                                        MINIMAX_MSA_Q8KV4_V_SCALE_QUAD4 &&
++                                        MINIMAX_MSA_Q8KV4_HAS_QMUL4;
+ 
+   struct State {
+     int raw_stage = 0;
+@@ -147,9 +177,57 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+     }
+   }
+ 
++#if MINIMAX_MSA_Q8KV4_HAS_QMUL4
++  // MSA_Q8KV4_K_TOKEN_ROWS: thread lane_idx of warp w converts token 32 * w + lane_idx, the
++  // warp's TMEM lane lane_idx, over all 128 dims. Raw segment s of a token (dims 32 s .. 32 s + 31,
++  // where packed_fp4_swizzled_offset places it) is one 16-byte load; each half of the row (16 TMEM
++  // columns, column c holding dims 4 c .. 4 c + 3 as transform_k_stage's 16x256b stores place
++  // them) is one 32x32b.x16 store. Each four dims are multiplied by the same scale byte as there.
++  CUTLASS_DEVICE void transform_k_stage_token_rows(uint32_t tmem_base, int stage_idx,
++                                                   int lane_idx, int warp_group_warp_idx,
++                                                   uint8_t const *smem_stage_base) const {
++    int const token = warp_group_warp_idx * cutlass::NumThreadsPerWarp + lane_idx;
++    uint8_t const *row_base = smem_stage_base + token * 64;
++    int const segment_swizzle = (token >> 1) & 3;
++    uint2 const scale = *reinterpret_cast<uint2 const *>(
++        smem_stage_base + Traits::kRawKvDataBytesPerStage + token * 8);
++    CUTLASS_PRAGMA_UNROLL
++    for (int half = 0; half < 2; ++half) {
++      uint32_t cols[16];
++      CUTLASS_PRAGMA_UNROLL
++      for (int segment_in_half = 0; segment_in_half < 2; ++segment_in_half) {
++        int const segment = half * 2 + segment_in_half;
++        uint4 const raw =
++            *reinterpret_cast<uint4 const *>(row_base + (segment ^ segment_swizzle) * 16);
++        uint32_t const words[4] = {raw.x, raw.y, raw.z, raw.w};
++        CUTLASS_PRAGMA_UNROLL
++        for (int word = 0; word < 4; ++word) {
++          int const group = segment * 2 + word / 2;  // one E4M3 scale per 16 dims
++          uint32_t const scale_e4m3x4 = byte_permute(
++              group < 4 ? scale.x : scale.y, 0u, 0x1111u * static_cast<uint32_t>(group & 3));
++          convert_packed_e2m1x4_to_e4m3x4_qmul4(cols[segment_in_half * 8 + 2 * word],
++                                                static_cast<uint16_t>(words[word]), scale_e4m3x4);
++          convert_packed_e2m1x4_to_e4m3x4_qmul4(cols[segment_in_half * 8 + 2 * word + 1],
++                                                static_cast<uint16_t>(words[word] >> 16),
++                                                scale_e4m3x4);
++        }
++      }
++      tmem_store_32x32b_x16(tmem_base + tmem_stage_col(stage_idx, half * 4), cols);
++    }
++    fence_tmem_store();
++  }
++#endif
++
+   CUTLASS_DEVICE void transform_k_stage(uint32_t tmem_base, int stage_idx, int lane_idx,
+                                         int warp_group_warp_idx,
+                                         uint8_t const *smem_stage_base) const {
++#if (MSA_ABL & 8)
++    return;
++#endif
++#if MSA_Q8KV4_K_TOKEN_ROWS && MINIMAX_MSA_Q8KV4_HAS_QMUL4
++    transform_k_stage_token_rows(tmem_base, stage_idx, lane_idx, warp_group_warp_idx,
++                                 smem_stage_base);
++#else
+     uint8_t const *raw_stage_base = smem_stage_base;
+     uint8_t const *scale_stage_base = smem_stage_base + Traits::kRawKvDataBytesPerStage;
+ 
+@@ -201,6 +279,7 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+       tmem_store_16x256b(tmem_col + 0x100000u, dst2_lo, dst2_hi, dst3_lo, dst3_hi);
+     }
+     fence_tmem_store();
++#endif
+   }
+ 
+   CUTLASS_DEVICE void prepare_v_scale_stage(int lane_idx, int warp_group_warp_idx,
+@@ -218,15 +297,26 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+     int const token_quad = warp_group_lane & 3;
+ #endif
+     int const loop_offset = (warp_group_lane >> 4) & 7;
++    uint32_t packed0;
++    uint32_t packed1;
++#if MINIMAX_MSA_Q8KV4_V_SCALE_QUAD4
++    // quad4 V-scale layout (TensorRT-LLM / vLLM NVFP4 cache writers): byte (token, col) of a page
++    // sits at (token / 4) * 32 + col * 4 + token % 4. Tokens 4 * (4 * loop_offset + token_quad) + 0..3
++    // of columns 2 * scale_pair and 2 * scale_pair + 1 are then the 8 contiguous bytes below, already
++    // in the {col 2p: t0..t3}, {col 2p + 1: t0..t3} order pack_scale_pairs builds from token-major.
++    uint2 const quad_words = *reinterpret_cast<uint2 const *>(
++        scale_stage_base + loop_offset * 128 + token_quad * 32 + scale_pair * 8);
++    packed0 = quad_words.x;
++    packed1 = quad_words.y;
++#else
+     uint8_t const *scale_src =
+         scale_stage_base + loop_offset * 128 + token_quad * 32 + scale_pair * 2;
+     uint32_t const h0 = *reinterpret_cast<uint16_t const *>(scale_src + 0);
+     uint32_t const h1 = *reinterpret_cast<uint16_t const *>(scale_src + 8);
+     uint32_t const h2 = *reinterpret_cast<uint16_t const *>(scale_src + 16);
+     uint32_t const h3 = *reinterpret_cast<uint16_t const *>(scale_src + 24);
+-    uint32_t packed0;
+-    uint32_t packed1;
+     pack_scale_pairs(packed0, packed1, h0, h1, h2, h3);
++#endif
+ #if MINIMAX_MSA_Q8KV4_HAS_QMUL4
+     int const scale_dst_offset = loop_offset * 128 + token_quad * 32 + scale_pair * 8;
+     *reinterpret_cast<uint32_t *>(scale_scratch_base + scale_dst_offset) = packed0;
+@@ -250,9 +340,14 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+   CUTLASS_DEVICE void transform_v_stage(uint32_t tmem_base, int stage_idx, int lane_idx,
+                                         int warp_group_warp_idx,
+                                         uint8_t const *smem_stage_base) const {
++#if (MSA_ABL & 4)
++    return;
++#endif
+     uint8_t const *raw_stage_base = smem_stage_base;
+     uint8_t const *scale_scratch_base =
+-        smem_stage_base + Traits::kRawKvDataBytesPerStage + Traits::kRawKvScaleBytesPerStage;
++        kVScaleDirect
++            ? smem_stage_base + Traits::kRawKvDataBytesPerStage
++            : smem_stage_base + Traits::kRawKvDataBytesPerStage + Traits::kRawKvScaleBytesPerStage;
+ 
+     int const swizzle_mask = (lane_idx & 7) * 16;
+     int const warp_col = warp_group_warp_idx * cutlass::NumThreadsPerWarp;
+@@ -332,8 +427,10 @@ template <class Traits> struct Sm100FmhaKvTransformTmaWarpspecialized {
+                            transformed_empty_phase, static_cast<uint32_t>(460 + transformed_stage));
+     Sm100FmhaBarrier::wait(kv_full_barrier(storage, raw_stage), raw_full_phase,
+                            static_cast<uint32_t>(440 + raw_stage));
+-    prepare_v_scale_stage(lane_idx, warp_group_warp_idx, storage.smem_kv.stage_ptr(raw_stage),
+-                          scale_barrier_id);
++    if constexpr (!kVScaleDirect) {
++      prepare_v_scale_stage(lane_idx, warp_group_warp_idx, storage.smem_kv.stage_ptr(raw_stage),
++                            scale_barrier_id);
++    }
+ 
+     transform_v_stage(tmem_base, transformed_stage, lane_idx, warp_group_warp_idx,
+                       storage.smem_kv.stage_ptr(raw_stage));
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
+index ec17f5b..27c3cd3 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
+@@ -24,9 +24,14 @@ template <class Traits> struct Sm100FmhaLoadTmaWarpspecialized {
+     FMHACutlassSM100Params fmha;
+   };
+ 
+-  static Params to_underlying_arguments(Arguments const &args, int max_active_ctas) {
++  // `status` (when given) receives the result of building the parameters and TMA descriptors.
++  static Params to_underlying_arguments(Arguments const &args, int max_active_ctas,
++                                        cudaError_t *status = nullptr) {
+     Params params{};
+     cudaError_t build_status = FMHACutlassSM100ParamsBuilder<Traits>::build(args.fmha, params);
++    if (status != nullptr) {
++      *status = build_status;
++    }
+     if (build_status == cudaSuccess && max_active_ctas > 0) {
+       FMHACutlassSM100ParamsBuilder<Traits>::apply_scheduler_policy(args.fmha, max_active_ctas,
+                                                                     params);
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp
+index 9b5dd59..d59a88a 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp
+@@ -32,7 +32,7 @@ template <class Traits> struct Sm100FmhaMmaTmaWarpspecialized {
+   };
+ 
+   using QkAtom = std::conditional_t<
+-      Traits::kHeadGroup == 8, Sm100MmaF8TsM128N8,
++      Traits::kHeadGroup == 8, Sm100MmaF8Ts_M128N8,
+       cute::SM100_MMA_F8F6F4_TS<cutlass::float_e4m3_t, cutlass::float_e4m3_t, float,
+                                 /*M=*/128,
+                                 /*N=*/16, cute::UMMA::Major::K, cute::UMMA::Major::K>>;
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
+index 16928bc..ec1ccb6 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
+@@ -20,6 +20,17 @@
+ 
+ namespace cutlass::fmha::collective {
+ 
++#ifndef MSA_ABL
++#define MSA_ABL 0
++#endif
++CUTLASS_DEVICE float msa_abl_exp2f(float x) {
++#if (MSA_ABL & 2)
++  return x;
++#else
++  return exp2f(x);
++#endif
++}
++
+ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+   using Storage = SharedStorage<Traits>;
+   using Params = Sm100FmhaFwdKernelParams<Traits>;
+@@ -137,10 +148,21 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+     Sm100FmhaNamedBarrier::sync(128, kReductionBarrierId);
+   }
+ 
++  // Column-max reduction slot of a tile. Consecutive tiles alternate between two slots: the
++  // atomicMax into a slot two tiles later is ordered after this tile's read by the intervening
++  // tile's warpgroup barrier, so no barrier is needed after the read.
++  CUTLASS_DEVICE static uint32_t *reduction_slot(Storage &storage, int s_stage) {
++    return reinterpret_cast<uint32_t *>((s_stage & 1) == 0 ? storage.smem_softmax_red0.data
++                                                           : storage.smem_softmax_red1.data);
++  }
++
+   CUTLASS_DEVICE static void init_reduction_smem(Storage &storage, int warp_group_lane) {
+-    uint32_t *smem = reinterpret_cast<uint32_t *>(storage.smem_softmax_red0.data);
++    // Every thread has read the previous item's last column max before either slot is reset.
++    warpgroup_sync();
+     if (warp_group_lane < Traits::kHeadGroup) {
+-      smem[warp_group_lane] = float_to_ordered_uint(-FLT_MAX);
++      uint32_t const neg_max = float_to_ordered_uint(-FLT_MAX);
++      reduction_slot(storage, 0)[warp_group_lane] = neg_max;
++      reduction_slot(storage, 1)[warp_group_lane] = neg_max;
+     }
+     warpgroup_sync();
+   }
+@@ -230,8 +252,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+   }
+ 
+   CUTLASS_DEVICE static void reduce_col_max(Storage &storage, ColumnFragment &values,
+-                                            int warp_group_lane) {
+-    uint32_t *smem = reinterpret_cast<uint32_t *>(storage.smem_softmax_red0.data);
++                                            int warp_group_lane, int s_stage) {
++    uint32_t *smem = reduction_slot(storage, s_stage);
+     if constexpr (Traits::kHeadGroup == 8) {
+       int const col_base = (warp_group_lane & 3) * kColumnsPerThread;
+       int const row_idx = (warp_group_lane & 31) / 4;
+@@ -330,8 +352,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+       CUTLASS_PRAGMA_UNROLL
+       for (int row = 0; row < 4; ++row) {
+         float2 const p = ffma2(make_f32x2(qk[row * 2], qk[row * 2 + 1]), scale2, neg_scaled_max01);
+-        qk[row * 2] = exp2f(p.x);
+-        qk[row * 2 + 1] = exp2f(p.y);
++        qk[row * 2] = msa_abl_exp2f(p.x);
++        qk[row * 2 + 1] = msa_abl_exp2f(p.y);
+       }
+       PackedPFragment regs_p;
+       CUTLASS_PRAGMA_UNROLL
+@@ -349,36 +371,36 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+       float2 p23 = ffma2(make_f32x2(qk[2], qk[3]), scale2, neg_scaled_max01);
+       PackedPFragment regs_p;
+ 
+-      qk[0] = exp2f(p01.x);
++      qk[0] = msa_abl_exp2f(p01.x);
+       float2 p45 = ffma2(make_f32x2(qk[4], qk[5]), scale2, neg_scaled_max23);
+-      qk[1] = exp2f(p01.y);
++      qk[1] = msa_abl_exp2f(p01.y);
+ 
+-      qk[2] = exp2f(p23.x);
++      qk[2] = msa_abl_exp2f(p23.x);
+       float2 p67 = ffma2(make_f32x2(qk[6], qk[7]), scale2, neg_scaled_max23);
+-      qk[3] = exp2f(p23.y);
++      qk[3] = msa_abl_exp2f(p23.y);
+ 
+-      qk[4] = exp2f(p45.x);
++      qk[4] = msa_abl_exp2f(p45.x);
+       float2 p89 = ffma2(make_f32x2(qk[8], qk[9]), scale2, neg_scaled_max01);
+-      qk[5] = exp2f(p45.y);
++      qk[5] = msa_abl_exp2f(p45.y);
+ 
+-      qk[6] = exp2f(p67.x);
++      qk[6] = msa_abl_exp2f(p67.x);
+       float2 p1011 = ffma2(make_f32x2(qk[10], qk[11]), scale2, neg_scaled_max01);
+-      qk[7] = exp2f(p67.y);
++      qk[7] = msa_abl_exp2f(p67.y);
+ 
+-      qk[8] = exp2f(p89.x);
++      qk[8] = msa_abl_exp2f(p89.x);
+       float2 p1213 = ffma2(make_f32x2(qk[12], qk[13]), scale2, neg_scaled_max23);
+-      qk[9] = exp2f(p89.y);
++      qk[9] = msa_abl_exp2f(p89.y);
+ 
+-      qk[10] = exp2f(p1011.x);
++      qk[10] = msa_abl_exp2f(p1011.x);
+       float2 p1415 = ffma2(make_f32x2(qk[14], qk[15]), scale2, neg_scaled_max23);
+-      qk[11] = exp2f(p1011.y);
++      qk[11] = msa_abl_exp2f(p1011.y);
+       regs_p[0] = pack_float4_to_e4m3(qk[0], qk[1], qk[2], qk[3]);
+ 
+-      qk[12] = exp2f(p1213.x);
+-      qk[13] = exp2f(p1213.y);
++      qk[12] = msa_abl_exp2f(p1213.x);
++      qk[13] = msa_abl_exp2f(p1213.y);
+ 
+-      qk[14] = exp2f(p1415.x);
+-      qk[15] = exp2f(p1415.y);
++      qk[14] = msa_abl_exp2f(p1415.x);
++      qk[15] = msa_abl_exp2f(p1415.y);
+       regs_p[1] = pack_float4_to_e4m3(qk[4], qk[5], qk[6], qk[7]);
+       regs_p[2] = pack_float4_to_e4m3(qk[8], qk[9], qk[10], qk[11]);
+       regs_p[3] = pack_float4_to_e4m3(qk[12], qk[13], qk[14], qk[15]);
+@@ -468,7 +490,9 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+       apply_dense_tail_mask(qk, tile, kv_len, warp_group_lane);
+     }
+     local_col_max(new_max, qk);
+-    reduce_col_max(storage, new_max, warp_group_lane);
++#if !(MSA_ABL & 16)
++    reduce_col_max(storage, new_max, warp_group_lane, s_stage);
++#endif
+ 
+     ColumnFragment corr;
+     make_corr(old_max, new_max, scale_softmax_log2, corr);
+@@ -480,9 +504,11 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+       for (int i = 0; i < kColumnsPerThread; ++i) {
+         scale[i] = corr[i];
+       }
++#if !(MSA_ABL & 1)
+       Correction::load_o_regs(tmem_base, regs_o);
+       Correction::scale_o_regs(regs_o, scale);
+       Correction::store_o_regs(tmem_base, regs_o);
++#endif
+       Sm100FmhaBarrier::arrive(o_empty_barrier(storage));
+     }
+ 
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_storage.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_storage.hpp
+index d7bfd2d..8459f40 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_storage.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_storage.hpp
+@@ -25,7 +25,7 @@ template <class Traits> struct TmemLayout {
+   static constexpr uint32_t kPreparedKvCols = kEnd - kPreparedKv;
+   static constexpr uint32_t kPreparedKvStages = kPreparedKvCols / kColsPerPreparedKvStage;
+ 
+-  static_assert(kEnd == 512, "SM100 TMEM has 512 columns per SM.");
++  static_assert(kEnd == 512 || kEnd == 256, "SM100 TMEM has 512 columns per SM (256 per CTA with two resident CTAs).");
+   static_assert(kColsPerPreparedKvStage == 32,
+                 "q8kv4 FMHA forward expects 32 TMEM columns per KV stage.");
+   static_assert(kPreparedKvStages == Traits::kNumStagesTransform,
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/decode_attention_params.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/decode_attention_params.hpp
+index 4efc6ce..fe6d152 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/decode_attention_params.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/decode_attention_params.hpp
+@@ -72,6 +72,9 @@ struct FMHACutlassSM100Params {
+   int *kv_split_count_ptr = nullptr;
+   int *merge_counter_ptr = nullptr;
+   int64_t merge_item_base = 0;
++  // Balance (DecodeBuildOptions.balance_static): the plan is the host-built static round-robin schedule over
++  // (batch, q token, KV head) items, run by the precomputed-schedule path of the 2-CTA build.
++  bool balance_static = false;
+ };
+ 
+ using FMHAVariantFn = cudaError_t (*)(const FMHACutlassSM100Params &);
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/fmha_common.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/fmha_common.hpp
+index e6f9851..3b387e0 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/fmha_common.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/fmha_common.hpp
+@@ -322,6 +322,13 @@ template <class Traits> struct FMHACutlassSM100ParamsBuilder {
+     dst.scheduler_max_active_ctas = policy.max_active_ctas;
+     dst.use_persistent_scheduler = policy.use_persistent_scheduler;
+     dst.use_precomputed_scheduler = false;
++    // Balance: run the host-built static schedule (plan arrays carry one work range per CTA).
++    if (src.balance_static && Traits::kCtasPerSm == 2 && src.num_kv_splits == 1 &&
++        src.packed_work_range_ptr != nullptr && src.packed_work_info_ptr != nullptr &&
++        src.num_ctas > 0) {
++      dst.use_precomputed_scheduler = true;
++      dst.use_persistent_scheduler = false;
++    }
+   }
+ 
+   static cudaError_t encode_tma(CUtensorMap &desc, Sm100FmhaTmaDtype dtype, int rank,
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/nvfp4_to_e4m3.cuh b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/nvfp4_to_e4m3.cuh
+index 3921083..a290ff1 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/nvfp4_to_e4m3.cuh
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/nvfp4_to_e4m3.cuh
+@@ -8,6 +8,16 @@
+ #error "The Q8KV4 JIT must define MINIMAX_MSA_Q8KV4_HAS_QMUL4"
+ #endif
+ 
++// 1: the V dequant multiplies the byte-padded E2M1 words that ldmatrix .b8x16.b4x16_p64 returns
++// (QMUL4 with the e2m1p4x4 operand, PTX 9.4 / CUDA 13.4) instead of re-packing them into nibbles.
++// Set by jit.py from MSA_Q8KV4_V_QMUL_PADDED once its nvcc probe passes.
++#ifndef MSA_Q8KV4_V_QMUL_PADDED
++#define MSA_Q8KV4_V_QMUL_PADDED 0
++#endif
++#if MSA_Q8KV4_V_QMUL_PADDED && !MINIMAX_MSA_Q8KV4_HAS_QMUL4
++#error "MSA_Q8KV4_V_QMUL_PADDED needs the QMUL4 dequant path"
++#endif
++
+ namespace minimax::msa_v1::attention::decode::q8kv4::sm100::common {
+ 
+ #if MINIMAX_MSA_Q8KV4_HAS_QMUL4
+@@ -19,4 +29,15 @@ void nvfp4_e2m1x4_mul_e4m3x4(uint32_t &dst, uint16_t packed_e2m1x4, uint32_t sca
+ }
+ #endif
+ 
++#if MSA_Q8KV4_V_QMUL_PADDED
++// The product above with element i in byte i: each E2M1 value sits in the low nibble of its own
++// byte (the ldmatrix .b4x16_p64 unpacked form), so the operand needs no nibble packing.
++CUTLASS_DEVICE
++void nvfp4_e2m1p4x4_mul_e4m3x4(uint32_t &dst, uint32_t padded_e2m1x4, uint32_t scale_e4m3x4) {
++  asm volatile("mul.rn.satfinite.e4m3x4.e2m1p4x4.e4m3x4 %0, %1, %2;"
++               : "=r"(dst)
++               : "r"(padded_e2m1x4), "r"(scale_e4m3x4));
++}
++#endif
++
+ } // namespace minimax::msa_v1::attention::decode::q8kv4::sm100::common
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_fmha_q8kv4_traits.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_fmha_q8kv4_traits.hpp
+index b048999..f8a33c0 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_fmha_q8kv4_traits.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_fmha_q8kv4_traits.hpp
+@@ -4,9 +4,32 @@
+ #include "fmha_fusion.hpp"
+ #include <cstdint>
+ 
++// Resident CTAs per SM: 1 (default) or 2 (DecodeBuildOptions.ctas_per_sm). The decode kernel is latency-bound on one
++// query tile per KV step; two co-resident CTAs run two independent step chains on the same SM.
++// 2 halves the TMEM (256 columns, 4 transform stages), the raw KV ring (4 stages), the merge
++// staging (1 slot: use the "legacy" schedule) and the per-warpgroup register budgets.
++#ifndef MSA_Q8KV4_CTAS_PER_SM
++#define MSA_Q8KV4_CTAS_PER_SM 1
++#endif
++// Two-CTA register budgets (workers, softmax, correction, transform); sum x 128 <= 32768.
++#ifndef MSA_Q8KV4_REG_W
++#define MSA_Q8KV4_REG_W 40
++#endif
++#ifndef MSA_Q8KV4_REG_S
++#define MSA_Q8KV4_REG_S 96
++#endif
++#ifndef MSA_Q8KV4_REG_C
++#define MSA_Q8KV4_REG_C 56
++#endif
++#ifndef MSA_Q8KV4_REG_T
++#define MSA_Q8KV4_REG_T 64
++#endif
++
+ namespace cutlass::fmha::collective {
+ 
+ template <int HeadGroup = 16, bool OutputMxfp8 = false> struct Sm100FmhaQ8Kv4BaseTraits {
++  static constexpr int kCtasPerSm = MSA_Q8KV4_CTAS_PER_SM;
++  static_assert(kCtasPerSm == 1 || kCtasPerSm == 2, "1 or 2 CTAs per SM");
+   static_assert(HeadGroup == 8 || HeadGroup == 16, "Q8KV4 decode supports GQA 8 or 16.");
+   static constexpr int kTileQ = HeadGroup;
+   static constexpr int kTileKv = 128;
+@@ -38,13 +61,20 @@ template <int HeadGroup = 16, bool OutputMxfp8 = false> struct Sm100FmhaQ8Kv4Bas
+   static constexpr int kLoadWarpStart = 11;
+   static constexpr int kTransformKvWarpStart = 12;
+ 
+-  static constexpr int kLoadMaxRegisters = 56;
+-  static constexpr int kPageOffsetsMaxRegisters = 56;
+-  static constexpr int kMmaMaxRegisters = 56;
+-  static constexpr int kPaddingMaxRegisters = 56;
+-  static constexpr int kSoftmaxMaxRegisters = 184;
+-  static constexpr int kCorrectionMaxRegisters = 128;
+-  static constexpr int kTransformKvMaxRegisters = 144;
++  // Per-warpgroup register budgets (setmaxnreg). One CTA per SM: 4 x 128 x (56 + 56 + 56 + 56)
++  // plus the three big groups = 64K registers. Two CTAs per SM: 32K each, the same sum rule
++  // 128 x (workers + softmax + correction + transform) <= 32768.
++  static constexpr int kLoadMaxRegisters = kCtasPerSm == 2 ? MSA_Q8KV4_REG_W : 56;
++  static constexpr int kPageOffsetsMaxRegisters = kLoadMaxRegisters;
++  static constexpr int kMmaMaxRegisters = kLoadMaxRegisters;
++  static constexpr int kPaddingMaxRegisters = kLoadMaxRegisters;
++  static constexpr int kSoftmaxMaxRegisters = kCtasPerSm == 2 ? MSA_Q8KV4_REG_S : 184;
++  static constexpr int kCorrectionMaxRegisters = kCtasPerSm == 2 ? MSA_Q8KV4_REG_C : 128;
++  static constexpr int kTransformKvMaxRegisters = kCtasPerSm == 2 ? MSA_Q8KV4_REG_T : 144;
++  static_assert(kCtasPerSm == 1 ||
++                    128 * (MSA_Q8KV4_REG_W + MSA_Q8KV4_REG_S + MSA_Q8KV4_REG_C + MSA_Q8KV4_REG_T) <=
++                        32768,
++                "two-CTA register budgets exceed the 32K registers per CTA");
+ 
+   static constexpr int kNumStagesQ = 2;
+ #ifndef MINIMAX_MSA_Q8KV4_RAW_KV_STAGES
+@@ -53,8 +83,8 @@ template <int HeadGroup = 16, bool OutputMxfp8 = false> struct Sm100FmhaQ8Kv4Bas
+   // Raw (TMA-landed) KV ring depth in half-tile stages; 8 on SM100. Deeper rings need the
+   // oversized shared-memory configuration (see set_smem_attribute()).
+   static constexpr int kNumStagesRawKv = MINIMAX_MSA_Q8KV4_RAW_KV_STAGES;
+-  static constexpr int kNumStagesTransform = 12;
+-  static constexpr int kNumTmemCols = 512;
++  static constexpr int kNumStagesTransform = kCtasPerSm == 2 ? 4 : 12;
++  static constexpr int kNumTmemCols = kCtasPerSm == 2 ? 256 : 512;
+ 
+   static constexpr int kSmemQBytesPerStage = kTileQ * kHeadDim;
+   static constexpr int kRawKvDataBytesPerStage = kTileKv * kHeadDim;
+@@ -76,7 +106,7 @@ template <int HeadGroup = 16, bool OutputMxfp8 = false> struct Sm100FmhaQ8Kv4Bas
+   // partial O followed by the 16 row LSEs, so the last arriving segment of an item fetches each
+   // slot with one bulk copy into shared memory before folding. The planner cuts an item into at
+   // most kMergeMaxSlots segments.
+-  static constexpr int kMergeMaxSlots = 8;
++  static constexpr int kMergeMaxSlots = kCtasPerSm == 2 ? 4 : 8;
+   static constexpr int kMergeSlotOBytes = kHeadGroup * kHeadDim * 2;
+   static constexpr int kMergeSlotLseBytes = kHeadGroup * 4;
+   static constexpr int kMergeSlotBytes = kMergeSlotOBytes + kMergeSlotLseBytes;
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_mma_n8.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_mma_n8.hpp
+index b756ed2..f4d6339 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_mma_n8.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/common/sm100_mma_n8.hpp
+@@ -8,7 +8,7 @@ namespace cutlass::fmha::collective {
+ 
+ // Public tcgen05 supports M128 N8; the upstream TS atom still requires N >= 16.
+ // Keep descriptor construction in CUTLASS and bridge only this instruction shape.
+-struct Sm100MmaF8TsM128N8 {
++struct Sm100MmaF8Ts_M128N8 {
+   CUTE_HOST_DEVICE static void fma(uint32_t tmem_a, uint64_t desc_b, uint32_t tmem_c,
+                                    uint32_t accumulate, uint64_t instr_desc) {
+ #if defined(CUTE_ARCH_TCGEN05_MXF8F6F4_MMA_ENABLED)
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/plan.cuh b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/plan.cuh
+index 1f3976a..5bc9538 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/plan.cuh
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/plan.cuh
+@@ -22,7 +22,7 @@ namespace flashinfer {
+ constexpr float kPerIterOverhead = 43;
+ constexpr float kTileGlobalOverhead = 110;
+ constexpr float kSmGlobalOverhead = 165;
+-constexpr int kMaxSms = 256;
++constexpr int kMaxSms = 512;
+ 
+ struct PlanSharedState {
+   int sm_cost[kMaxSms];
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/sm100_fmha_reduction.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/sm100_fmha_reduction.hpp
+index 375e4a4..e37ca6f 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/sm100_fmha_reduction.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/device/sm100_fmha_reduction.hpp
+@@ -19,6 +19,7 @@
+ #include "cutlass/numeric_types.h"
+ 
+ #include <cfloat>
++#include <cuda_fp8.h>
+ #include <cuda_runtime_api.h>
+ 
+ namespace cutlass::fmha::kernel {
+@@ -34,9 +35,17 @@ CUTLASS_DEVICE T warp_uniform(T a) {
+ //
+ // Grid:  (num_qo_heads, total_qo_len, 1)
+ // Block: 128 threads. Each thread handles one d element.
++//
++// OutputMxfp8: the merged row is rounded to ElementOut (bf16) as the plain output would be, then
++// quantized to MXFP8 exactly as the attention kernel's MXFP8 epilogue (quantize_o_smem) does: one
++// E8M0 scale per 32 head_dim elements, rounded up from amax / 448, and E4M3 values. ptr_O_mxfp8 is
++// [tokens, heads * head_dim] and ptr_O_sf holds the scales in FlashInfer's 128x4 swizzled layout.
++// A warp holds one 32-element block (d = 32 * warp + lane), and every early return below is
++// uniform over the block, so the block amax is a full-warp shuffle.
+ template <class ElementPartial,  // bf16 (workspace O type)
+           class ElementOut,      // output dtype (fp8 or bf16)
+-          int kMaxSplits = 128>
++          int kMaxSplits = 128,
++          bool OutputMxfp8 = false>
+ struct Sm100FmhaReductionKernel {
+   static const int MaxThreadsPerBlock = 128;
+ 
+@@ -61,6 +70,10 @@ struct Sm100FmhaReductionKernel {
+     int num_qo_heads_orig = 0;
+     int num_kv_heads = 0;
+     int pack_factor = 1;
++    // MXFP8 output (OutputMxfp8 only).
++    uint8_t* ptr_O_mxfp8 = nullptr;
++    uint8_t* ptr_O_sf = nullptr;
++    int launch_dependents_early = 0;
+   };
+ 
+   static dim3 get_grid_shape(Params const& params) {
+@@ -69,11 +82,58 @@ struct Sm100FmhaReductionKernel {
+ 
+   static dim3 get_block_shape() { return dim3(MaxThreadsPerBlock, 1, 1); }
+ 
++  CUTLASS_DEVICE static void store_mxfp8(Params const& params, int head_idx, int abs_row, int d,
++                                         float value) {
++    int64_t token;
++    int head;
++    int num_heads;
++    if (params.ptr_O_direct != nullptr) {
++      int pf            = params.pack_factor;
++      int rem_hr        = params.num_qo_heads / params.num_kv_heads;
++      int kv_head       = head_idx / rem_hr;
++      int rhr_idx       = head_idx % rem_hr;
++      token     = abs_row / pf;
++      head      = kv_head * rem_hr * pf + rhr_idx * pf + abs_row % pf;
++      num_heads = params.num_qo_heads_orig;
++    } else {
++      token     = abs_row;
++      head      = head_idx;
++      num_heads = params.num_qo_heads;
++    }
++    float const v = static_cast<float>(ElementOut(value));
++    float local_max = fmaxf(0.f, fabsf(v));
++    CUTLASS_PRAGMA_UNROLL
++    for (int mask = 1; mask < 32; mask *= 2) {
++      local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, mask));
++    }
++    float const raw_scale = local_max * (1.f / 448.f);
++    uint8_t const sf = __nv_cvt_float_to_e8m0(raw_scale, __NV_SATFINITE, cudaRoundPosInf);
++    __nv_fp8_e8m0 sf_value;
++    sf_value.__x = sf;
++    float const scale = static_cast<float>(sf_value);
++    float const inv_scale = scale != 0.f ? 1.f / scale : 0.f;
++    cutlass::float_e4m3_t const quantized(v * inv_scale);
++    params.ptr_O_mxfp8[(token * num_heads + head) * params.head_dim_vo + d] = quantized.storage;
++    if ((d % 32) == 0) {
++      // FlashInfer layout_128x4: [M/128, K/128, M%32, M%128/32, K/32%4], K = heads * 128.
++      int64_t const sf_offset = (token / 128) * num_heads * 512 + int64_t(head) * 512 +
++                                (token % 32) * 16 + ((token % 128) / 32) * 4 + d / 32;
++      params.ptr_O_sf[sf_offset] = sf;
++    }
++  }
++
+   CUTLASS_DEVICE void operator()(Params const& params, char* /* smem */) {
+     int head_idx = blockIdx.x;
+     int abs_row = blockIdx.y;
+     int d = threadIdx.x;
+ 
++    if constexpr (OutputMxfp8) {
++      // The consumer (the MXFP8 GEMM) waits on this grid before it reads the output.
++      if (params.launch_dependents_early) {
++        asm volatile("griddepcontrol.launch_dependents;");
++      }
++    }
++
+     if (abs_row >= params.total_qo_len || d >= params.head_dim_vo) return;
+ 
+     int num_splits = warp_uniform(params.num_kv_splits_per_row[abs_row]);
+@@ -109,10 +169,18 @@ struct Sm100FmhaReductionKernel {
+       int stats_base = warp_uniform(abs_row * params.num_qo_heads + head_idx);
+       float lse = params.ptr_lse[stats_base];
+       if (lse == -INFINITY) {
+-        o_ptr_used[dst_off] = ElementOut(0.f);
++        if constexpr (OutputMxfp8) {
++          store_mxfp8(params, head_idx, abs_row, d, 0.f);
++        } else {
++          o_ptr_used[dst_off] = ElementOut(0.f);
++        }
+       } else {
+         float o_s = static_cast<float>(params.ptr_O_partial[partial_off]);
+-        o_ptr_used[dst_off] = ElementOut(o_s * params.inv_scale_o);
++        if constexpr (OutputMxfp8) {
++          store_mxfp8(params, head_idx, abs_row, d, o_s * params.inv_scale_o);
++        } else {
++          o_ptr_used[dst_off] = ElementOut(o_s * params.inv_scale_o);
++        }
+       }
+       return;
+     }
+@@ -174,12 +242,20 @@ struct Sm100FmhaReductionKernel {
+     }
+ 
+     if (running_w == 0.f) {
+-      o_ptr_used[dst_off] = ElementOut(0.f);
++      if constexpr (OutputMxfp8) {
++        store_mxfp8(params, head_idx, abs_row, d, 0.f);
++      } else {
++        o_ptr_used[dst_off] = ElementOut(0.f);
++      }
+       return;
+     }
+ 
+     float inv_w = warp_uniform(1.f / running_w);
+-    o_ptr_used[dst_off] = ElementOut(running_o * inv_w * params.inv_scale_o);
++    if constexpr (OutputMxfp8) {
++      store_mxfp8(params, head_idx, abs_row, d, running_o * inv_w * params.inv_scale_o);
++    } else {
++      o_ptr_used[dst_off] = ElementOut(running_o * inv_w * params.inv_scale_o);
++    }
+   }
+ };
+ 
+@@ -221,4 +297,52 @@ cudaError_t launch_fmha_reduction(
+   return cudaGetLastError();
+ }
+ 
++template <typename ElementPartial>
++__global__ void fmha_reduction_mxfp8_kernel(
++    typename cutlass::fmha::kernel::Sm100FmhaReductionKernel<ElementPartial, cutlass::bfloat16_t,
++                                                             128, true>::Params params) {
++  cutlass::fmha::kernel::Sm100FmhaReductionKernel<ElementPartial, cutlass::bfloat16_t, 128, true>
++      kernel;
++  kernel(params, nullptr);
++}
++
++// Split-KV reduction with MXFP8 output: o_mxfp8 [tokens, num_qo_heads_orig * head_dim] E4M3 and
++// o_sf in FlashInfer's 128x4 swizzled layout, bitwise the bf16 reduction followed by that MXFP8
++// quantization. The partials and strides are the bf16 reduction's (direct unpack layout when
++// pack_factor > 1).
++template <typename ElementPartial>
++cudaError_t launch_fmha_reduction_mxfp8(
++    const ElementPartial* ptr_O_partial, uint8_t* ptr_O_mxfp8, uint8_t* ptr_O_sf,
++    const float* ptr_lse,
++    const int* num_kv_splits_per_row,
++    float scale_softmax_log2, float inv_scale_o,
++    int num_kv_splits, int total_qo_len, int num_qo_heads, int head_dim_vo,
++    int stride_o_n, int stride_o_h, int stride_partial_n, int stride_partial_h,
++    int num_qo_heads_orig, int num_kv_heads, int pack_factor, bool launch_dependents_early,
++    cudaStream_t stream) {
++  if (total_qo_len <= 0) return cudaSuccess;
++  if (head_dim_vo != 128) return cudaErrorInvalidValue;
++  using ReductionKernel =
++      cutlass::fmha::kernel::Sm100FmhaReductionKernel<ElementPartial, cutlass::bfloat16_t, 128,
++                                                      true>;
++  typename ReductionKernel::Params params{
++      ptr_O_partial, nullptr, ptr_lse,
++      num_kv_splits_per_row,
++      scale_softmax_log2, inv_scale_o,
++      num_kv_splits, total_qo_len, num_qo_heads, head_dim_vo,
++      stride_o_n, stride_o_h, stride_partial_n, stride_partial_h,
++      nullptr, num_qo_heads_orig, num_kv_heads, pack_factor};
++  // The output address is unused in MXFP8 mode; a non-null ptr_O_direct selects the unpacked
++  // (token, head) coordinates, as in the bf16 launch.
++  params.ptr_O_direct =
++      pack_factor > 1 ? reinterpret_cast<cutlass::bfloat16_t*>(ptr_O_mxfp8) : nullptr;
++  params.ptr_O_mxfp8 = ptr_O_mxfp8;
++  params.ptr_O_sf = ptr_O_sf;
++  params.launch_dependents_early = launch_dependents_early ? 1 : 0;
++  dim3 grid = ReductionKernel::get_grid_shape(params);
++  dim3 block = ReductionKernel::get_block_shape();
++  fmha_reduction_mxfp8_kernel<ElementPartial><<<grid, block, 0, stream>>>(params);
++  return cudaGetLastError();
++}
++
+ }  // namespace minimax::msa_v1::attention::decode::q8kv4::sm100::device
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
+index 6ec544b..230a20d 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
+@@ -23,14 +23,14 @@ namespace cutlass::fmha::kernel {
+ using namespace cutlass::fmha::collective;
+ 
+ template <class Traits>
+-__global__ __launch_bounds__(Traits::kNumThreads, 1) void sm100_fmha_fwd_device_kernel(
++__global__ __launch_bounds__(Traits::kNumThreads, Traits::kCtasPerSm) void sm100_fmha_fwd_device_kernel(
+     CUTE_GRID_CONSTANT Sm100FmhaFwdKernelParams<Traits> const params) {
+   extern __shared__ uint8_t smem[];
+   Sm100FmhaFwdMainloopTmaWarpspecialized<Traits>::run_device(params, smem);
+ }
+ 
+ template <class Traits> struct Sm100FmhaFwdQ8Kv4KernelTmaWarpspecialized {
+-  using Storage = SharedStorage<Traits>;
++  using Storage = collective::SharedStorage<Traits>;
+   using SharedStorage = Storage;
+   using Arguments = FMHACutlassSM100Params;
+   using Params = Sm100FmhaFwdKernelParams<Traits>;
+@@ -38,7 +38,7 @@ template <class Traits> struct Sm100FmhaFwdQ8Kv4KernelTmaWarpspecialized {
+   using ArchTag = cutlass::arch::Sm100;
+ 
+   static constexpr int MaxThreadsPerBlock = Traits::kNumThreads;
+-  static constexpr int MinBlocksPerMultiprocessor = 1;
++  static constexpr int MinBlocksPerMultiprocessor = Traits::kCtasPerSm;
+   static constexpr int SharedStorageSize = Storage::kActiveSmemBytes;
+ 
+   struct ActiveCtaCapacity {
+@@ -384,6 +384,9 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized
+   static dim3 get_block_shape() { return Base::get_block_shape(); }
+ 
+   static cudaError_t run(Params &params, cudaStream_t stream = nullptr) {
++    if (params.mainloop.status != cudaSuccess) {
++      return params.mainloop.status;
++    }
+     return Base::run(params.mainloop.kernel, stream);
+   }
+ };
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu b/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu
+index 9c5e788..23c6357 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu
+@@ -79,9 +79,56 @@ void fmha_fwd_reduction_forward(
+   }
+ }
+ 
++void fmha_fwd_reduction_mxfp8_forward(
++    TensorView o_partial, TensorView o, TensorView o_sf,
++    TensorView lse,
++    TensorView num_kv_splits_per_row_tensor,
++    double scale_softmax_log2, double inv_scale_o,
++    int64_t num_kv_splits, int64_t total_qo_len, int64_t num_qo_heads,
++    int64_t head_dim_vo,
++    int64_t stride_o_n, int64_t stride_o_h,
++    int64_t stride_partial_n, int64_t stride_partial_h,
++    int64_t num_qo_heads_orig,
++    int64_t num_kv_heads,
++    int64_t pack_factor,
++    bool launch_dependents_early,
++    int64_t stream_ptr) {
++  const cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
++  auto status = launch_fmha_reduction_mxfp8<cutlass::bfloat16_t>(
++      static_cast<const cutlass::bfloat16_t*>(o_partial.data_ptr()),
++      static_cast<uint8_t*>(o.data_ptr()),
++      static_cast<uint8_t*>(o_sf.data_ptr()),
++      static_cast<const float*>(lse.data_ptr()),
++      static_cast<const int*>(num_kv_splits_per_row_tensor.data_ptr()),
++      static_cast<float>(scale_softmax_log2),
++      static_cast<float>(inv_scale_o),
++      static_cast<int>(num_kv_splits),
++      static_cast<int>(total_qo_len),
++      static_cast<int>(num_qo_heads),
++      static_cast<int>(head_dim_vo),
++      static_cast<int>(stride_o_n),
++      static_cast<int>(stride_o_h),
++      static_cast<int>(stride_partial_n),
++      static_cast<int>(stride_partial_h),
++      static_cast<int>(num_qo_heads_orig),
++      static_cast<int>(num_kv_heads),
++      static_cast<int>(pack_factor),
++      launch_dependents_early,
++      stream);
++  if (status != cudaSuccess) {
++    TVM_FFI_THROW(RuntimeError)
++        << "FMHA forward decode split-KV MXFP8 reduction failed: " << cudaGetErrorString(status);
++  }
++}
++
+ }  // namespace minimax::msa_v1::attention::decode::q8kv4::sm100::device
+ 
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(
+     reduction,
+     minimax::msa_v1::attention::decode::q8kv4::sm100::device::
+         fmha_fwd_reduction_forward);
++
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(
++    reduction_mxfp8,
++    minimax::msa_v1::attention::decode::q8kv4::sm100::device::
++        fmha_fwd_reduction_mxfp8_forward);
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/templates/decode_attention_run.cu.jinja b/inference/msa_v1/attention/decode/q8kv4/csrc/templates/decode_attention_run.cu.jinja
+index 275acb8..18438c5 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/templates/decode_attention_run.cu.jinja
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/templates/decode_attention_run.cu.jinja
+@@ -24,7 +24,7 @@ void FMHAVariantRun_{{ variant_name }}(
+     Optional<ffi::TensorView> maybe_v_scale, int64_t pack_factor, int64_t q_tokens_per_batch,
+     bool qo_len_uniform, bool use_uniform_full_page_kv_len,
+     Optional<ffi::TensorView> maybe_kv_split_count, Optional<ffi::TensorView> maybe_merge_counter,
+-    int64_t merge_item_base, int64_t stream_ptr) {
++    int64_t merge_item_base, int64_t balance_static, int64_t stream_ptr) {
+   bool is_paged = maybe_kv_indices.has_value();
+   int head_dim_qk = q.size(2);
+   int head_dim_vo = head_dim_qk;
+@@ -104,6 +104,7 @@ void FMHAVariantRun_{{ variant_name }}(
+                                   ? static_cast<int *>(maybe_kv_split_count.value().data_ptr())
+                                   : nullptr;
+   params.merge_item_base = merge_item_base;
++  params.balance_static = balance_static != 0;
+   params.merge_counter_ptr = maybe_merge_counter.has_value()
+                                  ? static_cast<int *>(maybe_merge_counter.value().data_ptr())
+                                  : nullptr;
+diff --git a/inference/msa_v1/attention/decode/q8kv4/interface.py b/inference/msa_v1/attention/decode/q8kv4/interface.py
+index 2be9c67..93457c4 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/interface.py
++++ b/inference/msa_v1/attention/decode/q8kv4/interface.py
+@@ -10,11 +10,12 @@ from dataclasses import dataclass
+ 
+ import torch
+ 
+-from inference.msa_v1._cache_layout import check_cache_layout
++from ...._cache_layout import check_cache_layout
+ 
+ logger = logging.getLogger(__name__)
+ 
+-from inference.msa_v1._build_utils import cuda_home
++from ...._build_utils import cuda_home
++from .jit import DecodeBuildOptions
+ 
+ __all__ = ["BatchDecodeWithPagedKVCacheWrapper"]
+ 
+@@ -111,9 +112,35 @@ def _select_num_kv_splits(
+     return selected
+ 
+ 
+-def _jit_compile_cpp_backend():
+-    """JIT-compile the C++ backend using torch.utils.cpp_extension.load()."""
++def _select_low_row_splits(
++    batch_size: int,
++    q_len_per_req: int,
++    sm_count: int,
++    num_kv_heads: int,
++    selected: int,
++    options: DecodeBuildOptions,
++) -> int:
++    """DecodeBuildOptions.low_row_split (two resident CTAs per SM): two KV splits where the
++    one-CTA-per-SM rule above keeps every item whole but the doubled grid still fits one wave of the
++    two-CTA kernel (sm_count < items x 2 <= 2 x sm_count, e.g. 3-4 requests of 8 query tokens and 4
++    KV heads). The kernel is latency-bound on its 16-page chain, so a grid of one item per CTA runs
++    as one under-filled round of whole items; two half-length segments per item, two CTAs per SM,
++    shorten that round. Other grids keep the stock choice."""
++    if selected != 1 or not options.low_row_split:
++        return selected
++    if options.ctas_per_sm != 2:
++        return selected
++    logical_ctas = batch_size * q_len_per_req * num_kv_heads
++    if logical_ctas * 2 <= sm_count or logical_ctas * 2 > 2 * sm_count:
++        return selected
++    return 2
++
++
++def _jit_compile_cpp_backend(options: DecodeBuildOptions):
++    """JIT-compile the C++ backend for ``options`` using torch.utils.cpp_extension.load()."""
+     import tvm_ffi
++
++    from . import register_jit_functions
+     from torch.utils.cpp_extension import load
+ 
+     pkg_dir = os.path.dirname(os.path.abspath(__file__))
+@@ -126,9 +153,20 @@ def _jit_compile_cpp_backend():
+     ]
+     extra_include.append(str(cuda_home() / "include"))
+ 
++    # The options the host plan and launches were selected with (DecodeBuildOptions).
++    defines = [
++        f"-DMSA_Q8KV4_OPTIONS_TAG={options.tag}",
++        f"-DMSA_Q8KV4_HOST_CTAS_PER_SM={options.ctas_per_sm}",
++        f"-DMSA_Q8KV4_HOST_BALANCE_STATIC={int(options.balance_static)}",
++        f"-DMSA_Q8KV4_HOST_BALANCE_ONE_WAVE={int(options.balance_one_wave)}",
++        f"-DMSA_Q8KV4_HOST_LOW_ROW_FOLD={-1 if options.low_row_fold_legacy else options.low_row_fold}",
++        "-DMSA_Q8KV4_HOST_MXFP8_EARLY_DEPENDENT_LAUNCH="
++        f"{int(options.mxfp8_early_dependent_launch)}",
++    ]
++    register_jit_functions(options)
+     started_at = time.time()
+     cpp = load(
+-        name="_minimax_msa_v1_attention_decode_q8kv4_cpp",
++        name=f"mv2_m31_msa_v1_q8kv4_decode_host_{options.tag}",
+         sources=[
+             os.path.join(csrc_dir, "api", "decode_attention_api.cpp"),
+             os.path.join(csrc_dir, "api", "decode_attention_binding.cpp"),
+@@ -139,7 +177,7 @@ def _jit_compile_cpp_backend():
+             "-ltvm_ffi",
+             f"-Wl,-rpath,{os.path.join(tvm_ffi_dir, 'lib')}",
+         ],
+-        extra_cflags=["-std=c++20", "-O2"],
++        extra_cflags=["-std=c++20", "-O2", *defines],
+         verbose=True,
+     )
+     logger.info(
+@@ -149,14 +187,13 @@ def _jit_compile_cpp_backend():
+     return cpp
+ 
+ 
+-_cpp = None
++_cpp = {}
+ 
+ 
+-def _get_cpp():
+-    global _cpp
+-    if _cpp is None:
+-        _cpp = _jit_compile_cpp_backend()
+-    return _cpp
++def _get_cpp(options: DecodeBuildOptions):
++    if options not in _cpp:
++        _cpp[options] = _jit_compile_cpp_backend(options)
++    return _cpp[options]
+ 
+ 
+ def _make_backend_plan(
+@@ -169,6 +206,7 @@ def _make_backend_plan(
+     usable_sm_count: int,
+     device: int,
+     split_mode: str = "streamk",
++    options: DecodeBuildOptions,
+ ):
+     """Create the opaque C++ plan for the only supported decode domain."""
+     batch_size, q_len_per_req = _normalize_decode_shape(batch_size, q_len_per_req)
+@@ -176,7 +214,7 @@ def _make_backend_plan(
+         (batch_size,), q_len_per_req, dtype=torch.int32, device="cpu"
+     )
+     kv_segment_lens = torch.full_like(qo_segment_lens, _TOPK * _PAGE_SIZE)
+-    return _get_cpp().plan_decode(
++    return _get_cpp(options).plan_decode(
+         qo_segment_lens,
+         kv_segment_lens,
+         num_q_heads,
+@@ -200,6 +238,7 @@ def _prepare_decode_plan(
+     num_kv_splits: int | None = None,
+     usable_sm_count: int | None = None,
+     output_mode: str = "bf16",
++    options: DecodeBuildOptions,
+ ):
+     """Prepare the opaque reusable schedule used by the public wrapper."""
+     batch_size, q_len_per_req = _normalize_decode_shape(batch_size, q_len_per_req)
+@@ -214,15 +253,30 @@ def _prepare_decode_plan(
+         else min(int(usable_sm_count), physical_sm_count)
+     )
+     selected_splits = (
+-        _select_num_kv_splits(batch_size, q_len_per_req, sm_count, num_kv_heads)
++        _select_low_row_splits(
++            batch_size,
++            q_len_per_req,
++            sm_count,
++            num_kv_heads,
++            _select_num_kv_splits(batch_size, q_len_per_req, sm_count, num_kv_heads),
++            options,
++        )
+         if num_kv_splits is None
+         else int(num_kv_splits)
+     )
+     if selected_splits not in (1, 2, 4, 8):
+         raise ValueError("num_kv_splits must be one of 1, 2, 4, or 8")
+-    if output_mode == "mxfp8" and num_kv_splits is not None and selected_splits > 1:
++
++    if (
++        output_mode == "mxfp8"
++        and options.ctas_per_sm == 1
++        and num_kv_splits is not None
++        and selected_splits > 1
++    ):
+         raise ValueError("MXFP8 output does not support explicit legacy multi-split")
+ 
++    # With two CTAs per SM, MXFP8 output takes the bf16 output's schedule: the legacy split's
++    # reduction launch quantizes the merged rows.
+     return _make_backend_plan(
+         batch_size,
+         q_len_per_req,
+@@ -233,29 +287,30 @@ def _prepare_decode_plan(
+         device=device_idx,
+         split_mode=(
+             "streamk"
+-            if output_mode == "mxfp8" and num_kv_splits is None
++            if output_mode == "mxfp8" and options.ctas_per_sm == 1 and num_kv_splits is None
+             else _split_mode(
+                 num_q_heads // num_kv_heads,
+                 batch_size * q_len_per_req * num_kv_heads,
+                 sm_count,
++                options.ctas_per_sm,
+             )
+             if num_kv_splits is None
+             else "legacy"
+         ),
++        options=options,
+     )
+ 
+ 
+-def _split_mode(gqa_ratio: int, logical_ctas: int, sm_count: int) -> str:
++def _split_mode(gqa_ratio: int, logical_ctas: int, sm_count: int, ctas_per_sm: int) -> str:
+     """Choose the existing direct/fixed-split or persistent stream-K schedule."""
+     # N8's shorter items do not amortize persistent scheduling once the grid fills the GPU.
+     # Underfilled grids retain stream-K to distribute their KV work over otherwise idle SMs.
+     default_mode = (
+         "legacy" if gqa_ratio == 8 and logical_ctas >= sm_count else "streamk"
+     )
+-    mode = os.environ.get("MSA_Q8KV4_SPLIT_MODE", default_mode)
+-    if mode not in ("legacy", "streamk"):
+-        raise ValueError("MSA_Q8KV4_SPLIT_MODE must be 'legacy' or 'streamk'")
+-    return mode
++    if ctas_per_sm == 2:
++        default_mode = "legacy"  # the two-CTA kernel has one merge slot: no stream-K
++    return default_mode
+ 
+ 
+ def _run_backend(
+@@ -272,8 +327,9 @@ def _run_backend(
+     out: torch.Tensor,
+     out_scale: torch.Tensor,
+     sm_scale: float,
++    options: DecodeBuildOptions,
+ ):
+-    return _get_cpp().run_decode(
++    return _get_cpp(options).run_decode(
+         q,
+         k,
+         v,
+@@ -306,9 +362,17 @@ class _PlanState:
+ 
+ 
+ class BatchDecodeWithPagedKVCacheWrapper:
+-    """Manage reusable metadata and workspace for Q8KV4 sparse decode."""
++    """Manage reusable metadata and workspace for Q8KV4 sparse decode.
++
++    ``plan()`` runs outside CUDA Graph capture and writes the whole schedule there, on the current
++    stream of the metadata's device, so ``run()`` has no step that a graph must replay first. Each
++    ``plan()`` replaces the schedule, workspace and output buffers of the previous one, which a graph
++    that captured ``run()`` keeps reading and writing: plan a wrapper once per captured geometry and
++    keep it while such graphs can replay.
++    """
+ 
+-    def __init__(self) -> None:
++    def __init__(self, options: DecodeBuildOptions = DecodeBuildOptions()) -> None:
++        self._options = options
+         self._plan_state: _PlanState | None = None
+ 
+     def plan(
+@@ -335,8 +399,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
+             _check_same_device(topk_indices, tensor, name=name)
+             if tensor.dtype != torch.int32:
+                 raise TypeError(f"{name} must be torch.int32")
+-        if torch.cuda.is_current_stream_capturing():
+-            raise RuntimeError("plan() must be called outside CUDA Graph capture")
++        with torch.cuda.device(page_table.device):
++            if torch.cuda.is_current_stream_capturing():
++                raise RuntimeError("plan() must be called outside CUDA Graph capture")
+         if output_mode not in ("bf16", "mxfp8"):
+             raise ValueError("output_mode must be 'bf16' or 'mxfp8'")
+         if page_table.ndim != 2 or page_table.shape[0] <= 0:
+@@ -380,6 +445,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
+             num_kv_splits=num_kv_splits,
+             usable_sm_count=usable_sm_count,
+             output_mode=output_mode,
++            options=self._options,
+         )
+         num_tokens = batch_size * q_len_per_req
+         self._plan_state = _PlanState(
+@@ -511,5 +577,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
+             out=out_tensor,
+             out_scale=scale_tensor,
+             sm_scale=state.sm_scale,
++            options=self._options,
+         )
+         return (result, scale_tensor) if state.output_mode == "mxfp8" else result
+diff --git a/inference/msa_v1/attention/decode/q8kv4/jit.py b/inference/msa_v1/attention/decode/q8kv4/jit.py
+index a533d9e..c386216 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/jit.py
++++ b/inference/msa_v1/attention/decode/q8kv4/jit.py
+@@ -6,21 +6,23 @@ import fcntl
+ import hashlib
+ import logging
+ import os
+-import subprocess
++import subprocess  # nosec B404
+ import sys
++import tempfile
+ import threading
+ import time
+ from contextlib import contextmanager
+-from dataclasses import dataclass
++from dataclasses import dataclass, fields
+ from functools import cache, lru_cache
+ from pathlib import Path
+ 
+ import jinja2
+ 
+-from inference.msa_v1._build_utils import cuda_home as _cuda_home
+-from inference.msa_v1._build_utils import cutlass_root as _cutlass_root
+-from inference.msa_v1._build_utils import require_cuda_version
+-from inference.msa_v1._build_utils import target_arch as _resolve_target_arch
++from ...._build_utils import cache_root as _package_cache_root
++from ...._build_utils import cuda_home as _cuda_home
++from ...._build_utils import cutlass_root as _cutlass_root
++from ...._build_utils import require_cuda_version
++from ...._build_utils import target_arch as _resolve_target_arch
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -33,6 +35,12 @@ _SPARSE_VARIANTS = {
+     False: "decode_attention_q8kv4_topk16",
+     True: "decode_attention_q8kv4_topk16_split",
+ }
++# V block-scale byte order within one (page, KV head) of the scale cache. "token_major" is
++# [token][col] (MSA's own cache writers). "quad4" is [token // 4][col][token % 4], the 4x4
++# token-quad order of the TensorRT-LLM and vLLM NVFP4 cache writers. K scales are token-major in
++# both.
++V_SCALE_LAYOUTS = ("token_major", "quad4")
++_DEFAULT_V_SCALE_LAYOUT = "token_major"
+ _QMUL4_DEQUANT = "qmul4"
+ _FP16_DEQUANT = "fp16_fallback"
+ _QMUL4_PROBE_SOURCE = r"""
+@@ -49,12 +57,99 @@ __global__ void qmul4_probe(uint32_t* output) {
+   output[0] = result;
+ }
+ """.lstrip()
++# The byte-padded E2M1 operand of the same multiply (PTX 9.4, CUDA 13.4).
++_QMUL4_PADDED_PROBE_SOURCE = r"""
++#include <cstdint>
++
++__global__ void qmul4_padded_probe(uint32_t* output) {
++  uint32_t result;
++  uint32_t padded_e2m1 = 0;
++  uint32_t scale_e4m3 = 0;
++  asm volatile(
++      "mul.rn.satfinite.e4m3x4.e2m1p4x4.e4m3x4 %0, %1, %2;"
++      : "=r"(result)
++      : "r"(padded_e2m1), "r"(scale_e4m3));
++  output[0] = result;
++}
++""".lstrip()
++@dataclass(frozen=True)
++class DecodeBuildOptions:
++    """Build and schedule options of the Q8KV4 sparse decode. The defaults are the upstream build.
++
++    ctas_per_sm: resident CTAs per SM the kernel is built and planned for (1 or 2). Two CTAs use
++        the legacy split schedule (one merge slot) and a 4-stage raw KV ring.
++    balance_static: with two CTAs per SM, a legacy no-split plan runs a static round-robin item
++        schedule (item i on CTA i % CTAs) instead of the persistent one; outputs unchanged.
++    balance_one_wave: with balance_static, a batch of at most one item per SM also takes the static
++        schedule, on a grid of one CTA per item.
++    low_row_fold: with two CTAs per SM, a legacy split plan whose items, cut into segments, all fit
++        one wave runs on the stream-K schedule and merges in the kernel (no reduction launch), cut
++        into at most this many (2 to 4) equal segments; 0: off.
++    low_row_fold_legacy: as low_row_fold, cut where the plan's own legacy split cuts (bit for bit
++        its partials and merge); takes precedence over low_row_fold.
++    low_row_split: with two CTAs per SM, two KV splits where the one-CTA-per-SM rule keeps every
++        item whole but the doubled grid still fits one wave of the two-CTA kernel.
++    v_scale_layout: the V block-scale byte order (V_SCALE_LAYOUTS).
++    v_scale_direct: with quad4 V scales and QMUL4, the V transform reads its scale words from the
++        raw stage instead of a scratch copy behind a warpgroup barrier.
++    v_qmul_padded: multiply the byte-padded E2M1 words ldmatrix returns directly (QMUL4 builds, and
++        an nvcc that accepts the e2m1p4x4 operand).
++    k_token_rows: each transform thread converts one token's 128 K dims, with 16-byte shared loads
++        and 32x32b TMEM stores (QMUL4 builds).
++    mxfp8_early_dependent_launch: the MXFP8-output kernels and the reduction release their
++        dependent launch once set up; the consumer waits on the grid before reading.
++    mxfp8_lean_quant: the one-split MXFP8 epilogue reads its tile with vector loads and converts in
++        pairs.
++    early_o_release: the epilogue releases the O accumulator to the next item's first PV MMA once
++        it holds O in registers.
++    """
++
++    ctas_per_sm: int = 1
++    balance_static: bool = False
++    balance_one_wave: bool = False
++    low_row_fold: int = 0
++    low_row_fold_legacy: bool = False
++    low_row_split: bool = False
++    v_scale_layout: str = _DEFAULT_V_SCALE_LAYOUT
++    v_scale_direct: bool = False
++    v_qmul_padded: bool = False
++    k_token_rows: bool = False
++    mxfp8_early_dependent_launch: bool = False
++    mxfp8_lean_quant: bool = False
++    early_o_release: bool = False
++
++    def __post_init__(self) -> None:
++        # The values become compiler flags and the cache tag, so their types are exact (a bool is not an int here).
++        if type(self.ctas_per_sm) is not int or self.ctas_per_sm not in (1, 2):
++            raise ValueError("ctas_per_sm must be the int 1 or 2")
++        if type(self.low_row_fold) is not int or self.low_row_fold not in (0, 2, 3, 4):
++            raise ValueError("low_row_fold must be the int 0 or 2 to 4")
++        if type(self.v_scale_layout) is not str or self.v_scale_layout not in V_SCALE_LAYOUTS:
++            raise ValueError(f"v_scale_layout must be one of {V_SCALE_LAYOUTS}")
++        for field in fields(self):
++            if field.type in (bool, "bool") and type(getattr(self, field.name)) is not bool:
++                raise ValueError(f"{field.name} must be a bool")
++
++    @property
++    def tag(self) -> str:
++        """A short name of these options for cache directories, module and registry names."""
++        return "o" + hashlib.sha256(repr(self).encode()).hexdigest()[:12]
+ 
+ 
+ def _write_text_if_changed(path: Path, content: str) -> None:
++    """Publish ``content`` at ``path`` atomically: readers on other ranks see the old file or the new one, never a
++    partial write."""
+     if path.is_file() and path.read_text(encoding="utf-8") == content:
+         return
+-    path.write_text(content, encoding="utf-8")
++    with tempfile.NamedTemporaryFile(
++        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
++    ) as handle:
++        handle.write(content)
++    try:
++        os.replace(handle.name, path)
++    except OSError:
++        os.unlink(handle.name)
++        raise
+ 
+ 
+ @contextmanager
+@@ -128,13 +223,7 @@ def _source_digest() -> str:
+ 
+ 
+ def _cache_root() -> Path:
+-    root = Path(
+-        os.environ.get(
+-            "TORCH_EXTENSIONS_DIR",
+-            Path.home() / ".cache/torch_extensions",
+-        )
+-    ).expanduser()
+-    return root / "minimax_msa/attention_decode_q8kv4"
++    return _package_cache_root() / "attention_decode_q8kv4"
+ 
+ 
+ @cache
+@@ -152,7 +241,35 @@ def _supports_qmul4(arch: str) -> bool:
+         return _probe_qmul4(nvcc, arch, probe_dir)
+ 
+ 
+-def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
++@cache
++def _supports_qmul4_padded(arch: str) -> bool:
++    """Return whether the selected NVCC accepts QMUL4 with the byte-padded E2M1 operand."""
++
++    nvcc = _cuda_home() / "bin/nvcc"
++    probe_key = hashlib.sha256()
++    probe_key.update(str(nvcc.resolve()).encode())
++    probe_key.update(str(_cuda_version()).encode())
++    probe_key.update(arch.encode())
++    probe_key.update(_QMUL4_PADDED_PROBE_SOURCE.encode())
++    probe_dir = _cache_root() / "capability_probes" / probe_key.hexdigest()[:16]
++    with _build_lock(probe_dir):
++        return _probe_qmul4(nvcc, arch, probe_dir, _QMUL4_PADDED_PROBE_SOURCE)
++
++
++def _v_qmul_padded(dequant_mode: str, arch: str, options: DecodeBuildOptions) -> bool:
++    if not options.v_qmul_padded or dequant_mode != _QMUL4_DEQUANT:
++        return False
++    if _supports_qmul4_padded(arch):
++        return True
++    logger.warning(
++        "v_qmul_padded ignored: the selected NVCC does not accept the e2m1p4x4 QMUL4 operand",
++    )
++    return False
++
++
++def _probe_qmul4(
++    nvcc: Path, arch: str, probe_dir: Path, source: str = _QMUL4_PROBE_SOURCE
++) -> bool:
+     result_path = probe_dir / "qmul4.result"
+     if result_path.is_file():
+         return result_path.read_text(encoding="utf-8").strip() == "supported"
+@@ -160,7 +277,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+     probe_dir.mkdir(parents=True, exist_ok=True)
+     source_path = probe_dir / "qmul4_probe.cu"
+     object_path = probe_dir / f"qmul4_probe.{os.getpid()}.o"
+-    _write_text_if_changed(source_path, _QMUL4_PROBE_SOURCE)
++    _write_text_if_changed(source_path, source)
+     result = subprocess.run(
+         [
+             str(nvcc),
+@@ -178,7 +295,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+     supported = result.returncode == 0
+     if supported:
+         object_path.unlink(missing_ok=True)
+-    else:
++    elif source == _QMUL4_PROBE_SOURCE:
+         logger.info(
+             "Selected NVCC does not accept QMUL4 for SM%s; using FP16 dequant fallback",
+             arch,
+@@ -199,7 +316,19 @@ def _cache_dir(component: str, arch: str, dequant_mode: str) -> Path:
+     return _cache_root() / f"{component}_{dequant_mode}_{arch}_{_source_digest()}"
+ 
+ 
+-def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
++def _raw_kv_stages(arch: str, ctas_per_sm: int) -> int:
++    """Raw (TMA-landed) KV ring depth: 4 with two CTAs per SM, else 12 on SM107 and 8 otherwise."""
++    if ctas_per_sm == 2:
++        return 4
++    return 12 if arch == "107a" else 8
++
++
++def _nvcc_flags(
++    cache_dir: Path,
++    dequant_mode: str,
++    arch: str,
++    options: DecodeBuildOptions,
++) -> str:
+     include_dirs = [
+         _SM100_INCLUDE,
+         _SM100_INCLUDE / "common",
+@@ -233,7 +362,27 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+         "-use_fast_math",
+         "-DNDEBUG",
+         f"-DMINIMAX_MSA_Q8KV4_HAS_QMUL4={int(dequant_mode == _QMUL4_DEQUANT)}",
+-        f"-DMINIMAX_MSA_Q8KV4_RAW_KV_STAGES={12 if arch == '107a' else 8}",
++        f"-DMINIMAX_MSA_Q8KV4_RAW_KV_STAGES={_raw_kv_stages(arch, options.ctas_per_sm)}",
++        f"-DMSA_Q8KV4_CTAS_PER_SM={options.ctas_per_sm}",
++        f"-DMINIMAX_MSA_Q8KV4_V_SCALE_QUAD4={int(options.v_scale_layout == 'quad4')}",
++        *(["-DMSA_Q8KV4_V_SCALE_DIRECT=1"] if options.v_scale_direct else []),
++        *(
++            ["-DMSA_Q8KV4_MXFP8_EARLY_DEPENDENT_LAUNCH=1"]
++            if options.mxfp8_early_dependent_launch
++            else []
++        ),
++        *(["-DMSA_Q8KV4_MXFP8_LEAN_QUANT=1"] if options.mxfp8_lean_quant else []),
++        *(["-DMSA_Q8KV4_EARLY_O_RELEASE=1"] if options.early_o_release else []),
++        *(
++            ["-DMSA_Q8KV4_V_QMUL_PADDED=1"]
++            if _v_qmul_padded(dequant_mode, arch, options)
++            else []
++        ),
++        *(
++            ["-DMSA_Q8KV4_K_TOKEN_ROWS=1"]
++            if options.k_token_rows and dequant_mode == _QMUL4_DEQUANT
++            else []
++        ),
+         "-Xptxas",
+         "-O3",
+         "-Xcompiler",
+@@ -244,7 +393,7 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+ 
+ def _run_ninja(cache_dir: Path, label: str) -> None:
+     started_at = time.time()
+-    result = subprocess.run(
++    result = subprocess.run(  # nosec B607 - fixed argv (ninja from PATH), no shell
+         ["ninja", "-j1"],
+         cwd=cache_dir,
+         capture_output=True,
+@@ -266,6 +415,7 @@ def _write_ninja(
+     sources: list[Path],
+     dequant_mode: str,
+     arch: str,
++    options: DecodeBuildOptions,
+ ) -> None:
+     nvcc = _cuda_home() / "bin/nvcc"
+     objects = [cache_dir / f"source_{index}.o" for index in range(len(sources))]
+@@ -276,7 +426,7 @@ def _write_ninja(
+     content = f"""ninja_required_version = 1.5
+ 
+ nvcc = {nvcc}
+-nvcc_flags = {_nvcc_flags(cache_dir, dequant_mode, arch)}
++nvcc_flags = {_nvcc_flags(cache_dir, dequant_mode, arch, options)}
+ 
+ rule nvcc_compile
+   command = $nvcc $nvcc_flags -MMD -MF $out.d -c $in -o $out
+@@ -304,20 +454,24 @@ class JitSpec:
+     target_arch: str
+     gqa_ratio: int = 16
+     output_mode: str = "bf16"
++    options: DecodeBuildOptions = DecodeBuildOptions()
++
++    @property
++    def _component(self) -> str:
++        return (
++            f"{self.variant_name}_gqa{self.gqa_ratio}_{self.output_mode}"
++            f"_{self.options.tag}"
++        )
+ 
+     @property
+     def uri(self) -> str:
+         return (
+-            f"{self.variant_name}_gqa{self.gqa_ratio}_{self.output_mode}_{self.dequant_mode}_"
++            f"{self._component}_{self.dequant_mode}_"
+             f"{self.target_arch}_{_source_digest()}"
+         )
+ 
+     def build_and_load(self):
+-        cache_dir = _cache_dir(
+-            f"{self.variant_name}_gqa{self.gqa_ratio}_{self.output_mode}",
+-            self.target_arch,
+-            self.dequant_mode,
+-        )
++        cache_dir = _cache_dir(self._component, self.target_arch, self.dequant_mode)
+         with _build_lock(cache_dir):
+             return self._build_and_load_locked(cache_dir)
+ 
+@@ -354,6 +508,7 @@ class JitSpec:
+             [inst_cu, run_cu],
+             self.dequant_mode,
+             self.target_arch,
++            self.options,
+         )
+         _run_ninja(cache_dir, f"{self.variant_name} JIT module")
+ 
+@@ -376,6 +531,7 @@ def gen_jit_spec(
+     gqa_ratio: int = 16,
+     device=None,
+     output_mode: str = "bf16",
++    options: DecodeBuildOptions = DecodeBuildOptions(),
+ ) -> JitSpec:
+     if int(topk) != 16:
+         raise ValueError(f"Q8KV4 decode attention requires TopK 16, got {topk}")
+@@ -391,6 +547,7 @@ def gen_jit_spec(
+         arch,
+         gqa_ratio,
+         output_mode,
++        options,
+     )
+ 
+ 
+@@ -409,11 +566,13 @@ class _VariantManager:
+ 
+     def get(
+         self, *, topk: int, split_kv: bool, gqa_ratio: int = 16,
+-        output_mode: str = "bf16", device=None
++        output_mode: str = "bf16", device=None,
++        options: DecodeBuildOptions = DecodeBuildOptions(),
+     ) -> _VariantWrapper:
+         spec = gen_jit_spec(
+             topk=topk, split_kv=split_kv, gqa_ratio=gqa_ratio,
+-            output_mode=output_mode, device=device
++            output_mode=output_mode, device=device,
++            options=options,
+         )
+         cached = self._loaded.get(spec.uri)
+         if cached is not None:
+@@ -438,18 +597,22 @@ def get_fmha_fwd_variant(
+     gqa_ratio: int = 16,
+     device=None,
+     output_mode: str = "bf16",
++    options: DecodeBuildOptions = DecodeBuildOptions(),
+ ):
+     return _variant_manager.get(
+         topk=topk, split_kv=split_kv, gqa_ratio=gqa_ratio,
+-        output_mode=output_mode, device=device
++        output_mode=output_mode, device=device,
++        options=options,
+     )
+ 
+ 
+-def _build_fixed_module(component: str, source: Path, label: str, arch: str):
++def _build_fixed_module(
++    component: str, source: Path, label: str, arch: str, options: DecodeBuildOptions
++):
+     import tvm_ffi
+ 
+     dequant_mode = _dequant_mode(arch)
+-    cache_dir = _cache_dir(component, arch, dequant_mode)
++    cache_dir = _cache_dir(f"{component}_{options.tag}", arch, dequant_mode)
+     with _build_lock(cache_dir):
+         so_path = cache_dir / f"{component}.so"
+         _write_ninja(
+@@ -458,6 +621,7 @@ def _build_fixed_module(component: str, source: Path, label: str, arch: str):
+             [source],
+             dequant_mode,
+             arch,
++            options,
+         )
+         _run_ninja(cache_dir, label)
+         return tvm_ffi.load_module(str(so_path))
+@@ -467,38 +631,42 @@ _plan_modules = {}
+ _plan_lock = threading.Lock()
+ 
+ 
+-def get_plan_fn(device=None):
++def get_plan_fn(device=None, options: DecodeBuildOptions = DecodeBuildOptions()):
+     arch = _target_arch(device)
+-    if arch in _plan_modules:
+-        return _plan_modules[arch]
++    key = (arch, options)
++    if key in _plan_modules:
++        return _plan_modules[key]
+     with _plan_lock:
+-        if arch not in _plan_modules:
+-            _plan_modules[arch] = _build_fixed_module(
++        if key not in _plan_modules:
++            _plan_modules[key] = _build_fixed_module(
+                 "decode_attention_plan",
+                 _SOURCES / "decode_attention_plan.cu",
+                 "Q8KV4 decode attention plan module",
+                 arch,
++                options,
+             )
+-    return _plan_modules[arch]
++    return _plan_modules[key]
+ 
+ 
+ _reduction_modules = {}
+ _reduction_lock = threading.Lock()
+ 
+ 
+-def get_reduction_module(device=None):
++def get_reduction_module(device=None, options: DecodeBuildOptions = DecodeBuildOptions()):
+     arch = _target_arch(device)
+-    if arch in _reduction_modules:
+-        return _reduction_modules[arch]
++    key = (arch, options)
++    if key in _reduction_modules:
++        return _reduction_modules[key]
+     with _reduction_lock:
+-        if arch not in _reduction_modules:
+-            _reduction_modules[arch] = _build_fixed_module(
++        if key not in _reduction_modules:
++            _reduction_modules[key] = _build_fixed_module(
+                 "decode_attention_reduction",
+                 _SOURCES / "decode_attention_reduction.cu",
+                 "Q8KV4 decode attention reduction module",
+                 arch,
++                options,
+             )
+-    return _reduction_modules[arch]
++    return _reduction_modules[key]
+ 
+ 
+ def _clear_loaded_extensions() -> None:
+@@ -508,6 +676,8 @@ def _clear_loaded_extensions() -> None:
+ 
+ 
+ __all__ = [
++    "V_SCALE_LAYOUTS",
++    "DecodeBuildOptions",
+     "JitSpec",
+     "gen_jit_spec",
+     "get_fmha_fwd_variant",
+diff --git a/inference/msa_v1/indexer/__init__.py b/inference/msa_v1/indexer/__init__.py
+index 8eac6c7..b69207f 100644
+--- a/inference/msa_v1/indexer/__init__.py
++++ b/inference/msa_v1/indexer/__init__.py
+@@ -1,3 +1,3 @@
+ """Paged inference indexer wrappers."""
+ 
+-__all__ = ["decode", "prefill"]
++__all__ = ["decode"]
+diff --git a/inference/msa_v1/indexer/decode/__init__.py b/inference/msa_v1/indexer/decode/__init__.py
+index 37c495e..994c825 100644
+--- a/inference/msa_v1/indexer/decode/__init__.py
++++ b/inference/msa_v1/indexer/decode/__init__.py
+@@ -2,4 +2,4 @@
+ 
+ from .plan import BatchDecodeIndexerPlan
+ 
+-__all__ = ["BatchDecodeIndexerPlan", "q8kv4", "q8kv8"]
++__all__ = ["BatchDecodeIndexerPlan", "q8kv4"]
+diff --git a/inference/msa_v1/indexer/decode/plan.py b/inference/msa_v1/indexer/decode/plan.py
+index 345f929..1de8f87 100644
+--- a/inference/msa_v1/indexer/decode/plan.py
++++ b/inference/msa_v1/indexer/decode/plan.py
+@@ -9,10 +9,12 @@ import cutlass.cute as cute  # noqa: PLR0402
+ import torch
+ from cutlass.cute.runtime import from_dlpack
+ 
+-from inference.msa_v1.indexer._common.topk_select.interface import MAXIMUM_COLUMNS
+-
+ from .plan_kernel import DecodeIndexerPlanSm100
+ 
++# The column limit of the indexer's top-k select (indexer/_common/topk_select upstream, not part of
++# this tree); a decode row spans at most this many pages.
++MAXIMUM_COLUMNS = 16384
++
+ try:
+     import tvm_ffi
+ except ImportError:
+@@ -22,6 +24,25 @@ logger = logging.getLogger(__name__)
+ _COMPILE_CACHE: dict[tuple, object] = {}
+ 
+ 
++def _current_capture() -> tuple[int, int] | None:
++    """The ID of the CUDA Graph capture that the current stream records into and the stream's handle,
++    None outside capture.
++
++    Streams forked into one capture share its ID; IDs are unique over the lifetime of the process.
++    """
++    if not torch.cuda.is_current_stream_capturing():
++        return None
++    from cuda.bindings import runtime as cudart
++
++    stream = torch.cuda.current_stream().cuda_stream
++    error, status, capture_id, *_ = cudart.cudaStreamGetCaptureInfo(stream)
++    if error != cudart.cudaError_t.cudaSuccess:
++        raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {error}")
++    if status != cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive:
++        raise RuntimeError(f"the current stream's capture is not active: {status}")
++    return int(capture_id), int(stream)
++
++
+ class BatchDecodeIndexerPlan:
+     """Own one step's logical schedule, shared read-only by layer wrappers.
+ 
+@@ -133,7 +154,11 @@ class BatchDecodeIndexerPlan:
+                 )
+             logger.info("Compiled decode plan in %.3fs", time.perf_counter() - started)
+         self._compiled = _COMPILE_CACHE[key]
++        # Whether an update ran outside capture. Until one has, run() is allowed only on a stream that
++        # recorded an update earlier in the same CUDA Graph capture: the (capture ID, stream handle)
++        # pairs of those updates. Capture IDs are unique for the process.
+         self._initialized = False
++        self._update_captures: set[tuple[int, int]] = set()
+ 
+     @staticmethod
+     def workspace_size(batch_size, *, num_index_heads=1, query_length=8, device=None):
+@@ -152,15 +177,44 @@ class BatchDecodeIndexerPlan:
+         ) * 4
+ 
+     def update(self):
+-        """Refresh metadata without allocation, compilation or host synchronization."""
++        """Refresh metadata without allocation, compilation or host synchronization.
++
++        The update is one kernel on the current stream. A wrapper ``run()`` that reads it must be
++        ordered after it on the device: on the same stream, or on another stream that waits on a CUDA
++        event recorded after the update (in a CUDA Graph capture, an event edge between the two forked
++        streams). Sharing a capture is not enough: a ``run()`` on a sibling stream forked into the same
++        capture without such an edge may read the metadata before the update writes it.
++        """
+         context = tvm_ffi.use_torch_stream() if tvm_ffi is not None else nullcontext()
+         with torch.cuda.device(self.device), context:
+             self._compiled(*self._tensors, *self._args)
+-        self._initialized = True
++            if not self._initialized:
++                capture = _current_capture()
++                if capture is None:
++                    self._initialized = True
++                    self._update_captures.clear()
++                else:
++                    self._update_captures.add(capture)
+ 
+     def _require_updated(self):
+-        if not self._initialized:
+-            raise RuntimeError("shared_plan.update() must precede run()")
++        """Refuse a run() that would read scheduler data no update has written before it.
++
++        Data is in place after an update that ran outside capture, or, within one CUDA Graph capture,
++        after an update recorded earlier on the same stream of that capture: a graph replays its own
++        update before its run(), whereas an update recorded in another graph is written only when that
++        graph replays. Before the first update outside capture, a run() on another stream of the capture
++        is refused, because event edges between the streams are not checked. After it, this check
++        passes and the caller keeps the ordering that ``update()`` documents.
++        """
++        if self._initialized:
++            return
++        with torch.cuda.device(self.device):
++            capture = _current_capture()
++        if capture is None or capture not in self._update_captures:
++            raise RuntimeError(
++                "shared_plan.update() must precede run(): run an update outside CUDA Graph capture "
++                "first, or record one earlier on the same stream of the same capture"
++            )
+ 
+     def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
+         if (
+diff --git a/inference/msa_v1/indexer/decode/q8kv4/__init__.py b/inference/msa_v1/indexer/decode/q8kv4/__init__.py
+index 41da08b..96a282b 100644
+--- a/inference/msa_v1/indexer/decode/q8kv4/__init__.py
++++ b/inference/msa_v1/indexer/decode/q8kv4/__init__.py
+@@ -1,6 +1,6 @@
+ """SM100-family Q8KV4 paged decode indexer."""
+ 
+-from inference.msa_v1.indexer.decode.q8kv4.interface import (
++from ....indexer.decode.q8kv4.interface import (
+     BatchDecodeIndexerWithPagedKVCacheWrapper,
+ )
+ 
+diff --git a/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp b/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
+index b47f591..1c00721 100644
+--- a/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
++++ b/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
+@@ -78,18 +78,27 @@ template <class Traits> struct IndexerGemmRunner {
+                       scale_strides, scale_box, CU_TENSOR_MAP_SWIZZLE_NONE);
+   }
+ 
++  // The dynamic shared memory limit is a per-device function attribute: every device a process
++  // launches on opts in once.
++  static constexpr int kMaxDevices = 64;
++
+   static cudaError_t initialize() {
+-    static std::once_flag attribute_once;
+-    static cudaError_t attribute_status = cudaSuccess;
+-    std::call_once(attribute_once, [] {
+-      attribute_status = cudaFuncSetAttribute(indexer_gemm_kernel<Traits>,
+-                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                              Kernel::kSharedStorageBytes);
+-    });
+-    if (attribute_status != cudaSuccess) {
+-      return attribute_status;
++    int device = 0;
++    cudaError_t const device_status = cudaGetDevice(&device);
++    if (device_status != cudaSuccess) {
++      return device_status;
+     }
+-    return cudaSuccess;
++    if (device < 0 || device >= kMaxDevices) {
++      return cudaErrorInvalidDevice;
++    }
++    static std::once_flag attribute_once[kMaxDevices];
++    static cudaError_t attribute_status[kMaxDevices];
++    std::call_once(attribute_once[device], [device] {
++      attribute_status[device] = cudaFuncSetAttribute(indexer_gemm_kernel<Traits>,
++                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                                      Kernel::kSharedStorageBytes);
++    });
++    return attribute_status[device];
+   }
+ 
+   static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
+diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
+index 4850a0f..5eac5b9 100644
+--- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
++++ b/inference/msa_v1/indexer/decode/q8kv4/interface.py
+@@ -4,15 +4,11 @@ from __future__ import annotations
+ 
+ import torch
+ 
+-from inference.msa_v1.indexer._common.topk_select import _topk_select
+-from inference.msa_v1.indexer._common.topk_select.interface import (
+-    MAXIMUM_COLUMNS as _MAXIMUM_PAGES,
+-)
+-from inference.msa_v1.indexer.decode.plan import BatchDecodeIndexerPlan
+-from inference.msa_v1.indexer.decode.q8kv4.jit import load_extension
++from ....indexer.decode.plan import MAXIMUM_COLUMNS as _MAXIMUM_PAGES
++from ....indexer.decode.plan import BatchDecodeIndexerPlan
++from ....indexer.decode.q8kv4.jit import load_extension
+ 
+ _PAGE_SIZE = 128
+-_TOP_K = 16
+ 
+ 
+ def _check_workspace_buffer(workspace_buffer: torch.Tensor) -> None:
+@@ -61,6 +57,11 @@ class _BatchDecodeProxyScoreWrapper:
+ 
+     A wrapper instance is not safe for concurrent use from multiple streams.
+     Use one wrapper per concurrent stream.
++
++    Capture ``run()`` in CUDA Graphs only in CUDA Graph mode. There, the first ``plan()`` fixes the
++    plan, the index heads and the query length for the wrapper lifetime, so a later ``plan()`` never
++    replaces or frees the buffers a captured graph reads. Outside it, ``plan()`` binds the given
++    metadata and builds a new owned plan whenever the bound lengths change.
+     """
+ 
+     def __init__(
+@@ -135,6 +136,17 @@ class _BatchDecodeProxyScoreWrapper:
+             raise ValueError("num_index_heads must be 1, 2, or 4")
+         if type(query_length) is not int or not 1 <= query_length <= 16:
+             raise ValueError("query_length must be an integer in [1, 16]")
++        if self._use_cuda_graph and self._shared_plan is not None:
++            fixed_plan = None if self._owned_plan is not None else self._shared_plan
++            if (
++                shared_plan is not fixed_plan
++                or num_index_heads != self._num_index_heads
++                or query_length != self._query_length
++            ):
++                raise ValueError(
++                    "CUDA Graph mode fixes the shared plan, num_index_heads and query_length "
++                    "for the wrapper lifetime"
++                )
+         self._query_length = query_length
+         self._num_index_heads = num_index_heads
+         _check_metadata(page_table, seq_lens)
+@@ -218,7 +230,12 @@ class _BatchDecodeProxyScoreWrapper:
+         *,
+         out: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        """Run one layer using the metadata prepared by :meth:`plan`."""
++        """Run one layer using the metadata prepared by :meth:`plan`.
++
++        Capture is allowed only in CUDA Graph mode. The scheduler data this reads is written by the
++        plan's ``update()``, so on the device ``run()`` must come after that update: on the same
++        stream, or on a stream that waits on a CUDA event recorded after it.
++        """
+ 
+         if (
+             self._page_table is None
+@@ -230,6 +247,10 @@ class _BatchDecodeProxyScoreWrapper:
+             or self._sm_count is None
+         ):
+             raise RuntimeError("plan() must be called before run()")
++        if not self._use_cuda_graph and _is_capturing(self._device):
++            raise RuntimeError(
++                "run() may be captured in a CUDA Graph only with use_cuda_graph=True"
++            )
+         self._shared_plan._require_updated()
+         if not q.is_cuda:
+             raise ValueError("q must be a CUDA tensor")
+@@ -243,7 +264,7 @@ class _BatchDecodeProxyScoreWrapper:
+         if q.device != self._device:
+             raise ValueError("q must be on the planned metadata device")
+         if out is None:
+-            if _is_capturing(q.device):
++            if self._use_cuda_graph and _is_capturing(q.device):
+                 raise RuntimeError(
+                     "CUDA Graph capture requires a preallocated out tensor"
+                 )
+@@ -273,7 +294,13 @@ class _BatchDecodeProxyScoreWrapper:
+ 
+ 
+ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+-    """Compose Q8KV4 proxy scores with the forced-tail TopK selection."""
++    """Plan the Q8KV4 proxy scores of a decode step.
++
++    TensorRT-LLM: this package stages the proxy-score stage only, not upstream's TopK selector, so the
++    wrapper has no ``run()``. After ``plan()``, the caller scores a layer with the planned proxy-score
++    wrapper into the planned score buffer and selects pages from the scores and the planned valid-page
++    counts with its own TopK.
++    """
+ 
+     def __init__(
+         self,
+@@ -291,7 +318,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+         )
+         self._proxy_scores: torch.Tensor | None = None
+         self._num_valid_pages: torch.Tensor | None = None
+-        self._topk_indices: torch.Tensor | None = None
+ 
+     @staticmethod
+     def workspace_size(batch_size: int) -> int:
+@@ -308,7 +334,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+         query_length: int = 8,
+         shared_plan: BatchDecodeIndexerPlan | None = None,
+     ) -> None:
+-        """Prepare reusable metadata, scores, lengths, and TopK output."""
++        """Prepare reusable metadata, the score buffer and the valid-page counts."""
+ 
+         self._proxy_score.plan(
+             page_table,
+@@ -335,58 +361,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+                 dtype=torch.float32,
+                 **options,
+             )
+-        row_count = batch_size * self._query_length
+         self._num_valid_pages = self._proxy_score._shared_plan._num_valid_pages
+-        if (
+-            self._topk_indices is None
+-            or self._topk_indices.shape != (num_index_heads, row_count, _TOP_K)
+-            or self._topk_indices.device != page_table.device
+-        ):
+-            self._topk_indices = torch.empty(
+-                (num_index_heads, row_count, _TOP_K),
+-                dtype=torch.int32,
+-                **options,
+-            )
+-
+-    def run(
+-        self,
+-        q: torch.Tensor,
+-        paged_k_cache: torch.Tensor,
+-        *,
+-        k_scale: torch.Tensor,
+-        out: torch.Tensor | None = None,
+-    ) -> torch.Tensor:
+-        """Return forced-tail TopK logical page indices for one layer."""
+-
+-        if (
+-            self._proxy_scores is None
+-            or self._num_valid_pages is None
+-            or self._topk_indices is None
+-        ):
+-            raise RuntimeError("plan() must be called before run()")
+-        topk_out = self._topk_indices if out is None else out
+-        if (
+-            topk_out.shape != self._topk_indices.shape
+-            or topk_out.dtype is not torch.int32
+-            or topk_out.device != self._topk_indices.device
+-            or not topk_out.is_contiguous()
+-        ):
+-            raise ValueError(
+-                "out must be contiguous int32 [H, batch * Q, 16] on the planned device"
+-            )
+-        proxy_scores = self._proxy_score.run(
+-            q,
+-            paged_k_cache,
+-            k_scale,
+-            out=self._proxy_scores,
+-        )
+-        _topk_select(
+-            proxy_scores.view(-1, proxy_scores.shape[-1]),
+-            self._num_valid_pages.view(-1),
+-            out=topk_out.view(-1, _TOP_K),
+-            compact_grid=True,
+-        )
+-        return topk_out
+ 
+ 
+ __all__ = ["BatchDecodeIndexerWithPagedKVCacheWrapper"]
+diff --git a/inference/msa_v1/indexer/decode/q8kv4/jit.py b/inference/msa_v1/indexer/decode/q8kv4/jit.py
+index 6102d61..269a402 100644
+--- a/inference/msa_v1/indexer/decode/q8kv4/jit.py
++++ b/inference/msa_v1/indexer/decode/q8kv4/jit.py
+@@ -5,8 +5,9 @@ from __future__ import annotations
+ import hashlib
+ import logging
+ import os
+-import subprocess
++import subprocess  # nosec B404
+ import sys
++import tempfile
+ import time
+ from dataclasses import dataclass
+ from functools import cache, lru_cache
+@@ -15,11 +16,12 @@ from pathlib import Path
+ import jinja2
+ from torch.utils import cpp_extension
+ 
+-from inference.msa_v1._build_utils import cuda_home as _cuda_home
+-from inference.msa_v1._build_utils import cutlass_root as _cutlass_root
+-from inference.msa_v1._build_utils import require_cuda_version
+-from inference.msa_v1._build_utils import target_arch as _resolve_target_arch
+-from inference.msa_v1._build_utils import torch_cuda_arch as _resolve_torch_arch
++from ...._build_utils import cache_root as _package_cache_root
++from ...._build_utils import cuda_home as _cuda_home
++from ...._build_utils import cutlass_root as _cutlass_root
++from ...._build_utils import require_cuda_version
++from ...._build_utils import target_arch as _resolve_target_arch
++from ...._build_utils import torch_cuda_arch as _resolve_torch_arch
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -86,19 +88,23 @@ def _source_digest() -> str:
+ 
+ 
+ def _cache_root() -> Path:
+-    root = Path(
+-        os.environ.get(
+-            "TORCH_EXTENSIONS_DIR",
+-            Path.home() / ".cache/torch_extensions",
+-        )
+-    ).expanduser()
+-    return root / "minimax_msa/indexer_decode_qh_tiles_v1_q8kv4"
++    return _package_cache_root() / "indexer_decode_qh_tiles_v1_q8kv4"
+ 
+ 
+ def _write_text_if_changed(path: Path, content: str) -> None:
++    """Publish ``content`` at ``path`` atomically: readers on other ranks see the old file or the new one, never a
++    partial write."""
+     if path.is_file() and path.read_text(encoding="utf-8") == content:
+         return
+-    path.write_text(content, encoding="utf-8")
++    with tempfile.NamedTemporaryFile(
++        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
++    ) as handle:
++        handle.write(content)
++    try:
++        os.replace(handle.name, path)
++    except OSError:
++        os.unlink(handle.name)
++        raise
+ 
+ 
+ @cache
+@@ -195,7 +201,7 @@ class JitSpec:
+             ),
+         )
+ 
+-        module_name = f"minimax_msa_{self.uri}"
++        module_name = f"mv2_m31_msa_v1_{self.uri}"
+         sources = [
+             _API / "indexer_gemm_api.cpp",
+             _API / "indexer_gemm_binding.cpp",
+@@ -209,9 +215,7 @@ class JitSpec:
+         ]
+         started_at = time.time()
+         previous_cuda_home = cpp_extension.CUDA_HOME
+-        previous_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
+         cpp_extension.CUDA_HOME = str(_cuda_home())
+-        os.environ["TORCH_CUDA_ARCH_LIST"] = _torch_arch(self.target_arch)
+         try:
+             extension = cpp_extension.load(
+                 name=module_name,
+@@ -235,6 +239,8 @@ class JitSpec:
+                     "--expt-extended-lambda",
+                     "-static-global-template-stub=false",
+                     "-Xptxas=-O3",
++                    # The target architecture; given here, the builder adds no arch flags of its own.
++                    f"-gencode=arch=compute_{self.target_arch},code=sm_{self.target_arch}",
+                     f"-DMINIMAX_MSA_Q8KV4_INDEXER_HAS_QMUL4={int(self.dequant_mode == _QMUL4_DEQUANT)}",
+                 ],
+                 extra_ldflags=[
+@@ -247,10 +253,6 @@ class JitSpec:
+             )
+         finally:
+             cpp_extension.CUDA_HOME = previous_cuda_home
+-            if previous_arch_list is None:
+-                os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+-            else:
+-                os.environ["TORCH_CUDA_ARCH_LIST"] = previous_arch_list
+         logger.info(
+             "Compiled inference.msa_v1.indexer.decode.q8kv4 in %.1fs",
+             time.time() - started_at,

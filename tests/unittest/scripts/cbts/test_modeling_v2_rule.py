@@ -493,7 +493,7 @@ def test_k3_family_paths_select_kernel_collective_and_host_tests(rule, relative)
     prefix = "unittest/_torch/modeling_v2/models/kimi_k3_vl"
     kernel_tests = {
         f"{prefix}/ops/comm/test_k3_mnnvl_comm.py",
-        f"{prefix}/kernels/k3_sandwich/test_k3_sandwich.py",
+        f"{prefix}/kernels/k3_fused_moe/test_k3_moe_front.py",
     }
     matrix = f"{prefix}/ops/comm/test_modeling_v2_mnnvl_allgather_split_op_matrix.py"
     norm = f"{prefix}/ops/norm/test_modeling_v2_attn_res_rmsnorm_fwd.py"
@@ -549,16 +549,23 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
     expected = files("") - (gr100 - other_gpu)
     # The 4-GPU MNNVL tests, by path under the family's unit directory: they run on GB300. Every other GPU test runs on
     # B300, except the two sets below.
-    collective_tests = {
-        "kernels/k3_fused_moe/test_k3_fused_moe_push.py",
+    post_merge_collectives = {
         "kernels/k3_fused_moe/test_k3_latent_reduce.py",
-        "kernels/k3_fused_moe/test_k3_moe_front.py",
         "kernels/k3_sandwich/test_k3_sandwich.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_markov/test_k3_markov.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept_sharded.py",
+        "ops/comm/test_core_allreduce.py",
+        "ops/comm/test_k3_lamport_ar_ull.py",
+        "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
+        *files("kernels/k3r_comm"),
+    }
+    collective_tests = {
+        *post_merge_collectives,
+        "kernels/k3_fused_moe/test_k3_fused_moe_push.py",
+        "kernels/k3_fused_moe/test_k3_moe_front.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/kernels/k3_moe_engines/test_k3_moe_push.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_modeling_v2_kimi_k3_decode_comm_tp16_moetp16ep1_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_modeling_v2_kimi_k3_decode_moe_tp16_moetp16ep1_op_matrix.py",
-        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_markov/test_k3_markov.py",
-        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept_sharded.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_markov_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_sandwich_plain_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_spec_accept_op_matrix.py",
@@ -574,11 +581,20 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "ops/moe/test_modeling_v2_k3_moe_front_op_matrix.py",
         "test_modeling_v2_mnnvl_mcast_workspace_op_matrix.py",
         "kimi_k3_nvfp4__sm_107__dep16/test_k3_megamoe.py",
-        "ops/comm/test_core_allreduce.py",
-        "ops/comm/test_k3_lamport_ar_ull.py",
-        "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
-        *files("kernels/k3r_comm"),
     }
+    post_merge_tests = {
+        *post_merge_collectives,
+        "kernels/k3_fused_moe/test_k3_moe_wide.py",
+        "kernels/k3_kda_attn/test_k3_kda_attn.py",
+        "kernels/k3_kda_attn/test_k3_kda_decode_attn.py",
+        "kernels/k3_kda_verify/test_k3_kda_verify.py",
+        "kernels/k3_mla/test_k3_mla_attn.py",
+        "kernels/k3_mla/test_k3_mla_q.py",
+        "kernels/k3_situ_and_mul/test_k3_situ_and_mul.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept.py",
+    }
+    assert post_merge_tests <= expected, post_merge_tests - expected
     assert collective_tests <= expected, collective_tests - expected
     # The tests that run on the MXFP4 targets' SM (sm_100; B300 is sm_103): one B200. Their kernels are certified on
     # sm_100 only, except the parity test of the family's attention-residual CUDA against the built-in ops.
@@ -597,7 +613,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "ops/comm/test_modeling_v2_k3_allreduce_fallback_op_matrix.py",
     }
     assert sm100_tests | non_mnnvl_tests <= expected, (sm100_tests | non_mnnvl_tests) - expected
-    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy")
+    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy", include_post_merge=True)
     seen = set()
     for block in index.blocks:
         for entry in block.tests:
@@ -620,28 +636,29 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
                 assert name not in seen, (block.yaml_stem, name)
                 seen.add(name)
                 if block.yaml_stem == "l0_cpu":
+                    assert name not in post_merge_tests
                     assert name not in collective_tests | sm100_tests | non_mnnvl_tests, (
                         block.yaml_stem,
                         name,
                     )
                     continue
-                multi = name in collective_tests
-                post_merge = multi and block.yaml_stem == "l0_gb300_multi_gpus"
+                post_merge = name in post_merge_tests
                 if name in sm100_tests:
                     yaml_stem, count = "l0_b200", 1
                 elif name in non_mnnvl_tests:
                     yaml_stem, count = "l0_dgx_b200", 4
-                elif multi:
+                elif name in post_merge_collectives:
+                    yaml_stem, count = "l0_gb300_multi_gpus", 4
+                elif name in collective_tests:
                     yaml_stem, count = "l0_gb300", 4
                 else:
                     yaml_stem, count = "l0_b300", 1
-                assert post_merge or block.yaml_stem == yaml_stem, name
+                assert block.yaml_stem == yaml_stem, name
                 assert block.condition["ranges"]["system_gpu_count"] == {"gte": count, "lte": count}
                 assert block.condition["terms"]["stage"] == (
                     "post_merge" if post_merge else "pre_merge"
                 )
-                # The parsed stages are the pre-merge L0 stages.
-                assert post_merge or any(
+                assert any(
                     stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
                     for stage in stages.values()
                 ), (block.yaml_stem, name)

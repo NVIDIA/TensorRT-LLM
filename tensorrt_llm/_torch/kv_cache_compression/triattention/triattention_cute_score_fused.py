@@ -1242,6 +1242,10 @@ class _TriAttentionScoreKernel:
             cute.arch.dealloc_tmem(tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
 
 
+_TriAttentionScoreKernel.kernel.set_name_prefix(
+    _TriAttentionScoreKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
 _COMPILED_KERNELS: dict[tuple, object] = {}
 _COMPILE_LOCK = threading.Lock()
 

@@ -19,6 +19,38 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...flashinfer_utils import get_env_enable_pdl
+
+_SM103_SUPPORTED_CACHE: dict[int, bool] = {}
+
+
+@torch._dynamo.assume_constant_result
+def _probe_engram_sm103_supported(device_index: int) -> bool:
+    cached = _SM103_SUPPORTED_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
+    if op is None:
+        supported = False
+    else:
+        with torch.cuda.device(device_index):
+            supported = bool(op())
+    _SM103_SUPPORTED_CACHE[device_index] = supported
+    return supported
+
+
+def engram_sm103_supported(device: torch.device | int | None = None) -> bool:
+    """Cached probe for whether SM103 Engram CUDA kernels are available on ``device``."""
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, torch.device):
+        dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    else:
+        dev_idx = int(device)
+    return _probe_engram_sm103_supported(dev_idx)
+
 
 @triton.jit
 def _engram_gate_kernel(
@@ -86,6 +118,126 @@ def _engram_gate_kernel(
     if ADD_RESIDUAL:
         output = hidden + output
     tl.store(output_ptr + (token * HC + head) * DIM + dim, output, valid)
+
+
+def _launch_triton_engram_gate(
+    hidden_states: torch.Tensor,
+    kv: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+    add_residual: bool,
+    norm_weight_product: torch.Tensor | None,
+) -> None:
+    tokens, hc, dim = hidden_states.shape
+    use_precomputed = (
+        norm_weight_product is not None
+        and add_residual
+        and (hc, dim) == (4, 5120)
+        and hidden_states.dtype == kv.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and kv.is_contiguous()
+        and norm_weight_product.is_contiguous()
+        and torch.cuda.get_device_capability(hidden_states.device) in ((10, 3), (10, 7))
+    )
+    # Keep SM107's original reduction layout when using the cached product.
+    use_four_warps = use_precomputed and torch.cuda.get_device_capability(hidden_states.device) == (
+        10,
+        3,
+    )
+    gate_weight = norm_weight_product if use_precomputed else query_weight
+    launch_options = {"maxnreg": 96} if use_four_warps else {}
+    _engram_gate_kernel[(tokens * hc,) if use_precomputed else (tokens, hc)](
+        hidden_states,
+        kv,
+        gate_weight,
+        key_weight,
+        output,
+        *hidden_states.stride(),
+        *kv.stride(),
+        *gate_weight.stride(),
+        *key_weight.stride(),
+        EPS=eps,
+        HC=hc,
+        DIM=dim,
+        BLOCK=triton.next_power_of_2(dim),
+        ADD_RESIDUAL=add_residual,
+        PRECOMPUTED_WEIGHT=use_precomputed,
+        num_warps=4 if use_four_warps or dim < 4096 else 8,
+        enable_fp_fusion=False,
+        **launch_options,
+    )
+
+
+_engram_gate_dispatch_lib = torch.library.Library("trtllm", "FRAGMENT")
+_engram_gate_dispatch_lib.define(
+    "engram_gate_sm103_dispatch("
+    "Tensor(a) hidden, Tensor kv, Tensor weight_prod, Tensor query_weight, Tensor key_weight, "
+    "Tensor(a!) output, float eps, bool add_residual, bool use_pdl) -> ()"
+)
+
+
+def _engram_gate_sm103_dispatch_cuda(
+    hidden: torch.Tensor,
+    kv: torch.Tensor,
+    weight_prod: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+    add_residual: bool,
+    use_pdl: bool,
+) -> None:
+    h_ptr = hidden.data_ptr()
+    k_ptr = kv.data_ptr()
+    w_ptr = weight_prod.data_ptr()
+    o_ptr = output.data_ptr()
+    nbytes = hidden.nbytes
+    exact_inplace = o_ptr == h_ptr
+    partial_overlap = (not exact_inplace) and (o_ptr < h_ptr + nbytes and h_ptr < o_ptr + nbytes)
+    aligned = ((h_ptr | k_ptr | o_ptr) & 31) == 0 and (w_ptr & 15) == 0
+    if aligned and not partial_overlap:
+        torch.ops.trtllm.engram_gate_sm103(
+            hidden,
+            kv,
+            weight_prod,
+            output,
+            eps,
+            add_residual,
+            use_pdl,
+        )
+        return
+    if partial_overlap:
+        tmp = torch.empty_like(output)
+        _launch_triton_engram_gate(
+            hidden, kv, query_weight, key_weight, tmp, eps, add_residual, weight_prod
+        )
+        output.copy_(tmp)
+        return
+    _launch_triton_engram_gate(
+        hidden, kv, query_weight, key_weight, output, eps, add_residual, weight_prod
+    )
+
+
+@torch.library.register_fake("trtllm::engram_gate_sm103_dispatch")
+def _engram_gate_sm103_dispatch_meta(
+    hidden: torch.Tensor,
+    kv: torch.Tensor,
+    weight_prod: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+    add_residual: bool,
+    use_pdl: bool,
+) -> None:
+    return None
+
+
+_engram_gate_dispatch_lib.impl(
+    "engram_gate_sm103_dispatch", _engram_gate_sm103_dispatch_cuda, "CUDA"
+)
 
 
 def engram_gate(
@@ -169,42 +321,38 @@ def engram_gate(
         )
     if tokens == 0:
         return output
-    use_precomputed = (
-        norm_weight_product is not None
+    if (
+        engram_sm103_supported()
+        and norm_weight_product is not None
         and add_residual
-        and (hc, dim) == (4, 5120)
+        and hc == 4
+        and dim == 5120
         and hidden_states.dtype == kv.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
         and kv.is_contiguous()
         and norm_weight_product.is_contiguous()
-        and torch.cuda.get_device_capability(hidden_states.device) in ((10, 3), (10, 7))
-    )
-    # Keep SM107's original reduction layout when using the cached product.
-    use_four_warps = use_precomputed and torch.cuda.get_device_capability(hidden_states.device) == (
-        10,
-        3,
-    )
-    gate_weight = norm_weight_product if use_precomputed else query_weight
-    launch_options = {"maxnreg": 96} if use_four_warps else {}
-    _engram_gate_kernel[(tokens * hc,) if use_precomputed else (tokens, hc)](
+    ):
+        torch.ops.trtllm.engram_gate_sm103_dispatch(
+            hidden_states,
+            kv,
+            norm_weight_product,
+            query_weight,
+            key_weight,
+            output,
+            eps,
+            add_residual,
+            get_env_enable_pdl(),
+        )
+        return output
+    _launch_triton_engram_gate(
         hidden_states,
         kv,
-        gate_weight,
+        query_weight,
         key_weight,
         output,
-        *hidden_states.stride(),
-        *kv.stride(),
-        *gate_weight.stride(),
-        *key_weight.stride(),
-        EPS=eps,
-        HC=hc,
-        DIM=dim,
-        BLOCK=triton.next_power_of_2(dim),
-        ADD_RESIDUAL=add_residual,
-        PRECOMPUTED_WEIGHT=use_precomputed,
-        num_warps=4 if use_four_warps or dim < 4096 else 8,
-        enable_fp_fusion=False,
-        **launch_options,
+        eps,
+        add_residual,
+        norm_weight_product,
     )
     return output
 

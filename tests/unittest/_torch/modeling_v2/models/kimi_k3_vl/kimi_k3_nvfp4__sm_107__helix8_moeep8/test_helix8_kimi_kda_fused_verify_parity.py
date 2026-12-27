@@ -167,6 +167,8 @@ def _make_fused_layer_cache(B, conv_pool, *, num_heads=H):
         cache[:, :, : W - 1] = conv_pool[:, section * d : (section + 1) * d].float()
         return cache
 
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     return SimpleNamespace(
         kda_conv_q=_conv_cache(0),
         kda_conv_k=_conv_cache(1),
@@ -176,17 +178,19 @@ def _make_fused_layer_cache(B, conv_pool, *, num_heads=H):
         kda_v_cache=torch.zeros(B, M, d, device="cuda", dtype=torch.bfloat16),
         kda_beta_cache=torch.zeros(B, M, num_heads, device="cuda", dtype=torch.bfloat16),
         prev_num_accepted_tokens=torch.zeros(B, dtype=torch.int32, device="cuda"),
-        has_kda_replay_caches=True,
+        kda_verify_mode=KDAVerifyMode.FUSED_REPLAY,
         intermediate_conv_window=None,
         intermediate_ssm=None,
     )
 
 
 def _make_seq_layer_cache(B, *, num_heads=H):
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     d = num_heads * K
     return SimpleNamespace(
         kda_k_cache=None,
-        has_kda_replay_caches=False,
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
         intermediate_conv_window=torch.zeros(
             B, M + 1, 3 * d, W - 1, device="cuda", dtype=torch.bfloat16
         ),

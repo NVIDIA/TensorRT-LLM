@@ -137,6 +137,8 @@ class _Worker:
         return b"\x00opaque\xff"
 
     def start_profile(self, **profile: object) -> None:
+        if profile.get("activities") == ["XPU"]:
+            raise ValueError("start_profile: XPU profiling is unsupported on CUDA-only worker.")
         if self.profile is not None:
             raise RequestError("A profile is already in progress")
         self.profile = profile
@@ -181,7 +183,7 @@ def test_control_round_trip(
     assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
-    assert (info.server.version.major, info.server.version.minor) == (1, 2)
+    assert (info.server.version.major, info.server.version.minor) == (1, 4)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build
     assert info.capabilities.model.vocab_size == 256
@@ -1300,7 +1302,7 @@ def test_proxy_control_and_admin(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 2
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         assert proxy._engine_max_seq_len == worker.max_seq_len
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
@@ -1308,15 +1310,47 @@ def test_proxy_control_and_admin(
         assert load["freeKvBlocks"] == 11
         assert load["ranks"][0]["runningRequests"] == 1
         assert proxy.get_data_transceiver_state() == b"\x00opaque\xff"
-        proxy.start_profile(output_dir="/profiles", num_steps=3, start_step=2, activities=["cpu"])
+        proxy.start_profile(
+            output_dir=Path("/profiles"),
+            num_steps=3,
+            start_step=2,
+            activities=["cpu"],
+            with_stack=True,
+            record_shapes=False,
+            profile_memory=True,
+            profile_prefix="capture",
+        )
         assert worker.profile == {
             "output_dir": "/profiles",
             "num_steps": 3,
             "start_step": 2,
             "activities": ["cpu"],
+            "with_stack": True,
+            "record_shapes": False,
+            "profile_memory": True,
+            "profile_prefix": "capture",
         }
         with pytest.raises(RequestError, match="already in progress"):
             proxy.start_profile()
+        proxy.stop_profile()
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="non-empty"):
+            proxy.start_profile(activities=[])
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="XPU"):
+            proxy.start_profile(activities=["XPU"])
+        assert worker.profile is None
+        proxy.start_profile()
+        assert worker.profile == {
+            "output_dir": None,
+            "num_steps": None,
+            "start_step": 0,
+            "activities": None,
+            "with_stack": False,
+            "record_shapes": True,
+            "profile_memory": False,
+            "profile_prefix": None,
+        }
         proxy.stop_profile()
         assert worker.profile is None
         assert proxy.collective_rpc("sleep", args=(["kv_cache"],)) == [None]
@@ -1360,6 +1394,181 @@ def test_proxy_control_and_admin(
         asyncio.run(read_queues())
     finally:
         proxy.shutdown()
+
+
+def test_zmq_admin_retains_late_stop_profile_export_failure(
+    live_control: tuple[_Worker, str, bytes, ZmqControlClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late trace-export failure from a timed-out ZMQ Admin stop_profile is reported on retry."""
+    import time
+
+    from tensorrt_llm.executor.request import PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT
+    from tensorrt_llm.executor.zmq_wire.control import _PROFILE_EXPORT_FAILED_PREFIX
+
+    assert _PROFILE_EXPORT_FAILED_PREFIX == PROFILE_EXPORT_FAILED
+    worker, _addr, _key, client = live_control
+    stop_req = control_pb2.AdminRequest(stop_profile=control_pb2.StopProfileCommand())
+    start_req = control_pb2.AdminRequest(start_profile=control_pb2.StartProfileCommand())
+
+    # 1. Timed-out stop_profile whose late reply reports PROFILE_EXPORT_FAILED is retained
+    #    even if another RPC drains the stale reply first, and surfaces on the next stop_profile.
+    release_first_stop = threading.Event()
+    first_stop_entered = threading.Event()
+    first_stop_finished = threading.Event()
+    call_count = 0
+
+    def slow_export_fail_stop() -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_stop_entered.set()
+            release_first_stop.wait(timeout=5.0)
+            try:
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: disk full")
+            finally:
+                first_stop_finished.set()
+
+    monkeypatch.setattr(worker, "stop_profile", slow_export_fail_stop)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert first_stop_entered.wait(timeout=2.0)
+    # Wait for the client socket thread to record the timed-out call ID before releasing
+    # the worker so the late error frame is definitely drained by the subsequent HEALTH RPC.
+    timeout_deadline = time.monotonic() + 2.0
+    while not client._timed_out_stop_profile_ids and time.monotonic() < timeout_deadline:
+        time.sleep(0.01)
+    assert client._timed_out_stop_profile_ids
+    release_first_stop.set()
+    assert first_stop_finished.wait(timeout=2.0)
+
+    # An intervening non-profile RPC drains the stale error frame without dropping it.
+    deadline = time.monotonic() + 2.0
+    health_calls = 0
+    while client._late_stop_profile_error is None and time.monotonic() < deadline:
+        health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+        assert health.state == control_pb2.HEALTH_STATE_SERVING
+        health_calls += 1
+        if client._late_stop_profile_error is None:
+            time.sleep(0.01)
+    assert health_calls >= 1
+    assert client._late_stop_profile_error == f"{PROFILE_EXPORT_FAILED}: disk full"
+
+    # A cancelled async submit() retry must not consume the retained export failure,
+    # and both queued and in-flight cancelled futures must still wake wait()/as_completed().
+    from concurrent.futures import as_completed, wait
+
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+
+    def slow_retry_stop() -> None:
+        cancel_entered.set()
+        cancel_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_retry_stop)
+    cancelled_retry = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    assert cancel_entered.wait(timeout=2.0)
+    queued_cancelled = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+    assert queued_cancelled.cancel()
+    done_queued, pending_queued = wait([queued_cancelled], timeout=2.0)
+    assert done_queued == {queued_cancelled} and not pending_queued
+    assert list(as_completed([queued_cancelled], timeout=2.0)) == [queued_cancelled]
+
+    assert cancelled_retry.cancel()
+    cancel_release.set()
+    done_inflight, pending_inflight = wait([cancelled_retry], timeout=2.0)
+    assert done_inflight == {cancelled_retry} and not pending_inflight
+    assert list(as_completed([cancelled_retry], timeout=2.0)) == [cancelled_retry]
+
+    monkeypatch.setattr(worker, "stop_profile", lambda: None)
+    with pytest.raises(RequestError, match=f"{PROFILE_EXPORT_FAILED}: disk full"):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    # Consumed once reported: subsequent stop succeeds cleanly.
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # Cancelling a queued future while the completion thread is blocked inside another
+    # future's done callback must still wake wait() and as_completed() inside that callback.
+    first_release = threading.Event()
+    blocker_release = threading.Event()
+    cb_entered = threading.Event()
+    cb_ok = threading.Event()
+    cb_calls = 0
+
+    def gated_stop_profile() -> None:
+        nonlocal cb_calls
+        cb_calls += 1
+        if cb_calls == 1:
+            first_release.wait(timeout=5.0)
+        elif cb_calls == 2:
+            blocker_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", gated_stop_profile)
+    first_done = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    blocker = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    queued_for_cb = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+
+    def wait_inside_callback(_fut: object) -> None:
+        if threading.current_thread() is not client._completion_thread:
+            return
+        cb_entered.set()
+        done_cb, pending_cb = wait([queued_for_cb], timeout=2.0)
+        if (
+            done_cb == {queued_for_cb}
+            and not pending_cb
+            and list(as_completed([queued_for_cb], timeout=2.0)) == [queued_for_cb]
+        ):
+            cb_ok.set()
+
+    first_done.add_done_callback(wait_inside_callback)
+    first_release.set()
+    assert cb_entered.wait(timeout=2.0)
+    assert queued_for_cb.cancel()
+    assert cb_ok.wait(timeout=2.0)
+    blocker_release.set()
+    blocker.result(timeout=2.0)
+
+    # 2. A subsequent successful start_profile supersedes any retained export failure.
+    release_second_stop = threading.Event()
+    second_stop_entered = threading.Event()
+    second_count = 0
+
+    def slow_fail_then_clear() -> None:
+        nonlocal second_count
+        second_count += 1
+        if second_count == 1:
+            second_stop_entered.set()
+            release_second_stop.wait(timeout=5.0)
+            raise RequestError(f"{PROFILE_EXPORT_FAILED}: stale failure")
+
+    monkeypatch.setattr(worker, "stop_profile", slow_fail_then_clear)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert second_stop_entered.wait(timeout=2.0)
+    release_second_stop.set()
+
+    client.call(ControlMethod.ADMIN, start_req, timeout=2.0)
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # 3. A late PROFILE_STOP_TIMEOUT (not an export failure) does not poison the retry stop.
+    release_third_stop = threading.Event()
+    third_stop_entered = threading.Event()
+    third_count = 0
+
+    def slow_timeout_then_ok() -> None:
+        nonlocal third_count
+        third_count += 1
+        if third_count == 1:
+            third_stop_entered.set()
+            release_third_stop.wait(timeout=5.0)
+            raise RequestError(PROFILE_STOP_TIMEOUT)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_timeout_then_ok)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert third_stop_entered.wait(timeout=2.0)
+    release_third_stop.set()
+
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
 
 
 def worker_event(event_id: int) -> list[dict]:
@@ -2107,7 +2316,7 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
         proxy.shutdown()
 
 
-@pytest.mark.parametrize("peer_minor", [1, 2])
+@pytest.mark.parametrize("peer_minor", [1, 2, 3, 4])
 def test_launcher_uses_frontend_postprocessing_when_strict(
     monkeypatch: pytest.MonkeyPatch,
     peer_minor: int,
@@ -2153,7 +2362,7 @@ def test_launcher_uses_frontend_postprocessing_when_strict(
             legacy.close.assert_called_once()
             return
         proxy = GenerationExecutorProxy({"llm_args": args}, postproc_worker_config=config)
-        assert proxy.peer_protocol_minor == 2
+        assert proxy.peer_protocol_minor == peer_minor
         assert proxy._engine_max_seq_len == 4096
         assert proxy.postproc_config is config and proxy.num_postprocess_workers == 2
         assert proxy._frontend_postproc_pool is not None
@@ -2196,7 +2405,7 @@ def test_attached_frontend_installs_pool_and_control(
     try:
         assert proxy._frontend_postproc_pool is not None
         assert proxy.num_postprocess_workers == 2
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 2
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         with ThreadPoolExecutor(max_workers=2) as calls:
             capacity = calls.submit(proxy.get_kv_cache_capacity)
             state = calls.submit(proxy.get_data_transceiver_state)

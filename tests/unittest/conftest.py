@@ -52,7 +52,7 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
-from test_common import xdist_phase
+from test_common import subtest_lastfailed, xdist_phase
 from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
 from test_common.waive import waive_candidates
 
@@ -81,6 +81,8 @@ def pytest_configure(config):
     # unfinished_test.txt and races out cleanup entries.
     if hasattr(config, "workerinput"):
         return
+
+    subtest_lastfailed.register(config)
 
     # Register PeriodicJUnitXML when invoked from integration test_unittests.py
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",

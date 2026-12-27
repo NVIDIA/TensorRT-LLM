@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.llmapi.llm import RequestOutput
 
-    from .bindings.generation_pb2 import GenerateResponse
+    from ._generated.generation_pb2 import GenerateResponse
 
 _DIRECTORY_ENV = "TLLM_OPENENGINE_METRICS_DIR"
 _COLLECTION_INTERVAL_SECONDS = 1.0

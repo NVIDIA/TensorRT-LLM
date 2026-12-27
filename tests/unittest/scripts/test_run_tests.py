@@ -1222,6 +1222,37 @@ class RunExitCodeTest(unittest.TestCase):
     def test_passing_run_exits_zero(self) -> None:
         self.assertEqual(self._run(RunOutcome("results.xml")), 0)
 
+    def test_failing_final_stage_xml_exits_tests_failed(self) -> None:
+        failing_xml = (
+            "<testsuites><testsuite>"
+            '<testcase classname="c" name="t"><failure message="boom"/></testcase>'
+            "</testsuite></testsuites>"
+        )
+        for name in (
+            "results.xml",
+            "results-sub-unittests-a.xml",
+            "moe-results-sub-unittests-b.xml",
+        ):
+            with self.subTest(xml=name):
+                output_dir = _tmp_dir(self)
+                (output_dir / name).write_text(failing_xml)
+                self.assertEqual(
+                    self._run(RunOutcome("results.xml"), output_dir=output_dir),
+                    run_tests.EXIT_TESTS_FAILED,
+                )
+
+    def test_failing_rerun_results_xml_does_not_fail_passing_stage(self) -> None:
+        output_dir = _tmp_dir(self)
+        (output_dir / "results.xml").write_text(
+            '<testsuites><testsuite><testcase classname="c" name="t"/></testsuite></testsuites>'
+        )
+        (output_dir / "rerun_results.xml").write_text(
+            "<testsuites><testsuite>"
+            '<testcase classname="c" name="t"><failure message="first try"/></testcase>'
+            "</testsuite></testsuites>"
+        )
+        self.assertEqual(self._run(RunOutcome("results.xml"), output_dir=output_dir), 0)
+
     def test_stage_rerun_policy_reaches_the_runs(self) -> None:
         output_dir = _tmp_dir(self)
         argv = [

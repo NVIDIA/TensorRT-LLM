@@ -45,6 +45,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCa
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
 from tensorrt_llm._torch.attention.backends.fp4_mla.config import (
     fp4_mla_generation_backend_supported,
+    validate_fp4_mla_backend,
 )
 from tensorrt_llm._torch.attention.backends.fp4_mla.state import Fp4MlaState
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -368,6 +369,12 @@ def test_fp4_mla_rope_generation_forwards_helix_cache_ownership(
     assert spec_helix_kwargs["helix_position_offsets"] is helix_position_offsets
     assert spec_helix_kwargs["helix_is_inactive_rank"] is metadata.helix_is_inactive_rank
     assert len(calls) == 3
+
+
+@pytest.mark.cpu_only
+def test_fp4_mla_accepts_retired_prepack_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRTLLM_FP4_MLA_PREPACK_V", "1")
+    validate_fp4_mla_backend(103, context_only=True, helix=False)
 
 
 @pytest.mark.cpu_only

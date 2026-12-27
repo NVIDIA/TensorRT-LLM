@@ -23,10 +23,11 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
 )
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
+    DeepSeekV4SparseAttentionConfig,
     MiniMaxM3SparseAttentionConfig,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.modelopt_config import read_modelopt_quant_config
 
@@ -68,21 +69,24 @@ def make_pretrained_config(
         pytest.param([8, 20], id="kv_heads_per_layer_varied"),
     ],
 )
-@pytest.mark.parametrize("enable_attention_dp", [False, True])
+@pytest.mark.parametrize(
+    "cp_type,enable_attention_dp", [(CpType.ULYSSES, False), (CpType.HELIX, True)]
+)
 @pytest.mark.parametrize(
     "mapping_kwargs",
     [
-        # Same tp/cp sizes, but different ways of setting attention TP:
-        # - No explicit attn_tp_size: Mapping infers it.
-        # - Explicit attn_tp_size: Mapping uses the provided value.
-        dict(world_size=8, tp_size=4, cp_size=2),
-        dict(world_size=4, tp_size=2, cp_size=2, attn_tp_size=4),
+        pytest.param(dict(world_size=8, tp_size=4, cp_size=2), id="inferred_attn_tp"),
+        pytest.param(
+            dict(world_size=4, tp_size=2, cp_size=2, attn_tp_size=4), id="explicit_attn_tp"
+        ),
     ],
 )
 def test_get_bindings_model_config_attention_dp_attn_tp_override(
-    enable_attention_dp, mapping_kwargs, num_key_value_heads
+    cp_type, enable_attention_dp, mapping_kwargs, num_key_value_heads
 ):
-    mapping = Mapping(enable_attention_dp=enable_attention_dp, **mapping_kwargs)
+    mapping = Mapping(
+        cp_config={"cp_type": cp_type}, enable_attention_dp=enable_attention_dp, **mapping_kwargs
+    )
     cfg = make_pretrained_config(
         # Keep values consistent:
         # hidden_size = num_attention_heads * head_dim.
@@ -1607,6 +1611,94 @@ def test_deepseek_v32_dsa_derivation_ignores_mistral_large4_keys(tmp_path):
     assert model_config.quant_config.kv_cache_quant_algo is None
 
 
+def test_dsa_indexer_config_property_derives_sparse_attention_config(tmp_path, monkeypatch):
+    """Any config exposing ``dsa_indexer_config`` derives ``DeepSeekSparseAttentionConfig``."""
+    import transformers
+
+    sub_cfg = types.SimpleNamespace(
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=2048,
+        indexer_rope_interleave=True,
+    )
+    composite_cfg = types.SimpleNamespace(
+        architectures=["CustomDsaForCausalLM"],
+        model_type="custom_dsa",
+        num_hidden_layers=4,
+        dsa_indexer_config=sub_cfg,
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: composite_cfg
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["CustomDsaForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert type(mc.sparse_attention_config) is DeepSeekSparseAttentionConfig
+    assert mc.sparse_attention_config.index_n_heads == 32
+    assert mc.sparse_attention_config.index_head_dim == 128
+    assert mc.sparse_attention_config.index_topk == 2048
+    assert mc.sparse_attention_config.indexer_rope_interleave is True
+
+    # Explicitly passing index_topk=None falls back to dsa_config.index_topk,
+    # while explicitly overriding indexer_rope_interleave=False is preserved.
+    override = DeepSeekSparseAttentionConfig(index_topk=None, indexer_rope_interleave=False)
+    mc2 = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=override
+    )
+    assert mc2.sparse_attention_config.index_topk == 2048
+    assert mc2.sparse_attention_config.indexer_rope_interleave is False
+
+    # Passing an override that omits indexer_rope_interleave keeps the checkpoint value,
+    # while honoring an explicit index_topk override.
+    mc3 = ModelConfig.from_pretrained(
+        str(tmp_path),
+        moe_backend="CUTLASS",
+        sparse_attention_config=DeepSeekSparseAttentionConfig(index_topk=256),
+    )
+    assert mc3.sparse_attention_config.index_topk == 256
+    assert mc3.sparse_attention_config.indexer_rope_interleave is True
+
+
+@pytest.mark.parametrize(
+    "sparse_override, expected_topk",
+    [
+        (DeepSeekV4SparseAttentionConfig(), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=None), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=256), 256),
+    ],
+)
+def test_deepseek_v4_index_topk_unset_none_and_explicit_int(
+    tmp_path, monkeypatch, sparse_override, expected_topk
+):
+    """DeepSeek-V4 keeps checkpoint ``index_topk`` when unset or ``None`` and honors explicit ints."""
+    import transformers
+
+    v4_cfg = types.SimpleNamespace(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        num_hidden_layers=4,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=1024,
+        window_size=128,
+        sliding_window=128,
+        compress_ratios=[1, 1, 1, 1],
+        dsa_indexer_config=types.SimpleNamespace(
+            index_n_heads=16,
+            index_head_dim=64,
+            index_topk=512,
+        ),
+    )
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: v4_cfg)
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=sparse_override
+    )
+    assert isinstance(mc.sparse_attention_config, DeepSeekV4SparseAttentionConfig)
+    assert mc.sparse_attention_config.index_topk == expected_topk
+
+
 @pytest.fixture
 def isolated_hf_remote_code_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Populate a temporary HF remote-code cache and simulate a stale negative import-cache entry."""
@@ -1801,3 +1893,93 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         for name in list(sys.modules):
             if name == "eacces_cached_pkg" or name.startswith("eacces_cached_pkg."):
                 sys.modules.pop(name, None)
+
+
+def _make_nemotron_h_config(
+    architecture: str, pattern: str = "M-M-*", **extra: object
+) -> types.SimpleNamespace:
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(pattern),
+    )
+    cfg.architectures = [architecture]
+    cfg.hybrid_override_pattern = pattern
+    cfg.ssm_state_size = 128
+    cfg.conv_kernel = 4
+    cfg.mamba_num_heads = 8
+    cfg.n_groups = 4
+    cfg.mamba_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    for key, value in extra.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+def _make_qwen3_next_config() -> types.SimpleNamespace:
+    layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"]
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(layer_types),
+    )
+    cfg.architectures = ["Qwen3NextForCausalLM"]
+    cfg.layer_types = layer_types
+    cfg.linear_key_head_dim = 64
+    cfg.linear_conv_kernel_dim = 4
+    cfg.linear_num_value_heads = 8
+    cfg.linear_num_key_heads = 4
+    cfg.linear_value_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("pretrained_config", "expected_layers", "expected_attn_layers", "expected_pp2_rank1_first"),
+    [
+        (_make_nemotron_h_config("NemotronHForCausalLM", "M-M-*"), 5, 1, 3),
+        (_make_qwen3_next_config(), 4, 2, 2),
+        (make_pretrained_config(head_dim=64, num_hidden_layers=4), 4, 4, 2),
+    ],
+    ids=["nemotron_h", "qwen3_next", "pure_attention"],
+)
+def test_get_bindings_model_config_num_lora_layers_covers_hybrid_layers(
+    pretrained_config: types.SimpleNamespace,
+    expected_layers: int,
+    expected_attn_layers: int,
+    expected_pp2_rank1_first: int,
+) -> None:
+    model_config = ModelConfig(pretrained_config=pretrained_config)
+    bindings_cfg = model_config.get_bindings_model_config(tokens_per_block=32)
+
+    assert bindings_cfg.num_attention_layers(1) == expected_attn_layers
+    assert bindings_cfg.num_lora_layers(1, 0) == expected_layers
+    assert bindings_cfg.first_lora_layer(2, 1) == expected_pp2_rank1_first
+
+
+def test_get_bindings_model_config_num_lora_layers_shortcut_and_mtp() -> None:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    shortcut_cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+    )
+    plain = ModelConfig(pretrained_config=shortcut_cfg).get_bindings_model_config(
+        tokens_per_block=32
+    )
+    assert plain.num_attention_layers(1) == 1
+    assert plain.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers
+
+    spec = MTPDecodingConfig(max_draft_len=2)
+    update_spec_config_from_model_config(spec, shortcut_cfg, ShortcutForCausalLM)
+    with_mtp = ModelConfig(
+        pretrained_config=shortcut_cfg, spec_config=spec
+    ).get_bindings_model_config(tokens_per_block=32)
+    assert with_mtp.num_attention_layers(1) == 2
+    assert with_mtp.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers + 1

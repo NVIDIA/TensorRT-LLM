@@ -25,7 +25,7 @@ Files:
 
 import torch
 
-from ...constants import QK_ROW_BYTES, QK_SCALE_ATOMS
+from ...constants import QK_ROW_BYTES, QK_SCALE_ATOMS, Lens
 from ...inputs import Compensation
 from ...runtime import Layout
 from . import launch, prep
@@ -60,7 +60,7 @@ def prepare(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
 ) -> None:
     """Run the preparation on the buffers of a call (layout): the operands from BF16 q, k, v. Every buffer may hold
@@ -75,7 +75,7 @@ def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
     sk: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
 ) -> None:
     """Run the attention: BF16 o from the buffers of a call that prepare has filled; sk: the sequence length of k and

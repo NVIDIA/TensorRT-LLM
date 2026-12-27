@@ -101,11 +101,11 @@ class _Sampler:
 
 
 def _fake_rejection(draft_probs, draft_token_ids, target_probs, seed, offset, deterministic=False):
-    """A stand-in acceptance kernel: fresh int32 outputs that depend on every input, as the in-tree op's."""
-    bonus = target_probs[:, -1].argmax(-1, keepdim=True).to(torch.int32)
-    accepted = torch.cat([draft_token_ids, bonus], dim=1)
-    num = ((seed ^ offset) % (draft_token_ids.shape[1] + 1) + 1).to(torch.int32)
-    num = num + (draft_probs.sum(dim=(1, 2)) < 0).to(torch.int32)  # reads the draft probs (adds 0)
+    """Return fresh int32 outputs with padding after the verifier token."""
+    bonus = target_probs[:, 0].argmax(-1, keepdim=True).to(torch.int32)
+    # Reject the first draft. Only the verifier token is valid.
+    accepted = torch.cat([bonus, torch.full_like(draft_token_ids, -1)], dim=1)
+    num = torch.ones_like(seed, dtype=torch.int32)
     return accepted, num
 
 
@@ -167,7 +167,8 @@ def test_the_precondition_fails_closed(brk):
 
 
 @pytest.mark.cpu_only
-def test_on_matches_off(monkeypatch):
+@pytest.mark.parametrize("real", [False, True])
+def test_on_matches_off(monkeypatch: pytest.MonkeyPatch, real: bool) -> None:
     """The draft block (tokens + sampler inputs) and the rejection accept, with the flag on and off."""
     sampler = _patch_samplers(monkeypatch)
     g = torch.Generator().manual_seed(0)
@@ -178,12 +179,21 @@ def test_on_matches_off(monkeypatch):
     outs = {}
     for on in (False, True):
         meta = _meta(K, on)
+        meta.real_draft_rows = torch.tensor([real])
         _fill_like_populate(meta, PARAMS, offset=96)
         tokens = _worker().sample_draft_tokens(logits, meta, 1, num_contexts=0)
         seen = sampler.seen[-1]
         accepted = _worker(force_num_accepted_tokens=2.0)._sample_and_accept_draft_tokens_rejection(
             v_logits, draft_tokens, draft_probs, 0, 1, meta
         )
+        emitted, counts = accepted
+        if real:
+            assert counts.item() == 3
+            assert torch.equal(emitted[:, 1:], draft_tokens)
+        else:
+            assert counts.item() == 1
+            assert emitted[0, 0] == v_logits[0].argmax()
+            assert torch.all(emitted[:, 1:] == -1)
         outs[on] = (tokens, seen, accepted, sampler.rejections[-1])
     _assert_same(outs[False], outs[True])
     assert outs[True][0].dtype == torch.int32

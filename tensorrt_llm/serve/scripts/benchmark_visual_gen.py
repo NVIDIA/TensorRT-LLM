@@ -52,19 +52,19 @@ from pydantic import Field, PrivateAttr, ValidationError, create_model, model_va
 from tqdm.asyncio import tqdm
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
-from tensorrt_llm.serve.openai_protocol import (
-    ImageEditRequest,
-    ImageGenerationRequest,
-    MediaReferenceItem,
-    VideoGenerationRequest,
-)
-from tensorrt_llm.serve.visual_gen_metrics import (
+from tensorrt_llm.serve.api.visual_gen.metrics import (
     SERVER_TIMING_HEADER,
     VISUAL_GEN_DENOISE_TIMING,
     VISUAL_GEN_GENERATION_TIMING,
     VISUAL_GEN_POST_DENOISE_TIMING,
     VISUAL_GEN_PRE_DENOISE_TIMING,
     VISUAL_GEN_TOTAL_TIMING,
+)
+from tensorrt_llm.serve.api.visual_gen.protocol import (
+    ImageEditRequest,
+    ImageGenerationRequest,
+    MediaReferenceItem,
+    VideoGenerationRequest,
 )
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
@@ -1014,8 +1014,8 @@ async def _write_media(
         suffix = (
             f".{output_format}" if output_format else (".mp4" if modality == "video" else ".png")
         )
-        if kind == "path":
-            source = Path(value)
+        source = Path(value) if kind == "path" else None
+        if source is not None:
             if not source.is_file():
                 raise ValueError(
                     f"--output-media-dir cannot take requests[{index}]: the server answered with "
@@ -1025,7 +1025,7 @@ async def _write_media(
                 )
             suffix = source.suffix or suffix
         destination = out_dir / f"{index:04d}_{i}{suffix}"
-        if kind == "path":
+        if source is not None:
             await asyncio.to_thread(shutil.copyfile, source, destination)
         elif kind == "bytes":
             await asyncio.to_thread(destination.write_bytes, value)

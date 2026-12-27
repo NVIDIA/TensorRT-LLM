@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 from pathlib import Path
 from typing import Callable, Dict, Optional, Set
 
@@ -118,6 +119,37 @@ class GeneralExecSettings(BaseModel):
         return self.model_path or self.model
 
 
+_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+def _release_checkpoint_page_cache_by_default(kwargs: dict) -> None:
+    """Release the checkpoint's page cache once it is loaded, before benchmarking.
+
+    Left cached, the checkpoint's pages are dropped at a time the benchmark does
+    not choose, for example by a Lustre client once their locks have been idle
+    for ``lru_max_age``, and the page migration that follows slows the steps
+    measured then. Setting ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1`` in
+    ``env_overrides``, which every rank applies before loading, moves both into
+    startup, at the cost of reading the checkpoint from storage again at the next
+    start. A value set in the environment or in ``env_overrides`` is kept.
+
+    Args:
+        kwargs: The keyword arguments of the LLM constructor, updated in place.
+    """
+    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in os.environ:
+        return
+    env_overrides = kwargs.get("env_overrides") or {}
+    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in env_overrides:
+        return
+    logger.info(
+        f"Setting {_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1: the checkpoint's page "
+        "cache is released after loading, so that it is not dropped while the "
+        "benchmark measures. Set it to 0 to keep the checkpoint cached.")
+    kwargs["env_overrides"] = {
+        **env_overrides, _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: "1"
+    }
+
+
 def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
     """Create and return an appropriate LLM instance based on the backend configuration.
 
@@ -132,6 +164,8 @@ def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
 
     if runtime_config.iteration_log is not None:
         kwargs["enable_iter_perf_stats"] = True
+
+    _release_checkpoint_page_cache_by_default(kwargs)
 
     if runtime_config.backend == 'pytorch':
         llm_cls = PyTorchLLM

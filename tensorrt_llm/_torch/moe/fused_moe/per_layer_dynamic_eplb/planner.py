@@ -709,7 +709,7 @@ def build_scheduler_group_from_manager(
     arena: RebalanceLiveArena,
     manager: PerLayerDynamicMoeLoadBalancer,
     mapping: Mapping,
-    ep_process_group: ProcessGroup,
+    ep_process_group: Optional[ProcessGroup],
     home_experts: int,
     helper_slots: int,
     topk: int,

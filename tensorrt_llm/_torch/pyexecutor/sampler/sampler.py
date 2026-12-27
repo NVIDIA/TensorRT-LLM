@@ -64,12 +64,14 @@ from .penalties import PenaltyHandler, has_occurrence_penalty
 from .sampler_common import (
     DEFAULT_BEAM_IDX,
     DEFAULT_STEP_IDX,
+    SUPPORTED_LOGIT_DTYPES,
     FinishReasonsList,
     SampleType,
     _BatchedSamplingResult,
     _get_beam_width_out,
     add_token,
     int_tensor,
+    validate_logits_dtype,
 )
 from .sampler_features import (
     AsyncWorkerMixin,
@@ -84,7 +86,7 @@ from .sampler_features import (
     scatter_new_tokens,
 )
 from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
-from .seed_manager import _SeedManager
+from .seed_manager import DEFAULT_SAMPLING_SEED, _SeedManager
 from .token_ban import OverlappedTokenBanHandler, SynchronousTokenBanHandler, TokenBanHandler
 from .top_p_decay import TopPDecayHandler
 from .watermark import WatermarkHandler
@@ -100,7 +102,7 @@ else:
 T = TypeVar("T")
 
 # Seed of every unseeded request, the same on every rank.
-_GLOBAL_SEED = 42
+_GLOBAL_SEED = DEFAULT_SAMPLING_SEED
 
 
 @dataclass(kw_only=True)
@@ -124,13 +126,14 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     runtime_draft_len: Optional[int] = None
     nonfinite_requests: list[LlmRequest] = field(default_factory=list)
     """Requests ``update_requests`` stopped because their logits held NaN or
-    +inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
+    +inf, or (speculative decoding) their verified hidden rows held NaN or
+    +-inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
 
 
 NONFINITE_LOGITS_ERROR = (
-    "The model produced non-finite (NaN or +inf) logits for this request, or every token was "
-    "masked, so it was stopped. This usually means the request's inputs, such as "
-    "client-supplied embeddings, overflowed the model's dtype."
+    "The model produced non-finite values (NaN or inf) in this request's logits or final hidden "
+    "states, or every token was masked, so it was stopped. This usually means the request's "
+    "inputs, such as client-supplied embeddings, overflowed the model's dtype."
 )
 
 
@@ -402,10 +405,23 @@ class SampleStateTorch(SampleState[SampleStateTensorsHostTorch, SampleStateTenso
 
 
 class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
+    """PyTorch-backed token sampler for ``PyExecutor``.
+
+    Dtype contract:
+        * Input ``logits`` must use one of :data:`SUPPORTED_LOGIT_DTYPES`
+          (``float32``, ``bfloat16``, or ``float16``).
+        * In-place logit modifiers (embedding bias, occurrence penalties,
+          token bans) compute in ``float32`` and store back in the input dtype.
+        * All sampling math, probabilities, logprobs, and beam-search state
+          are computed and stored in ``float32``.
+    """
+
     SampleState = SampleStateTorch
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
+    # Created by _process_requests on the first biased request.
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -1074,6 +1090,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             return
 
         logits_cuda = model_outputs["logits"]
+        if logits_cuda.dtype not in SUPPORTED_LOGIT_DTYPES:
+            self.invalidate_in_graph_sampling()
+            validate_logits_dtype(logits_cuda)
 
         # Staging runs after the batch is settled, so the staged width has to
         # equal the rows the forward produced. A mismatch means an unexpected
@@ -1330,6 +1349,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(request)
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
         # outputs it owns, such as generation logits) after its output was returned.
@@ -2148,17 +2169,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             if group.needs_probs:
                 assert batch_processed_logprobs_cuda is not None
                 assert group_softmax_cuda is not None
-                if logits_cuda.dtype != batch_processed_logprobs_cuda.dtype:
-                    # NB: tensorrt_llm._torch.modules.logits_processor.LogitsProcessor forces logits
-                    #     to float32, so this warning is not expected to get triggered. To support, e.g.,
-                    #     bfloat16, unittest/_torch/sampler/test_logits_logprobs.py::TestLogsprobsInBatchedSampling
-                    #     should be parametrized accordingly and dtype handling in TorchSampler needs
-                    #     to be cleaned up to ensure consistent dtypes for logits, temperature, softmax, etc.
-                    logger.warning_once(
-                        "Processed logprobs calculation is only tested with float32 logits. Results for lower "
-                        "precision logits may be inaccurate.",
-                        key="WARN_INACCURATE_PROCESSED_LOGPROBS",
-                    )
+                assert group_softmax_cuda.dtype == torch.float32
                 reqs_indices_needing_processed_logprobs += group.req_indices
 
                 # Beam-search requests get theirs from the beam history instead,
@@ -2205,12 +2216,17 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                             group_temperature_cuda, proc_lp_step_mask_cuda.squeeze(-1)
                         ).unsqueeze(-1)
 
-                # Apply temperature
+                # Apply temperature and compute reconstruction in float32.
                 if proc_lp_temperature_cuda is not None:
-                    if proc_lp_logits_cuda is group_logits_cuda:
+                    if (
+                        proc_lp_logits_cuda is group_logits_cuda
+                        or proc_lp_logits_cuda.dtype != torch.float32
+                    ):
                         proc_lp_logits_cuda = proc_lp_logits_cuda / proc_lp_temperature_cuda
                     else:
                         proc_lp_logits_cuda /= proc_lp_temperature_cuda
+                elif proc_lp_logits_cuda.dtype != torch.float32:
+                    proc_lp_logits_cuda = proc_lp_logits_cuda.to(torch.float32)
 
                 # Reconstruct processed logprobs from softmax and logits
                 proc_lp_max_logits_cuda, proc_lp_max_logit_indices = proc_lp_logits_cuda.max(dim=-1)
@@ -2278,35 +2294,49 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         batch_req_indices = batched_sampling_result.req_indices
         batch_next_tokens_cuda_int = batched_sampling_result.next_tokens_cuda_int
 
-        def _dims_canonically_ordered(t: torch.Tensor) -> bool:
-            return len(t.dim_order(ambiguity_check=[torch.contiguous_format])) == t.ndim
-
         # Assert destination tensor dimensions are canonically ordered ("row"-major); this
         # matters for element ordering in the .view(...).scatter_(...) calls below.
-        assert _dims_canonically_ordered(new_tokens_cuda)
+        assert new_tokens_cuda.is_contiguous()
 
-        # Construct index mapping from slice indices of computed tensors
-        # (packed request_idx and step dimensions) to linearized indices
-        # in (steps, seq_slot).
-        batch_destination_cuda_indexer = _UnpackedStepIndexer(
-            seq_slots=seq_slots[batch_req_indices],
-            num_steps=req_num_generated_tokens[batch_req_indices],
-            steps_dim_size=new_tokens_cuda.size(0),
-            slots_dim_size=new_tokens_cuda.size(1),
-            dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
-            index_dtype=torch.int64,  # enforced by Tensor.scatter_
-        )
+        # Fast path for single-step batches (e.g. beam search or non-spec decode):
+        # all requests have 1 step and each group writes one row per request in [0, N),
+        # so index_copy_ on dim 0 avoids building _UnpackedStepIndexer + expand + scatter_.
+        num_reqs = batch_req_indices.size(0)
+        if new_tokens_cuda.size(0) == 1 and batch_next_tokens_cuda_int.size(0) >= num_reqs:
+            if num_reqs == seq_slots_cuda.size(0) and batch_req_indices.equal(
+                torch.arange(num_reqs, dtype=batch_req_indices.dtype)
+            ):
+                dest_slots_cuda = seq_slots_cuda
+            else:
+                dest_slots_cuda = seq_slots[batch_req_indices].to(
+                    device=new_tokens_cuda.device, dtype=torch.int64, non_blocking=True
+                )
+            new_tokens_cuda[0].index_copy_(
+                0, dest_slots_cuda, batch_next_tokens_cuda_int[:num_reqs]
+            )
+        else:
+            # Construct index mapping from slice indices of computed tensors
+            # (packed request_idx and step dimensions) to linearized indices
+            # in (steps, seq_slot).
+            batch_destination_cuda_indexer = _UnpackedStepIndexer(
+                seq_slots=seq_slots[batch_req_indices],
+                num_steps=req_num_generated_tokens[batch_req_indices],
+                steps_dim_size=new_tokens_cuda.size(0),
+                slots_dim_size=new_tokens_cuda.size(1),
+                dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
+                index_dtype=torch.int64,  # enforced by Tensor.scatter_
+            )
 
-        # Batch update output tensors
-        batch_dest_indices_1d_cuda = (
-            batch_destination_cuda_indexer[:]
-            .to(new_tokens_cuda.device, non_blocking=True)
-            .unsqueeze(1)
-            .expand(-1, self.max_beam_width)
-        )
-        new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
-            0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
-        )
+            # Batch update output tensors
+            batch_dest_indices_1d_cuda = (
+                batch_destination_cuda_indexer[:]
+                .to(new_tokens_cuda.device, non_blocking=True)
+                .unsqueeze(1)
+                .expand(-1, self.max_beam_width)
+            )
+            new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
+                0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
+            )
         # Post-sample: decay the runtime top-p for any decay-active slots that were
         # sampled this iteration (must run after tokens land in new_tokens_cuda).
         # batch_req_indices is a permutation of all sampled requests, so the set of
@@ -2566,8 +2596,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # really describe this batch: a forward that was skipped, repeated or
         # replaced (context-only steps, eager fallbacks) would
         # otherwise be sampled against another batch's destinations.
+        seq_slots_host = None
         if self._current_sample_type is not SampleType.FULL:
             staged = self._staged_batch
+            single_step_greedy = False
             if (
                 staged is not None
                 and self._in_graph_staged
@@ -2697,6 +2729,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             else:
                 # Without greedy tokens, rows_cuda is the logits.
                 assert raw_logits_cuda is not None
+                validate_logits_dtype(raw_logits_cuda)
                 next_tokens, nonfinite_flags = fast_greedy_sample_kernel(
                     raw_logits_cuda[: len(generation_requests)],
                     new_tokens_cuda,
@@ -2723,6 +2756,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             raise RuntimeError(
                 "the forward returned greedy tokens without logits for a batch that needs logits"
             )
+        validate_logits_dtype(raw_logits_cuda)
         sampling_requests, sampling_requests_metadata, logits_cuda = self._select_generated_logits(
             scheduled_requests,
             raw_logits_cuda,
@@ -2778,20 +2812,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Handle embedding bias
-        if self._embedding_bias_cache is None:
-            # Always initializing to ensure correct KV cache sizing
-            self._embedding_bias_cache = EmbeddingBiasCache(
-                logit_dtype=logits_cuda.dtype,
-                vocab_size=logits_cuda.size(-1),
-                max_seq_slots=self.max_num_sequences,
-                device=logits_cuda.device,
+        # Handle embedding bias (instantiated lazily on the first biased request;
+        # each distinct active bias tuple allocates count * 8 bytes outside the KV budget).
+        if any(req.py_embedding_bias for req in sampling_requests):
+            if self._embedding_bias_cache is None:
+                self._embedding_bias_cache = EmbeddingBiasCache(
+                    vocab_size=logits_cuda.size(-1),
+                    device=logits_cuda.device,
+                )
+            self._embedding_bias_cache.apply_bias(
+                logits_cuda,
+                sampling_requests,
+                sampling_requests_metadata.req_num_generated_tokens,
             )
-        self._embedding_bias_cache.apply_bias(
-            logits_cuda,
-            sampling_requests,
-            sampling_requests_metadata.req_num_steps,
-        )
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast
         # path, so both greedy and grouped-sampling logits are penalized. With beam search

@@ -153,6 +153,60 @@ applies.
 For the native V2 cold-storage representation and codec extension contract, see
 [KVCacheManagerV2 Cold-Page Codec Design](../developer-guide/kv-cache-cold-page-codec.md).
 
+### Capacity Scheduling Policy with KV Cache Manager V2
+
+The V2 scheduler runs `MAX_UTILIZATION` unless
+`scheduler_config.capacity_scheduler_policy` sets `GUARANTEED_NO_EVICT`
+explicitly. The field's declared default is also `GUARANTEED_NO_EVICT`, but the
+V2 scheduler has always run that default as `MAX_UTILIZATION`. Honouring it
+would move every V2 deployment that never chose the policy to
+reservation-based admission, with fewer requests running at once, so an unset
+field keeps `MAX_UTILIZATION`.
+
+With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
+request can still finish on the GPU: its prompt, its output up to
+`max_new_tokens`, and speculative padding. Admitted requests are then never
+suspended or preempted for pages. A request that does not fit waits. Requests
+that arrived after it wait behind it even when they would fit, so that smaller
+requests cannot starve it, whatever the `context_scheduling_policy`; requests
+that arrived before it are not held back. A request that can never fit fails
+alone, and the LLM API raises `RequestError` for it. On arrival the error names
+the blocks it needs, for example `KV_CACHE_MANAGER requires 300 KV cache blocks
+to complete the request, which exceeds its capacity of 256 blocks
+(prompt_len=..., max_new_tokens=..., beam_width=1).` A request that passed
+that check but no longer fits once CUDA graph padding caches hold part of the
+pool fails at admission with `Request <id> needs 300 KV cache blocks to
+complete (...), but at most 256 are idle beside the CUDA graph padding and
+attention DP dummy caches; ...`. Admission leaves the GPU headroom above
+`kv_cache_config.max_util_for_resume` free. Cache tiers below GPU still take
+reusable pages of finished requests. On a disaggregated generation server the
+policy supersedes the completion reservation enabled by
+`TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION` or the model's opt-in, and logs a
+warning when both apply.
+
+The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
+deployment has any of the following:
+
+* `max_beam_width` above 1, or pipeline parallelism.
+* Windowed layers, including the windowed pools of mixed-precision KV and some
+  sparse attention layouts, or recurrent (Mamba) layers.
+* A separate draft KV cache or a cross-attention KV cache.
+* `enable_kv_pool_rebalance`.
+
+#### Choosing Between the Policies
+
+`GUARANTEED_NO_EVICT` trades concurrency for predictability. Every admitted
+request runs to completion without being suspended or recomputed, but each one
+holds room for its full `max_new_tokens`, so fewer requests run at once when
+outputs end well before that limit. `MAX_UTILIZATION` admits more requests and
+suspends or recomputes some of them when the pool fills.
+
+To compare the two, run both policies on the same request trace and KV cache
+budget, with an arrival rate, output caps and early stopping that match
+production. First check the startup log for a fallback to `MAX_UTILIZATION`.
+Then compare output tokens per second and p95 time to first token, alongside
+the decode batch size and the number of paused requests.
+
 ### Mixed-Precision KV Cache (Prototype)
 
 The V2 manager can store the full KV history of every full-attention layer in
@@ -406,6 +460,13 @@ When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` contr
 
 With the V2 KV cache manager, `host_cache_bind_to_gpu_numa_node: true` (prototype) allocates the host tier only on the GPU's host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.
 
+The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (`KVCacheManagerV2` and opted-in subclasses such as `CSA2CacheManager`, non-draft, `max_beam_width == 1`, `tokens_per_block > 1`, `enable_block_reuse: false`, no cache tier below GPU, `enable_kv_pool_rebalance: false`, `enable_swa_scratch_reuse: false`, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.
+
+In addition, V2 provides opt-in (default-off, prototype) `KvCacheConfig` options for remote donation selection and disaggregated admission preallocation:
+
+- `remote_cache_config.donor.ranks` (default `None`, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (`mapping.rank`), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.
+- `disagg_gen_prealloc_tokens` (default `0`, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative `rewind_len` back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when `enable_block_reuse: true` (the default), `pipeline_parallel_size > 1`, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom `prepare_disagg_gen_init` admission gate such as Kimi K3.1's decode headroom gate is active.
+
 Here is an [example](../../../examples/llm-api/llm_kv_cache_offloading.py) to show how to enable host offloading.
 
 ### Offloading to Disk (KV Cache Manager V2)
@@ -547,11 +608,21 @@ free on each node, and is published short when it does not fit; with
 `compact_host_memory: true` a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to `transfer_timeout_s`), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller's stream. The cost of the NIXL wait
-on decode step time has not been measured.
+transport.
+
+With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.
+
+Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The `staging_buffer_size` setting applies only when the manager
+allocates a staging buffer.
+
+NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to `transfer_timeout_s`.
+This wait adds to the eviction time under host memory pressure.
 
 **Sizing.** The donors' published memory must cover the claims. A claimant splits
 `level.size` across layer groups (by the hot tier's split, or `level.pool_ratio`)
@@ -870,6 +941,17 @@ subscriber sends an empty delimiter frame plus an 8-byte big-endian start sequen
 receives each retained batch as `[delimiter, topic, seq, payload]`, terminated by a sentinel
 with an empty payload. Only the last ```buffer_steps``` batches are retained, so a replay
 can legitimately start above the requested sequence — that too is a gap.
+
+### Disaggregated completion reservation
+
+`kv_cache_config.enable_disagg_completion_reservation: true` reserves logical
+capacity for each admitted request to finish without allocating all pages early.
+It requires KV cache manager V2, `host_cache_size: 0`, no disk tier, beam width 1,
+one pipeline stage, and full attention on every layer. Context-only requests
+reserve prompt completion; full and generation-only requests also reserve decode
+growth. Later admissions wait behind a request deferred for capacity. See
+[Completion headroom on disaggregated servers](kv-cache-connector.md#completion-headroom-on-disaggregated-servers)
+for connector declarations and eligibility diagnostics.
 
 ### Deprecated Properties
 

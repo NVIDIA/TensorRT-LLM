@@ -16,6 +16,7 @@
 uses (thread counts, ring depths, tilers, schedule constants) stays in its modules."""
 
 import math
+from typing import Any, NamedTuple
 
 # The releases of nvidia-cutlass-dsl the kernels are validated with
 VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
@@ -57,6 +58,29 @@ QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 cod
 # The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
 # matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix
 BASES = ("shared", "separate")
+
+
+class Lens(NamedTuple):
+    """The valid lengths of a call, int32 [B] each (or their addresses), None where absent: seq bounds q, k and v
+    (valid_seq_lens), kv bounds k and v (valid_kv_lens), q bounds q (valid_q_lens)."""
+
+    seq: Any = None
+    kv: Any = None
+    q: Any = None
+
+    @property
+    def keys(self):
+        """The lengths of k and v."""
+        return self.kv if self.seq is None else self.seq
+
+    @property
+    def queries(self):
+        """The lengths of q."""
+        return self.q if self.seq is None else self.seq
+
+    def map(self, fn):
+        """Return the lengths with fn applied to each one given."""
+        return Lens(*(None if x is None else fn(x) for x in self))
 
 
 def key_tiles(s: int) -> int:

@@ -561,7 +561,7 @@ def _require_compiler() -> str:
 
 
 def _compile(compiler: str, *args: str | Path) -> None:
-    subprocess.run([compiler, *(str(arg) for arg in args)], check=True)
+    subprocess.run([compiler, *(str(arg) for arg in args)], check=True, timeout=60)
 
 
 def _find_production_ibgda_so() -> tuple[Path, int]:
@@ -630,7 +630,9 @@ def _find_system_library(soname: str) -> str | None:
             return str(path.resolve())
     ldconfig = shutil.which("ldconfig") or "/sbin/ldconfig"
     if Path(ldconfig).is_file():
-        res = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            [ldconfig, "-p"], capture_output=True, text=True, check=False, timeout=30
+        )
         for line in res.stdout.splitlines():
             if f"{soname} " in line and "=>" in line:
                 resolved = Path(line.split("=>", 1)[1].strip())

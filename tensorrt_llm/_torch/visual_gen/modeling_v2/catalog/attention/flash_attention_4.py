@@ -1,68 +1,159 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import contextvars
+import importlib.metadata
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 
 import torch
 
-from tensorrt_llm._torch.cute_dsl_utils import load_flash_attn_cute_forward
+from tensorrt_llm._torch.cute_dsl_utils import (
+    FA_DISABLE_2CTA_ENV,
+    fa4_import_with_2cta_off,
+    load_flash_attn_cute_forward,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm.logger import logger
 
 from ._key_padding import KeyPadding
 
-
-def _install_flash_attn_tile_scheduler_compatibility() -> None:
-    """Preserve FA4's four-axis tile coordinates when CUTLASS replaces the base scheduler's three-axis accessor."""
-    try:
-        from flash_attn.cute import tile_scheduler
-    except (ImportError, OSError):
-        return
-    import cutlass.cute as cute
-    from cutlass.cutlass_dsl import Boolean, extract_mlir_values
-
-    work_tile_info = tile_scheduler.WorkTileInfo
-    if "__init__" in vars(work_tile_info):
-        return
-
-    def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean) -> None:
-        self._tile_idx = tile_idx
-        self._is_valid_tile = Boolean(is_valid_tile)
-        self._tile_idx_num_values = None
-
-    def __extract_mlir_values__(self) -> list:
-        tile_idx_values = extract_mlir_values(self._tile_idx)
-        valid_values = extract_mlir_values(self._is_valid_tile)
-        self._tile_idx_num_values = len(tile_idx_values)
-        return tile_idx_values + valid_values
-
-    @cute.jit
-    def tile_idx(self) -> cute.Coord:
-        return self._tile_idx
-
-    @cute.jit
-    def is_valid_tile(self) -> Boolean:
-        return self._is_valid_tile
-
-    work_tile_info.__init__ = __init__
-    work_tile_info.__extract_mlir_values__ = __extract_mlir_values__
-    work_tile_info.tile_idx = property(tile_idx)
-    work_tile_info.is_valid_tile = property(is_valid_tile)
-
-
-# FA4 reads this setting when its CuTe interface is first imported.
-os.environ.setdefault("FA_DISABLE_2CTA", "1")
-# Read once here as well: any other value leaves FA4's 2-CTA forward enabled.
-_FA4_ONE_CTA = os.environ["FA_DISABLE_2CTA"] == "1"
 _flash_attn_fwd_import_error = None
 try:
-    _flash_attn_fwd = load_flash_attn_cute_forward()
-    _install_flash_attn_tile_scheduler_compatibility()
+    with fa4_import_with_2cta_off():
+        _flash_attn_fwd = load_flash_attn_cute_forward()
 except (AttributeError, ImportError, OSError) as e:
     _flash_attn_fwd = None
     _flash_attn_fwd_import_error = e
 
 
+# FA4 releases whose forward reads its 2-CTA default only through
+# ``utils._get_disable_2cta_default(is_fwd=True)``, which the hook below wraps.
+_FA4_2CTA_HOOK_VERSIONS = frozenset({"4.0.0b19"})
+
+# True only inside ``_fa4_forward_policy(True)``. A ContextVar is per thread and per task, so the
+# forward default it lifts is seen by the calls in that block and by no other caller of FA4.
+_fa4_forward_2cta: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "trtllm_fa4_forward_2cta", default=False
+)
+_fa4_hook_lock = threading.Lock()
+_fa4_hook_state: list[bool] = []  # [installed], once decided
+
+
+def _install_fa4_2cta_hook() -> bool:
+    """Wrap FA4's forward 2-CTA getter once; True when the wrapper is in place.
+
+    FA4's private ``utils`` module is imported for a listed release only. When the getter cannot
+    be wrapped, the loaded forward stays usable under the 2-CTA setting FA4 read at import.
+    """
+    with _fa4_hook_lock:
+        if _fa4_hook_state:
+            return _fa4_hook_state[0]
+        reason = None
+        try:
+            version = importlib.metadata.version("flash-attn-4")
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+        if version not in _FA4_2CTA_HOOK_VERSIONS:
+            reason = (
+                f"flash-attn-4 {version or '(no package metadata)'} is not one of "
+                f"{sorted(_FA4_2CTA_HOOK_VERSIONS)}"
+            )
+        else:
+            try:
+                from flash_attn.cute import utils as fa_utils
+            except (AttributeError, ImportError, OSError) as e:
+                fa_utils, missing = None, f"flash_attn.cute.utils: {e}"
+            else:
+                missing = "flash_attn.cute.utils._get_disable_2cta_default is missing"
+            original = getattr(fa_utils, "_get_disable_2cta_default", None)
+            if original is None:
+                reason = (
+                    f"the 2-CTA getter of flash-attn-4 {version} could not be wrapped ({missing})"
+                )
+            else:
+
+                def _get_disable_2cta_default(is_fwd: bool = False) -> bool:
+                    # The scope lifts only the import-time default; FA4's CUDA 12 veto stays.
+                    if is_fwd and _fa4_forward_2cta.get():
+                        return bool(getattr(fa_utils, "_fa_disable_2cta_cuda12", False))
+                    return original(is_fwd)
+
+                fa_utils._get_disable_2cta_default = _get_disable_2cta_default
+        if reason is not None:
+            logger.warning(
+                f"{reason}: two_cta=True has no effect, and every FA4 forward keeps the 2-CTA "
+                f"setting FA4 read at import ({FA_DISABLE_2CTA_ENV})."
+            )
+        installed = reason is None
+        _fa4_hook_state.append(installed)
+        return installed
+
+
+# Decided once, when this module is imported: whether FA4's getter is wrapped does not depend on
+# which caller asks for the 2-CTA forward first. Outside a two_cta block the wrapper returns what
+# FA4's own getter returns.
+if _flash_attn_fwd is not None:
+    _install_fa4_2cta_hook()
+
+
+def _two_cta_lift_available() -> bool:
+    """FA4 is loaded, the operator has not set ``FA_DISABLE_2CTA=1``, and the getter hook is in place."""
+    return bool(
+        _flash_attn_fwd is not None
+        and os.environ.get(FA_DISABLE_2CTA_ENV) != "1"
+        # Decided at import; the call (and its lock) is for a module whose FA4 was swapped since.
+        and (_fa4_hook_state[0] if _fa4_hook_state else _install_fa4_2cta_hook())
+    )
+
+
+@contextlib.contextmanager
+def _fa4_forward_policy(two_cta: bool) -> Iterator[None]:
+    """Let the FA4 forwards queued in this block use FA4's 2-CTA kernels when ``two_cta``.
+
+    This package imports FA4 with its 2-CTA kernels off (``fa4_import_with_2cta_off``). The block
+    lifts that default for its own thread or task only; an operator's ``FA_DISABLE_2CTA=1`` and
+    FA4's CUDA 12 veto still apply, and FA4 still applies its shape rules.
+    """
+    lift = bool(two_cta and _two_cta_lift_available())
+    # Every block sets its own value, so a call nested in another call's block sees its own.
+    token = _fa4_forward_2cta.set(lift)
+    try:
+        yield
+    finally:
+        _fa4_forward_2cta.reset(token)
+
+
+def _fa4_2cta_forward_enabled() -> bool:
+    """Whether FA4's forward may use its 2-CTA kernels for the current call.
+
+    False only when FA4's policy reads one-CTA (or FA4 did not load): the round and key-split
+    rules below model the one-CTA forward. A loaded FA4 whose policy cannot be read answers True,
+    so those rules keep every call single.
+    """
+    if _flash_attn_fwd is None:
+        return False
+    try:
+        from flash_attn.cute import utils as fa_utils
+    except (AttributeError, ImportError, OSError):
+        return True
+    get_default = getattr(fa_utils, "_get_disable_2cta_default", None)
+    if get_default is None:
+        # Such a build fixed its policy when it was imported. Use the flag it kept then; without
+        # one the policy is unknown, so the one-CTA rules below do not apply and every call stays
+        # single.
+        disabled = getattr(fa_utils, "_fa_disable_2cta_enabled", None)
+        return not disabled if isinstance(disabled, bool) else True
+    return not get_default(is_fwd=True)
+
+
+# GPUs whose FA4 one-CTA forward the round and key-split rules below model.
+_FA4_ONE_CTA_MODEL_CAPABILITIES = ((10, 0), (10, 3))  # SM100, SM103
+_FA4_ONE_CTA_MODEL_NAMES = " and ".join(
+    f"SM{major}{minor}" for major, minor in _FA4_ONE_CTA_MODEL_CAPABILITIES
+)
 # Query rows one FA4 CTA owns on SM100-class GPUs for a non-causal call longer than one tile: two
 # 128-row tiles.
 _FA4_SM100_QUERY_ROWS_PER_CTA = 256
@@ -89,13 +180,18 @@ def _tail_split_rows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: 
     The 256-rows-per-CTA model is that of FA4's one-CTA forward on SM100 and SM103: the 2-CTA
     forward and other architectures keep a single call.
     """
-    if not _FA4_ONE_CTA or causal or q.size(0) != 1 or q.size(2) != k.size(2) or not q.is_cuda:
+    if causal or q.size(0) != 1 or q.size(2) != k.size(2) or not q.is_cuda:
         return 0
     # FA4 overrides a requested split count when the value head dimension differs from the query's.
     if v.size(3) != q.size(3):
         return 0
     # FA4 serves head dimensions above 128 with kernels that have other key-length and split rules.
-    if q.size(3) > 128 or torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
+    if (
+        q.size(3) > 128
+        or torch.cuda.get_device_capability(q.device) not in _FA4_ONE_CTA_MODEL_CAPABILITIES
+    ):
+        return 0
+    if _fa4_2cta_forward_enabled():
         return 0
     rows = _FA4_SM100_QUERY_ROWS_PER_CTA
     seq_q = q.size(1)
@@ -114,7 +210,7 @@ def _tail_split_rows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: 
 
 
 def _splits_keys(heads: int, query_rows: int, key_rows: int, num_sms: int) -> bool:
-    """Whether FA4 on SM100 splits the keys of a non-causal call of one sequence on its own.
+    """Whether FA4's one-CTA forward on SM100 or SM103 splits the keys of a non-causal call on its own.
 
     FA4's rule (``num_splits_heuristic``): a call with more than four 128-key tiles whose
     (head, 256 query rows) blocks fill at most half of the SMs runs every block once per key
@@ -140,6 +236,14 @@ def _apart_adds_a_round(heads: int, query_rows: int, num_sms: int) -> bool:
     return apart > -(-heads * blocks // num_sms)
 
 
+# The decline when FA4's one-CTA forward is not confirmed for the call.
+_TWO_CTA_DECLINE = (
+    "FA4's forward may use its 2-CTA kernels for this call (two_cta=True, "
+    f"{FA_DISABLE_2CTA_ENV}=0 when FA4 was imported, or an FA4 policy that could not be read), "
+    "and FA4's key split is known for its one-CTA forward only"
+)
+
+
 def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | None:
     """Why ``_run_fa4_last_head_apart`` would not return the bits of ``_run_fa4``, or None.
 
@@ -148,13 +252,19 @@ def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | Non
     added up in another order. A call that takes the tail split of its query rows never
     splits the keys of its main call (the main blocks alone fill more than half of the SMs),
     and its tail call is the same call on both paths, so all query rows are counted here.
-    Reads the shapes and the GPU model only: ranks that share both answer alike. FA4 has no
-    kernel for a tensor that is not on a GPU, so there is nothing to decline for one.
+    Reads the shapes, the GPU model and FA4's forward 2-CTA setting for this call (the
+    caller's ``two_cta`` and the operator's setting) only: ranks that share them answer alike.
+    A call with no query rows or no heads is declined. FA4 has no kernel for a tensor that is
+    not on a GPU, so there is nothing to decline for one.
     """
     if not q.is_cuda:
         return None
-    if torch.cuda.get_device_capability(q.device) != (10, 0):
-        return "FA4's key split is known for SM100 only"
+    if _fa4_2cta_forward_enabled():
+        return _TWO_CTA_DECLINE
+    if torch.cuda.get_device_capability(q.device) not in _FA4_ONE_CTA_MODEL_CAPABILITIES:
+        return f"FA4's key split is known for {_FA4_ONE_CTA_MODEL_NAMES} only"
+    if q.size(0) * q.size(1) * q.size(2) == 0:
+        return "a call with no query rows or no heads has no last head to attend apart"
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     if _splits_keys(q.size(0) * q.size(2), q.size(1), k.size(1), num_sms):
         return (
@@ -167,24 +277,18 @@ def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | Non
 def _last_head_apart_decline(q: torch.Tensor, k: torch.Tensor) -> str | None:
     """Why a caller should keep ``_run_fa4`` over ``_run_fa4_last_head_apart``, or None.
 
-    Two reasons, both from the shapes, the GPU model and FA4's forward setting only, so ranks
-    that share them answer alike: the single call would give other bits
+    Two reasons, both from the shapes, the GPU model and FA4's forward 2-CTA setting for this
+    call only, so ranks that share them answer alike: the single call would give other bits
     (``_last_head_apart_changes_bits``), or the two head groups would take one more FA4 round
     than the single call (``_apart_adds_a_round``, counted over the rows the head groups get:
     all rows, or the main rows when the call takes the tail split). The second is about time
     only: the bits are the same either way. It counts the rounds of FA4's one-CTA forward, so
-    with the 2-CTA forward enabled (a setting of the process, ``_FA4_ONE_CTA``) every call on
-    a GPU keeps ``_run_fa4``.
+    with the 2-CTA forward enabled (``_fa4_2cta_forward_enabled``) every call on a GPU keeps
+    ``_run_fa4``: ``_last_head_apart_changes_bits`` declines it first.
     """
     reason = _last_head_apart_changes_bits(q, k)
     if reason is not None or not q.is_cuda:
         return reason
-    # The round count below is not the 2-CTA forward's, so it cannot admit a call for it.
-    if not _FA4_ONE_CTA:
-        return (
-            "FA4's 2-CTA forward is enabled, and the rounds of the last head attended apart "
-            "are known for the one-CTA forward only"
-        )
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     # The last-head-apart path takes values of the query's head dimension only, so q stands in.
     rows = _tail_split_rows(q, k, q, False) or q.size(1)
@@ -237,11 +341,24 @@ def _run_fa4(
     softmax_scale: float,
     causal: bool,
     seqused_k: torch.Tensor | None,
+    two_cta: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if _flash_attn_fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
+    with _fa4_forward_policy(two_cta):
+        return _run_fa4_calls(q, k, v, softmax_scale, causal, seqused_k)
+
+
+def _run_fa4_calls(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    seqused_k: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     main_rows = _tail_split_rows(q, k, v, causal)
     if main_rows == 0:
         return _call_fa4(q, k, v, softmax_scale, causal, seqused_k)
@@ -276,11 +393,24 @@ def _run_fa4_last_head_apart(
     softmax_scale: float,
     seqused_k: torch.Tensor | None,
     between: Callable[[torch.Tensor], None],
+    two_cta: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if _flash_attn_fwd is None:
         raise ImportError(
             f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
         ) from _flash_attn_fwd_import_error
+    with _fa4_forward_policy(two_cta):
+        return _run_fa4_last_head_apart_calls(q, k, v, softmax_scale, seqused_k, between)
+
+
+def _run_fa4_last_head_apart_calls(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    seqused_k: torch.Tensor | None,
+    between: Callable[[torch.Tensor], None],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     heads = q.size(2)
     if (
         q.size(0) != 1
@@ -313,7 +443,8 @@ def _run_fa4_last_head_apart(
         seqused_k,
         num_splits=1,
     )
-    between(first_out)
+    with _fa4_forward_policy(False):  # the caller's work, not this call's kernels
+        between(first_out)
     last = q.new_empty(1, q.size(1), 1, v.size(3))
     _call_fa4(
         q[:, :rows, first:],
@@ -389,14 +520,16 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        two_cta: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """FA4 forward; ``two_cta`` lets this call use FA4's 2-CTA kernels (see ``_fa4_forward_policy``)."""
         if (
             q.dtype not in (torch.float16, torch.bfloat16)
             or q.dtype != k.dtype
             or q.dtype != v.dtype
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
-        return _run_fa4(q, k, v, softmax_scale, causal, seqused_k)
+        return _run_fa4(q, k, v, softmax_scale, causal, seqused_k, two_cta)
 
     def last_head_apart(
         self,
@@ -407,6 +540,7 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         between: Callable[[torch.Tensor], None],
         seqused_k: torch.Tensor | None = None,
+        two_cta: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Non-causal self-attention of one sequence with the last head attended apart.
 
@@ -425,6 +559,7 @@ class FlashAttention4(OpWrapper):
             between: Called once with the output of heads ``0 .. H - 2`` right after that
                 attention was queued, before the last head's.
             seqused_k: Valid key length ``[1]``, int32, or None for all keys.
+            two_cta: Let these calls use FA4's 2-CTA kernels, as in ``__call__``.
 
         Returns:
             ``(last, tail)``. Without a tail split of the query rows (``tail`` is None),
@@ -439,9 +574,20 @@ class FlashAttention4(OpWrapper):
             or q.dtype != v.dtype
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
-        return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between)
+        return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
 
-    def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
+    def two_cta_forward_available(self) -> bool:
+        """Whether a ``two_cta=True`` call can lift FA4's 2-CTA forward in this process.
+
+        False when FA4 is not loaded, ``FA_DISABLE_2CTA=1`` is set, or the installed FA4 is not
+        one whose 2-CTA getter this package wraps. FA4's CUDA 12 veto and shape rules still
+        apply per call.
+        """
+        return _two_cta_lift_available()
+
+    def last_head_apart_decline(
+        self, q: torch.Tensor, k: torch.Tensor, *, two_cta: bool = False
+    ) -> str | None:
         """Why a caller should keep the single call over ``last_head_apart``, or None.
 
         The single call over all heads splits its keys over idle SMs for short sequences
@@ -449,18 +595,22 @@ class FlashAttention4(OpWrapper):
         head groups never do: other bits. And at most lengths the two head groups take one
         more FA4 round than the single call: the same bits, later. The rounds are those of
         FA4's one-CTA forward, the default of this module: with the 2-CTA forward enabled
-        (``FA_DISABLE_2CTA`` other than 1) every call on a GPU keeps the single call. From
-        the shapes, the GPU model and that setting only: ranks that share them answer alike.
+        (``_fa4_2cta_forward_enabled``) every call on a GPU keeps the single call. From the
+        shapes, the GPU model and the 2-CTA setting this call sees (``two_cta`` and the
+        operator's ``FA_DISABLE_2CTA``) only: ranks that share them answer alike. A call with no
+        query rows or no heads is declined.
 
         Args:
             q: Queries ``[1, Sq, H, D]``.
             k: Keys ``[1, Sk, H, D]``.
+            two_cta: The ``two_cta`` the caller passes to both paths.
 
         Returns:
             None when every head gets the single call's bits in as many FA4 rounds, else the
             reason as a sentence part that does not depend on the shapes.
         """
-        return _last_head_apart_decline(q, k)
+        with _fa4_forward_policy(two_cta):
+            return _last_head_apart_decline(q, k)
 
     def reference(
         self,
@@ -471,7 +621,10 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        two_cta: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Float64 attention with the op's masking; ignores ``two_cta``, which picks FA4 kernels only."""
+        del two_cta
         queries_per_kv = q.size(2) // k.size(2)
         qh = q.transpose(1, 2).double()
         kh = k.transpose(1, 2).double().repeat_interleave(queries_per_kv, dim=1)
@@ -496,7 +649,10 @@ class FlashAttention4(OpWrapper):
         softmax_scale: float,
         causal: bool = False,
         seqused_k: torch.Tensor | None = None,
+        two_cta: bool = False,
     ) -> None:
+        """Check devices and key lengths; ignores ``two_cta``, which picks FA4 kernels only."""
+        del two_cta
         assert q.device == k.device == v.device
         if seqused_k is not None:
             assert seqused_k.device == q.device

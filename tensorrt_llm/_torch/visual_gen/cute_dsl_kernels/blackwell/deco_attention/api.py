@@ -26,7 +26,7 @@ Grouped K/V heads:
 Cross-attention:
     * k and v may hold another sequence, BF16 [B, SK, Hkv, 128]. q and out keep [B, SQ, H, 128].
     * workspace_size takes seq_len_kv. The default draw samples the rows of Q over SQ and the rows of K over SK.
-    * A cross-attention call takes no valid_seq_lens.
+    * A cross-attention call takes valid_kv_lens and valid_q_lens in place of valid_seq_lens.
 
 Workspace:
     * One flat buffer owned by the caller; a call keeps the operands of the attention and its scratch in it.
@@ -70,7 +70,7 @@ from typing import NamedTuple
 import torch
 
 from . import target
-from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS, Lens
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
@@ -85,7 +85,7 @@ class Operands(NamedTuple):
     shape: tuple[int, int, int]
     seq_len_kv: int
     buffers: dict[str, torch.Tensor]
-    valid_seq_lens: torch.Tensor | None = None
+    lens: Lens | None = None
     basis: torch.Tensor | Basis | None = None
     qk: str = DEFAULT_QK
 
@@ -225,13 +225,13 @@ def _check_rows(
     name: str, rows: torch.Tensor, shape: tuple[int, ...], device: torch.device, per_sample: bool
 ) -> None:
     """Check a caller's rows: an int32 tensor that the kernels read in place (_read_in_place), not empty, [m] or,
-    where per_sample allows it (a call with valid_seq_lens), [B, m]."""
+    where per_sample allows it (a call with valid lengths), [B, m]."""
     if not _read_in_place(rows, torch.int32, device) or not (
         rows.dim() == 1 or (per_sample and rows.dim() == 2 and rows.shape[0] == shape[0])
     ):
         raise ValueError(
             f"{name} must be a contiguous int32 tensor on {device} at a 16-byte aligned address, one-dimensional "
-            f"or, with valid_seq_lens, [{shape[0]}, m]"
+            f"or, with valid lengths, [{shape[0]}, m]"
         )
     if rows.numel() == 0:
         raise ValueError(f"{name} must hold at least one token: the basis is estimated on them")
@@ -312,6 +312,8 @@ def prepare(
     qk: str | None = None,
     qk_smoothing: bool = False,
     k_mean: torch.Tensor | None = None,
+    valid_kv_lens: torch.Tensor | None = None,
+    valid_q_lens: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -363,6 +365,10 @@ def prepare(
               sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
               [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
+        valid_kv_lens, valid_q_lens: None, or int32 [B] like valid_seq_lens, for any SK: the valid keys and the valid
+            queries of each batch element. Mutually exclusive with valid_seq_lens. Keys and queries past them have no
+            influence, the output rows past the valid queries are zero, and so is every row of a batch element without
+            valid keys. The default draw maps the rows of K into the valid keys, and those of Q into the valid queries.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
@@ -384,16 +390,21 @@ def prepare(
         or not workspace.is_contiguous()
     ):
         raise ValueError(f"workspace must be a contiguous one-dimensional uint8 tensor on {device}")
-    lens = valid_seq_lens
-    if lens is not None and not (
-        _read_in_place(lens, torch.int32, device) and tuple(lens.shape) == shape[:1]
-    ):
-        raise ValueError(
-            f"valid_seq_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
-            "address"
-        )
-    if lens is not None and kv_shape[1] != shape[1]:
+    lens = Lens(valid_seq_lens, valid_kv_lens, valid_q_lens)
+    if lens.seq is not None and (lens.kv is not None or lens.q is not None):
+        raise ValueError("valid_seq_lens excludes valid_kv_lens and valid_q_lens")
+    for name, given in zip(Lens._fields, lens):
+        if given is not None and not (
+            _read_in_place(given, torch.int32, device) and tuple(given.shape) == shape[:1]
+        ):
+            raise ValueError(
+                f"valid_{name}_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
+                "address"
+            )
+    if lens.seq is not None and kv_shape[1] != shape[1]:
         raise ValueError("valid_seq_lens requires q, k and v of one sequence length")
+    if all(given is None for given in lens):
+        lens = None
     rows_q = rows_k = None
     compensated = rank != (0, 0)
     needs_stats = compensated or qk_smoothing
@@ -495,7 +506,7 @@ def attention(
         operands.seq_len_kv,
         operands.pv,
         operands.rank,
-        operands.valid_seq_lens,
+        operands.lens,
         float(rescale_threshold),
         operands.qk,
     )

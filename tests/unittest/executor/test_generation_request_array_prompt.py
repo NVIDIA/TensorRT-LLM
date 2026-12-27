@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import pickle
 
 import numpy as np
@@ -143,3 +146,25 @@ def test_do_tracing_reports_prompt_tokens_without_building_the_list(monkeypatch)
     result.do_tracing(output, stats)
     assert tracer.span.attributes[tracing.SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS] == len(ids)
     assert req.__dict__["_prompt_token_ids"] is None
+
+
+def test_array_module_prompt_and_list_enc_tokens_round_trip():
+    import array
+
+    ids = _ids(4096)
+    arr_prompt = array.array("i", ids.tolist())
+    req_arr = GenerationRequest(
+        prompt_token_ids=arr_prompt, sampling_params=SamplingParams(max_tokens=1)
+    )
+    assert req_arr.__dict__["_prompt_token_ids"] is None
+    np.testing.assert_array_equal(req_arr.__dict__["_prompt_token_ids_i32"], ids)
+
+    req_list = GenerationRequest(
+        prompt_token_ids=ids.tolist(), sampling_params=SamplingParams(max_tokens=1)
+    )
+    tag, raw = req_list.__getstate__()["_prompt_token_ids"]
+    assert tag == GenerationRequest._I32
+    assert raw == ids.tobytes()
+    clone = pickle.loads(pickle.dumps(req_list, protocol=pickle.HIGHEST_PROTOCOL))
+    assert clone.__dict__["_prompt_token_ids"] is None
+    np.testing.assert_array_equal(clone.__dict__["_prompt_token_ids_i32"], ids)

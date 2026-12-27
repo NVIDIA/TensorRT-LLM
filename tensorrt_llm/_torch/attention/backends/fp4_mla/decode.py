@@ -494,6 +494,7 @@ def _run_triton_attention_decode(
         if not partial_ready:
             page_split = 1
     split_kwargs: dict[str, int | torch.Tensor] = {}
+    partial_out = None
     if page_split > 1:
         pages_per_split = max_pages // page_split
         partial_out = _ensure_workspace_tensor(
@@ -557,7 +558,7 @@ def _run_triton_attention_decode(
         **split_kwargs,
         **pv_launch_meta,
     )
-    if page_split > 1:
+    if partial_out is not None:
         _attn_pv_reduce_kernel[(num_queries, num_head_blocks, num_dim_blocks)](
             output,
             partial_out,

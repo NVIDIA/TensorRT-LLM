@@ -106,6 +106,109 @@ def test_capture_limit_rejects_nonpositive_capacity(limit):
     runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
     with pytest.raises(ValueError, match="positive"):
         runner.register_extra_key_fn("layout", lambda: 1, max_graphs=limit)
+    with pytest.raises(ValueError, match="positive"):
+        CUDAGraphRunnerConfig(use_cuda_graph=True, max_graphs=limit)
+
+
+@pytest.mark.cpu_only
+def test_runner_total_max_graphs_bounds_distinct_shapes_and_falls_back_eagerly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default/configured runner max_graphs caps post-warmup graphs and exempts warmup."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        DEFAULT_MAX_CACHED_GRAPHS,
+        cuda_graph_warmup_scope,
+    )
+
+    assert CUDAGraphRunnerConfig(use_cuda_graph=True).max_graphs == DEFAULT_MAX_CACHED_GRAPHS == 16
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True, max_graphs=2))
+    captures: list[object] = []
+    replays: list[object] = []
+
+    def capture(
+        key: object, fn: object, args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> None:
+        captures.append(key)
+        runner.graphs[key] = MagicMock()
+        runner.static_inputs[key] = (args, kwargs.copy())
+        runner._graph_output_refs[key] = fn(*args, **kwargs)
+        runner.graph_outputs[key] = runner._graph_output_refs[key]
+
+    def replay(key: object, args: tuple[object, ...], kwargs: dict[str, object]) -> object:
+        replays.append(key)
+        return runner.graph_outputs[key]
+
+    monkeypatch.setattr(runner, "capture", capture)
+    monkeypatch.setattr(runner, "replay", replay)
+    wrapped = runner.wrap(lambda x: x + 1)
+
+    for size in (1, 2, 3, 4, 5):
+        out = wrapped(torch.full((size,), float(size)))
+        assert out.shape == (size,)
+    assert len(captures) == 2
+    assert len(runner.graphs) == 2
+    assert runner._warned_max_graphs is True
+    # Existing cached shapes still replay while uncached shapes fall back eagerly.
+    wrapped(torch.ones(1))
+    assert len(replays) == 3
+
+    # Warmup captures are exempt from the post-warmup max_graphs cap.
+    with cuda_graph_warmup_scope():
+        wrapped(torch.ones(7))
+    assert len(runner.graphs) == 3
+
+    runner.clear()
+    assert len(runner.graphs) == 0
+    assert runner._warned_max_graphs is False
+    wrapped(torch.ones(6))
+    assert len(captures) == 4
+
+
+@pytest.mark.cpu_only
+def test_pipeline_cleanup_clears_attention_metadata_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen import pipeline as pipeline_module
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+
+    main_state = {
+        "metadata_cache": {(1, (64,)): {"metadata": object()}},
+        "_captured_metadata_cache_keys": {(1, (64,))},
+        "flashinfer_workspace_cache": {"dev": object()},
+        "flashinfer_prefill_plan_cache": {"plan": object()},
+        "flashinfer_captured_prefill_plan_keys": {"plan"},
+        "flashinfer_mask_identities": {"mask": (None, "abc")},
+        "flashinfer_immutable_prefill_plans": {"imm": object()},
+        "flashinfer_captured_immutable_plan_keys": {"imm"},
+        "flashinfer_immutable_workspaces": {"dev": object()},
+        "bf16_attention_metadata_state": {
+            "metadata_cache": {(1, (32,)): {"metadata": object()}},
+            "flashinfer_immutable_prefill_plans": {"bf16_imm": object()},
+        },
+        "_ltx23_static_global_scale": 1.0,
+    }
+    pipeline = object.__new__(BasePipeline)
+    pipeline._profiler = MagicMock()
+    pipeline.offloader = MagicMock()
+    pipeline._cuda_graph_runners = {}
+    pipeline._ulysses_ce_context = None
+    pipeline.transformer = SimpleNamespace(
+        model_config=SimpleNamespace(attention_metadata_state=main_state)
+    )
+    pipeline.pipeline_config = SimpleNamespace(model_configs={})
+    monkeypatch.setattr(pipeline_module, "release_nccl_window_graph_owner", MagicMock())
+
+    pipeline.cleanup()
+
+    for key, val in main_state.items():
+        if key == "bf16_attention_metadata_state" and isinstance(val, dict):
+            assert all(len(v) == 0 for v in val.values() if isinstance(v, (dict, set)))
+        elif isinstance(val, (dict, set)):
+            assert len(val) == 0, key
+    # Non-cache configuration flags remain intact.
+    assert main_state["_ltx23_static_global_scale"] == 1.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -107,11 +107,13 @@ def _bits(t):
     return t.contiguous().view(torch.uint8)
 
 
-@pytest.mark.parametrize("layout,heads,rows", (("dep16", 96, 5),))
-@pytest.mark.parametrize("planned", (True,))
-def test_packed_matches_unpacked(layout, heads, rows, planned) -> None:
+@pytest.mark.parametrize("rows, grouped", ((5, False), (120, True), (144, True)))
+def test_packed_matches_unpacked(rows, grouped) -> None:
+    heads = 96
+    metadata = SimpleNamespace(num_contexts=0, num_seqs=rows // 6) if grouped else None
     gen = torch.Generator(device="cuda").manual_seed(rows * 31 + heads)
     attn = _FakeMLA(heads, gen)
+    attn._dep24_fp8_query = grouped
     x = _exact(rows, HIDDEN, gen, 0.05)
     with torch.no_grad():
         ref = forward_dsa_proj(attn, None, x, None)
@@ -124,8 +126,7 @@ def test_packed_matches_unpacked(layout, heads, rows, planned) -> None:
         for n, p in attn.named_parameters():
             assert torch.equal(p, weights_before[n]), n
         assert attn.kv_a_proj_with_mqa.weight.data_ptr() == packed.data_ptr()
-        plan = K31_LOW_M_PLANS[layout] if planned else None
-        out = forward_dsa_proj_packed(attn, None, x, None, plan, True)
+        out = forward_dsa_proj_packed(attn, None, x, metadata, K31_LOW_M_PLANS["dep16"], True)
         gate = packed_output_gate(attn, x)
     assert len(out) == len(ref) == 8
     for i, (o, r) in enumerate(zip(out, ref)):
@@ -200,12 +201,13 @@ def test_deferred_index_quant_matches_op1_quant_and_cache_update(heads, rows, to
         got, latent = dsa_graph_ops._fused_index_prologue(
             attn,
             deferred[4],
-            deferred[5],
+            kpe_tail[:, ROPE : ROPE + indexer.head_dim],
             index_weights,
             deferred[1][:tokens],
             k_pe[:tokens],
             md_b,
             tokens,
+            fuse_k_norm=True,
         )
     torch.cuda.synchronize()
     for i, (o, r) in enumerate(zip(got, [q_fp8, k_fp8, k_scale, weights])):

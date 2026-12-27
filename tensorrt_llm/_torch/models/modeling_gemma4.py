@@ -414,6 +414,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # Build RoPE params per layer type
         rope_params = RopeParams()
         rope_params.max_positions = _gemma4_rope_max_positions(model_config)
+        partial_rotary_factor = 1.0
         if is_sliding:
             # Sliding: default RoPE, theta=10K, full rotation
             rope_config = (

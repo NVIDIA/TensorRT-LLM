@@ -1507,6 +1507,11 @@ class MTPForCausalLM(nn.Module):
         self.folds_kv_lens_increment = folds_kv_lens_increment
         self.takes_kept_rows = takes_kept_rows
         self.promotes_target_state_beside = promotes_target_state_beside
+        # Whether draft step 0 reads prompt-embedding rows: only the MTP-Eagle
+        # loop hands them to a layer that declares it takes them.
+        self.takes_prompt_embeds_rows = (
+            spec_dec_mode.is_mtp_eagle_one_model()
+            and getattr(mtp_layer, "takes_prompt_embeds_rows", False))
         dwdp_manager = get_global_dwdp_manager()
         if dwdp_manager is not None and mtp_repeat_count > 1:
             for layer_idx in range(mtp_num_layers):
@@ -2378,6 +2383,17 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         )
         return logits, vocab_sharded
 
+    def prompt_embeds_model_inputs(
+            self, input_ids: torch.Tensor,
+            embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Also hand the drafter the ids (placeholders at ``embed_rows``); it
+        reads the rows from ``SpecMetadata.prompt_embeds_draft_rows``."""
+        return {
+            **super().prompt_embeds_model_inputs(input_ids, embed_rows),
+            "draft_input_ids":
+            input_ids,
+        }
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -2389,6 +2405,8 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         resource_manager=None,
         **kwargs,
     ) -> torch.Tensor:
+        # Ids of a pass that takes prompt embeddings, for the drafter only.
+        draft_input_ids = kwargs.pop("draft_input_ids", None)
         # A padded generation batch's (mrope) positions are a strided view; one
         # copy here instead of one per attention layer that needs them dense.
         # Not with context requests: a breakable prefill CUDA graph replays its
@@ -2442,7 +2460,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             # they forward via `orig_input_ids` so MTP / Eagle drafters
             # can still access the prompt tokens.
             spec_input_ids = input_ids if input_ids is not None else kwargs.get(
-                "orig_input_ids")
+                "orig_input_ids", draft_input_ids)
             spec_position_ids = position_ids
             if attn_metadata.padded_num_tokens is not None:
                 if spec_input_ids is not None:

@@ -519,8 +519,9 @@ def allocate_split_workspace(
     """Partial-state buffers of a split call (``fa4_paged_generation_split``) of one shape:
     ``(q_rep, split_out, split_lse, last_out, last_lse)``.
 
-    The call writes them, so a caller owns its workspace (one per executor and shape, shared by
-    the layers of a forward) and never shares it with another executor running concurrently.
+    The call writes them, so each executor owns its workspace (or slices views
+    from a per-manager high-water backing, never shared across concurrent
+    executors).
     """
     n = rows * splits
     # Normal (not inference) tensors: the buffers outlive the call that creates them.
@@ -556,8 +557,9 @@ def fa4_paged_generation_split(
         q: [rows * q_len, heads, head_dim] (rotary embedding applied).
         out: [rows * q_len, heads, head_dim] output.
         tables: ``split_tables(page_table, kv_lens, q_len, splits, tokens_per_block)``.
-        workspace: the caller's ``allocate_split_workspace(rows, splits, q_len, heads,
-            head_dim, ...)``.
+        workspace: 5-tensor partial-state workspace matching
+            ``allocate_split_workspace(rows, splits, q_len, heads, head_dim, ...)``
+            (dedicated or sliced from a per-manager high-water backing).
         lse: optional [rows, heads, q_len] float32 output, the natural-log LSE (FA4's layout).
     """
     fwd = fa4_forward()

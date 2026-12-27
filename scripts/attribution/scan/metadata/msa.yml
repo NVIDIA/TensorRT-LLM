@@ -1,8 +1,10 @@
 name: msa
-description: MiniMax Sparse Attention (MSA) kernels (fmha_sm100, the Q8KV4/Q8KV8 index scorers and the BF16 / E4M3
-  paged sparse prefill), fetched from oss-components/msa and vllm-project/MSA, MIT
+description: MiniMax Sparse Attention (MSA) kernels (fmha_sm100, the Q8KV4/Q8KV8 index scorers, the BF16 / E4M3
+  paged sparse prefill and the MSA v1 Q8KV4 decode attention and indexer), fetched from oss-components/msa,
+  vllm-project/MSA and MiniMax-AI/MSA, MIT
 source: fetched
 directory_matches:
 - fmha_sm100
 - fmha_sm100_q8kv8
 - fmha_sm100_prefill_bf16x
+- msa_v1_q8kv4

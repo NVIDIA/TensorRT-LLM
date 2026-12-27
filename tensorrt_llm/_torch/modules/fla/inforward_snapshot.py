@@ -26,9 +26,44 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _host_slots_to_device
 from tensorrt_llm.logger import logger
+
+_CHUNK_U64 = 512  # 4096 bytes per CTA
+
+
+@triton.jit
+def _fused_inforward_restore_kernel(
+    dst_ptrs,
+    src_ptrs,
+    dst_strides_u64,
+    src_strides_u64,
+    row_lens_u64,
+    work_buf_idx,
+    work_off_u64,
+    slot_indices,
+    row_indices,
+    CHUNK_U64: tl.constexpr,
+):
+    w = tl.program_id(0)
+    k = tl.program_id(1)
+    buf_id = tl.load(work_buf_idx + w)
+    off = tl.load(work_off_u64 + w).to(tl.int64)
+    row_len = tl.load(row_lens_u64 + buf_id).to(tl.int64)
+    dst_base = tl.load(dst_ptrs + buf_id).to(tl.pointer_type(tl.uint64))
+    src_base = tl.load(src_ptrs + buf_id).to(tl.pointer_type(tl.uint64))
+    dst_stride = tl.load(dst_strides_u64 + buf_id).to(tl.int64)
+    src_stride = tl.load(src_strides_u64 + buf_id).to(tl.int64)
+    dst_slot = tl.load(slot_indices + k).to(tl.int64)
+    src_row = tl.load(row_indices + k).to(tl.int64)
+    offs = off + tl.arange(0, CHUNK_U64).to(tl.int64)
+    mask = offs < row_len
+    vals = tl.load(src_base + src_row * src_stride + offs, mask=mask)
+    tl.store(dst_base + dst_slot * dst_stride + offs, vals, mask=mask)
+
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -72,7 +107,8 @@ class InforwardSnapshots:
     itself to the methods that read its recurrent-state pools and caches.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, fused_restore: bool = False) -> None:
+        self._fused_restore = fused_restore
         # Staging rows per batch; 0 when the path does not apply.
         self.rows = 0
         # The longest tail, and the fewest chunk tokens before P (the
@@ -85,6 +121,9 @@ class InforwardSnapshots:
         # layer with index_copy_.
         self._stage_ssm: torch.Tensor | None = None
         self._stage_conv: torch.Tensor | None = None
+        # Cached fused multi-buffer restore plan (replaces 76+ index_copy_ launches with 1).
+        self._fused_plan_key: tuple | None = None
+        self._fused_plan: tuple | None = None
 
     @staticmethod
     def max_tail_of(manager: MambaHybridCacheManagerV2) -> int:
@@ -259,20 +298,122 @@ class InforwardSnapshots:
         buffers += list(zip(manager.all_conv_states, self._stage_conv.unbind(0)))
         buffers += extra_buffers
         device = self._stage_ssm.device
+        n = len(slots)
         with torch.cuda.stream(manager._stream):
             slot_index = _host_slots_to_device(slots, device)
-            # Rows follow batch order, so they are usually 0..n-1 and a slice replaces the gather.
-            leading = rows == list(range(len(rows)))
-            row_index = None if leading else _host_slots_to_device(rows, device)
-            for pool, stage in buffers:
-                src = stage[: len(rows)] if leading else stage.index_select(0, row_index)
-                pool.index_copy_(0, slot_index, src)
+            if not self._fused_restore:
+                leading = rows == list(range(n))
+                row_index = None if leading else _host_slots_to_device(rows, device)
+                for pool, stage in buffers:
+                    src = stage[:n] if row_index is None else stage.index_select(0, row_index)
+                    pool.index_copy_(0, slot_index, src)
+                return
+
+            plan_key = tuple(
+                (
+                    p.data_ptr(),
+                    s.data_ptr(),
+                    p.stride(),
+                    s.stride(),
+                    p.dtype,
+                    s.dtype,
+                    p.shape,
+                    s.shape,
+                )
+                for p, s in buffers
+            )
+            if self._fused_plan_key != plan_key:
+                self._build_fused_plan(buffers, device, plan_key)
+            assert self._fused_plan is not None
+            dst_ptrs, src_ptrs, dst_s, src_s, row_lens, w_buf, w_off, fallback_idx = (
+                self._fused_plan
+            )
+            row_index = _host_slots_to_device(rows, device)
+            if w_buf.numel() > 0:
+                for t in (dst_ptrs, src_ptrs, dst_s, src_s, row_lens, w_buf, w_off):
+                    t.record_stream(manager._stream)
+                _fused_inforward_restore_kernel[(w_buf.numel(), n)](
+                    dst_ptrs,
+                    src_ptrs,
+                    dst_s,
+                    src_s,
+                    row_lens,
+                    w_buf,
+                    w_off,
+                    slot_index,
+                    row_index,
+                    CHUNK_U64=_CHUNK_U64,
+                    num_warps=4,
+                )
+            if fallback_idx:
+                leading = rows == list(range(n))
+                for bi in fallback_idx:
+                    pool, stage = buffers[bi]
+                    src = stage[:n] if leading else stage.index_select(0, row_index)
+                    pool.index_copy_(0, slot_index, src)
+
+    def _build_fused_plan(
+        self,
+        buffers: list[tuple[torch.Tensor, torch.Tensor]],
+        device: torch.device,
+        plan_key: tuple,
+    ) -> None:
+        dst_ptrs, src_ptrs, dst_s, src_s, row_lens = [], [], [], [], []
+        w_buf, w_off, fallback_idx = [], [], []
+        for idx, (pool, stage) in enumerate(buffers):
+            elem = pool.element_size()
+            if (
+                pool.dim() >= 2
+                and stage.dim() >= 2
+                and pool.shape[1:] == stage.shape[1:]
+                and pool.dtype == stage.dtype
+                and pool.device == device
+                and stage.device == device
+                and pool[0].is_contiguous()
+                and stage[0].is_contiguous()
+            ):
+                row_bytes = (stage.numel() // stage.shape[0]) * elem
+                p_stride_b = pool.stride(0) * elem
+                s_stride_b = stage.stride(0) * elem
+                if (
+                    row_bytes > 0
+                    and row_bytes % 8 == 0
+                    and p_stride_b % 8 == 0
+                    and s_stride_b % 8 == 0
+                    and pool.data_ptr() % 8 == 0
+                    and stage.data_ptr() % 8 == 0
+                ):
+                    b_id = len(dst_ptrs)
+                    r_u64 = row_bytes // 8
+                    dst_ptrs.append(pool.data_ptr())
+                    src_ptrs.append(stage.data_ptr())
+                    dst_s.append(p_stride_b // 8)
+                    src_s.append(s_stride_b // 8)
+                    row_lens.append(r_u64)
+                    for off in range(0, r_u64, _CHUNK_U64):
+                        w_buf.append(b_id)
+                        w_off.append(off)
+                    continue
+            fallback_idx.append(idx)
+        self._fused_plan = (
+            torch.tensor(dst_ptrs, dtype=torch.int64, device=device),
+            torch.tensor(src_ptrs, dtype=torch.int64, device=device),
+            torch.tensor(dst_s, dtype=torch.int64, device=device),
+            torch.tensor(src_s, dtype=torch.int64, device=device),
+            torch.tensor(row_lens, dtype=torch.int64, device=device),
+            torch.tensor(w_buf, dtype=torch.int32, device=device),
+            torch.tensor(w_off, dtype=torch.int32, device=device),
+            fallback_idx,
+        )
+        self._fused_plan_key = plan_key
 
     def shutdown(self) -> None:
         self.rows = 0
         self.plan = {}
         self._stage_ssm = None
         self._stage_conv = None
+        self._fused_plan_key = None
+        self._fused_plan = None
 
 
 class InforwardSnapshotHost:

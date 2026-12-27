@@ -30,7 +30,7 @@ from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
 from ...common.expmath import RN
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
-from ..valid_len import valid_len
+from ..valid_len import live_rows, valid_len
 from .layout import EP, NTHR, QT
 
 PART_N = 68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
@@ -196,11 +196,28 @@ def merge_partial_kernel(
             part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, None
         )
     else:
-        nv = valid_len(lens_ptr.toint(), bb, SQ)
+        # the valid rows; SQ bounds the keys, as only a count of zero keys matters
+        lens = lens_ptr.map(lambda p: p.toint())
+        nv = live_rows(lens, valid_len(lens.queries, bb, SQ), valid_len(lens.keys, bb, SQ))
         if qt * QT >= nv:
             # the unit has no valid query row: its pieces wrote no partials, its rows are zeros
             store_zero_rows(lane, warp, qt, ob, bb, hh, SQ, H)
         else:
             _merge_rows(
-                part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, nv
+                part_ptr,
+                vs_ptr,
+                ob,
+                bid,
+                tidx,
+                warp,
+                lane,
+                g,
+                q,
+                qt,
+                bb,
+                hh,
+                split,
+                SQ,
+                H,
+                nv if lens.queries is not None else None,
             )

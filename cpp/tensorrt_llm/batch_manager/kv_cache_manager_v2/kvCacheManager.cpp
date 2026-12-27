@@ -484,28 +484,15 @@ void KvCacheManager::shutdown()
     //
     // The latch is read under the lock because it is normally set by a thread holding it: a read
     // taken before blocking would only say the cache was intact before this call started waiting.
-    //
-    // Every shutdown, poisoned included, takes the host-drop hook out: its Python callable may refer back
-    // to the manager's owner. Declared before the lock, so it is destroyed after the lock is released.
-    HostDropHook hostDropHook;
     auto const apiLock = lockExclusive();
-    auto const takeHostDropHook = [&]()
-    {
-        if (mStorage)
-        {
-            hostDropHook = mStorage->setHostDropHook({});
-        }
-    };
     if (Poison::poisoned() || mShutDown)
     {
-        takeHostDropHook();
         // Recorded on the poisoned path too: nothing will be released later either way, and the
         // destructor should not then report a missing shutdown() to a caller who made it.
         mShutDown = true;
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
-    takeHostDropHook();
     clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
 
@@ -527,17 +514,18 @@ void KvCacheManager::clearReusableBlocks()
 {
     auto const apiLock = lockExclusive();
     KVCM2_API_GUARD();
-    // Private graph-padding caches have no tree references and cannot publish new prefixes.
-    auto const unsafe = std::count_if(mLivingKvCaches.begin(), mLivingKvCaches.end(),
-        [&](KvCache const* cache)
-        {
-            return !cache->id || mStatsExcludedKvCacheIds.find(*cache->id) == mStatsExcludedKvCacheIds.end()
-                || cache->numCommittedTokens() != 0 || cache->commitState() != KvCache::CommitState::USER_STOP;
-        });
-    TLLM_CHECK_WITH_INFO(unsafe == 0,
-        "clear_reusable_blocks() with %zu KV cache(s) still open; close them (or drain the engine) first",
-        static_cast<size_t>(unsafe));
     TLLM_CHECK_DEBUG(mRadixTree);
+    // V1-equivalent semantics: open caches keep the pages they still need (HELD pages
+    // survive Block::releasePages, which only touches DROPPABLE ones) but must not commit
+    // again -- their tree blocks become orphans and hold pre-refit data. Without
+    // this, KvCache::_reattachOrphanTreeBlocks would re-insert the stale blocks
+    // into the freshly cleared tree on the next commit.
+    for (KvCache* kvc : mLivingKvCaches)
+    {
+        // Permanently detach this cache from the new reuse tree (blocks future publishes and drop plans);
+        // ALLOWED -> VIRTUAL_STOP also drops stale SWA pages that were held only for a commit.
+        kvc->markReuseStateStale();
+    }
     mRadixTree->clear();
     ++mReuseStateVersion;
 }
@@ -860,6 +848,44 @@ void KvCacheManager::_restoreGpuMemory(bool zero)
     }
     mMaterializingGpuMemory.reset();
     mMemoryState = MemoryState::kActive;
+}
+
+std::vector<bool> KvCacheManager::resizeMany(std::vector<std::shared_ptr<KvCache>> const& caches,
+    std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths)
+{
+    TLLM_CHECK_WITH_INFO(caches.size() == capacities.size() && caches.size() == historyLengths.size(),
+        "resize_many(): caches, capacities and history_lengths must have the same length");
+    for (size_t i = 0; i < caches.size(); ++i)
+    {
+        TLLM_CHECK_WITH_INFO(caches[i] != nullptr, "resize_many(): null KvCache at index %zu", i);
+        TLLM_CHECK_WITH_INFO(caches[i]->mManager.get() == this,
+            "resize_many(): KvCache at index %zu does not belong to this manager", i);
+    }
+    // The API mutex is reentrant: taking it once here makes every nested KvCache::resize() lock free
+    // and keeps the whole batch atomic w.r.t. the transceiver / RPC threads' shared-lock readers.
+    auto const apiLock = lockExclusive();
+    KVCM2_API_GUARD();
+    std::vector<bool> ok(caches.size(), false);
+    for (size_t i = 0; i < caches.size(); ++i)
+    {
+        ok[i] = caches[i]->resize(capacities[i], historyLengths[i]);
+    }
+    return ok;
+}
+
+void KvCacheManager::getSsmBlockBaseIndices(
+    std::vector<std::shared_ptr<KvCache>> const& caches, LayerGroupId lgId, BeamIndex beamIdx, int* out) const
+{
+    for (size_t i = 0; i < caches.size(); ++i)
+    {
+        TLLM_CHECK_WITH_INFO(caches[i] != nullptr, "get_ssm_block_base_indices(): null KvCache at index %zu", i);
+        TLLM_CHECK_WITH_INFO(caches[i]->mManager.get() == this,
+            "get_ssm_block_base_indices(): KvCache at index %zu does not belong to this manager", i);
+    }
+    for (size_t i = 0; i < caches.size(); ++i)
+    {
+        out[i] = caches[i]->getSsmBlockBaseIndex(lgId, beamIdx);
+    }
 }
 
 std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, TokenSpan inputTokens,

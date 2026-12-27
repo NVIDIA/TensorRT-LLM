@@ -200,6 +200,13 @@ def _satisfy_flat_abstracts(cls: type, base: type, pairs: Dict[str, str]) -> Non
         setattr(cls, flat, _flat_form_unavailable(flat, grouped))
 
 
+class KvCacheConnectorShutdownIncomplete(RuntimeError):
+    """Raised by `KvCacheConnectorWorker.shutdown` while the worker still holds memory the KV cache manager owns.
+
+    The executor then keeps the KV cache manager allocated until the process exits.
+    """
+
+
 class KvCacheConnectorWorker(ABC):
     # Opt in only when transfers, endpoints and completion are owner-local,
     # and the backend can safely share compatible cache content across owners.
@@ -222,6 +229,16 @@ class KvCacheConnectorWorker(ABC):
     #: explicit True counts. May be set per instance in `__init__`. Must be the
     #: same on every rank.
     requires_block_aligned_reuse: bool = False
+    #: The connector prefers whole local matches to backed-off ones. The target
+    #: `KVCacheManagerV2` then drops the one-model draft lookahead backoff; the
+    #: draft KV at the tail of a reused block may belong to a different next
+    #: token. This can lower acceptance; strict acceptance preserves greedy
+    #: output, but relaxed acceptance and seeded sampling can change text.
+    #: If both reuse declarations are true, this one takes precedence: whole
+    #: local blocks need no further alignment. Partial reuse remains disabled.
+    #: Only an explicit True counts. May be set per instance. Must be the same
+    #: on every rank.
+    drops_reuse_match_backoff: bool = False
     #: Opt in when a prefix load can come up short (a page offered at lookup
     #: is gone at load time) and the worker reports the affected requests
     #: through `take_failed_load_requests` and
@@ -231,6 +248,17 @@ class KvCacheConnectorWorker(ABC):
     #: `drop_bound_saves`, `KVCacheManagerV2` and prefix reservations off. Only
     #: an explicit True counts.
     reports_failed_loads: bool = False
+    #: Opt in to completion headroom on a disaggregated server whose
+    #: `KVCacheManagerV2` has no tier below GPU. The manager then admits a
+    #: request only while the pages every admitted request still needs to
+    #: finish fit (a decode its output, a connector prefill the rest of its
+    #: prompt), so a restore chosen after the final batch is not starved by
+    #: other requests' chunks. Only an explicit True counts, and a
+    #: `capacity_only` worker's is ignored. Read from the worker, which every
+    #: rank holds, so every rank sees it; may be set per instance in
+    #: `__init__`, since the manager is built after the connector. Must be the
+    #: same on every rank.
+    requires_completion_reservation: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -261,6 +289,51 @@ class KvCacheConnectorWorker(ABC):
         up to the deployer.
         """
         return False
+
+    @property
+    def accepts_cache_tiers_below_gpu(self) -> bool:
+        """Whether this worker runs over KV cache tiers below GPU.
+
+        Cache tiers below GPU are refused while a connector transfers KV,
+        because migrating a page reassigns the GPU slot whose address the
+        connector registered, and a suspended request's pages move down a tier.
+        A worker can override this only if it touches a request's GPU pages
+        nowhere but within the iteration that allocates them, loading
+        synchronously there and saving nothing afterwards. It then receives the
+        KV cache manager through `bind_kv_cache_manager` before its layout is
+        registered.
+        """
+        return False
+
+    def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
+        """Receive the KV cache manager before `register_kv_cache_layout`; see
+        `accepts_cache_tiers_below_gpu`."""
+
+    @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether the prompts this server computes load back on every attention-DP rank.
+
+        True promises that this worker saves the prompts this server computes
+        to storage that every rank shares, except for requests it skips. It
+        saves a prompt when the forward pass computes it, not when a cache tier
+        below GPU drops it. Every rank loads prefixes from that storage, and a
+        prefix stays there after one rank loads it. mooncake-store, for
+        example, skips LoRA requests and, under attention DP, requests that are
+        not context-only. `WorkAwareADPRouter` relies on this answer: it
+        charges a request only its prompt growth over an earlier request of
+        the same conversation. It therefore undercharges the follow-ups of
+        requests that the worker skips, and requests that the pool does not
+        serve. The answer must match on every rank.
+        """
+        return False
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """Host memory this worker pins per rank once the KV cache manager is built.
+
+        The manager's automatic host tier leaves it free.
+        """
+        return 0
 
     def bind_connector_meta(self, metadata: object):
         self._metadata = metadata
@@ -462,11 +535,22 @@ class KvCacheConnectorWorker(ABC):
             "implement drop_bound_saves"
         )
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> Optional[bool]:
         """Release whatever this worker holds, once the executor is done with it.
 
         Called once, after the executor's worker thread has joined, so no
         transfer can start afterwards. Implementations must be idempotent.
+
+        Returns:
+            False when a transfer may still be using the KV pools, for example
+            a thread that did not stop in time. The executor then keeps the
+            pools allocated until the process exits. Anything else, including
+            the default None, means the pools may be freed.
+
+        Raises:
+            KvCacheConnectorShutdownIncomplete: When memory the KV cache manager
+                would free is still in use or registered by the worker. The
+                executor keeps the pools then too.
         """
 
 
@@ -477,11 +561,30 @@ class KvCacheConnectorScheduler(ABC):
     #: Opt in to run next to one-model speculative decoding; see
     #: `KvCacheConnectorWorker.supports_speculative_prefill`. A draft writes KV
     #: from following prompt tokens, and the runtime backs off external matches
-    #: as it does local ones. Each offered page must come from the matched
-    #: prompt, including its draft lookahead; independent block-key hits do not
-    #: prove that. Save only blocks this pass computed, since allocated draft
-    #: slots can extend past the computed range.
+    #: as it does local ones, unless the worker drops the backoff
+    #: (`drops_reuse_match_backoff`); a served page's draft-layer KV then has
+    #: to come from this prompt's lookahead tokens as well. Each offered page
+    #: must come from the matched prompt, including its draft lookahead;
+    #: independent block-key hits do not prove that. Save only blocks this pass
+    #: computed, since allocated draft slots can extend past the computed range.
     supports_speculative_prefill: bool = False
+    #: Whether `get_num_new_matched_tokens` may be asked while the KV cache
+    #: manager V2 scheduler is still admitting the request, before the batch is
+    #: final (`kv_connector_config.admission_query`). The contract:
+    #: - the answer has no effect beyond itself until `update_state_after_alloc`;
+    #: - asking again for the same allocation replaces the earlier answer;
+    #: - the runtime may call `request_reset` between two queries, with no
+    #:   `update_state_after_alloc` in between. It does so when the KV cache
+    #:   manager frees the allocation (`free_resources`), for example from
+    #:   `KVCacheV2Scheduler.release_context_admission`.
+    #: A request asked at admission can still be dropped before
+    #: `prepare_resources` (by the disaggregated benchmark gate, batch waiting
+    #: for generation requests, the total-KV cap, the multimodal scheduler
+    #: wrapper, or a batch that cannot be queued) and is then asked again on a
+    #: later iteration. A connector that starts a transfer inside
+    #: `get_num_new_matched_tokens` must not declare it. Read from the class,
+    #: so every tensor-parallel rank agrees.
+    supports_admission_query: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -517,6 +620,20 @@ class KvCacheConnectorScheduler(ABC):
         """
         Get the number of tokens that can be loaded from remote KV cache.
         This does not include the tokens already matched on device (indicated by `num_computed_tokens`).
+
+        The runtime asks at most once per KV allocation, after the batch is
+        final. With `kv_connector_config.admission_query` set, the KV cache
+        manager V2 scheduler may also ask a scheduler that declares
+        `supports_admission_query` while it admits the request. It can then
+        ask again for the same allocation, and the newest answer replaces
+        earlier ones. The runtime can also call `request_reset` between two
+        queries, with no `update_state_after_alloc` in between. Such a
+        connector's answer must therefore have no effect beyond itself, and
+        must start no transfer, before `update_state_after_alloc`. A later
+        query may replace the per-request state it keeps. A connector that
+        does not declare it keeps the legacy contract. The runtime asks it
+        once per allocation, and it may start an asynchronous transfer inside
+        the query (see `commit_new_matched_tokens`).
 
         After a reported load failure the runtime sets
         `request.py_connector_load_failed` for the rest of the request's
@@ -920,6 +1037,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     reports_failed_loads: bool = False
     speculative_prefill_only: bool = False
     requires_block_aligned_reuse: bool = False
+    drops_reuse_match_backoff: bool = False
+    requires_completion_reservation: bool = False
+    shares_prefixes_across_ranks: bool = False
 
     def __init__(
         self,
@@ -929,6 +1049,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         enable_attention_dp: bool = False,
         context_only: bool = False,
         speculative_prefill_only: bool = False,
+        supports_admission_query: bool = False,
     ) -> None:
         """Bind the connector halves and the modes they run in.
 
@@ -943,6 +1064,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 refusing every request that is not context-only, which keeps
                 the connector's page lists append-only. Both halves must
                 declare `supports_speculative_prefill`.
+            supports_admission_query: The connector scheduler declares
+                `KvCacheConnectorScheduler.supports_admission_query`; only an
+                explicit True counts. Decided from the scheduler class, which
+                every rank resolves, because under tensor parallelism only
+                rank 0 holds an instance.
 
         Raises:
             ValueError: When a failure-reporting worker omits a required hook.
@@ -968,11 +1094,38 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: The server runs context phases only (a disaggregated context server);
         #: see `KvCacheConnectorConfig.context_only`.
         self.context_only = context_only is True
+        #: Whether the KV cache manager may ask the connector while the
+        #: scheduler admits a request; see
+        #: `KvCacheConnectorScheduler.supports_admission_query`. Off under
+        #: attention DP, where page booking and uncharged parks lack validation
+        #: against attention-DP balancing (`PyExecutor._balance_adp_requests`)
+        #: and the batch-start status vote and padding
+        #: (`PyExecutor._kv_connector_start_batch`).
+        self.admission_query_capable = supports_admission_query is True and not enable_attention_dp
         #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
         #: True like `capacity_only`, and off for a role that loads nothing.
         self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
         self.requires_block_aligned_reuse = (
             worker.requires_block_aligned_reuse is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.accepts_cache_tiers_below_gpu`.
+        self.accepts_cache_tiers_below_gpu = (
+            worker.accepts_cache_tiers_below_gpu is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.shares_prefixes_across_ranks`; gates
+        #: `WorkAwareADPRouter` in `ADPRouter.create`.
+        self.shares_prefixes_across_ranks = (
+            getattr(worker, "shares_prefixes_across_ranks", False) is True
+            and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.pinned_host_bytes`.
+        pinned = getattr(worker, "pinned_host_bytes", 0)
+        self.pinned_host_bytes = pinned if isinstance(pinned, int) and not self.capacity_only else 0
+        self.drops_reuse_match_backoff = (
+            worker.drops_reuse_match_backoff is True and not self.capacity_only
+        )
+        self.requires_completion_reservation = (
+            worker.requires_completion_reservation is True and not self.capacity_only
         )
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
@@ -1122,6 +1275,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 and worker_method is not KvCacheConnectorWorker.get_finished_prefix_loads,
                 self.capacity_only,
                 self.requires_block_aligned_reuse,
+                self.drops_reuse_match_backoff,
+                self.requires_completion_reservation,
                 self.reports_failed_loads,
             )
             # Attention-DP owners check only their own probe, since their
@@ -1129,6 +1284,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             probe = [local_probe] if self.enable_attention_dp else mpi_allgather(local_probe)
             worker_capabilities = [rank_probe[0] for rank_probe in probe]
             # What goes wrong when ranks of one server disagree on a declaration.
+            # Keep the order of `local_probe`, which the indices below follow.
             split_consequences = {
                 "capacity_only": (
                     "It gates collectives the other ranks still enter, such as the "
@@ -1137,6 +1293,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 "requires_block_aligned_reuse": (
                     "Ranks that align the local reuse match and ranks that do not "
                     "would reuse prefixes of different lengths for the same request."
+                ),
+                "drops_reuse_match_backoff": (
+                    "Ranks that back off the reuse match and ranks that do not would "
+                    "reuse prefixes of different lengths for the same request."
+                ),
+                "requires_completion_reservation": (
+                    "Ranks that reserve completion headroom and ranks that do not "
+                    "would admit different requests in the same pass."
                 ),
                 "reports_failed_loads": (
                     "Some ranks would poll for failed loads and restart the request "
@@ -1401,7 +1565,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         The connector ABC promises one query per allocation, so a caller must
         reach this at most once per request per allocation whatever it does with
-        the result. A caller that cannot consume the whole answer -- one
+        the result. The one exception is a scheduler that declares
+        `KvCacheConnectorScheduler.supports_admission_query`: a request asked
+        while it is admitted and then dropped before `prepare_resources` is
+        asked again, and the new answer replaces the old one. A caller that
+        cannot consume the whole answer -- one
         allocating per context chunk, where an offer can outrun the reserved
         pages -- records only the part it honours via
         ``commit_new_matched_tokens``.
@@ -1445,13 +1613,17 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``load_kv_async`` passes through unmodified even on a short honour, and
         even when nothing is honoured at all -- the one pair
         ``query_num_new_matched_tokens`` rejects on the way in. A connector that
-        answered asynchronously has already started the transfer, because a
-        parked request is skipped by ``build_scheduler_output`` and so never
-        reaches ``start_load_kv``; dropping the flag would leave the request in
-        the batch and let prefill write those pages concurrently. So a connector
-        must tolerate a load whose result is discarded: the runtime parks the
-        request, waits for the load, then computes the range locally and
-        overwrites it. There is no way to say otherwise -- the ABC has no
+        answered asynchronously runs that transfer itself:
+        ``build_scheduler_output`` skips a parked request, so it never reaches
+        ``start_load_kv``. A connector that does not declare
+        ``supports_admission_query`` may start it inside the query. One that
+        declares it starts it no earlier than ``update_state_after_alloc``;
+        mooncake-store dispatches it in the next ``build_connector_meta``.
+        Dropping the flag would leave the request in the batch and let prefill
+        write those pages concurrently. So a connector must tolerate a load
+        whose result is discarded: the runtime parks the request, waits for the
+        load, then computes the range locally and overwrites it. There is no
+        way to say otherwise -- the ABC has no
         ``cancel_load``, and a parked request carries no honoured count into
         ``build_connector_meta``.
         """
@@ -1943,9 +2115,21 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         # Pass these newly finished requests into get_finished, and get
         # the list of requests that have finished saving and loading.
-        (finished_saving, finished_loading) = self.worker.get_finished(
-            finished_gen_req_ids, started_loading_req_ids
-        )
+        local_error: Optional[Exception] = None
+        try:
+            (finished_saving, finished_loading) = self.worker.get_finished(
+                finished_gen_req_ids, started_loading_req_ids
+            )
+        except Exception as error:
+            if self.enable_attention_dp:
+                # No collective follows: each owner answers for itself, and the
+                # executor's failure vote handles the error.
+                raise
+            # Every rank joins the allgather below whatever its worker says, so a
+            # rank that failed alone does not leave the others waiting there. The
+            # error is raised once every rank has its peers' status.
+            local_error = error
+            finished_saving, finished_loading = [], []
 
         # Remove the requests from our pending list that have finished locally.
         new_local_finished_async_requests = self.pending_async_requests.extract_by_id(
@@ -1961,10 +2145,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         finished_loading = list(self.local_finished_async_requests.loading_ids)
 
         all_results = (
-            [(finished_saving, finished_loading)]
+            [(finished_saving, finished_loading, False)]
             if self.enable_attention_dp
-            else mpi_allgather((finished_saving, finished_loading))
+            else mpi_allgather((finished_saving, finished_loading, local_error is not None))
         )
+        failed_ranks = [rank for rank, result in enumerate(all_results) if result[2]]
+        if failed_ranks:
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                f"KV cache connector: get_finished failed on rank(s) {failed_ranks}, so "
+                f"rank {mpi_rank()} stops with them rather than waiting on transfers "
+                "those ranks will no longer report."
+            )
 
         # Find only the requests that have been reported complete by all workers.
         intersect_finished_saving = set.intersection(*[set(res[0]) for res in all_results])
@@ -2022,12 +2215,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._prefix_completion_tracker.forget(reservation_id)
             self._finish_load(request, is_async=load.is_async)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
+        """Shut the worker down.
+
+        Returns:
+            False when the worker reports a transfer that may still use the KV
+            pools, so they must outlive this executor; see
+            `KvCacheConnectorWorker.shutdown`.
+        """
         try:
-            self.worker.shutdown()
+            released = self.worker.shutdown()
         finally:
             if self._prefix_completion_tracker is not None:
                 self._prefix_completion_tracker.close()
+        return released is not False
 
     def _finish_load(self, request: LlmRequest, is_async: bool) -> None:
         if request.request_id in self._deferred_load_terminations:

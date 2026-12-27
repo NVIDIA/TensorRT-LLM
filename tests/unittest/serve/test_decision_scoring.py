@@ -14,7 +14,12 @@ from test_common.serve.fakes import ScriptedOutput
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.llmapi.llm_args import AutoDecodingConfig, MTPDecodingConfig, NGramDecodingConfig
+from tensorrt_llm.llmapi.llm_args import (
+    AutoDecodingConfig,
+    CpConfig,
+    MTPDecodingConfig,
+    NGramDecodingConfig,
+)
 from tensorrt_llm.serve.decision import openai as openai_decision
 from tensorrt_llm.serve.decision import scoring
 from tensorrt_llm.serve.decision.scoring import (
@@ -122,8 +127,11 @@ def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
         assert scoring.decision_reader(generation) == GenerationLogitsReadout(
             max_context=expected_limit, max_prompt_tokens=expected_limit - 1
         )
-    # When max_seq_len is larger than max_num_tokens (with chunked prefill off), max_num_tokens binds.
-    generation.generator.args.context_parallel_size = 1
+    generation.generator.args.cp_config = CpConfig(cp_type="ULYSSES")
+    assert scoring.decision_reader(generation) == GenerationLogitsReadout(
+        max_context=64, max_prompt_tokens=63
+    )
+    # Both Ulysses limits count the full prompt on each rank.
     generation.generator.args.max_seq_len = 16384
     generation.generator.args.max_num_tokens = 8192
     assert scoring.decision_reader(generation) == GenerationLogitsReadout(

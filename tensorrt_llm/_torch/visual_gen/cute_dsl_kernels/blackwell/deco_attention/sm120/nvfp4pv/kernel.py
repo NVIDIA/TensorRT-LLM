@@ -59,7 +59,7 @@ from ..ptx.nvfp4pv import (
     ld_global_nc_b32_pred,
 )
 from ..ptx.shared import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
-from ..valid_len import valid_len
+from ..valid_len import live_rows, valid_len
 from .layout import IMG_NOVM, SK_OFF, SKSF_OFF, STAGE, SV_OFF, SVM_OFF, SVSF_OFF, key_tiles
 from .softmax import softmax_phase
 
@@ -418,10 +418,12 @@ def attn_kernel(
     """One work unit per CTA, NTHREADS threads: thread (warp, g, t) holds the query rows 16 warp + g and + 8 of the
     unit's tile, as the warp-level MMAs lay out their fragments. SQ, SK: the sequence lengths of q and of k and v.
     NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr: the split units' partials and arrival counters. lens_ptr:
-    None, or the valid prefix lengths: the keys of the unit's batch element then end at its length (the tiles after
-    the one that holds it are not run), and the query rows from there on are zero in o. rescale_threshold: the
-    rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel is traced otherwise)."""
+    None, or the valid lengths (constants.Lens): the keys of the unit's batch element then end at their length (the
+    tiles after the one that holds it are not run), and the query rows that are not valid are zero in o.
+    rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel is
+    traced otherwise)."""
     nQ = key_tiles(SQ)
+    lens = None if cutlass.const_expr(lens_ptr is None) else lens_ptr.map(lambda p: p.toint())
 
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -455,7 +457,7 @@ def attn_kernel(
         cute.arch.mbarrier_init_fence()
         # the words of the CTA: the keys end at the valid length; a split unit whose keys end in its first half runs
         # in its first CTA alone
-        nv = valid_len(None if cutlass.const_expr(lens_ptr is None) else lens_ptr.toint(), bb, SK)
+        nv = valid_len(None if cutlass.const_expr(lens is None) else lens.keys, bb, SK)
         vt = key_tiles(nv)
         cute.arch.store(sptr(Int32, cnt + CNT_VALID), nv)
         cute.arch.store(
@@ -585,8 +587,14 @@ def attn_kernel(
         rescale_threshold=rescale_threshold,
     )
 
-    # the valid query rows of the batch element: those below its length, or every row of q
-    st.nq = SQ if cutlass.const_expr(lens_ptr is None) else cta_word(st, CNT_VALID)
+    # the valid query rows of the batch element: every row of q without lengths, those below the valid keys with
+    # seq lengths, else live_rows
+    if cutlass.const_expr(lens is None):
+        st.nq = SQ
+    elif cutlass.const_expr(lens.seq is not None):
+        st.nq = cta_word(st, CNT_VALID)
+    else:
+        st.nq = live_rows(lens, valid_len(lens.queries, bb, SQ), cta_word(st, CNT_VALID))
     # A CTA with keys runs them; with lengths only a unit with a valid query row, any other unit stores zeros.
     if (qt * 128 < st.nq) & (cta_word(st, CNT_FIRST) < cta_word(st, CNT_END)):
         run_range(st)

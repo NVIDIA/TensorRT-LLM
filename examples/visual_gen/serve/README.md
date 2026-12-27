@@ -617,6 +617,7 @@ You can customize these by:
 - `extra_params`: model-specific overflow (see below)
 - `response_format`: `"file"` (default; `FileResponse` byte download) or `"path"` (server-side output path JSON, for co-located clients)
 - `format`: Generation content encoding. Video encoders: `"mp4"`, `"avi"`, `"auto"`. Tensor formats: `"safetensors"`, `"pt"` (carries every generated tensor, including video, audio, or action, plus scalar metadata in one payload).
+- `x264_preset`, `x264_crf`: libx264 preset and constant rate factor (0 to 51) of this request's MP4. The server rejects them with HTTP 400 when the output is not an MP4.
 
 > **`response_format="path"`** (image and video) returns absolute server-side file paths under the server's media-storage directory (`TRTLLM_MEDIA_STORAGE_PATH`), for clients co-located with the server (shared filesystem). Enabled by default; set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject `path` requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is governed separately, by `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`.
 
@@ -630,7 +631,7 @@ Generated media is written under `TRTLLM_MEDIA_STORAGE_PATH`, whatever `response
 | unset, or set to an empty string | `$CWD/trtllm_generated/<yymmdd-hhmmss>/`, a new directory per server |
 | unset, and the working directory cannot be written | a temporary directory |
 
-The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it.
+The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it. A server killed while it saves can also leave a hidden `.visual_gen_save_*` directory there, which is safe to delete once no server writes to that directory. A server killed while it publishes a batch can also leave part of the batch under its final names, or an empty file at a final name where the file system has no hard links.
 
 #### Tensor-format consumer contract
 

@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import re
 import shlex
+import uuid
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Sequence
 
 from ...checks import test_results
-from ...infra.compute.commands import CommandSpec
+from ...infra.compute import provenance
+from ...infra.compute.commands import TIMEOUT_RETURNCODE, CommandSpec
 from ...infra.compute.executor import FEATURE, select_command_executor
-from ...infra.compute.scheduler import parse_duration
+from ...infra.compute.scheduler import RC_MIXED_CHECKOUT, RESOLVE_HOOK_DIR, parse_duration
 from ...infra.compute.sessions import GATE_ROLES
 
 #: Where the selections of test jobs go, under the workspace: ``<this>/<name>/``.
@@ -55,25 +58,31 @@ def job_timeout(environment: Any) -> int:
     A session's window is its ``scheduler.default_wall`` and its time limit less its hand-over
     lead (at least :data:`WINDOW_SLACK_S`), the shorter of those it declares: its scheduler holds
     a job its allocation cannot finish for the successor, so a job longer than every window never
-    starts. A session declaring neither is not counted.
+    starts. If hand-over covers the entire allocation, use its actual admission
+    margin and leave room for start-up. An unknown window imposes no cap.
     """
     if getattr(environment, "kind", "") != "session_spool":
         return JOB_TIMEOUT_S
     spool = Path(str(environment.spool or ""))
     windows = []
     for session in environment.sessions:
+        if session.gpus_per_node == 0:
+            continue
         if session.role not in GATE_ROLES and Path(str(session.spool)) != spool:
             continue
         bounds = []
-        if session.scheduler.get("default_wall"):
-            bounds.append(parse_duration(str(session.scheduler["default_wall"])))
+        if wall := parse_duration(str(session.scheduler.get("default_wall") or 0)):
+            bounds.append(wall)
         if session.time_limit_s:
             lead = max(session.handover_lead_s, WINDOW_SLACK_S)
+            if lead >= session.time_limit_s:
+                lead = WINDOW_SLACK_S
             bounds.append(session.time_limit_s - lead)
-        positive = [bound for bound in bounds if bound > 0]
-        if positive:
-            windows.append(min(positive))
-    return int(min(JOB_TIMEOUT_S, max(windows))) if windows else JOB_TIMEOUT_S
+        windows.append(min(bounds, default=JOB_TIMEOUT_S))
+    window = int(min(JOB_TIMEOUT_S, max(windows, default=JOB_TIMEOUT_S)))
+    if window <= 0:
+        raise ValueError("no gate session has time for a delivery test job")
+    return window
 
 
 def max_jobs(timeout_s: float) -> int:
@@ -84,15 +93,23 @@ def max_jobs(timeout_s: float) -> int:
 class SessionJobs:
     """A :data:`RunJob` on the run's devices: each job allowed :func:`job_timeout`, or less.
 
-    A long wait on a job is said to ``note``.
+    A long wait on a job is said to ``note``. A local job records which ``tensorrt_llm`` its
+    processes imported under ``resolve_dir``, and one that did not import the tree it ran in
+    fails as a mixed checkout, as the session's scheduler fails a spool job.
     """
 
     def __init__(
-        self, environment: Any, name: str, note: Callable[[str], None] | None = None
+        self,
+        environment: Any,
+        name: str,
+        note: Callable[[str], None] | None = None,
+        *,
+        resolve_dir: Path | None = None,
     ) -> None:
         self.environment = environment
         self.name = name
         self.note = note
+        self.resolve_dir = resolve_dir
         #: How long one job may run (:func:`job_timeout`).
         self.timeout_s = job_timeout(environment)
 
@@ -106,26 +123,51 @@ class SessionJobs:
             note=self.note,
         )
         wall = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
-        done = executor.execute(CommandSpec(argv=command, cwd=str(tree), timeout_s=wall))
+        resolve = None
+        local_env: dict[str, str] | None = None
+        if getattr(self.environment, "kind", "") == "local":
+            local_env = dict(getattr(self.environment, "launch_env", {}) or {})
+            if self.resolve_dir is not None:
+                self.resolve_dir.mkdir(exist_ok=True, parents=True)
+                resolve = self.resolve_dir / f"{self.name}-{uuid.uuid4().hex[:12]}.resolve.jsonl"
+                inherited = local_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+                local_env.update(
+                    MV2FLOW_RESOLVE_LOG=str(resolve),
+                    MV2FLOW_RESOLVE_MODULES="tensorrt_llm",
+                    PYTHONPATH=os.pathsep.join([str(RESOLVE_HOOK_DIR), str(tree), inherited]),
+                )
+            devices = getattr(self.environment, "devices", ()) or ()
+            if devices:
+                local_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in devices)
+        done = executor.execute(
+            CommandSpec(argv=command, cwd=str(tree), timeout_s=wall, env=local_env)
+        )
+        if resolve is not None:
+            judged = provenance.check(provenance.read_records(resolve), tree=str(tree))
+            if not judged.ok:
+                return RC_MIXED_CHECKOUT, judged.message
         return done.returncode, (done.stdout + done.stderr)[-2000:]
 
 
-def job_runner(workflow: Any, name: str) -> tuple[TreeAt, RunJob, str]:
-    """``(tree_at, run_job, python)``: how ``workflow`` runs a test job, named ``name``.
+def job_runner(context: Any, name: str) -> tuple[TreeAt, RunJob, str]:
+    """``(tree_at, run_job, python)``: how ``context`` runs a test job, named ``name``.
 
     In a read-only snapshot of a commit when the run keeps them, else in the
     checkout; on the run's devices, with no agent turn, each job sized to the
     gate sessions (:class:`SessionJobs`).
     """
-    repo = Path(str(workflow.task_data.get("trtllm_repo_path") or ""))
-    snapshots = getattr(workflow, "_snapshots", None)
+    repo = Path(str(context.task_data.get("trtllm_repo_path") or ""))
+    snapshots = getattr(context, "snapshots", None)
 
     def tree_at(commit: str) -> ContextManager[Path]:
         return snapshots.lease(commit) if snapshots is not None else contextlib.nullcontext(repo)
 
-    python = str((workflow.task_data.get("environment") or {}).get("python") or "python3")
+    python = str((context.task_data.get("environment") or {}).get("python") or "python3")
     jobs = SessionJobs(
-        workflow._gate_env(), name, note=lambda said: workflow.journal.event("waiting", said)
+        context.gate_env(),
+        name,
+        note=lambda said: context.journal.event("waiting", said),
+        resolve_dir=Path(context.workspace) / SELECTIONS_DIRNAME / name,
     )
     return tree_at, jobs, python
 
@@ -184,17 +226,19 @@ def _run_unrun(
     """
     allowed = max_jobs(getattr(run_job, "timeout_s", JOB_TIMEOUT_S))
     results = test_results.recorded(cache_dir, commit, env_digest)
-    unrun = results.unrun(items)
     jobs, code, tail = 0, 0, ""
-    while unrun and jobs < allowed:
-        listed = test_results.write_selection(out / f"{commit[:12]}.txt", unrun)
+    while jobs < allowed:
+        selected = results.unrun(items)
+        if not selected:
+            break
+        listed = test_results.write_selection(out / f"{commit[:12]}.txt", selected)
         with tree_at(commit) as tree:
             command = test_results.driver_command(python, cache_dir, tree, listed)
             code, tail = run_job(command, tree)
         jobs += 1
         results = test_results.recorded(cache_dir, commit, env_digest)
-        left = results.unrun(items)
-        if len(left) >= len(unrun):
+        # Only a partial wall timeout can yield to another batch. A scheduler
+        # rejection after the last file was recorded overrides its cached pass.
+        if code not in (0, TIMEOUT_RETURNCODE) or len(results.unrun(items)) >= len(selected):
             break
-        unrun = left
     return results, jobs, code, tail

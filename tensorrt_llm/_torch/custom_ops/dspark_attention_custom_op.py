@@ -13,7 +13,7 @@ import cutlass.utils as cutlass_utils
 import torch
 from cutlass.cute.typing import Numeric, Pointer, Type
 
-from ..._utils import get_sm_version
+from ..._utils import env_switch, get_sm_version
 from ...logger import logger
 from ..attention.kernels.blackwell.dspark.attention import DSparkAttention
 from ..autotuner import AutoTuner, DynamicTensorSpec
@@ -65,6 +65,19 @@ def _attention_pdl(pdl: bool, arch_str: str) -> bool:
     from ..flashinfer_utils import get_env_enable_pdl
 
     return pdl and arch_str in ("sm_100", "sm_103") and get_env_enable_pdl()
+
+
+def _get_dspark_h8_op(
+    device: torch.device, heads: int, batch: int
+) -> Callable[..., torch.Tensor | None] | None:
+    if heads != 8 or not (0 < batch <= 4 or batch >= 8):
+        return None
+    native = getattr(torch.ops.trtllm, "try_dspark_attention_h8_sm103", None)
+    if native is None or torch.cuda.get_device_capability(device) != (10, 3):
+        return None
+    if env_switch("TRTLLM_ENABLE_DSPARK_SM103_H8") is False:
+        return None
+    return native
 
 
 def _make_compile_gmem_pointer(dtype: Type[Numeric], assumed_align: int) -> Pointer:
@@ -172,9 +185,6 @@ def fused_dsv4_dspark_attention(
     ``[max(0, position - valid_length), min(position, capacity))`` must be mapped.
     ``BAD_PAGE_INDEX`` is allowed outside that interval.
     """
-    arch_str = _get_dspark_arch_str()
-    if arch_str is None:
-        raise RuntimeError("Embedded DSpark attention requires SM100, SM103, or SM107")
     batch, block, heads, dim = q.shape
     if block not in _DSV4_DSPARK_BLOCK_SIZES:
         raise ValueError(
@@ -262,6 +272,29 @@ def fused_dsv4_dspark_attention(
         )
     ):
         raise ValueError("All DSpark attention inputs must be on the same CUDA device")
+    q_ptr, draft_ptr, pages_ptr = q.data_ptr(), draft_block.data_ptr(), kv_pages.data_ptr()
+    if any(ptr % 16 for ptr in (q_ptr, draft_ptr, pages_ptr)):
+        raise ValueError("DSpark query, draft and pages must have 16-byte-aligned base addresses")
+    native = _get_dspark_h8_op(q.device, heads, batch)
+    if native is not None:
+        result = native(
+            q,
+            draft_block,
+            kv_pages,
+            block_tables,
+            positions,
+            valid_lengths,
+            capacities,
+            attn_sink,
+            inverse_rope_freqs,
+            softmax_scale,
+            _attention_pdl(pdl, "sm_103"),
+        )
+        if result is not None:
+            return result
+    arch_str = _get_dspark_arch_str()
+    if arch_str is None:
+        raise RuntimeError("Embedded DSpark attention requires SM100, SM103, or SM107")
     compiled = _get_dspark_attention_kernel(block, heads, page_size, arch_str, pdl=pdl)
     output = torch.empty_like(q)
     compiled(
@@ -270,9 +303,9 @@ def fused_dsv4_dspark_attention(
         kv_pages.stride(0),
         block_tables.shape[1],
         block_tables.stride(0),
-        q.data_ptr(),
-        kv_pages.data_ptr(),
-        draft_block.data_ptr(),
+        q_ptr,
+        pages_ptr,
+        draft_ptr,
         block_tables.data_ptr(),
         positions.data_ptr(),
         valid_lengths.data_ptr(),
@@ -454,6 +487,8 @@ def is_fused_dsv4_dspark_attention_supported(
             f"and trailing strides (512, 1), got {kv_cache.stride()}",
             "kv_cache_layout",
         )
+    if any(value.storage_offset() % 8 for value in (q, kv_cache)):
+        return _log_unsupported("q and kv_cache must be 16-byte aligned", "kv_base_alignment")
     if valid_len.shape != (q.shape[0],):
         return _log_unsupported(
             f"valid_len shape must be {(q.shape[0],)}, got {tuple(valid_len.shape)}",
@@ -543,16 +578,21 @@ def warmup_paged_dspark(
 
 
 def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: int) -> None:
-    """Best-effort prewarm of the production DSV4 DSpark fused-op path."""
+    """Prewarm the fused-op path, allowing CuTe compilation to retry on eager use."""
+    if not torch.cuda.is_available():
+        return
+    arch = _get_dspark_arch_str()
     if (
-        _get_dspark_arch_str() is None
-        or block_size not in _DSV4_DSPARK_BLOCK_SIZES
+        block_size not in _DSV4_DSPARK_BLOCK_SIZES
         or num_heads not in _DSV4_DSPARK_SUPPORTED_NUM_HEADS
     ):
         return
 
     batch = 1
     device = torch.device("cuda")
+    native = _get_dspark_h8_op(device, num_heads, batch)
+    if arch is None and native is None:
+        return
     try:
         with torch.inference_mode():
             q = torch.zeros(
@@ -601,7 +641,7 @@ def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: i
                 block_freqs,
                 eps,
             )
-            fused_dsv4_dspark_attention(
+            args = (
                 q,
                 draft_block,
                 kv_cache,
@@ -618,9 +658,20 @@ def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: i
                 ),
                 1.0,
             )
-        torch.cuda.synchronize()
+            if native is None:
+                fused_dsv4_dspark_attention(*args)
+                torch.cuda.synchronize(device)
+            elif arch is not None:
+                # Batch five still needs CuTe DSL during graph capture.
+                _get_dspark_attention_kernel(block_size, num_heads, _DSV4_DSPARK_WINDOW_SIZE, arch)
     except RuntimeError as e:
         logger.warning(
             "DSV4 DSpark CuTe DSL attention prewarm failed; the op will "
             f"self-JIT on first use. {type(e).__name__}: {e}"
         )
+        return
+    if native is not None:
+        # A native CUDA fault must surface to the worker even during warmup.
+        with torch.inference_mode():
+            native(*args, False)
+        torch.cuda.synchronize(device)

@@ -501,7 +501,7 @@ private:
 
 // ---------------------------------------------------------------------------
 // RemoteSlotPool — slots in host memory other processes donate (remoteMem.h).
-// The GPU cannot address them: their pages move through the page-staging buffer.
+// Mapped chunks are GPU-addressable. Other remote slots require page staging.
 // ---------------------------------------------------------------------------
 class RemoteSlotPool : public SlotPoolBase
 {

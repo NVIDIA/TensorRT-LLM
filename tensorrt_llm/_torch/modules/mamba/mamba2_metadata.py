@@ -15,16 +15,17 @@
 
 import contextlib
 import math
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
     CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.device_copy import (CopySite,
+                                                        DeviceCopyBuffer)
 from tensorrt_llm._utils import prefer_pinned
 
 
@@ -210,6 +211,14 @@ def cu_seqlens_to_chunk_indices_offsets(
     return chunk_indices, chunk_offsets
 
 
+class MambaWarmupShape(NamedTuple):
+    """An extra prefill shape and whether every rank must check its budget."""
+
+    num_tokens: int
+    num_gen_requests: int
+    check_budget: bool = False
+
+
 class Mamba2Metadata:
     """Per-iteration metadata of the recurrent layers: the requests' state
     slots and the chunked-scan layout of the context requests.
@@ -230,6 +239,21 @@ class Mamba2Metadata:
     # depending on whether every context length is a multiple of this value.
     # Warmup reads it to cover both variants.
     prefill_chunk_alignment: Optional[int] = None
+
+    @classmethod
+    def extra_warmup_shapes(
+            cls, num_tokens: int,
+            max_total_draft_tokens: int) -> list[MambaWarmupShape]:
+        """Return extra prefill shapes for warmup.
+
+        Args:
+            num_tokens: Capped token budget on this rank.
+            max_total_draft_tokens: Draft token limit per generation request.
+
+        Nonempty lists must have the same length, order and ``check_budget``
+        positions across ranks so budget votes stay aligned.
+        """
+        return []
 
     @classmethod
     @contextlib.contextmanager
@@ -266,6 +290,10 @@ class Mamba2Metadata:
         self.has_initial_states = torch.zeros(max_batch_size,
                                               dtype=torch.bool,
                                               device="cuda")
+        self._initial_states_buffer = DeviceCopyBuffer(
+            self.has_initial_states,
+            site=CopySite.RECURRENT_HAS_INITIAL_STATES,
+            pin_memory=prefer_pinned())
         self.use_initial_states = False
         self.chunk_indices: torch.Tensor = None
         self.chunk_offsets: torch.Tensor = None
@@ -277,7 +305,9 @@ class Mamba2Metadata:
                                          dtype=torch.int32,
                                          device="cuda")
         self._state_indices_buffer = DeviceCopyBuffer(
-            self.state_indices, pin_memory=prefer_pinned())
+            self.state_indices,
+            site=CopySite.RECURRENT_METADATA_INDICES,
+            pin_memory=prefer_pinned())
         # Stable data_ptr() of the CUDA tensor we alias (if any) — used to
         # detect cache-manager buffer reallocation that would silently break
         # CUDA graph replays.
@@ -363,15 +393,10 @@ class Mamba2Metadata:
                 self._state_indices_buffer.update(
                     self.state_indices_cpu[:batch_size])
             else:
-                # indices is a Python sequence (e.g. List[int]); data
-                # already lives on host, CPU staging is fine. One bulk
-                # conversion instead of a per-element tensor write.
                 assert len(indices) == batch_size, (
                     f"get_state_indices() returned {len(indices)} entries for "
                     f"a batch of {batch_size} requests.")
-                self.state_indices_cpu[:batch_size].copy_(
-                    torch.as_tensor(indices,
-                                    dtype=self.state_indices_cpu.dtype))
+                self.state_indices_cpu.numpy()[:batch_size] = indices
                 self._state_indices_buffer.update(
                     self.state_indices_cpu[:batch_size])
 
@@ -393,24 +418,16 @@ class Mamba2Metadata:
                 repeats=context_lens,
                 output_size=num_ctx_tokens).unsqueeze(0)
 
-            # Build "has initial state" flags on CPU first, then issue a
-            # single async H2D copy from the pinned staging buffer.
             num_cached_tokens_per_seq = attn_metadata.kv_cache_params.num_cached_tokens_per_seq
+            flags = self.has_initial_states_cpu[:num_contexts]
             if isinstance(num_cached_tokens_per_seq, torch.Tensor):
-                # Keep this as a CPU bool view/tensor to avoid introducing an
-                # implicit sync point while reading per-sequence cache status.
-                initial_states_cpu = num_cached_tokens_per_seq[:num_contexts].to(
-                    dtype=torch.bool, device='cpu')
+                flags.copy_(num_cached_tokens_per_seq[:num_contexts])
             else:
-                # Fallback when cache metadata is provided as a Python sequence.
-                initial_states_cpu = torch.tensor([
+                flags.numpy()[:] = [
                     num_cached_tokens_per_seq[i] > 0
                     for i in range(num_contexts)
-                ],
-                                                  dtype=torch.bool,
-                                                  device='cpu')
+                ]
 
-            self.has_initial_states_cpu[:num_contexts].copy_(initial_states_cpu)
             # Warmup-only override: force HAS_INITSTATES=True path so the
             # HAS_INITSTATES=True variants of _state_passing_fwd_kernel,
             # _chunk_scan_fwd_kernel, and _chunk_state_varlen_kernel compile
@@ -419,13 +436,10 @@ class Mamba2Metadata:
             # context manager (see ``force_initial_states_for_warmup``) so it
             # cannot silently affect real inference.
             if Mamba2Metadata._warmup_force_initial_states:
-                self.has_initial_states_cpu[:num_contexts].fill_(True)
-            # Mirror CPU staging flags to the CUDA-side buffer asynchronously.
-            self.has_initial_states[:num_contexts].copy_(
-                self.has_initial_states_cpu[:num_contexts], non_blocking=True)
+                flags.fill_(True)
+            self._initial_states_buffer.update(flags)
             # Keep a host boolean gate for chunk metadata construction.
-            self.use_initial_states = bool(
-                self.has_initial_states_cpu[:num_contexts].any())
+            self.use_initial_states = bool(flags.any())
 
             if self.use_initial_states:
                 _extra = compute_extra_chunks_cpu(attn_metadata.seq_lens,

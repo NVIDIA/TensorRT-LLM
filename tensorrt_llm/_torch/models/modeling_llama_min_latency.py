@@ -345,8 +345,8 @@ class Llama4MinLatencyGatedMLP(GatedMLP):
         lora_params: Optional[dict] = None,
     ) -> torch.Tensor:
         # When gemm+swiglu is fused, we need to temporarily disable the activation function to avoid reapplying swiglu.
+        orig_activation = self.activation
         if self.enable_fused_gemm_swiglu:
-            orig_activation = self.activation
             self.activation = None
 
         # Call the parent's forward method.

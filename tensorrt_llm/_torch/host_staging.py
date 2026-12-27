@@ -124,6 +124,16 @@ class HostUploader:
             for slot in ring:
                 slot.uploaded.synchronize()
 
+    def clear(self) -> None:
+        """Synchronize in-flight uploads and release cached pinned and device staging rings."""
+        for ring in self._rings.values():
+            for slot in ring:
+                slot.uploaded.synchronize()
+                if slot.staged is not None and slot.reader is not None:
+                    slot.staged.record_stream(slot.reader)
+        self._rings.clear()
+        self._next.clear()
+
     def upload(
         self, key: str, value: torch.Tensor, destination: torch.Tensor | None = None
     ) -> torch.Tensor:

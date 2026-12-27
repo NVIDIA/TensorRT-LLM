@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -595,6 +598,56 @@ def test_worker_image_probe_sizes_every_role_alike() -> None:
         assert role_kwargs["max_batch_size"] == 2 * len(mx_e2e_worker._IMAGE_PROBE_QUESTIONS)
         for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
             assert role_kwargs[key] == kwargs["baseline"][key]
+
+
+@pytest.mark.parametrize("exact_comparison", [False, True], ids=["batched", "exact"])
+def test_worker_preserves_probe_request_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exact_comparison: bool
+) -> None:
+    """Exercise the worker entry point with batch-sensitive model output."""
+    output = tmp_path / "probe.json"
+    monkeypatch.setattr(mx_e2e_worker, "_PROMPT_TOKEN_IDS", ((11, 12), (21, 22, 23)))
+    monkeypatch.setattr(mx_e2e_worker, "_MAX_NEW_TOKENS", 3)
+    command = [
+        "mx_e2e_worker.py",
+        "--role",
+        "baseline",
+        "--model",
+        "unit-model",
+        "--tp-size",
+        "1",
+        "--output",
+        str(output),
+    ]
+    if exact_comparison:
+        command.append("--exact-token-comparison")
+    monkeypatch.setattr(sys, "argv", command)
+
+    def generate_batch(
+        batch: list[list[int]], sampling_params: mx_e2e_worker.SamplingParams
+    ) -> list[SimpleNamespace]:
+        output_length = sampling_params.max_tokens
+        assert output_length is not None
+        token_offset = 100 if len(batch) > 1 else 0
+        return [
+            SimpleNamespace(
+                prompt_token_ids=prompt,
+                outputs=[SimpleNamespace(token_ids=[prompt[0] + token_offset] * output_length)],
+            )
+            for prompt in batch
+        ]
+
+    with patch.object(mx_e2e_worker, "LLM", autospec=True) as model_class:
+        model = model_class.return_value
+        model.__enter__.return_value = model
+        model.generate.side_effect = generate_batch
+        mx_e2e_worker.main()
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    expected_offset = 0 if exact_comparison else 100
+    assert payload["prompt_count"] == 2
+    assert payload["prompt_lengths"] == [2, 3]
+    assert payload["token_ids"] == [[11 + expected_offset] * 3, [21 + expected_offset] * 3]
 
 
 # A three-layer checkpoint in four shards: layer 0 shares a shard with the

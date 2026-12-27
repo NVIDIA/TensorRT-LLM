@@ -399,19 +399,37 @@ the per-step `MultimodalRuntimeData`, and media hashing, so that KV reuse never
 matches the same placeholder tokens across different images (`kvcache.md`,
 multimodal UUIDs).
 
-**Target must honour.** Fuse only the embeddings of the tokens computed in this
-step: under chunking or reuse part of an image is already cached
+**Target must honour.** Subclass `MultimodalModelForCausalLM`
+(`_torch/modeling_v2/multimodal.py`) with `llm_class` and `mm_encoder_specs`
+(`MultimodalEncoderSpec`) rather than inheriting `MultimodalModelMixin` directly,
+and follow `_torch/modeling_v2/CODE_RULES.md#multimodal-composite` (MRO,
+`text_embedding_layer.weight`, `multimodal_data_device_paths`, and ragged fused
+encoder attention). Fuse only the embeddings of the tokens computed in this step:
+under chunking or reuse part of an image is already cached
 (`find_input_mm_embeds`, `fuse_input_embeds`, `get_multimodal_embeddings` in
-`_torch/models/modeling_multimodal_utils.py`). A `scope: text_only` target
-builds the language model alone and must load and route with the tower absent.
+`_torch/models/modeling_multimodal_utils.py`). Adopt the P0 features in
+`_torch/modeling_v2/README.md#multimodal-targets` (including
+`supports_encoder_cache`, `disable_mm_encoder`, and
+`encoder_data_parallel_size` when TP>1). A `scope: text_only` target builds the
+language model alone and must load and route with the tower absent.
 
-**Where.** `_torch/models/modeling_multimodal_mixin.py`,
+**Where.** `_torch/modeling_v2/multimodal.py` (`MultimodalModelForCausalLM`,
+`MultimodalEncoderSpec`), `_torch/modeling_v2/_router_index.py`
+(`_check_encoder_features`), `_torch/models/modeling_multimodal_mixin.py`,
 `_torch/models/modeling_multimodal_utils.py`, `tensorrt_llm/inputs/`,
 `_torch/pyexecutor/engine/multimodal.py`; `MultimodalParams`,
 `MultimodalRuntimeData`, `past_seen_token_num`, `find_input_mm_embeds`,
-`fuse_input_embeds`, `register_input_processor`, `multi_modal_uuids`.
+`fuse_input_embeds`, `register_input_processor`, `multi_modal_uuids`,
+`supports_encoder_cache`, `supports_mm_encoder_item_scheduling`,
+`supports_mm_encoder_data_parallel`, `supports_multimodal_breakable_cuda_graph`,
+`supports_vision_gpu_normalize`.
 
 **Tests to imitate.**
+- `tests/unittest/_torch/multimodal/conformance/test_runtime_features.py` (CPU
+  conformance for every routed V2 composite: verify the target appears in
+  `_v2_composites()`).
+- `tests/unittest/_torch/modeling_v2/test_modeling_v2_multimodal.py` (construction,
+  `disable_mm_encoder`, weight ownership, grouped encoding, cache/profiling hooks).
 - `tests/unittest/_torch/multimodal/` (`test_multimodal_runtime.py`,
   `test_fuse_input_embeds.py`, `test_find_num_image_tokens.py`).
 - `tests/unittest/_torch/pyexecutor/test_multimodal_scheduler.py`,
@@ -424,15 +442,21 @@ builds the language model alone and must load and route with the tower absent.
   --modality image --media <image>`; `tests/integration/test_input_files/merlion.png`
   (git-lfs) is a known image.
 
-**Flow proof.** No engine field. A `multimodal` unit's boot sends an image
-(default the merlion photograph) and the serve gate sends an image chat: both
-show that a request with an image is answered. That the image was seen is
-shown only by an image benchmark (`mmmu`, `mmstar`, `chartqa`, ...).
+**Flow proof.** A `multimodal` unit's boot sends an image (default the merlion
+photograph) and the serve gate sends an image chat: both show that a request with
+an image is answered. That the image was seen is shown only by an image benchmark
+(`mmmu`, `mmstar`, `chartqa`, ...).
 
-**Blind spots.** A target that ignores the image passes boot and serve, and a
-text benchmark says nothing of the vision path. Image tokens split across a
-chunk, and image-prefix reuse, are exercised only by a prompt built for them.
-For `text_only`, absent by design and absent by accident look alike.
+**Blind spots.** The flow does not run `test_runtime_features.py` (which checks
+V2 composite discovery, chunk reuse, text/decode skip, and encoder-cache reuse on
+CPU), `disable_mm_encoder=True` startup, repeated-media cache log checks (free of
+`Multimodal hashing failed:` and `will not cache embeddings`), or
+`encoder_data_parallel_size` on TP>1; run those manually. A target that ignores
+the image passes boot and serve, and a text benchmark says nothing of the vision
+path. Image tokens split across a chunk and image-prefix reuse are exercised only
+by tests built for them. A per-frame Python eager attention loop passes accuracy
+gates while hiding a major vision-latency cliff. For `text_only`, absent by design
+and absent by accident look alike.
 
 ## 7. Speculative decoding
 

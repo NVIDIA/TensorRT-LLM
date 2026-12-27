@@ -49,6 +49,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..ops.attention.dsa_packed_proj import pack_dsa_hidden_projection
+from ..ops.common.checkpoint_io import read_safetensors_slices
 from ..ops.moe.mxfp4_expert_pack import load_packed_mxfp4_expert
 
 #: Threads of the per-expert loader.
@@ -201,8 +202,8 @@ def load(model, weights) -> None:
 
 
 _MLA_DERIVED_PARAM_SUFFIXES = (
-    ".self_attn.mixer.k_b_proj_trans",
-    ".self_attn.mixer.v_b_proj",
+    ".self_attn.k_b_proj_trans",
+    ".self_attn.v_b_proj",
 )
 
 
@@ -359,84 +360,6 @@ def _materialize(value) -> torch.Tensor:
     return value[:]
 
 
-_SAFETENSORS_DTYPES = {
-    "U8": torch.uint8,
-    "I8": torch.int8,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F32": torch.float32,
-    "F8_E4M3": torch.float8_e4m3fn,
-}
-
-
-def read_safetensors_slices(
-    path: str, names: Iterable[str], get_buffer: Callable[[int], torch.Tensor]
-) -> Optional[Dict[str, torch.Tensor]]:
-    """Read the named tensors of one safetensors file with a few large preadv calls.
-
-    The tensors' byte ranges are merged across gaps under 1 MiB and read into the
-    uint8 tensor ``get_buffer(nbytes)`` returns (at least ``nbytes`` long). The result
-    maps every name found in the file to a view of that buffer, valid until the buffer
-    is reused. Each range starts at a buffer offset congruent to its file offset mod
-    64, so the views keep the file's alignment. Returns None when a requested tensor
-    has a dtype this reader does not map or the file ends early.
-    """
-    with open(path, "rb") as fh:
-        header_len = int.from_bytes(fh.read(8), "little")
-        header = json.loads(fh.read(header_len))
-    data_start = 8 + header_len
-    entries = []
-    for name in names:
-        meta = header.get(name)
-        if meta is None:
-            continue
-        dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
-        if dtype is None:
-            return None
-        start, end = meta["data_offsets"]
-        entries.append((start, end, name, dtype, meta["shape"]))
-    entries.sort()
-    ranges = []
-    for start, end, *_ in entries:
-        if ranges and start - ranges[-1][1] < (1 << 20):
-            ranges[-1][1] = max(ranges[-1][1], end)
-        else:
-            ranges.append([start, end])
-    placements = []
-    buf_size = 0
-    for start, end in ranges:
-        buf_off = (buf_size + 63) // 64 * 64 + start % 64
-        placements.append(buf_off)
-        buf_size = buf_off + end - start
-    buf = get_buffer(buf_size)
-    view = memoryview(buf.numpy())
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        for (start, end), buf_off in zip(ranges, placements):
-            done = 0
-            while done < end - start:
-                got = os.preadv(
-                    fd,
-                    [view[buf_off + done : buf_off + end - start]],
-                    data_start + start + done,
-                )
-                if got <= 0:
-                    return None
-                done += got
-    finally:
-        os.close(fd)
-    tensors = {}
-    range_idx = 0
-    for start, end, name, dtype, shape in entries:
-        while end > ranges[range_idx][1]:
-            range_idx += 1
-        buf_off = placements[range_idx] + start - ranges[range_idx][0]
-        tensors[name] = buf[buf_off : buf_off + end - start].view(dtype).view(shape)
-    return tensors
-
-
 # ------------------------------------------------------------------
 # Weight loading (streams the 1.5TB checkpoint; only the rank-local
 # expert slice of each MoE layer is kept: whole experts under MoE EP,
@@ -492,9 +415,7 @@ def checkpoint_name_plan(
                 # has no intermediate ``mixer`` scope. The DSA indexer is the
                 # MLA attention's ``mqa.indexer`` but sits directly under
                 # ``self_attn`` in the checkpoint.
-                ckpt_key = prefix + name.replace(".self_attn.mixer.", ".self_attn.").replace(
-                    ".self_attn.mqa.indexer.", ".self_attn.indexer."
-                )
+                ckpt_key = prefix + name.replace(".self_attn.mqa.indexer.", ".self_attn.indexer.")
         name_map[name] = ckpt_key
         if name.endswith(_GATE_UP_FUSED_SUFFIX):
             # Fused [gate | up] MLP layout (dense mlp / shared_experts):
@@ -601,7 +522,7 @@ def _load_trunk_params(
     # instead, so context can project directly into the FMHA layout and
     # absorbed decode can take zero-copy K/V views.
     mla_mixers = [
-        layer.self_attn.mixer
+        layer.self_attn
         for layer in llm.model.layers
         if not getattr(layer, "is_kda", True) and _has_weights(layer)
     ]
@@ -1006,7 +927,7 @@ def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
             attention = layer.linear_attn
             attention.finalize_decode_weights()
         elif getattr(layer, "self_attn", None) is not None:
-            pack_dsa_hidden_projection(layer.self_attn.mixer)
+            pack_dsa_hidden_projection(layer.self_attn)
     logger.info(
         f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
     )

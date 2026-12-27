@@ -12,9 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared CPU stand-in for the CUDA VMM driver used by the MegaMoE uGPU tests."""
+"""CPU fixtures and simulated VMM allocations for MegaMoE uGPU tests."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 import torch
+from _torch.moe.moe_test_utils import MoeTestFamily
+
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, ugpu_weights
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as backend_module
+from tensorrt_llm.mapping import Mapping
 
 
 class MockVmm:
@@ -117,3 +128,73 @@ def packed_weights(experts=4):
             (experts, 32768),
         )
     )
+
+
+_PACKED_SHAPES = ((2, 1024, 512), (2, 65536), (2, 1024, 256), (2, 32768))
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Replace the CUDA/driver boundaries; record placement calls."""
+    driver = MockVmm(granularity=128)
+    state = SimpleNamespace(driver=driver, placements=[])
+
+    def place(*tensors: torch.Tensor, mode: str) -> ugpu_weights.LocalizedMegaMoEWeights:
+        state.placements.append(mode)
+        return ugpu_weights._place_weights(
+            tuple(t.detach() for t in tensors), mode=mode, driver=driver
+        )
+
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    monkeypatch.setattr(backend_module, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(backend_module, "localize_megamoe_weights", place)
+    state.die_mask_calls = 0
+
+    def die_smid_mask() -> None:
+        state.die_mask_calls += 1
+
+    monkeypatch.setattr(backend_module, "_megamoe_ugpu_die_smid_mask", die_smid_mask)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    state.empty_cache = Mock()
+    monkeypatch.setattr(torch.cuda, "empty_cache", state.empty_cache)
+    return state
+
+
+def _backend(cls: type = MegaMoECuteDsl) -> MegaMoECuteDsl:
+    model_config = ModelConfig(
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, moe_tp_size=1, moe_ep_size=1),
+        moe_backend=MoeTestFamily.MEGAMOE_CUTEDSL.value,
+        skip_create_weights_in_init=True,
+    )
+    return cls(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=512,
+        dtype=torch.bfloat16,
+        model_config=model_config,
+        init_load_balancer=False,
+    )
+
+
+def _packed(backend: MegaMoECuteDsl) -> dict:
+    """Register a packed bank and per-expert vectors as normal loading would."""
+    generator = torch.Generator().manual_seed(7)
+    for name, shape in zip(backend._UGPU_PACKED_PARAMS, _PACKED_SHAPES):
+        data = torch.randint(0, 256, shape, dtype=torch.uint8, generator=generator)
+        backend.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    for name in ("fc31_alpha", "fc2_alpha", "fc1_norm_const"):
+        backend.register_parameter(name, torch.nn.Parameter(torch.ones(2), requires_grad=False))
+    backend.quant_method = SimpleNamespace(transform_weights=Mock(), cache_derived_state=Mock())
+    return {name: getattr(backend, name) for name in backend._UGPU_PACKED_PARAMS}
+
+
+def _localized(env: SimpleNamespace, layout: str = "n_split") -> MegaMoECuteDsl:
+    backend = _backend()
+    backend.ep_size = 2
+    backend._configure_ugpu_localization(layout)
+    return backend

@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MiniMax-H3 Blackwell SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
+"""MiniMax-H3 SM100/SM103/SM107 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
 
-SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
+Persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
 tcgen05 GEMM with fused per-head Q/K RMSNorm and split-half partial RoPE epilogue
 (outputting contiguous ``(q_out, k_out, v_out)`` directly via TMA stores) in an opaque
 ``torch.library.custom_op("trtllm::minimax_h3_v2_qkv_qk_rope_cute")`` safe for
@@ -22,7 +22,7 @@ Tensor contracts:
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, cute_dsl_target_matches
 from tensorrt_llm._utils import get_sm_version
 
 from .fused_rope import apply_minimax_h3_qk_norm_rope_bf16
@@ -51,6 +51,7 @@ GROUP_M = 16
 _CUTE_DSL_AVAILABLE = False
 cutlass = None
 cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -59,8 +60,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
         import cutlass.utils as utils
         import cutlass.utils.blackwell_helpers as sm100_utils
         import tvm_ffi  # noqa: F401
+        from cutlass._mlir.dialects import llvm
         from cutlass.cute.nvgpu import cpasync, tcgen05
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+        from cutlass.cutlass_dsl import T, dsl_user_op
         from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
         from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
@@ -69,9 +72,78 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
+if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
+
+    def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
+        return llvm.inline_asm(
+            ret,
+            args,
+            s,
+            cons,
+            has_side_effects=side,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _fma_rn(a: F32, b: F32, c: F32, *, loc=None, ip=None) -> F32:
+        return F32(
+            _asm(
+                T.f32(),
+                [
+                    F32(a).ir_value(loc=loc, ip=ip),
+                    F32(b).ir_value(loc=loc, ip=ip),
+                    F32(c).ir_value(loc=loc, ip=ip),
+                ],
+                "fma.rn.f32 $0, $1, $2, $3;",
+                "=f,f,f,f",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _mul_rn(a: F32, b: F32, *, loc=None, ip=None) -> F32:
+        return F32(
+            _asm(
+                T.f32(),
+                [F32(a).ir_value(loc=loc, ip=ip), F32(b).ir_value(loc=loc, ip=ip)],
+                "mul.rn.f32 $0, $1, $2;",
+                "=f,f,f",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _add_rn(a: F32, b: F32, *, loc=None, ip=None) -> F32:
+        return F32(
+            _asm(
+                T.f32(),
+                [F32(a).ir_value(loc=loc, ip=ip), F32(b).ir_value(loc=loc, ip=ip)],
+                "add.rn.f32 $0, $1, $2;",
+                "=f,f,f",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _rsqrt_ftz(a: F32, *, loc=None, ip=None) -> F32:
+        return F32(
+            _asm(
+                T.f32(),
+                [F32(a).ir_value(loc=loc, ip=ip)],
+                "rsqrt.approx.ftz.f32 $0, $1;",
+                "=f,f",
+                loc=loc,
+                ip=ip,
+            )
+        )
 
     # L2 eviction-priority cache policies (createpolicy encodings, fraction 1.0)
     EVICT_FIRST = 0x12F0000000000000
@@ -159,8 +231,16 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
     _PARTNER_TILES = ((3, 4), (5, 0), (1, 2))
 
     class FusedQKVNormRope:
-        def __init__(self, num_ab_stage=AB_STAGES, group_m=16, max_active_clusters=74, cluster_m=2):
+        def __init__(
+            self,
+            num_ab_stage=AB_STAGES,
+            group_m=16,
+            max_active_clusters=74,
+            cluster_m=2,
+            exact=False,
+        ):
             self.acc_dtype = F32
+            self.exact = exact
             self.cluster_shape_mn = (cluster_m, 1)
             self.cluster_m = cluster_m
             # x strip is re-read by every N tile of the group: keep it; weight/outputs stream through
@@ -667,20 +747,61 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                         sin_v = cute.logical_divide(mSin[(row_ld, None)], cute.make_layout(32))
 
                         # pass 1: per-head 1/rms of the bf16-rounded projection
-                        rstd = []
-                        for h in cutlass.range_constexpr(2):
-                            ss = F32(0.0)
-                            for c in cutlass.range_constexpr(4):
-                                cute.copy(
-                                    tiled_copy_t2r,
-                                    tTR_tAcc[(None, None, None, 0, h * 4 + c, acc_stage)],
-                                    rOwn,
+                        if cutlass.const_expr(self.exact):
+                            # the unfused path's Triton reduction tree, operation for operation
+                            # (SM103 and SM107)
+                            rstd = []
+                            for h in cutlass.range_constexpr(2):
+                                ch = []
+                                for c in cutlass.range_constexpr(4):
+                                    cute.copy(
+                                        tiled_copy_t2r,
+                                        tTR_tAcc[(None, None, None, 0, h * 4 + c, acc_stage)],
+                                        rOwn,
+                                    )
+                                    _round_bf16(rOwn)
+                                    h_pair = []
+                                    for hc in cutlass.range_constexpr(4):
+                                        b0 = hc * 8
+                                        q0 = _mul_rn(rOwn[b0 + 0], rOwn[b0 + 0])
+                                        q1 = _mul_rn(rOwn[b0 + 1], rOwn[b0 + 1])
+                                        q2 = _mul_rn(rOwn[b0 + 2], rOwn[b0 + 2])
+                                        q3 = _mul_rn(rOwn[b0 + 3], rOwn[b0 + 3])
+                                        q4 = _mul_rn(rOwn[b0 + 4], rOwn[b0 + 4])
+                                        q5 = _mul_rn(rOwn[b0 + 5], rOwn[b0 + 5])
+                                        q6 = _mul_rn(rOwn[b0 + 6], rOwn[b0 + 6])
+                                        q7 = _mul_rn(rOwn[b0 + 7], rOwn[b0 + 7])
+                                        even = _add_rn(_add_rn(q0, q2), _add_rn(q4, q6))
+                                        odd = _add_rn(_add_rn(q1, q3), _add_rn(q5, q7))
+                                        h_pair.append(_add_rn(even, odd))
+                                    ch.append(_add_rn(h_pair[0], h_pair[1]))
+                                    ch.append(_add_rn(h_pair[2], h_pair[3]))
+                                s4_0 = _add_rn(ch[0], ch[4])
+                                s4_1 = _add_rn(ch[1], ch[5])
+                                s4_2 = _add_rn(ch[2], ch[6])
+                                s4_3 = _add_rn(ch[3], ch[7])
+                                sum_sq = _add_rn(_add_rn(s4_0, s4_2), _add_rn(s4_1, s4_3))
+                                rstd.append(
+                                    _rsqrt_ftz(_fma_rn(sum_sq, F32(1.0 / HEAD_DIM), F32(EPS)))
                                 )
-                                v = rOwn.load().to(BF16).to(F32)
-                                ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
-                            rstd.append(
-                                cute.math.rsqrt(ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True)
-                            )
+                        else:
+                            rstd = []
+                            for h in cutlass.range_constexpr(2):
+                                ss = F32(0.0)
+                                for c in cutlass.range_constexpr(4):
+                                    cute.copy(
+                                        tiled_copy_t2r,
+                                        tTR_tAcc[(None, None, None, 0, h * 4 + c, acc_stage)],
+                                        rOwn,
+                                    )
+                                    v = rOwn.load().to(BF16).to(F32)
+                                    ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
+                                # CuTe generates the rsqrt wrapper at module load.
+                                rstd.append(
+                                    cute.math.rsqrt(  # pyrefly: ignore[missing-attribute]
+                                        ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True
+                                    )
+                                )
 
                         # pass 2: rotary subtiles (cols 0..95), cos/sin shared by both heads
                         for s in cutlass.range_constexpr(3):
@@ -728,12 +849,19 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                                     j = 32 * s + i
                                     pj = j + HALF_ROT if j < HALF_ROT else j - HALF_ROT
                                     xp = rPlo[i] if i < 16 else rPhi[i - 16]
-                                    a = rOwn[i] * r * sW[wbase + j]
-                                    b = xp * r * sW[wbase + pj]
-                                    if cutlass.const_expr(j < HALF_ROT):
-                                        rOwn[i] = a * rCos[i] - b * rSin[i]
+                                    if cutlass.const_expr(self.exact):
+                                        y = _mul_rn(_mul_rn(rOwn[i], r), sW[wbase + j])
+                                        yp = _mul_rn(_mul_rn(xp, r), sW[wbase + pj])
+                                        rot_yp = -yp if cutlass.const_expr(j < HALF_ROT) else yp
+                                        term2 = _mul_rn(rot_yp, rSin[i])
+                                        rOwn[i] = _fma_rn(y, rCos[i], term2)
                                     else:
-                                        rOwn[i] = a * rCos[i] + b * rSin[i]
+                                        a = rOwn[i] * r * sW[wbase + j]
+                                        b = xp * r * sW[wbase + pj]
+                                        if cutlass.const_expr(j < HALF_ROT):
+                                            rOwn[i] = a * rCos[i] - b * rSin[i]
+                                        else:
+                                            rOwn[i] = a * rCos[i] + b * rSin[i]
                                 _store_sub(
                                     tiled_copy_r2s, tRS_rC, tRS_sC, rOwn, (2 * s + h) % C_STAGES
                                 )
@@ -766,7 +894,10 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                             _round_bf16(rOwn)
                             r = rstd[h]
                             for i in cutlass.range_constexpr(32):
-                                rOwn[i] = rOwn[i] * r * sW[wbase + 96 + i]
+                                if cutlass.const_expr(self.exact):
+                                    rOwn[i] = _mul_rn(_mul_rn(rOwn[i], r), sW[wbase + 96 + i])
+                                else:
+                                    rOwn[i] = rOwn[i] * r * sW[wbase + 96 + i]
                             _store_sub(tiled_copy_r2s, tRS_rC, tRS_sC, rOwn, (6 + h) % C_STAGES)
                             _stage_and_store(
                                 epi_barrier,
@@ -839,17 +970,28 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
 _cache = {}
 
 
-def _is_sm100_device(device: torch.device | None = None) -> bool:
+# SM 103 and SM 107 run the kernel with the Triton reduction tree (exact against the unfused path).
+_EXACT_CAPABILITIES = ((10, 3), (10, 7))
+_SUPPORTED_CAPABILITIES = ((10, 0), *_EXACT_CAPABILITIES)
+
+
+def _is_supported_device(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
         return False
     if device is None:
-        return get_sm_version() == 100
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+        return get_sm_version() in (100, 103, 107)
+    if device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) in _SUPPORTED_CAPABILITIES
 
 
 def qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
-    """Return True when the SM100 CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    return bool(_CUTE_DSL_AVAILABLE and _is_sm100_device(device))
+    """Return True when the CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run on ``device``."""
+    return (
+        _CUTE_DSL_AVAILABLE
+        and _is_supported_device(device)
+        and cute_dsl_target_matches(torch.cuda.get_device_capability(device))
+    )
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -861,7 +1003,8 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _get_compiled(device: torch.device):
-    key = (device.index,)
+    capability = torch.cuda.get_device_capability(device)
+    key = (device.index, capability)
     fn = _cache.get(key)
     if fn is None:
         with torch.cuda.device(device):
@@ -870,7 +1013,12 @@ def _get_compiled(device: torch.device):
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
             except Exception:
                 pass
-            op = FusedQKVNormRope(max_active_clusters=mac, cluster_m=CLUSTER_M, group_m=GROUP_M)
+            op = FusedQKVNormRope(
+                max_active_clusters=mac,
+                cluster_m=CLUSTER_M,
+                group_m=GROUP_M,
+                exact=capability in _EXACT_CAPABILITIES,
+            )
             s_sym = cute.sym_int()
             x_f = make_fake_compact_tensor(
                 BF16, (s_sym, K_DIM), stride_order=(1, 0), assumed_align=16
@@ -890,6 +1038,7 @@ def _get_compiled(device: torch.device):
             k_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             v_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+            # CuTe DSL JITs for its process target. Availability checks it against the device.
             fn = cute.compile(
                 op,
                 x_f,
