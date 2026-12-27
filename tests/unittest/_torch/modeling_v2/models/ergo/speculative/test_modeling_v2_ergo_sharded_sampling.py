@@ -142,7 +142,8 @@ def _plans(device, w1, w2, cap):
 
 
 def _warm(plans, metadata, device):
-    """Load the non-exchange kernels once before ranks can wait on each other (lazy loading)."""
+    """Compile and load the non-exchange kernels at one row and at the test's batch before ranks can
+    wait on each other: one rank compiling a new specialization would stall the others past the timeout."""
     from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.filtered_markov import (
         _gather_anchor,
     )
@@ -152,12 +153,11 @@ def _warm(plans, metadata, device):
     )
 
     plan = plans[0]
-    zero_padding_rows_inplace(
-        torch.zeros((8, SHARD), device=device), metadata.batch_slot_ids[:1], DUMMY, 8
-    )
-    draft_rng_offsets(metadata.request_offsets, 0, 1, 8, 3, 32)
-    anchor = plan.anchor[0, :1]
-    _gather_anchor[(1,)](metadata.batch_slot_ids[:1], plan.w1, anchor, VOCAB, 256, num_warps=1)
+    for rows in sorted({1, metadata.batch_slot_ids.numel()}):
+        slots = metadata.batch_slot_ids[:rows]
+        zero_padding_rows_inplace(torch.zeros((8 * rows, SHARD), device=device), slots, DUMMY, 8)
+        draft_rng_offsets(metadata.request_offsets, 0, rows, 8, 3, 32)
+        _gather_anchor[(rows,)](slots, plan.w1, plan.anchor[0, :rows], VOCAB, 256, num_warps=1)
     for rows in range(1, 4):
         torch.mm(plan.anchor[0, :rows], plan.w2_shard.t(), out=plan.bias[0, :rows])
     torch.cuda.synchronize()
