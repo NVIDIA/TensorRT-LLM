@@ -167,7 +167,7 @@ class _Compiler(NamedTuple):
 
 
 def process_built(
-    name: str, use_build_pool_in_warmup: bool = False
+    name: str, use_build_pool_in_warmup: bool = False, sources: Sequence[str] = ()
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Memoize a CuTe DSL kernel compile function whose kernels worker processes can build.
 
@@ -186,6 +186,9 @@ def process_built(
             defines the function; unique per compile function.
         use_build_pool_in_warmup: In build mode, ``KernelBuilder.build_kernels`` builds the
             function's kernels on the workers. For compiles long enough to repay a worker.
+        sources: The other files that the kernels are compiled from, such as the file of the
+            kernel that the function compiles, relative to the function's directory. Their
+            digests name the kernels too.
     """
 
     def decorate(raw: Callable[..., Any]) -> Callable[..., Any]:
@@ -199,8 +202,13 @@ def process_built(
         num_params = len(signature.parameters)
         from tensorrt_llm import _jit_share
 
-        # A kernel compiled from another version of the function's file has another name.
-        store_name = f"{name}|{_jit_share.source_digest(raw)}"
+        # A kernel compiled from another version of the function's file, or of one of its
+        # sources, has another name.
+        folder = os.path.dirname(inspect.getsourcefile(raw) or "")
+        store_name = "|".join(
+            [name, _jit_share.source_digest(raw)]
+            + [_jit_share.path_digest(os.path.join(folder, source)) for source in sources]
+        )
         # The arguments of the calls that leave defaults out, by the arguments they pass.
         completed: Dict[tuple, tuple] = {}
 

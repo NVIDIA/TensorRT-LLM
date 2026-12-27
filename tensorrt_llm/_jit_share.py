@@ -489,10 +489,17 @@ def source_digest(obj: Any) -> str:
 
     try:
         path = inspect.getsourcefile(obj)
-        if not path:
-            return ""
+    except TypeError:
+        return ""
+    return path_digest(path) if path else ""
+
+
+def path_digest(path: str) -> str:
+    """A digest of the file at ``path``, as :func:`source_digest` gives for an object. Empty when
+    the file cannot be read."""
+    try:
         status = os.stat(path)
-    except (TypeError, OSError):
+    except OSError:
         return ""
     return _file_digest(path, status.st_mtime_ns, status.st_size)
 
