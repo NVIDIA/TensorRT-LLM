@@ -433,7 +433,7 @@ class TestSplitKvCacheBudgetForCross:
         assert creator._model_engine.attn_runtime_features.cache_reuse is enable_block_reuse
 
     def test_token_encoder_preserves_reuse_for_both_pools(self) -> None:
-        """Token inputs retain reusable identities for both KV pools."""
+        """Budget splitting keeps the requested reuse flag for both KV pools."""
         config = _make_kv_cache_config(cross_kv_cache_fraction=0.5)
         creator = _make_creator(config, is_enc_dec=True)
 

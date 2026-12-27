@@ -478,7 +478,7 @@ def test_encoder_reuse_override_syncs_config_and_runtime(
     requested_reuse: bool,
     wrapped_model: bool,
 ) -> None:
-    """Resolve feature-encoder reuse before cache construction and telemetry."""
+    """Disable encoder-decoder reuse before cache construction and telemetry."""
     llm_args = _make_llm_args()
     llm_args.kv_cache_config.enable_block_reuse = requested_reuse
     monkeypatch.setattr(sys.modules[__name__], "_make_llm_args", lambda: llm_args)
@@ -507,10 +507,11 @@ def test_encoder_reuse_override_syncs_config_and_runtime(
         is_mla_model=False,
     )
 
-    expected_reuse = requested_reuse and not requires_encoder_features
-    assert llm_args.kv_cache_config.enable_block_reuse is expected_reuse
-    assert manager_reuse is expected_reuse
-    assert runtime_reuse is expected_reuse
+    # Block keys do not include the encoder input, so token and feature
+    # encoders both run without block reuse.
+    assert llm_args.kv_cache_config.enable_block_reuse is False
+    assert manager_reuse is False
+    assert runtime_reuse is False
 
 
 def test_move_model_engine_metrics_moves_and_clears() -> None:

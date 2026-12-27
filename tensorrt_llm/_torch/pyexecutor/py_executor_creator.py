@@ -1586,15 +1586,14 @@ def _create_py_executor(
                 model_engine.attn_runtime_features.cache_reuse = False
 
     if (kv_cache_config.enable_block_reuse
-            and model_engine.model.model_config.is_encoder_decoder
-            and getattr(model_engine.input_processor,
-                        "requires_encoder_features", False)):
-        # Both KV pools depend on encoder features, which have no token IDs
-        # or input discriminator to safely key reuse between requests.
+            and model_engine.model.model_config.is_encoder_decoder):
+        # Block keys hold the decoder tokens, the LoRA ID, the cache salt and
+        # multimodal keys. The self- and cross-KV of a block both depend on
+        # the full encoder input, which is not part of the key.
         logger.info(
             "Disabling block reuse for the self- and cross-KV caches: "
-            "the encoder takes feature tensors, so requests carry no "
-            "encoder tokens or input discriminator to key cache entries.")
+            "both depend on the full encoder input, and block keys do not "
+            "include the encoder input.")
         kv_cache_config.enable_block_reuse = False
         model_engine.attn_runtime_features.cache_reuse = False
 
