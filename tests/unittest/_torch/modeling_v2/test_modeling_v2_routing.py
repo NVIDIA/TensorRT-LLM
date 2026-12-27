@@ -3471,6 +3471,17 @@ def test_mistral_large4_default_target_sm103_fallbacks_without_switch(mode, with
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")
+def test_mistral_large4_default_target_requires_fp8_kv_cache(monkeypatch):
+    """The default target must apply the family KV checks on both routing paths."""
+    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="bfloat16"))
+    for mapping in (_TEP4, _ML4_DEP4_LM_HEAD_TP):
+        config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+        with pytest.raises(ValueError, match="sm_10x__default.*fp8_ds_mla"):
+            modeling_v2_resolve(config, args)
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
 @pytest.mark.parametrize(
     "mapping, detail",
     [

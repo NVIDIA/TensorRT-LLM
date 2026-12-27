@@ -234,36 +234,24 @@ def route(
         and nvfp4
     )
 
-    # Validated fallback layouts on 4 ranks that the six per-layout targets refuse:
-    # (a) dep4 with vocab-parallel lm_head under attention DP (enable_lm_head_tp_in_adp=True);
-    # (b) tp4 attention with routed experts split MoE TP2 x EP2.
+    # The specialized targets exclude these two layouts.
+    four_ranks = mapping.world_size == mapping.tp_size == 4 and mapping.pp_size == 1
     dep4_lm_head_tp = (
-        mapping.world_size == 4
-        and mapping.tp_size == 4
-        and mapping.pp_size == 1
+        mapping.enable_attention_dp
+        and mapping.enable_lm_head_tp_in_adp
         and mapping.moe_ep_size == 4
         and mapping.moe_tp_size == 1
-        and mapping.enable_attention_dp
-        and mapping.enable_lm_head_tp_in_adp
     )
     tp4_moetp2_ep2 = (
-        mapping.world_size == 4
-        and mapping.tp_size == 4
-        and mapping.pp_size == 1
-        and mapping.moe_tp_size == 2
-        and mapping.moe_ep_size == 2
-        and not mapping.enable_attention_dp
+        not mapping.enable_attention_dp and mapping.moe_tp_size == mapping.moe_ep_size == 2
     )
+    fallback = four_ranks and (dep4_lm_head_tp or tp4_moetp2_ep2)
     if (
         family_ok
         and compute_capability == (10, 3)
-        and mapping.world_size == 4
+        and four_ranks
         and spec_config is None
-        and (
-            dep4_lm_head_tp
-            or tp4_moetp2_ep2
-            or ((tep or dep or tp) and _default_target_enabled(llm_args))
-        )
+        and (fallback or ((tep or dep or tp) and _default_target_enabled(llm_args)))
     ):
         # One line on purpose: the claims suite reads the routed targets off
         # `from .<target>.modeling import <Class>` lines.
@@ -360,7 +348,7 @@ def route(
     spec = "off" if spec_config is None else spec_config.spec_dec_mode.name
     sm107_default_note = (
         " sm_107 is not validated for mistral_large_4_nvfp4__sm_10x__default."
-        if compute_capability == (10, 7) and (dep4_lm_head_tp or tp4_moetp2_ep2)
+        if compute_capability == (10, 7) and fallback
         else ""
     )
     raise NoTarget(
@@ -389,7 +377,8 @@ def route(
         "The sm103 default target also serves dep4 with lm_head TP and tp4 with MoE TP2 x EP2. "
         f"Set {DEFAULT_TARGET_ENV}=1 to select it for sm103 tp4, tep4 or dep4. "
         "This target requires text only and speculative decoding off. "
-        "For the per-layout targets, speculative decoding is off or native DSpark: fixed block/depth 3, layers "
+        "For the per-layout targets, speculative decoding is off or native DSpark: "
+        "fixed block/depth 3, layers "
         "1,18,36,54,71, three dense draft layers, window 2048, eagle norm, "
         "position-specific masks and rank-512 RNN, AUTO/VANILLA attention with "
         "separate draft KV"

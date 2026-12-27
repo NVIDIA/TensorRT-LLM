@@ -6,7 +6,7 @@
 ModelCore class by GPU architecture and parallel layout, then calls that core's
 ``check_deployment`` classmethod, which delegates to :func:`check_deployment`.
 
-``CORE_CHECKS`` declares what each of the six ModelCores serves; :func:`check_deployment`
+``CORE_CHECKS`` declares what each ModelCore serves; :func:`check_deployment`
 collects every unmet deployment precondition in one pass and raises :class:`NoTarget`
 before any weight is read. Kept free of modeling and target imports so CPU routing tests
 import it without CUDA or target native libraries.
@@ -39,11 +39,12 @@ class CoreChecks:
     """Static deployment capabilities of one Mistral Large 4 ModelCore."""
 
     sm: Tuple[int, int]
-    layout: str  # "tep", "dep", or "tp"
+    layout: str  # "tep", "dep", "tp", or "default"
     world_sizes: Tuple[int, ...]
 
 
 CORE_CHECKS: dict[str, CoreChecks] = {
+    "mistral_large_4_nvfp4__sm_10x__default": CoreChecks(_SM103, "default", (4,)),
     "mistral_large_4_nvfp4__sm_103__tep": CoreChecks(_SM103, "tep", (4, 8)),
     "mistral_large_4_nvfp4__sm_103__dep": CoreChecks(_SM103, "dep", (4, 8)),
     "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8)),
@@ -101,7 +102,16 @@ def _check_parallel(want: CoreChecks, cfg: Any, mapping: Any) -> list[str]:
     dense_inter = getattr(cfg, "intermediate_size", None)
     n_shared = getattr(cfg, "n_shared_experts", None)
 
-    if want.layout == "tep":
+    if want.layout == "default":
+        # Attention DP requires full EP and supports both lm_head layouts.
+        # Attention TP also supports the hybrid MoE TP2 x EP2 split.
+        splits = ((4, 1),) if mapping.enable_attention_dp else ((4, 1), (2, 2), (1, 4))
+        if (mapping.moe_ep_size, mapping.moe_tp_size) not in splits:
+            reasons.append(
+                f"attention_dp={mapping.enable_attention_dp} requires (moe_ep, moe_tp) in {splits}, "
+                f"got ({mapping.moe_ep_size}, {mapping.moe_tp_size})"
+            )
+    elif want.layout == "tep":
         if mapping.moe_ep_size != world or mapping.moe_tp_size != 1 or mapping.enable_attention_dp:
             reasons.append(
                 f"tep requires moe_ep={world}, moe_tp=1, attention_dp=False; got "
@@ -216,7 +226,9 @@ def check_deployment(
         )
     reasons.extend(_check_parallel(want, cfg, mapping))
     reasons.extend(_check_kv_cache(model_config, llm_args))
-    if not native_dspark(model_config.spec_config):
+    if want.layout == "default" and model_config.spec_config is not None:
+        reasons.append("the default target requires speculative decoding off")
+    elif not native_dspark(model_config.spec_config):
         spec = model_config.spec_config
         name = "off" if spec is None else spec.spec_dec_mode.name
         reasons.append(

@@ -1110,38 +1110,36 @@ def test_tiny_load_refusals():
     ck = _tiny_checkpoint()
     # Both dep4 and dep4_lm_head_tp keep a full [vocab, hidden] lm_head and reject a sharded one;
     # tp4 shards lm_head and rejects a full one.
-    with pytest.raises(AssertionError, match="output.weight"):
+    with pytest.raises(ValueError, match="output.weight"):
         W.MODEL_WEIGHTS.load(
             _Shell(_TINY, "dep4", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD), dict(ck)
         )
-    with pytest.raises(AssertionError, match="output.weight"):
+    with pytest.raises(ValueError, match="output.weight"):
         W.MODEL_WEIGHTS.load(
             _Shell(_TINY, "dep4_lm_head_tp", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD),
             dict(ck),
         )
-    with pytest.raises(AssertionError, match="output.weight"):
+    with pytest.raises(ValueError, match="output.weight"):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck))
     # Unknown extra tensor fails coverage.
     extra = dict(ck)
     extra["layers.2.attention.unexpected.weight"] = torch.zeros(4)
-    with pytest.raises(AssertionError, match="checkpoint coverage"):
+    with pytest.raises(ValueError, match="checkpoint coverage"):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), extra)
     # Missing required tensor fails before streaming.
     missing = dict(ck)
     del missing["layers.3.experts.1.w1.weight"]
-    with pytest.raises(
-        AssertionError, match="checkpoint key missing: layers.3.experts.1.w1.weight"
-    ):
+    with pytest.raises(ValueError, match="checkpoint key missing: layers.3.experts.1.w1.weight"):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), missing)
     # Non-UE8M0 FP8 block scale fails.
     bad_sf = dict(ck)
     bad_sf["layers.0.attention.wq.weight_scale"] = (
         ck["layers.0.attention.wq.weight_scale"].clone() * 1.5
     )
-    with pytest.raises(AssertionError, match="not a positive normal power of two"):
+    with pytest.raises(ValueError, match="not a positive normal power of two"):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tep4", 0, "cpu"), bad_sf)
     # Divergent per-expert input_scale (even on an off-rank expert) fails.
     bad_isc = dict(ck)
     bad_isc["layers.6.experts.7.w2.input_scale"] = ck["layers.6.experts.7.w2.input_scale"] * 2
-    with pytest.raises(AssertionError, match="layers.6: w2.input_scale is not one value"):
+    with pytest.raises(ValueError, match="layers.6: w2.input_scale is not one value"):
         W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), bad_isc)
