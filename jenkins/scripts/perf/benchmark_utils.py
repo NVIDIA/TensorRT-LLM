@@ -201,7 +201,8 @@ def compact_packing_layout(
         ``"total_nodes"`` is the number of nodes of the job.
 
     Raises:
-        ValueError: If a server would cross a node boundary without whole nodes.
+        ValueError: If a server would cross a node boundary without whole nodes, or if
+            all servers would be on one node.
     """
     cursor = 0
     layout = {}
@@ -226,6 +227,11 @@ def compact_packing_layout(
             cursor += gpus_per_server
         layout[role] = placements
     layout["total_nodes"] = -(-cursor // gpus_per_node)
+    if layout["total_nodes"] < 2:
+        raise ValueError(
+            "hardware.compact_packing would put all servers on one node; the CI worker "
+            "entrypoint clears the Slurm environment of a one-node job; remove compact_packing"
+        )
     return layout
 
 
