@@ -35,7 +35,10 @@ def _compressed_tensors_nvfp4_config(**overrides):
                     "group_size": 16,
                 },
                 "input_activations": {
+                    "num_bits": 4,
+                    "type": "float",
                     "strategy": "tensor_group",
+                    "group_size": 16,
                 },
             },
         },

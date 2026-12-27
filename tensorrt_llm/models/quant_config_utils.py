@@ -20,6 +20,19 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 
+def _parse_quant_args(quant_args: Mapping[str, Any]) -> tuple[Any, Any]:
+    """Extract (num_bits, normalized_type) using compressed-tensors QuantizationArgs defaults."""
+    num_bits = quant_args.get("num_bits")
+    if num_bits is None:
+        num_bits = 8
+    quant_type = quant_args.get("type")
+    if quant_type is None:
+        quant_type = "int"
+    elif isinstance(quant_type, str):
+        quant_type = quant_type.lower()
+    return num_bits, quant_type
+
+
 def update_quant_config_from_compressed_tensors(
     quant_config: QuantConfig, hf_quant_config: Mapping[str, Any]
 ) -> None:
@@ -40,6 +53,9 @@ def update_quant_config_from_compressed_tensors(
         group_config = next(iter(config_groups.values()))
     weights_quant_config = group_config["weights"]
     weights_quant_strategy = weights_quant_config["strategy"]
+    weights_num_bits, weights_quant_type = _parse_quant_args(weights_quant_config)
+    quant_format = hf_quant_config.get("format")
+    normalized_format = quant_format.lower() if isinstance(quant_format, str) else quant_format
 
     # kv_cache_scheme (llm-compressor): FP8 per-tensor KV cache. Handled
     # before the weight-algo branches so recipes that early-return (MXFP4
@@ -61,9 +77,9 @@ def update_quant_config_from_compressed_tensors(
     # uint8 with per-32-group uint8 E8M0 scales and no activation
     # quantization (e.g. Kimi K3 routed experts). Handled before reading the
     # input-activation strategy, which is null for weight-only recipes.
-    if hf_quant_config.get("format") == "mxfp4-pack-quantized" or (
-        weights_quant_config["num_bits"] == 4
-        and weights_quant_config.get("type") == "float"
+    if normalized_format == "mxfp4-pack-quantized" or (
+        weights_num_bits == 4
+        and weights_quant_type == "float"
         and weights_quant_strategy == "group"
         and group_config.get("input_activations") is None
     ):
@@ -80,15 +96,14 @@ def update_quant_config_from_compressed_tensors(
 
     inputs_quant_config = group_config["input_activations"]
     inputs_quant_strategy = inputs_quant_config["strategy"]
-    weights_quant_type = weights_quant_config.get("type")
-    inputs_quant_type = inputs_quant_config.get("type")
+    inputs_num_bits, inputs_quant_type = _parse_quant_args(inputs_quant_config)
 
     if (
-        weights_quant_config["num_bits"] == 8
+        weights_num_bits == 8
         and weights_quant_type == "float"
+        and inputs_num_bits == 8
         and inputs_quant_type == "float"
-        and inputs_quant_config.get("num_bits", 8) == 8
-        and hf_quant_config.get("format") != "int-quantized"
+        and normalized_format != "int-quantized"
     ):
         if weights_quant_strategy == "channel":
             if inputs_quant_strategy != "token":
@@ -111,10 +126,12 @@ def update_quant_config_from_compressed_tensors(
                 "Supported strategies: 'channel', 'block'."
             )
     elif (
-        weights_quant_config["num_bits"] == 4
+        weights_num_bits == 4
         and weights_quant_type == "float"
-        and inputs_quant_type in (None, "float")
+        and inputs_num_bits == 4
+        and inputs_quant_type == "float"
         and weights_quant_strategy == "tensor_group"
+        and normalized_format != "int-quantized"
     ):
         # llm-compressor NVFP4: weights FP4 with FP8 per-group scales
         # (group_size=16), scaled by an FP32 global scale.
@@ -122,17 +139,24 @@ def update_quant_config_from_compressed_tensors(
             raise ValueError(
                 f"Unsupported inputs_quant_strategy for NVFP4: {inputs_quant_strategy}."
             )
-        group_size = weights_quant_config["group_size"]
+        group_size = weights_quant_config.get("group_size")
         if group_size != 16:
             raise ValueError(f"Unsupported group_size: {group_size}. Supported: 16 for NVFP4.")
+        inputs_group_size = inputs_quant_config.get("group_size")
+        if inputs_group_size != 16:
+            raise ValueError(
+                f"Unsupported input_activations group_size: {inputs_group_size}. "
+                "Supported: 16 for NVFP4."
+            )
         quant_config.quant_algo = QuantAlgo.NVFP4
         quant_config.group_size = group_size
     else:
         raise ValueError(
-            f"Unsupported quant_bits: {weights_quant_config['num_bits']} "
-            f"(weights type={weights_quant_type!r}, "
-            f"input_activations type={inputs_quant_type!r}, "
-            f"format={hf_quant_config.get('format')!r}). "
+            f"Unsupported quant_bits: weights={weights_num_bits} "
+            f"(type={weights_quant_type!r}), "
+            f"input_activations={inputs_num_bits} "
+            f"(type={inputs_quant_type!r}), "
+            f"format={quant_format!r}. "
             "Supported: 8 (FP8, type='float') or 4 (NVFP4, type='float')."
         )
 
