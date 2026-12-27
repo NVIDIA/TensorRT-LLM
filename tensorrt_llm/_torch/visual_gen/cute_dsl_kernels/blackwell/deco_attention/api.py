@@ -69,10 +69,13 @@ LSE (attention: lse):
       of q k^T.
 
 CUDA graphs:
-    * prepare and attention can be captured: every scale stays on the device, nothing is read back or allocated.
-    * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the
-      call, each logged with its key, and builds the rotation and the default rows; a first use of any of them under
-      capture raises RuntimeError. A family lists what a kernel compiles for beside its key.
+    * Unmasked, untagged prepare and attention allocate nothing and can be captured directly. With key_tags or valid
+      lengths, prepare derives its key permutation on the device, so capture it with torch.cuda.graph so PyTorch owns
+      the temporary sort storage across replays; raw CUDA runtime capture raises RuntimeError.
+    * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the call,
+      each logged with its key, and builds the rotation, default rows, priority table, and unmasked key-order table;
+      a first use of any of them under capture raises RuntimeError. A family lists what a kernel compiles for beside
+      its key.
 """
 
 from types import ModuleType
@@ -86,7 +89,7 @@ from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN
 from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
 from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
-from .inputs import Compensation, key_order, rank_pair, sample_rows
+from .inputs import Compensation, _check_key_tags, key_order, rank_pair, sample_rows
 from .runtime import Basis
 
 
@@ -391,6 +394,9 @@ def prepare(
             queries of each batch element. Mutually exclusive with valid_seq_lens. Keys and queries past them have no
             influence, the output rows past the valid queries are zero, and so is every row of a batch element without
             valid keys. The default draw maps the rows of K into the valid keys, and those of Q into the valid queries.
+        key_tags: None, or a 1-D integer tensor [SK] on the input device tagging each key modality (0 visual, > 0
+            other modalities, < 0 padding). Preparation gathers K and V in ``inputs.key_order`` order; exact attention
+            does not change.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
@@ -497,10 +503,8 @@ def prepare(
     comp = Compensation(
         rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
     )
-    if key_tags is not None and (not torch.is_tensor(key_tags) or key_tags.numel() != kv_shape[1]):
-        raise ValueError(
-            f"key_tags must be a tensor of {kv_shape[1]} tags, got {type(key_tags).__name__}"
-        )
+    if key_tags is not None:
+        _check_key_tags(key_tags, kv_shape[1], device)
     perm = key_order(
         kv_shape[1],
         device,

@@ -114,6 +114,9 @@ class AttentionBackend(ABC):
           ``support_key_padding_mask()`` is true; one whose ``requires_trailing_padding()``
           is true reads it as one valid prefix per sample. Explicit DeCo cross-attention
           layers preserve arbitrary key masks on VANILLA. They keep all queries valid.
+          DeCo caches prefix lengths and key orders across eager layers by tensor identity
+          and version counter; build shared masks outside ``torch.inference_mode()`` so
+          they carry a version counter and reuse across blocks.
         * ``valid_seq_len``: a host integer, the number of leading rows that hold tokens.
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
@@ -124,7 +127,8 @@ class AttentionBackend(ABC):
           padding). It tags the Q rows, and the K/V rows in self-attention. Under Ulysses,
           the tags describe the rows after the all-to-all. Under Ring and Attention2D, 1-D
           tensor tags describe the local shard or the full CP sequence. DeCo-Attention
-          requires it.
+          requires it. Pass the same non-inference tensor across blocks (as ``modality_tags``
+          returns) so DeCo reuses its cached row and key orders.
         * ``kv_token_tags``: a ``Modality`` or 1-D integer tensor ``[S_kv]`` tagging the K/V
           rows in cross-attention. With it, ``key_padding_mask`` marks only keys, even at
           equal Q and K lengths. DeCo-Attention cross-attention requires it.

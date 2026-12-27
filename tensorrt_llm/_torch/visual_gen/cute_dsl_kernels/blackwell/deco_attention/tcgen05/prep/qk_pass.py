@@ -55,7 +55,8 @@ Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a func
 
 Mbarriers, on which the roles meet. A full barrier completes when its producer has published the data, an empty barrier
 when its consumers have released it; the arrivals of a phase are in parentheses.
-    XFULL, XEMPTY    per X ring stage: the tile is copied (the TMA bytes); the rotation that read it is done (MMA warp)
+    XFULL, XEMPTY    per X ring stage: the tile is copied (load warp + K-load warps, TMA bytes on Q tiles); the
+                     rotation that read it is done (MMA warp)
     XRFULL, XREMPTY  per rotated tile buffer: the rotation is done (MMA warp); the projections that read the buffer are
                      done (MMA warp)
     AFULL, AEMPTY    the residual dq, and the prescaled values of a Q tile, are in TMEM (the 16 math warps); the
@@ -87,7 +88,15 @@ from ...common.dsl import (
     tcgen05_wait,
 )
 from ...common.expmath import f2u, warp_max
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import (
+    cp_async16,
+    gptr,
+    load_invariant,
+    load_vector,
+    sptr,
+    store_vector,
+    tok_addr,
+)
 from ...common.state import State
 from ...constants import (
     HEAD_DIM,
@@ -120,8 +129,11 @@ from .basis import (
 from .encode import sfv_tile_bytes
 from .quant import absmax, quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
 
-QK_THREADS = 30 * 32  # 16 math, load 16, MMA 17, comp 18-21, K-load 22-29
-K_LOAD_WARPS = 8
+K_LOAD_WARP_START = 22
+K_LOAD_WARPS = 2
+QK_THREADS = (
+    K_LOAD_WARP_START + K_LOAD_WARPS
+) * 32  # 16 math, load 16, MMA 17, comp 18-21, K-load 22-23
 # Basis rows of a block that the load warp stages through registers (_stage_basis), the rest by cp.async: all 16
 # rows, and 8 with lengths for NVFP4 codes or fused smoothing, where the load warp holds more state.
 U_REG_ROWS = 16
@@ -236,9 +248,14 @@ def _u_rows(rank, separate):
 
 
 # ------------------------------------------------------------------------------------------------ setup
+def _sw128_chunk_off(row, chunk, box_stride):
+    """Return the byte offset of 16-byte chunk ``chunk`` of ``row`` in K-major SW128 SMEM."""
+    return (chunk >> 3) * box_stride + row * 128 + (((chunk & 7) ^ (row & 7)) << 4)
+
+
 def _init_barriers(bars, ring):
-    """Thread 0: every mbarrier of the CTA, with the arrivals of one phase (16 on AFULL, 4 on each DEMPTY, else one);
-    ring: those of the projection ring too."""
+    """Thread 0: every mbarrier of the CTA, with the arrivals of one phase (1 + K_LOAD_WARPS on each XFULL, 16 on
+    AFULL, 4 on each DEMPTY, else one); ring: those of the projection ring too."""
     for i in range(X_STAGES):
         cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XFULL + i)), 1 + K_LOAD_WARPS)
         cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XEMPTY + i)), 1)
@@ -263,11 +280,12 @@ def _stage_hadamard(hadamard, tidx, ht_base):
     """Every thread: stage its 16-byte chunks (tidx, tidx + QK_THREADS, ...) of the Hadamard matrix as the B operand of
     the rotation at the shared address ht_base: element (k, n) = hadamard[k, n] at row n, column k (K-major, SW128)."""
     had = Int64(hadamard.iterator.toint())
+    n_iters = (2048 + QK_THREADS - 1) // QK_THREADS
     hws = []
-    for it in cutlass.range_constexpr(4):
+    for it in cutlass.range_constexpr(n_iters):
         ch = cutlass.min(tidx + QK_THREADS * it, 2047)
         hws.append(load_invariant(Uint32, had + Int64(ch * 16), 4))
-    for it in cutlass.range_constexpr(4):
+    for it in cutlass.range_constexpr(n_iters):
         ch = tidx + QK_THREADS * it
         if ch < 2048:
             kk = ch >> 4
@@ -300,7 +318,7 @@ def _stage_transform(st, bh, slot):
         for e in cutlass.range_constexpr(8):
             n = loaded[e][0] >> 4
             signs = [w & Uint32(0x80008000) for w in loaded[e][1]]
-            off = (kc >> 3) * 16384 + n * 128 + (((kc & 7) ^ (n & 7)) << 4)
+            off = _sw128_chunk_off(n, kc, 16384)
             store_vector(
                 sptr(Uint32, st.ht_base + off, 16), tuple(signs[w] | d[w] for w in range(4))
             )
@@ -491,14 +509,7 @@ def _x_views(st, tma, tiles):
 
 def _u_chunk(st, us, nrow):
     """Return the shared address of the lane's 16-byte chunk of row nrow of U stage us (K-major SW128)."""
-    cc = st.lane
-    return (
-        st.u_base
-        + us * st.ustage
-        + (cc >> 3) * (st.urows * 128)
-        + nrow * 128
-        + (((cc & 7) ^ (nrow & 7)) << 4)
-    )
+    return st.u_base + us * st.ustage + _sw128_chunk_off(nrow, st.lane, st.urows * 128)
 
 
 @cute.jit
@@ -541,8 +552,8 @@ def _stage_basis(st, ut_addrs, bh, ucount):
 
 @cute.jit
 def _k_load_warps(st):
-    """K-load warps (22..25): gather K rows through perm into X ring stages in parallel across all 4 sub-partitions."""
-    kw = st.warp - Int32(22)
+    """K-load warps (K_LOAD_WARP_START..+K_LOAD_WARPS - 1): gather K rows through perm into X ring stages."""
+    kw = st.warp - Int32(K_LOAD_WARP_START)
     cc = st.lane & 15
     hw = st.lane >> 4
     rows_per_warp = 128 // K_LOAD_WARPS
@@ -552,27 +563,23 @@ def _k_load_warps(st):
         xs = i % X_STAGES
         mbar_wait_bounded(st.bars + 8 * (B_XEMPTY + xs), ((i // X_STAGES) + 1) & 1)
         if kind == 1:
-            k_base = (
-                st.k_ptr
-                + Int64(b) * Int64(st.SK) * Int64(st.KP)
-                + Int64(h // st.HEAD_GROUPS) * Int64(256)
-                + Int64(cc) * Int64(16)
-            )
-            p_base = st.perm_ptr + (
-                (
-                    Int64(b) * Int64(st.SK)
-                    if cutlass.const_expr(st.lens is not None or st.k_lens is not None)
-                    else Int64(0)
-                )
-                + Int64(sblk * 128)
-            ) * Int64(4)
-            xa = st.x_base + xs * 32768 + (cc >> 3) * 16384
+            k_base = tok_addr(st.k_ptr, b, Int32(0), h // st.HEAD_GROUPS, st.SK, st.KP) + Int64(
+                cc
+            ) * Int64(16)
+            p_base = st.perm_ptr + (Int64(b) * Int64(st.perm_stride) + Int64(sblk * 128)) * Int64(4)
+            xa = st.x_base + xs * 32768
             rem = st.SK - sblk * 128
             last = cutlass.max(rem - Int32(1), Int32(0))
+            nxt_tok = load_invariant(
+                Int32, p_base + Int64(cutlass.min(r_start + hw, last)) * Int64(4)
+            )
             for step in cutlass.range(rows_per_warp // 2, unroll=4):
                 r = r_start + step * 2 + hw
-                tok = load_invariant(Int32, p_base + Int64(cutlass.min(r, last)) * Int64(4))
-                dst = xa + r * 128 + (((cc & 7) ^ (r & 7)) << 4)
+                tok = nxt_tok
+                nxt_tok = load_invariant(
+                    Int32, p_base + Int64(cutlass.min(r + Int32(2), last)) * Int64(4)
+                )
+                dst = xa + _sw128_chunk_off(r, cc, 16384)
                 nb = cutlass.select_(r < rem, Int32(16), Int32(0))
                 cp_async16(dst, k_base + Int64(tok) * Int64(st.KP), nb)
             cute.arch.cp_async_commit_group()
@@ -1315,6 +1322,7 @@ def _qk_body(
     k_ptr,
     KP,
     perm_ptr,
+    perm_stride,
     hadamard,
     ut_addrs,
     q4,
@@ -1490,6 +1498,7 @@ def _qk_body(
         k_ptr=k_ptr,
         KP=KP,
         perm_ptr=perm_ptr,
+        perm_stride=perm_stride,
         thr_mma=thr_mma,
     )
     # One role per warp; the global addresses a role reads or writes are read from the tensors in its branch.
@@ -1501,7 +1510,7 @@ def _qk_body(
         )
     elif warp == 17:
         _mma_warp(st)
-    elif warp >= 22:
+    elif warp >= K_LOAD_WARP_START:
         _k_load_warps(st)
     elif warp >= 18:
         if cutlass.const_expr(QK_DTYPE == "mxfp8"):
@@ -1597,6 +1606,7 @@ def qk_kernel(
     k_ptr: Int64,
     KP: Int32,
     perm_ptr: Int64,
+    perm_stride: Int32,
     hadamard: cute.Tensor,
     ut_q: cute.Tensor,
     ut_k: Int64,
@@ -1626,6 +1636,7 @@ def qk_kernel(
         k_ptr,
         KP,
         perm_ptr,
+        perm_stride,
         hadamard,
         (Int64(ut_q.iterator.toint()), ut_k) if SEPARATE else (Int64(ut_q.iterator.toint()),),
         q4,
@@ -1653,6 +1664,7 @@ def qk_smooth_kernel(
     k_ptr: Int64,
     KP: Int32,
     perm_ptr: Int64,
+    perm_stride: Int32,
     hadamard: cute.Tensor,
     ut_q: cute.Tensor,
     ut_k: Int64,
@@ -1683,6 +1695,7 @@ def qk_smooth_kernel(
         k_ptr,
         KP,
         perm_ptr,
+        perm_stride,
         hadamard,
         (Int64(ut_q.iterator.toint()), ut_k) if SEPARATE else (Int64(ut_q.iterator.toint()),),
         q4,

@@ -32,7 +32,12 @@ from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 
 
 class Modality(IntEnum):
-    """Row modality of an attention call. The values are the DeCo-Attention kernel tags."""
+    """Row modality of an attention call.
+
+    The values are the DeCo-Attention kernel tags. Negative values mark padding.
+    DeCo key ordering groups valid keys by ascending tag value, so larger values
+    land later in the key sequence (``VISUAL``, then ``TEXT``, ``AUDIO``, ``ACTION``).
+    """
 
     NONE = -1  # Padding.
     VISUAL = 0

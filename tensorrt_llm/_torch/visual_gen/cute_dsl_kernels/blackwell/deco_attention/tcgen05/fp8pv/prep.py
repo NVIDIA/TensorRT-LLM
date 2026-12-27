@@ -58,7 +58,7 @@ from ...constants import (
     qk_channels,
     qk_scale_atoms,
 )
-from ...inputs import Compensation, hadamard, hadamard_t
+from ...inputs import Compensation, check_perm, hadamard, hadamard_t
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import (
     EIG_THREADS,
@@ -101,6 +101,7 @@ def _launch_chain(
     k_center: Int64,
     rotation_t: Int64,
     perm: Int64,
+    perm_stride: Int32,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
@@ -175,6 +176,7 @@ def _launch_chain(
         v_counted,
         lens,
         perm,
+        perm_stride,
         with_lens,
         head_groups,
     )
@@ -190,6 +192,7 @@ def _launch_chain(
         v_units,
         lens,
         perm,
+        perm_stride,
         with_lens,
         head_groups,
     )
@@ -226,6 +229,7 @@ def _launch_chain(
         Int64(k.iterator.toint()),
         KP,
         perm,
+        perm_stride,
         hadamard,
         ut_q,
         ut_k,
@@ -296,6 +300,7 @@ def _make_host(config: tuple) -> Callable:
         egrid: Int32,
         v_counted: Int32,
         NK: Int32,
+        perm_stride: Int32,
         gram_weight: Float32,
         rows_k: Int64,
         ut_k: Int64,
@@ -320,6 +325,7 @@ def _make_host(config: tuple) -> Callable:
             k_center,
             rotation_t,
             perm,
+            perm_stride,
             stream,
             config,
         )
@@ -468,11 +474,7 @@ def run(
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, q_sfv, k_sfv)
     pitches = token_pitches(q, k, v)
-    # the V pass computes the row offsets in a block, up to (V_BLOCK - 1) * VP, in 32 bits (v_pass.py)
-    if (V_BLOCK - 1) * pitches[2] >= 2**31:
-        raise ValueError(
-            f"DeCo-Attention supports a V token pitch below {2**31 // (V_BLOCK - 1)} bytes"
-        )
+    perm_stride = check_perm(perm, B, SK, dev)
     sizes = (
         *pitches,
         v_grid,
@@ -480,6 +482,7 @@ def run(
         egrid,
         v_counted,
         nk,
+        perm_stride,
     )
     lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0

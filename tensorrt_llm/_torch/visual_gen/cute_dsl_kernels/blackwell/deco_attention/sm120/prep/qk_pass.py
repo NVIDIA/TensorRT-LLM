@@ -256,7 +256,7 @@ def _row_addrs(
     seqs,
     t: Int32,
     perm_p: Int64,
-    per_batch: cutlass.Constexpr,
+    perm_stride: Int32,
 ):
     """Return the global addresses of rows rg and rg + 8 of the side's tensor (K gathered through perm)."""
     head = of_side(Int32, (hh, hh // head_groups), side)
@@ -270,7 +270,7 @@ def _row_addrs(
         addr_b = addr_a + pitch * 8
     else:
         SK = seqs[1]
-        pbase = perm_p + (Int64(bb) * Int64(SK) if cutlass.const_expr(per_batch) else Int64(0)) * 4
+        pbase = perm_p + Int64(bb) * Int64(perm_stride) * 4
         tok_a = load_invariant(Int32, pbase + Int64(cutlass.min(rg, SK - 1)) * 4)
         tok_b = load_invariant(Int32, pbase + Int64(cutlass.min(rg + 8, SK - 1)) * 4)
         addr_a = tok_addr(base_ptr, bb, tok_a, head, SK, pitch) + t * 8
@@ -366,6 +366,7 @@ def qk_kernel(
     ncta: Int32,
     lens,
     perm_p: Int64,
+    perm_stride: Int32,
     *,
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
@@ -378,7 +379,7 @@ def qk_kernel(
 
     * SQ, T and SK, TK: the tokens and the 128-token tiles of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
-    * perm_p: global address of the key permutation (``[1, SK]`` or ``[B, SK]`` when key lengths are given).
+    * perm_p, perm_stride: global address and batch stride (0 or SK) of the key permutation.
     * lens: None, or the valid lengths (constants.Lens).
     """
     tid, _, _ = cute.arch.thread_idx()
@@ -451,7 +452,6 @@ def qk_kernel(
     held = Int32(0)
     nlen = Int32(0)
 
-    per_batch = cutlass.const_expr(lens is not None and lens.keys is not None)
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
@@ -460,7 +460,7 @@ def qk_kernel(
             held = nv0
             nlen = _item_len(item_lo + 1, T, TK, BH, H, B, lens, seqs)
         base_a0, base_b0 = _row_addrs(
-            (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, seqs, t, perm_p, per_batch
+            (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, seqs, t, perm_p, perm_stride
         )
         _load_rows(afn, base_a0, base_b0, rg0, nv0)
     for item in cutlass.range(item_lo, item_hi, unroll=1):
@@ -489,7 +489,7 @@ def qk_kernel(
             seqs,
             t,
             perm_p,
-            per_batch,
+            perm_stride,
         )
         _load_rows(afn, base_an, base_bn, nrg, nvn, nok)
         live = cutlass.const_expr(lens is None) or tile * 128 < held

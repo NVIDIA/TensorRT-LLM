@@ -127,8 +127,10 @@ def run_attention(
             f"DeCo-Attention got {kv_token_tags.numel()} key token tags for {seq_len_kv} keys."
         )
     if not shared_sequence and token_tags is not None and kv_token_tags is None:
-        # The Gram helper shares tags by default. Zero tags sample K uniformly.
-        kv_token_tags = torch.zeros(seq_len_kv, dtype=torch.int32, device=q.device)
+        # The Gram helper shares tags by default. Cached zero tags sample K uniformly.
+        from ....utils import Modality, modality_tags
+
+        kv_token_tags = modality_tags((Modality.VISUAL, seq_len_kv), device=q.device)
     valid_lengths = None
     if key_padding_mask is not None:
         valid_lengths = prefix_lengths(key_padding_mask, q.device)

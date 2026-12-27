@@ -1504,56 +1504,40 @@ class VRows(NamedTuple):
     H: object
     head_groups: object
     TK: object
-    perm: object = None
-    perm_stride: object = None
+    perm: object
+    perm_stride: object
 
     def tile(self, bb, hv, tt):
         """Return the VTile of key tile tt of batch element bb and K/V head hv."""
-        if self.perm is None:
-            return VTile(bb, hv, None, None)
-        b_off = Int64(0) if self.perm_stride is None else Int64(bb) * Int64(self.perm_stride)
-        perm = self.perm + (b_off + Int64(tt) * 128) * 4
+        perm = self.perm + (Int64(bb) * Int64(self.perm_stride) + Int64(tt) * 128) * 4
         return VTile(bb, hv, perm, cutlass.min(self.SK - tt * 128, 128) - 1)
 
-    def row(self, t, key, row):
-        """Return the row of V that position key of tile t reads. row is the row in key order."""
-        return _perm_row(t, key, row)
+    def row(self, t, key):
+        """Return the row of V that position key of tile t reads through perm."""
+        return load_invariant(Int32, t.perm + Int64(cutlass.min(key, t.last)) * 4)
 
     def addr(self, t, row, cc):
         """Return the address of 8-channel chunk cc of row `row` of tile t."""
         return tok_addr(self.v_p, t.bb, row, t.hv, self.SK, self.VP) + Int64(cc * 16)
 
-    def group(self, t, cc, grp, k0):
+    def group(self, t, cc, grp):
         """Return the row addresses of group16 for chunk cc of 16-key group grp of tile t."""
-        if self.perm is None:
-            return None
-        return lambda kk: self.addr(t, self.row(t, 16 * grp + kk, k0 + kk), cc)
+        return lambda kk: self.addr(t, self.row(t, 16 * grp + kk), cc)
 
 
-def v_rows(v_p, SK, VP, H, head_groups, TK, perm=None, lens_p=None):
-    """Return the VRows of a V reader. perm is the global address of the key permutation ([B, SK] when lens_p is
-    given, [1, SK] otherwise)."""
-    return VRows(v_p, SK, VP, H, head_groups, TK, perm, None if lens_p is None else SK)
+def v_rows(v_p, SK, VP, H, head_groups, TK, perm, perm_stride):
+    """Return the VRows of a V reader for key permutation ``perm`` with batch stride ``perm_stride`` (0 or SK)."""
+    return VRows(v_p, SK, VP, H, head_groups, TK, perm, perm_stride)
 
 
-@cute.jit
-def _perm_row(t, key, row):
-    """Return the row that position key of tile t reads through perm."""
-    if cutlass.const_expr(t.perm is not None):
-        return load_invariant(Int32, t.perm + Int64(cutlass.min(key, t.last)) * 4)
-    return row
-
-
-def group16(base, rstride, cnt, addr=None):
-    """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base, or at addr(kk))."""
+def group16(cnt, addr):
+    """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group at addr(kk)."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        a = base + rstride * kk if addr is None else addr(kk)
-        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
+        w = ld_global_nc_b32_hint_pred(addr(kk), ok, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)
@@ -1594,7 +1578,7 @@ def stage_rows(vr, vin, tid_h, tl, lens_p=None):
     for it in range(8):
         key = it * 16 + (tid_h >> 4)
         kg = tt * 128 + key
-        src = base + Int64(vr.row(t, key, cutlass.min(kg, SK - 1))) * Int64(vr.VP)
+        src = base + Int64(vr.row(t, key)) * Int64(vr.VP)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1611,7 +1595,6 @@ def vscan_tiles(vr, done_p, ntiles, tid, sb, lens_p, lane_map, fold):
     SK, H, T = vr.SK, vr.H, vr.TK
     grp, cc = lane_map(tid & 127)
     sub4 = tid >> 7
-    rstride = Int64(vr.VP)
     mx = Float32(0.0)
     scanned = Int32(0)
     t4 = next_scan_tiles(sb, done_p, tid)
@@ -1627,12 +1610,11 @@ def vscan_tiles(vr, done_p, ntiles, tid, sb, lens_p, lane_map, fold):
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk) * tv
         hv = hh // vr.head_groups
-        base = tok_addr(vr.v_p, bb, cutlass.min(k0, SK - 1), hv, SK, vr.VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
             t = vr.tile(bb, hv, tt)
-            sums, vmx, vmn = group16(base, rstride, cnt, vr.group(t, cc, grp, k0))
+            sums, vmx, vmn = group16(cnt, vr.group(t, cc, grp))
             mx = fold(sums, vmx, vmn, cnt, mx)
         scanned = scanned + cutlass.min(Int32(4), ntiles - t4)
         t4 = next_scan_tiles(sb, done_p, tid)

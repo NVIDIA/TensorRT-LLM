@@ -1102,9 +1102,10 @@ class HunyuanVideo15Transformer3DModel(BaseDiffusionModel):
         encoder_attention_mask = torch.stack(new_encoder_attention_mask)
 
         # Joint sequence of the blocks: [video | image | text | padding]. The blocks share one mask
-        # and one tags tensor per forward, so that an attention backend derives from them once.
+        # and one tags tensor per forward, with version counters so attention caches reuse them.
         num_video, num_context = hidden_states.shape[1], encoder_hidden_states.shape[1]
-        joint_attention_mask = F.pad(encoder_attention_mask, (num_video, 0), value=True)
+        with torch.inference_mode(False):
+            joint_attention_mask = F.pad(encoder_attention_mask, (num_video, 0), value=True)
         # key_padding_mask marks the padding rows.
         token_tags = modality_tags(
             (Modality.VISUAL, num_video + num_image),

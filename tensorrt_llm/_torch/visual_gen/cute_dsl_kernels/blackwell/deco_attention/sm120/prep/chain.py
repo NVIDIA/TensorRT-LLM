@@ -28,7 +28,7 @@ import torch
 from cutlass import Float32, Int32, Int64
 
 from ...constants import HEAD_DIM, QK_CHANNELS, TRANSFORM_BYTES, Lens, key_tiles
-from ...inputs import Compensation, hadamard
+from ...inputs import Compensation, check_perm, hadamard
 from ...runtime import Basis, Layout, compiled, current_stream, gmem_ptr, num_sms, token_pitches
 from .basis import EIG_THREADS, basis_plan
 from .encode import ENCODE_THREADS, encode_kernel
@@ -54,6 +54,15 @@ def basis(buffers: dict[str, torch.Tensor], bases: str) -> Basis:
     """Return the basis that the eigenproblems of a call left in its buffers (scratch): the one tensor of bases
     "shared", or the two of "separate" (basis of the Q-residual term, basis of the K-residual term)."""
     return tuple(buffers[name] for name in _UT[: 2 if bases == "separate" else 1])
+
+
+def _dummy_args(host: Callable) -> list:
+    """Build placeholder scalar arguments matching the Int64/Int32/Float32 parameters of ``host``."""
+    return [
+        Int64(0) if p.annotation is Int64 else p.annotation(1)
+        for p in inspect.signature(host).parameters.values()
+        if p.annotation in (Int64, Int32, Float32)
+    ]
 
 
 def _compile(
@@ -84,13 +93,8 @@ def _compile(
     )
 
     def make() -> tuple:
-        args = [
-            Int64(0) if p.annotation is Int64 else p.annotation(1)
-            for p in inspect.signature(host).parameters.values()
-            if p.annotation in (Int64, Int32, Float32)
-        ]
         switches = (fused, rank, separate, with_grams, qk_smoothing, head_groups)
-        return host, *args, lens, cute.runtime.make_fake_stream(), *switches
+        return host, *_dummy_args(host), lens, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
 
@@ -153,6 +157,7 @@ def make_host(
         nv_cta: Int32,
         nenc_cta: Int32,
         rows_mode: Int32,
+        perm_stride: Int32,
         weight_q: Float32,
         weight_k: Float32,
         lens,
@@ -206,6 +211,7 @@ def make_host(
             rows_mode,
             grams,
             perm_p,
+            perm_stride,
             rank=RANK,
             separate=SEPARATE,
             qk_smoothing=QK_SMOOTHING,
@@ -236,6 +242,7 @@ def make_host(
             nqk_cta,
             lens,
             perm_p,
+            perm_stride,
             tile_pitch=k_pitch,
             rank=RANK,
             separate=SEPARATE,
@@ -257,6 +264,7 @@ def make_host(
                 nv_cta,
                 lens.keys if cutlass.const_expr(lens is not None) else None,
                 perm_p,
+                perm_stride,
                 head_groups=HEAD_GROUPS,
             ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         encode_kernel(
@@ -388,6 +396,7 @@ def run(
     tr_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
     km_addr = comp.k_mean.data_ptr() if qk_smoothing and comp.k_mean is not None else 0
     kc_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
+    perm_stride = check_perm(perm, B, SK, dev)
     fn(
         q.data_ptr(),
         k.data_ptr(),
@@ -424,6 +433,7 @@ def run(
         0
         if comp.map_rows or neig == 0 or with_grams or rows[0] is None
         else rows[0].dim() | rows[1].dim() << 2,
+        perm_stride,
         # weight_q and weight_k of one problem per (batch, head): 1 and 1 at gram_weight 0.5 (the two problems of
         # bases "separate" each take one Gram matrix alone)
         2.0 * comp.gram_weight,

@@ -18,6 +18,7 @@
 and fails it when the kernel package does not import.
 """
 
+import contextlib
 import importlib
 import itertools
 import math
@@ -880,7 +881,7 @@ def test_deco_forward_matches_sdpa(
     an attention that ignores Q and K (uniform weights) on rows that a few keys dominate. The
     last two cases have keys and values of another length; with 8 K/V heads for their 64 Q heads,
     more Q and K tiles than SMs, each QK format of the GPU returns the bits of the call on the
-    repeated heads (``_assert_grouped_as_repeated``)."""
+    repeated heads."""
     device = require_deco_kernels(v_dtype)
     if min(seq_len, seq_len_kv or seq_len) < deco_attention.min_seq_len(v_dtype):
         pytest.skip(f"The {v_dtype} PV kernel of this GPU takes at least one key tile.")
@@ -920,7 +921,7 @@ def test_deco_whole_units_and_split_tail_follow_the_scores(
     key sequence longer than its queries (``_split_cross_call``). It takes ``valid_kv_lens``,
     the valid keys of each sample, and every query row is valid. With lengths the keys after them
     have no influence. With grouped K/V heads each of these calls returns the bits of the call on the
-    repeated heads (``_assert_grouped_as_repeated``)."""
+    repeated heads."""
     device = require_deco_kernels(v_dtype)
     seq_len_kv = None
     if longer_keys:
@@ -1646,15 +1647,19 @@ def test_deco_kernel_api_host_checks(
             V_BLOCK,
         )
 
-        # Minimum aligned BF16 token stride where (V_BLOCK - 1) * pitch_bytes >= 2**31.
+        # Minimum aligned BF16 token stride where (V_BLOCK - 1) * pitch_bytes >= 2**31; the
+        # permuted V pass uses 64-bit row offsets and matches the contiguous tensor bit-for-bit.
         min_stride = (2**31 + (V_BLOCK - 1) * 2 - 1) // ((V_BLOCK - 1) * 2)
         align_elems = deco_attention.TENSOR_ALIGNMENT // 2
         stride1 = -(-min_stride // align_elems) * align_elems
         v_huge = torch.empty(
             stride1 + shape[2] * HEAD_DIM, dtype=torch.bfloat16, device=device
         ).as_strided((1, 2, shape[2], HEAD_DIM), (2 * stride1, stride1, HEAD_DIM, 1))
-        with pytest.raises(ValueError, match="V token pitch"):
-            deco_attention.prepare(q[:, :2], k[:, :2], v_huge, workspace, "fp8")
+        v_huge.copy_(v[:, :2])
+        assert torch.equal(
+            _kernels(q[:, :2], k[:, :2], v_huge, "fp8"),
+            _kernels(q[:, :2], k[:, :2], v[:, :2], "fp8"),
+        )
     # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
     # of one element is rejected, not misread.
     ints = torch.zeros(9, dtype=torch.int32, device=device)
@@ -2078,6 +2083,144 @@ def test_deco_standalone_sample_rows_cpu(monkeypatch: pytest.MonkeyPatch) -> Non
             modality_tags((Modality.VISUAL, bad_count), device=cpu)  # type: ignore[arg-type]
 
 
+@pytest.mark.cpu_only
+def test_deco_key_order_cache_validation_and_inference_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """key_order, prefix_lengths, run_attention routing, and validation work on CPU."""
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.inputs import (
+        check_perm,
+        prefix_lengths,
+    )
+
+    cpu = torch.device("cpu")
+    seq_len, text_len, audio_len, pad_len = 64, 12, 8, 4
+    vis_len = seq_len - text_len - audio_len - pad_len
+    tags = modality_tags(
+        (Modality.TEXT, text_len),
+        (Modality.AUDIO, audio_len),
+        (Modality.VISUAL, vis_len),
+        (Modality.NONE, pad_len),
+        device=cpu,
+    )
+    # Unmasked priority order is deterministic and cached.
+    p0 = deco_attention.key_order(seq_len, cpu)
+    assert p0.shape == (1, seq_len) and p0.dtype == torch.int32
+    assert p0 is deco_attention.key_order(seq_len, cpu)
+    assert sorted(p0[0].tolist()) == list(range(seq_len))
+    assert p0[0].tolist() != list(range(seq_len))
+    assert deco_attention.key_order(0, cpu).shape == (1, 0)
+    assert deco_attention.key_order(
+        0, cpu, valid_kv_lens=torch.zeros(2, dtype=torch.int32)
+    ).shape == (2, 0)
+
+    # Tagged order groups ascending modalities (visual, text, audio) and keeps negative tags last.
+    pt = deco_attention.key_order(seq_len, cpu, key_tags=tags)
+    assert pt.shape == (1, seq_len)
+    assert pt is deco_attention.key_order(seq_len, cpu, key_tags=tags)
+    vis_end = vis_len
+    txt_end = vis_end + text_len
+    aud_end = txt_end + audio_len
+    assert sorted(pt[0, :vis_end].tolist()) == list(range(text_len + audio_len, aud_end))
+    assert sorted(pt[0, vis_end:txt_end].tolist()) == list(range(text_len))
+    assert sorted(pt[0, txt_end:aud_end].tolist()) == list(range(text_len, text_len + audio_len))
+    assert pt[0, aud_end:].tolist() == list(range(aud_end, seq_len))
+
+    # In-place mutation bumps the version counter and invalidates key_order and prefix_lengths caches.
+    mut_tags = tags.clone()
+    pm1 = deco_attention.key_order(seq_len, cpu, key_tags=mut_tags)
+    assert pm1 is deco_attention.key_order(seq_len, cpu, key_tags=mut_tags)
+    mut_tags[0] = int(Modality.AUDIO)
+    pm2 = deco_attention.key_order(seq_len, cpu, key_tags=mut_tags)
+    assert pm2 is not pm1 and not torch.equal(pm2, pm1)
+
+    mask = torch.arange(seq_len) < torch.tensor([[seq_len], [40]])
+    lens1 = prefix_lengths(mask, cpu)
+    assert lens1 is prefix_lengths(mask, cpu)
+    assert lens1.tolist() == [seq_len, 40]
+    mask[1, 30:] = False
+    lens2 = prefix_lengths(mask, cpu)
+    assert lens2 is not lens1 and lens2.tolist() == [seq_len, 30]
+
+    # Under inference_mode, non-inference caller masks produce non-inference lengths so downstream
+    # key_order hits its cache across layers; inference-tensor masks bypass the cache safely.
+    with torch.inference_mode():
+        lens_inf = prefix_lengths(mask, cpu)
+        assert not lens_inf.is_inference()
+        p_hit1 = deco_attention.key_order(seq_len, cpu, key_tags=tags, valid_kv_lens=lens_inf)
+        p_hit2 = deco_attention.key_order(seq_len, cpu, key_tags=tags, valid_kv_lens=lens_inf)
+        assert p_hit2 is p_hit1
+
+        inf_mask = torch.ones(2, seq_len, dtype=torch.bool)
+        assert inf_mask.is_inference()
+        inf_lens1 = prefix_lengths(inf_mask, cpu)
+        inf_lens2 = prefix_lengths(inf_mask, cpu)
+        assert inf_lens1 is not inf_lens2 and torch.equal(inf_lens1, inf_lens2)
+
+        # HunyuanVideo 1.5 and MiniMax-H3 mask/tag builders keep version counters under inference_mode.
+        with torch.inference_mode(False):
+            hv_mask = torch.nn.functional.pad(inf_mask, (8, 0), value=True)
+            h3_tags = inf_mask[0].to(dtype=torch.int32, copy=True)
+            h3_padded = torch.cat([h3_tags, torch.full((4,), -1, dtype=torch.int32)], dim=0)
+        assert not hv_mask.is_inference()
+        assert not h3_tags.is_inference()
+        assert not h3_padded.is_inference()
+
+    # Validation checks on key_tags, valid_kv_lens, and check_perm.
+    for bad_tags in (
+        tags[None],
+        tags[:-1],
+        tags.float(),
+        [0] * seq_len,
+    ):
+        with pytest.raises(ValueError, match="key_tags must be a 1-D integer tensor"):
+            deco_attention.key_order(seq_len, cpu, key_tags=bad_tags)  # type: ignore[arg-type]
+    for bad_lens in (lens2[None], lens2.float(), [30, 40]):
+        with pytest.raises(ValueError, match="valid_kv_lens must be a 1-D integer tensor"):
+            deco_attention.key_order(seq_len, cpu, valid_kv_lens=bad_lens)  # type: ignore[arg-type]
+    assert check_perm(p0, 3, seq_len, cpu) == 0
+    assert check_perm(p_hit1, 2, seq_len, cpu) == seq_len
+    for bad_perm in (
+        p0[0],
+        p0.long(),
+        p_hit1.t(),
+        torch.zeros((3, seq_len), dtype=torch.int32),
+        torch.zeros((1, seq_len - 1), dtype=torch.int32),
+    ):
+        with pytest.raises(ValueError, match="perm must be a contiguous int32 tensor"):
+            check_perm(bad_perm, 2, seq_len, cpu)
+
+    # run_attention routes key_tags properly (self, cross, and unequal-length visual fallback).
+    seen_key_tags: list[torch.Tensor | None] = []
+    monkeypatch.setattr(deco_attention, "rank_pair", lambda rank, qk=None: (32, 32))
+    monkeypatch.setattr(
+        deco_attention, "smoothing_basis_inputs", lambda *a, **kw: (None, None, None)
+    )
+    monkeypatch.setattr(deco_attention, "workspace_size", lambda *a, **kw: 256)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+
+    def fake_prepare(q, k, v, workspace, *a, key_tags=None, **kw):
+        seen_key_tags.append(key_tags)
+        return q
+
+    monkeypatch.setattr(deco_attention, "prepare", fake_prepare)
+    monkeypatch.setattr(deco_attention, "attention", lambda operands, out, **kw: out.zero_())
+    q_s = torch.zeros(1, 16, 2, HEAD_DIM, dtype=torch.bfloat16)
+    k_s = torch.zeros(1, 16, 2, HEAD_DIM, dtype=torch.bfloat16)
+    k_x = torch.zeros(1, 24, 2, HEAD_DIM, dtype=torch.bfloat16)
+    t16 = modality_tags((Modality.VISUAL, 16), device=cpu)
+    t24 = modality_tags((Modality.TEXT, 24), device=cpu)
+    deco_attention.run_attention(q_s, k_s, k_s, token_tags=t16)
+    deco_attention.run_attention(
+        q_s, k_x, k_x, token_tags=t16, kv_token_tags=t24, shared_sequence=False
+    )
+    deco_attention.run_attention(q_s, k_x, k_x, token_tags=t16, shared_sequence=False)
+    assert seen_key_tags[0] is t16
+    assert seen_key_tags[1] is t24
+    assert seen_key_tags[2] is modality_tags((Modality.VISUAL, 24), device=cpu)
+    assert not seen_key_tags[2].is_inference()
+
+
 def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
     """Standalone callers pass their own draw of rows to the preparation."""
     device = require_deco_kernels()
@@ -2270,15 +2413,20 @@ def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> Non
 def test_deco_rescale_threshold_on_rising_scores(
     require_deco_kernels, monkeypatch: pytest.MonkeyPatch, v_dtype: str
 ) -> None:
-    """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA.
-    Preparation gathers K and V through the intra-modal seed-0 key_order: valid keys grouped
-    strictly by modality (visual, text, audio, ...) and shuffled within each modality, with padded
-    keys in the tail."""
+    """Successive key tiles raise the softmax anchor, and each threshold tracks FP32 SDPA.
+
+    Preparation gathers K and V through ``key_order``. It groups valid keys by modality, shuffles
+    keys inside each modality, and keeps padded keys in the tail.
+    """
     device = require_deco_kernels(v_dtype)
     batch, seq_len, heads = 1, 768, 2
     q, k, v = _random_qkv(batch, seq_len, heads, device)
     q[..., 0] += 4
-    k[..., 0] += (2 * (torch.arange(seq_len, device=device) // 128))[None, :, None]
+    # Place rising scores in kernel tile order so each successive 128-key tile raises the anchor.
+    order = deco_attention.key_order(seq_len, device)[0]
+    rise = torch.empty(seq_len, dtype=k.dtype, device=device)
+    rise[order] = (2 * (torch.arange(seq_len, device=device) // 128)).to(k.dtype)
+    k[..., 0] += rise[None, :, None]
     ref = _sdpa(q, k, v)
     size = deco_attention.workspace_size(batch, seq_len, heads, device, v_dtype)
     workspace = torch.empty(size, dtype=torch.uint8, device=device)
@@ -2291,9 +2439,8 @@ def test_deco_rescale_threshold_on_rising_scores(
         changed |= not torch.equal(out, default)
     assert changed
 
-    # Verify intra-modal key_order structure (visual shuffled, then text shuffled, then audio
-    # shuffled — no cross-modality mixing — with padded tail fixed) and bit-exact parity against
-    # pre-permuted K/V on unmasked, tagged, and masked calls.
+    # Check intra-modal key_order grouping and bit-exact parity against pre-permuted K/V.
+    # Valid keys group as visual, text, then audio without mixing; padded keys stay in the tail.
     seq_len, num_heads, num_kv_heads, text_len, audio_len = 1000, 4, 2, 64, 48
     vis_len = seq_len - text_len - audio_len
     gen = torch.Generator(device=device).manual_seed(0)
@@ -3208,11 +3355,13 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         .contiguous()
         .bfloat16()
     )
+    # Place the two constant-score tiles in kernel tile order so tile 0 has V=1 and tile 1 jumps.
+    order_m6 = deco_attention.key_order(256, device)[0]
     k_m6 = torch.empty((1, 256, 1, 128), device=device, dtype=torch.bfloat16)
-    k_m6[:, :128] = (2048.0 * u_even + 2.0 * u_odd).bfloat16()
-    k_m6[:, 128:] = (2048.0 * u_even + 3.0 * u_odd).bfloat16()
+    k_m6[:, order_m6[:128]] = (2048.0 * u_even + 2.0 * u_odd).bfloat16()
+    k_m6[:, order_m6[128:]] = (2048.0 * u_even + 3.0 * u_odd).bfloat16()
     v_m6 = torch.zeros((1, 256, 1, 128), device=device, dtype=torch.bfloat16)
-    v_m6[:, :128] = 1.0
+    v_m6[:, order_m6[:128]] = 1.0
     o_m6 = torch.empty_like(v_m6)
     deco_attention.attention(
         deco_attention.prepare(q_m6, k_m6, v_m6, ws_edge, "fp8", (0, 0), qk="mxfp8"), o_m6
@@ -3601,10 +3750,8 @@ def test_deco_sm120_prep_cross_compile(
     require_deco_kernels, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cross-compile SM120 NVFP4-PV and FP8-PV prep chains so non-SM120 CI catches trace errors."""
-    import inspect
-
     import cutlass.cute as cute
-    from cutlass import Float32, Int32, Int64
+    from cutlass import Int32
     from cutlass.cute.runtime import make_ptr
 
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
@@ -3619,17 +3766,20 @@ def test_deco_sm120_prep_cross_compile(
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.sm120.nvfp4pv.prep import (
         _host as nvfp4_host,
     )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.sm120.prep.chain import (
+        _dummy_args,
+    )
 
     require_deco_kernels()
     monkeypatch.setattr(deco_target, "has_redux_f32", lambda: False)
     ptr = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4)
     for host in (nvfp4_host, fp8_host):
-        args = [
-            p.annotation(0)
-            for p in inspect.signature(host).parameters.values()
-            if p.annotation in (Int64, Int32, Float32)
-        ]
-        for fused, lens in ((True, None), (False, Lens(seq=ptr))):
+        args = _dummy_args(host)
+        for fused, lens, head_groups in (
+            (True, None, 1),
+            (False, Lens(seq=ptr), 1),
+            (False, Lens(kv=ptr), 2),
+        ):
             cute.compile(
                 host,
                 *args,
@@ -3640,6 +3790,6 @@ def test_deco_sm120_prep_cross_compile(
                 False,
                 False,
                 True,
-                1,
+                head_groups,
                 options="--gpu-arch sm_120a",
             )
