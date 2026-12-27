@@ -315,6 +315,15 @@ def test_refit_runs_with_a_kv_connector_that_transfers_no_kv() -> None:
     assert extension.engine.sampler.fail_nonfinite_logits
 
 
+def test_reset_prefix_cache_runs_with_a_kv_connector_that_transfers_no_kv() -> None:
+    extension, _, _ = _make_worker_extension()
+    extension.engine._kv_connector_moves_kv = False
+
+    extension.reset_prefix_cache()
+
+    extension.engine.reset_prefix_cache.assert_called_once_with()
+
+
 def _make_cuda_handle_args(
     *,
     tensor_cls: object = torch.Tensor,
