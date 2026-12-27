@@ -44,6 +44,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache
     DraftHistoryUpdate,
     StandaloneDraftHistory,
 )
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, Direction
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.speculative.dflash import (
@@ -69,6 +71,41 @@ def _ctx_window_tap_enabled() -> bool:
 
 def _has_standalone_draft_cache(manager) -> bool:
     return bool(getattr(manager, "has_standalone_draft_cache", False))
+
+
+class DraftCacheCopy(CopySiteEnum):
+    """The per-step uploads of ``prepare_managed_draft_cache``. Only the forward (the drafter, inside a replayed graph)
+    and the snapshot after it read these buffers, so a model's copy plan may merge them."""
+
+    CTX_LEN = ("kimi_k31.draft_ctx_len", Direction.H2D)
+    CTX_BASE_PAGES = ("kimi_k31.draft_ctx_base_pages", Direction.H2D)
+    CTX_POSITION_OFFSET = ("kimi_k31.draft_ctx_position_offset", Direction.H2D)
+    SNAPSHOT_SLOTS = ("kimi_k31.draft_snapshot_slots", Direction.H2D)
+    BLOCK_TABLES = ("kimi_k31.draft_block_tables", Direction.H2D)
+    BLOCK_COUNTS = ("kimi_k31.draft_block_counts", Direction.H2D)
+
+
+def _merges(site: DraftCacheCopy) -> bool:
+    copier = device_copy.current()
+    return copier is not None and copier.merges_now(site)
+
+
+def _upload(site: DraftCacheCopy, dst: torch.Tensor, src: torch.Tensor) -> None:
+    """``dst.copy_(src, non_blocking=True)``, staged into the open copy plan pack when the plan merges ``site``."""
+    if _merges(site):
+        device_copy.copy(site, dst, src)
+    else:
+        dst.copy_(src, non_blocking=True)
+
+
+def _stage_slot_values(site: DraftCacheCopy, target: torch.Tensor, values: dict[int, int]) -> bool:
+    """Stage ``target[slot] = value`` for each item into the open copy plan pack; False, with nothing done, when the
+    plan does not merge ``site`` now."""
+    if not _merges(site):
+        return False
+    for slot, value in values.items():
+        device_copy.copy(site, target[slot : slot + 1], torch.tensor([value], dtype=target.dtype))
+    return True
 
 
 class UnifiedDraftCacheWorkerMixin:
@@ -139,6 +176,24 @@ class UnifiedDraftCacheWorkerMixin:
                 target.device, non_blocking=True
             ),
         )
+
+    def _write_ctx_len_merged(
+        self, updates: dict[int, int], base_updates: Optional[dict[int, int]] = None
+    ) -> bool:
+        """``_write_ctx_len`` of a unified draft cache, staged into the open copy plan pack; False, with nothing done,
+        when the plan does not merge both sites now. The same host mirrors and the same reset rule (a slot reset to
+        length 0 also drops its base pages)."""
+        if not (_merges(DraftCacheCopy.CTX_LEN) and _merges(DraftCacheCopy.CTX_BASE_PAGES)):
+            return False
+        bases = dict(base_updates or {})
+        bases.update({slot: 0 for slot, value in updates.items() if value == 0})
+        for slot, value in updates.items():
+            self._ctx_len_host[slot] = value
+        for slot, value in bases.items():
+            self._ctx_base_host[slot] = value
+        _stage_slot_values(DraftCacheCopy.CTX_LEN, self._ctx_len, updates)
+        _stage_slot_values(DraftCacheCopy.CTX_BASE_PAGES, self._ctx_base_pages, bases)
+        return True
 
     def _alloc_ctx_block_tables(self, num_slots: int, max_blocks: int) -> None:
         """Allocate the per-iteration block table (and its counts) of a unified draft cache."""
@@ -670,8 +725,12 @@ class UnifiedDraftCacheWorkerMixin:
                 restore_rows.append(row)
         # Metadata may have seeded a generation slot for a separate pool. Restored histories
         # address the transferred pages at their absolute positions, starting at table column 0.
-        self._write_ctx_len(updates, dict.fromkeys(updates, 0))
-        self._write_slot_values(self._ctx_position_offset, offsets)
+        if not self._write_ctx_len_merged(updates, dict.fromkeys(updates, 0)):
+            self._write_ctx_len(updates, dict.fromkeys(updates, 0))
+        if not _stage_slot_values(
+            DraftCacheCopy.CTX_POSITION_OFFSET, self._ctx_position_offset, offsets
+        ):
+            self._write_slot_values(self._ctx_position_offset, offsets)
         self._rebuild_batch_to_slot(request_ids)
         self._managed_context_ids = tuple(
             rid for rid in request_ids[:num_contexts] if rid in real_request_ids
@@ -683,14 +742,15 @@ class UnifiedDraftCacheWorkerMixin:
             return restore_rows
         # Each upload owns fresh host storage. PyTorch's pinned allocator defers
         # recycling it until the asynchronous copy completes.
-        self._managed_snapshot_slots[: len(self._managed_request_ids)].copy_(
+        _upload(
+            DraftCacheCopy.SNAPSHOT_SLOTS,
+            self._managed_snapshot_slots[: len(self._managed_request_ids)],
             torch.tensor(
                 [self._req_to_slot[request_id] for request_id in self._managed_request_ids],
                 dtype=torch.long,
                 device="cpu",
                 pin_memory=prefer_pinned(),
             ),
-            non_blocking=True,
         )
         return restore_rows
 
@@ -849,11 +909,12 @@ class UnifiedDraftCacheWorkerMixin:
         table = self._ctx_kv_manager.get_draft_block_table(request_ids[:num_seqs])
         # Pinned: a pageable upload would wait for the step in flight.
         table = maybe_pin_memory(table)
-        self._ctx_block_tables[:num_seqs].copy_(table, non_blocking=True)
+        _upload(DraftCacheCopy.BLOCK_TABLES, self._ctx_block_tables[:num_seqs], table)
         counts = [self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]]
-        self._ctx_block_counts[:num_seqs].copy_(
+        _upload(
+            DraftCacheCopy.BLOCK_COUNTS,
+            self._ctx_block_counts[:num_seqs],
             torch.tensor(counts, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()),
-            non_blocking=True,
         )
         self._ctx_block_counts_host = counts
         return True

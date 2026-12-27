@@ -17,6 +17,7 @@ from tensorrt_llm._torch.pyexecutor.device_copy import (
 from tensorrt_llm._utils import prefer_pinned
 
 from ...kernels.attention.decode_copy_prologue import scatter_decode_window
+from ..spec.unified_draft_cache_worker import DraftCacheCopy
 
 
 class DecodePage(CopySiteEnum):
@@ -66,11 +67,14 @@ def decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> C
     return DECODE_COPIES
 
 
-# Helix CP decode: only the shared runtime's step inputs (the replayed graph's ids and positions, and the sampler's
-# Philox seeds and offsets). The DecodePage tables stay plain copies: the Helix ownership pass reads the indexer page
-# table on the device before the replay.
+# Helix CP decode: the shared runtime's step inputs (the replayed graph's ids and positions, and the sampler's Philox
+# seeds and offsets) and the unified draft cache's uploads, which only the drafter in the replayed graph reads. The
+# DecodePage tables stay plain copies: the Helix ownership pass reads the indexer page table on the device before the
+# replay.
 HELIX_DECODE_COPIES = CopyPlan(
-    merge=_RNG_SITES | {CopySite.GRAPH_INPUT_IDS, CopySite.GRAPH_POSITION_IDS},
+    merge=_RNG_SITES
+    | {CopySite.GRAPH_INPUT_IDS, CopySite.GRAPH_POSITION_IDS}
+    | frozenset(DraftCacheCopy),
     parallel_scatter=True,
     final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
 )
