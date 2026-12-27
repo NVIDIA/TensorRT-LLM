@@ -548,7 +548,7 @@ def _allocate_workload_batch(
         if ctx_specs:
             ctx_ids = list(range(next_id, next_id + len(ctx_specs)))
             next_id += len(ctx_specs)
-            ctx_requests = kv_cache_manager.add_dummy_requests(
+            allocated_ctx = kv_cache_manager.add_dummy_requests(
                 ctx_ids,
                 token_nums=[total for _, _, total in ctx_specs],
                 is_gen=False,
@@ -560,8 +560,9 @@ def _allocate_workload_batch(
                 **factory._dummy_request_kwargs(resource_manager, len(ctx_specs)),
                 **add_extra,
             )
-            if ctx_requests is None:
+            if allocated_ctx is None:
                 raise RuntimeError(f"KV cache allocation failed for context {workload['id']}")
+            ctx_requests = allocated_ctx
             for idx, (req, (past_kv, chunk, total)) in enumerate(zip(ctx_requests, ctx_specs)):
                 req.state = LlmRequestState.CONTEXT_INIT
                 req.context_current_position = past_kv
@@ -575,7 +576,7 @@ def _allocate_workload_batch(
         if gen_kv_lens:
             gen_ids = list(range(next_id, next_id + len(gen_kv_lens)))
             next_id += len(gen_kv_lens)
-            gen_requests = kv_cache_manager.add_dummy_requests(
+            allocated_gen = kv_cache_manager.add_dummy_requests(
                 gen_ids,
                 token_nums=[kv + 1 for kv in gen_kv_lens],
                 is_gen=True,
@@ -587,8 +588,9 @@ def _allocate_workload_batch(
                 **factory._dummy_request_kwargs(resource_manager, len(gen_kv_lens)),
                 **add_extra,
             )
-            if gen_requests is None:
+            if allocated_gen is None:
                 raise RuntimeError(f"KV cache allocation failed for decode {workload['id']}")
+            gen_requests = allocated_gen
             limit = max(100, min(vocab_size - 1, 50_000))
             for idx, req in enumerate(gen_requests):
                 tok = 1000 + (idx * 997) % limit
@@ -607,7 +609,7 @@ def _allocate_workload_batch(
         if batch is None:
             raise RuntimeError(f"finish_cuda_graph_warmup_request failed for {workload['id']}")
     except BaseException:
-        for req in ctx_requests + gen_requests:
+        for req in (ctx_requests or []) + (gen_requests or []):
             kv_cache_manager.free_resources(req)
         raise
 

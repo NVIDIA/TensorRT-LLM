@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -24,6 +27,7 @@ import yaml
 from .pareto_runner import (
     DEFAULT_PARETO_WORKLOADS,
     MODEL_SPECS,
+    _allocate_workload_batch,
     aggregate_module_breakdown_ms,
     classify_submodule_bucket,
     compute_proxy_metrics,
@@ -138,6 +142,112 @@ def test_validate_pareto_payload_strict_workloads_and_probes() -> None:
             c["probed"]["probe"]["module_breakdown_ms"] = {"bogus_bucket": 1.0}
     with pytest.raises(AssertionError, match="unknown module bucket"):
         validate_pareto_payload(bad_bucket, MODEL_SPECS["dsv41"])
+
+
+@pytest.mark.cpu_only
+def test_allocate_workload_batch_cleanup_on_none_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify None returns from KV allocation preserve RuntimeError and free partial requests."""
+    llm_req_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.llm_request")
+    setattr(llm_req_mod, "LlmRequestState", types.SimpleNamespace(CONTEXT_INIT="CONTEXT_INIT"))
+
+    class _FakeScheduledRequests:
+        def __init__(self) -> None:
+            self.context_requests: list = []
+            self.generation_requests: list = []
+
+        def append_context_request(self, req: object) -> None:
+            self.context_requests.append(req)
+
+    sched_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.scheduler")
+    setattr(sched_mod, "ScheduledRequests", _FakeScheduledRequests)
+
+    spec_mod = types.ModuleType("tensorrt_llm._torch.speculative.utils")
+    setattr(spec_mod, "get_draft_kv_cache_manager", lambda _cfg, _rm: None)
+
+    for name, mod in (
+        ("tensorrt_llm", types.ModuleType("tensorrt_llm")),
+        ("tensorrt_llm._torch", types.ModuleType("tensorrt_llm._torch")),
+        ("tensorrt_llm._torch.pyexecutor", types.ModuleType("tensorrt_llm._torch.pyexecutor")),
+        ("tensorrt_llm._torch.pyexecutor.llm_request", llm_req_mod),
+        ("tensorrt_llm._torch.pyexecutor.scheduler", sched_mod),
+        ("tensorrt_llm._torch.speculative", types.ModuleType("tensorrt_llm._torch.speculative")),
+        ("tensorrt_llm._torch.speculative.utils", spec_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class _FakeFactory:
+        _config = types.SimpleNamespace(
+            spec_config=None,
+            max_draft_loop_tokens=0,
+            use_mrope=False,
+            max_beam_width=1,
+        )
+
+        def _dummy_request_kwargs(self, _rm: object, _n: int) -> dict:
+            return {}
+
+        def finish_cuda_graph_warmup_request(
+            self, batch: object, _rm: object, _bs: int, draft_len: int = 0
+        ) -> object:
+            return batch
+
+        @contextlib.contextmanager
+        def release_batch_context(self, batch: object, _rm: object):
+            yield batch
+
+    class _FakeKvManager:
+        def __init__(self, responses: list) -> None:
+            self._responses = iter(responses)
+            self.freed: list = []
+
+        def add_dummy_requests(self, *_args, **_kwargs):
+            return next(self._responses)
+
+        def free_resources(self, req: object) -> None:
+            self.freed.append(req)
+
+    model_engine = types.SimpleNamespace(
+        _runner=types.SimpleNamespace(_dummy_requests=_FakeFactory())
+    )
+    mixed_workload = {
+        "id": "mix_test",
+        "kind": "mixed",
+        "batch_size": 2,
+        "kv_len": 16,
+        "ctx_len": 8,
+    }
+
+    # Case 1: context allocation returns None -> RuntimeError preserved, nothing freed.
+    kv_ctx_fail = _FakeKvManager([None])
+    with pytest.raises(RuntimeError, match="KV cache allocation failed for context mix_test"):
+        with _allocate_workload_batch(
+            workload=mixed_workload,
+            model_engine=model_engine,
+            resource_manager=object(),
+            kv_cache_manager=kv_ctx_fail,
+            vocab_size=32000,
+            req_id_base=100,
+        ):
+            pass
+    assert kv_ctx_fail.freed == []
+
+    # Case 2: context succeeds, decode allocation returns None -> RuntimeError preserved and
+    # allocated context request is cleaned up via free_resources.
+    ctx_req = types.SimpleNamespace()
+    kv_gen_fail = _FakeKvManager([[ctx_req], None])
+    with pytest.raises(RuntimeError, match="KV cache allocation failed for decode mix_test"):
+        with _allocate_workload_batch(
+            workload=mixed_workload,
+            model_engine=model_engine,
+            resource_manager=object(),
+            kv_cache_manager=kv_gen_fail,
+            vocab_size=32000,
+            req_id_base=200,
+        ):
+            pass
+    assert kv_gen_fail.freed == [ctx_req]
 
 
 @pytest.mark.cpu_only
