@@ -1399,7 +1399,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 beam_output._last_text_len = len(beam_output.text)
                 if beam_output._held_text:
                     # Part of this response's delta, unless a stop string cuts it.
-                    released.append((beam_output, len(beam_output._held_text)))
+                    released.append((beam_output, beam_output._held_text))
                     beam_output.text += beam_output._held_text
                     beam_output._held_text = ""
                 if (updated_indices is not None
@@ -1536,14 +1536,22 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         if hook is None:
             return
         # Text held back by an earlier response went through the hook in that
-        # response. Leave it out of this response's text_diff, so the hook
-        # judges each piece of text once.
-        for output, size in released:
+        # response. Leave the part that is still in place out of this
+        # response's text_diff, so the hook judges each piece of text once.
+        # A fresh decode, after a stop word matched by ids, can replace it
+        # with text the hook removed: the hook judges that text again.
+        skipped = []
+        for output, held_text in released:
+            start = output._last_text_len
+            size = len(
+                os.path.commonprefix(
+                    (output.text[start:start + len(held_text)], held_text)))
             output._last_text_len += size
+            skipped.append((output, size))
         try:
             apply_post_processor_hook(hook, self, streaming=self._streaming)
         finally:
-            for output, size in released:
+            for output, size in skipped:
                 output._last_text_len -= size
 
 

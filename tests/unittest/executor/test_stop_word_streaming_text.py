@@ -570,3 +570,29 @@ def test_hook_judges_each_chunk_whole_and_once(tokenizer, chunks, seen, deltas, 
     assert hook.seen == seen
     assert got == deltas
     assert output.text == text
+
+
+@pytest.mark.parametrize(
+    "chunks,seen",
+    [
+        pytest.param(
+            [[7], [8], *[[token] for token in ANSWER_CLOSE]],
+            ["<answer>", "42", "</", "answer", "42"],
+            id="one_token_per_response",
+        ),
+        pytest.param([[7, 8, 9], [10, 11]], ["<answer>42</", "42"], id="two_responses"),
+    ],
+)
+def test_hook_judges_text_decoded_afresh_after_a_stop_word(tokenizer, chunks, seen):
+    """A stop word matched by ids decodes the kept ids afresh, which brings back text the hook removed."""
+    hook = _RecordingHook(lambda text: emit(text.replace("42", "")))
+    output, deltas = _run_deltas(
+        tokenizer,
+        _sampling_params("</answer>", ANSWER_CLOSE),
+        chunks,
+        tllm.FinishReason.STOP_WORDS,
+        post_processor_hook=hook,
+    )
+    assert "".join(deltas) == "<answer>"
+    assert output.text == "<answer>"
+    assert hook.seen == seen
