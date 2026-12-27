@@ -1267,7 +1267,10 @@ class LayerTarget:
             )
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
-        raw_local_rows = uniform_verify and num_tokens in self._fused_sliding_rows
+        # Raw rows need fused local RoPE: the separate RoPE below would rotate them before the plan does.
+        raw_local_rows = (
+            fuse_local_rope and uniform_verify and num_tokens in self._fused_sliding_rows
+        )
         # The joint projection keeps the full-grid exchange off concurrent auxiliary streams.
         whole_rows = (
             uniform_verify

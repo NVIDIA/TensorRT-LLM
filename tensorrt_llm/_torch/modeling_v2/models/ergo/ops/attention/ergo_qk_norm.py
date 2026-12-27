@@ -151,6 +151,7 @@ def _norm_head(
     TILE: tl.constexpr,
     HEADS_Q: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    STORE: tl.constexpr = True,
 ):
     if TILE > 1:
         row = row * TILE + tl.arange(0, TILE)[:, None]
@@ -198,7 +199,8 @@ def _norm_head(
             pack=1,
         )
         normed = tl.fma(value, cos, tl.where((offs & 1) == 1, ps, -ps))
-    tl.store(ptr, normed, mask=valid)
+    if STORE:
+        tl.store(ptr, normed, mask=valid)
     return normed
 
 

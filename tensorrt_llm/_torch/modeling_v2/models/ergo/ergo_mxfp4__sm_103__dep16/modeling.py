@@ -33,6 +33,7 @@ from ..core import (
 )
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
+from ..ops.attention.ergo_fmha_sliding import FmhaSlidingAttention
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.comm.ergo_pair_exchange import ergo_pair_exchange
 from ..ops.moe.context_experts import DecodeExperts
@@ -50,6 +51,9 @@ if TYPE_CHECKING:
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
     from ..kernels.routed_experts import DecodeExpertPlan
     from ..paged_attention import PagedGlobalAttention
+
+# Local layers of ten or more requests per rank attend on the trtllm-gen FMHA; the split kernel wins below.
+_FMHA_SLIDING_MIN_REQUESTS = 10
 
 
 class DecodeTarget(StagedDecodeTarget):
@@ -70,7 +74,7 @@ class DecodeTarget(StagedDecodeTarget):
         pages: PagedGlobalAttention | None = None,
     ) -> None:
         super().__init__(core, layers, tp_sum, pages=pages)
-        self._sliding: dict[int, SlidingAttention] = {}
+        self._sliding: dict[int, SlidingAttention | FmhaSlidingAttention] = {}
         d = core.dims
         if self._shared_stream is None or not core.attention_dp:
             return
@@ -100,6 +104,11 @@ class DecodeTarget(StagedDecodeTarget):
             self._sliding = {
                 batch: plans[6 if batch <= 5 else 5 if batch <= 7 else 2] for batch in range(2, 10)
             }
+            fmha = FmhaSlidingAttention(device, self._enable_pdl)
+            batches = range(_FMHA_SLIDING_MIN_REQUESTS, DEP16_MAX_VERIFY_BATCH + 1)
+            self._sliding.update(dict.fromkeys(batches, fmha))
+            # The append launch of the native FMHA path normalizes and rotates the raw local rows.
+            self._fused_sliding_rows = frozenset(QUERY_ROWS * n for n in batches)
 
     def prepare_communication(self) -> None:
         core = self.core

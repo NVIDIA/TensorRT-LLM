@@ -447,9 +447,13 @@ because each owner rank sums the BF16 partial results of other routes.
 Routing declines DP16 deployments that set `moe_config.load_balancer`.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
-it for 1–16 requests per rank and DP16 for 2–9. Other batch sizes keep the
-regular attention path. For 1–10 requests, TP8 passes the raw QKV rows, and
-the sliding kernel applies the local q/k norm and RoPE itself.
+it for 1–16 requests per rank and DP16 for 2–9. For 1–10 requests, TP8 passes
+the raw QKV rows, and the sliding kernel applies the local q/k norm and RoPE
+itself. For 10–16 requests per rank, DP16 uses one Triton launch and the native
+trtllm-gen decode FMHA. The launch writes BF16 K and V rows to their window
+pages and dense queries for the FMHA. In uniform verification batches, it first
+normalizes and rotates the raw q and k rows. Other batch sizes keep the regular
+attention path.
 
 ### DSpark
 

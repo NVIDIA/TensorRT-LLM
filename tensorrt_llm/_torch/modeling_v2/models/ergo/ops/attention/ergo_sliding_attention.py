@@ -19,6 +19,49 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
+    from .ergo_fmha_sliding import FmhaSlidingAttention
+
+
+def window_pools(
+    manager: KVCacheManagerV2, tables: torch.Tensor, kv_heads: int, window: int
+) -> dict[int, tuple[torch.Tensor, int]]:
+    """The BF16 sliding-window pool view and the pool index of each target layer."""
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal import thop
+
+    views = {}
+    for layer in manager.target_layer_ids:
+        spec = manager.get_layer_cache_spec(layer)
+        if spec.dtype == DataType.FP8:
+            continue
+        if not (
+            spec.dtype == DataType.BF16
+            and spec.sliding_window_size in (None, window)
+            and spec.num_kv_heads == kv_heads
+            and spec.head_dim == HEAD_DIM
+            and manager.tokens_per_block == PAGE
+            and manager.get_layer_kv_factor(layer) == 2
+        ):
+            raise ValueError("Unexpected BF16 sliding KV geometry")
+        local = manager.layer_offsets[layer]
+        pool, _, _ = thop.build_trtllm_gen_kv_cache_metadata(
+            manager.kv_cache_pool_pointers,
+            manager.kv_cache_pool_mapping,
+            tables,
+            local,
+            kv_heads,
+            PAGE,
+            HEAD_DIM,
+            2,
+            manager.get_attention_page_extent(local),
+            0,
+            0,
+            1,
+            torch.bfloat16,
+        )
+        views[layer] = pool, int(manager.kv_cache_pool_mapping[local, 0])
+    return views
+
 
 class SlidingAttention:
     """Prepare the launch at load and bind each manager's BF16 target pools on first use.
@@ -75,51 +118,12 @@ class SlidingAttention:
                 driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
             )
 
-    def _views(
-        self, manager: KVCacheManagerV2, tables: torch.Tensor
-    ) -> dict[int, tuple[torch.Tensor, int]]:
-        from tensorrt_llm.bindings import DataType
-        from tensorrt_llm.bindings.internal import thop
-
-        views = {}
-        for layer in manager.target_layer_ids:
-            spec = manager.get_layer_cache_spec(layer)
-            if spec.dtype == DataType.FP8:
-                continue
-            if not (
-                spec.dtype == DataType.BF16
-                and spec.sliding_window_size in (None, self.window)
-                and spec.num_kv_heads == self.kv_heads
-                and spec.head_dim == HEAD_DIM
-                and manager.tokens_per_block == PAGE
-                and manager.get_layer_kv_factor(layer) == 2
-            ):
-                raise ValueError("Unexpected BF16 sliding KV geometry")
-            local = manager.layer_offsets[layer]
-            pool, _, _ = thop.build_trtllm_gen_kv_cache_metadata(
-                manager.kv_cache_pool_pointers,
-                manager.kv_cache_pool_mapping,
-                tables,
-                local,
-                self.kv_heads,
-                PAGE,
-                HEAD_DIM,
-                2,
-                manager.get_attention_page_extent(local),
-                0,
-                0,
-                1,
-                torch.bfloat16,
-            )
-            views[layer] = pool, int(manager.kv_cache_pool_mapping[local, 0])
-        return views
-
     def bind(
         self, manager: KVCacheManagerV2, tables: torch.Tensor, lengths: torch.Tensor
     ) -> Callable:
         """Keep only pool views across steps. Each graph has its own table and lengths."""
         if manager not in self._bindings:
-            self._bindings[manager] = self._views(manager, tables)
+            self._bindings[manager] = window_pools(manager, tables, self.kv_heads, self.window)
         pools = self._bindings[manager]
 
         def attend(
@@ -207,7 +211,7 @@ class ErgoSlidingAttention(OpWrapper):
 
     def bind_verify(
         self,
-        plans: Mapping[int, SlidingAttention],
+        plans: Mapping[int, SlidingAttention | FmhaSlidingAttention],
         md: TrtllmAttentionMetadata,
         fallback: Callable,
     ) -> Callable:
