@@ -28,6 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_prefil
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_verify import (
     ergo_paged_verify,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qk_norm import ergo_qk_norm
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qkv import (
     QkvProjectionPlan,
     ergo_qkv,
@@ -228,6 +229,7 @@ def test_sliding(
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     n = cell.spec["length"]
     batch = cell.spec.get("batch", 1)
+    fused = cell.spec.get("fused", False)
     lengths = [n] * batch
     if batch > 1 or "kv_heads" in cell.spec:
         sliding_plan = SlidingAttention(
@@ -236,6 +238,7 @@ def test_sliding(
             kv_heads=cell.spec.get("kv_heads", 8),
             splits=cell.spec.get("splits", 6 if batch == 5 else 5),
             heads_per_kv=8,
+            fused=fused,
         )
         if batch > 1:
             lengths[-1] = 0
@@ -256,11 +259,99 @@ def test_sliding(
     qkv = torch.randn(9 * batch, packed + 8, device="cuda", generator=rng).bfloat16()[:, :packed]
     out = torch.full((9 * batch, width + 8), torch.nan, device="cuda", dtype=BF16)
     args = sliding_plan, qkv, pool, table, _i32(lengths), out[:, :width]
-    expected, pages = ergo_sliding_attention.reference(*args)
-    actual, written = ergo_sliding_attention(*args)
-    assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
+    extra = _sliding_norm(lengths, rng) if fused else {}
+    raw = qkv.clone()
+    expected, pages = ergo_sliding_attention.reference(*args, **extra)
+    actual, written = ergo_sliding_attention(*args, **extra)
+    if fused:
+        # Normalized keys round to BF16 next to the FP64 norm's; values are copied.
+        assert torch.equal(qkv.view(torch.int16), raw.view(torch.int16))
+        diff = written.view(torch.int16) != pages.view(torch.int16)
+        changed = diff.flatten(1).any(1).nonzero().flatten()
+        values = table[:, 1].flatten()
+        assert not torch.isin(changed, values[values >= 0]).any()
+        if changed.numel():
+            assert_within_ulp(
+                written[changed].reshape(-1, 128),
+                pages[changed].reshape(-1, 128),
+                element_ulp=2.0,
+                rms_ulp=0.5,
+            )
+    else:
+        assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
     assert out[:, width:].isnan().all()
     torch.testing.assert_close(actual, expected, atol=0.012, rtol=0.017)
+
+
+def _sliding_norm(lengths: list[int], rng: torch.Generator) -> dict:
+    """Ergo's q/k norm weights and eps, and the verify rows' RoPE positions."""
+    weight = (1.0 + 0.2 * torch.randn(2, 128, device="cuda", generator=rng)).contiguous()
+    rows = torch.arange(9, dtype=torch.int32, device="cuda")
+    positions = torch.cat([(n - 9 + rows).clamp(min=0) for n in lengths]).contiguous()
+    return dict(qk_norm=(weight, 1e-12), rope=(positions, 1_000_000.0))
+
+
+@pytest.fixture(scope="module")
+def tep8_sliding_plans() -> tuple[SlidingAttention, SlidingAttention]:
+    """The plain and the fused TEP8 sliding plans."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    plain, fused = (
+        SlidingAttention(
+            device, get_env_enable_pdl(), kv_heads=1, splits=7, heads_per_kv=8, fused=f
+        )
+        for f in (False, True)
+    )
+    return plain, fused
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [545],
+        [150000],
+        [83],
+        [9],
+        [548, 0],
+        [150000, 545, 9000],
+        [519, 83, 150000, 0],
+        [150000] * 10,
+        [545] * 15 + [0],
+    ],
+    ids=lambda v: f"{len(v)}x{v[0]}",
+)
+def test_sliding_fused_matches_norm_then_plain(
+    lengths: list[int], tep8_sliding_plans: tuple[SlidingAttention, SlidingAttention]
+) -> None:
+    """The fused plan on raw rows equals ergo_qk_norm's in-place norm + RoPE followed by the plain
+    plan, bit for bit: attention output and appended pool rows."""
+    plain, fused = tep8_sliding_plans
+    rng = torch.Generator(device="cuda").manual_seed(sum(lengths) + len(lengths))
+    batch = len(lengths)
+    end = (max(lengths) + 31) // 32
+    table = torch.full((batch, 2, end + 3), -1, device="cuda", dtype=torch.int32)
+    spans = [(max(0, n - 512 - 8) // 32, (n + 31) // 32) for n in lengths]
+    pages = sum(2 * (hi - lo) for lo, hi in spans)
+    perm = torch.randperm(max(pages, 1), device="cuda", generator=rng, dtype=torch.int32)
+    k = 0
+    for r, (lo, hi) in enumerate(spans):
+        for kv in range(2):
+            table[r, kv, lo:hi] = perm[k : k + hi - lo]
+            k += hi - lo
+    pool = torch.randn(max(pages, 1) + 2, 1, 32, 128, device="cuda", generator=rng).bfloat16()
+    qkv = (2 * torch.randn(9 * batch, 10 * 128, device="cuda", generator=rng)).bfloat16()
+    extra = _sliding_norm(lengths, rng)
+    weight, eps = extra["qk_norm"]
+    positions, theta = extra["rope"]
+    normed, raw = qkv.clone(), qkv.clone()
+    pool_a, pool_b = pool.clone(), pool.clone()
+    out_a = torch.zeros(9 * batch, 1024, device="cuda", dtype=BF16)
+    out_b = torch.zeros_like(out_a)
+    ergo_qk_norm(normed, weight, eps, 8, 1, 128, position_ids=positions, base=theta)
+    ergo_sliding_attention(plain, normed, pool_a, table, _i32(lengths), out_a)
+    ergo_sliding_attention(fused, raw, pool_b, table, _i32(lengths), out_b, **extra)
+    assert torch.equal(raw.view(torch.int16), qkv.view(torch.int16))
+    assert torch.equal(out_b.view(torch.int16), out_a.view(torch.int16))
+    assert torch.equal(pool_b.view(torch.int16), pool_a.view(torch.int16))
 
 
 def _verify(cell: Cell, rng: torch.Generator) -> None:

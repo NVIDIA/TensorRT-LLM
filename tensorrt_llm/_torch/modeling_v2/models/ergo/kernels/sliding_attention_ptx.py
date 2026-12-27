@@ -500,3 +500,150 @@ def ld_s_v4f32(addr, *, loc=None, ip=None):
         ip,
     )
     return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def ld_s_v4b32(addr, *, loc=None, ip=None):
+    out = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_i(addr, loc, ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def st_async_v2f32(addr, a, b, mbar, *, loc=None, ip=None) -> None:
+    """Two FP32 into a peer CTA's shared memory, counted as 8 bytes on its mbarrier (mapa addresses)."""
+    _asm(
+        None,
+        [_i(addr, loc, ip), _f(a, loc, ip), _f(b, loc, ip), _i(mbar, loc, ip)],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 [$0], {$1, $2}, [$3];",
+        "r,f,f,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def ld_g_v4f32_nc(addr, *, loc=None, ip=None):
+    out = _asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [_l(addr, loc, ip)],
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        True,
+        loc,
+        ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+def _f1(text):
+    @dsl_user_op
+    def op(x, *, loc=None, ip=None) -> Float32:
+        return Float32(_asm(T.f32(), [_f(x, loc, ip)], text, "=f,f", False, loc, ip))
+
+    return op
+
+
+def _f2(text):
+    @dsl_user_op
+    def op(x, y, *, loc=None, ip=None) -> Float32:
+        return Float32(
+            _asm(T.f32(), [_f(x, loc, ip), _f(y, loc, ip)], text, "=f,f,f", False, loc, ip)
+        )
+
+    return op
+
+
+# The q/k norm + RoPE program's exact operations (ergo_qk_norm._qk_norm_kernel as compiled).
+add_rn = _f2("add.rn.f32 $0, $1, $2;")
+div_full = _f2("div.full.f32 $0, $1, $2;")
+rsqrt_approx_ftz = _f1("rsqrt.approx.ftz.f32 $0, $1;")
+lg2_approx = _f1("lg2.approx.f32 $0, $1;")
+ex2_approx_noftz = _f1("ex2.approx.f32 $0, $1;")
+cos_approx = _f1("cos.approx.f32 $0, $1;")
+sin_approx = _f1("sin.approx.f32 $0, $1;")
+neg_f32 = _f1("neg.f32 $0, $1;")
+
+
+@dsl_user_op
+def round_bf16x2(a, b, *, loc=None, ip=None):
+    """`a` and `b` rounded to BF16 (nearest even) and widened back. The paired cvt runs on the ALU
+    pipe; the single-value cvt.rn.bf16.f32 does not."""
+    out = _asm(
+        llvm.StructType.get_literal([T.f32()] * 2),
+        [_f(a, loc, ip), _f(b, loc, ip)],
+        "{\n\t.reg .b32 t, lo, hi;\n\tcvt.rn.bf16x2.f32 t, $3, $2;\n\tshl.b32 lo, t, 16;\n\t"
+        "and.b32 hi, t, 0xffff0000;\n\tmov.b32 $0, lo;\n\tmov.b32 $1, hi;\n\t}",
+        "=f,=f,f,f",
+        False,
+        loc,
+        ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+def _x2(op, args, loc, ip):
+    """One packed FP32x2 instruction over (lane 0, lane 1) operand pairs; each lane rounds like the
+    scalar instruction."""
+    n = len(args) // 2
+    pairs = ", ".join(f"p{k}" for k in range(n))
+    text = "{\n\t.reg .b64 " + pairs + ", r;\n"
+    for k in range(n):
+        text += f"\tmov.b64 p{k}, {{${2 + 2 * k}, ${3 + 2 * k}}};\n"
+    text += f"\t{op} r, {pairs};\n\tmov.b64 {{$0, $1}}, r;\n\t}}"
+    out = _asm(
+        llvm.StructType.get_literal([T.f32()] * 2),
+        [_f(x, loc, ip) for x in args],
+        text,
+        "=f,=f," + ",".join(["f"] * (2 * n)),
+        False,
+        loc,
+        ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def mul2_rn(a0, a1, b0, b1, *, loc=None, ip=None):
+    """(a0 * b0, a1 * b1)."""
+    return _x2("mul.rn.f32x2", (a0, a1, b0, b1), loc, ip)
+
+
+@dsl_user_op
+def add2_rn(a0, a1, b0, b1, *, loc=None, ip=None):
+    """(a0 + b0, a1 + b1)."""
+    return _x2("add.rn.f32x2", (a0, a1, b0, b1), loc, ip)
+
+
+@dsl_user_op
+def fma2_rn(a0, a1, b0, b1, c0, c1, *, loc=None, ip=None):
+    """(a0 * b0 + c0, a1 * b1 + c1), each fused."""
+    return _x2("fma.rn.f32x2", (a0, a1, b0, b1, c0, c1), loc, ip)
+
+
+def _unpack(text):
+    @dsl_user_op
+    def op(word, *, loc=None, ip=None) -> Float32:
+        return Float32(_asm(T.f32(), [_i(word, loc, ip)], text, "=f,r", False, loc, ip))
+
+    return op
+
+
+# The low and high BF16 of a packed pair, widened to FP32.
+bf16_lo = _unpack("{\n\t.reg .b32 t;\n\tshl.b32 t, $1, 16;\n\tmov.b32 $0, t;\n\t}")
+bf16_hi = _unpack("{\n\t.reg .b32 t;\n\tand.b32 t, $1, 0xffff0000;\n\tmov.b32 $0, t;\n\t}")
+
+
+@dsl_user_op
+def i32_to_f32(x, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(T.f32(), [_i(x, loc, ip)], "cvt.rn.f32.s32 $0, $1;", "=f,r", False, loc, ip)
+    )

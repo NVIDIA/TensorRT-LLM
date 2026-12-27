@@ -795,6 +795,8 @@ class LayerTarget:
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
+    # Verification steps whose sliding attention normalizes and rotates the raw local rows itself.
+    _fused_sliding_rows: frozenset[int] = frozenset()
     # Decode expert launches of at most this many rows let CTAs claim their units dynamically.
     _short_expert_rows = 0
 
@@ -1258,6 +1260,7 @@ class LayerTarget:
             )
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
+        raw_local_rows = uniform_verify and num_tokens in self._fused_sliding_rows
         # The joint projection keeps the full-grid exchange off concurrent auxiliary streams.
         whole_rows = (
             uniform_verify
@@ -1280,6 +1283,8 @@ class LayerTarget:
                     if self._fold_global_qk_norm and not L.is_local:
                         # The attention's KV append launch normalizes q and k first.
                         extra = dict(qk_norm=(self._qk_weight[i], eps))
+                    elif L.is_local and raw_local_rows:
+                        extra = dict(qk_norm=(self._qk_weight[i], eps), rope=(pos, core.theta))
                     else:
                         qkv = ergo_qk_norm(
                             qkv,

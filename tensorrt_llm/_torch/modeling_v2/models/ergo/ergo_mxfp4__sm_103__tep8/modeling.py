@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 # Verification steps of up to 16 requests (144 rows) take the tuned decode plans.
 _MAX_VERIFY = 16
+# The fused sliding kernel holds one SM per CTA, so its clusters fit one wave up to ten requests.
+_MAX_FUSED_SLIDING = 10
 
 
 def _verify_requests(capacity: int | None) -> int:
@@ -163,6 +165,14 @@ class DecodeTarget(PagedTarget):
             ):
                 plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
                 self._sliding = dict.fromkeys(range(1, verify + 1), plan)
+                if self._fuse_local_rope:
+                    # The kernel applies the local q/k norm and RoPE to the raw rows itself.
+                    fused = SlidingAttention(device, self._enable_pdl, heads_per_kv=8, fused=True)
+                    self._sliding.update(dict.fromkeys(range(1, _MAX_FUSED_SLIDING + 1), fused))
+                # A verification step passes the raw rows exactly when it binds a fused plan.
+                self._fused_sliding_rows = frozenset(
+                    QUERY_ROWS * n for n, p in self._sliding.items() if p.fused
+                )
             # Compile verification steps up to the worker's batch capacity.
             last = QUERY_ROWS * (verify if capacity is None else min(verify, capacity))
             if self._replica_plan is not None and not d.online_replicas:
