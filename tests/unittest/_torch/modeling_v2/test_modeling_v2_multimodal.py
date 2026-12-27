@@ -29,6 +29,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -210,6 +211,77 @@ def test_composite_requires_a_config_for_each_declared_tower() -> None:
     config = PretrainedConfig(text_config=PretrainedConfig(hidden_size=1))
     with pytest.raises(ValueError, match="declares the 'vision' encoder.*no vision_config"):
         _TinyModel(ModelConfig(pretrained_config=config, modeling_v2_target=_TinyModel))
+
+
+def _encoder_parallel_config(
+    cls,
+    *,
+    vision_config,
+    encoder_data_parallel_size: int | None,
+) -> ModelConfig:
+    return ModelConfig(
+        pretrained_config=PretrainedConfig(
+            text_config=PretrainedConfig(hidden_size=1),
+            vision_config=vision_config,
+        ),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2),
+        multimodal_config=MultimodalConfig(
+            encoder_data_parallel_size=encoder_data_parallel_size,
+        ),
+        modeling_v2_target=cls,
+    )
+
+
+def test_encoder_parallel_layout_requires_a_local_tower() -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import _active_encoder_layout
+
+    class EncoderDataParallel(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+
+    config = _encoder_parallel_config(
+        EncoderDataParallel,
+        vision_config=None,
+        encoder_data_parallel_size=2,
+    )
+    model = EncoderDataParallel(config)
+    assert not model.mm_encoders
+    assert config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(model) is None
+
+
+def test_fixed_attention_encoder_rejects_encoder_tensor_parallelism() -> None:
+    class FixedAttentionTower(_TinyTower):
+        supported_encoder_attention_backends = frozenset()
+
+    class FixedAttention(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(FixedAttentionTower, "model.visual.", ("image",))
+        }
+
+    assert FixedAttention.supported_encoder_attention_backends == {"vision": frozenset()}
+    config = _encoder_parallel_config(
+        FixedAttention,
+        vision_config=PretrainedConfig(),
+        encoder_data_parallel_size=1,
+    )
+    with pytest.raises(ValueError, match="encoder tensor parallelism"):
+        FixedAttention(config)
+    assert config._mm_encoder_parallel_layout is None
+
+
+def test_language_model_tensor_parallelism_keeps_a_replicated_encoder() -> None:
+    class EncoderDataParallel(_TinyModel):
+        supports_mm_encoder_data_parallel = True
+
+    config = _encoder_parallel_config(
+        EncoderDataParallel,
+        vision_config=PretrainedConfig(),
+        encoder_data_parallel_size=None,
+    )
+    model = EncoderDataParallel(config)
+    assert "vision" in model.mm_encoders
+    assert config._mm_encoder_parallel_layout is None
 
 
 @pytest.mark.parametrize("disable", [False, True], ids=["encoder", "disabled"])
