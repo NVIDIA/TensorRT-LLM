@@ -57,6 +57,40 @@ def _append_e4m3(
 
 
 @triton.jit
+def _append_rows_e4m3(
+    value,
+    pool,
+    table,
+    ts,
+    vs,
+    seq,
+    rows,
+    valid,
+    offs,
+    kv_head,
+    KV: tl.constexpr,
+    HKV: tl.constexpr,
+    GEN_Q: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE: tl.constexpr,
+):
+    """`_append_e4m3` for a tile of verify rows (`rows` [TILE, 1]) of KV head `kv_head` of `HKV`."""
+    request = rows // GEN_Q
+    length = tl.load(seq + request, mask=valid, other=0)
+    pos = length - GEN_Q + rows % GEN_Q
+    # Padding has no writable page.
+    ok = valid & (length >= GEN_Q)
+    page = tl.load(table + request * ts + KV * vs + pos // PAGE, mask=ok, other=0).to(tl.int64)
+    tl.store(
+        pool + ((page * HKV + kv_head) * PAGE + pos % PAGE) * HEAD_DIM + offs,
+        tl.clamp(value.to(tl.float32), -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL).to(
+            tl.float8e4nv, fp_downcast_rounding="rtne"
+        ),
+        mask=ok,
+    )
+
+
+@triton.jit
 def _qk_norm_kernel(
     qkv_ptr,  # [T, ROW] activation dtype: q heads, then k heads, then v; q and k normalized in place
     weight_ptr,  # [2, HEAD_DIM] fp32: the q weight, then the k weight
@@ -66,7 +100,7 @@ def _qk_norm_kernel(
     pos_ptr,
     pos_stride,
     base,
-    pool,  # APPEND: E4M3 [blocks, 1, PAGE, HEAD_DIM] global pages
+    pool,  # APPEND: E4M3 [blocks, HKV, PAGE, HEAD_DIM] global pages
     table,  # APPEND: int32 [requests, 2, pages] K and V page tables
     ts,
     vs,
@@ -75,15 +109,16 @@ def _qk_norm_kernel(
     HEADS_Q: tl.constexpr,
     HEADS: tl.constexpr,  # q heads + k heads
     HEAD_DIM: tl.constexpr,
-    ROW_PROGRAMS: tl.constexpr,  # HEADS, or HEADS + 1 with APPEND
+    ROW_PROGRAMS: tl.constexpr,  # HEADS, or HEADS + HKV with APPEND
     USE_PDL: tl.constexpr = False,
     APPEND: tl.constexpr = False,
     GEN_Q: tl.constexpr = 1,
     PAGE: tl.constexpr = 32,
+    HKV: tl.constexpr = 1,
 ):
     """Normalize the same head across a row tile. The reduction order can differ by tile size.
-    APPEND (one KV head, TILE 1): the K head's program and one more program a row (V) also
-    store the verify append's E4M3 bytes."""
+    APPEND: each K head's program and one more program per V head also store the verify append's
+    E4M3 bytes."""
     _start_row(USE_PDL)
     pid = tl.program_id(0)
     # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
@@ -91,7 +126,71 @@ def _qk_norm_kernel(
     row = (pid // ROW_PROGRAMS).to(tl.int64)
     head = pid % ROW_PROGRAMS
     offs = tl.arange(0, HEAD_DIM)
-    if APPEND:
+    if APPEND and TILE > 1:
+        tile_rows = row * TILE + tl.arange(0, TILE)[:, None]
+        valid = tile_rows < rows
+        if head >= HEADS:
+            # A V head: the BF16 values the append reads.
+            kv_head = head - HEADS
+            value = tl.load(
+                qkv_ptr + tile_rows * row_stride + (HEADS + kv_head) * HEAD_DIM + offs,
+                mask=valid,
+                other=0,
+            )
+            _append_rows_e4m3(
+                value,
+                pool,
+                table,
+                ts,
+                vs,
+                seq,
+                tile_rows,
+                valid,
+                offs,
+                kv_head,
+                1,
+                HKV,
+                GEN_Q,
+                HEAD_DIM,
+                PAGE,
+            )
+        else:
+            normed = _norm_head(
+                qkv_ptr,
+                weight_ptr,
+                eps,
+                row_stride,
+                rows,
+                pos_ptr,
+                pos_stride,
+                base,
+                row,
+                head,
+                offs,
+                TILE,
+                HEADS_Q,
+                HEAD_DIM,
+            )
+            if head >= HEADS_Q:
+                # The append converts the BF16 head the norm stored.
+                _append_rows_e4m3(
+                    normed.to(tl.bfloat16),
+                    pool,
+                    table,
+                    ts,
+                    vs,
+                    seq,
+                    tile_rows,
+                    valid,
+                    offs,
+                    head - HEADS_Q,
+                    0,
+                    HKV,
+                    GEN_Q,
+                    HEAD_DIM,
+                    PAGE,
+                )
+    elif APPEND:
         if head == HEADS:
             value = tl.load(qkv_ptr + row * row_stride + HEADS * HEAD_DIM + offs)
             _append_e4m3(value, pool, table, ts, vs, seq, row, offs, 1, GEN_Q, HEAD_DIM, PAGE)
@@ -500,48 +599,131 @@ class ErgoQkNorm(OpWrapper):
             assert qkv.dtype == torch.bfloat16 and head_dim == 128 and base > 0
 
 
-def qk_norm_append(
-    qkv: torch.Tensor,
-    qk_weight: torch.Tensor,
-    eps: float,
-    heads_q: int,
-    pool: torch.Tensor,
-    table: torch.Tensor,
-    lengths: torch.Tensor,
-    *,
-    width: int,
-    enable_pdl: bool = False,
-) -> None:
-    """`ergo_qk_norm` of a global layer's verify rows (one KV head, no positions) that also
-    appends their E4M3 K/V bytes to the pages in the same launch."""
-    head_dim = pool.shape[-1]
-    heads = heads_q + 1
-    _qk_norm_kernel[(qkv.shape[0] * (heads + 1),)](
-        qkv,
-        qk_weight,
-        eps,
-        qkv.stride(0),
-        qkv.shape[0],
-        None,
-        0,
-        1_000_000.0,
-        pool,
-        table,
-        table.stride(0),
-        table.stride(1),
-        lengths,
-        TILE=1,
-        HEADS_Q=heads_q,
-        HEADS=heads,
-        HEAD_DIM=head_dim,
-        ROW_PROGRAMS=heads + 1,
-        USE_PDL=enable_pdl,
-        APPEND=True,
-        GEN_Q=width,
-        PAGE=pool.shape[2],
-        launch_pdl=enable_pdl,
-        num_warps=_HEAD_WARPS,
+class ErgoQkNormAppend(OpWrapper):
+    """`ergo_qk_norm` of a global layer's verify rows (no positions) that also appends their K and
+    V heads, as unit-scale E4M3, to the pages in the same launch: the values of the norm, then
+    `ergo_append_kv`. One KV head normalizes one row per program, eight KV heads four rows."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="a TP8 rank: one KV head, one verify block", spec=dict(heads_q=8, lengths=(35,))),
+        Cell(
+            why="a TP8 rank: single-token rows beside an inactive lane",
+            spec=dict(heads_q=8, lengths=(521, 0, 1), width=1),
+        ),
+        Cell(why="a DEP16 rank: one verify block of eight KV heads", spec=dict(lengths=(9,))),
+        Cell(
+            why="four-row tiles across requests and a padding request",
+            spec=dict(lengths=(100, 4, 33, 40, 9)),
+        ),
+        Cell(
+            why="twelve requests whose rows cross page boundaries",
+            spec=dict(lengths=tuple(33 + i for i in range(12))),
+        ),
     )
+
+    def __call__(
+        self,
+        qkv: torch.Tensor,
+        qk_weight: torch.Tensor,
+        eps: float,
+        heads_q: int,
+        pool: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+        *,
+        width: int,
+        enable_pdl: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        heads_kv = pool.shape[1]
+        heads = heads_q + heads_kv
+        # Several KV heads append from the four-row tiles of `ergo_qk_norm(group_rows=True)`.
+        tile = 1 if heads_kv == 1 else 4
+        _qk_norm_kernel[(triton.cdiv(qkv.shape[0], tile) * (heads + heads_kv),)](
+            qkv,
+            qk_weight,
+            eps,
+            qkv.stride(0),
+            qkv.shape[0],
+            None,
+            0,
+            1_000_000.0,
+            pool,
+            table,
+            table.stride(0),
+            table.stride(1),
+            lengths,
+            TILE=tile,
+            HEADS_Q=heads_q,
+            HEADS=heads,
+            HEAD_DIM=pool.shape[-1],
+            ROW_PROGRAMS=heads + heads_kv,
+            USE_PDL=enable_pdl,
+            APPEND=True,
+            GEN_Q=width,
+            PAGE=pool.shape[2],
+            HKV=heads_kv,
+            launch_pdl=enable_pdl,
+            num_warps=_HEAD_WARPS,
+        )
+        return qkv, pool
+
+    def reference(
+        self,
+        qkv: torch.Tensor,
+        qk_weight: torch.Tensor,
+        eps: float,
+        heads_q: int,
+        pool: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+        *,
+        width: int,
+        enable_pdl: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The normalized rows and a new pool with their K and V appended."""
+        from .ergo_paged_kv import ergo_append_kv
+
+        normed = ergo_qk_norm.reference(qkv, qk_weight, eps, heads_q, pool.shape[1], pool.shape[-1])
+        none = lengths.new_zeros(0)
+        appended = ergo_append_kv.reference(
+            normed,
+            pool,
+            table,
+            lengths,
+            lengths.new_zeros(1),
+            none,
+            none,
+            context_rows=0,
+            gen_q=width,
+            max_q=width,
+        )
+        return normed, appended
+
+    def is_valid(
+        self,
+        qkv: torch.Tensor,
+        qk_weight: torch.Tensor,
+        eps: float,
+        heads_q: int,
+        pool: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+        *,
+        width: int,
+        enable_pdl: bool = False,
+    ) -> None:
+        heads_kv, head_dim = pool.shape[1], pool.shape[-1]
+        ergo_qk_norm.is_valid(
+            qkv, qk_weight, eps, heads_q, heads_kv, head_dim, group_rows=heads_kv > 1
+        )
+        assert pool.dtype == torch.float8_e4m3fn and pool.is_contiguous() and pool.ndim == 4
+        assert heads_kv in (1, 8) and qkv.shape[1] == (heads_q + 2 * heads_kv) * head_dim
+        assert lengths.dtype == torch.int32 and lengths.ndim == 1 and lengths.is_contiguous()
+        assert qkv.shape[0] == lengths.numel() * width and width > 0
+        assert table.dtype == torch.int32 and table.shape[:2] == (lengths.numel(), 2)
+        assert table.stride(2) == 1
 
 
 ergo_qk_norm = ErgoQkNorm()
+ergo_qk_norm_append = ErgoQkNormAppend()

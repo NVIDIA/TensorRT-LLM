@@ -46,6 +46,7 @@ from .ops.attention.ergo_head_prefill import SplitWorkspace, ergo_head_prefill
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
 from .ops.attention.ergo_paged_verify import ergo_paged_verify
+from .ops.attention.ergo_qk_norm import ergo_qk_norm_append
 from .ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
 from .ops.attention.ergo_split_context import (
     ContextWorkspace,
@@ -905,7 +906,10 @@ class PagedGlobalAttention:
         gen_rows: int,
         *,
         skip_append: bool = False,
+        qk_norm: tuple[torch.Tensor, float] | None = None,
     ) -> None:
+        """``qk_norm``: the layer's q/k norm weights and eps, which a verify step's append launch
+        applies first."""
         pages, index = step.pools[layer]
         lengths = step.lengths
         table = step.tables[index, : lengths.numel()]
@@ -915,7 +919,14 @@ class PagedGlobalAttention:
             raise ValueError(
                 "global FP8 KV generation needs a single token or an eight-token verification block"
             )
-        if skip_append:
+        if qk_norm is not None:
+            if n or gen_rows != 9:
+                raise ValueError("Only verify steps normalize q and k in their global KV append")
+            weight, eps = qk_norm
+            ergo_qk_norm_append(
+                qkv, weight, eps, self.query_heads, pages, table, lengths, width=gen_rows
+            )
+        elif skip_append:
             if n or self.query_heads != 4 or lengths.numel() != 1 or gen_rows != 9:
                 raise ValueError(
                     "Only the TP16 projection for one verify block can append global KV"

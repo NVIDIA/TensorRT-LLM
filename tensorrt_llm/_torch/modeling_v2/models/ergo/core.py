@@ -792,6 +792,8 @@ class LayerTarget:
     _pdl_qk_norm = False
     # Global layers hand the q/k norm to the attention's KV append launch.
     _fold_global_qk_norm = False
+    # Uniform verify steps of four-row q/k norm tiles hand it there as well.
+    _fold_verify_qk_norm = False
     # The decode target moves online expert replicas between steps.
     _online_replicas = False
     _pdl_join_rows = range(0)
@@ -1267,6 +1269,9 @@ class LayerTarget:
             )
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
+        fold_qk_norm = self._fold_global_qk_norm or (
+            self._fold_verify_qk_norm and uniform_verify and group_qk_rows
+        )
         # Raw rows need fused local RoPE: the separate RoPE below would rotate them before the plan does.
         raw_local_rows = (
             fuse_local_rope and uniform_verify and num_tokens in self._fused_sliding_rows
@@ -1290,7 +1295,7 @@ class LayerTarget:
                 else:
                     qkv = self._project(x, L.qkv, "qkv", captured, pdl)
                     extra = {}
-                    if self._fold_global_qk_norm and not L.is_local:
+                    if fold_qk_norm and not L.is_local:
                         # The attention's KV append launch normalizes q and k first.
                         extra = dict(qk_norm=(self._qk_weight[i], eps))
                     elif L.is_local and raw_local_rows:
@@ -1845,9 +1850,12 @@ class StagedTarget(LayerTarget):
             output: torch.Tensor,
             local_layer_idx: int,
             predicted_tokens_per_seq: int,
+            qk_norm: tuple[torch.Tensor, float] | None = None,
             **_,
         ) -> torch.Tensor:
-            pages.attend(step, q, output, local_layer_idx, predicted_tokens_per_seq)
+            pages.attend(
+                step, q, output, local_layer_idx, predicted_tokens_per_seq, qk_norm=qk_norm
+            )
             return output
 
         return global_attention, thop_attention

@@ -79,6 +79,8 @@ class DecodeTarget(StagedDecodeTarget):
         super().__init__(core, layers, tp_sum, pages=pages)
         self._sliding: dict[int, SlidingAttention | FmhaSlidingAttention] = {}
         self._band: dict[tuple[int, str], BandProjection] = {}
+        # Uniform verify steps append their global K/V in the launch of the q/k norm.
+        self._fold_verify_qk_norm = pages is not None
         d = core.dims
         if self._shared_stream is None or not core.attention_dp:
             return

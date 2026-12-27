@@ -13,7 +13,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.paged_verify_launch import HEAD_DIM, HEADS, PAGE, QUERY_ROWS, VerifyPlan
-from .ergo_qk_norm import ergo_qk_norm, qk_norm_append
+from .ergo_qk_norm import ergo_qk_norm, ergo_qk_norm_append
 from .verify_kv_append import check_verify_kv_append, verify_kv_append_reference
 
 if TYPE_CHECKING:
@@ -97,7 +97,7 @@ class PagedGlobalVerify(OpWrapper):
             width=width,
         )
         weight, eps = qk_norm
-        qk_norm_append(
+        ergo_qk_norm_append(
             qkv, weight, eps, HEADS, pages, table, lengths, width=width, enable_pdl=enable_pdl
         )
         read()

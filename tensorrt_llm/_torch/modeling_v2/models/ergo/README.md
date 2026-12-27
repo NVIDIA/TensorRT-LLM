@@ -401,7 +401,8 @@ verification. Batch sizes count requests per rank after graph padding.
   Paired shared experts support up to 16 requests when the exchange
   has space for all nine rows per request on each rank. In these uniform
   verification batches, the target normalizes four rows per thread block
-  and applies rotary positions on local layers.
+  and applies rotary positions on local layers. On global layers, the same
+  launch appends the E4M3 K and V rows to their pages.
   The owners return BF16 partial sums for an FP32 reduction.
   Local routing can change the order of nearly tied experts.
   It sends the rows of CUDA-graph padding requests to no expert.
