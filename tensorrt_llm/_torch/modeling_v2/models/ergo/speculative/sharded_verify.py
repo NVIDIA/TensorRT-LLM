@@ -331,8 +331,8 @@ def _fold_column(m, s, i, x, j, shift, peak, pad, t_inv, ones, lanes, col0, THRE
     return _combine(m, s, i, x * t_inv, ones, j * THREADS + lanes + col0)
 
 
-# A program waits on the other ranks' programs of its row: TP8 plans check at init that the whole grid fits on a
-# GPU at once.
+# A program waits on the programs of its row on every rank: TP8 plans check at init that the whole grid fits on
+# a GPU at once.
 @triton.jit(do_not_specialize=["region", "rank", "timeout", "dummy"])
 def _shard_stats(
     edited,
@@ -503,8 +503,8 @@ def _exchanged_ratios(rx, base, epoch, request, timeout):
     return p, q
 
 
-# A program waits on its request's first tiles on the other ranks: TP8 plans check at init that the whole grid
-# fits on a GPU at once.
+# A program waits on its request's first tiles on every rank: TP8 plans check at init that the whole grid fits
+# on a GPU at once.
 @triton.jit(do_not_specialize=["capacity", "region", "rank", "timeout"])
 def _shard_masses(
     probs,

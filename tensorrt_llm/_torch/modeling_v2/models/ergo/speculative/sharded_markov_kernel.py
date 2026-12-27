@@ -367,8 +367,8 @@ class ShardedDrawKernel:
                 P.griddep_launch()
 
 
-# A CTA waits on the other ranks' CTAs of its row and position: TP8 plans check at init that the whole grid fits
-# on a GPU at once.
+# A CTA waits on the CTAs of its row and position on every rank: TP8 plans check at init that the whole grid
+# fits on a GPU at once.
 class ShardedProbsKernel:
     """Proposal probabilities of all eight positions, bit for bit those of the replicated sampler."""
 

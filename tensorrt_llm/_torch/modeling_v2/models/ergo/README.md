@@ -500,7 +500,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   first draft layer keeps its residual in the step's noise block, not a copy.
   On captured CUDA graph steps with a `max_batch_size` of at most 16, TP8
   verifies and drafts batches of unseeded temperature-only requests on each
-  rank's vocabulary shard; eager steps use the replicated chain. One exchange round draws each draft position and the emitted token.
+  rank's vocabulary shard. Eager steps use the replicated chain. One exchange
+  round draws each draft position and the emitted token.
   Accepted prefixes and greedy rows match the replicated path, and sampled
   tokens follow the same distributions. Beside the
   verification, side streams check the verify rows for non-finite values and
