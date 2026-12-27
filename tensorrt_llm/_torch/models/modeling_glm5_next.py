@@ -481,6 +481,10 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     """
 
     supports_prompt_embeds = True
+    # The context path resets the KDA state for a fresh request: a prefill row
+    # without cached tokens starts from zero conv and recurrent state, while a
+    # decode row reads its slot as it is.
+    resets_recurrent_state_in_context = True
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:

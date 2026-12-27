@@ -162,12 +162,23 @@ def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str)
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
-def test_context_promotion_preserves_mamba2_state_reset(zero_draft_spec: bool) -> None:
-    """Only Nemotron-H's context forward starts a fresh slot from zero Mamba2 state, so a
-    one-token prompt stays a context row instead of decoding from the slot's previous state."""
+@pytest.mark.parametrize("model_kind", ["nemotron-h", "kimi-linear", "glm5-next"])
+def test_context_promotion_preserves_recurrent_state_reset(
+    model_kind: str, zero_draft_spec: bool
+) -> None:
+    """Only the context forward of these models starts a fresh slot from zero Mamba2 or KDA
+    state, so a one-token prompt stays a context row instead of decoding from the slot's
+    previous state."""
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM
     from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
 
-    model = NemotronHForCausalLM.__new__(NemotronHForCausalLM)
+    model_cls = {
+        "nemotron-h": NemotronHForCausalLM,
+        "kimi-linear": KimiLinearForCausalLM,
+        "glm5-next": Glm5NextForCausalLM,
+    }[model_kind]
+    model = model_cls.__new__(model_cls)
     torch.nn.Module.__init__(model)
 
     spec_config = (
@@ -183,7 +194,8 @@ def test_context_promotion_preserves_mamba2_state_reset(zero_draft_spec: bool) -
 
     graph_batch, promoted_ids = graphs.promote_final_contexts(
         batch,
-        SimpleNamespace(context_swa_layer_limit=None),
+        # The KDA managers promote final contexts unless KDA 2FP4 is on.
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=True),
         enable_spec_decode=zero_draft_spec,
         runtime_draft_len=0,
         ced_enabled=False,
