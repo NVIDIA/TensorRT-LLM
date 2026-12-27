@@ -460,6 +460,7 @@ from ..ops.moe.moe_head_gemm import HEAD_CONFIGS as _K31_HEAD_CONFIGS
 from ..ops.moe.moe_head_gemm import MIN_ROWS as _K31_MOE_HEAD_MIN_ROWS
 from ..ops.moe.moe_head_gemm import head_config as _k31_head_config
 from ..ops.moe.moe_head_gemm import k31_moe_head_gemm
+from ..ops.attention.decode_page_copies import helix_decode_copy_plan
 from ..ops.moe.moe_head_shard import MAX_ROWS as _K31_HEAD_SHARD_MAX_ROWS
 from ..ops.moe.moe_head_shard import MIN_ROWS as _K31_HEAD_SHARD_MIN_ROWS
 from ..ops.moe.moe_head_shard import compile_shard as _k31_compile_head_shard
@@ -8335,6 +8336,10 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
         text_model_config._frozen = True
 
         self.llm = K31ForCausalLM(text_model_config)
+        # Merge the decode step's small shared-runtime uploads into one upload and one in-graph scatter.
+        self.copy_plan = helix_decode_copy_plan(
+            model_config.max_batch_size, getattr(model_config.spec_config, "max_draft_len", 0)
+        )
 
         self._media_placeholder_token_id = getattr(
             config, "media_placeholder_token_id", MEDIA_PLACEHOLDER_TOKEN_ID

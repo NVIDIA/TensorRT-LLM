@@ -66,6 +66,28 @@ def decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> C
     return DECODE_COPIES
 
 
+# Helix CP decode: only the shared runtime's step inputs (the replayed graph's ids and positions, and the sampler's
+# Philox seeds and offsets). The DecodePage tables stay plain copies: the Helix ownership pass reads the indexer page
+# table on the device before the replay.
+HELIX_DECODE_COPIES = CopyPlan(
+    merge=_RNG_SITES | {CopySite.GRAPH_INPUT_IDS, CopySite.GRAPH_POSITION_IDS},
+    parallel_scatter=True,
+    final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
+)
+
+
+def helix_decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> CopyPlan:
+    """``HELIX_DECODE_COPIES``, without the sampler uploads where one int64 upload could exceed 8 KiB (as
+    ``decode_copy_plan``)."""
+    if (
+        max_batch_size is None
+        or max_draft_len is None
+        or max_batch_size * (1 + max_draft_len) > 1024
+    ):
+        return replace(HELIX_DECODE_COPIES, merge=HELIX_DECODE_COPIES.merge - _RNG_SITES)
+    return HELIX_DECODE_COPIES
+
+
 def forget_page_uploads(metadata):
     owner = getattr(metadata, "cuda_graph_buffers", None)
     records = getattr(owner, "_k31_page_uploads", None)
