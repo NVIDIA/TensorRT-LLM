@@ -132,12 +132,30 @@ def _gumbel(x):
 
 
 class ShardedDrawKernel:
-    """Draw one Markov position from this rank's shard with one packet round (Gumbel-max)."""
+    """Draw one Markov position from this rank's shard with one packet round (Gumbel-max).
 
-    def __init__(self, pdl: bool, greedy_threshold: float, max_rows: int) -> None:
+    ``ranks``: ranks sharing the vocabulary (8 for TP8, 4 for a DEP16 tray), each with ``VOCAB / ranks``.
+    ``ctas_per_sm``: a launch bound of that many CTAs per SM (0: none).
+    """
+
+    def __init__(
+        self,
+        pdl: bool,
+        greedy_threshold: float,
+        max_rows: int,
+        ranks: int = RANKS,
+        ctas_per_sm: int = 0,
+    ) -> None:
+        if ranks not in (4, 8):
+            raise ValueError("The draw exchanges four words with each of four or eight ranks")
         self.pdl = pdl
         self.greedy_threshold = greedy_threshold
         self.max_rows = max_rows
+        self.ranks = ranks
+        self.ctas_per_sm = ctas_per_sm
+        self.shard = VOCAB // ranks
+        self.draw_pcv = self.shard // DRAW_CTAS // 4
+        self.draw_vpt = self.draw_pcv // DRAW_THREADS
         self.o_rw = 0
         self.o_cp = self.o_rw + 16 * (DRAW_THREADS // 32)
         self.smem_bytes = self.o_cp + 16 + 128
@@ -188,6 +206,7 @@ class ShardedDrawKernel:
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.pdl,
+            min_blocks_per_mp=self.ctas_per_sm,
         )
 
     @cute.kernel
@@ -221,8 +240,9 @@ class ShardedDrawKernel:
         lane = tid % 32
         warp = tid // 32
         k64 = Int64(step)
-        g_row = logits + row * Int64(4 * DEPTH * SHARD) + 4 * k64 * Int64(SHARD)
-        b_row = bias + row * Int64(2 * SHARD)
+        shard = self.shard
+        g_row = logits + row * Int64(4 * DEPTH * shard) + 4 * k64 * Int64(shard)
+        b_row = bias + row * Int64(2 * shard)
         if const_expr(self.pdl):
             P.griddep_wait()
         epoch = P.ld_relaxed_s32(ctl)
@@ -246,9 +266,9 @@ class ShardedDrawKernel:
         pi = Int32(BIG)
         nb = Float32(float("-inf"))
         ni = Int32(BIG)
-        for m in cutlass.range_constexpr(DRAW_VPT):
-            lv = Int32(DRAW_PCV) * crank + tid + Int32(DRAW_THREADS * m)
-            gv = Int32(SHARD // 4) * rank + lv
+        for m in cutlass.range_constexpr(self.draw_vpt):
+            lv = Int32(self.draw_pcv) * crank + tid + Int32(DRAW_THREADS * m)
+            gv = Int32(shard // 4) * rank + lv
             g4 = P.ld_g_v4f32(g_row + 16 * Int64(lv))
             bw = P.ld_g_v2b32(b_row + 8 * Int64(lv))
             bf = (
@@ -320,12 +340,14 @@ class ShardedDrawKernel:
         S.cluster_sync()
         if crank == 0:
             if warp == 0:
-                # Lane t sends word t % 4 to rank t / 4, then reads word t % 4 of rank t / 4.
-                q = lane % DRAW_PACKETS
+                # Lane t sends word t % 4 to rank t / 4, then reads word t % 4 of rank t / 4; with
+                # four ranks the upper half of the warp repeats the lower half's packets.
+                slot_lane = lane % Int32(DRAW_PACKETS * self.ranks)
+                q = slot_lane % DRAW_PACKETS
                 word = P.ld_s_s32(cp + 4 * q)
-                dst = P.ld_g_s64(peers + 8 * Int64(lane // DRAW_PACKETS)) + pk
+                dst = P.ld_g_s64(peers + 8 * Int64(slot_lane // DRAW_PACKETS)) + pk
                 S.st_pkt(dst + 8 * Int64(RA + DRAW_PACKETS * rank + q), word, epoch)
-                got, ok = S.poll_pkt(rx + pk + 8 * Int64(RA + lane), epoch, timeout_ns)
+                got, ok = S.poll_pkt(rx + pk + 8 * Int64(RA + slot_lane), epoch, timeout_ns)
                 if ok == 0:
                     P.trap()
                 first = lane - q
@@ -333,7 +355,7 @@ class ShardedDrawKernel:
                 ni = P.shfl_idx_b32(got, first + 1)
                 pb = P.bits_f32(P.shfl_idx_b32(got, first + 2))
                 pi = P.shfl_idx_b32(got, first + 3)
-                for d in cutlass.range_constexpr(3):
+                for d in cutlass.range_constexpr(self.ranks.bit_length() - 1):
                     span = Int32(DRAW_PACKETS << d)
                     onb = P.bits_f32(P.shfl_xor_b32(P.f32_bits(nb), span))
                     oni = P.shfl_xor_b32(ni, span)
@@ -368,18 +390,40 @@ class ShardedDrawKernel:
 
 
 # A CTA waits on the CTAs of its row and position on every rank: TP8 plans check at init that the whole grid
-# fits on a GPU at once.
+# fits on a GPU at once; a larger grid claims its items in order (``claim``).
 class ShardedProbsKernel:
-    """Proposal probabilities of all eight positions, bit for bit those of the replicated sampler."""
+    """Proposal probabilities of all eight positions, bit for bit those of the replicated sampler.
 
-    def __init__(self, pdl: bool, greedy_threshold: float, max_rows: int) -> None:
+    ``ranks`` share the vocabulary with ``16 / ranks`` CTAs each (the replicated sampler's sixteen).
+    ``local``: the proposal store holds only this rank's columns, ``[slots, 8, VOCAB / ranks]``.
+    ``claim``: CTAs take (position, row, CTA) items in order from the counters at ``ctl`` words 4-5,
+    so a grid larger than the GPU holds still makes progress; the work of each item is unchanged.
+    """
+
+    def __init__(
+        self,
+        pdl: bool,
+        greedy_threshold: float,
+        max_rows: int,
+        ranks: int = RANKS,
+        local: bool = False,
+        claim: bool = False,
+    ) -> None:
+        if GCTAS % ranks:
+            raise ValueError("Each rank takes a whole number of the sixteen CTAs")
         self.pdl = pdl
         self.greedy_threshold = greedy_threshold
         self.max_rows = max_rows
+        self.ranks = ranks
+        self.shard = VOCAB // ranks
+        self.ctas = GCTAS // ranks
+        self.local = local
+        self.claim = claim
         self.threads = THREADS
         self.o_rw = 0
         self.o_xs = self.o_rw + 32 * 16
-        self.smem_bytes = self.o_xs + 4 * GCTAS + 128
+        self.o_item = self.o_xs + 4 * GCTAS
+        self.smem_bytes = self.o_item + (16 if claim else 0) + 128
 
     @cute.jit
     def __call__(
@@ -400,6 +444,9 @@ class ShardedProbsKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        grid = [self.ctas * rows, DEPTH, 1]
+        if const_expr(self.claim):
+            grid = [self.ctas * rows * DEPTH, 1, 1]
         self.kernel(
             logits,
             bias,
@@ -415,7 +462,7 @@ class ShardedProbsKernel:
             rank,
             capacity,
         ).launch(
-            grid=[CTAS * rows, DEPTH, 1],
+            grid=grid,
             block=[self.threads, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
@@ -459,21 +506,37 @@ class ShardedProbsKernel:
         capacity: Int32,
     ) -> None:
         NT: cutlass.Constexpr = self.threads
-        V: cutlass.Constexpr = VOCAB
+        # Columns of a proposal row in the store: the whole vocabulary, or this rank's shard.
+        V: cutlass.Constexpr = self.shard if self.local else VOCAB
+        ctas = self.ctas
+        shard = self.shard
         tid, _, _ = cute.arch.thread_idx()
         tid = Int32(tid)
-        block = ctaid_x()
-        crank = block % CTAS
-        row = Int64(block // CTAS)
-        k64 = Int64(ctaid_y())
         smem = SmemAllocator()
         base = Int32(smem.allocate(self.smem_bytes - 128, 128).toint())
         rw = base + self.o_rw
         xs = base + self.o_xs
-        g = Int32(CTAS) * rank + crank
-        g_row = logits + row * Int64(4 * DEPTH * SHARD) + 4 * k64 * Int64(SHARD)
-        b_row = bias + (k64 * Int64(self.max_rows) + row) * Int64(2 * SHARD)
-        if const_expr(self.pdl):
+        if const_expr(self.claim):
+            if const_expr(self.pdl):
+                P.griddep_wait()
+            # Items in claim order: the CTA fastest, then the row, then the position.
+            if tid == 0:
+                P.st_s_s32(base + self.o_item, S.atom_add_u32(ctl + 16, Int32(1)))
+            S.cta_sync()
+            item = P.ld_s_s32(base + self.o_item)
+            per_position = S.nctaid_x() // Int32(DEPTH)
+            crank = item % ctas
+            row = Int64((item % per_position) // ctas)
+            k64 = Int64(item // per_position)
+        else:
+            block = ctaid_x()
+            crank = block % ctas
+            row = Int64(block // ctas)
+            k64 = Int64(ctaid_y())
+        g = Int32(ctas) * rank + crank
+        g_row = logits + row * Int64(4 * DEPTH * shard) + 4 * k64 * Int64(shard)
+        b_row = bias + (k64 * Int64(self.max_rows) + row) * Int64(2 * shard)
+        if const_expr(self.pdl and not self.claim):
             P.griddep_wait()
         epoch = P.ld_relaxed_s32(ctl)
         pk = region + 8 * (
@@ -525,7 +588,7 @@ class ShardedProbsKernel:
                     zt = P.add_rn(zt, w)
         zc = self._cta_sum_f32(zt, tid, rw)
         if tid == 0:
-            for r in cutlass.range_constexpr(RANKS):
+            for r in cutlass.range_constexpr(self.ranks):
                 dst = P.ld_g_s64(peers + 8 * r) + pk
                 S.st_pkt(dst + 8 * (RB + 2 * g), P.f32_bits(zc), epoch)
         # The masses in CTA order, as the replicated sampler sums them.
@@ -543,7 +606,10 @@ class ShardedProbsKernel:
         if valid_slot:
             for m in cutlass.range_constexpr(VPT):
                 j = tid + NT * m
-                gv = Int64(PCV) * Int64(g) + Int64(j)
+                if const_expr(self.local):
+                    gv = Int64(PCV) * Int64(crank) + Int64(j)
+                else:
+                    gv = Int64(PCV) * Int64(g) + Int64(j)
                 P.st_g_v4f32(
                     q_row + 16 * gv,
                     P.mul_rn(weights[4 * m], inv_k),
@@ -551,6 +617,12 @@ class ShardedProbsKernel:
                     P.mul_rn(weights[4 * m + 2], inv_k),
                     P.mul_rn(weights[4 * m + 3], inv_k),
                 )
+        if const_expr(self.claim):
+            # Every CTA has claimed once the last one counts itself done: it rearms the counters for the next launch.
+            if tid == 0:
+                if S.atom_add_u32(ctl + 20, Int32(1)) == S.nctaid_x() - 1:
+                    S.st_u32(ctl + 16, Int32(0))
+                    S.st_u32(ctl + 20, Int32(0))
         if const_expr(self.pdl):
             P.griddep_launch()
 

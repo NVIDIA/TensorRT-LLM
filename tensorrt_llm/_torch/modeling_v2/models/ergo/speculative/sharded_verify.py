@@ -367,29 +367,40 @@ def _shard_stats(
     THREADS: tl.constexpr,
     RANKS: tl.constexpr,
     PDL: tl.constexpr,
+    SPR: tl.constexpr = 1,
+    PER_SPLIT: tl.constexpr = False,
 ):
-    """Shift, pad and normalize one target row's shard with the native split statistics."""
+    """Shift, pad and normalize one target row's shard with the native split statistics.
+
+    ``SPR``: native splits in this rank's ``NCOL`` columns, each folded and sent on its own.
+    ``PER_SPLIT``: program (row, split) folds and normalizes only its split (grid [rows, SPR]). The
+    merge reads every split's packets in the same order, so each split's probabilities are unchanged.
+    """
     start_program(PDL)
     row = tl.program_id(0)
+    mine = tl.program_id(1)
     request = row // 9
     rx = _peer(peers, rank)
-    epoch, half = _half(ctl, CAP * 9 * RANKS * 8)
-    base = region + half + row * RANKS * 8
+    epoch, half = _half(ctl, CAP * 9 * RANKS * 8 * SPR)
+    base = region + half + row * RANKS * 8 * SPR
     src = tl.arange(0, RANKS)
     one = tl.arange(0, 1)
 
     # Round 1: the row maximum of the edited logits for rows the editor shifts.
     tiles = tl.arange(0, NTILES)
     local = tl.max(tl.load(peaks + row * NTILES + tiles), 0)
+    send = one < 1
+    if PER_SPLIT:
+        send = send & (mine == 0)
     _push(
         peers,
-        base + rank * 8 + one,
+        base + rank * 8 * SPR + one,
         _bits(tl.zeros((1,), tl.float32) + local),
         epoch,
-        one < 1,
+        send,
         RANKS,
     )
-    peak = tl.max(_float(_poll(rx, base + src * 8, epoch, src < RANKS, timeout)), 0)
+    peak = tl.max(_float(_poll(rx, base + src * 8 * SPR, epoch, src < RANKS, timeout)), 0)
     shift = tl.abs(peak) <= _LIMIT
     pad = tl.load(slots + request) == dummy
 
@@ -405,66 +416,80 @@ def _shard_stats(
     # four of their columns at once and fold them in column order.
     lanes = tl.arange(0, THREADS)
     col0 = rank * NCOL
-    m = tl.full((THREADS,), _NEG_FLT_MAX, tl.float32)
-    s = tl.zeros((THREADS,), tl.float32)
-    i = tl.zeros((THREADS,), tl.int32) + col0
-    ones = tl.full((THREADS,), 1.0, tl.float32)
-    quad = tl.arange(0, 4)
-    for j0 in range(0, NCOL // THREADS, 4):
-        tile = tl.load(edited + row * NCOL + (j0 + quad[None, :]) * THREADS + lanes[:, None])
-        even, odd = tl.split(tl.reshape(tile, (THREADS, 2, 2)))
-        x0, x2 = tl.split(even)
-        x1, x3 = tl.split(odd)
-        m, s, i = _fold_column(m, s, i, x0, j0, shift, peak, pad, t_inv, ones, lanes, col0, THREADS)
-        m, s, i = _fold_column(
-            m, s, i, x1, j0 + 1, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
-        )
-        m, s, i = _fold_column(
-            m, s, i, x2, j0 + 2, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
-        )
-        m, s, i = _fold_column(
-            m, s, i, x3, j0 + 3, shift, peak, pad, t_inv, ones, lanes, col0, THREADS
-        )
-    # cub BlockReduce<OnlineSoftmax, 512>: five shuffle levels per warp, then warps in order.
-    m, s, i = _pairs(m, s, i, THREADS)
-    m, s, i = _pairs(m, s, i, THREADS // 2)
-    m, s, i = _pairs(m, s, i, THREADS // 4)
-    m, s, i = _pairs(m, s, i, THREADS // 8)
-    m, s, i = _pairs(m, s, i, THREADS // 16)
+    SPLIT: tl.constexpr = NCOL // SPR
     W: tl.constexpr = THREADS // 32
-    mb = _bits(m)
-    sb = _bits(s)
-    am = _float(_pick(mb, 0, W))
-    a_s = _float(_pick(sb, 0, W))
-    ai = _pick(i, 0, W)
-    for w in tl.static_range(1, W):
-        am, a_s, ai = _merge(
-            am, a_s, ai, _float(_pick(mb, w, W)), _float(_pick(sb, w, W)), _pick(i, w, W)
-        )
+    k3 = tl.arange(0, 4)
+    quad = tl.arange(0, 4)
+    for sp in tl.static_range(SPR if not PER_SPLIT else 1):
+        if PER_SPLIT:
+            sp = mine
+        cbase = col0 + sp * SPLIT
+        split_row = edited + row * NCOL + sp * SPLIT
+        m = tl.full((THREADS,), _NEG_FLT_MAX, tl.float32)
+        s = tl.zeros((THREADS,), tl.float32)
+        i = tl.zeros((THREADS,), tl.int32) + cbase
+        ones = tl.full((THREADS,), 1.0, tl.float32)
+        for j0 in range(0, SPLIT // THREADS, 4):
+            tile = tl.load(split_row + (j0 + quad[None, :]) * THREADS + lanes[:, None])
+            even, odd = tl.split(tl.reshape(tile, (THREADS, 2, 2)))
+            x0, x2 = tl.split(even)
+            x1, x3 = tl.split(odd)
+            m, s, i = _fold_column(
+                m, s, i, x0, j0, shift, peak, pad, t_inv, ones, lanes, cbase, THREADS
+            )
+            m, s, i = _fold_column(
+                m, s, i, x1, j0 + 1, shift, peak, pad, t_inv, ones, lanes, cbase, THREADS
+            )
+            m, s, i = _fold_column(
+                m, s, i, x2, j0 + 2, shift, peak, pad, t_inv, ones, lanes, cbase, THREADS
+            )
+            m, s, i = _fold_column(
+                m, s, i, x3, j0 + 3, shift, peak, pad, t_inv, ones, lanes, cbase, THREADS
+            )
+        # cub BlockReduce<OnlineSoftmax, 512>: five shuffle levels per warp, then warps in order.
+        m, s, i = _pairs(m, s, i, THREADS)
+        m, s, i = _pairs(m, s, i, THREADS // 2)
+        m, s, i = _pairs(m, s, i, THREADS // 4)
+        m, s, i = _pairs(m, s, i, THREADS // 8)
+        m, s, i = _pairs(m, s, i, THREADS // 16)
+        mb = _bits(m)
+        sb = _bits(s)
+        am = _float(_pick(mb, 0, W))
+        a_s = _float(_pick(sb, 0, W))
+        ai = _pick(i, 0, W)
+        for w in tl.static_range(1, W):
+            am, a_s, ai = _merge(
+                am, a_s, ai, _float(_pick(mb, w, W)), _float(_pick(sb, w, W)), _pick(i, w, W)
+            )
+        words = tl.where(k3 == 0, _bits(am), tl.where(k3 == 1, _bits(a_s), ai))
+        _push(peers, base + (rank * SPR + sp) * 8 + 4 + k3, words, epoch, k3 < 3, RANKS)
 
     # Round 2: all split statistics, merged in split order as smallBatchSplitOutputKernel does.
-    k3 = tl.arange(0, 4)
-    words = tl.where(k3 == 0, _bits(am), tl.where(k3 == 1, _bits(a_s), ai))
-    _push(peers, base + rank * 8 + 4 + k3, words, epoch, k3 < 3, RANKS)
-    offs = base + src[:, None] * 8 + 4 + k3[None, :]
-    stats = _poll(rx, offs, epoch, (src[:, None] < RANKS) & (k3[None, :] < 3), timeout)
+    NSPLIT: tl.constexpr = RANKS * SPR
+    split = tl.arange(0, NSPLIT)
+    offs = base + split[:, None] * 8 + 4 + k3[None, :]
+    stats = _poll(rx, offs, epoch, (split[:, None] < NSPLIT) & (k3[None, :] < 3), timeout)
     sm = tl.sum(tl.where(k3[None, :] == 0, stats, 0), 1)
     ss = tl.sum(tl.where(k3[None, :] == 1, stats, 0), 1)
     si = tl.sum(tl.where(k3[None, :] == 2, stats, 0), 1)
-    rm = _float(_pick(sm, 0, RANKS))
-    rs = _float(_pick(ss, 0, RANKS))
-    ri = _pick(si, 0, RANKS)
-    for r in tl.static_range(1, RANKS):
+    rm = _float(_pick(sm, 0, NSPLIT))
+    rs = _float(_pick(ss, 0, NSPLIT))
+    ri = _pick(si, 0, NSPLIT)
+    for r in tl.static_range(1, NSPLIT):
         rm, rs, ri = _combine(
             rm,
             rs,
             ri,
-            _float(_pick(sm, r, RANKS)),
-            _float(_pick(ss, r, RANKS)),
-            _pick(si, r, RANKS),
+            _float(_pick(sm, r, NSPLIT)),
+            _float(_pick(ss, r, NSPLIT)),
+            _pick(si, r, NSPLIT),
         )
     scale = tl.math.div_rn(1.0, rs)
-    for j0 in range(0, NCOL // THREADS, 4):
+    first, last = 0, NCOL // THREADS
+    if PER_SPLIT:
+        first = mine * (SPLIT // THREADS)
+        last = first + SPLIT // THREADS
+    for j0 in range(first, last, 4):
         for c in tl.static_range(4):
             cols = (j0 + c) * THREADS + lanes
             x = tl.load(edited + row * NCOL + cols)
@@ -486,6 +511,18 @@ def _proposal_slot(slots, lengths, capacity, request, HAS_LENGTHS: tl.constexpr)
         length = tl.full((), 8, tl.int32)
     length = tl.where(slot == capacity - 1, 0, length)
     return slot, length
+
+
+@triton.jit
+def _proposal_row(
+    proposals, slot, r, rank, NCOL: tl.constexpr, VOCAB: tl.constexpr, LOCAL: tl.constexpr
+):
+    """Proposal row ``r`` of ``slot``, addressed by global column: ``[slot, 8, VOCAB]``, or with
+    ``LOCAL`` this rank's ``[slot, 8, NCOL]`` columns only."""
+    if LOCAL:
+        return proposals + (slot * 8 + r) * NCOL - rank * NCOL
+    else:
+        return proposals + slot * 8 * VOCAB + r * VOCAB
 
 
 @triton.jit
@@ -518,7 +555,7 @@ def _exchanged_ratios(rx, base, epoch, request, timeout):
 
 
 # A program waits on its request's first tiles on every rank: TP8 plans check at init that the whole grid fits
-# on a GPU at once.
+# on a GPU at once; a larger grid claims its items in order (``CLAIM``).
 @triton.jit(do_not_specialize=["capacity", "region", "rank", "timeout"])
 def _shard_masses(
     probs,
@@ -538,11 +575,22 @@ def _shard_masses(
     RANKS: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     PDL: tl.constexpr,
+    LOCAL_PROPOSALS: tl.constexpr = False,
+    CLAIM: tl.constexpr = False,
 ):
-    """_slot_masses on this rank's tiles once the owners share the drafted tokens' p and q."""
+    """_slot_masses on this rank's tiles once the owners share the drafted tokens' p and q.
+
+    ``CLAIM``: programs take (request, tile) items in order from ``ctl`` words 6-7, so a grid larger
+    than the GPU holds still makes progress; each item's work is unchanged."""
     start_program(PDL)
-    request = tl.program_id(1)
-    tile = tl.program_id(0)
+    if CLAIM:
+        # The tile varies fastest, so each request's first tile is taken before its others.
+        item = tl.atomic_add(ctl + 6, 1, sem="relaxed", scope="gpu")
+        request = item // tl.num_programs(0)
+        tile = item % tl.num_programs(0)
+    else:
+        request = tl.program_id(1)
+        tile = tl.program_id(0)
     rx = _peer(peers, rank)
     epoch, half = _half(ctl, CAP * (8 * 2 + 256 * 8 * 2))
     ratio_base = region + half
@@ -556,7 +604,7 @@ def _shard_masses(
         mine = safe // NCOL == rank
         p_own = tl.load(probs + (request * 9 + positions) * NCOL + (safe - rank * NCOL), mask=mine)
         q_own = tl.load(
-            proposals + slot * 8 * VOCAB + positions * VOCAB + safe,
+            _proposal_row(proposals, slot, positions, rank, NCOL, VOCAB, LOCAL_PROPOSALS) + safe,
             mask=mine & (positions < length),
             other=0.0,
         )
@@ -568,7 +616,6 @@ def _shard_masses(
     w = _ratios_from(p_tok, q_tok)
 
     cols = rank * NCOL + tile * 1024 + tl.arange(0, 1024)
-    q = proposals + slot * 8 * VOCAB
     gtile = rank * (NCOL // 1024) + tile
     k2 = tl.arange(0, 2)
     for r in tl.static_range(8):
@@ -576,7 +623,8 @@ def _shard_masses(
         if r > 0:
             prev = tl.max(tl.where(positions == r - 1, w, -float("inf")), 0)
         pv = tl.load(probs + (request * 9 + r) * NCOL + (cols - rank * NCOL))
-        proposal = tl.load(q + r * VOCAB + cols, mask=r < length, other=0.0)
+        q = _proposal_row(proposals, slot, r, rank, NCOL, VOCAB, LOCAL_PROPOSALS)
+        proposal = tl.load(q + cols, mask=r < length, other=0.0)
         point = (cols == tl.load(tokens + r)).to(tl.float32)
         proposal = tl.where(r < length, proposal, point)
         residual = _positive_residual(pv, proposal, prev)
@@ -591,6 +639,12 @@ def _shard_masses(
             k2 < 2,
             RANKS,
         )
+    if CLAIM:
+        # Every program has claimed once the last one counts itself done: it rearms the counters.
+        done = tl.atomic_add(ctl + 7, 1, sem="relaxed", scope="gpu")
+        if done == tl.num_programs(0) * tl.num_programs(1) - 1:
+            tl.store(ctl + 6, 0)
+            tl.store(ctl + 7, 0)
 
 
 @triton.jit(do_not_specialize=["region", "rank", "timeout"])
@@ -670,6 +724,7 @@ def _shard_emission_draw(
     TILES: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     PDL: tl.constexpr,
+    LOCAL_PROPOSALS: tl.constexpr = False,
 ):
     """_slot_emission's weights on this rank's tile, drawn by Gumbel-max: the tile sends every rank
     its largest log-weight plus noise and that column (lowest on ties)."""
@@ -685,7 +740,9 @@ def _shard_emission_draw(
     p = tl.load(probs + (request * 9 + row) * NCOL + (cols - rank * NCOL))
     src = tl.minimum(row, 7)
     proposal = tl.load(
-        proposals + slot * 8 * VOCAB + src * VOCAB + cols, mask=take & (row < length), other=0.0
+        _proposal_row(proposals, slot, src, rank, NCOL, VOCAB, LOCAL_PROPOSALS) + cols,
+        mask=take & (row < length),
+        other=0.0,
     )
     proposal = tl.where(
         row < length, proposal, (cols == tl.load(tokens + request * 8 + src)).to(tl.float32)

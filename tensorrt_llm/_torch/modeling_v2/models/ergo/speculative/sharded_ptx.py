@@ -44,6 +44,42 @@ def cluster_sync(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def atom_add_u32(addr, value, *, loc=None, ip=None) -> Int32:
+    """Relaxed GPU-scope atomic add on the global word at ``addr``; returns the old value."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_l(addr, loc, ip), _i(value, loc, ip)],
+            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_u32(addr, value, *, loc=None, ip=None) -> None:
+    """Relaxed GPU-scope store of a global word."""
+    _asm(
+        None,
+        [_l(addr, loc, ip), _i(value, loc, ip)],
+        "st.relaxed.gpu.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def nctaid_x(*, loc=None, ip=None) -> Int32:
+    """CTAs of the grid along x."""
+    return Int32(_asm(T.i32(), [], "mov.u32 $0, %nctaid.x;", "=r", False, loc, ip))
+
+
+@dsl_user_op
 def st_pkt(addr, word, tag, *, loc=None, ip=None) -> None:
     """One 8-byte packet: a 32-bit word and the epoch tag that marks it valid, in one single-copy-atomic store
     (a two-element vector store is two accesses, so a poll could pair the new tag with the old word)."""
