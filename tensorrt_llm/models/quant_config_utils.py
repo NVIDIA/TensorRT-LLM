@@ -13,14 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Mapping
+from typing import Mapping
 
-from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._errors import ConfigInputError, UnsupportedError
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 
-def _parse_quant_args(quant_args: Mapping[str, Any]) -> tuple[Any, Any]:
+def _parse_quant_args(quant_args: Mapping[str, object]) -> tuple[object, object]:
     """Extract (num_bits, normalized_type) using compressed-tensors QuantizationArgs defaults."""
     num_bits = quant_args.get("num_bits", 8)
     quant_type = quant_args.get("type")
@@ -32,9 +32,33 @@ def _parse_quant_args(quant_args: Mapping[str, Any]) -> tuple[Any, Any]:
 
 
 def update_quant_config_from_compressed_tensors(
-    quant_config: QuantConfig, hf_quant_config: Mapping[str, Any]
+    quant_config: QuantConfig, hf_quant_config: Mapping[str, object]
 ) -> None:
-    """Mutate QuantConfig from an llm-compressor compressed-tensors config."""
+    """Populate ``quant_config`` from an llm-compressor compressed-tensors config.
+
+    Accepted recipes:
+    - FP8: 8-bit ``float`` weights and ``input_activations`` with either
+      ``channel``/``token`` (``FP8_PER_CHANNEL_PER_TOKEN``) or
+      ``block``/``group`` with ``group_size=128`` (``FP8_BLOCK_SCALES``).
+    - NVFP4: 4-bit ``float`` ``tensor_group`` weights and ``input_activations``
+      with ``group_size=16``.
+    - Weight-only MXFP4: ``format="mxfp4-pack-quantized"`` or 4-bit ``float``
+      ``group`` weights with no ``input_activations`` and ``group_size=32``.
+    - Optional ``kv_cache_scheme``: 8-bit ``float`` (``QuantAlgo.FP8``).
+
+    If validation fails, ``quant_config`` is left unchanged.
+
+    Args:
+        quant_config: Target quantization configuration to mutate on success.
+        hf_quant_config: Parsed ``quantization_config`` mapping from the checkpoint.
+
+    Raises:
+        ConfigInputError: If ``kv_cache_scheme`` conflicts with ``quant_config.kv_cache_quant_algo``.
+        UnsupportedError: If the weight/activation recipe or NVFP4 activation
+            ``group_size`` is unsupported.
+        ValueError: If ``config_groups`` is missing/ambiguous or a strategy,
+            ``group_size``, or ``kv_cache_scheme`` is unsupported.
+    """
     config_groups = hf_quant_config.get("config_groups")
     if config_groups is None:
         raise ValueError(f"config_groups is not set in {hf_quant_config}.")
@@ -61,7 +85,8 @@ def update_quant_config_from_compressed_tensors(
     pending_kv_cache_algo = None
     kv_cache_scheme = hf_quant_config.get("kv_cache_scheme")
     if kv_cache_scheme is not None:
-        if kv_cache_scheme.get("num_bits") == 8 and kv_cache_scheme.get("type") == "float":
+        kv_num_bits, kv_quant_type = _parse_quant_args(kv_cache_scheme)
+        if kv_num_bits == 8 and kv_quant_type == "float":
             if quant_config.kv_cache_quant_algo in (None, QuantAlgo.FP8):
                 pending_kv_cache_algo = QuantAlgo.FP8
             else:
@@ -146,20 +171,29 @@ def update_quant_config_from_compressed_tensors(
             raise ValueError(f"Unsupported group_size: {group_size}. Supported: 16 for NVFP4.")
         inputs_group_size = inputs_quant_config.get("group_size")
         if inputs_group_size != 16:
-            raise ValueError(
+            raise UnsupportedError(
                 f"Unsupported input_activations group_size: {inputs_group_size}. "
-                "Supported: 16 for NVFP4."
+                "Supported: 16 for NVFP4.",
+                hint=(
+                    "Use an FP8, NVFP4, or MXFP4 compressed-tensors checkpoint, "
+                    "or a Model Optimizer checkpoint."
+                ),
             )
         pending_quant_algo = QuantAlgo.NVFP4
         pending_group_size = group_size
     else:
-        raise ValueError(
-            f"Unsupported quant_bits: weights={weights_num_bits} "
-            f"(type={weights_quant_type!r}), "
-            f"input_activations={inputs_num_bits} "
-            f"(type={inputs_quant_type!r}), "
-            f"format={quant_format!r}. "
-            "Supported: 8 (FP8, type='float') or 4 (NVFP4, type='float')."
+        raise UnsupportedError(
+            f"Unsupported compressed-tensors recipe: "
+            f"weights num_bits={weights_num_bits!r} type={weights_quant_type!r}, "
+            f"input_activations num_bits={inputs_num_bits!r} type={inputs_quant_type!r}, "
+            f"format={quant_format!r} (an omitted type reads as 'int'). "
+            "Supported: FP8 (8-bit 'float' weights and input_activations), "
+            "NVFP4 (4-bit 'float' tensor_group, group_size 16), "
+            "weight-only MXFP4 (group_size 32).",
+            hint=(
+                "Use an FP8, NVFP4, or MXFP4 compressed-tensors checkpoint, "
+                "or a Model Optimizer checkpoint."
+            ),
         )
 
     if pending_kv_cache_algo is not None:
