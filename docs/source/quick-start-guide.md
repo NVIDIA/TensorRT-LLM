@@ -39,6 +39,8 @@ docker exec -it <container_id> bash
 After the server has started, you can access well-known OpenAI endpoints such as `v1/chat/completions`.
 Inference can then be performed using examples similar to the one provided below, from a separate terminal.
 
+The request below uses the TinyLlama model from the first server example. If you started the pre-quantized Qwen model (or another model), replace the `model` value with the ID served by your server. You can check the ID by running `curl http://localhost:8000/v1/models`.
+
 ```bash
 curl -X POST http://localhost:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
