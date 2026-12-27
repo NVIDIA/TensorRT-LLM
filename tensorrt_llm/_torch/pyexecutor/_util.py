@@ -111,7 +111,6 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
-                                           _raise_on_every_rank,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
@@ -1609,6 +1608,8 @@ class KvCacheCreator:
 
     def _build_layerwise_kv_cache_specs(
             self) -> Optional[tuple[KVCacheLayerSpec, ...]]:
+        from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
+
         config = getattr(self._model_engine.model, "model_config", None)
         recipe = getattr(config, "layerwise_kv_cache_quant_algos", None)
         if not isinstance(recipe, dict) or not recipe:
@@ -1649,8 +1650,10 @@ class KvCacheCreator:
                     f"Layer {idx} requires full attention with head dimension 128 "
                     "and evenly grouped query heads.")
             mode = layer.attn.quant_mode
+            roles = (Role.KEY, Role.VALUE)
             if mode.has_fp4_kv_cache():
                 dtype = tensorrt_llm.bindings.DataType.NVFP4
+                roles += (Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE)
                 if (getattr(layer.qkv_proj, "kv_scales", None) is None or
                         getattr(layer.qkv_proj, "inv_kv_scales", None) is None):
                     raise ValueError(f"Layer {idx} has no NVFP4 KV scales.")
@@ -1679,7 +1682,7 @@ class KvCacheCreator:
                 dtype=dtype,
                 num_kv_heads=kv_heads,
                 head_dim=layer.head_dim,
-                buffer_roles=self._layer_spec_roles(dtype, k_only=False),
+                buffer_roles=roles,
             )
         assert config.pretrained_config is not None
         expected = range(
