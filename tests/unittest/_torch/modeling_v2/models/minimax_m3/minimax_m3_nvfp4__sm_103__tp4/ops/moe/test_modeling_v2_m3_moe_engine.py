@@ -64,6 +64,9 @@ def test_certified_cells(cell, case) -> None:
         out = op(hidden, layer)
         again = op(hidden, layer)
     assert out.shape == (m, H) and out.dtype is torch.bfloat16
+    # The kernel that the build-pool workers build for the state (kernel_build) is the one the call compiled.
+    build, args = layer.state.kernel_build(layer)
+    assert build(*args) is layer.state._fn
     # The workspace is tagged per call and never reset: a repeated call is the same call.
     assert torch.equal(out.view(torch.int16), again.view(torch.int16)), (
         "a repeated call changed the output"

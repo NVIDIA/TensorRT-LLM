@@ -102,6 +102,8 @@ def _core(num_layers: int = 3, indexer_kv_dtype: str = "fp8", built=None, fail=F
         return ("engine16", i, num_tokens)
 
     core._build_engine, core._build_moe16_engine = build, build16
+    # The worker builds compile the stubbed engines' kernels: none here.
+    core._build_in_workers = lambda use_pdl, world: None
     return core
 
 
@@ -225,11 +227,16 @@ def test_gemvs_after_prebuild_never_compile(monkeypatch, nk, push) -> None:
         assert {rows for rows, _, _ in pushes} == set(covered)
         assert {p[1] for _, _, p in pushes} == {b for b in (8, 16) if b <= max(covered)}
     mx_gemv.freeze(False)
+    compiled_before = set(mx_gemv._compiled)
     # As prebuild_kernels compiles one projection.
     mx_gemv.ensure_compiled(module.weight, module.weight_scale, use_pdl)
     for rows, x_bf16, ar in variants:
         mx_gemv.precompile(module.weight, module.weight_scale, rows, x_bf16, use_pdl=use_pdl, ar=ar)
     mx_gemv.freeze(True)
+    # The build-pool workers build these kernels first (compile_keys): every one that the prebuild compiles.
+    keys = set(mx_gemv.compile_keys(module.weight, use_pdl, variants))
+    assert set(mx_gemv._compiled) - compiled_before <= keys
+    assert all(mx_gemv.is_compiled(key) for key in keys)
     _forbid_compiles(monkeypatch)
 
     n, k = nk

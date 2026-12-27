@@ -22,10 +22,11 @@ compiled declines instead.
 from __future__ import annotations
 
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.build_pool import process_built
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 MAX_TOKENS = 48  # capacity: fixed: the decode kernels' row bound (decode steps)
@@ -203,8 +204,14 @@ def _resolve(
     return key, (ar_ws, ar_flags, ar_rank)
 
 
-def _compile(key: tuple, args: tuple, m: int, runtime_ar: tuple, stream, extra: tuple):
-    """cute.compile the kernel of ``key`` (see ``_resolve``) on these argument views; cached."""
+@process_built("m3_mx_gemv", use_build_pool_in_warmup=True, sources=("m3_mx_gemv_kernel.py",))
+def compiled_kernel(key: tuple):
+    """cute.compile the kernel of ``key`` (see ``_resolve``) on placeholder operands of the current device.
+
+    Every operand has a dynamic layout, and the row count, the push addresses and the rank are runtime arguments: the
+    kernel depends on ``key`` alone. In KernelBuilder's build mode the rank's build-pool workers compile the kernels
+    that ``KernelBuilder.build_kernels`` lists."""
+    import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
 
     from . import m3_mx_gemv_kernel as kernel
@@ -227,39 +234,71 @@ def _compile(key: tuple, args: tuple, m: int, runtime_ar: tuple, stream, extra: 
         mma_n,
         use_pdl,
     ) = key
-    ar_ws, ar_flags, ar_rank = runtime_ar
+    dev = torch.device("cuda", torch.cuda.current_device())
+    weight = torch.empty(n, k, dtype=torch.float8_e4m3fn, device=dev)
+    weight_scale = torch.empty(n * k // 32, dtype=torch.uint8, device=dev)
+    x = torch.empty(mma_n, k, dtype=torch.bfloat16 if x_bf16 else torch.float8_e4m3fn, device=dev)
+    xsf = None if x_bf16 else torch.empty(128 * (k // 32), dtype=torch.uint8, device=dev)
+    y = torch.empty(mma_n, n, dtype=torch.bfloat16, device=dev)
+    stream = cuda_driver.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    return cute.compile(
+        kernel.m3_mx_gemv,
+        *_views(x, xsf, weight, weight_scale, y, x_bf16),
+        mma_n,
+        n,
+        k,
+        split,
+        ring,
+        trigger_early,
+        contig,
+        timed,
+        nacc,
+        a_tmem,
+        st_async,
+        x_bf16,
+        0,
+        0,
+        0,
+        ar_mode,
+        ar_world,
+        ar_maxt,
+        mma_n,
+        use_pdl,
+        stream,
+        *_extra_args(dev),
+        False,
+        False,
+    )
+
+
+def _compile(key: tuple):
+    """The kernel of ``key`` (see ``_resolve``), compiled once."""
     with _lock:
         fn = _compiled.get(key)
         if fn is None:
-            fn = _compiled[key] = cute.compile(
-                kernel.m3_mx_gemv,
-                *args,
-                m,
-                n,
-                k,
-                split,
-                ring,
-                trigger_early,
-                contig,
-                timed,
-                nacc,
-                a_tmem,
-                st_async,
-                x_bf16,
-                ar_ws,
-                ar_flags,
-                ar_rank,
-                ar_mode,
-                ar_world,
-                ar_maxt,
-                mma_n,
-                use_pdl,
-                stream,
-                *extra,
-                False,
-                False,
-            )
+            fn = _compiled[key] = compiled_kernel(key)
     return fn
+
+
+def compile_keys(
+    weight: torch.Tensor, use_pdl: bool, variants: Iterable[Tuple[int, bool, Optional[tuple]]]
+) -> List[tuple]:
+    """The keys of the kernels that ``ensure_compiled`` and ``precompile`` compile for ``weight``.
+
+    ``variants`` holds the (rows, x_bf16, ar) of the ``precompile`` calls."""
+    n, k = weight.shape
+    calls = []
+    if weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn and get_config(n, k) is not None:
+        calls += [(m, False, True, None) for m in (1, *MMA_WIDTHS[1:])] + [(1, True, True, None)]
+    calls += [
+        (m, x_bf16, True, None if ar is None else (0, 0, 0, *ar)) for m, x_bf16, ar in variants
+    ]
+    keys = []
+    for m, x_bf16, trigger_early, push in calls:
+        resolved = _resolve(m, n, k, x_bf16, trigger_early, None, use_pdl, push)
+        if resolved is not None and resolved[0] not in keys:
+            keys.append(resolved[0])
+    return keys
 
 
 def _views(
@@ -324,7 +363,7 @@ def _run(
     extra = _extra_args(x.device)
     stream = cuda_driver.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     if fn is None:
-        fn = _compile(key, args, m, runtime_ar, stream, extra)
+        fn = _compile(key)
     ar_ws, ar_flags, ar_rank = runtime_ar
     fn(*args, m, ar_ws, ar_flags, ar_rank, stream, *extra)
     last_pushed = key[11] > 0
@@ -342,25 +381,17 @@ def precompile(
     """Compile, without launching, the kernel an M-row call against ``weight`` takes; returns its key, or None when
     such a call is declined. ``ar`` = (world, bucket tokens, mode) of a pushing call (its addresses and rank are
     runtime arguments, so none is needed here). Runs outside capture, even while compiles are frozen."""
-    import cuda.bindings.driver as cuda_driver
-
     n, k = weight.shape
     push = None if ar is None else (0, 0, 0, *ar)
     resolved = _resolve(m, n, k, x_bf16, True, None, use_pdl, push)
     if resolved is None:
         return None
-    key, runtime_ar = resolved
+    key = resolved[0]
     if key in _compiled:
         return key
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("m3_mx_gemv.precompile allocates and compiles: call it outside capture")
-    dev = weight.device
-    x = torch.zeros(m, k, dtype=torch.bfloat16 if x_bf16 else torch.float8_e4m3fn, device=dev)
-    xsf = None if x_bf16 else torch.full((128 * (k // 32),), 127, dtype=torch.uint8, device=dev)
-    y = torch.empty(m, n, dtype=torch.bfloat16, device=dev)
-    args = _views(x, xsf, weight, weight_scale, y, x_bf16)
-    stream = cuda_driver.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-    _compile(key, args, m, runtime_ar, stream, _extra_args(dev))
+    _compile(key)
     return key
 
 

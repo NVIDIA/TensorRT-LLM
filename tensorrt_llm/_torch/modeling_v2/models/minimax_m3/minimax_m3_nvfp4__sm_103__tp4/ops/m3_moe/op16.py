@@ -38,17 +38,19 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.build_pool import process_built
+
 from .op import (
     HIDDEN,
     SHARED_CTAS,
     SHARED_INTER,
     U1,
     M3MoeLayer,
-    _compiled,
     _kernel_module,
     _shared_views,
-    _view,
+    compile_on_specs,
     is_supported,
+    operand_specs,
 )
 
 
@@ -123,6 +125,22 @@ def make_phase_plan16(num_ctas: int, m_max: int, lag: int = 2, perm: bool = True
 
 
 _ENGINE16_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m3_moe16_kernel.py")
+
+
+@process_built("m3_moe16", use_build_pool_in_warmup=True, sources=("m3_moe16_kernel.py",))
+def compiled_kernel(config: tuple, operands: tuple):
+    """``m3_moe16`` compiled for a state's trace-time configuration and a call's operand specs (``compile_on_specs``).
+
+    In KernelBuilder's build mode the rank's build-pool workers compile the kernels that ``KernelBuilder.build_kernels``
+    lists (``M3Moe16State.kernel_build``)."""
+    return compile_on_specs(_ENGINE16_PATH, config, operands)
+
+
+def _aligns(operands) -> list:
+    """The assumed byte alignment of each operand: 16 when its size is a multiple of 16 bytes, else 4."""
+    return [16 if t.element_size() * t.numel() % 16 == 0 else 4 for t in operands]
+
+
 M16_MIN_TOKENS, M16_MAX_TOKENS = 9, 16
 # Default routed CTAs (beside the SHARED_CTAS shared-expert CTAs).
 M16_NUM_CTAS = 128
@@ -227,6 +245,17 @@ class M3Moe16State:
         layer.shared_mxfp8 = tuple(shared_weights)
         return layer
 
+    def kernel_config(self) -> tuple:
+        """The kernel's trace-time configuration: each value has a kernel of its own."""
+        return tuple(sorted(self.config.items()))
+
+    def kernel_build(self, layer) -> tuple:
+        """The ``(compiled_kernel, arguments)`` pair that compiles the kernel of a call on ``layer``, for
+        ``KernelBuilder.build_kernels``."""
+        hidden = torch.empty(self.m, HIDDEN, dtype=torch.bfloat16, device=self.device)
+        operands = self._operands(layer, hidden, torch.empty_like(hidden), None)
+        return compiled_kernel, (self.kernel_config(), operand_specs(operands, _aligns(operands)))
+
     def run(self, layer, hidden, out=None, arp=None) -> torch.Tensor:
         m = self.m
         if (
@@ -238,7 +267,19 @@ class M3Moe16State:
             raise ValueError(f"m3_moe16: expects contiguous bf16 hidden states [{m}, {HIDDEN}]")
         if out is None:
             out = torch.empty(m, HIDDEN, dtype=torch.bfloat16, device=self.device)
-        args = (
+        args = self._operands(layer, hidden, out, arp)
+        if self._fn is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "m3_moe16 compiles on its first call: call it once before capture"
+                )
+            self._fn = compiled_kernel(self.kernel_config(), operand_specs(args, _aligns(args)))
+        self._fn(*args, torch.cuda.current_stream(self.device).cuda_stream)
+        return out
+
+    def _operands(self, layer, hidden, out, arp) -> tuple:
+        """The kernel's operands of a call on ``layer`` (all but the stream)."""
+        return (
             layer.w3_w1_weight,
             layer.w3_w1_weight_scale.view(-1),
             layer.w2_weight,
@@ -266,23 +307,3 @@ class M3Moe16State:
             self.dnx,
             self._ar_off if arp is None else arp,
         )
-        if self._fn is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "m3_moe16 compiles on its first call: call it once before capture"
-                )
-            import cutlass.cute as cute
-
-            sig = [_view(t, 16 if t.element_size() * t.numel() % 16 == 0 else 4) for t in args]
-            key = (_ENGINE16_PATH,) + tuple(sorted(self.config.items()))
-            fn = _compiled.get(key)
-            if fn is None:
-                fn = _compiled[key] = cute.compile(
-                    self.mod.m3_moe,
-                    *sig,
-                    cute.runtime.make_fake_stream(),
-                    options="--enable-tvm-ffi",
-                )
-            self._fn = fn
-        self._fn(*args, torch.cuda.current_stream(self.device).cuda_stream)
-        return out

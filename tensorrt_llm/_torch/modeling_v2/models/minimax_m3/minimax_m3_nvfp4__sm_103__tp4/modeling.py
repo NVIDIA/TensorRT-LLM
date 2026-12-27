@@ -59,6 +59,7 @@ from __future__ import annotations
 import atexit
 import copy
 import dataclasses
+import functools
 import os
 import threading
 import time
@@ -91,6 +92,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -1907,6 +1909,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         use_pdl = get_env_enable_pdl()
         world = int(self.mapping.tp_size)
         start = time.perf_counter()
+        self._build_in_workers(use_pdl, world)
+        times["workers_s"] = time.perf_counter() - start
+        start = time.perf_counter()
         for wk, sk, push in self.projections():
             weight, scale = self.w[wk], self.w[sk]
             mx_gemv.ensure_compiled(weight, scale, use_pdl)
@@ -1928,11 +1933,61 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         times["scorer_s"] = time.perf_counter() - start
         mx_gemv.freeze(True)
         logger.info(
-            "[M3 prebuild] decode kernels built before warmup: GEMVs %.1f s, MoE engines %.1f s, index scorer "
-            "%.1f s (%d variants)"
-            % (times["gemv_s"], times["moe_s"], times["scorer_s"], len(times["scorer_keys"]))
+            "[M3 prebuild] decode kernels built before warmup: worker builds %.1f s, GEMVs %.1f s, MoE engines "
+            "%.1f s, index scorer %.1f s (%d variants)"
+            % (
+                times["workers_s"],
+                times["gemv_s"],
+                times["moe_s"],
+                times["scorer_s"],
+                len(times["scorer_keys"]),
+            )
         )
         return times
+
+    def _build_in_workers(self, use_pdl: bool, world: int) -> None:
+        """Compile the kernels of the GEMVs and MoE engines that ``prebuild_kernels`` builds next, on the rank's
+        build-pool workers all at once, and load them. The ranks that share their builds split the compiles. Without
+        workers, the kernels compile here; a kernel that this step does not build compiles on its first call."""
+        kernels = []
+        shapes = set()
+        for wk, _, push in self.projections():
+            weight = self.w[wk]
+            n, k = weight.shape
+            if (n, k, weight.dtype, push) in shapes:
+                continue
+            shapes.add((n, k, weight.dtype, push))
+            variants = _gemv_variants(n, k, push, world)
+            kernels += [
+                (mx_gemv.compiled_kernel, (key,))
+                for key in mx_gemv.compile_keys(weight, use_pdl, variants)
+            ]
+        if self.moe_layers:
+            # Every MoE layer of a token count shares one state, so the first layer's engines list each kernel.
+            i = min(self.moe_layers)
+            layers = [
+                (MOE_ENGINE.path, n, functools.partial(self._engine_layer, i, n, True))
+                for n in sorted(MOE_ENGINE.keys)
+            ] + [
+                (MOE16_ENGINE.path, n, functools.partial(self._moe16_engine_layer, i, n))
+                for n in sorted(MOE16_ENGINE.keys)
+            ]
+            for path, num_tokens, make_layer in layers:
+                try:
+                    layer = make_layer()
+                    kernels.append(layer.state.kernel_build(layer))
+                except (ImportError, RuntimeError, ValueError) as err:
+                    # The engine build in ``_prebuild_engines`` reports the error.
+                    logger.debug(
+                        f"[M3 prebuild] {path} at {num_tokens} rows: no worker build: {err}"
+                    )
+        builder = KernelBuilder.get()
+        with builder.build_pass("minimax_m3_prebuild"):
+            try:
+                builder.build_kernels(kernels)
+            except (ImportError, RuntimeError, ValueError) as err:
+                # The prebuild below compiles what is left.
+                logger.debug(f"[M3 prebuild] the worker builds stopped: {err}")
 
     # ------------------------------------------------------------------------------------------ the MoE engines
 
@@ -2023,7 +2078,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             )
             return None
 
-    def _build_engine(self, i: int, num_tokens: int, shared: bool) -> object:
+    def _engine_layer(self, i: int, num_tokens: int, shared: bool) -> object:
+        """Layer ``i``'s routed-expert engine for ``num_tokens``, on the state of the token count (made on first use);
+        its kernel compiles on its first call."""
         tensors, scale = self._expert_operands(i)
         device = tensors[0].device
         sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -2035,21 +2092,26 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             state = _ENGINE_STATES[(str(device), num_tokens, shared)] = M3MoeState(
                 device, num_tokens=num_tokens, num_ctas=sms - MOE_ENGINE_RESERVED_SMS, shared=shared
             )
-        engine = state.layer(
+        return state.layer(
             *tensors,
             self.w[f"l{i}_router_bias"].data,
             router_weight=self.w[f"l{i}_router"].data,
             fc31_input_scale=scale.reshape(1).float(),
             **kwargs,
         )
+
+    def _build_engine(self, i: int, num_tokens: int, shared: bool) -> object:
+        engine = self._engine_layer(i, num_tokens, shared)
         # Compile (first use of the state) and warm.
         m3_moe_engine(
-            torch.zeros(num_tokens, tensors[0].shape[-1] * 2, dtype=torch.bfloat16, device=device),
+            torch.zeros(num_tokens, self.hidden, dtype=torch.bfloat16, device=engine.state.device),
             engine,
         )
         return engine
 
-    def _build_moe16_engine(self, i: int, num_tokens: int) -> object:
+    def _moe16_engine_layer(self, i: int, num_tokens: int) -> object:
+        """Layer ``i``'s 9..13-row engine for ``num_tokens``, on the state of the row count (made on first use); its
+        kernel compiles on its first call."""
         tensors, scale = self._expert_operands(i)
         device = tensors[0].device
         state = _MOE16_STATES.get((str(device), num_tokens))
@@ -2057,16 +2119,19 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             state = _MOE16_STATES[(str(device), num_tokens)] = M3Moe16State(
                 device, num_tokens=num_tokens
             )
-        engine = state.layer(
+        return state.layer(
             *tensors,
             self.w[f"l{i}_router_bias"].data,
             router_weight=self.w[f"l{i}_router"].data,
             fc31_input_scale=scale.reshape(1).float(),
             shared_weights=self._shared_weights(i),
         )
+
+    def _build_moe16_engine(self, i: int, num_tokens: int) -> object:
+        engine = self._moe16_engine_layer(i, num_tokens)
         # Compile (first use of the state) and warm.
         m3_moe16_engine(
-            torch.zeros(num_tokens, tensors[0].shape[-1] * 2, dtype=torch.bfloat16, device=device),
+            torch.zeros(num_tokens, self.hidden, dtype=torch.bfloat16, device=engine.state.device),
             engine,
         )
         return engine
