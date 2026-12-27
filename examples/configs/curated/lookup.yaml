@@ -243,6 +243,12 @@
   scenario: DFlash2 with FP8 KV
   gpu_compatibility: "4x GB300"
   recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
+- model: reflection/Beam-1.0-501B-A23B-NVFP4
+  arch: BeamForCausalLM
+  config_path: examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml
+  scenario: DFlash2 with FP8 KV, CUDA graphs and overlap
+  gpu_compatibility: "4x GB300"
+  recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 - model: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
   arch: MuseSparkForConditionalGeneration
   config_path: examples/configs/curated/musespark-open.yaml

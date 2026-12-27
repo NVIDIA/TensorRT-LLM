@@ -37,11 +37,8 @@ Inputs, positions, metadata and cache are validated before any kernel
 runs; a call with T above ``max_tokens`` is rejected (the default ``MAX_NUM_TOKENS`` matches
 the supported deployment's native ``max_num_tokens``).
 
-Validation runs once per call: the step's metadata and request lengths, the token-id range (one
-device comparison read back), the cache manager's geometry once per manager. The expert
-dispatch synchronizes with the host per sparse layer. Diagnostic mode (``diagnostics``,
-``TRTLLM_MODELING_V2_VALIDATE``) adds the position and ``gather_ids`` value comparisons, the
-per-layer metadata re-checks and the per-sparse-layer router agreement across ranks.
+Each step validates request structure on the host. The admitted token range is checked on
+device, and diagnostic mode compares positions against the live device KV lengths.
 """
 
 from __future__ import annotations
@@ -55,6 +52,7 @@ from tensorrt_llm.mapping import Mapping as ParallelMapping
 
 from .. import _attention
 from .._constants import SUPPORTED_CONFIG
+from .._tp4.component_bf16 import check_eager_diagnostics
 from .component import BeamCheckpointLayoutNvfp4Sm103Tp4
 from .limits import MAX_NUM_TOKENS
 
@@ -234,18 +232,40 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         positions = position_ids.reshape(-1).to(torch.int64)
         if not self.diagnostics:
             return input_ids, positions, spans
-        expected = torch.cat([torch.arange(past, past + n, dtype=torch.int64) for past, n in spans])
-        if not torch.equal(positions, expected.to(self.device, non_blocking=True)):
-            got, start = positions.cpu(), 0
-            for i, (past, n) in enumerate(spans):
-                if not torch.equal(got[start : start + n], expected[start : start + n]):
-                    break
-                start += n
-            raise ValueError(
-                f"request {i} of the call appends tokens {past}..{past + n - 1} after {past} "
-                "cached tokens; its positions must be exactly those"
-            )
+        check_eager_diagnostics()
+        self._check_positions(positions, attn_metadata, spans)
         return input_ids, positions, spans
+
+    def _check_positions(
+        self, positions: torch.Tensor, attn_metadata: TrtllmAttentionMetadata, spans: list
+    ) -> None:
+        """Diagnostic: raise ValueError unless every request's rows sit right before its KV end.
+
+        The authority is the metadata's device KV lengths as the engine left them for this
+        forward, including corrections the host could not state when it prepared the step
+        (accepted speculative tokens under the overlap scheduler): request ``i`` with ``n_i``
+        new rows and device KV length ``L_i`` must place them at ``L_i - n_i .. L_i - 1``, in
+        order. One device comparison, read back.
+        """
+        counts = [n for _, n in spans]
+        n = torch.tensor(counts, dtype=torch.int64).to(self.device)
+        kv_lens = attn_metadata.kv_lens_cuda_runtime[: len(counts)].to(torch.int64)
+        starts = torch.repeat_interleave(kv_lens - n, n, output_size=positions.numel())
+        offsets = torch.cat([torch.arange(c, dtype=torch.int64) for c in counts])
+        expected = starts + offsets.to(self.device)
+        if torch.equal(positions, expected):
+            return
+        got, want, start = positions.cpu(), expected.cpu(), 0
+        for i, count in enumerate(counts):
+            if not torch.equal(got[start : start + count], want[start : start + count]):
+                break
+            start += count
+        past = int(want[start])
+        raise ValueError(
+            f"request {i} of the call appends {count} tokens after {past} cached tokens (device KV "
+            f"length {past + count}); its positions are {got[start : start + count].tolist()}, "
+            f"not {past}..{past + count - 1}"
+        )
 
     @torch.no_grad()
     def forward(
@@ -260,7 +280,9 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         extra_kv_tokens: int = 0,
         block_output: Optional[Callable[[int, torch.Tensor], None]] = None,
         gather_ids: Optional[torch.Tensor] = None,
+        skip_verify_row_gather: bool = False,
         return_hidden: bool = False,
+        ids_admitted: bool = False,
     ) -> Union[torch.Tensor, tuple]:
         """One engine step through all 52 layers; FP32 softcapped logits ``[R, vocab]``.
 
@@ -269,8 +291,9 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         logical layer with its kind and window, final norm, head). ``generation_rows`` and
         ``extra_kv_tokens`` state the step's speculative shape (``check_call``);
         ``block_output`` is called with each layer's completed block output. ``gather_ids``,
-        the engine's own logits rows when it states them, must name exactly the rows
-        ``logit_rows`` selects. With ``return_hidden`` the result is ``(logits, x)``, ``x``
+        when supplied, determines the logits order. Diagnostics also compare it with the
+        expected ``logit_rows``. Only the decoder can guarantee an identity gather for
+        ``skip_verify_row_gather``. With ``return_hidden`` the result is ``(logits, x)``, ``x``
         the last block's output ``[T, hidden]`` before the final norm.
         """
         self._check_usable()
@@ -285,7 +308,7 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         rows = self._select_rows(logit_rows, spans, attn_metadata.num_contexts)
         if gather_ids is not None:
             self._check_gather_ids(gather_ids, rows)
-        x = self.embed(ids)
+        x = self.embed(ids, ids_admitted=ids_admitted)
         if trace is not None:
             trace.append({"stage": "embed", "tokens": num_tokens, "requests": spans})
         for layer in range(NUM_LAYERS):
@@ -312,23 +335,32 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
                         "window": self.window if sliding else attn_metadata.max_seq_len,
                     }
                 )
-        selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
+        if gather_ids is not None:
+            # Full length alone cannot guarantee the engine's row order.
+            if skip_verify_row_gather and gather_ids.numel() == num_tokens:
+                selected = x
+            else:
+                selected = torch.index_select(x, 0, gather_ids)
+        else:
+            selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
         normed = self.final_norm(selected.contiguous())
         logits = self.head(normed)
         if trace is not None:
-            trace.append({"stage": "final_norm", "rows": rows})
+            trace.append(
+                {"stage": "final_norm", "rows": rows if gather_ids is None else gather_ids}
+            )
             trace.append({"stage": "head", "rows": len(rows), "vocab": int(logits.shape[-1])})
         return (logits, x) if return_hidden else logits
 
     def _check_gather_ids(self, gather_ids: torch.Tensor, rows: list) -> None:
-        """Raise ValueError unless the engine's ``gather_ids`` are exactly ``rows``, in order.
+        """Validate the engine index tensor and, in diagnostics, its expected order.
 
         The tensor's kind, length and device are checked on every call; its values, one
         device comparison read back, in diagnostic mode only.
         """
         if (
             not isinstance(gather_ids, torch.Tensor)
-            or gather_ids.is_floating_point()
+            or gather_ids.dtype not in (torch.int32, torch.int64)
             or gather_ids.dim() != 1
             or gather_ids.numel() != len(rows)
             or gather_ids.device != self.device
@@ -336,8 +368,8 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
             raise ValueError(
                 f"the engine gathers logits rows "
                 f"{None if not isinstance(gather_ids, torch.Tensor) else list(gather_ids.shape)} "
-                f"on {getattr(gather_ids, 'device', None)}; this step's verifier reads "
-                f"{len(rows)} rows on {self.device}"
+                f"on {getattr(gather_ids, 'device', None)}; this step's verifier needs "
+                f"{len(rows)} int32 or int64 indices on {self.device}"
             )
         if not self.diagnostics:
             return

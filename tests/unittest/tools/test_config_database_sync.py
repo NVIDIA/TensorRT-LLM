@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -265,7 +266,7 @@ class TestConfigDatabaseSync(unittest.TestCase):
         curated = REPO_ROOT / "examples/configs/curated/lookup.yaml"
         recipes = _module.CuratedRecipeList.from_yaml(curated)
         beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
-        self.assertEqual(len(beam), 2)
+        self.assertEqual(len(beam), 3)
         guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
         self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
         content = (REPO_ROOT / guide).read_text()
@@ -279,16 +280,25 @@ class TestConfigDatabaseSync(unittest.TestCase):
             checkout = Path(tmp)
             lookup = checkout / "examples/configs/curated/lookup.yaml"
             lookup.parent.mkdir(parents=True)
-            lookup.write_text(yaml.safe_dump([beam[0].model_dump()]))
+            data = [entry.model_dump() for entry in beam]
+            lookup.write_text(yaml.safe_dump(data))
+            # Installed callers can parse recipes without a checkout.
+            recipes_cls = _module.CuratedRecipeList
+            with patch.object(sys.modules[recipes_cls.__module__], "REPO_ROOT", checkout):
+                self.assertEqual(list(recipes_cls(data)), beam)
+                self.assertEqual(list(recipes_cls.from_yaml(lookup)), beam)
+
+            # The documentation generator checks both files in the lookup's checkout.
+            lookup.write_text(yaml.safe_dump(data[:1]))
             files = [checkout / guide, checkout / beam[0].config_path]
             for path in files:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-            self.assertEqual(list(_module.CuratedRecipeList.from_yaml(lookup)), [beam[0]])
+            self.assertEqual(_module.build_curated_rows(lookup), [])
             for path in files:
                 path.unlink()
                 with self.assertRaises(ValueError) as raised:
-                    _module.CuratedRecipeList.from_yaml(lookup)
+                    _module.build_curated_rows(lookup)
                 self.assertIn(
                     f"Missing recipe file: {path.relative_to(checkout)}", str(raised.exception)
                 )

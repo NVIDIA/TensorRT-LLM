@@ -71,8 +71,6 @@ def test_auto_refusal_reports_beam_target_requirements(monkeypatch):
         _router_index.modeling_v2_resolve(_config(), args)
     for reason in (
         "modeling_v2='require'",
-        "CUDA graphs",
-        "overlap scheduler",
         "max_num_tokens 8193",
     ):
         assert reason in str(error.value)
@@ -104,8 +102,6 @@ def test_require_reports_all_engine_and_dflash_refusals(monkeypatch):
         "max_draft_len 3",
         "draft_len_schedule",
         "rejection sampling",
-        "CUDA graphs",
-        "overlap scheduler",
         "max_num_tokens 0",
     ):
         assert reason in str(error.value)

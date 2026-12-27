@@ -41,7 +41,7 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase, draft_uses_target_offsets
+from .interface import SpecMetadata, SpecWorkerBase
 from .spec_tail_kernels import (
     DraftBlockPlacement,
     decode_draft_block_table,
@@ -1681,7 +1681,9 @@ class DFlashWorker(SpecWorkerBase):
         addressed through its block offsets (``kv_cache_block_offsets``): the draft KV cache manager
         is the target's. A subclass whose drafter keeps its own block tables there says no.
         """
-        return draft_uses_target_offsets(attn_metadata, draft_kv_cache_manager)
+        return draft_kv_cache_manager is not None and draft_kv_cache_manager is getattr(
+            attn_metadata, "kv_cache_manager", None
+        )
 
     def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
         """Whether the fused paged-latent preparation prepares this drafter's steps.

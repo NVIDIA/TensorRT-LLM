@@ -45,8 +45,6 @@ def test_beam_requires_v2_cache():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("cuda_graph_config", object()),
-        ("disable_overlap_scheduler", False),
         ("load_format", "dummy"),
         ("max_beam_width", 2),
         ("attn_backend", "FLASHINFER"),
@@ -62,27 +60,20 @@ def test_unsupported_engine_option_is_refused(field, value):
     assert routing.engine_refusal(NS(**{field: value})) is not None
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("graph", [None, object()])
+def test_decode_graphs_and_overlap_are_independent_options(graph, overlap):
+    assert (
+        routing.engine_refusal(NS(cuda_graph_config=graph, disable_overlap_scheduler=not overlap))
+        is None
+    )
+
+
 def test_engine_reports_all_refusals_and_accepts_auto_enum():
     load_format = Enum("LoadFormat", "AUTO DUMMY", start=0)
     assert routing.engine_refusal(NS(load_format=load_format.AUTO, max_num_tokens=8192)) is None
-    # Report graph and overlap refusals even when the token budget is unspecified.
-    refusal = routing.engine_refusal(
-        NS(
-            load_format=load_format.DUMMY,
-            max_beam_width=2,
-            cuda_graph_config=object(),
-            disable_overlap_scheduler=False,
-            max_num_tokens=None,
-        )
-    )
-    for reason in (
-        "load_format",
-        "max_beam_width",
-        "CUDA graphs",
-        "overlap scheduler",
-        "max_num_tokens",
-    ):
-        assert reason in refusal
+    refusal = routing.engine_refusal(NS(load_format=load_format.DUMMY, max_beam_width=2))
+    assert "load_format" in refusal and "max_beam_width" in refusal
 
 
 @pytest.fixture
@@ -182,7 +173,6 @@ def test_pretrained_quantization_takes_precedence_over_fallback(
 @pytest.mark.parametrize(
     "field,value,message",
     [
-        ("cuda_graph_config", object(), "CUDA graphs are not supported by this eager Beam target"),
         ("torch_compile_config", object(), "torch_compile_config must be None"),
         ("prefill_cuda_graph_backend", "piecewise", "prefill_cuda_graph_backend must be disabled"),
         ("prefill_cuda_graph_backend", "breakable", "prefill_cuda_graph_backend must be disabled"),
@@ -190,11 +180,6 @@ def test_pretrained_quantization_takes_precedence_over_fallback(
             "prefill_cuda_graph_backend",
             Enum("PrefillBackend", {"BREAKABLE": "breakable"})["BREAKABLE"],
             "prefill_cuda_graph_backend must be disabled",
-        ),
-        (
-            "disable_overlap_scheduler",
-            False,
-            "the overlap scheduler is not supported by this eager Beam target",
         ),
         ("load_format", "dummy", "load_format must be auto"),
         ("max_beam_width", 2, "max_beam_width must be 1"),

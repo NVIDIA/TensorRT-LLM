@@ -180,25 +180,35 @@ def test_aggregated_nvfp4_target_builds_native_buffers_with_bf16_draft() -> None
     assert groups == [target_groups, target_groups, draft_groups, draft_groups]
 
 
-def test_swa_scratch_stays_on_the_target_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    layout = _model_config(kv_heads=8, head_dim=128)
-    creator = _creator(is_disagg=False, target=layout, draft=layout)
+@pytest.mark.parametrize("is_disagg", [False, True])
+def test_swa_scratch_does_not_block_hosted_draft_kv(
+    monkeypatch: pytest.MonkeyPatch, is_disagg: bool
+) -> None:
+    monkeypatch.delenv(_SHARED_DRAFT_KV_ENV, raising=False)
+    target = _model_config(kv_heads=8, head_dim=128)
+    draft = _model_config(kv_heads=8, head_dim=128)
+    draft.pretrained_config.sliding_window = 128
+    creator = _creator(is_disagg=is_disagg, target=target, draft=draft, draft_windows=[128])
+    creator._kv_cache_manager_cls = MiniMaxM3KVCacheManagerV2
+    creator._sparse_attention_config = SimpleNamespace(implementation="msa")
     creator._kv_cache_config = KvCacheConfig(enable_swa_scratch_reuse=True)
-    config = creator._kv_cache_config
-    assert "enable_swa_scratch_reuse" in creator._dflash_unify_blocker()
-    assert creator._build_unified_dflash_layer_specs(config) == ()
+    assert creator._should_unify_dflash_kv_cache()
+    assert not creator._should_create_separate_draft_kv_cache()
+    creator._max_seq_len = 128
+    specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
+    assert [s.sliding_window_size for s in specs] == [None, None, 128, 128]
+
+
+def test_swa_scratch_stays_off_a_separate_draft_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0")
+    layout = _model_config(kv_heads=8, head_dim=128)
+    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    config = KvCacheConfig(enable_swa_scratch_reuse=True)
+    creator._kv_cache_config = config
+    assert not creator._should_unify_dflash_kv_cache()
     draft_config = creator._get_one_model_draft_kv_cache_config(config, creator._max_seq_len)
     assert not draft_config.enable_swa_scratch_reuse
     assert config.enable_swa_scratch_reuse
-
-    creator = _creator(is_disagg=True, target=layout, draft=layout)
-    creator._kv_cache_config = config
-    for setting in ("auto", "1"):
-        monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, setting)
-        with pytest.raises(ValueError, match="enable_swa_scratch_reuse"):
-            creator._should_unify_dflash_kv_cache()
-    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0")
-    assert not creator._should_unify_dflash_kv_cache()
 
 
 @pytest.mark.parametrize(
@@ -1016,42 +1026,34 @@ def test_draft_request_cleanup_and_forward_view(layout):
         DummyRequestFactory,
     )
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType as Kind
-    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase, draft_uses_target_offsets
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
     from tensorrt_llm._torch.speculative.utils import get_draft_kv_for_metadata
 
-    target = SimpleNamespace(
-        free_resources=Mock(),
-        holds_draft_layers=layout in ("shared", "shared_view", "registered_target"),
-    )
+    target = object.__new__(KVCacheManagerV2)
+    target.layer_specs = None
+    target.free_resources = Mock()
+    if layout in ("shared", "shared_view", "registered_target"):
+        target._appended_draft_layer_specs = {0: Mock()}
     private = SimpleNamespace(free_resources=Mock()) if layout == "dedicated" else None
-    # A distinct forward view can delegate cleanup to the target. A second free is observable.
+    # A distinct view needs its own offsets even if it delegates cleanup to the target.
     view = SimpleNamespace(free_resources=target.free_resources)
-    target_view = {
-        "shared": target,
-        "registered_target": target,
-        "shared_view": view,
-        "backend_view": view,
-    }.get(layout)
-    target.get_draft_kv_cache_view = lambda: target_view
+    if layout in ("shared_view", "backend_view"):
+        target.get_draft_kv_cache_view = lambda: view
     managers = {
         Kind.KV_CACHE_MANAGER: target,
         Kind.DRAFT_KV_CACHE_MANAGER: target if layout == "registered_target" else private,
     }
     registry = SimpleNamespace(get_resource_manager=managers.get)
     spec = SimpleNamespace(spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
-    worker = SimpleNamespace(use_separate_draft_kv_cache=True)
-    forward = SpecWorkerBase.get_draft_kv_cache_manager(worker, registry)
-    assert forward is (private or target_view)
-    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=private)
-    if layout == "shared_view":
-        # Forward accessors may return a fresh adapter each time.
-        target.get_draft_kv_cache_view = lambda: SimpleNamespace(
-            free_resources=target.free_resources
-        )
-    assert draft_uses_target_offsets(metadata, forward) is target.holds_draft_layers
-    assert get_draft_kv_for_metadata(spec, registry) is (
-        view if layout == "backend_view" else private
-    )
+    worker = object.__new__(DFlashWorker)
+    worker.use_separate_draft_kv_cache = True
+    forward = worker.get_draft_kv_cache_manager(registry)
+    uses_target = layout in ("shared", "registered_target")
+    expected = view if layout in ("shared_view", "backend_view") else private
+    assert forward is (target if uses_target else expected)
+    assert get_draft_kv_for_metadata(spec, registry) is expected
+    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=expected)
+    assert worker._reads_shared_manager_offsets(forward, metadata) is uses_target
 
     factory = object.__new__(DummyRequestFactory)
     factory._config = SimpleNamespace(spec_config=spec)

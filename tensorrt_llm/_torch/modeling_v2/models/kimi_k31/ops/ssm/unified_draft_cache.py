@@ -1438,10 +1438,6 @@ class UnifiedDraftCacheMixin:
                 + f" (draft window {self.draft_window_size})."
             )
 
-    @property
-    def holds_draft_layers(self) -> bool:
-        return self.has_standalone_draft_cache or super().holds_draft_layers
-
     def get_draft_kv_cache_view(self):
         """This manager when it holds the standalone draft layers.
 

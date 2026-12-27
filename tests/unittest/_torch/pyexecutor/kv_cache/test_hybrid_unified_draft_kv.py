@@ -554,6 +554,7 @@ def test_base_manager_hooks_read_appended_draft_specs():
     manager.pp_layers = [0, 1, 6]
     manager.layer_offsets = {0: 0, 1: 1, 6: 2}
     manager._legacy_draft_layer_ids = set()
+    assert manager.get_draft_kv_cache_view() is None
     manager._appended_draft_layer_specs = {2: _draft_spec(6)}
 
     assert manager.get_layer_owner(6) is KVCacheLayerOwner.DRAFT
