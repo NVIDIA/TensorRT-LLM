@@ -340,6 +340,49 @@ def test_attach_final_readback_fills_late_owner_without_sentinel():
     assert rc._pfx_misses == 0
 
 
+class _ScopedCtxReq(_CtxReq):
+    """A context request whose KV reuse key covers more than its token ids."""
+
+    def __init__(self, rid, toks, prepop=0, lora_task_id=None, image=None, image_start=0):
+        super().__init__(rid, toks, prepop)
+        self.lora_task_id = lora_task_id
+        self.multimodal_hashes = None if image is None else [[image] * 8]
+        self.multimodal_positions = None if image is None else [image_start]
+
+
+def _run_prefill(rc, req, route_base):
+    """Capture ``req``'s own rows past its KV hit and publish them as finish_forward does."""
+    rc.prepare(_Batch(ctx=[req]), 4)
+    for p in range(req.prepopulated_prompt_len, req.py_prompt_len):
+        rc._store.setdefault(req.py_request_id, {})[p] = _row(route_base + p)
+    rc._incremental_populate()
+
+
+@pytest.mark.parametrize(
+    "scope, other_scope, shared_positions",
+    [
+        # One image after 4 text tokens: only the text before it keys alike.
+        ({"image": 1, "image_start": 4}, {"image": 2, "image_start": 4}, 4),
+        # A LoRA task keys the whole prompt.
+        ({"lora_task_id": 1}, {"lora_task_id": 2}, 0),
+    ],
+)
+def test_prefix_hit_reads_back_only_routes_of_the_same_kv_key(scope, other_scope, shared_positions):
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 4, shared_capacity=64)
+    toks = [5, 6, 7, 8] + [99] * 8  # equal token ids for every request below
+    _run_prefill(rc, _ScopedCtxReq(1, toks, **scope), route_base=100)
+    # Different media or adapter: no KV hit, so this request computes every route.
+    _run_prefill(rc, _ScopedCtxReq(2, toks, **other_scope), route_base=200)
+    # A sibling of request 2 hits its KV for 8 tokens and reads those routes back.
+    sibling = _ScopedCtxReq(3, toks, prepop=8, **other_scope)
+    rc.prepare(_Batch(ctx=[sibling]), 4)
+    assert 3 in rc._readback_done
+    for p in range(8):
+        owner_base = 100 if p < shared_positions else 200
+        assert torch.equal(rc._store[3][p], _row(owner_base + p)), p
+
+
 def test_internal_gap_at_or_above_reused_prefix_still_raises():
     rc = RouteCapture(rank=0)
     rc._store[3] = {0: _row(1), 1: _row(2), 3: _row(4)}
