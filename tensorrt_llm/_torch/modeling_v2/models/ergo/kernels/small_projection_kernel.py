@@ -45,10 +45,12 @@ class ErgoSmallProjectionKernel:
     """Compute 128 output channels per CTA. Tokens form the N dimension.
 
     Output projections use a single CTA per tile. The shared up and router projections
-    share a cooperative grid with eleven K partitions per tile. The final four warps
+    share a grid with eleven K partitions per tile. The final four warps
     reduce those partitions in a fixed order. The shared rows leave as `relu(x)^2` of their
     BF16 rounding, squared in FP32; the router logits stay FP32.
     With `qkv`, the same partitioned grid projects onto the 1280 QKV rows in BF16.
+    Without `cooperative`, the partitioned grid's CTAs become resident one by one, so those that fit
+    beside the previous grid's tail stage their weights early.
     """
 
     def __init__(
@@ -58,12 +60,16 @@ class ErgoSmallProjectionKernel:
         input_width: int = INPUT_WIDTH,
         qkv: bool = False,
         ring_bytes: int = RING_BYTES,
+        cooperative: bool = True,
     ) -> None:
         self.enable_pdl = enable_pdl
         self.rows = rows
         self.k = input_width
         self.joint = self.k == OUTPUT_WIDTH
         assert not qkv or self.joint
+        # Partitions wait only for their tile's other partitions. A dependent grid launches only
+        # once every CTA has issued its loads, so all CTAs become resident without gang scheduling.
+        self.cooperative = cooperative
         # Output channels written in BF16; the router channels after them are FP32 logits.
         self.bf16_width = QKV_WIDTH if qkv else SHARED
         self.qkv = qkv
@@ -117,7 +123,7 @@ class ErgoSmallProjectionKernel:
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.enable_pdl,
-            cooperative=self.joint,
+            cooperative=self.joint and self.cooperative,
             min_blocks_per_mp=1,
         )
 

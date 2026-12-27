@@ -74,6 +74,25 @@ def test_short_ring_matches_full_ring() -> None:
         assert torch.equal(full.qkv(x, qkv.t()), short.qkv(x, qkv.t()))
 
 
+def test_loose_joint_matches_cooperative() -> None:
+    """The TEP8 joint grids of five to ten requests give the same bits without gang scheduling."""
+    rows = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
+    device = torch.device("cuda")
+    gang = SharedProjectionPlan(device, rows)
+    loose = SharedProjectionPlan(device, rows, loose_rows=rows)
+    rng = torch.Generator(device="cuda").manual_seed(37)
+    up = (0.02 * torch.randn(1024, 8192, device="cuda", generator=rng)).bfloat16()
+    router = (0.02 * torch.randn(256, 8192, device="cuda", generator=rng)).bfloat16()
+    for n in rows:
+        x = torch.randn(n, 8192, device="cuda", generator=rng).bfloat16()
+        a = gang.up_router(x, up.t(), router)
+        # Repeated launches reuse the counters that the previous grid re-armed.
+        for _ in range(3):
+            b = loose.up_router(x, up.t(), router)
+            assert all(torch.equal(p, q) for p, q in zip(a, b, strict=True))
+    assert not loose.counters.any()
+
+
 @pytest.mark.parametrize("cell", ergo_prefetch_weights.CELLS, ids=lambda cell: cell.why)
 def test_prefetch_preserves_weights(cell, certifying) -> None:  # noqa: F811
     certifying(ergo_prefetch_weights)

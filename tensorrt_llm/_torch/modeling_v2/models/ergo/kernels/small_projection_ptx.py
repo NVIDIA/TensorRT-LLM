@@ -85,7 +85,7 @@ def st_g_bf16(addr: Int64, v: Float32, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def wait_for_splits(addr: Int64, splits: Uint32, *, loc=None, ip=None) -> None:
-    """Acquire all partials for one output tile. Trap on a stalled cooperative grid."""
+    """Acquire all partials for one output tile. Trap if they do not arrive within 30 s."""
     _asm(
         None,
         _ir((Int64(addr), Uint32(splits)), loc, ip),

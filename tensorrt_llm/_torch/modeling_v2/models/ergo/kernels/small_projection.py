@@ -32,11 +32,16 @@ FIT_RING_BYTES = 200 * 1024
 
 
 def _compile(
-    rows: int, width: int, enable_pdl: bool, qkv: bool = False, ring_bytes: int = RING_BYTES
+    rows: int,
+    width: int,
+    enable_pdl: bool,
+    qkv: bool = False,
+    ring_bytes: int = RING_BYTES,
+    cooperative: bool = True,
 ):
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     return cute.compile(
-        ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv, ring_bytes),
+        ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv, ring_bytes, cooperative),
         *([Int64(0)] * 7),
         stream,
     )
@@ -123,13 +128,14 @@ class SharedProjectionPlan:
         qkv_rows: range = range(0),
         output_rows: range = range(0),
         fit_rows: range = range(0),
+        loose_rows: range = range(0),
     ) -> "SharedProjectionPlan | None":
         """Prepare the local workspace only for supported devices and matrix layouts.
 
         Steps of `route_rows` rows route from the joint projection, and one launch projects
         their shared rows down. Steps of `qkv_rows` rows also project QKV, and steps of
         `output_rows` rows the attention output. The joint and QKV grids of `fit_rows` stage a
-        ring of `FIT_RING_BYTES`.
+        ring of `FIT_RING_BYTES`. The joint grids of `loose_rows` launch without gang scheduling.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -149,7 +155,7 @@ class SharedProjectionPlan:
         if not eligible:
             return None
         with torch.cuda.device(device):
-            return cls(device, route_rows, qkv_rows, output_rows, fit_rows)
+            return cls(device, route_rows, qkv_rows, output_rows, fit_rows, loose_rows)
 
     def __init__(
         self,
@@ -158,6 +164,7 @@ class SharedProjectionPlan:
         qkv_rows: range = range(0),
         output_rows: range = range(0),
         fit_rows: range = range(0),
+        loose_rows: range = range(0),
     ) -> None:
         self.route_rows = route_rows
         self.qkv_rows = qkv_rows
@@ -167,7 +174,10 @@ class SharedProjectionPlan:
         def ring(n: int) -> int:
             return FIT_RING_BYTES if n in fit_rows else RING_BYTES
 
-        self._up = {n: _compile(n, OUTPUT_WIDTH, True, ring_bytes=ring(n)) for n in route_rows}
+        self._up = {
+            n: _compile(n, OUTPUT_WIDTH, True, ring_bytes=ring(n), cooperative=n not in loose_rows)
+            for n in route_rows
+        }
         self._route = {n: _compile_route(n) for n in route_rows}
         self._qkv = {
             n: _compile(n, OUTPUT_WIDTH, True, qkv=True, ring_bytes=ring(n)) for n in qkv_rows

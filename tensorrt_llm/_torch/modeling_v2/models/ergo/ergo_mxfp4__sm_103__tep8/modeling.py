@@ -44,6 +44,9 @@ if TYPE_CHECKING:
 _MAX_VERIFY = 16
 # The fused sliding kernel holds one SM per CTA, so its clusters fit one wave up to ten requests.
 _MAX_FUSED_SLIDING = 10
+# At five to ten requests, the joint projection's CTAs that fit beside the whole-row attention join
+# stage their weights under the join. They do not wait for room for the whole grid.
+_LOOSE_JOINT_ROWS = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
 
 
 def _verify_requests(capacity: int | None) -> int:
@@ -196,7 +199,13 @@ class DecodeTarget(PagedTarget):
 
                 # At two to four requests the joint and QKV grids fit beside the short joins' CTAs.
                 self._shared_projection = SharedProjectionPlan.build(
-                    device, layers, route_rows, qkv_rows, output_rows, fit_rows=qkv_rows
+                    device,
+                    layers,
+                    route_rows,
+                    qkv_rows,
+                    output_rows,
+                    fit_rows=qkv_rows,
+                    loose_rows=_LOOSE_JOINT_ROWS,
                 )
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 if (
