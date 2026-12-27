@@ -84,11 +84,8 @@ def test_mla_decode_split_kv_is_a_bounded_power_of_two() -> None:
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
-def test_mla_decode_uniform_split_cap_follows_kernel_dtype(monkeypatch) -> None:
-    """The fp8 kernel admits uniform splits up to ``_MAX_SPLIT_KV`` (its
-    measured SM100 win region extends to a full wave of clusters), while the
-    fp16/bf16 kernel keeps its pre-existing 32 cap, so ``default_tactic``
-    must clamp per kernel dtype."""
+def test_mla_decode_uniform_split_cap_follows_kernel_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a single FP8 query tile can use the 64-slot default grid."""
     import cutlass
 
     runner_cls = _mla_decode_runner_cls()
@@ -105,29 +102,40 @@ def test_mla_decode_uniform_split_cap_follows_kernel_dtype(monkeypatch) -> None:
     # More than one query-tile row: the default grid keeps the multi-row cap
     # (a larger grid's empty plan slots cost more than they ever recover).
     assert fp8.default_tactic(4)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
+    two_tiles = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=2, page_size=32)
+    assert runner_cls.get_num_q_tiles(128, 2) == 2
+    assert two_tiles.default_tactic(1)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
-def test_mla_decode_multi_row_tiles_keep_the_multi_row_split_cap(monkeypatch) -> None:
-    """A single batch whose query rows span two M tiles (B == 1, B*S != 1)
-    stays under the multi-row cap even on the fp8 kernel whose cap is 64.
-
-    ``get_default_split_kv`` widens to ``_MAX_SPLIT_KV`` only for a lone
-    query-tile row (B * num_q_tiles == 1); any larger row count must clamp to
-    ``_MULTI_ROW_MAX_SPLIT_KV`` so the grid isn't over-provisioned for the
-    batch's dominant single-tile rows. num_heads=128, seq_len_q=2 packs the
-    256 query rows into two 128-row M tiles.
-    """
+def test_fp8_mla_split_limits() -> None:
     import cutlass
 
-    runner_cls = _mla_decode_runner_cls()
-    monkeypatch.setattr(runner_cls, "_get_max_active_blocks", classmethod(lambda cls: 296))
-    fp8 = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=2, page_size=32)
-    assert runner_cls.get_num_q_tiles(128, 2) == 2
-    assert fp8.default_tactic(1)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
-    # The widening still applies to a true single-tile request.
-    fp8_s1 = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=1, page_size=32)
-    assert fp8_s1.default_tactic(1)[2] == runner_cls._MAX_SPLIT_KV
+    from tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_decode_fp8 import (
+        BlackwellMultiHeadLatentAttentionForwardFP8 as FP8,
+    )
+
+    config = dict(
+        B=1,
+        S=1,
+        K=65536,
+        H=128,
+        L=512,
+        R=64,
+        in_dtype=cutlass.Float8E4M3FN,
+        out_dtype=cutlass.BFloat16,
+        acc_dtype=cutlass.Float32,
+        lse_dtype=cutlass.Float32,
+        mma_qk_tiler_mn=(128, 128),
+        mma_pv_tiler_mn=(128, 256),
+        is_persistent=False,
+        is_var_seq=True,
+        is_var_split_kv=False,
+        page_size=64,
+    )
+    assert FP8.can_implement(**config, split_kv=64)
+    assert not FP8.can_implement(**config, split_kv=65)
+    assert [FP8.get_reducer_d_tiles(rows, 148) for rows in (32, 64, 256)] == [4, 2, 1]
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")

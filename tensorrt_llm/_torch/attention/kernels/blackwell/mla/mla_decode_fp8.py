@@ -179,7 +179,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             capacity when ``is_var_q`` is enabled. Combined with ``num_heads``
             to define the scheduler's flattened query-row extent.
         :type seq_len_q: int
-        :param reducer_d_tiles: Number of independent D bands reduced per row.
+        :param reducer_d_tiles: Maximum number of independent D bands per row.
         :type reducer_d_tiles: int
         :param reducer_max_splits: Compile-time reducer capacity. Direct users
             retain the generic 256-split capacity by default; callers choosing
@@ -234,7 +234,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         if reducer_d_tiles not in (1, 2, 4):
             raise ValueError(f"unsupported reducer_d_tiles={reducer_d_tiles}")
         self.reducer_d_tiles = reducer_d_tiles
-        self.reducer_d_tile = self.latent_dim // reducer_d_tiles
         mma_qk_tiler_k = self.rope_dim * 2
         self.mma_qk_tiler = (
             self.mma_qk_tiler_mn[0],
@@ -304,14 +303,11 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         self.epilogue_exchange_sync_bar = pipeline.NamedBarrier(
             barrier_id=4,
             num_threads=(self.threads_per_warp * self.num_compute_warps))
-        # Pingpong order barriers (OrderedSequenceBarrier<1,2> pattern). Each
-        # group waits on its own bar via arrive_and_wait (= bar.sync); the OTHER
-        # group signals via split-phase .arrive() (non-blocking). num_threads
-        # MUST cover both groups (256 = wait-side 128 + signal-side 128) so the
-        # bar releases only after BOTH have arrived - that's the cross-group
-        # serialization that gives the TMEM peer-read its happens-before.
-        # Init-phase trick: g1 pre-arrives bar_0 once at warp setup so g0's
-        # first arrive_and_wait completes without waiting for g1's loop arrive.
+        # Order barriers guard the SMEM row maxima, sum barriers guard
+        # the TMEM row sums. Each counts both groups (128 threads each).
+        # For each work item group 1 seeds -inf and zero (sum slot 3),
+        # then signals both group-0 barriers. The last tile's owner waits
+        # on both exchanges before either group can reuse the buffers.
         self.softmax_order_bar_0 = pipeline.NamedBarrier(
             barrier_id=5,
             num_threads=(self.threads_per_warp * self.num_total_compute_warps),
@@ -333,6 +329,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         self.init_row_max = -float("inf")
         # TMEM corr stage: 4 32-bit cols (row_sum, row_max, corr, no_corr).
         self.tmem_corr_stage_cols = 4
+
+    @staticmethod
+    def get_reducer_d_tiles(rows_per_request: int, num_sms: int) -> int:
+        """Maximum FP8 D bands per row before applying the runtime batch limit."""
+        if rows_per_request * 3 < num_sms:
+            return 4
+        if rows_per_request < num_sms:
+            return 2
+        return 1
 
     def _setup_attributes(self):
         """Set up configurations and parameters for the MLA kernel operation.
@@ -1129,41 +1134,35 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             min_blocks_per_mp=1,
         )
         if cutlass.const_expr(acc_o is not None):
+            lse_arg = lse_unpacked
             if cutlass.const_expr(self.emit_softmax_stats):
-                reduction_kernel = self.reduction_kernel(
-                    o_unpacked,
-                    (lse_unpacked, softmax_stats_unpacked),
-                    acc_o,
-                    acc_lse,
-                    split_kv,
-                    cache_seqs,
-                    kv_bounds,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                )
+                lse_arg = (lse_unpacked, softmax_stats_unpacked)
+            args = (o_unpacked, lse_arg, acc_o, acc_lse, split_kv, cache_seqs,
+                    kv_bounds, cum_seq_lens_q, block_split_kvs)
+            # The batch is dynamic in the cached runner. Limit the banded
+            # grid to six 128-thread CTAs per active SM: above this point
+            # repeating the LSE reduction costs more than splitting D saves.
+            rows = runtime_batch_size * self.seq_len_q * self.num_heads
+            active_sms = self.max_active_clusters * self.cluster_shape_mnk[0]
+            if cutlass.const_expr(self.reducer_d_tiles == 1):
+                self._launch_reduction(args, runtime_batch_size, stream, 1)
             else:
-                reduction_kernel = self.reduction_kernel(
-                    o_unpacked,
-                    lse_unpacked,
-                    acc_o,
-                    acc_lse,
-                    split_kv,
-                    cache_seqs,
-                    kv_bounds,
-                    cum_seq_lens_q,
-                    block_split_kvs,
-                )
-            reduction_kernel.launch(
-                grid=(
-                    o_unpacked.shape[0] * self.reducer_d_tiles,
-                    self.seq_len_q,
-                    runtime_batch_size,
-                ),
-                block=[self.threads_per_warp * self.num_compute_warps, 1, 1],
-                smem=self.reducer_max_splits * self.acc_dtype.width // 8,
-                stream=stream,
-                min_blocks_per_mp=1,
-            )
+                if rows * self.reducer_d_tiles <= 6 * active_sms:
+                    self._launch_reduction(args, runtime_batch_size, stream,
+                                           self.reducer_d_tiles)
+                else:
+                    self._launch_reduction(args, runtime_batch_size, stream, 1)
+
+    @cute.jit
+    def _launch_reduction(self, args: tuple, batch_size: cutlass.Int32,
+                          stream: cuda.CUstream, d_tiles: cutlass.Constexpr):
+        self.reduction_kernel(*args, d_tiles).launch(
+            grid=(args[0].shape[0] * d_tiles, self.seq_len_q, batch_size),
+            block=[self.threads_per_warp * self.num_compute_warps, 1, 1],
+            smem=self.reducer_max_splits * self.acc_dtype.width // 8,
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
 
     @cute.jit
     def make_paged_tiled_tma_atom(
@@ -2044,6 +2043,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         kv_bounds: Optional[cute.Tensor],
         cum_seq_lens_q: Optional[cute.Tensor],
         block_split_kvs: cute.Tensor,
+        d_tiles: cutlass.Constexpr,
     ):
         """The reduction kernel for Multi-Head Latent Attention (MLA) that combines intermediate results
         from multiple split_kv blocks into final outputs.
@@ -2072,8 +2072,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         bidx, bidy, bidz = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         # Reducer blocks cover one D band of one logical output row.
-        d_tile_idx = bidx % self.reducer_d_tiles
-        head_idx = bidx // self.reducer_d_tiles
+        d_tile = self.latent_dim // d_tiles
+        d_tile_idx = bidx % d_tiles
+        head_idx = bidx // d_tiles
         q_begin = cutlass.Int32(0)
         q_len = cutlass.Int32(self.seq_len_q)
         is_active = True
@@ -2189,7 +2190,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 pipeline.sync(barrier_id=4)
 
                 elements_per_thread = cute.ceil_div(
-                    self.reducer_d_tile,
+                    d_tile,
                     self.threads_per_warp * self.num_compute_warps,
                 )
                 # FP8 register fragments need a full 32-bit pack. D-split reducers
@@ -2204,8 +2205,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 rO = cute.make_rmem_tensor(cute.make_layout(fragment_elements),
                                            self.o_dtype)
                 rAccO.fill(0.0)
-                base_idx = (d_tile_idx * self.reducer_d_tile +
-                            tidx * elements_per_thread)
+                base_idx = (d_tile_idx * d_tile + tidx * elements_per_thread)
                 for i in range(local_split_kv):
                     scale_i = smem_lse_scale[i]
                     for j in cutlass.range_constexpr(elements_per_thread):
@@ -3102,11 +3102,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
         k_tile_total = cute.ceil_div(common_params.K, self.mma_qk_tiler[1])
 
-        # 2softmax: row_max initialised from the init seed (-inf), matching the
-        # g1 pre-loop SMEM/TMEM seed so tile 0 computes the online identity.
-        row_max = self.acc_dtype(self.init_row_max)
-        row_sum = self.acc_dtype(0)
-        correction_factor = self.acc_dtype(1)
         k_tile_count_init = k_tile_count
         odd_k_tile = k_tile_count_init % 2 == 1
         # 2softmax: g0 takes even k-tiles, g1 takes odd k-tiles. g1 advances all
@@ -3121,6 +3116,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
         local_tidx = common_params.tidx % (self.num_compute_warps *
                                            self.threads_per_warp)
+        # Alternate the two slots owned by each group so a new sum
+        # never overwrites the slot used by the preceding peer load.
         peer_parity = cutlass.Int32(0)
         if cutlass.const_expr(is_second_compute_warp):
             common_params.smem_peer_max[self.num_compute_warps *
@@ -3180,9 +3177,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 mma_s_consumer_state,
                 p_mma_producer_state,
                 p_cor_producer_state,
-                row_max,
-                row_sum,
-                correction_factor,
             ) = self.softmax(
                 common_params,
                 softmax_params,
@@ -3190,9 +3184,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 mma_s_consumer_state,
                 p_mma_producer_state,
                 p_cor_producer_state,
-                row_max,
-                row_sum,
-                correction_factor,
                 peer_parity,
                 is_second_compute_warp,
                 False,
@@ -3222,9 +3213,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 mma_s_consumer_state,
                 p_mma_producer_state,
                 p_cor_producer_state,
-                row_max,
-                row_sum,
-                correction_factor,
             ) = self.softmax(
                 common_params,
                 softmax_params,
@@ -3232,9 +3220,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 mma_s_consumer_state,
                 p_mma_producer_state,
                 p_cor_producer_state,
-                row_max,
-                row_sum,
-                correction_factor,
                 peer_parity,
                 is_second_compute_warp,
                 k_index >= first_mask_tile_idx,
@@ -3392,8 +3377,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tStS = cute.make_tensor(common_params.tmem_ptr, tStS_layout)
         tAcc = tStS[(None, None), 0, 0, 0]
         peer_layout = cute.make_layout(
-            (tAcc.shape[0], 1, 4),
-            stride=(tAcc.stride[0], 1, 1),
+            (tAcc.shape[0], (1, tAcc.shape[1][1]), 4),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]), 1),
         )
         tPeer = cute.make_tensor(common_params.tmem_ptr + self.peer_sum_offset,
                                  peer_layout)
@@ -3425,8 +3410,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tStS = cute.make_tensor(common_params.tmem_ptr, tStS_layout)
         tAcc = tStS[(None, None), 0, 0, 0]
         peer_layout = cute.make_layout(
-            (tAcc.shape[0], 1, 4),
-            stride=(tAcc.stride[0], 1, 1),
+            (tAcc.shape[0], (1, tAcc.shape[1][1]), 4),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]), 1),
         )
         tPeer = cute.make_tensor(common_params.tmem_ptr + self.peer_sum_offset,
                                  peer_layout)
@@ -3452,9 +3437,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         mma_s_consumer_state: pipeline.PipelineState,
         p_mma_producer_state: pipeline.PipelineState,
         p_cor_producer_state: pipeline.PipelineState,
-        row_max: cutlass.Float32,
-        row_sum: cutlass.Float32,
-        correction_factor: cutlass.Float32,
         peer_parity: cutlass.Int32,
         is_second_compute_warp: bool,
         apply_mask: bool,
@@ -3464,11 +3446,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             pipeline.PipelineState,
             pipeline.PipelineState,
             pipeline.PipelineState,
-            cutlass.Float32,
-            cutlass.Float32,
-            cutlass.Float32,
     ]:
-        """Softmax for one k-tile. Updates the related pipeline states and returns the computed results.
+        """Compute softmax for one K tile and advance the pipeline states.
 
         :param common_params: The common parameters
         :type common_params: SimpleNamespace
@@ -3482,12 +3461,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         :type p_mma_producer_state: pipeline.PipelineState
         :param p_cor_producer_state: The P correction producer state
         :type p_cor_producer_state: pipeline.PipelineState
-        :param row_max: The row max
-        :type row_max: cutlass.Float32
-        :param row_sum: The row sum
-        :type row_sum: cutlass.Float32
-        :param correction_factor: The correction factor
-        :type correction_factor: cutlass.Float32
+        :param peer_parity: Alternating TMEM row-sum slot within each group.
+        :type peer_parity: cutlass.Int32
         :param apply_mask: Whether the tile needs K-bound / causal masking (Python bool
             for the unmasked/masked bulk loops; runtime cutlass.Boolean for a
             work-split final tile at the exact per-query-tile mask boundary).
@@ -3498,8 +3473,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             in the logical work item's cross-group order chain
         :type is_order_chain_last_tile: cutlass.Boolean
 
-        :return: The MMA s consumer state, the P MMA producer state, the P correction producer state, the row max, the row sum, and the correction factor
-        :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState, pipeline.PipelineState, cutlass.Float32, cutlass.Float32, cutlass.Float32]
+        :return: The MMA s consumer state, the P MMA producer state and the P correction producer state
+        :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState, pipeline.PipelineState]
         """
 
         softmax_exchange_sync_bar = (self.softmax_exchange_sync_bar_1
@@ -3802,9 +3777,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             mma_s_consumer_state,
             p_mma_producer_state,
             p_cor_producer_state,
-            row_max_new,
-            row_sum,
-            correction_factor,
         )
 
     @cute.jit
@@ -4637,10 +4609,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         if K <= 0:
             return False
 
-        # Splits beyond one wave of clusters only add launch and reduction
-        # overhead. 64 covers the measured win region on SM100 (see #20510):
-        # small decode batches keep gaining up to a full wave of 2-CTA
-        # clusters, while the reduction kernel amortizes the extra partials.
+        # The FP8 reducer accepts up to 64 uniform partials.
         if split_kv < 1 or split_kv > 64:
             return False
 
@@ -5128,14 +5097,8 @@ def run(
                                                   split_kv, acc_dtype)
 
     num_sms = hardware_info.get_device_multiprocessor_count()
-    reducer_rows = batch_size * seq_len_q * num_heads
-    reducer_d_tiles = 1
-    best_waves = ceil_div(reducer_rows, num_sms)
-    if reducer_rows < num_sms and split_kv > 1:
-        for d_tiles in (2, 4):
-            waves = ceil_div(reducer_rows * d_tiles, num_sms)
-            if d_tiles <= split_kv and waves * reducer_d_tiles < best_waves * d_tiles:
-                reducer_d_tiles, best_waves = d_tiles, waves
+    reducer_d_tiles = BlackwellMultiHeadLatentAttentionForwardFP8.get_reducer_d_tiles(
+        seq_len_q * num_heads, num_sms)
     reducer_max_splits = MAX_SPLITS if is_var_split_kv or split_kv > 32 else 32
     if split_kv > reducer_max_splits:
         raise ValueError("resolved split count exceeds reducer capacity")

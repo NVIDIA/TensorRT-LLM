@@ -13208,9 +13208,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         _MMA_TILE_M = 128
         _MAX_SPLIT_KV = 64
-        # Default-grid cap for batches with more than one query-tile row: the
-        # per-request split plan rarely exceeds it there, and the empty slots
-        # of a larger grid cost ~3-4% (measured on SM100, see #20510).
+        _HALF_MAX_SPLIT_KV = 32
+        # Limit unused plan slots when multiple query tiles share the grid.
         _MULTI_ROW_MAX_SPLIT_KV = 32
         # CTA waves the split targets: with one wave, the longest request of a
         # skewed decode batch sets the kernel time.
@@ -13282,28 +13281,25 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return ceil_div(num_heads * seq_len_q, cls._MMA_TILE_M)
 
         @classmethod
+        def get_plan_split_cap(cls, query_tiles: int, is_fp8: bool) -> int:
+            if not is_fp8:
+                return cls._HALF_MAX_SPLIT_KV
+            return cls._MAX_SPLIT_KV if query_tiles == 1 else cls._MULTI_ROW_MAX_SPLIT_KV
+
+        @classmethod
         def get_default_split_kv(cls, B: int, S: int,
                                  max_active_blocks: int) -> int:
             """~_SPLIT_KV_WAVES waves of (2, B * S, split_kv) CTAs, as a power of
             two; ``S`` is the number of packed query tiles per request."""
             target = cls._SPLIT_KV_WAVES * max_active_blocks / (2 * B * S)
-            # A single query-tile row (B * S == 1) is the only grid whose
-            # per-request plan can use more than _MULTI_ROW_MAX_SPLIT_KV
-            # slots without over-provisioning the grid for the rest of the
-            # batch: splitting a lone long request across a full wave of
-            # clusters cuts its decode latency by 23-31% on SM100 (#20510).
-            cap = (cls._MAX_SPLIT_KV if B *
-                   S == 1 else cls._MULTI_ROW_MAX_SPLIT_KV)
+            cap = cls.get_plan_split_cap(B * S, is_fp8=True)
             return min(cap, 1 << max(0, round(math.log2(target))))
 
         def _max_uniform_split_kv(self) -> int:
-            """Uniform-split cap of this runner's kernel. The fp8 kernel's
-            measured win region extends to ``_MAX_SPLIT_KV``; the fp16/bf16
-            kernel keeps its pre-existing 32 cap (its ``can_implement``
-            still rejects larger uniform splits)."""
+            """Maximum explicit split count accepted by this kernel."""
             if self.in_dtype == cutlass.Float8E4M3FN:
                 return self._MAX_SPLIT_KV
-            return self._MULTI_ROW_MAX_SPLIT_KV
+            return self._HALF_MAX_SPLIT_KV
 
         @staticmethod
         def get_split_kv_candidates(B: int, S: int,
@@ -13907,14 +13903,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self._CLUSTER_SHAPE_MNK[0] * self._CLUSTER_SHAPE_MNK[1] *
                     self._CLUSTER_SHAPE_MNK[2])
 
-                # Parallelize the fp8 reduction across D bands when the
-                # packed query rows alone cannot fill the SMs (one output
-                # row per CTA otherwise; measured on SM100, see #20510).
-                reducer_rows = self.num_heads * seq_len_q
+                # Compile a banded FP8 reducer for underfilled batches.
+                # The launch checks the actual batch before selecting it.
+                # The half-precision kernel keeps its single-band layout.
                 reducer_d_tiles = 1
-                if has_fp8_input:
-                    reducer_d_tiles = (4 if reducer_rows < 48 else
-                                       (2 if reducer_rows <= 128 else 1))
+                if has_fp8_input and use_workspace:
+                    reducer_d_tiles = self.kernel_class.get_reducer_d_tiles(
+                        self.num_heads * seq_len_q, _get_num_sms())
                 mla = self.kernel_class(
                     cutlass.Float32,  # acc_dtype
                     cutlass.Float32,  # lse_dtype

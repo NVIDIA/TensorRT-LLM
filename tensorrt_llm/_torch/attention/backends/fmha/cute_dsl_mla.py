@@ -45,8 +45,9 @@ if TYPE_CHECKING:
 # request uses this step from the batch's KV lengths (the kernel clamps it to
 # the grid and the slots beyond exit before their mainloop).
 _SPLIT_PLAN_MAX_REQUESTS = 1024
-# CuteDSLNVMlaDecodeBlackwellRunner._MAX_SPLIT_KV: the largest grid any tactic uses.
-_SPLIT_PLAN_MAX_SPLIT = 64
+# Shared callers use 32 slots unless the FP8 runner requests a wider grid.
+_SPLIT_PLAN_MAX_SPLIT = 32
+_SPLIT_PLAN_FP8_MAX_SPLIT = 64
 # mma_qk_tiler N of every tactic: the KV tile a split is made of.
 _SPLIT_PLAN_KV_TILE = 128
 # Shortest piece worth its partial-output write and reduction read.
@@ -90,6 +91,12 @@ def _mla_split_kv_plan_kernel(
     mask = offsets < num_requests
     kv_len = tl.load(cache_seqs_ptr + offsets, mask=mask, other=0)
     tiles = tl.maximum((kv_len + KV_TILE - 1) // KV_TILE, 1)
+    if BLOCK == 1:
+        # All candidates fit in one wave. The smallest piece minimizes
+        # cost, and identical piece sizes always yield the same split count.
+        piece = tl.maximum(tl.cdiv(tiles, MAX_PIECES), MIN_TILES)
+        tl.store(plan_ptr + offsets, tl.cdiv(tiles, piece))
+        return
     tiles = tl.where(mask, tiles, 0)
     longest = tl.max(tiles, axis=0)
     # Cut the longest request into k equal pieces (every request then takes
@@ -167,6 +174,8 @@ def launch_mla_split_kv_plan(
         ):
             raise ValueError(f"{name} must be a contiguous CUDA int32 vector of >= {num_requests}")
     max_split = max(max_split, 1)
+    max_pieces = min(max_split, _SPLIT_PLAN_FP8_MAX_SPLIT)
+    single_wave = num_requests == 1 and max(rows_per_request, 1) * max_pieces <= wave_clusters
     _mla_split_kv_plan_kernel[(1,)](
         cache_seqs,
         plan,
@@ -177,9 +186,9 @@ def launch_mla_split_kv_plan(
         KV_TILE=_SPLIT_PLAN_KV_TILE,
         MIN_TILES=_SPLIT_PLAN_MIN_TILES,
         PIECE_COST=_SPLIT_PLAN_PIECE_COST_TILES,
-        MAX_PIECES=min(max_split, _SPLIT_PLAN_MAX_SPLIT),
-        BLOCK=_SPLIT_PLAN_MAX_REQUESTS,
-        num_warps=4,
+        MAX_PIECES=max_pieces,
+        BLOCK=1 if single_wave else _SPLIT_PLAN_MAX_REQUESTS,
+        num_warps=1 if single_wave else 4,
     )
 
 
@@ -868,10 +877,8 @@ class CuteDslMlaFmha(PhasedFmha):
         runner = CuteDSLNVMlaDecodeBlackwellRunner
         rows_per_request = runner.get_num_q_tiles(num_heads, seq_len_q)
         wave_clusters = max(runner._get_max_active_blocks() // runner._CLUSTER_SHAPE_MNK[0], 1)
-        max_split = (
-            runner._MAX_SPLIT_KV
-            if kernel_dtype == torch.float8_e4m3fn and batch_size * rows_per_request == 1
-            else runner._MULTI_ROW_MAX_SPLIT_KV
+        max_split = runner.get_plan_split_cap(
+            batch_size * rows_per_request, kernel_dtype == torch.float8_e4m3fn
         )
         key = (
             batch_size,
@@ -932,7 +939,7 @@ class CuteDslMlaFmha(PhasedFmha):
 
         runner = CuteDSLNVMlaDecodeBlackwellRunner
         max_split_kv = (
-            runner._MULTI_ROW_MAX_SPLIT_KV
+            runner._HALF_MAX_SPLIT_KV
             if kernel_dtype in (torch.float16, torch.bfloat16)
             else runner._MAX_SPLIT_KV
         )
