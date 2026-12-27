@@ -16,9 +16,11 @@ the stored proposals equal the replicated sampler's, bit for bit. The worker's t
 head on the tray's quarters, gives each owner its replicated chain's counts and prefixes.
 """
 
+import faulthandler
 import gc
 import pickle
 import sys
+import time
 import traceback
 from types import SimpleNamespace
 
@@ -37,6 +39,10 @@ NCOL = VOCAB // MEMBERS
 SLOTS = 25
 DUMMY = SLOTS - 1
 TEMPERATURES = (1.0, 0.0, 0.7, 1.3)
+# A rank that waits longer than this at a barrier fails: a peer raised or stalled.
+BARRIER_S = 300
+# A rank still in its task after this long prints its stack, again at each interval.
+STACK_DUMP_S = 240
 # The Ergo reasoning parser's thinking bad words as its tokenizer encodes them (<ctrl1> is 8).
 ERGO_WORDS = ([8], [8, 9], [8, 248], [8, 1], [8, 10], [8, 11], [8, 7])
 
@@ -171,12 +177,22 @@ def _owner(batch, member, gen, device):
     )
 
 
+def _barrier(name):
+    """``MPI.COMM_WORLD.barrier()`` that raises after ``BARRIER_S`` seconds instead of waiting forever."""
+    request = MPI.COMM_WORLD.Ibarrier()
+    deadline = time.monotonic() + BARRIER_S
+    while not request.Test():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"rank {MPI.COMM_WORLD.rank}: no peer reached barrier {name!r}")
+        time.sleep(0.001)
+
+
 def _release_peer_memory():
     """Every rank closes the previous test's peer mappings before any rank allocates new ones: a reused
     allocation must not be reached through a stale mapping."""
     gc.collect()
     torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
+    _barrier("release")
 
 
 def _markov_tables(gen, device):
@@ -287,7 +303,7 @@ def _verify(batch, pdl):
             mine.offset,
         )
 
-    MPI.COMM_WORLD.barrier()
+    _barrier("verify start")
     # The latest drafts are with their owners: the tray verifies point masses.
     assert not share().lengths.any()
     # This member's quarter of every member's latest drafts is in the store.
@@ -320,7 +336,7 @@ def _verify(batch, pdl):
             elif emitted // NCOL == rank:
                 # A draw from the emitted row's weights: never a token the target rules out.
                 assert want_probs[m][9 * i + n - 1, emitted % NCOL] > 0.0, f"owner {m} emission"
-    MPI.COMM_WORLD.barrier()
+    _barrier("verify end")
     return accepted.cpu(), counts.cpu()
 
 
@@ -375,7 +391,7 @@ def _draft(batch):
     columns = slice(rank * NCOL, (rank + 1) * NCOL)
     quarter = torch.cat([o.draft[:, :, columns] for o in owners]).contiguous()
     plan.ctl[0] += 1  # the verification opens each step's exchange epoch
-    MPI.COMM_WORLD.barrier()
+    _barrier("draft start")
     previous = plan.share_previous(owners[rank].previous)
     assert torch.equal(previous, torch.cat([o.previous for o in owners]))
     tokens = plan.draft(quarter, previous, slots, temps, seeds, offsets).clone()
@@ -386,7 +402,7 @@ def _draft(batch):
         assert torch.equal(tokens[mine], o.want.to(tokens.dtype)), f"owner {m} tokens"
         want = o.meta.draft_probs[o.meta.batch_slot_ids][..., columns]
         assert torch.equal(plan.store[slots[mine]], want), f"owner {m} proposals"
-    MPI.COMM_WORLD.barrier()
+    _barrier("draft end")
     return tokens.cpu()
 
 
@@ -545,7 +561,7 @@ def _worker_step(batch, head_kernel=False):
     plan.drafted_on_tray(mine.slots)
     worker.release_tray_slot(joined)
 
-    MPI.COMM_WORLD.barrier()
+    _barrier("worker start")
     local = worker.target_logits(hidden[rows], head, processor, attn, spec, None)
     assert spec.sharded_target_logits
     assert torch.equal(local, quarters[rank])
@@ -567,17 +583,21 @@ def _worker_step(batch, head_kernel=False):
         assert torch.all(local[rows, 8] == -float("inf")), "<ctrl1>"
         first = [9 * m * batch for m, o in enumerate(owners) if int(o.slots[0]) != DUMMY]
         assert torch.all(local[first][:, [9, 248, 1, 10, 11, 7]] == -float("inf")), "after <ctrl1>"
-    MPI.COMM_WORLD.barrier()
+    _barrier("worker end")
     return accepted.cpu(), counts.cpu()
 
 
 def _run(fn, *args):
+    # A rank stalled in its task prints its stack; run with pytest -s to see the ranks' output.
+    faulthandler.dump_traceback_later(STACK_DUMP_S, repeat=True)
     try:
         with torch.inference_mode():
             return fn(*args)
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [MEMBERS], indirect=True)
