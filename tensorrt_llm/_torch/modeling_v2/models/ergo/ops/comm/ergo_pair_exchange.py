@@ -83,8 +83,8 @@ class ErgoPairExchange(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="paired shared-expert verification at 14 and 16 requests per rank",
-            spec=dict(rows=(126, 144)),
+            why="paired shared-expert verification at 6 to 16 requests per rank",
+            spec=dict(rows=tuple(range(6 * 9, 16 * 9 + 1, 9))),
         ),
     )
 

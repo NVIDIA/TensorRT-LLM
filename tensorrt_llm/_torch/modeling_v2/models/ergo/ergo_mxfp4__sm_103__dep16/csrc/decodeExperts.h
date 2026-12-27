@@ -13,10 +13,10 @@ struct DecodeExperts : ExpertGroup<16, 256>
     static constexpr int kAlignment = 256;
     static constexpr bool kAllowExtraSpace = true;
 
-    //! Each request supplies one anchor and eight draft tokens.
+    //! Uniform verification of up to 16 requests, each one anchor and eight draft tokens.
     static bool accepts(int64_t rows) noexcept
     {
-        return rows == 14 * 9 || rows == 16 * 9;
+        return rows > 0 && rows % 9 == 0 && rows <= 16 * 9;
     }
 };
 } // namespace kernels

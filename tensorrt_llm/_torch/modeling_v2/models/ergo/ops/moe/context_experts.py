@@ -241,7 +241,8 @@ class DecodeExperts(ContextExperts):
 
     ep_size = 16
     max_num_tokens_per_rank = 256
-    verify_rows = (126, 144)
+    # Uniform verification of 6 to 16 requests. Smaller steps skip the quantizing attention join.
+    verify_rows = tuple(range(6 * 9, 16 * 9 + 1, 9))
     fallback_rows = verify_rows[-1]
     _alignment = 256
     _timeout_name = "ErgoDecodeExperts"

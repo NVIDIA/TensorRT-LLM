@@ -1180,7 +1180,7 @@ class LayerTarget:
                 expert_step = self._bind_expert_step(num_tokens, spec_metadata, padding)
             if expert_step is not None:
                 expert_output = expert_step.inputs
-            elif self._verify_residual is not None:
+            if self._verify_residual is not None:
                 expert_opts = {**attn_opts, "verify_plan": self._verify_residual}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)

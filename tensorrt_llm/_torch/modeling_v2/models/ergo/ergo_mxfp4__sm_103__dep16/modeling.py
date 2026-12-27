@@ -59,6 +59,8 @@ class DecodeTarget(StagedDecodeTarget):
     _verify_expert_plan: DecodeExpertPlan | None = None
     _verify_batch_limit = 12
     _verify_rows = range(QUERY_ROWS, _verify_batch_limit * QUERY_ROWS + 1, QUERY_ROWS)
+    # From 13 requests, finishing the shared expert before the expert launch beats overlapping it.
+    _serial_min_rows = 13 * QUERY_ROWS
 
     def __init__(
         self,
@@ -121,7 +123,7 @@ class DecodeTarget(StagedDecodeTarget):
         if core.comm is not None:
             self._verify_rows = rows
             # All ranks capture the same batches. Only eligible graphs need the extra workspace.
-            if rows[-1] >= DecodeExperts.verify_rows[0] and any(
+            if any(
                 batch_size * QUERY_ROWS in DecodeExperts.verify_rows
                 for batch_size in core.model_config.cuda_graph_batch_sizes
             ):
@@ -215,8 +217,8 @@ class DecodeTarget(StagedDecodeTarget):
         h: torch.Tensor,
         next_norm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the paired shared expert beside the router; finish it before the expert launch.
-        The cooperative kernel skips the id -1 that `padding` gives the padding requests' rows."""
+        """Run the paired shared expert beside the router; below `_serial_min_rows` its projections
+        also overlap the expert kernel, which skips the id -1 `padding` gives padding requests."""
         core, side = self.core, self._shared_stream
         assert side is not None and layer.owner is not None
         assert layer.shared_up is not None and layer.shared_down is not None
@@ -227,13 +229,15 @@ class DecodeTarget(StagedDecodeTarget):
         )
         main = torch.cuda.current_stream(x.device)
         index, rows = plan.ep_rank % 2, x.size(0)
+        serial = rows >= self._serial_min_rows
         pair = plan.pair
         mine = slice(index * rows, (index + 1) * rows)
-        theirs = slice((1 - index) * rows, (2 - index) * rows)
-        # Protect the input during eager warmup. The captured graph owns its buffers.
-        if not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
+        # Protect both allocations during eager warmup. The captured graph owns its buffers.
+        record = not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing())
+        if record:
             x.record_stream(side)
         side.wait_stream(main)
+        shared = None
         with torch.cuda.stream(side):
             # Both ranks' rows land in each rank's workspace in rank order.
             gathered = pair.rows[: 2 * rows]
@@ -246,20 +250,11 @@ class DecodeTarget(StagedDecodeTarget):
                 pair.peer_counters,
                 plan.timeout.timeout_ns,
             )
+            ready = side.record_event()
             up = self._project(gathered, layer.shared_up, "shared_up", True, self._enable_pdl)
             partial = cublas_mm(self._activate(up, self._enable_pdl), layer.shared_down)
-            # Block j of `shared` is rank j's BF16 contribution to this rank's rows.
-            received = pair.partials[: 2 * rows]
-            ergo_pair_exchange(
-                partial[mine],
-                partial[theirs],
-                received[mine],
-                pair.peer_partials[mine],
-                pair.counters,
-                pair.peer_counters,
-                plan.timeout.timeout_ns,
-            )
-            shared = received.view(2, rows, -1)
+            if serial:
+                shared = self._return_partial(plan, partial, index, rows)
 
         cfg, d = core.checkpoint, core.dims
         logits = self._router_logits(x, layer.router, DOT_ROWS)
@@ -272,7 +267,10 @@ class DecodeTarget(StagedDecodeTarget):
             padding=padding,
         )
         # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
-        main.wait_stream(side)
+        if serial:
+            main.wait_stream(side)
+        else:
+            main.wait_event(ready)
         expert = layer.owner
         routed = ergo_mxfp4_experts(
             inputs,
@@ -296,6 +294,11 @@ class DecodeTarget(StagedDecodeTarget):
             dep16_verify=True,
             exchange=plan,
         )
+        if shared is None:
+            main.wait_stream(side)
+            if record:
+                partial.record_stream(main)
+            shared = self._return_partial(plan, partial, index, rows)
         return ergo_feed_forward_join(
             routed,
             shared,
@@ -307,6 +310,27 @@ class DecodeTarget(StagedDecodeTarget):
             next_norm,
             cfg.rms_norm_eps,
         )
+
+    @staticmethod
+    def _return_partial(
+        plan: DecodeExperts, partial: torch.Tensor, index: int, rows: int
+    ) -> torch.Tensor:
+        """Send the partner its rows of this rank's projection and keep this rank's own. Block j
+        of the `[2, rows, H]` result is rank j's BF16 contribution to this rank's rows."""
+        pair = plan.pair
+        mine = slice(index * rows, (index + 1) * rows)
+        theirs = slice((1 - index) * rows, (2 - index) * rows)
+        received = pair.partials[: 2 * rows]
+        ergo_pair_exchange(
+            partial[mine],
+            partial[theirs],
+            received[mine],
+            pair.peer_partials[mine],
+            pair.counters,
+            pair.peer_counters,
+            plan.timeout.timeout_ns,
+        )
+        return received.view(2, rows, -1)
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)
