@@ -616,6 +616,25 @@ def test_publication_during_lookup_cancels_only_own_pending_builder(tmp_path: Pa
     assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
 
 
+def test_prepare_container_retries_after_uncertain_submission(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, sbatch_rc=1, sacct={"555": ["COMPLETED"]}, publish=True)
+    # The first queue check succeeds. The check after a lost reply fails.
+    lookup = stage.bin_dir / "squeue"
+    original = lookup.read_text()
+    stage._executable("squeue", 'test ! -s "$SLURM_STUB_LOG"\n')
+    _assert_submit_only(stage.run(submit_only=True), "failed")
+    assert (stage.config / ".credentials").exists()
+
+    lookup.write_text(original)
+    state = json.loads(stage.state.read_text())
+    state["sbatch"]["rc"] = 0
+    stage.state.write_text(json.dumps(state))
+    run = stage.run(submit_only=False)
+    assert len(run.called("sbatch")) == 1
+    assert "final_status=COMPLETED" in run.stdout
+    assert (stage.config / ".credentials").read_text() == REGISTRY_LINE
+
+
 def test_failed_lookup_after_early_submission_keeps_the_netrc(tmp_path: Path) -> None:
     stage = _Stage(tmp_path)
     _assert_submit_only(stage.run(submit_only=True), "submitted", "555")

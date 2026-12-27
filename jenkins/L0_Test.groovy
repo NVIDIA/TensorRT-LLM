@@ -1071,12 +1071,22 @@ def cleanUpFatEnroot(String stageId) {
             jobs=\$(squeue -h -u "\$(id -un)" -o '%j %o') || exit 1;
             while read -r name command; do
                 if [[ "\$name" == fat_build_* && ( "\$command" == '${wrapper}' || "\$command" != /* ) ]]; then
-                    exit 0;
+                    echo FAT_ENROOT_DEFERRED; exit 0;
                 fi;
             done <<< "\$jobs";
             rm -f '${dir}/.credentials' && (rmdir '${dir}' 2>/dev/null || [ ! -d '${dir}' ]);
         fi
     """.stripIndent().replace('\n', ' ')
+}
+
+// Keep the attempt in the ledger while a builder might still need the file.
+def cleanUpSlurmWorkspace(pipeline, remote, String commands) {
+    def output = LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
+        pipeline,
+        script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(commands)),
+        returnStdout: true
+    ) }
+    return !output.readLines().contains("FAT_ENROOT_DEFERRED")
 }
 
 def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
@@ -1142,15 +1152,12 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             "${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config " +
             "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc " +
             "${jobWorkspace}/fat-artifactory-netrc || true; " + cleanUpFatEnroot(jobUID)
-        LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
-            pipeline,
-            script: Utils.sshUserCmd(
-                remote,
-                Utils.bashWrappedRemoteCmd(cleanupCommands)
-            )
-        ) }
-
+        if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands)) {
+            echo "Deferred CPU builder credential cleanup to the Slurm sweep."
+            return false
+        }
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] END: \$(date '+%Y-%m-%d %H:%M:%S') gpu_job_id=${slurmJobID} jobUID=${jobUID} cleaned up ===\"")
+        return true
     }
 }
 
@@ -1193,15 +1200,12 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
             "rm -f /home/svc_tensorrt/bloom/scripts/${nodeName}/fat-artifactory-netrc || true",
             cleanUpFatEnroot(nodeName),
         ].join(" ; ")
-        LocalTimeout.convert("clean up the node workspace") { Utils.exec(
-            pipeline,
-            script: Utils.sshUserCmd(
-                remote,
-                Utils.bashWrappedRemoteCmd(cleanupCommands)
-            )
-        ) }
-
+        if (!cleanUpSlurmWorkspace(pipeline, remote, cleanupCommands)) {
+            echo "Deferred CPU builder credential cleanup to the Slurm sweep."
+            return false
+        }
         Utils.exec(pipeline, script: "echo Slurm job ID: ${slurmJobID} cleaned up")
+        return true
     }
 }
 
@@ -1308,15 +1312,15 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
         echo "[SLURM-FINALIZER] ${entry.id}: reconciling orphaned SLURM resources off-pod " +
              "(job=${entry.slurmJobId ?: entry.jobUID}, node=${entry.nodeName ?: 'n/a'})."
         def stageName = entry.id.toString().replaceFirst(/\/slurm\/[^\/]+$/, "")
+        boolean cleaned = false
         launchKubernetesStagePod(pipeline, podSpec, containerName, stageName, [reportFailure: false], {
             if (entry.usedSbatch) {
-                cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID)
+                cleaned = cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID)
             } else {
-                cleanUpNodeResources(pipeline, cluster, entry.clusterName, entry.nodeName, entry.slurmJobId)
+                cleaned = cleanUpNodeResources(pipeline, cluster, entry.clusterName, entry.nodeName, entry.slurmJobId)
             }
         })
-        echo "[SLURM-FINALIZER] ${entry.id}: off-pod reconciliation complete."
-        return true
+        return cleaned
     } catch (Exception e) {
         echo "[SLURM-FINALIZER] ${entry.id}: off-pod reconciliation failed (${e.toString()}); leaving entry for post-build sweep."
         return false
@@ -1930,13 +1934,14 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             }
             captureSlurmJobNodeList(pipeline, cluster, partition.clusterName, slurmJobID, placementContext, stageName)
         } finally {
+            boolean cleaned = false
             stage("Clean Up Slurm Resource") {
                 // A pending stage failure should be reported promptly. Otherwise,
                 // retry transient cleanup failures before leaving recovery to the sweep.
                 int cleanupAttempts = primaryError == null ? 3 : 1
                 retry(cleanupAttempts) {
                     try {
-                        cleanUpNodeResources(pipeline, cluster, partition.clusterName, nodeName, slurmJobID)
+                        cleaned = cleanUpNodeResources(pipeline, cluster, partition.clusterName, nodeName, slurmJobID)
                     } catch (InterruptedException e) {
                         throw e
                     } catch (Exception e) {
@@ -1949,9 +1954,9 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     }
                 }
             }
-            // Reaching here means cleanup succeeded within its retry budget. If all
-            // attempts fail, the throw skips deregistration and leaves the entry for sweep.
-            deregisterSlurmResource(stageName, nodeName)
+            if (cleaned) {
+                deregisterSlurmResource(stageName, nodeName)
+            }
         }
         }
     }
@@ -3746,13 +3751,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             uploadResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
         } finally {
             try {
+                boolean cleaned = false
                 stage("Clean Up Slurm Resource") {
                     // A pending stage failure should be reported promptly. Otherwise,
                     // retry transient cleanup failures before leaving recovery to the sweep.
                     int cleanupAttempts = primaryError == null ? 3 : 1
                     retry(cleanupAttempts) {
                         try {
-                            cleanUpSlurmResources(pipeline, cluster, partition.clusterName, jobUID)
+                            cleaned = cleanUpSlurmResources(pipeline, cluster, partition.clusterName, jobUID)
                         } catch (InterruptedException e) {
                             throw e
                         } catch (Exception e) {
@@ -3765,9 +3771,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         }
                     }
                 }
-                // Reaching here means cleanup succeeded within its retry budget. If all
-                // attempts fail, the throw skips deregistration and leaves the entry for sweep.
-                deregisterSlurmResource(stageName, jobUID)
+                if (cleaned) {
+                    deregisterSlurmResource(stageName, jobUID)
+                }
             } finally {
                 clearTimeoutEvidence(stageName)
             }

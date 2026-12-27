@@ -184,7 +184,11 @@ else
         echo "=== [Prepare Container] STAGE END (no builder netrc): $(date '+%Y-%m-%d %H:%M:%S') ==="
         exit 0
     fi
-    # Only the submitter reads stdin. A retry must not overwrite a live reader's file.
+    # A lost reply and failed lookup can leave a previous attempt's directory.
+    # We hold the submission lock and have confirmed that the queue is empty.
+    if [ -d "$FAT_ENROOT_CONFIG_PATH" ] && [ ! -L "$FAT_ENROOT_CONFIG_PATH" ]; then
+        removeBuilderConfig
+    fi
     mkdir -m 700 "${FAT_ENROOT_CONFIG_PATH:?}"
     trap 'removeBuilderConfig; removeUnusedNetrc' EXIT
     (
