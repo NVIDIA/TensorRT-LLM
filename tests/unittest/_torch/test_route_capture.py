@@ -381,6 +381,8 @@ def _run_prefill(rc, req, route_base):
     [
         # One image after 4 text tokens: only the text before it keys alike.
         ({"image": 1, "image_start": 4}, {"image": 2, "image_start": 4}, 4),
+        # A text-only prompt keys alike with the text before an image.
+        ({}, {"image": 2, "image_start": 4}, 4),
         # A LoRA task keys the whole prompt.
         ({"lora_task_id": 1}, {"lora_task_id": 2}, 0),
         # So does a cache salt.
@@ -405,6 +407,19 @@ def test_prefix_hit_reads_back_only_routes_of_the_same_kv_key(scope, other_scope
     for p in range(8):
         owner_base = 100 if p < shared_positions else 200
         assert torch.equal(rc._store[3][p], _row(owner_base + p)), p
+
+
+def test_reused_request_id_reads_back_routes_of_its_new_kv_key():
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 4, shared_capacity=64)
+    toks = [5, 6, 7, 8] + [99] * 8
+    _run_prefill(rc, _ScopedCtxReq(1, toks, lora_task_id=1), route_base=100)
+    _run_prefill(rc, _ScopedCtxReq(2, toks, lora_task_id=2), route_base=200)
+    rc.free(1)
+    # Request id 1 returns under request 2's adapter and hits its KV for 8 tokens.
+    rc.prepare(_Batch(ctx=[_ScopedCtxReq(1, toks, prepop=8, lora_task_id=2)]), 4)
+    for p in range(8):
+        assert torch.equal(rc._store[1][p], _row(200 + p)), p
 
 
 def test_internal_gap_at_or_above_reused_prefix_still_raises():
