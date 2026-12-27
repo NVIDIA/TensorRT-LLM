@@ -1702,6 +1702,12 @@ class MultimodalModelMixin:
         target rows from vocabulary shards; wrappers of such a model override this."""
         return False
 
+    @property
+    def spec_shard_max_bad_words(self) -> int | None:
+        """The inner model's shard bad-word budget; wrappers that forward
+        ``samples_from_vocab_shards`` forward this too."""
+        return None
+
     def infer_max_seq_len(self) -> int:
         """Return the inner language model's maximum sequence length."""
         return self.language_model.infer_max_seq_len()

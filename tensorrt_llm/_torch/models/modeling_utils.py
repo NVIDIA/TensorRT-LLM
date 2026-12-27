@@ -1120,6 +1120,12 @@ class DecoderModelForCausalLM(nn.Module,
         vocabulary shards; known after weight loading."""
         return False
 
+    @property
+    def spec_shard_max_bad_words(self) -> int | None:
+        """Bad words a temperature-only request may carry when the speculative worker applies only
+        those on its vocabulary shards; None when it applies every logit edit."""
+        return None
+
     def setup_aliases(self) -> None:
         """Wire structural Python references between modules.
 

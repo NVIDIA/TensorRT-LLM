@@ -12,7 +12,8 @@ the replicated sampler also splits rows eight ways (up to 32 rows), to FP32 roun
 accepted prefixes are the replicated chain's; greedy rows also emit the same token, sampled rows emit by
 one-round Gumbel-max (as TP8 does). Drafting, with one dominant token per position so that the one-round
 draw and the replicated sampler draw the same tokens: the tokens and every member's quarter of
-the stored proposals equal the replicated sampler's, bit for bit.
+the stored proposals equal the replicated sampler's, bit for bit. The worker's tray step, with the DEP16
+head on the tray's quarters, gives each owner its replicated chain's counts and prefixes.
 """
 
 import gc
@@ -36,6 +37,8 @@ NCOL = VOCAB // MEMBERS
 SLOTS = 25
 DUMMY = SLOTS - 1
 TEMPERATURES = (1.0, 0.0, 0.7, 1.3)
+# The Ergo reasoning parser's thinking bad words as its tokenizer encodes them (<ctrl1> is 8).
+ERGO_WORDS = ([8], [8, 9], [8, 248], [8, 1], [8, 10], [8, 11], [8, 7])
 
 pytestmark = [
     pytest.mark.threadleak(enabled=False),
@@ -387,6 +390,187 @@ def _draft(batch):
     return tokens.cpu()
 
 
+class _Head(torch.nn.Module):
+    """The replicated DEP16 LM head's weight, as the DEP16 logits processor reads it."""
+
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.out_features = weight.shape[0]
+
+
+def _worker_step(batch, head_kernel=False):
+    """The Ergo worker's tray step on every member: the DEP16 head keeps this member's quarter of all tray
+    rows (with ``head_kernel``, from the head kernel, bit for bit), and verification gives each owner its
+    replicated chain's counts and prefixes."""
+    import tensorrt_llm
+    from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_shard_exchange import (
+        ShardExchange,
+        buffer_bytes,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_head_projection import (
+        HeadProjection,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.fused_logit_edits import (
+        edit_linear_requests,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.linear_slot_verify import (
+        verify_linear_rejection,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.ll_logits_ag import (
+        AttentionDPLogitsProcessor,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.worker import ErgoDSparkWorker
+    from tensorrt_llm._torch.modules.embedding import _matmul_with_output_dtype
+    from tensorrt_llm._torch.speculative.interface import (
+        _RNG_SLOT_SPAN,
+        SpecMetadata,
+        SpeculativeDecodingMode,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    mapping = Mapping(world_size=MEMBERS, tp_size=MEMBERS, rank=rank, gpus_per_node=MEMBERS)
+    gen = torch.Generator(device=device).manual_seed(55 + batch)
+    head = _Head((torch.randn((VOCAB, 8192), generator=gen, device=device) * 0.05).bfloat16())
+    w1, w2 = _markov_tables(gen, device)
+    # The tray's members are ranks 0-3 of the DEP16 exchange; no tray call reaches the others.
+    _release_peer_memory()
+    buffers = _PeerBuffers.create(mapping, buffer_bytes(), fill=0)
+    assert buffers is not None, "no peer memory on this tray"
+    exchange = ShardExchange(rank, buffers.peer_ptrs + [buffers.local_ptr] * 12, device, buffers)
+    exchange.compile()
+    plans = {}
+    if head_kernel:
+        for width in (9, 8):
+            rows = MEMBERS * width * batch
+            plans[(rows, NCOL)] = HeadProjection(device, rows, 8192, NCOL, get_env_enable_pdl())
+    processor = AttentionDPLogitsProcessor(
+        head, rank, allow_context_logits_plan=False, exchange=exchange, head_plans=plans
+    )
+    worker = ErgoDSparkWorker(
+        SimpleNamespace(
+            max_draft_len=8,
+            spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            use_rejection_sampling=True,
+            enable_penalty=True,
+            attention_backend="TRTLLM",
+        ),
+        mapping,
+    )
+    assert worker.enable_tray_sampling(SimpleNamespace(markov_w1=w1, markov_w2=w2), processor, True)
+
+    owners = [_owner(batch, m, gen, device) for m in range(MEMBERS)]
+    # Every request carries the Ergo reasoning parser's thinking bad words; the first one's tail ends in
+    # <ctrl1> (8), which fires their second tokens on its first row.
+    for o in owners:
+        for i, slot in enumerate(o.slots.tolist()):
+            if slot != DUMMY:
+                _ban(o.meta.logit_edit_state, slot, ERGO_WORDS, [3] * 14 + [8 if i == 0 else 3])
+    hidden = torch.randn((MEMBERS * 9 * batch, 8192), generator=gen, device=device).bfloat16()
+    depth = torch.randint(0, 9, (batch, 1), generator=gen, device=device)
+    # Each member's tray GEMM; the owners' chain reads the four quarters of its rows.
+    quarters = [
+        _matmul_with_output_dtype(hidden, head.weight[q * NCOL : (q + 1) * NCOL], torch.float32)
+        for q in range(MEMBERS)
+    ]
+    mine = owners[rank]
+    rows = slice(9 * rank * batch, 9 * (rank + 1) * batch)
+    logits = torch.cat([q[rows] for q in quarters], dim=1)
+    # Draft the target's top tokens up to a random depth so prefixes of every length occur.
+    top = logits.view(batch, 9, VOCAB)[:, :8].argmax(-1).to(torch.int32)
+    tokens = torch.where(torch.arange(8, device=device) < depth, top, mine.tokens)
+    meta = mine.meta
+    # Proposals as the previous tray step left them: this member's quarter of every member's.
+    columns = slice(rank * NCOL, (rank + 1) * NCOL)
+    store = torch.cat([o.meta.draft_probs[:, :, columns] for o in owners])
+    # Each owner's first request just joined: its proposals are point masses at its draft tokens in
+    # its owner row (as a received request's), while its store rows are stale.
+    joined = int(mine.slots[0])
+    meta.draft_probs[joined] = 0.0
+    meta.draft_probs[joined].scatter_(1, tokens[0].long()[:, None], 1.0)
+
+    spec = SpecMetadata(
+        max_num_requests=SLOTS,
+        max_draft_len=8,
+        max_total_draft_tokens=8,
+        runtime_draft_len=8,
+        draft_tokens=tokens.reshape(-1),
+        is_all_greedy_sample=False,
+        is_all_temperature_only=True,
+        use_rejection_sampling=True,
+        enable_penalty=True,
+        is_cuda_graph=True,
+    )
+    for name in (
+        "batch_slot_ids",
+        "draft_probs",
+        "draft_prob_lens",
+        "dummy_slot_row",
+        "penalty_state",
+        "logit_edit_state",
+        "temperatures",
+        "advanced_sampling_mode",
+        "top_ks",
+        "top_ps",
+        "min_ps",
+    ):
+        setattr(spec, name, getattr(meta, name))
+    spec.request_temperatures = meta.temperatures[::9].contiguous()
+    spec.request_top_ks = torch.zeros((batch,), dtype=torch.int32, device=device)
+    spec.request_top_ps = torch.ones((batch,), device=device)
+    spec.request_min_ps = torch.zeros((batch,), device=device)
+    spec.request_seeds = mine.seed
+    spec.request_offsets = mine.offset
+    # The owner's replicated chain (before the worker's step commits penalties and tails).
+    edited = edit_linear_requests(
+        logits.clone(), tokens, mine.slots, meta.penalty_state, meta.logit_edit_state
+    )
+    offset = mine.offset + spec.rng_accept_slot * _RNG_SLOT_SPAN
+    want = verify_linear_rejection(
+        edited, tokens, meta, mine.seed, offset, pdl=False, worker=_engine(), max_batch=16
+    )
+    assert want is not None
+    attn = SimpleNamespace(
+        num_seqs=batch, num_contexts=0, is_cuda_graph=True, all_rank_num_tokens=[9 * batch] * 16
+    )
+    plan = worker._tray.plan
+    # As the engine's first eager step does: the slot tables follow the engine's slot rows.
+    plan.bind_slots(SLOTS)
+    plan.store.copy_(store)
+    plan.drafted_on_tray(mine.slots)
+    worker.release_tray_slot(joined)
+
+    MPI.COMM_WORLD.barrier()
+    local = worker.target_logits(hidden[rows], head, processor, attn, spec, None)
+    assert spec.sharded_target_logits
+    assert torch.equal(local, quarters[rank])
+    accepted, counts = worker.sample_and_accept_draft_tokens(local, attn, spec)
+    torch.cuda.synchronize()
+
+    real = mine.slots != DUMMY
+    # The joined request matches its owner's chain only when verified against its point masses.
+    assert torch.equal(counts[real], want[1][real]), "counts"
+    for i in torch.nonzero(real).flatten().tolist():
+        n = int(counts[i])
+        assert torch.equal(accepted[i, : n - 1], want[0][i, : n - 1]), "prefix"
+        if TEMPERATURES[rank] == 0.0:
+            assert int(accepted[i, n - 1]) == int(want[0][i, n - 1]), "greedy emission"
+    if rank == 0:
+        # The words' tokens are in member 0's quarter: <ctrl1> is banned on every real row, the second
+        # tokens on the first row of each member's first request.
+        rows = torch.cat([(o.slots != DUMMY).repeat_interleave(9) for o in owners])
+        assert torch.all(local[rows, 8] == -float("inf")), "<ctrl1>"
+        first = [9 * m * batch for m, o in enumerate(owners) if int(o.slots[0]) != DUMMY]
+        assert torch.all(local[first][:, [9, 248, 1, 10, 11, 7]] == -float("inf")), "after <ctrl1>"
+    MPI.COMM_WORLD.barrier()
+    return accepted.cpu(), counts.cpu()
+
+
 def _run(fn, *args):
     try:
         with torch.inference_mode():
@@ -412,3 +596,15 @@ def test_tray_draft_matches_owner_samplers(mpi_pool_executor, batch):
     results = list(mpi_pool_executor.map(_run, [_draft] * MEMBERS, [batch] * MEMBERS))
     for tokens in results[1:]:
         assert torch.equal(tokens, results[0])
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [MEMBERS], indirect=True)
+@pytest.mark.parametrize("batch,head_kernel", [(3, False), (8, False), (8, True)])
+def test_worker_tray_step_matches_owner_chains(mpi_pool_executor, batch, head_kernel):
+    # At 3 requests per rank the DEP16 head would otherwise split over all sixteen ranks.
+    results = list(
+        mpi_pool_executor.map(
+            _run, [_worker_step] * MEMBERS, [batch] * MEMBERS, [head_kernel] * MEMBERS
+        )
+    )
+    assert len(results) == MEMBERS

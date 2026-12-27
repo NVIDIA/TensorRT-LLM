@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from .filtered_markov import FilteredMarkovSampler
     from .ll_logits_ag import AttentionDPLogitsProcessor
     from .sharded_chain import ShardedSampling
+    from .tray_chain import TraySampling
 
 
 def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -69,6 +70,17 @@ class _ExchangeOverlap:
     offsets: torch.Tensor
     processor: AttentionDPLogitsProcessor | None = None
     check: torch.cuda.ExternalStream | None = None
+
+
+@dataclass(frozen=True)
+class _Tray:
+    """DEP16 tray verification and drafting (enable_tray_sampling): the plan, the DEP16 logits
+    processor that projects on the tray's vocabulary quarters, and the proposal lengths of owner-chain
+    steps whose engine passes none."""
+
+    plan: TraySampling
+    processor: AttentionDPLogitsProcessor
+    lengths: torch.Tensor
 
 
 @contextmanager
@@ -124,6 +136,8 @@ class ErgoDSparkWorker(DSparkWorker):
     # this nn.Module would register it as a submodule, and reads would keep returning the class
     # default.
     _overlap: _ExchangeOverlap | None = None
+    # DEP16 (enable_tray_sampling): temperature-only steps verify and draft on vocabulary quarters.
+    _tray: _Tray | None = None
 
     def enable_early_context(self, processor: AttentionDPLogitsProcessor) -> None:
         """Project a decode step's captured rows and their context K/V while ``processor`` moves the
@@ -260,6 +274,7 @@ class ErgoDSparkWorker(DSparkWorker):
         overlap = self._overlap
         if (
             overlap is None
+            or self._sharded is None
             or not spec_metadata.sharded_target_logits
             or self._ctx_block_tables is None
         ):
@@ -304,7 +319,11 @@ class ErgoDSparkWorker(DSparkWorker):
             draft_model,
             total_target_tokens,
         )
-        if self._overlap is not None and spec_metadata.sharded_target_logits:
+        if (
+            self._overlap is not None
+            and self._sharded is not None
+            and spec_metadata.sharded_target_logits
+        ):
             self._fork_sharded_first(spec_metadata, inputs["first_prev_tokens"])
         return inputs
 
@@ -453,10 +472,80 @@ class ErgoDSparkWorker(DSparkWorker):
             )
         return self._sharded is not None
 
+    def enable_tray_sampling(
+        self, draft_model: nn.Module, processor: AttentionDPLogitsProcessor, eligible: bool
+    ) -> bool:
+        """Verify and draft DEP16 temperature-only blocks on the tray's vocabulary quarters if every
+        rank is eligible; collective (load time). Owner-chain steps draw with the Markov sampler."""
+        from .tray_chain import TraySampling
+
+        assert self.mapping is not None
+        plan = TraySampling.create(
+            self.mapping,
+            draft_model.markov_w1,
+            draft_model.markov_w2,
+            processor.tray_requests,
+            eligible,
+        )
+        if plan is None:
+            return False
+        lengths = torch.zeros(
+            DEP16_MAX_BATCH, dtype=torch.int32, device=draft_model.markov_w1.device
+        )
+        self._tray = _Tray(plan, processor, lengths)
+        logger.info(
+            f"Temperature-only steps of up to {plan.max_rows} requests per rank verify and draft "
+            "on the tray's vocabulary quarters"
+        )
+        return True
+
     @property
     def samples_from_vocab_shards(self) -> bool:
         """Temperature-only steps verify and draft on vocabulary shards; greedy steps stay replicated."""
-        return self._sharded is not None
+        return self._sharded is not None or self._tray is not None
+
+    @property
+    def shard_max_bad_words(self) -> int | None:
+        """Bad words a request may carry on a tray step: the tray bans their tokens on its quarters
+        and applies no other logit edit. None when every step's verifier applies all edits."""
+        from .tray_chain import BANS
+
+        return None if self._tray is None else BANS
+
+    def release_tray_slot(self, slot: int) -> None:
+        """A received request takes ``slot`` with its first proposals in its owner row."""
+        if self._tray is not None:
+            # The flags are written in a forward: update them under inference mode, in stream order.
+            with torch.inference_mode():
+                self._tray.plan.released(slot)
+
+    def _verifies_on_tray(
+        self, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata
+    ) -> bool:
+        tray = self._tray
+        batch = attn_metadata.num_seqs
+        rows = attn_metadata.all_rank_num_tokens
+        return bool(
+            tray is not None
+            # Captured steps only: every rank of the group replays the same graph variant. The vote
+            # leaves temperature-only batches whose requests carry at most BANS bad words and no
+            # penalty, bias, logprobs or logits post-processor.
+            and attn_metadata.is_cuda_graph
+            and spec_metadata.is_all_temperature_only
+            and attn_metadata.num_contexts == 0
+            and 1 <= batch <= tray.plan.max_rows
+            and rows is not None
+            and all(n == 9 * batch for n in rows)
+            and spec_metadata.runtime_draft_len == 8
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and spec_metadata.enable_penalty
+            and spec_metadata.batch_slot_ids is not None
+            and spec_metadata.draft_probs is not None
+            and spec_metadata.logit_edit_state is not None
+            and self.guided_decoder is None
+        )
 
     def _verifies_on_shards(
         self, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata
@@ -489,8 +578,15 @@ class ErgoDSparkWorker(DSparkWorker):
             spec_metadata.target_rows_ahead = spec_metadata.markov_first_ahead = None
             spec_metadata.draft_table_ahead = spec_metadata.nonfinite_ahead = None
         # Set on every step: a step whose target logits are this rank's columns also drafts on them.
-        spec_metadata.sharded_target_logits = self._verifies_on_shards(attn_metadata, spec_metadata)
+        spec_metadata.sharded_target_logits = self._verifies_on_shards(
+            attn_metadata, spec_metadata
+        ) or self._verifies_on_tray(attn_metadata, spec_metadata)
         if spec_metadata.sharded_target_logits:
+            if self._tray is not None:
+                # This member's FP32 columns of the rows of every tray member.
+                return self._tray.processor.forward(
+                    hidden_states, lm_head, attn_metadata, True, tray_quarter=True
+                )
             return lm_head.local_logits(hidden_states).float()
         if (
             overlap is None
@@ -512,6 +608,12 @@ class ErgoDSparkWorker(DSparkWorker):
         )
 
     def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
+        tray = self._tray
+        if tray is not None:
+            self._bind_tray_slots(tray.plan, spec_metadata)
+            if spec_metadata.sharded_target_logits:
+                return self._tray_verify(tray, logits, attn_metadata, spec_metadata)
+            self._owner_step_proposals(tray, attn_metadata, spec_metadata)
         if not spec_metadata.sharded_target_logits:
             return super().sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
         assert self._sharded is not None
@@ -539,9 +641,113 @@ class ErgoDSparkWorker(DSparkWorker):
         )
         return self._commit_accepted_tokens((tokens, counts), batch, spec_metadata)
 
+    def _bind_tray_slots(self, plan: TraySampling, spec_metadata: SpecMetadata) -> None:
+        """Size the tray's per-slot tables to the engine's slot rows once, at the first eager step
+        and before any CUDA graph captures them."""
+        probs = spec_metadata.draft_probs
+        if probs is None or plan.slot_capacity == probs.shape[0]:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("The tray's slot tables must be sized before CUDA graph capture")
+        plan.bind_slots(probs.shape[0])
+
+    def _owner_step_proposals(
+        self, tray: _Tray, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata
+    ) -> None:
+        """An owner-chain step verifies the slots whose latest proposals are in the tray's store
+        against point masses at their drafts, and its own drafts go to the owners' slot rows."""
+        slots = spec_metadata.batch_slot_ids[: attn_metadata.num_seqs]
+        if not spec_metadata.is_all_greedy_sample:
+            lengths = self._engine_lengths(tray, spec_metadata)
+            if lengths is None:
+                tray.plan.owner_full_lengths(tray.lengths, slots)
+                spec_metadata.draft_prob_lens = tray.lengths
+            else:
+                tray.plan.owner_lengths(lengths, slots)
+        tray.plan.drafted_by_owners(slots)
+
+    @staticmethod
+    def _engine_lengths(tray: _Tray, spec_metadata: SpecMetadata) -> torch.Tensor | None:
+        """The engine's proposal lengths, or None when it passes none (every draft is full)."""
+        lengths = spec_metadata.draft_prob_lens
+        return None if lengths is tray.lengths else lengths
+
+    def _tray_verify(
+        self,
+        tray: _Tray,
+        logits: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: SpecMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Verify every tray request on this member's quarter; keep and commit this member's."""
+        plan = tray.plan
+        batch = attn_metadata.num_seqs
+        draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, batch, logits.device)
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, slot=spec_metadata.rng_accept_slot, end=batch
+        )
+        lengths = self._engine_lengths(tray, spec_metadata)
+        state = plan.share(
+            spec_metadata.batch_slot_ids[:batch],
+            draft_tokens,
+            plan.full_lengths if lengths is None else lengths,
+            spec_metadata.temperatures,
+            self._draft_sampling_params(spec_metadata, 0, batch)[0],
+            spec_metadata.logit_edit_state,
+            seed,
+            offset,
+        )
+        draft_model = self._draft_model_ref() if self._overlap is not None else None
+        tokens, counts = plan.verify(
+            logits,
+            state,
+            # Once no kernel waits on a peer, the drafter's context projection (with its own
+            # exchange) holds no SMs that a peer's exchange kernel needs.
+            after_exchange=None
+            if draft_model is None
+            else partial(self._fork_target_rows, attn_metadata, spec_metadata, draft_model),
+        )
+        mine = slice(plan.member * batch, (plan.member + 1) * batch)
+        tokens, counts = tokens[mine], counts[mine]
+        self._fill_forced_drafts(tokens, draft_tokens, spec_metadata)
+        counts = self._apply_force_accepted_tokens(
+            counts, 0, draft_tokens.shape[1], spec_metadata=spec_metadata
+        )
+        return self._commit_accepted_tokens((tokens, counts), batch, spec_metadata)
+
+    def _tray_draft(
+        self, plan: TraySampling, logits: torch.Tensor, inputs: dict, spec_metadata, batch: int
+    ) -> tuple[torch.Tensor, int]:
+        """Draw every tray request's block on this member's quarter into the tray's store; this
+        member's tokens."""
+        from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
+
+        from .linear_block_verify import draft_rng_offsets
+        from .tray_chain import VOCAB
+
+        state = plan.shared_state(batch)
+        previous = plan.share_previous(inputs["first_prev_tokens"][:batch])
+        requests = state.offsets - spec_metadata.rng_accept_slot * _RNG_SLOT_SPAN
+        offsets = draft_rng_offsets(
+            requests, 0, requests.numel(), 8, spec_metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
+        ).view(-1, 8)
+        tokens = plan.draft(
+            logits, previous, state.slots, state.draft_temperatures, state.seeds, offsets
+        )
+        plan.drafted_on_tray(spec_metadata.batch_slot_ids[:batch])
+        spec_metadata.draft_probs_last_dim = VOCAB
+        return tokens[plan.member * batch : (plan.member + 1) * batch], VOCAB
+
     def _try_fused_draft_head_and_refine(
         self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
     ):
+        if spec_metadata.sharded_target_logits and self._tray is not None:
+            # [4B, 8, quarter]: this member's columns of every tray request's draft block.
+            local = self._tray.processor.forward(
+                hidden, draft_model.draft_lm_head, attn_metadata, True, tray_quarter=True
+            )
+            local = draft_model.apply_draft_logit_transform(local)
+            return local.view(-1, k, local.shape[-1])
         if spec_metadata.sharded_target_logits:
             # This rank's columns without the Markov bias, which the sharded drafter adds.
             local = draft_model.draft_lm_head.local_logits(hidden).float()
@@ -815,6 +1021,8 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
+        if spec_metadata.sharded_target_logits and self._tray is not None:
+            return self._tray_draft(self._tray.plan, gen_logits, inputs, spec_metadata, batch_size)
         first = None
         if self._overlap is not None:
             first = self._take_markov_first(spec_metadata, inputs["first_prev_tokens"])

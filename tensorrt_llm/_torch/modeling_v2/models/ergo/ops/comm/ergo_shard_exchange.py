@@ -358,8 +358,8 @@ class ErgoShardExchange(OpWrapper):
     Every member of a group makes the same calls with the same shapes in the same order. A returned
     view lives in this rank's buffer until the channel's next call. A member can write a peer's
     region for a call only after it received that peer's data of the call before: each rows call
-    is followed by its columns or blocks call, and a collective of all 16 ranks separates head
-    calls of different groups.
+    is followed by its columns or blocks call, or on a tray-verified step by the tray chain's
+    exchanges, and a collective of all 16 ranks separates head calls of different groups.
     """
 
     def __call__(

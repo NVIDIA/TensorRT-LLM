@@ -64,6 +64,9 @@ class DecoderRunnerConfig(RunnerConfig):
     # (SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature), so the
     # decode CUDA graphs capture the temperature-only variant.
     spec_samples_sharded_temperature: bool = field(default=False, kw_only=True)
+    # Bad words a temperature-only request may carry when the worker bans only those on its
+    # vocabulary shards (SpecMetadata.shard_max_bad_words); None when it applies every edit.
+    spec_shard_max_bad_words: int | None = field(default=None, kw_only=True)
     guided_decoding_enabled: bool = field(default=False, kw_only=True)
     watermark_config: "WatermarkConfig | None" = field(default=None, kw_only=True)
     # The executor serves disaggregated (a cache transceiver is configured).

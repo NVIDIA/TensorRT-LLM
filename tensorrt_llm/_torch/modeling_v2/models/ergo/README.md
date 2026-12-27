@@ -529,6 +529,19 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
   With peer memory on SM103, the tray projections run a kernel of persistent CTA
   pairs that gives cuBLAS's FP32 logits bit for bit.
+  With peer memory and the Markov sampler, captured steps of 1–12 unseeded
+  temperature-only requests per rank verify and draft on the tray: each member
+  works on its quarter of the vocabulary for all four members' requests, and the
+  logits stay where they are projected. Requests can carry up to eight bad words,
+  whose tokens each member bans in its quarter. Penalties, logit biases, more bad
+  words, logprobs or logits post-processors keep the step on the request owners.
+  A request whose latest proposals the tray does not hold is verified against
+  point masses at its drafted tokens, which keeps the target distribution.
+  Accepted prefixes and greedy rows match the owners' chain, and sampled tokens
+  follow the same distributions. At its first step the tray allocates about
+  0.3–0.5 GB per rank, depending on the slot count, for its proposal store,
+  probabilities and Markov bias. With a guided decoder, every step stays on the
+  request owners.
   On one NVLink fabric, the split projections exchange their rows, vocabulary
   shards and partial sums through peer memory: about 230 MB per rank for the
   vocabulary projection and 17 MB for the draft MLP. Without peer memory, they

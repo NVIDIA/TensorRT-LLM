@@ -39,6 +39,7 @@ def _metadata(**overrides):
         group_all_greedy_sample=None,
         group_all_temperature_only=None,
         samples_from_vocab_shards=False,
+        shard_max_bad_words=None,
         dummy_slot_row=8,
         _sampling_scan_cache=None,
         temperature_only_graphs=False,

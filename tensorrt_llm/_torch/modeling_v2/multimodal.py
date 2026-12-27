@@ -300,6 +300,10 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         return bool(getattr(self.llm, "samples_from_vocab_shards", False))
 
     @property
+    def spec_shard_max_bad_words(self) -> int | None:
+        return getattr(self.llm, "spec_shard_max_bad_words", None)
+
+    @property
     def runtime_hooks(self) -> Any:
         return getattr(self.llm, "runtime_hooks", None)
 

@@ -207,6 +207,16 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         # Head kernels of the exchanged projections by (rows, columns); cuBLAS for other shapes.
         self._head_plans = dict(head_plans or {})
 
+    @property
+    def uses_peer_memory(self) -> bool:
+        """Whether the rows and shards move through peer memory rather than NCCL."""
+        return self._exchange is not None
+
+    @property
+    def tray_requests(self) -> int:
+        """Requests per rank that a projection on the tray's vocabulary quarters takes."""
+        return HEAD_REQUESTS
+
     def _project_shards(
         self,
         hidden_states: torch.Tensor,
@@ -214,8 +224,10 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         group: list[int],
         width: int,
         beside_exchange: Callable[[], None] | None,
+        tray_quarter: bool = False,
     ) -> torch.Tensor:
-        """Return this rank's FP32 rows over the whole vocabulary."""
+        """Return this rank's FP32 rows over the whole vocabulary, or with ``tray_quarter`` its
+        columns of every member's rows."""
         degree = len(group)
         part = self._rank - group[0]
         columns = head.out_features // degree
@@ -226,6 +238,8 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
                 exchange, f"head{width}_rows", hidden_states, group[0], degree
             )
             local = ergo_head_projection(self._head_plans, gathered, weight)
+            if tray_quarter:
+                return local
             if beside_exchange is not None:
                 beside_exchange()
             return ergo_shard_exchange(exchange, f"head{width}_cols", local, group[0], degree)
@@ -248,9 +262,11 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         *,
         keep_lm_head_dtype: bool = False,
         beside_exchange: Callable[[], None] | None = None,
+        tray_quarter: bool = False,
     ) -> torch.Tensor:
         """``beside_exchange`` is issued between a sharded projection and its exchange, and not
-        at all when the call does not shard."""
+        at all when the call does not shard. ``tray_quarter``: project on the tray at every batch
+        and return this rank's FP32 columns of every member's rows (a tray-verified step)."""
         head = self._head()
         n = hidden_states.shape[0]
         # The graph runner agrees on the padded batch and the draft length across all ranks.
@@ -273,9 +289,19 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
             )
         ):
             # Larger batches send more FP32 logits. Keep those transfers on one tray.
-            group = self._world if attn_metadata.num_seqs <= WORLD_REQUESTS else self._tray
+            small = attn_metadata.num_seqs <= WORLD_REQUESTS and not tray_quarter
+            group = self._world if small else self._tray
             return self._project_shards(
-                hidden_states, head, group, n // attn_metadata.num_seqs, beside_exchange
+                hidden_states,
+                head,
+                group,
+                n // attn_metadata.num_seqs,
+                beside_exchange,
+                tray_quarter,
+            )
+        if tray_quarter:
+            raise ValueError(
+                "A tray step projects uniform captured DEP16 rows on vocabulary quarters"
             )
         return super().forward(
             hidden_states,

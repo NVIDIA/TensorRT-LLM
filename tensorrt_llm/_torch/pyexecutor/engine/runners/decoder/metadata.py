@@ -514,6 +514,7 @@ def create_spec_metadata(
     if metadata is not None:
         metadata.samples_from_vocab_shards = config.samples_from_vocab_shards
         metadata.samples_greedy_from_vocab_shards = config.samples_greedy_from_vocab_shards
+        metadata.shard_max_bad_words = config.spec_shard_max_bad_words
         listed = getattr(config.cuda_graph_config, "sampling_variants", None)
         metadata.greedy_graphs = listed is None or "greedy" in listed
         metadata.shard_temperature_only_graphs = listed is None or "temperature_only" in listed

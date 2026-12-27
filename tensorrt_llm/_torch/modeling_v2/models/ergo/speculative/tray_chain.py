@@ -433,6 +433,8 @@ class TraySampling:
             draft_temperatures=torch.empty((self.cap,), **f32),
         )
         self._previous = torch.empty((self.cap,), **i64)
+        # Proposal lengths of this member's requests when the engine passes none: full drafts.
+        self.full_lengths = torch.full((max_rows,), DEPTH, **i32)
         self.slot_capacity = 0
         self.bind_slots(slot_capacity or max_rows + 1)
         # Drafting: every position's Markov bias on this quarter, the anchors, the drawn tokens and
@@ -643,7 +645,11 @@ class TraySampling:
             num_warps=4,
             launch_pdl=self.pdl,
         )
-        n = RANKS * batch
+        return self.shared_state(batch)
+
+    def shared_state(self, batch: int) -> TrayState:
+        """The state that the last ``share`` of ``batch`` requests per member received."""
+        s, n = self._state, RANKS * batch
         return TrayState(
             slots=s.slots[:n],
             tokens=s.tokens[:n],

@@ -47,6 +47,7 @@ from ..ops.residual.ergo_gated_residual import VerifyResidualPlan, ergo_feed_for
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
@@ -647,6 +648,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             return
         assert self.spec_worker is not None and self.draft_model is not None
         self.spec_worker.enable_batched_draft_inputs(self.draft_model)
+        processor = None
         if self.model.comm is not None:
             from ..ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
             from ..speculative.ergo_draft_projections import prepare_draft_mlp
@@ -657,8 +659,27 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             processor = bind_dep16_logits(self)
             if processor is not None:
                 self.spec_worker.enable_early_context(processor)
-        if all(eligible for _, eligible in votes):
+        markov = all(eligible for _, eligible in votes) and (
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
+        )
+        if processor is not None:
+            # Every rank has the same kind of processor, so every rank takes part in the vote.
+            self.spec_worker.enable_tray_sampling(
+                self.draft_model,
+                processor,
+                markov and processor.uses_peer_memory and self.model.model_config.use_cuda_graph,
+            )
+
+    @property
+    def spec_shard_max_bad_words(self) -> int | None:
+        """Bad words a temperature-only request may carry (the engine's sampling vote)."""
+        return None if self.spec_worker is None else self.spec_worker.shard_max_bad_words
+
+    def prepare_disagg_generation_request(self, request: LlmRequest) -> None:
+        """A received request's first proposals are point masses in its owner row, not in the
+        tray's store."""
+        if self.spec_worker is not None and request.py_seq_slot is not None:
+            self.spec_worker.release_tray_slot(request.py_seq_slot)
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> GenerationDecoder:
