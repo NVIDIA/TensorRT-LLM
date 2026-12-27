@@ -24,9 +24,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import functools
 import inspect
 import json
+import math
 import os
 import statistics
 import time
@@ -35,19 +35,123 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_PARETO_WORKLOADS: list[dict[str, Any]] = [
-    {"id": "dec_b1_kv1k", "kind": "decode", "region": "low_latency", "batch_size": 1, "kv_len": 1024, "ctx_len": 0, "probe": False},
-    {"id": "dec_b4_kv8k", "kind": "decode", "region": "low_latency", "batch_size": 4, "kv_len": 8192, "ctx_len": 0, "probe": False},
-    {"id": "dec_b8_kv12k", "kind": "decode", "region": "low_latency", "batch_size": 8, "kv_len": 12288, "ctx_len": 0, "probe": False},
-    {"id": "dec_b16_kv4k", "kind": "decode", "region": "knee", "batch_size": 16, "kv_len": 4096, "ctx_len": 0, "probe": False},
-    {"id": "dec_b32_kv8k", "kind": "decode", "region": "knee", "batch_size": 32, "kv_len": 8192, "ctx_len": 0, "probe": False},
-    {"id": "dec_b64_kv4k", "kind": "decode", "region": "high_tput", "batch_size": 64, "kv_len": 4096, "ctx_len": 0, "probe": False},
-    {"id": "dec_b64_kv12k", "kind": "decode", "region": "high_tput", "batch_size": 64, "kv_len": 12288, "ctx_len": 0, "probe": False},
-    {"id": "dec_b128_kv4k", "kind": "decode", "region": "high_tput", "batch_size": 128, "kv_len": 4096, "ctx_len": 0, "probe": False},
-    {"id": "dec_b256_kv2k", "kind": "decode", "region": "high_tput", "batch_size": 256, "kv_len": 2048, "ctx_len": 0, "probe": False},
-    {"id": "ctx_4k", "kind": "prefill", "region": "ctx_mixed", "batch_size": 1, "kv_len": 0, "ctx_len": 4096, "probe": True},
-    {"id": "ctx_12k", "kind": "prefill", "region": "ctx_mixed", "batch_size": 1, "kv_len": 0, "ctx_len": 12288, "probe": True},
-    {"id": "chunk_4k_kv8k", "kind": "chunked", "region": "ctx_mixed", "batch_size": 1, "kv_len": 8192, "ctx_len": 4096, "probe": True},
-    {"id": "mixed_2k_b32_kv4k", "kind": "mixed", "region": "ctx_mixed", "batch_size": 32, "kv_len": 4096, "ctx_len": 2048, "probe": True},
+    {
+        "id": "dec_b1_kv1k",
+        "kind": "decode",
+        "region": "low_latency",
+        "batch_size": 1,
+        "kv_len": 1024,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b4_kv8k",
+        "kind": "decode",
+        "region": "low_latency",
+        "batch_size": 4,
+        "kv_len": 8192,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b8_kv12k",
+        "kind": "decode",
+        "region": "low_latency",
+        "batch_size": 8,
+        "kv_len": 12288,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b16_kv4k",
+        "kind": "decode",
+        "region": "knee",
+        "batch_size": 16,
+        "kv_len": 4096,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b32_kv8k",
+        "kind": "decode",
+        "region": "knee",
+        "batch_size": 32,
+        "kv_len": 8192,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b64_kv4k",
+        "kind": "decode",
+        "region": "high_tput",
+        "batch_size": 64,
+        "kv_len": 4096,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b64_kv12k",
+        "kind": "decode",
+        "region": "high_tput",
+        "batch_size": 64,
+        "kv_len": 12288,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b128_kv4k",
+        "kind": "decode",
+        "region": "high_tput",
+        "batch_size": 128,
+        "kv_len": 4096,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "dec_b256_kv2k",
+        "kind": "decode",
+        "region": "high_tput",
+        "batch_size": 256,
+        "kv_len": 2048,
+        "ctx_len": 0,
+        "probe": False,
+    },
+    {
+        "id": "ctx_4k",
+        "kind": "prefill",
+        "region": "ctx_mixed",
+        "batch_size": 1,
+        "kv_len": 0,
+        "ctx_len": 4096,
+        "probe": True,
+    },
+    {
+        "id": "ctx_12k",
+        "kind": "prefill",
+        "region": "ctx_mixed",
+        "batch_size": 1,
+        "kv_len": 0,
+        "ctx_len": 12288,
+        "probe": True,
+    },
+    {
+        "id": "chunk_4k_kv8k",
+        "kind": "chunked",
+        "region": "ctx_mixed",
+        "batch_size": 1,
+        "kv_len": 8192,
+        "ctx_len": 4096,
+        "probe": True,
+    },
+    {
+        "id": "mixed_2k_b32_kv4k",
+        "kind": "mixed",
+        "region": "ctx_mixed",
+        "batch_size": 32,
+        "kv_len": 4096,
+        "ctx_len": 2048,
+        "probe": True,
+    },
 ]
 
 STANDARD_MODULE_BUCKETS: tuple[str, ...] = (
@@ -80,6 +184,9 @@ class ModelSpec:
     default_kv_max_tokens: int = 900_000
     extra_kv_cfg: tuple[tuple[str, Any], ...] = ()
     sparse_attention_kind: Optional[str] = None
+    # True when the runtime exposes Python decoder layers for forward-hook probing;
+    # False for fused native C++ step targets (e.g. glm_5_3_flash_nvfp4__sm_10x__tp4).
+    supports_module_probe: bool = True
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -94,6 +201,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         kv_cache_dtype="auto",
         modeling_v2="require",
         extra_kv_cfg=(("enable_kv_pool_rebalance", False),),
+        supports_module_probe=False,
     ),
     "dsv41": ModelSpec(
         key="dsv41",
@@ -106,6 +214,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         kv_cache_dtype="fp8",
         modeling_v2="auto",
         sparse_attention_kind="csa2",
+        supports_module_probe=True,
     ),
     "kimi31": ModelSpec(
         key="kimi31",
@@ -122,6 +231,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ("mamba_ssm_cache_dtype", "float32"),
         ),
         sparse_attention_kind="dsa_fp8",
+        supports_module_probe=True,
     ),
 }
 
@@ -152,10 +262,16 @@ def parse_layer_window(text: str, total_layers: int) -> tuple[int, int]:
     return (start, end)
 
 
-def pareto_cuda_graph_batch_sizes(workloads: list[dict[str, Any]], max_batch_size: int) -> list[int]:
+def pareto_cuda_graph_batch_sizes(
+    workloads: list[dict[str, Any]], max_batch_size: int
+) -> list[int]:
     """Collect the exact sorted decode batch sizes present in the Pareto matrix."""
     sizes = sorted(
-        {int(w["batch_size"]) for w in workloads if w["kind"] == "decode" and int(w["batch_size"]) <= max_batch_size}
+        {
+            int(w["batch_size"])
+            for w in workloads
+            if w["kind"] == "decode" and int(w["batch_size"]) <= max_batch_size
+        }
     )
     return sizes or [1]
 
@@ -195,7 +311,13 @@ def classify_submodule_bucket(name: str, cls_name: str) -> str:
     token = f"{name} {cls_name}".lower()
     if "engram" in token:
         return "engram"
-    if "kda" in token or "mamba" in token or "gdn" in token or "linear_attn" in token or "recurrent" in token:
+    if (
+        "kda" in token
+        or "mamba" in token
+        or "gdn" in token
+        or "linear_attn" in token
+        or "recurrent" in token
+    ):
         return "recurrent_kda"
     if "moe" in token or "expert" in token:
         return "moe"
@@ -215,6 +337,65 @@ def aggregate_module_breakdown_ms(raw_timings_ms: dict[str, float]) -> dict[str,
         bucket = key if key in totals else classify_submodule_bucket(key, "")
         totals[bucket] += float(val)
     return {k: round(v, 3) for k, v in totals.items() if v > 0.0}
+
+
+def validate_pareto_payload(
+    payload: dict[str, Any],
+    spec: ModelSpec,
+    expected_workloads: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    """Validate sweep JSON completeness, latencies, and module-probe outputs."""
+    assert payload.get("model_name") == spec.name, (
+        f"Expected model_name={spec.name!r}, got {payload.get('model_name')!r}"
+    )
+    workloads = expected_workloads if expected_workloads is not None else DEFAULT_PARETO_WORKLOADS
+    expected_ids = [w["id"] for w in workloads]
+    probe_ids = {w["id"] for w in workloads if w.get("probe")}
+
+    cases = payload.get("cases", [])
+    seen_ids: list[str] = [c.get("id", "") for c in cases]
+    assert len(seen_ids) == len(set(seen_ids)), f"Duplicate workload IDs in payload: {seen_ids}"
+
+    case_by_id = {c["id"]: c for c in cases}
+    missing = [wid for wid in expected_ids if wid not in case_by_id]
+    unexpected = [wid for wid in seen_ids if wid not in set(expected_ids)]
+    assert not missing, f"Missing required workloads: {missing}"
+    assert not unexpected, f"Unexpected workloads in payload: {unexpected}"
+
+    if spec.supports_module_probe:
+        assert payload.get("probe_available") is True, (
+            f"Expected probe_available=True for {spec.name}"
+        )
+
+    valid_buckets = set(STANDARD_MODULE_BUCKETS)
+    for wid in expected_ids:
+        case = case_by_id[wid]
+        assert case.get("status") == "OK", (
+            f"Workload {wid} failed: status={case.get('status')!r}, error={case.get('error')!r}"
+        )
+        unprobed = case.get("unprobed") or {}
+        lat = unprobed.get("engine_ms_max_rank")
+        assert isinstance(lat, (int, float)) and math.isfinite(lat) and lat > 0.0, (
+            f"Workload {wid} invalid unprobed engine_ms_max_rank: {lat!r}"
+        )
+        if spec.supports_module_probe and wid in probe_ids:
+            probed = case.get("probed")
+            assert isinstance(probed, dict), f"Workload {wid} missing probed payload"
+            p_lat = probed.get("engine_ms_max_rank")
+            assert isinstance(p_lat, (int, float)) and math.isfinite(p_lat) and p_lat > 0.0, (
+                f"Workload {wid} invalid probed engine_ms_max_rank: {p_lat!r}"
+            )
+            breakdown = (probed.get("probe") or {}).get("module_breakdown_ms")
+            assert isinstance(breakdown, dict) and len(breakdown) > 0, (
+                f"Workload {wid} produced empty module_breakdown_ms"
+            )
+            for b_key, b_val in breakdown.items():
+                assert b_key in valid_buckets, (
+                    f"Workload {wid} emitted unknown module bucket {b_key!r}"
+                )
+                assert isinstance(b_val, (int, float)) and math.isfinite(b_val) and b_val >= 0.0, (
+                    f"Workload {wid} bucket {b_key!r} has invalid timing {b_val!r}"
+                )
 
 
 def _select_workloads(workload_ids: Optional[list[str]]) -> list[dict[str, Any]]:
@@ -239,37 +420,11 @@ def _build_sparse_attention_config(kind: Optional[str]) -> Any:
     raise ValueError(f"Unknown sparse_attention_kind: {kind}")
 
 
-def _make_decode_request(req_id: int, kv_len: int, model_config: Any) -> Any:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
-    from tensorrt_llm.sampling_params import SamplingParams
-
-    req = LlmRequest(
-        request_id=req_id,
-        max_new_tokens=1,
-        input_tokens=[100] * max(1, kv_len),
-        sampling_config=SamplingParams()._get_sampling_config(),
-        is_streaming=False,
-    )
-    req.state = LlmRequestState.GENERATION_IN_PROGRESS
-    req.context_current_position = kv_len
-    return req
-
-
-def _make_context_request(req_id: int, ctx_len: int, past_kv_len: int) -> Any:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
-    from tensorrt_llm.sampling_params import SamplingParams
-
-    req = LlmRequest(
-        request_id=req_id,
-        max_new_tokens=1,
-        input_tokens=[100] * max(1, past_kv_len + ctx_len),
-        sampling_config=SamplingParams()._get_sampling_config(),
-        is_streaming=False,
-    )
-    req.state = LlmRequestState.CONTEXT_INIT
-    req.context_current_position = past_kv_len
-    req.context_chunk_size = ctx_len
-    return req
+def _deterministic_prompt(seed_idx: int, length: int, vocab_size: int) -> list[int]:
+    """Generate a deterministic, non-trivial prompt token sequence."""
+    limit = max(100, min(vocab_size - 1, 50_000))
+    base = 1000 + (seed_idx * 997) % limit
+    return [((base + i * 31) % limit) + 1 for i in range(length)]
 
 
 class _DualPassModuleProbe:
@@ -286,7 +441,11 @@ class _DualPassModuleProbe:
 
     @staticmethod
     def _discover_layers(model: Any) -> list[Any]:
-        for attr_path in (("model", "layers"), ("layers",), ("language_model", "model", "layers")):
+        for attr_path in (
+            ("model", "layers"),
+            ("layers",),
+            ("language_model", "model", "layers"),
+        ):
             obj = model
             for attr in attr_path:
                 obj = getattr(obj, attr, None)
@@ -340,6 +499,122 @@ class _DualPassModuleProbe:
         return aggregate_module_breakdown_ms(acc)
 
 
+@contextlib.contextmanager
+def _allocate_workload_batch(
+    *,
+    workload: dict[str, Any],
+    model_engine: Any,
+    resource_manager: Any,
+    kv_cache_manager: Any,
+    vocab_size: int,
+    req_id_base: int,
+):
+    """Allocate a workload batch through the KV cache manager dummy-request path.
+
+    Supports both KV cache manager V1 and V2, including past KV history and
+    recurrent-state allocation for decode, prefill, chunked, and mixed batches.
+    """
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+    from tensorrt_llm._torch.speculative.utils import get_draft_kv_cache_manager
+
+    runner: Any = model_engine._runner
+    factory = runner._dummy_requests
+    config = factory._config
+    draft_kv = get_draft_kv_cache_manager(config.spec_config, resource_manager)
+
+    add_extra: dict[str, Any] = {}
+    if "materialize_history" in inspect.signature(kv_cache_manager.add_dummy_requests).parameters:
+        add_extra["materialize_history"] = True
+
+    kind = workload["kind"]
+    ctx_specs: list[tuple[int, int, int]] = []  # (past_kv, chunk, total)
+    gen_kv_lens: list[int] = []
+    if kind == "decode":
+        gen_kv_lens = [int(workload["kv_len"])] * int(workload["batch_size"])
+    elif kind in ("prefill", "chunked"):
+        past_kv = int(workload["kv_len"])
+        chunk = int(workload["ctx_len"])
+        ctx_specs = [(past_kv, chunk, past_kv + chunk)]
+    else:
+        ctx_specs = [(0, int(workload["ctx_len"]), int(workload["ctx_len"]))]
+        gen_kv_lens = [int(workload["kv_len"])] * int(workload["batch_size"])
+
+    ctx_requests: list[Any] = []
+    gen_requests: list[Any] = []
+    next_id = req_id_base
+
+    try:
+        if ctx_specs:
+            ctx_ids = list(range(next_id, next_id + len(ctx_specs)))
+            next_id += len(ctx_specs)
+            ctx_requests = kv_cache_manager.add_dummy_requests(
+                ctx_ids,
+                token_nums=[total for _, _, total in ctx_specs],
+                is_gen=False,
+                max_num_draft_tokens=0,
+                kv_reserve_draft_tokens=config.max_draft_loop_tokens,
+                use_mrope=config.use_mrope,
+                max_beam_width=config.max_beam_width,
+                draft_kv_cache_manager=draft_kv,
+                **factory._dummy_request_kwargs(resource_manager, len(ctx_specs)),
+                **add_extra,
+            )
+            if ctx_requests is None:
+                raise RuntimeError(f"KV cache allocation failed for context {workload['id']}")
+            for idx, (req, (past_kv, chunk, total)) in enumerate(zip(ctx_requests, ctx_specs)):
+                req.state = LlmRequestState.CONTEXT_INIT
+                req.context_current_position = past_kv
+                req.context_chunk_size = chunk
+                req.cached_tokens = past_kv
+                req.py_batch_idx = None
+                toks = _deterministic_prompt(idx, total, vocab_size)
+                req.get_tokens_range = lambda beam, b, e, _t=toks: _t[b:e]
+                req.get_tokens = lambda beam=0, _t=toks: _t
+
+        if gen_kv_lens:
+            gen_ids = list(range(next_id, next_id + len(gen_kv_lens)))
+            next_id += len(gen_kv_lens)
+            gen_requests = kv_cache_manager.add_dummy_requests(
+                gen_ids,
+                token_nums=[kv + 1 for kv in gen_kv_lens],
+                is_gen=True,
+                max_num_draft_tokens=0,
+                kv_reserve_draft_tokens=config.max_draft_loop_tokens,
+                use_mrope=config.use_mrope,
+                max_beam_width=config.max_beam_width,
+                draft_kv_cache_manager=draft_kv,
+                **factory._dummy_request_kwargs(resource_manager, len(gen_kv_lens)),
+                **add_extra,
+            )
+            if gen_requests is None:
+                raise RuntimeError(f"KV cache allocation failed for decode {workload['id']}")
+            limit = max(100, min(vocab_size - 1, 50_000))
+            for idx, req in enumerate(gen_requests):
+                tok = 1000 + (idx * 997) % limit
+                req.get_last_tokens = lambda beam=0, _tok=tok: _tok
+                req.py_draft_tokens = []
+
+        batch = ScheduledRequests()
+        for req in ctx_requests:
+            batch.append_context_request(req)
+        batch.generation_requests = gen_requests
+
+        total_bs = len(ctx_requests) + len(gen_requests)
+        batch = factory.finish_cuda_graph_warmup_request(
+            batch, resource_manager, total_bs, draft_len=0
+        )
+        if batch is None:
+            raise RuntimeError(f"finish_cuda_graph_warmup_request failed for {workload['id']}")
+    except BaseException:
+        for req in ctx_requests + gen_requests:
+            kv_cache_manager.free_resources(req)
+        raise
+
+    with factory.release_batch_context(batch, resource_manager) as managed_batch:
+        yield managed_batch
+
+
 def run_pareto_sweep(
     *,
     model_key: str,
@@ -363,13 +638,13 @@ def run_pareto_sweep(
     import torch
     from mpi4py import MPI
 
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm._utils import local_mpi_rank, mpi_rank, mpi_world_size
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
-    from tensorrt_llm.tools.layer_wise_benchmarks import layer_truncation
     from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
+    from tensorrt_llm.tools.layer_wise_benchmarks.runner import Runner
 
     t_import = time.perf_counter()
     spec = MODEL_SPECS[model_key]
@@ -413,171 +688,201 @@ def run_pareto_sweep(
         llm_args_kwargs["modeling_v2"] = spec.modeling_v2
 
     t_exec0 = time.perf_counter()
-    trunc_ctx = (
-        layer_truncation.truncate_layers(num_layers)
-        if num_layers < spec.total_layers and hasattr(layer_truncation, "truncate_layers")
-        else contextlib.nullcontext()
-    )
-    with trunc_ctx:
-        llm_args = TorchLlmArgs(**llm_args_kwargs)
-        executor = create_py_executor(llm_args=llm_args, checkpoint_dir=str(resolved_path))
-    t_exec1 = time.perf_counter()
+    trunc_num_layers = num_layers if num_layers < spec.total_layers else None
+    executor = None
+    try:
+        with Runner.truncate_layers_ctx(str(resolved_path), trunc_num_layers):
+            llm_args = TorchLlmArgs(**llm_args_kwargs)
+            executor = create_py_executor(
+                llm_args, checkpoint_dir=str(resolved_path), start_worker=False
+            )
+        if not isinstance(executor, PyExecutor):
+            raise TypeError(
+                f"{resolved_path} builds a {type(executor).__name__}; "
+                "the Pareto runner requires a PyExecutor generation engine"
+            )
+        t_exec1 = time.perf_counter()
 
-    # Fill KV cache regions once across all workloads.
-    fill_random_(cache_regions(executor), seed=42)
-    torch.cuda.synchronize()
+        assert executor.model_engine is not None and executor.resource_manager is not None
+        model_engine = executor.model_engine
+        resource_manager = executor.resource_manager
+        kv_mgr = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+        assert kv_mgr is not None and model_engine.model is not None
 
-    model_engine = executor.model_engine
-    model_class = type(model_engine.model).__name__
-    probe = _DualPassModuleProbe(model_engine.model)
-    kv_mgr = executor.resource_manager.resource_managers.get(ResourceManagerType.KV_CACHE_MANAGER)
-    gpu_mem_alloc_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
+        regions = cache_regions(kv_mgr)
+        fill_random_(regions, seed=42)
+        torch.cuda.synchronize()
 
-    t_sweep0 = time.perf_counter()
-    cases_out: list[dict[str, Any]] = []
-    req_counter = 1
+        model = model_engine.model
+        model_class = type(model).__name__
+        pretrained_cfg = model.model_config.pretrained_config
+        text_cfg = getattr(pretrained_cfg, "text_config", None) or pretrained_cfg
+        vocab_size = int(getattr(text_cfg, "vocab_size", 128_000))
 
-    for w in workloads:
-        scheduled = ScheduledRequests()
-        reqs = []
-        try:
-            if w["kind"] == "decode":
-                for _ in range(int(w["batch_size"])):
-                    r = _make_decode_request(req_counter, int(w["kv_len"]), model_engine.model.config)
-                    req_counter += 1
-                    reqs.append(r)
-                scheduled.generation_requests = reqs
-            elif w["kind"] in ("prefill", "chunked"):
-                r = _make_context_request(req_counter, int(w["ctx_len"]), int(w["kv_len"]))
-                req_counter += 1
-                reqs.append(r)
-                scheduled.context_requests = reqs
-            else:
-                ctx_r = _make_context_request(req_counter, int(w["ctx_len"]), 0)
-                req_counter += 1
-                reqs.append(ctx_r)
-                scheduled.context_requests = [ctx_r]
-                dec_reqs = []
-                for _ in range(int(w["batch_size"])):
-                    dr = _make_decode_request(req_counter, int(w["kv_len"]), model_engine.model.config)
-                    req_counter += 1
-                    reqs.append(dr)
-                    dec_reqs.append(dr)
-                scheduled.generation_requests = dec_reqs
+        probe = _DualPassModuleProbe(model)
+        if spec.supports_module_probe and not probe.available:
+            raise RuntimeError(
+                f"Module probe expected decoder layers on {spec.name} ({model_class}), "
+                "but none were discovered"
+            )
 
-            executor.resource_manager.prepare_resources(scheduled)
+        gpu_mem_alloc_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
 
-            # Pass 1: unprobed timing (CUDA graph replay for decode, eager for context/mixed).
-            for _ in range(warmup_iters):
-                model_engine.forward(scheduled, executor.resource_manager)
-            torch.cuda.synchronize()
-            MPI.COMM_WORLD.Barrier()
+        t_sweep0 = time.perf_counter()
+        cases_out: list[dict[str, Any]] = []
+        req_id_base = 1
 
-            step_times_ms: list[float] = []
-            for _ in range(measure_iters):
-                ev_s = torch.cuda.Event(enable_timing=True)
-                ev_e = torch.cuda.Event(enable_timing=True)
-                ev_s.record()
-                model_engine.forward(scheduled, executor.resource_manager)
-                ev_e.record()
+        for w in workloads:
+            local_err: Optional[str] = None
+            batch_cm: Any = None
+            scheduled: Any = None
+            try:
+                batch_cm = _allocate_workload_batch(
+                    workload=w,
+                    model_engine=model_engine,
+                    resource_manager=resource_manager,
+                    kv_cache_manager=kv_mgr,
+                    vocab_size=vocab_size,
+                    req_id_base=req_id_base,
+                )
+                scheduled = batch_cm.__enter__()
+                req_id_base += max(1, int(w["batch_size"])) + 2
+                fill_random_(regions, seed=42)
+            except Exception as exc:  # noqa: BLE001
+                local_err = str(exc)
+
+            # Synchronize allocation outcome across all ranks before entering collectives.
+            all_errs = MPI.COMM_WORLD.allgather(local_err)
+            if any(e is not None for e in all_errs):
+                if scheduled is not None and batch_cm is not None:
+                    batch_cm.__exit__(None, None, None)
+                err_msg = next(e for e in all_errs if e is not None)
+                cases_out.append(
+                    {
+                        "id": w["id"],
+                        "kind": w["kind"],
+                        "region": w["region"],
+                        "status": "ERROR",
+                        "error": err_msg,
+                    }
+                )
+                continue
+
+            try:
+                # Pass 1: unprobed timing (CUDA graph replay for decode, eager for context/mixed).
+                for _ in range(warmup_iters):
+                    model_engine.forward(scheduled, resource_manager)
                 torch.cuda.synchronize()
-                step_times_ms.append(float(ev_s.elapsed_time(ev_e)))
+                MPI.COMM_WORLD.Barrier()
 
-            med_local = statistics.median(step_times_ms)
-            p90_local = sorted(step_times_ms)[min(len(step_times_ms) - 1, int(0.9 * len(step_times_ms)))]
-            jitter = (
-                (max(step_times_ms) - min(step_times_ms)) / med_local * 100.0 if med_local > 0 else 0.0
-            )
-            max_rank_ms = float(MPI.COMM_WORLD.allreduce(med_local, op=MPI.MAX))
-
-            probed_payload = None
-            if w["probe"] and probe.available:
-                probe_iters = max(2, min(5, measure_iters))
-                with probe.capture():
-                    ev_ps = torch.cuda.Event(enable_timing=True)
-                    ev_pe = torch.cuda.Event(enable_timing=True)
-                    ev_ps.record()
-                    for _ in range(probe_iters):
-                        model_engine.forward(scheduled, executor.resource_manager)
-                    ev_pe.record()
+                step_times_ms: list[float] = []
+                for _ in range(measure_iters):
+                    ev_s = torch.cuda.Event(enable_timing=True)
+                    ev_e = torch.cuda.Event(enable_timing=True)
+                    ev_s.record()
+                    model_engine.forward(scheduled, resource_manager)
+                    ev_e.record()
                     torch.cuda.synchronize()
-                probed_ms = float(ev_ps.elapsed_time(ev_pe)) / probe_iters
-                probed_max_rank = float(MPI.COMM_WORLD.allreduce(probed_ms, op=MPI.MAX))
-                probed_payload = {
-                    "engine_ms_max_rank": round(probed_max_rank, 3),
-                    "model_ms_max_rank": round(probed_max_rank, 3),
-                    "probe": {"module_breakdown_ms": probe.summarize_ms(probe_iters)},
-                }
+                    step_times_ms.append(float(ev_s.elapsed_time(ev_e)))
 
-            proxy = compute_proxy_metrics(w, max_rank_ms, world_size)
-            active_kv = int(w["batch_size"]) * int(w["kv_len"]) + int(w["ctx_len"])
-            step_tokens = int(w["ctx_len"]) + (
-                int(w["batch_size"]) if w["kind"] in ("decode", "mixed") else 0
-            )
-            cases_out.append({
-                "id": w["id"],
-                "kind": w["kind"],
-                "region": w["region"],
-                "status": "OK",
-                "batch_size": int(w["batch_size"]),
-                "kv_len": int(w["kv_len"]),
-                "active_kv_tokens": active_kv,
-                "step_tokens": step_tokens,
-                "unprobed": {
-                    "engine_ms_max_rank": round(max_rank_ms, 3),
-                    "model_ms_max_rank": round(max_rank_ms, 3),
-                    "p90_ms_rank0": round(p90_local, 3),
-                    "jitter_pct": round(jitter, 2),
-                },
-                "probed": probed_payload,
-                "proxy_tps_per_user": proxy["proxy_tps_per_user"],
-                "proxy_tps_per_gpu": proxy["proxy_tps_per_gpu"],
-                "proxy_ctx_tok_per_s_per_gpu": proxy["proxy_ctx_tok_s_per_gpu"],
-            })
-        except Exception as exc:  # noqa: BLE001
-            cases_out.append({
-                "id": w["id"],
-                "kind": w["kind"],
-                "region": w["region"],
-                "status": "ERROR",
-                "error": str(exc),
-            })
-        finally:
-            for r in reqs:
-                executor.resource_manager.free_resources(r)
+                med_local = statistics.median(step_times_ms)
+                p90_idx = min(len(step_times_ms) - 1, int(0.9 * len(step_times_ms)))
+                p90_local = sorted(step_times_ms)[p90_idx]
+                jitter = (
+                    (max(step_times_ms) - min(step_times_ms)) / med_local * 100.0
+                    if med_local > 0
+                    else 0.0
+                )
+                max_rank_ms = float(MPI.COMM_WORLD.allreduce(med_local, op=MPI.MAX))
 
-    t_sweep1 = time.perf_counter()
-    result = {
-        "model_key": spec.key,
-        "model_name": spec.name,
-        "model_class": model_class,
-        "world_size": world_size,
-        "tp_size": eff_tp,
-        "ep_size": eff_ep,
-        "layer_window": [win_start, win_end],
-        "num_layers": num_layers,
-        "total_layers": spec.total_layers,
-        "probe_available": probe.available,
-        "kv_blocks": getattr(kv_mgr, "blocks_in_primary_pool", None) if kv_mgr else None,
-        "kv_max_tokens_cfg": eff_kv_tokens,
-        "gpu_mem_alloc_gb": gpu_mem_alloc_gb,
-        "timing_s": {
-            "import_s": round(t_import - t_start, 2),
-            "create_executor_s": round(t_exec1 - t_exec0, 2),
-            "sweep_all_cases_s": round(t_sweep1 - t_sweep0, 2),
-            "total_wall_s": round(t_sweep1 - t_start, 2),
-        },
-        "cases": cases_out,
-    }
-    if rank == 0:
-        output_json.parent.mkdir(parents=True, exist_ok=True)
-        output_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    MPI.COMM_WORLD.Barrier()
-    return result
+                probed_payload = None
+                if w["probe"] and spec.supports_module_probe:
+                    probe_iters = max(2, min(5, measure_iters))
+                    with probe.capture():
+                        ev_ps = torch.cuda.Event(enable_timing=True)
+                        ev_pe = torch.cuda.Event(enable_timing=True)
+                        ev_ps.record()
+                        for _ in range(probe_iters):
+                            model_engine.forward(scheduled, resource_manager)
+                        ev_pe.record()
+                        torch.cuda.synchronize()
+                    probed_ms = float(ev_ps.elapsed_time(ev_pe)) / probe_iters
+                    probed_max_rank = float(MPI.COMM_WORLD.allreduce(probed_ms, op=MPI.MAX))
+                    probed_payload = {
+                        "engine_ms_max_rank": round(probed_max_rank, 3),
+                        "model_ms_max_rank": round(probed_max_rank, 3),
+                        "probe": {"module_breakdown_ms": probe.summarize_ms(probe_iters)},
+                    }
+
+                proxy = compute_proxy_metrics(w, max_rank_ms, world_size)
+                active_kv = int(w["batch_size"]) * int(w["kv_len"]) + int(w["ctx_len"])
+                step_tokens = int(w["ctx_len"]) + (
+                    int(w["batch_size"]) if w["kind"] in ("decode", "mixed") else 0
+                )
+                cases_out.append(
+                    {
+                        "id": w["id"],
+                        "kind": w["kind"],
+                        "region": w["region"],
+                        "status": "OK",
+                        "batch_size": int(w["batch_size"]),
+                        "kv_len": int(w["kv_len"]),
+                        "active_kv_tokens": active_kv,
+                        "step_tokens": step_tokens,
+                        "unprobed": {
+                            "engine_ms_max_rank": round(max_rank_ms, 3),
+                            "model_ms_max_rank": round(max_rank_ms, 3),
+                            "p90_ms_rank0": round(p90_local, 3),
+                            "jitter_pct": round(jitter, 2),
+                        },
+                        "probed": probed_payload,
+                        "proxy_tps_per_user": proxy["proxy_tps_per_user"],
+                        "proxy_tps_per_gpu": proxy["proxy_tps_per_gpu"],
+                        "proxy_ctx_tok_per_s_per_gpu": proxy["proxy_ctx_tok_s_per_gpu"],
+                    }
+                )
+            finally:
+                if batch_cm is not None:
+                    batch_cm.__exit__(None, None, None)
+
+        t_sweep1 = time.perf_counter()
+        result = {
+            "model_key": spec.key,
+            "model_name": spec.name,
+            "model_class": model_class,
+            "world_size": world_size,
+            "tp_size": eff_tp,
+            "ep_size": eff_ep,
+            "layer_window": [win_start, win_end],
+            "num_layers": num_layers,
+            "total_layers": spec.total_layers,
+            "probe_available": probe.available,
+            "probe_expected": spec.supports_module_probe,
+            "kv_blocks": getattr(kv_mgr, "blocks_in_primary_pool", None),
+            "kv_max_tokens_cfg": eff_kv_tokens,
+            "gpu_mem_alloc_gb": gpu_mem_alloc_gb,
+            "timing_s": {
+                "import_s": round(t_import - t_start, 2),
+                "create_executor_s": round(t_exec1 - t_exec0, 2),
+                "sweep_all_cases_s": round(t_sweep1 - t_sweep0, 2),
+                "total_wall_s": round(t_sweep1 - t_start, 2),
+            },
+            "cases": cases_out,
+        }
+        if rank == 0:
+            output_json.parent.mkdir(parents=True, exist_ok=True)
+            output_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        MPI.COMM_WORLD.Barrier()
+        return result
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run single-engine LWB Pareto and module-probe sweep.")
+    parser = argparse.ArgumentParser(
+        description="Run single-engine LWB Pareto and module-probe sweep."
+    )
     parser.add_argument("--model", required=True, choices=sorted(MODEL_SPECS.keys()))
     parser.add_argument("--model-path", default=None)
     parser.add_argument("--layer-window", default="full", help="Layer range '0:N' or 'full'.")

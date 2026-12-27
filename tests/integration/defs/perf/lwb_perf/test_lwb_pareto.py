@@ -25,16 +25,56 @@ from pathlib import Path
 
 import pytest
 
-from .pareto_runner import MODEL_SPECS, resolve_model_path
+from .pareto_runner import (
+    DEFAULT_PARETO_WORKLOADS,
+    MODEL_SPECS,
+    resolve_model_path,
+    validate_pareto_payload,
+)
 
 RUNNER_SCRIPT = Path(__file__).resolve().parent / "pareto_runner.py"
 
 PARETO_CASES = [
-    pytest.param("glm53", "0:45", 4, 1, id="glm_5_3_flash_nvfp4-full_45l-tp4_ep1"),
-    pytest.param("dsv41", "0:40", 4, 2, id="deepseek_v4_1_flash_nvfp4-full_40l-tp4_ep2"),
-    pytest.param("kimi31", "0:12", 4, 4, id="kimi_k3_1_pro-prefix_12l-tp4_ep4"),
-    pytest.param("kimi31", "0:16", 4, 4, id="kimi_k3_1_pro-prefix_16l-tp4_ep4"),
-    pytest.param("kimi31", "0:93", 8, 8, id="kimi_k3_1_pro-full_93l-tp8_ep8"),
+    pytest.param(
+        "glm53",
+        "0:45",
+        4,
+        1,
+        id="glm_5_3_flash_nvfp4-full_45l-tp4_ep1",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "dsv41",
+        "0:40",
+        4,
+        2,
+        id="deepseek_v4_1_flash_nvfp4-full_40l-tp4_ep2",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "kimi31",
+        "0:12",
+        4,
+        4,
+        id="kimi_k3_1_pro-prefix_12l-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "kimi31",
+        "0:16",
+        4,
+        4,
+        id="kimi_k3_1_pro-prefix_16l-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "kimi31",
+        "0:93",
+        8,
+        8,
+        id="kimi_k3_1_pro-full_93l-tp8_ep8",
+        marks=pytest.mark.skip_less_device(8),
+    ),
 ]
 
 
@@ -54,13 +94,8 @@ def test_lwb_pareto_sweep(
     tmp_path: Path,
 ) -> None:
     """Run one single-engine Pareto sweep and validate the JSON artifact."""
-    import torch
-
     spec = MODEL_SPECS[model_key]
     world_size = max(tp, ep)
-    visible_gpus = torch.cuda.device_count()
-    if visible_gpus < world_size:
-        pytest.skip(f"Requires {world_size} GPUs, found {visible_gpus}.")
 
     model_path = resolve_model_path(spec)
     if not model_path.exists():
@@ -100,8 +135,4 @@ def test_lwb_pareto_sweep(
     assert out_json.exists(), f"Expected Pareto JSON output at {out_json}"
 
     payload = json.loads(out_json.read_text(encoding="utf-8"))
-    assert payload["model_name"] == spec.name
-    ok_cases = [c for c in payload["cases"] if c.get("status") == "OK"]
-    assert len(ok_cases) >= 10, f"Too few OK workloads ({len(ok_cases)}/{len(payload['cases'])})"
-    for case in ok_cases:
-        assert case["unprobed"]["engine_ms_max_rank"] > 0.0
+    validate_pareto_payload(payload, spec, DEFAULT_PARETO_WORKLOADS)

@@ -29,14 +29,38 @@ from .pareto_runner import (
     compute_proxy_metrics,
     pareto_cuda_graph_batch_sizes,
     parse_layer_window,
+    validate_pareto_payload,
 )
 
-QA_TEST_LIST = (
-    Path(__file__).resolve().parents[3]
-    / "test_lists"
-    / "qa"
-    / "llm_lwb_module_perf.yml"
-)
+QA_TEST_LIST = Path(__file__).resolve().parents[3] / "test_lists" / "qa" / "llm_lwb_module_perf.yml"
+
+
+def _valid_payload(model_key: str) -> dict:
+    spec = MODEL_SPECS[model_key]
+    cases = []
+    for w in DEFAULT_PARETO_WORKLOADS:
+        probed = None
+        if spec.supports_module_probe and w["probe"]:
+            probed = {
+                "engine_ms_max_rank": 42.5,
+                "model_ms_max_rank": 42.5,
+                "probe": {"module_breakdown_ms": {"attention": 18.0, "moe": 21.0}},
+            }
+        cases.append(
+            {
+                "id": w["id"],
+                "kind": w["kind"],
+                "region": w["region"],
+                "status": "OK",
+                "unprobed": {"engine_ms_max_rank": 12.3},
+                "probed": probed,
+            }
+        )
+    return {
+        "model_name": spec.name,
+        "probe_available": spec.supports_module_probe,
+        "cases": cases,
+    }
 
 
 @pytest.mark.cpu_only
@@ -82,6 +106,38 @@ def test_module_bucket_classification_and_aggregation() -> None:
 
     agg = aggregate_module_breakdown_ms({"self_attn": 12.5, "mla": 7.5, "fused_moe": 35.0})
     assert agg == {"attention": 20.0, "moe": 35.0}
+
+
+@pytest.mark.cpu_only
+def test_validate_pareto_payload_strict_workloads_and_probes() -> None:
+    # Valid payloads for both probe-capable (dsv41) and native-step (glm53) models pass.
+    validate_pareto_payload(_valid_payload("dsv41"), MODEL_SPECS["dsv41"])
+    validate_pareto_payload(_valid_payload("glm53"), MODEL_SPECS["glm53"])
+
+    # Failing a single required workload (e.g. ctx_12k ERROR) must fail validation.
+    bad_err = _valid_payload("dsv41")
+    for c in bad_err["cases"]:
+        if c["id"] == "ctx_12k":
+            c["status"] = "ERROR"
+            c["error"] = "OOM"
+    with pytest.raises(AssertionError, match="ctx_12k"):
+        validate_pareto_payload(bad_err, MODEL_SPECS["dsv41"])
+
+    # Missing probe output on a probe-capable model must fail validation.
+    bad_probe = _valid_payload("dsv41")
+    for c in bad_probe["cases"]:
+        if c["id"] == "ctx_4k":
+            c["probed"] = None
+    with pytest.raises(AssertionError, match="missing probed"):
+        validate_pareto_payload(bad_probe, MODEL_SPECS["dsv41"])
+
+    # Unknown module bucket name must fail validation.
+    bad_bucket = _valid_payload("dsv41")
+    for c in bad_bucket["cases"]:
+        if c["id"] == "ctx_4k":
+            c["probed"]["probe"]["module_breakdown_ms"] = {"bogus_bucket": 1.0}
+    with pytest.raises(AssertionError, match="unknown module bucket"):
+        validate_pareto_payload(bad_bucket, MODEL_SPECS["dsv41"])
 
 
 @pytest.mark.cpu_only
