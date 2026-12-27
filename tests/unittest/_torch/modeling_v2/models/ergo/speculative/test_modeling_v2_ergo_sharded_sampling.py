@@ -165,6 +165,7 @@ def _warm(plans, metadata, device):
 
 def _on_ranks(streams, fn):
     """Run every rank's work from its own host thread and stream, as separate processes would."""
+    import gc
     import threading
 
     main = torch.cuda.current_stream()
@@ -182,10 +183,18 @@ def _on_ranks(streams, fn):
     for stream in streams:
         stream.wait_stream(main)
     threads = [threading.Thread(target=run, args=(r,)) for r in range(len(streams))]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    # A collection in a rank thread could unload a CuTe library, which waits for the spinning peers.
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        if enabled:
+            gc.enable()
     if errors:
         raise errors[0]
     torch.cuda.synchronize()
