@@ -165,8 +165,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     """
 
     _supports_additional_snapshot_offsets = True
-    # Subclasses whose models capture interior periodic checkpoints in-forward
-    # under `per_conversation` (e.g. Kimi K3.1 KdaMidchunkCacheMixin) opt in.
+    # Opt in only for targets that persist periodic conversation checkpoints
+    # at forced chunk ends (Ultra) or inside a chunk (Kimi K3.1).
     _supports_periodic_conversation_snapshots = False
     # Families that need to rebuild slot mappings every step can opt out.
     _skips_steady_state_index_upload = True

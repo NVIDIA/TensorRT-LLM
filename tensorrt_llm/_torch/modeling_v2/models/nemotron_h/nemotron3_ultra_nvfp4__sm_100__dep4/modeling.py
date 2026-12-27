@@ -101,7 +101,7 @@ from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..cache import BoundCache, bind_cache_manager
 from ..checkpoint import rms_norm_epsilon
 from ..dummy_weights import restore_dummy_weight_invariants
-from ..ops.ssm.prefill import prefill_scan
+from ..ops.ssm.prefill import prefill_scan, triton_prefill_warmup_tokens
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
 from .breakable import BreakablePrefillTarget, _breakable_adp_prefill
@@ -110,7 +110,7 @@ from .layers import (
     _PAD_SLOT_ID,
     _Attention,
     _compact_routed_experts,
-    _dp_pad_rows,
+    _dp_padding,
     _layer_views,
     _Mamba,
     _routed_experts,
@@ -301,7 +301,9 @@ class PrefillTarget:
         num_tokens = h.shape[0]
         mamba_norm_fp8 = 0 < num_tokens <= core.max_norm_fp8_rows
         shared_relu2_fp8 = supports_relu2_fp8(num_tokens, core.max_shared_fp8_rows)
-        pad_rows = _dp_pad_rows(md, num_tokens, core.model_config.mapping.tp_rank)
+        pad_rows, padding = _dp_padding(
+            md, num_tokens, core.model_config.mapping.tp_rank, core.compact_moe, h.device
+        )
         seeds = rounding_seeds(bound, len(self._layers), 2, h.device)
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
 
@@ -460,12 +462,22 @@ class PrefillTarget:
                 group, pg = core.dp_group, core.dp_process_group
                 if core.compact_moe:
                     partial = _compact_routed_experts(
-                        L, x_pad, d, core.model_config.mapping, token_cap=core.moe_token_cap
+                        L,
+                        x_pad,
+                        d,
+                        core.model_config.mapping,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 else:
                     gathered = allgather(x_pad.contiguous(), None, group, pg)
                     partial = _routed_experts(
-                        L, gathered, d, core.moe_backend, token_cap=core.moe_token_cap
+                        L,
+                        gathered,
+                        d,
+                        core.moe_backend,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 latent = reducescatter(partial, None, group, pg)[:num_tokens]
                 out = cublas_mm(latent, L.fc2_lat)
@@ -532,7 +544,9 @@ class DecodeTarget:
         num_tokens = h.shape[0]
         mamba_norm_fp8 = 0 < num_tokens <= core.max_norm_fp8_rows
         shared_relu2_fp8 = supports_relu2_fp8(num_tokens, core.max_shared_fp8_rows)
-        pad_rows = _dp_pad_rows(md, num_tokens, core.model_config.mapping.tp_rank)
+        pad_rows, padding = _dp_padding(
+            md, num_tokens, core.model_config.mapping.tp_rank, core.compact_moe, h.device
+        )
         seeds = rounding_seeds(bound, len(self._layers), 1, h.device)
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
 
@@ -629,12 +643,22 @@ class DecodeTarget:
                 group, pg = core.dp_group, core.dp_process_group
                 if core.compact_moe:
                     partial = _compact_routed_experts(
-                        L, x_pad, d, core.model_config.mapping, token_cap=core.moe_token_cap
+                        L,
+                        x_pad,
+                        d,
+                        core.model_config.mapping,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 else:
                     gathered = allgather(x_pad.contiguous(), None, group, pg)
                     partial = _routed_experts(
-                        L, gathered, d, core.moe_backend, token_cap=core.moe_token_cap
+                        L,
+                        gathered,
+                        d,
+                        core.moe_backend,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 latent = reducescatter(partial, None, group, pg)[:num_tokens]
                 out = cublas_mm(latent, L.fc2_lat)
@@ -652,6 +676,8 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
     collective_policy = staticmethod(freeze_exchange_policy)
     step_targets = (PrefillTarget, BreakablePrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    supports_periodic_conversation_snapshots = True
+    mamba_prefill_fallback_tokens = triton_prefill_warmup_tokens
     # The family checks both sets of projections independently before routing.
     moe_expert_quant = "nvfp4"
     draft_moe_expert_quant = "none"

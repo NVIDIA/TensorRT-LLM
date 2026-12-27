@@ -1452,7 +1452,8 @@ def _create_py_executor(
         )
         model_engine_slot[0] = model_engine
 
-    # Model loading can disable reuse after runtime features were created.
+    # Route-dependent snapshot validation may replace the KV configuration.
+    kv_cache_config = llm_args.kv_cache_config
     model_engine.attn_runtime_features.cache_reuse = (
         kv_cache_config.enable_block_reuse)
 

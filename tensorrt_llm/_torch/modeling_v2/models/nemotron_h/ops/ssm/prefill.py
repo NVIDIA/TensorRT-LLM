@@ -11,6 +11,15 @@ from .cake_ssd_fp32 import CakeSsdRunners, cake_ssd_fp32
 from .mamba_chunk_scan_combined import mamba_chunk_scan_combined
 
 
+def triton_prefill_warmup_tokens(model: torch.nn.Module) -> int:
+    """Return the first Triton shape when the two small warmup passes use Cake."""
+    # Weight loading only supplies Cake vectors when every D value converts exactly.
+    config = model.model_config.pretrained_config
+    if model.model.cake_d and getattr(config, "chunk_size", CHUNK_SIZE) == CHUNK_SIZE:
+        return MAX_TOKENS + 1
+    return 0
+
+
 def prefill_scan(
     x,
     dt,

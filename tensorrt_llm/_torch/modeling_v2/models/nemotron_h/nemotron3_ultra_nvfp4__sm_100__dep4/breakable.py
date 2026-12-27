@@ -34,6 +34,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.relu2_st
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.quantization.static_quantize_e4m3_per_tensor import (  # noqa: E501
     static_quantize_e4m3_per_tensor,
 )
+from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm.logger import logger
 
 from ..breakable import BreakableBoundaries
@@ -76,6 +77,15 @@ class BreakablePrefillTarget(BreakableBoundaries):
             "Ultra Modeling V2 ADP4 breakable prefill body executed",
             key="ultra_breakable_prefill_body_executed",
         )
+        # Capture the live device mask even for a full bucket. The active
+        # count and the rank that supplies padding can change on each replay.
+        padding = get_moe_graph_padding()
+        if not core.compact_moe:
+            # BF16 exchange routes gathered rows. Keep collective order identical
+            # even when a rank has graph trimming disabled.
+            if padding is None:
+                padding = torch.zeros(num_tokens, dtype=torch.bool, device=h.device)
+            padding = allgather(padding, None, core.dp_group, core.dp_process_group)
         norm_fp8 = 0 < num_tokens <= core.max_norm_fp8_rows
         shared_fp8 = supports_relu2_fp8(num_tokens, core.max_shared_fp8_rows)
         seeds = rounding_seeds(core._bound, len(self._layers), 2, h.device)
@@ -139,12 +149,22 @@ class BreakablePrefillTarget(BreakableBoundaries):
                     )
                 if core.compact_moe:
                     partial = _compact_routed_experts(
-                        layer, x, d, core.model_config.mapping, token_cap=core.moe_token_cap
+                        layer,
+                        x,
+                        d,
+                        core.model_config.mapping,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 else:
                     gathered = allgather(x.contiguous(), None, core.dp_group, core.dp_process_group)
                     partial = _routed_experts(
-                        layer, gathered, d, core.moe_backend, token_cap=core.moe_token_cap
+                        layer,
+                        gathered,
+                        d,
+                        core.moe_backend,
+                        token_cap=core.moe_token_cap,
+                        padding=padding,
                     )
                 latent = reducescatter(partial, None, core.dp_group, core.dp_process_group)
                 out = cublas_mm(latent[:num_tokens], layer.fc2_lat)

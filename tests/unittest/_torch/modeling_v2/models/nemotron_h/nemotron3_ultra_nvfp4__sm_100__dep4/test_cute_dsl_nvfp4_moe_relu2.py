@@ -193,3 +193,44 @@ def test_graph_replay_clears_remote_only_rows(experts):
     graph.replay()
     torch.cuda.synchronize()
     _compare(captured, expected)
+
+
+def test_graph_replay_into_zeroed_slice_with_padding(experts):
+    tokens = 17
+    args = _arguments(experts, tokens, 0)
+    ids = args["topk_ids"]
+    original_ids = ids.clone()
+    storage = torch.full((tokens + 2, HIDDEN), 123, dtype=torch.bfloat16, device=DEVICE)
+    out = storage[1:-1]
+    with true_fp32_matmul():
+        expected = op.reference(**args, out=torch.zeros_like(out))
+    _compare(op(**args, out=out.zero_()), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = op(**args, out=out.zero_())
+    assert captured is out
+
+    # The same bucket can carry a shorter batch, an idle rank, then a full batch.
+    for active in (7, 0, tokens):
+        ids.copy_(original_ids)
+        ids[active:].fill_(-1)
+        op.is_valid(**args)
+        graph.replay()
+        if active:
+            _compare(out[:active], expected[:active])
+        assert torch.count_nonzero(out[active:]).item() == 0
+        assert (storage[0] == 123).all() and (storage[-1] == 123).all()
+
+
+def test_rejects_partial_padding_and_invalid_output(experts):
+    args = _arguments(experts, 2, 0)
+    out = torch.zeros(2, HIDDEN, dtype=torch.bfloat16, device=DEVICE)
+    args["topk_ids"][0, 0] = -1
+    with pytest.raises(ValueError, match="expert IDs"):
+        op.is_valid(**args, out=out)
+    args["topk_ids"][0].fill_(-1)
+    op.is_valid(**args, out=out)
+    with pytest.raises(ValueError, match="output slice"):
+        op.is_valid(**args, out=out[:1])
+    with pytest.raises(ValueError, match="zeroed"):
+        op.is_valid(**args, out=out.fill_(1))

@@ -666,6 +666,12 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             else:
                 mamba_ssm_stochastic_rounding = False
         if model_config is not None:
+            # Only the selected target can opt in. The built-in implementation
+            # shares this manager and keeps explicit conversation boundaries.
+            target = getattr(model_config, "modeling_v2_target", None)
+            self._supports_periodic_conversation_snapshots = (
+                getattr(target, "supports_periodic_conversation_snapshots", False) is True
+            )
             # The manager tells its draft layers apart by the model's layer count.
             pool_args.setdefault("pretrained_config", model_config.pretrained_config)
         self._mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding

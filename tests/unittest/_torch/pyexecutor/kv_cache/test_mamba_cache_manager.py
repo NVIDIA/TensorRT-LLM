@@ -4574,6 +4574,7 @@ def _build_v2_hybrid_with_mamba_layer(
     is_draft: bool = False,
     joint_kv_cache_reuse: bool = False,
     cold_page_codec_provider=None,
+    model_config=None,
 ) -> MambaHybridCacheManagerV2:
     """Construct a real MambaHybridCacheManagerV2."""
     # Draft layers of a combined speculative manager follow the model's layers in both masks.
@@ -4642,6 +4643,7 @@ def _build_v2_hybrid_with_mamba_layer(
 
     manager_cls = ModelStateManager
     return manager_cls(
+        **({"model_config": model_config} if model_config is not None else {}),
         mamba_params=MambaKVCacheParams(
             state_size=mamba_d_state,
             conv_kernel=mamba_d_conv,
@@ -5409,6 +5411,55 @@ def test_v2_hybrid_preserves_per_conversation_and_disables_periodic_snapshots():
         request = SimpleNamespace(prompt_len=150, expect_snapshot_points=[])
         mgr.prepare_expect_snapshot_points([request])
         assert request.expect_snapshot_points == [150]
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_v2_hybrid_reuses_periodic_conversation_state_at_chunk_end():
+    config = SimpleNamespace(
+        modeling_v2_target=SimpleNamespace(supports_periodic_conversation_snapshots=True),
+        quant_config=SimpleNamespace(),
+        pretrained_config=SimpleNamespace(num_hidden_layers=2),
+    )
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        model_config=config,
+        enable_block_reuse=True,
+        block_reuse_policy="per_conversation",
+        periodic_snapshot_interval=64,
+        additional_snapshot_offsets_from_end=[0],
+    )
+    owner = _make_v2_conversation_request(1, list(range(96)), "conv")
+    # Diverge after the interior checkpoint, before the stored prompt end.
+    probe = _make_v2_conversation_request(2, list(range(64)) + [300], "conv")
+    try:
+        assert mgr.chunks_at_snapshot_points
+        assert mgr.block_reuse_policy is BlockReusePolicy.PER_CONVERSATION
+        mgr.prepare_expect_snapshot_points([owner])
+        assert owner.expect_snapshot_points == [64, 96]
+        for end in (64, 96):
+            assert mgr.prepare_context(owner)
+            assert mgr.resize_context(owner, num_tokens=end - owner.context_current_position)
+            batch = ScheduledRequests()
+            batch.append_context_request(owner)
+            mgr.prepare_resources(batch)
+            slot = mgr.get_state_indices([owner.py_request_id], [False])[0]
+            for buffer in (*mgr.all_ssm_states, *mgr.all_conv_states):
+                buffer[slot].fill_(end)
+            owner.context_current_position = end
+            mgr.update_context_resources(batch)
+        mgr.free_resources(owner)
+
+        mgr.prepare_expect_snapshot_points([probe])
+        assert mgr.prepare_context(probe)
+        batch = ScheduledRequests()
+        batch.append_context_request(probe)
+        mgr.prepare_resources(batch)
+        assert probe.prepopulated_prompt_len == 64
+        slot = mgr.get_state_indices([probe.py_request_id], [False])[0]
+        for buffer in (*mgr.all_ssm_states, *mgr.all_conv_states):
+            torch.testing.assert_close(buffer[slot], torch.full_like(buffer[slot], 64))
+        mgr.free_resources(probe)
     finally:
         mgr.shutdown()
 

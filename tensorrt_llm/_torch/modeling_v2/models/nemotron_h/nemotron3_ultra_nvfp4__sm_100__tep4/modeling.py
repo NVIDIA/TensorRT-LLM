@@ -93,7 +93,7 @@ from ..ops.ssm.gather_initial_state_fp32 import (
     gather_and_mask_initial_state,
     gather_initial_state_fp32,
 )
-from ..ops.ssm.prefill import prefill_scan
+from ..ops.ssm.prefill import prefill_scan, triton_prefill_warmup_tokens
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
 from .mtp import freeze_mtp_policy
@@ -859,6 +859,8 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
     collective_policy = staticmethod(freeze_mtp_policy)
     step_targets = (PrefillTarget, BreakablePrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    supports_periodic_conversation_snapshots = True
+    mamba_prefill_fallback_tokens = triton_prefill_warmup_tokens
     # The family checks both sets of projections independently before routing.
     moe_expert_quant = "nvfp4"
     draft_moe_expert_quant = "none"

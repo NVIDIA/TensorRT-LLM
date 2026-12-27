@@ -71,7 +71,10 @@ class BreakableBoundaries:
         md, layout = step.metadata, step.layout
         if layout.active_tokens > qkv.shape[0] or layout.active_tokens > out.shape[0]:
             raise ValueError("Ultra breakable attention rows exceed the captured bucket")
-        out.zero_()
+        # Attention overwrites the live prefix. Downstream projections also
+        # read the rest of this bucket, which may contain a longer prior step.
+        if layout.active_tokens < out.shape[0]:
+            out[layout.active_tokens :].zero_()
         if not layout.active_tokens:
             return
         core, d = self.core, self.core.dims
@@ -105,7 +108,9 @@ class BreakableBoundaries:
         nc, nct, nt = layout.context_requests, layout.context_tokens, layout.active_tokens
         if nt > zxbcdt.shape[0] or nt > out.shape[0]:
             raise ValueError("Ultra breakable Mamba rows exceed the captured bucket")
-        out.zero_()
+        # Context and generation write adjacent slices covering [0, nt).
+        if nt < out.shape[0]:
+            out[nt:].zero_()
         if not nt:
             return
         mm = md.mamba_metadata

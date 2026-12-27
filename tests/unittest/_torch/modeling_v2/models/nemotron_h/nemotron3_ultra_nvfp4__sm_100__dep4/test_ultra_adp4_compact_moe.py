@@ -173,7 +173,9 @@ def _calls(rank, modeling, layer, dims, value, counts):
     from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
     from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 
-    pad = max(counts) - value.shape[0]
+    pad, padding = modeling._dp_padding(
+        SimpleNamespace(all_rank_num_tokens=counts), value.shape[0], rank.rank, True, value.device
+    )
 
     def padded():
         return torch.nn.functional.pad(value, (0, 0, 0, pad)) if pad else value
@@ -186,7 +188,9 @@ def _calls(rank, modeling, layer, dims, value, counts):
         return reduce(modeling._routed_experts(layer, gathered, dims, "CUTEDSL"))
 
     def compact():
-        return reduce(modeling._compact_routed_experts(layer, padded(), dims, rank.mapping))
+        return reduce(
+            modeling._compact_routed_experts(layer, padded(), dims, rank.mapping, padding=padding)
+        )
 
     return padded, baseline, compact
 
@@ -203,6 +207,12 @@ def _check_gen_exchange(rank, records):
     gathered = allgather(inputs[rank.rank], None, group)
     torch.testing.assert_close(gathered, torch.cat(inputs), rtol=0, atol=0)
     partial = modeling._routed_experts(layer, gathered, dims, "TRTLLM")
+    # Every rank routes the same gathered rows, including the remote padding.
+    local = torch.tensor([False, rank.rank == 2], device="cuda")
+    padding = allgather(local, None, group)
+    masked = modeling._routed_experts(layer, gathered, dims, "TRTLLM", padding=padding)
+    assert torch.count_nonzero(masked[padding]).item() == 0
+    _distribution(masked[~padding], partial[~padding])
     actual = reducescatter(partial, None, group)
     # Sum the independent expert windows in FP32 and take the owning rank's rows.
     windows = rank.comm.allgather(partial.float().cpu().numpy())
@@ -261,11 +271,40 @@ def _check_cases(rank, modeling, layer, dims, records):
 
 
 def _check_graph(rank, modeling, layer, dims, records):
-    counts, dummy = (17, 1, 1, 9), 2
-    value = _input(rank.rank, counts[rank.rank], 97123, dummy)
-    _, baseline, compact = _calls(rank, modeling, layer, dims, value, counts)
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+
+    # Capture an exact bucket. Replays change live rows independently on the
+    # four ranks, leaving real, nonzero activations behind the padding mask.
+    rows = 17
+    group = list(range(rank.world))
+    value = _input(rank.rank, rows, 97123, None)
+    padding = torch.zeros(rows, dtype=torch.bool, device="cuda")
+
+    def baseline():
+        live = value.masked_fill(padding[:, None], 0)
+        gathered = allgather(live, None, group)
+        return reducescatter(
+            modeling._routed_experts(layer, gathered, dims, "CUTEDSL"), None, group
+        )
+
+    def compact():
+        # Force several FC2 output slices, including a short final slice.
+        partial = modeling._compact_routed_experts(
+            layer, value, dims, rank.mapping, token_cap=32, padding=padding
+        )
+        return reducescatter(partial, None, group)
+
+    def noncompact():
+        mask = allgather(padding, None, group)
+        gathered = allgather(value, None, group)
+        partial = modeling._routed_experts(
+            layer, gathered, dims, "CUTEDSL", token_cap=32, padding=mask
+        )
+        return reducescatter(partial, None, group)
+
     graphs, outputs = [], []
-    for call in (baseline, compact):
+    for call in (baseline, compact, noncompact):
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -279,23 +318,20 @@ def _check_graph(rank, modeling, layer, dims, records):
         graphs.append(graph)
         outputs.append(output)
         rank.barrier()
-    original = None
     errors = []
-    for seed in (97123, 98123, None):
-        if seed is None:
-            value.zero_()
-        else:
-            value.copy_(_input(rank.rank, counts[rank.rank], seed, dummy))
+    for seed, counts in enumerate(((17, 17, 17, 17), (17, 1, 0, 9), (0, 0, 0, 0), (3, 15, 8, 0))):
+        active = counts[rank.rank]
+        value.copy_(_input(rank.rank, rows, 97123 + seed, None))
+        padding[:active].fill_(False)
+        padding[active:].fill_(True)
         for graph in graphs:
             graph.replay()
         rank.barrier()
-        errors.append(_distribution(outputs[1], outputs[0]))
-        if seed is None or rank.rank == dummy:
-            assert torch.count_nonzero(outputs[1]).item() == 0, "graph retained old token data"
-        elif original is None:
-            original = outputs[1].clone()
-        else:
-            assert not torch.equal(outputs[1], original), "new graph input did not change output"
+        for actual in outputs[1:]:
+            assert torch.count_nonzero(actual[active:]).item() == 0, "graph kept padded rows"
+            if active:
+                assert torch.count_nonzero(actual[:active]).item() > 0
+            errors.append(_distribution(actual, outputs[0]))
     records["graph"] = rank.comm.allgather(errors)
     if rank.rank == 0:
         print("ULTRA_COMPACT_GRAPH", json.dumps(records["graph"]), flush=True)

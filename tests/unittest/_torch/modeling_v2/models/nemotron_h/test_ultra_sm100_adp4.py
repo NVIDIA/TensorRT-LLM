@@ -73,6 +73,15 @@ def test_target_recurrent_state_and_moe_tactics(layout, suffix, main_tactic):
     module = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.modeling")
     target = getattr(module, f"ModelingV2Nemotron3UltraNvfp4Sm100{suffix}")
     assert target.resets_recurrent_state_in_context is True
+    config = SimpleNamespace(chunk_size=128)
+    shell = SimpleNamespace(
+        model=SimpleNamespace(cake_d={}), model_config=SimpleNamespace(pretrained_config=config)
+    )
+    assert target.mamba_prefill_fallback_tokens(shell) == 0
+    shell.model.cake_d = {0: torch.empty(1, dtype=torch.bfloat16)}
+    assert target.mamba_prefill_fallback_tokens(shell) == 16385
+    config.chunk_size = 256
+    assert target.mamba_prefill_fallback_tokens(shell) == 0
     draft_tactic = "trtllm.cutlass.grouped_gemm.none"
     for tactic, honored in (
         (main_tactic, target.moe_impls_honored),
@@ -247,6 +256,70 @@ def test_breakable_prefill_selects_matching_target(
     target = _router_index.modeling_v2_resolve(config, args)
     assert target is not None
     assert target.__name__ == f"ModelingV2Nemotron3UltraNvfp4Sm100{expected_target}"
+
+
+@pytest.mark.parametrize(
+    "mode,attention_dp,backend,supported",
+    [
+        ("require", False, "TRTLLM", True),
+        ("auto", True, "TRTLLM", True),
+        ("require", True, "CUTEDSL", True),
+        ("off", False, "TRTLLM", False),
+        ("auto", False, "TRTLLM", False),
+    ],
+)
+def test_ultra_periodic_conversation_snapshots(monkeypatch, mode, attention_dp, backend, supported):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    # An unsupported GPU exercises the built-in fallback after the defaults pass.
+    capability = (9, 0) if mode == "auto" and not supported else (10, 0)
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: capability)
+    monkeypatch.setattr(
+        model_loader, "modeling_v2_resolve_on_all_ranks", _router_index.modeling_v2_resolve
+    )
+    base = _model_config(_mapping(enable_attention_dp=attention_dp))
+    base.pretrained_config.hybrid_override_pattern = "M*E"
+    base.pretrained_config.torch_dtype = torch.bfloat16
+    base.pretrained_config.num_hidden_layers = 3
+    config = ModelConfig(
+        pretrained_config=base.pretrained_config,
+        mapping=base.mapping,
+        moe_backend=backend,
+        moe_backend_requested=backend,
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=QuantAlgo.FP8
+        ),
+        quant_config_dict=base.quant_config_dict,
+    )
+    kv = KvCacheConfig(
+        dtype="fp8",
+        use_kv_cache_manager_v2=True,
+        enable_block_reuse=True,
+        mamba_ssm_cache_dtype="float16",
+        block_reuse_config={"policy": "per_conversation"},
+        mamba_state_config={"periodic_snapshot_interval": 64},
+    )
+    args = TorchLlmArgs(model="/tmp/dummy_model", modeling_v2=mode, kv_cache_config=kv)
+    loader = Mock()
+    loader.load_config.return_value = config
+    args = model_loader.ModelLoader.load_config_and_apply_defaults("/tmp/dummy_model", args, loader)
+    assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == (
+        0 if mode == "off" else 64
+    )
+    worker = model_loader.ModelLoader(args, config.mapping, None, None, 128, 128)
+    resolved = worker._load_and_validate_config("/tmp/dummy_model", loader)
+    assert (resolved.modeling_v2_target is not None) is supported
+    assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == (
+        64 if supported else 0
+    )
+    assert args.kv_cache_config.enable_block_reuse is supported
+    assert kv.mamba_state_config.periodic_snapshot_interval == 64
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])

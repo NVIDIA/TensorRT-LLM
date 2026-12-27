@@ -1281,6 +1281,45 @@ def test_mamba_warmup_without_extra_shapes(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "limit,budget,peer_fits,warmed,expected_states",
+    [
+        pytest.param(16384, 32768, True, None, [], id="configured-limit"),
+        pytest.param(32768, 16384, True, None, [], id="local-capacity"),
+        pytest.param(32768, 32768, False, None, [], id="peer-capacity"),
+        pytest.param(16385, 16385, True, None, [False, True], id="first-fallback-shape"),
+        pytest.param(32768, 32768, True, 32768, [True], id="fresh-already-warm"),
+    ],
+)
+def test_mamba_warmup_prefill_fallback(
+    limit: int, budget: int, peer_fits: bool, warmed: int | None, expected_states: list[bool]
+) -> None:
+    """Warm the fallback with carried state only when every rank can run it."""
+
+    class Model:
+        def mamba_prefill_fallback_tokens(self) -> int:
+            return 16385
+
+    engine, resources = _mamba_engine(world_size=2, budget=budget)
+    engine._config = replace(engine._config, max_num_tokens=limit, max_seq_len=65536)
+    engine.model = Model()
+    engine._completed_autotuner_warmup_num_tokens = warmed
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    initial_states = []
+    engine._forward_warmup = lambda *a, **kw: initial_states.append(
+        warmup_module.Mamba2Metadata._warmup_force_initial_states
+    )
+    peer = iter([1, int(peer_fits)])
+    engine.dist.allgather = lambda flag: [flag, next(peer, flag)]
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+    shapes = [(c.args[1], c.args[2], c.kwargs["least_requests"]) for c in create.call_args_list]
+    assert shapes == [(4096, 0, False)] * 2 + [(16385, 0, True)] * len(expected_states)
+    assert initial_states == [False, True, *expected_states]
+    assert not warmup_module.Mamba2Metadata._warmup_force_initial_states
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("enabled", [False, True])
 def test_gdn_warmup_respects_switch_and_peer_budget(
     monkeypatch: pytest.MonkeyPatch, enabled: bool

@@ -1841,6 +1841,9 @@ class DecoderWarmup:
            ``_chunk_state_varlen_kernel``.
 
         The model's metadata class may request additional prefill shapes.
+        A model can also declare ``mamba_prefill_fallback_tokens()``. It returns
+        the smallest token count that selects its second scan backend, or zero
+        when the base passes already cover the active backend.
 
         Runs regardless of ``enable_autotuner``. Wraps in ``autotune()`` when
         the autotuner is enabled so op-level (M,N,K) caches also get primed
@@ -1903,6 +1906,22 @@ class DecoderWarmup:
             (capped_num_tokens, 0, False, False, False),
             (capped_num_tokens, 0, False, True, True),
         ]
+
+        # Only models with a second scan backend request a larger pass. The
+        # class declares the hook on all ranks. Loaded weights and available
+        # KV capacity can differ, so all ranks must agree before each pass.
+        fallback = getattr(type(self.model), "mamba_prefill_fallback_tokens", None)
+        if fallback is not None:
+            tokens = fallback(self.model)
+            if self._agreement.agree_flag(
+                0 < tokens <= min(curr_max_num_tokens, token_num_upper_bound)
+            ):
+                # Pack the fewest sequences to limit per-request KV and state
+                # storage. The autotuner may already have run the fresh shape.
+                warmed = self._completed_autotuner_warmup_num_tokens or 0
+                if not self._agreement.agree_flag(warmed >= tokens):
+                    mamba_warmup_shapes.append((tokens, 0, True, False, False))
+                mamba_warmup_shapes.append((tokens, 0, True, True, False))
 
         # A model can share a cache manager without using the same prefill kernels.
         extra_shapes = resolve_mamba_metadata_cls(self.model).extra_warmup_shapes(

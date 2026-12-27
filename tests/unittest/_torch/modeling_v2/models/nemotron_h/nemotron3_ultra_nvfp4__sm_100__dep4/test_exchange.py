@@ -127,15 +127,26 @@ def test_transport_is_finalized_for_target_and_draft(monkeypatch, peer_scale):
     assert core.compact_moe == draft.compact_moe == (peer_scale == 1.0)
 
 
-def test_adp_padding_rejects_inconsistent_rank_metadata():
+def test_adp_padding_matches_router_row_order():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4.layers import (  # noqa: E501
-        _dp_pad_rows,
+        _dp_padding,
     )
 
     md = SimpleNamespace(all_rank_num_tokens=[2, 4, 1, 0])
-    assert _dp_pad_rows(md, 0, 3) == 4
+    device = torch.device("cpu")
+    pad, local = _dp_padding(md, 0, 3, True, device)
+    assert pad == 4 and local.tolist() == [True] * 4
+    assert _dp_padding(md, 4, 1, True, device) == (0, None)
+    pad, gathered = _dp_padding(md, 4, 1, False, device)
+    assert pad == 0
+    assert gathered.view(4, 4).tolist() == [
+        [False, False, True, True],
+        [False] * 4,
+        [False, True, True, True],
+        [True] * 4,
+    ]
     with pytest.raises(ValueError, match="ADP rank 2"):
-        _dp_pad_rows(md, 2, 2)
+        _dp_padding(md, 2, 2, False, device)
     md.all_rank_num_tokens = [2, 4, 1]
     with pytest.raises(ValueError, match="ADP rank 3"):
-        _dp_pad_rows(md, 0, 3)
+        _dp_padding(md, 0, 3, True, device)

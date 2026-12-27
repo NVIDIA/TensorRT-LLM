@@ -280,7 +280,9 @@ def _check_attention(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
             )
 
 
-@routes("NemotronHForCausalLM")
+# The built-in model only reuses explicit conversation boundaries. Preserve
+# the requested interval until we know whether Ultra V2 will run.
+@routes("NemotronHForCausalLM", defer_conversation_snapshots=True)
 def route(
     model_config: ModelConfig,
     llm_args: TorchLlmArgs,

@@ -3319,6 +3319,42 @@ def test_qwen35_inferred_mtp_cutoff_checks_draft_collectives(
         _validate_mtp_schedule(config, args, 128)
 
 
+@pytest.mark.parametrize(
+    "architecture,lm_tp",
+    [
+        ("Qwen4ExpForCausalLM", True),  # The draft head gathers rows.
+        ("UnlistedMTPForCausalLM", False),  # A replicated head does not rule out draft MoE.
+    ],
+)
+def test_adp_inferred_mtp_cutoff_requires_local_draft(architecture: str, lm_tp: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+    from tensorrt_llm._torch.speculative.utils import (
+        resolve_draft_len,
+        update_spec_config_from_model_config,
+    )
+
+    cfg = PretrainedConfig(architectures=[architecture], mtp_num_hidden_layers=1)
+    spec = MTPDecodingConfig(max_concurrency=1, use_rejection_sampling=False)
+    update_spec_config_from_model_config(spec, cfg)
+    config = _model_config(cfg, spec_config=spec, enable_lm_head_tp_in_adp=lm_tp, **_DEP4)
+
+    # With one and two requests on different ranks, only the first rank would enter the draft.
+    widths = [
+        resolve_draft_len(
+            spec,
+            SimpleNamespace(batch_size=batch_size, generation_requests=[]),
+            max_draft_len=spec.max_draft_len,
+            static_draft_len=spec.max_draft_len,
+        )
+        for batch_size in (1, 2)
+    ]
+    assert widths == [1, 0]
+    with pytest.raises(ValueError, match="draft collectives"):
+        _validate_mtp_schedule(config, _llm_args("off", max_batch_size=2), 128)
+    # The same cutoff is safe if every batch still drafts.
+    _validate_mtp_schedule(config, _llm_args("off", max_batch_size=1), 128)
+
+
 def test_glm5_next_mtp_cutoff_with_draft_expert_exchange():
     from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
 

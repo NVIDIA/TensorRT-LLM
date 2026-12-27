@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Full GSM8K, MTP acceptance and DEP4 cache reuse for Nemotron Ultra NVFP4."""
+"""Check GSM8K, MTP acceptance and cache reuse with breakable prefill on TEP4 and DEP4."""
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
@@ -44,18 +44,18 @@ class UltraGsm8k(LlmapiAccuracyTestHarness):
                     dtype="fp8",
                     use_kv_cache_manager_v2=True,
                     free_gpu_memory_fraction=0.6,
-                    enable_block_reuse=attention_dp,
+                    enable_block_reuse=True,
                     mamba_state_config=MambaStateConfig(
-                        additional_snapshot_offsets_from_start=[512] if attention_dp else []
+                        additional_snapshot_offsets_from_start=[512]
                     ),
                     mamba_ssm_cache_dtype="float16",
                     mamba_ssm_stochastic_rounding=True,
                     mamba_ssm_philox_rounds=5,
                 ),
                 enable_iter_perf_stats=True,
-                enable_chunked_prefill=attention_dp,
-                prefill_cuda_graph_backend="breakable" if attention_dp else "disabled",
-                prefill_capture_num_tokens=[512, 1024] if attention_dp else None,
+                enable_chunked_prefill=True,
+                prefill_cuda_graph_backend="breakable",
+                prefill_capture_num_tokens=[512, 1024],
                 max_seq_len=8192,
                 max_batch_size=40,
                 max_num_tokens=4096,
@@ -70,15 +70,14 @@ class UltraGsm8k(LlmapiAccuracyTestHarness):
             print(f"Ultra MTP5 acceptance length = {acceptance:.6f}")
             assert acceptance > 1.0, "MTP5 did not accept any draft tokens on GSM8K"
 
+            # The cold prompt fits the 1024-token graph. The snapshot leaves 512 tokens to process.
+            text = " ".join(str(i) for i in range(1024))
+            prompt = llm.tokenizer.encode(text, add_special_tokens=False)[:1024]
+            assert len(prompt) == 1024
+            # Only DEP4 needs to pin both requests to the same attention rank.
+            scheduling_params = None
             if attention_dp:
-                # Pin both requests to the same rank so the second can reuse the Mamba snapshot.
-                text = " ".join(str(i) for i in range(1024))
-                prompt = llm.tokenizer.encode(text, add_special_tokens=False)[:1024]
-                assert len(prompt) == 1024
-                assert_kv_cache_reuse_for_llm(
-                    llm,
-                    prompt,
-                    scheduling_params=[
-                        SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
-                    ],
-                )
+                scheduling_params = [
+                    SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
+                ]
+            assert_kv_cache_reuse_for_llm(llm, prompt, scheduling_params=scheduling_params)

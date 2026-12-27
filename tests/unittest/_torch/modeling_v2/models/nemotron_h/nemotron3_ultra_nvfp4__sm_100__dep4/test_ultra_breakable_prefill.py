@@ -53,6 +53,7 @@ def _decoder(dims, bound):
     core = cls.__new__(cls)
     nn.Module.__init__(core)
     core.dims, core._bound = dims, bound
+    core.compact_moe = True
     core.max_norm_fp8_rows = core.max_shared_fp8_rows = 0
     return core
 
@@ -99,7 +100,6 @@ def _target(generator):
     target.core.initial_state = gather_initial_state_fp32
     target.core.cake_runners = CakeSsdRunners()
     target.core.side_stream = torch.cuda.Stream()
-    target.core.compact_moe = True
     target.core.model_config = SimpleNamespace(mapping=None)
     target.core.moe_token_cap = BUCKET
     target.core.dp_group = target.core.dp_process_group = None
@@ -245,7 +245,6 @@ def test_shell_refreshes_attention_across_context_mixed_and_idle_steps(monkeypat
     qkv = torch.arange(32, dtype=torch.float32).reshape(8, 4)
 
     def write_attention(q, output, slot, **kwargs):
-        assert torch.count_nonzero(output) == 0
         output.copy_(q + slot)
 
     monkeypatch.setattr(boundaries, "thop_attention", write_attention)

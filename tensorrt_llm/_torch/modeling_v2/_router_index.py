@@ -89,9 +89,12 @@ if TYPE_CHECKING:
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
 _V2_ONLY_ARCHITECTURES: Set[str] = set()
+_ROUTED_CONVERSATION_SNAPSHOTS: Set[str] = set()
 
 
-def routes(*architectures: str, has_builtin: bool = True):
+def routes(
+    *architectures: str, has_builtin: bool = True, defer_conversation_snapshots: bool = False
+):
     """Declare that the decorated ``route`` decides where these ``architectures[0]`` values land."""
 
     def register(route):
@@ -102,6 +105,8 @@ def routes(*architectures: str, has_builtin: bool = True):
             _ROUTES[arch] = route
             if not has_builtin:
                 _V2_ONLY_ARCHITECTURES.add(arch)
+            if defer_conversation_snapshots:
+                _ROUTED_CONVERSATION_SNAPSHOTS.add(arch)
         return route
 
     return register
@@ -328,6 +333,23 @@ def disable_v2_by_default(target: type) -> type:
 
 def _modeling_v2_set_explicitly(llm_args: "TorchLlmArgs") -> bool:
     return "modeling_v2" in llm_args.model_fields_set
+
+
+def needs_routed_snapshot_validation(config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
+    """Keep a requested interval until the worker chooses a target or falls back."""
+    kv = llm_args.kv_cache_config
+    if (
+        kv.use_kv_cache_manager_v2 is not True
+        or not kv.enable_block_reuse
+        or kv.block_reuse_config.policy != "per_conversation"
+        or not kv.mamba_state_config.periodic_snapshot_interval
+        or llm_args.modeling_v2 == "off"
+        or not _modeling_v2_set_explicitly(llm_args)
+    ):
+        return False
+    registered_routes()
+    architectures = getattr(config.pretrained_config, "architectures", None)
+    return bool(architectures and architectures[0] in _ROUTED_CONVERSATION_SNAPSHOTS)
 
 
 # The mode each target class was last resolved under (the loader builds the class right after resolving it).

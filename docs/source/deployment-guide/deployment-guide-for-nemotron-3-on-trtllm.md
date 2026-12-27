@@ -119,6 +119,10 @@ Cake SSD can retain FP32 workspaces for different prompt shapes, streams and car
 
 Start with this short-context configuration on four GB200 GPUs. The trunk uses TRTLLM-Gen and the BF16 MTP draft uses CUTLASS. The built-in implementation honors `allreduce_strategy=NCCL`. Modeling V2 selects its own reduction.
 
+TEP4 supports breakable prefill CUDA graphs with attention DP disabled.
+Each capture size counts tokens across the entire step, including generation tokens in a mixed batch.
+Steps with prefill work above the largest capture size run eagerly.
+
 ```yaml
 modeling_v2: require
 trust_remote_code: true
@@ -129,7 +133,8 @@ max_batch_size: 40
 max_seq_len: 8192
 max_num_tokens: 4096
 enable_chunked_prefill: true
-prefill_cuda_graph_backend: disabled
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [512, 1024, 2048, 4096]
 moe_config:
   backend: TRTLLM
 kv_cache_config:

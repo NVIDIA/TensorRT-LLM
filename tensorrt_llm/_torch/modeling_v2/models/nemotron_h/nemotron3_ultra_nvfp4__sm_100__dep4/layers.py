@@ -76,11 +76,26 @@ class _Moe(NamedTuple):
     out2_scale: torch.Tensor
 
 
-def _dp_pad_rows(md: AttentionMetadata, num_tokens: int, rank: int) -> int:
+def _dp_padding(
+    md: AttentionMetadata, num_tokens: int, rank: int, compact: bool, device: torch.device
+) -> tuple[int, torch.Tensor | None]:
+    """Build the eager padding mask once, in the row order seen by the router."""
     counts = [int(count) for count in md.all_rank_num_tokens]
-    if len(counts) != 4 or not 0 <= rank < 4 or counts[rank] != num_tokens:
+    if len(counts) != 4 or not 0 <= rank < 4 or counts[rank] != num_tokens or min(counts) < 0:
         raise ValueError(f"ADP rank {rank} has {num_tokens} tokens, but metadata reports {counts}")
-    return max(counts) - num_tokens
+    rows = max(counts)
+    pad = rows - num_tokens
+    # Compact exchange sends local expert ids. BF16 exchange routes the entire
+    # rank-major gather, including padding contributed by the other ranks.
+    if compact:
+        counts = [num_tokens]
+    if min(counts) == rows:
+        return pad, None
+    padding = torch.zeros(len(counts), rows, dtype=torch.bool, device=device)
+    for i, count in enumerate(counts):
+        if count < rows:
+            padding[i, count:].fill_(True)
+    return pad, padding.flatten()
 
 
 def _cute_dsl_experts(
@@ -90,9 +105,11 @@ def _cute_dsl_experts(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     dims,
-) -> torch.Tensor:
+    out: torch.Tensor,
+) -> None:
     """This rank's local expert window over pre-routed NVFP4 latent rows."""
-    return cute_dsl_nvfp4_moe_relu2(
+    cute_dsl_nvfp4_moe_relu2(
+        out=out,
         hidden_states=quantized,
         hidden_states_scale=scales,
         topk_ids=topk_ids.to(torch.int32),
@@ -112,13 +129,22 @@ def _cute_dsl_experts(
 
 
 def _compact_routed_experts(
-    layer: _Moe, x: torch.Tensor, dims, mapping, *, token_cap: int = 8192
+    layer: _Moe,
+    x: torch.Tensor,
+    dims,
+    mapping,
+    *,
+    token_cap: int = 8192,
+    padding: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route and quantize local padded rows before gathering the compact payloads."""
     logits = cublas_mm(x, layer.gate, out_dtype=torch.float32)
     topk_weights, topk_ids = noaux_tc_op(
         logits, layer.gate_bias, 1, 1, dims.top_k, dims.routed_scale
     )
+    # Keep transport shapes fixed. No EP window owns expert -1.
+    if padding is not None:
+        topk_ids.masked_fill_(padding[:, None], -1)
     latent = cublas_mm(x, layer.fc1_lat)
     quantized, scales = fp4_quantize(
         latent,
@@ -136,16 +162,20 @@ def _compact_routed_experts(
     quantized, scales, topk_ids, topk_weights = allgather_payloads(
         payloads, mapping, dim=0, sizes=None
     )
-    pieces = [
-        _cute_dsl_experts(layer, q, sf, ids, weights, dims)
-        for q, sf, ids, weights in zip(
-            quantized.split(token_cap),
-            scales.split(token_cap),
-            topk_ids.split(token_cap),
-            topk_weights.split(token_cap),
+    # FC2 scatter-add needs a clean destination, including on replay. Each
+    # chunk owns a disjoint slice of the reduce-scatter input.
+    partial = x.new_zeros((quantized.shape[0], layer.fc2_w.shape[1]), dtype=torch.bfloat16)
+    for start in range(0, quantized.shape[0], token_cap):
+        rows = slice(start, start + token_cap)
+        _cute_dsl_experts(
+            layer,
+            quantized[rows],
+            scales[rows],
+            topk_ids[rows],
+            topk_weights[rows],
+            dims,
+            partial[rows],
         )
-    ]
-    partial = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
     return partial
 
 
@@ -192,16 +222,30 @@ def _gen_experts(
 
 
 def _routed_experts(
-    layer: _Moe, x: torch.Tensor, dims, backend: str, *, token_cap: int = 8192
+    layer: _Moe,
+    x: torch.Tensor,
+    dims,
+    backend: str,
+    *,
+    token_cap: int = 8192,
+    padding: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the local EP window over gathered rows in bounded workspace chunks."""
-    experts = _cute_dsl_experts if backend == "CUTEDSL" else _gen_experts
+    partial = (
+        x.new_zeros((x.shape[0], layer.fc2_w.shape[1]), dtype=torch.bfloat16)
+        if backend == "CUTEDSL"
+        else None
+    )
     pieces = []
-    for chunk in x.split(token_cap):
+    for start in range(0, x.shape[0], token_cap):
+        rows = slice(start, start + token_cap)
+        chunk = x[rows]
         logits = cublas_mm(chunk, layer.gate, out_dtype=torch.float32)
         topk_weights, topk_ids = noaux_tc_op(
             logits, layer.gate_bias, 1, 1, dims.top_k, dims.routed_scale
         )
+        if padding is not None:
+            topk_ids.masked_fill_(padding[rows, None], -1)
         latent = cublas_mm(chunk, layer.fc1_lat)
         quantized, scales = fp4_quantize(
             latent,
@@ -210,7 +254,12 @@ def _routed_experts(
             sf_use_ue8m0=False,
             is_sf_swizzled_layout=False,
         )
-        pieces.append(experts(layer, quantized, scales, topk_ids, topk_weights, dims))
+        if partial is not None:
+            _cute_dsl_experts(layer, quantized, scales, topk_ids, topk_weights, dims, partial[rows])
+        else:
+            pieces.append(_gen_experts(layer, quantized, scales, topk_ids, topk_weights, dims))
+    if partial is not None:
+        return partial
     return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
 
 

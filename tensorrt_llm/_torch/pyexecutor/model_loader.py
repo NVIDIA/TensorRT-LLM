@@ -53,7 +53,8 @@ from ..mmap_utils import (AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS,
 from ..model_config import (ModelConfig,
                             _validate_encoder_attention_backend_support)
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
-from ..modeling_v2._router_index import (registered_routes, report_config_error,
+from ..modeling_v2._router_index import (needs_routed_snapshot_validation,
+                                         registered_routes, report_config_error,
                                          without_feature_checks)
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
@@ -75,8 +76,7 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_glm5_next, is_minimax_m3, is_mla,
-                           is_qwen3_hybrid,
+from .config_utils import (is_glm5_next, is_minimax_m3, is_mla, is_qwen3_hybrid,
                            resolve_auto_ssm_cache_dtype,
                            resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
@@ -146,10 +146,8 @@ def _validate_and_adjust_mamba_snapshot_config(
     target = (model_cls if model_cls is not None else getattr(
         config, "modeling_v2_target", None))
     cleared_periodic_snapshot = False
-    # Models that opt into `supports_periodic_conversation_snapshots = True` can
-    # capture interior periodic checkpoints in-forward without forcing extra
-    # chunk boundaries; all other models keep explicit stable-boundary-only
-    # conversation reuse.
+    # Opted-in targets save periodic state either at forced chunk boundaries
+    # (Ultra) or inside the forward pass (Kimi K3.1).
     if (block_reuse_config.policy == "per_conversation"
             and state_config.periodic_snapshot_interval != 0
             and getattr(target, "supports_periodic_conversation_snapshots",
@@ -519,10 +517,13 @@ def _apply_inferred_mtp_graph_sizes(llm_args: TorchLlmArgs) -> None:
 
 
 def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
-    """Check the resolved draft, whose layer types can differ from the trunk."""
+    """Check whether the resolved draft can communicate across ADP batches."""
     mapping = config.mapping
     if mapping.tp_group_shares_requests or mapping.tp_size <= 1:
         return False
+    if mapping.enable_lm_head_tp_in_adp:
+        # A sharded draft head can gather rows even for a dense draft.
+        return True
 
     cfg = config.pretrained_config
     architectures = getattr(cfg, "architectures", None) or ()
@@ -538,8 +539,7 @@ def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
     elif architectures and (is_qwen3_hybrid(cfg) or architectures[0]
                             in ("Qwen3_5ForConditionalGeneration",
                                 "Qwen3_5MoeForConditionalGeneration")):
-        # Qwen3NextMTPHead gathers rows for a TP draft head even on dense
-        # Qwen3.5. The draft layer uses the same MLP choice as the trunk.
+        # The draft layer uses the same MLP choice as the trunk.
         text_config = getattr(cfg, "text_config", None) or cfg
         has_moe = (getattr(text_config, "num_experts", 0) or 0) > 0
     elif is_glm5_next(cfg):
@@ -562,9 +562,10 @@ def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
             i >= getattr(cfg, "first_k_dense_replace", 0) and i % stride == 0
             for i in range(start, start + count)))
     else:
-        return False
-    return mapping.enable_lm_head_tp_in_adp or (
-        has_moe and (mapping.moe_ep_size > 1 or mapping.moe_tp_size > 1))
+        # Unknown drafts can use collectives even with a replicated LM head.
+        # Only allow different widths when the draft is known to run locally.
+        return True
+    return has_moe and (mapping.moe_ep_size > 1 or mapping.moe_tp_size > 1)
 
 
 def _validate_mtp_schedule(config: ModelConfig, llm_args: TorchLlmArgs,
@@ -1839,8 +1840,9 @@ class ModelLoader:
                     llm_args.kv_cache_config.use_kv_cache_manager_v2 = True
         _resolve_kv_cache_manager_v2_auto(llm_args, preference_cls,
                                           config.pretrained_config)
-        _validate_and_adjust_mamba_snapshot_config(config, llm_args,
-                                                   preference_cls)
+        if not needs_routed_snapshot_validation(config, llm_args):
+            _validate_and_adjust_mamba_snapshot_config(config, llm_args,
+                                                       preference_cls)
         if original_kv_cache_manager_setting == "auto":
             logger.info(
                 "Resolved use_kv_cache_manager_v2='auto' to %s for %s",
@@ -2453,6 +2455,9 @@ class ModelLoader:
             # The target may need metadata from routing; replace skips init=False fields.
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
+        # Apply the built-in restrictions on auto fallback as well.
+        if needs_routed_snapshot_validation(config, self.llm_args):
+            _validate_and_adjust_mamba_snapshot_config(config, self.llm_args)
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
         prepare_model_config = getattr(modeling_v2_target,
                                        "prepare_model_config", None)

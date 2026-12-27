@@ -44,7 +44,8 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
 
     ``hidden_states`` is packed NVFP4 ``[T, H/2]``, with LINEAR e4m3 block scales
     ``hidden_states_scale [T, H/16]`` or its flat view. Both uint8 storage and torch's packed FP4
-    dtype are accepted. ``topk_ids [T, top_k]`` are int32 GLOBAL expert ids;
+    dtype are accepted. ``topk_ids [T, top_k]`` contains int32 global expert IDs.
+    A padding row contains only -1 and contributes zero on every rank.
     ``topk_weights`` has the same shape and is consumed in FP32 for the
     weighted combine, as on the native CuTe DSL path.
 
@@ -58,6 +59,8 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
 
     Only ``[local_expert_offset, offset + local_num_experts)`` contributes.
     The caller owns ADP token all-gather and the resulting EP reduce-scatter.
+    If supplied, ``out`` is the caller's zeroed BF16 ``[T, H]`` slice, aligned to
+    16 bytes. FC2 accumulates directly into that slice and returns it.
     All tensors are dense, contiguous and resident on the current CUDA device.
     """
 
@@ -81,9 +84,9 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
     a 2048-wide input/output, and 16-element NVFP4 scaling blocks. The sort has
     512 global experts, top-22, and one contiguous 128-expert EP4 window.
 
-    FC2 uses the public finalize call, which zero-initializes the output before
-    scatter accumulation. Tokens with no local experts therefore return zero,
-    including on graph replay. The FC2 atomic reduction order is not fixed.
+    Without an output slice, the op allocates a zeroed output. With a slice,
+    the caller clears it before each invocation, including on graph replay.
+    The FC2 atomic reduction order is not fixed.
     The macro holds no state, performs no host synchronization and uses only
     shape-derived Python choices. On SM100 the certified cells have relative
     L2 error 0.00430–0.00497 and cosine similarity at least 0.9999877 against
@@ -116,6 +119,7 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
         local_expert_offset: int = 0,
         local_num_experts: int = 128,
         tile_size: int = 128,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         weights = topk_weights.float()
         tile_expert, tile_limit, _, permuted, _, live = torch.ops.trtllm.moe_sort(
@@ -147,12 +151,15 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
                 activation_type=int(ActivationType.Relu2),
             )
         )
-        return torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_blackwell(
+        if out is None:
+            out = hidden_states.new_zeros((weights.shape[0], fc2_w.shape[1]), dtype=torch.bfloat16)
+        torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
             intermediate,
             fc2_w.view(torch.float4_e2m1fn_x2),
             intermediate_scale,
             fc2_s.view(torch.uint8),
             fc2_alpha,
+            out,
             tile_expert,
             tile_limit,
             permuted,
@@ -165,6 +172,7 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
             tile_size,
             torch.bfloat16,
         )
+        return out
 
     def reference(
         self,
@@ -185,6 +193,7 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
         local_expert_offset: int = 0,
         local_num_experts: int = 128,
         tile_size: int = 128,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Plain FP32 matmuls, Relu2, NVFP4 requantization and local top-k sum.
 
@@ -199,7 +208,7 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
             hidden_states_scale.view(torch.float8_e4m3fn).reshape(tokens, hidden // 16),
         )
         weights = topk_weights.float()
-        out = torch.zeros(tokens, hidden, dtype=torch.float32, device=x.device)
+        result = torch.zeros(tokens, hidden, dtype=torch.float32, device=x.device)
         for expert in range(local_num_experts):
             token, slot = (topk_ids == local_expert_offset + expert).nonzero(as_tuple=True)
             if token.numel() == 0:
@@ -209,8 +218,8 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
             fc1 = (x[token] @ up.t()) * fc1_alpha[expert]
             activation = quantize_nvfp4(fc1.relu().square(), fc2_global_scale.reshape(()))
             fc2 = (activation @ down.t()) * fc2_alpha[expert]
-            out.index_add_(0, token, fc2 * weights[token, slot, None])
-        return out.to(torch.bfloat16)
+            result.index_add_(0, token, fc2 * weights[token, slot, None])
+        return result.bfloat16() if out is None else out.copy_(result)
 
     def is_valid(
         self,
@@ -231,8 +240,24 @@ class CuteDslNvfp4MoeRelu2(OpWrapper):
         local_expert_offset: int = 0,
         local_num_experts: int = 128,
         tile_size: int = 128,
+        out: torch.Tensor | None = None,
     ) -> None:
-        """No additional measured silent metadata failures beyond the native ops."""
+        """Exclude dropped live routes and stale contributions from other chunks."""
+        live = ((topk_ids >= 0) & (topk_ids < num_experts)).all(dim=1)
+        padding = (topk_ids == -1).all(dim=1)
+        if not (live | padding).all():
+            raise ValueError("Each row must contain valid expert IDs or only -1")
+        if out is not None:
+            if (
+                out.shape != (hidden_states.shape[0], fc2_w.shape[1])
+                or out.device != hidden_states.device
+                or out.dtype != torch.bfloat16
+                or not out.is_contiguous()
+                or out.data_ptr() % 16
+            ):
+                raise ValueError("Expected an aligned, contiguous BF16 output slice [T, H]")
+            if torch.count_nonzero(out):
+                raise ValueError("FC2 requires a zeroed output slice")
 
 
 cute_dsl_nvfp4_moe_relu2 = CuteDslNvfp4MoeRelu2()
