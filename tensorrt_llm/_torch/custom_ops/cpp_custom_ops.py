@@ -1343,6 +1343,25 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, )),
         )
 
+    if hasattr(torch.ops.trtllm, "chain_speculative_sampling_watermarked"):
+
+        @torch.library.register_fake(
+            "trtllm::chain_speculative_sampling_watermarked")
+        def _watermarked_chain(
+            draft_probs: torch.Tensor,
+            slots: torch.Tensor,
+            draft_token_ids: torch.Tensor,
+            target_probs: torch.Tensor,
+            seed: torch.Tensor,
+            offset: torch.Tensor,
+            active: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            batch_size, num_draft = draft_token_ids.shape
+            return (
+                draft_token_ids.new_empty((batch_size, num_draft + 1)),
+                draft_token_ids.new_empty((batch_size, )),
+            )
+
     if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
 
         @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")

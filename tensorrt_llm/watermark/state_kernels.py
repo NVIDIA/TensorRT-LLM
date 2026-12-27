@@ -13,12 +13,13 @@
 # limitations under the License.
 """Fused kernels for the per-slot watermark state.
 
-The two kernels replace what would otherwise be dozens of tiny torch operations per sampling
+The kernels replace what would otherwise be dozens of tiny torch operations per sampling
 step (the context hash alone is a chain of integer operations per context token):
 
 * :func:`plan_windows` derives, for ``B`` requests and ``K1`` consecutive positions each, the
   seed of every position's context (and of the second key), and whether the position takes the
   keyed draw once repeated contexts are sent back to ordinary sampling.
+* :func:`plan_draft` plans a single draft position and reuses the seeds of earlier drafts.
 * :func:`commit_windows` advances the per-slot state (context tail, repeat ring, position
   count) by the tokens that were committed.
 
@@ -30,9 +31,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .sampling import _philox_uniform
+from .sampling import _load_slot, _philox_uniform
 
-__all__ = ["plan_windows", "commit_windows"]
+__all__ = ["plan_windows", "plan_draft", "commit_windows"]
 
 
 @triton.jit
@@ -81,8 +82,124 @@ def _context_seed(
 
 
 @triton.jit
+def _plan_draft_kernel(
+    slots_ptr,
+    slot_count,
+    enabled_ptr,
+    drafts_ptr,
+    prior_seeds_ptr,
+    tail_ptr,
+    count_ptr,
+    ring_ptr,
+    skip_ptr,
+    keys_ptr,
+    seeds_ptr,
+    active_ptr,
+    stride_slots,
+    stride_enabled,
+    stride_drafts,
+    stride_seeds,
+    stride_prior,
+    stride_tail,
+    stride_ring,
+    ring_size,
+    WIDTH: tl.constexpr,
+    PRIOR: tl.constexpr,
+    DEDUPE: tl.constexpr,
+    SKIP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    slot = _load_slot(slots_ptr + row * stride_slots, slot_count)
+    key = tl.load(keys_ptr).to(tl.uint64)
+    tail = tail_ptr + slot * stride_tail
+    drafts = drafts_ptr + row * stride_drafts
+    seed = _context_seed(tail, drafts, PRIOR, key, WIDTH, PRIOR).to(tl.int64, bitcast=True)
+    tl.store(seeds_ptr + row, seed)
+
+    active = tl.load(enabled_ptr + row * stride_enabled) != 0
+    if SKIP:
+        active = active & (tl.load(skip_ptr + slot) <= PRIOR)
+    if DEDUPE:
+        for i in tl.static_range(PRIOR):
+            earlier = tl.load(prior_seeds_ptr + row * stride_seeds + i * stride_prior)
+            active = active & ((earlier != seed) | (PRIOR - i > ring_size))
+
+        # Earlier drafts displace the oldest committed contexts. Scan just the remaining
+        # suffix ending at the next write position, wrapping at most once.
+        count = tl.load(count_ptr + slot)
+        end = (count % ring_size).to(tl.int32)
+        remaining = tl.minimum(count, tl.maximum(ring_size - PRIOR, 0)).to(tl.int32)
+        length = tl.where(active, remaining, 0)
+        seen = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, length, BLOCK):
+            offsets = start + tl.arange(0, BLOCK)
+            indices = end - length + offsets
+            indices = tl.where(indices < 0, indices + ring_size, indices)
+            valid = offsets < length
+            values = tl.load(ring_ptr + slot * stride_ring + indices, mask=valid, other=0)
+            seen |= (valid & (values == seed)).to(tl.int32)
+        active = active & (tl.max(seen, axis=0) == 0)
+    tl.store(active_ptr + row, active)
+
+
+def plan_draft(
+    slots: torch.Tensor,
+    enabled: torch.Tensor,
+    drafts: torch.Tensor,
+    prior_seeds: torch.Tensor,
+    tail: torch.Tensor,
+    count: torch.Tensor,
+    ring: torch.Tensor | None,
+    ring_size: int,
+    skip: torch.Tensor | None,
+    keys: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the next int64 seed and bool activity mask for each of B requests.
+
+    The int64 slots and bool flags have shape [B]. Draft IDs and seeds are [B, i]
+    views into the full draft buffers. Each row has i previous positions. The slot
+    state and keys have the same layout as in `plan_windows`.
+    """
+    batch, prior = drafts.shape
+    seeds = torch.empty(batch, dtype=torch.int64, device=slots.device)
+    active = torch.empty(batch, dtype=torch.bool, device=slots.device)
+    with torch.cuda.device(slots.device):
+        _plan_draft_kernel[(batch,)](
+            slots,
+            tail.shape[0],
+            enabled,
+            drafts,
+            prior_seeds,
+            tail,
+            count,
+            ring if ring is not None else tail,
+            skip if skip is not None else count,
+            keys,
+            seeds,
+            active,
+            slots.stride(0),
+            enabled.stride(0),
+            drafts.stride(0),
+            prior_seeds.stride(0),
+            prior_seeds.stride(1),
+            tail.stride(0),
+            ring.stride(0) if ring is not None else 0,
+            ring_size,
+            WIDTH=tail.shape[1],
+            PRIOR=prior,
+            DEDUPE=ring is not None,
+            SKIP=skip is not None,
+            BLOCK=min(1024, triton.next_power_of_2(ring_size)),
+            num_warps=4 if ring is not None else 1,
+        )
+    return seeds, active
+
+
+@triton.jit
 def _plan_kernel(
     slots_ptr,
+    slot_count,
     enabled_ptr,
     tail_ptr,
     drafts_ptr,
@@ -95,6 +212,8 @@ def _plan_kernel(
     keys_ptr,
     route_ptr,
     draw_ptr,
+    stride_slots,
+    stride_enabled,
     stride_tail,
     stride_drafts,
     stride_ring,
@@ -111,7 +230,7 @@ def _plan_kernel(
     request = tl.program_id(0)
     position = tl.program_id(1)
     num_positions = K + 1
-    slot = tl.load(slots_ptr + request).to(tl.int64)
+    slot = _load_slot(slots_ptr + request.to(tl.int64) * stride_slots, slot_count)
     tail_row = tail_ptr + slot * stride_tail
     drafts_row = drafts_ptr + request.to(tl.int64) * stride_drafts
     key = tl.load(keys_ptr).to(tl.uint64)
@@ -130,7 +249,7 @@ def _plan_kernel(
             index = tl.load(count_ptr + slot) + position
             use_second = _uses_second_key(route_ptr, slot, index, alpha)
             tl.store(draw_ptr + out, tl.where(use_second, seed2_signed, seed_signed))
-    active = tl.load(enabled_ptr + request) != 0
+    active = tl.load(enabled_ptr + request.to(tl.int64) * stride_enabled) != 0
     if SKIP:
         # The first generated tokens of a request stay unwatermarked.
         active = active & (position >= tl.load(skip_ptr + slot))
@@ -206,6 +325,7 @@ def plan_windows(
         drafts = drafts.to(torch.int64).contiguous()
     _plan_kernel[(batch, num_drafts + 1)](
         slots,
+        tail.shape[0],
         enabled,
         tail,
         drafts if drafts is not None else tail,
@@ -218,6 +338,8 @@ def plan_windows(
         keys,
         route_state if route else count,
         draw,
+        slots.stride(0),
+        enabled.stride(0),
         tail.stride(0),
         drafts.stride(0) if drafts is not None else 0,
         ring.stride(0) if ring is not None else 0,
@@ -237,6 +359,7 @@ def plan_windows(
 @triton.jit
 def _commit_kernel(
     slots_ptr,
+    slot_count,
     enabled_ptr,
     accepted_ptr,
     num_accepted_ptr,
@@ -245,6 +368,8 @@ def _commit_kernel(
     count_ptr,
     ring_ptr,
     skip_ptr,
+    stride_slots,
+    stride_enabled,
     stride_accepted,
     stride_tail,
     stride_ring,
@@ -256,8 +381,8 @@ def _commit_kernel(
     SKIP: tl.constexpr,
 ):
     request = tl.program_id(0)
-    slot = tl.load(slots_ptr + request).to(tl.int64)
-    enabled = tl.load(enabled_ptr + request) != 0
+    slot = _load_slot(slots_ptr + request.to(tl.int64) * stride_slots, slot_count)
+    enabled = tl.load(enabled_ptr + request.to(tl.int64) * stride_enabled) != 0
     committed = tl.where(enabled, tl.load(num_accepted_ptr + request).to(tl.int64), 0)
     # New tail: the last WIDTH tokens of (old tail ++ the committed tokens).
     lane = tl.arange(0, BLOCK_WIDTH)
@@ -312,6 +437,7 @@ def commit_windows(
     width = tail.shape[1]
     _commit_kernel[(batch,)](
         slots,
+        tail.shape[0],
         enabled,
         accepted_tokens,
         num_accepted,
@@ -320,6 +446,8 @@ def commit_windows(
         count,
         ring if ring is not None else tail,
         skip if skip is not None else count,
+        slots.stride(0),
+        enabled.stride(0),
         accepted_tokens.stride(0),
         tail.stride(0),
         ring.stride(0) if ring is not None else 0,

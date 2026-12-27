@@ -60,7 +60,7 @@ from tensorrt_llm.watermark.prf import (
     route_seed,
     secondary_key,
 )
-from tensorrt_llm.watermark.state_kernels import commit_windows, plan_windows
+from tensorrt_llm.watermark.state_kernels import commit_windows, plan_draft, plan_windows
 from tensorrt_llm.watermark.step_kernel import StepScratch, watermark_step
 
 from ..llm_request import LlmRequest
@@ -254,7 +254,7 @@ class WatermarkHandler:
         new_slots: list[int] = []
         new_tails: list[list[int]] = []
         new_routes: list[tuple[int, int]] = []
-        prefills: list[tuple[int, torch.Tensor, int]] = []
+        prefills: list[tuple[int, Optional[torch.Tensor], int]] = []
         for request in requests:
             slot = request.py_seq_slot
             if slot is None:
@@ -277,29 +277,37 @@ class WatermarkHandler:
             self._slot_neutral[slot] = enabled and is_neutral is not None and is_neutral(request)
             if not enabled:
                 continue
-            all_tokens = request.get_tokens(0)
-            tokens = all_tokens[-width:]
-            new_slots.append(slot)
-            new_tails.append([PAD_TOKEN] * (width - len(tokens)) + list(tokens))
-            # `orig_prompt_len` is the length of the prompt as submitted; after a recompute
-            # preemption the request's prompt grows to include its output so far.
+            # The native request stores tokens in C++. Copy just the tail and any
+            # generated history needed to rebuild the repeat ring after a resume.
+            get_count = getattr(request, "get_num_tokens", None)
+            get_range = getattr(request, "get_tokens_range", None)
+            if get_count is None or get_range is None:
+                # Lightweight request implementations may expose only get_tokens.
+                tokens = request.get_tokens(0)
+                total = len(tokens)
+            else:
+                tokens = None
+                total = get_count(0)
+            # A recompute preemption grows the prompt but leaves orig_prompt_len intact.
             prompt_len = getattr(request, "orig_prompt_len", None)
-            if prompt_len is None:
-                prompt_len = len(all_tokens)
-            generated = len(all_tokens) - prompt_len
+            generated = total - prompt_len if prompt_len is not None else 0
+            # Full contexts before the next position, bounded by the retained history.
+            # Single-turn deduplication only records previously generated positions.
             num_contexts = 0
             if self._dedupe:
-                # Seed the repeat ring with the contexts that already exist when the request
-                # reaches the sampler: the generated positions (a request can arrive with tokens
-                # generated elsewhere, or be resumed after a preemption) and, with "all", the
-                # positions of the prompt too. Only the most recent `ring_size` count; the context
-                # of the next position is recorded when it commits.
-                start = 0 if self._all else max(prompt_len - width, 0)
-                recent = all_tokens[start:][-(self._ring_size + width) :]
-                num_contexts = max(len(recent) - width, 0)
-                prefills.append(
-                    (slot, torch.tensor(recent, dtype=torch.int64), max(width - generated, 0))
-                )
+                available = max(total - width, 0)
+                if not self._all:
+                    available = min(available, max(generated, 0))
+                num_contexts = min(available, self._ring_size)
+            begin = max(total - width - num_contexts, 0)
+            recent = tokens[begin:] if tokens is not None else get_range(0, begin, total)
+            tail = recent[-width:]
+            new_slots.append(slot)
+            new_tails.append([PAD_TOKEN] * (width - len(tail)) + list(tail))
+            if num_contexts or self._all:
+                # The batched reset below already clears the count for empty histories.
+                history = torch.tensor(recent, dtype=torch.int64) if num_contexts else None
+                prefills.append((slot, history, max(width - generated, 0)))
             if self._route:
                 seed = request_random_seed(request)
                 # The committed count starts at `num_contexts`, so this offset makes the routing
@@ -324,12 +332,12 @@ class WatermarkHandler:
             )
             self._route_state.index_copy_(0, slots, routes)
         for slot, recent, skip in prefills:
-            recent = recent.to(self._device, non_blocking=True)
-            num_contexts = max(recent.shape[0] - width, 0)
-            if num_contexts:
+            if recent is not None:
+                recent = recent.to(self._device, non_blocking=True)
+                num_contexts = recent.shape[0] - width
                 windows = recent.unfold(0, width, 1)[:num_contexts]
                 self._ring[slot, :num_contexts] = context_seeds_torch(self.config.key, windows)
-            self._count[slot] = num_contexts
+                self._count[slot] = num_contexts
             if self._all:
                 self._skip[slot] = skip
 
@@ -466,6 +474,48 @@ class WatermarkHandler:
         Returns:
             ``(seeds [B], active [B])``.
         """
+        # The kernel unrolls the prefix and reads unit-stride draft IDs. The views
+        # into the slot buffers can have a larger row stride than the prefix length.
+        if (
+            slots.is_cuda
+            and slots.device == self._tail.device == enabled.device
+            and slots.device == prior_drafts.device == prior_seeds.device
+            and slots.dtype in (torch.int32, torch.int64)
+            and enabled.dtype == torch.bool
+            and prior_drafts.dtype in (torch.int32, torch.int64)
+            and prior_seeds.dtype == torch.int64
+            and slots.ndim == 1
+            and slots.numel() > 0
+            and slots.shape == enabled.shape
+            and prior_drafts.ndim == 2
+            and prior_drafts.shape == prior_seeds.shape
+            and prior_drafts.shape[0] == slots.shape[0]
+            and prior_drafts.shape[1] <= 16
+            and prior_drafts.stride(1) == 1
+            and self._ring_size > 0
+        ):
+            return plan_draft(
+                slots,
+                enabled,
+                prior_drafts,
+                prior_seeds,
+                self._tail,
+                self._count,
+                self._ring if self._dedupe else None,
+                self._ring_size,
+                self._skip,
+                self._keys,
+            )
+        return self.plan_draft_step_reference(slots, enabled, prior_drafts, prior_seeds)
+
+    def plan_draft_step_reference(
+        self,
+        slots: torch.Tensor,
+        enabled: torch.Tensor,
+        prior_drafts: torch.Tensor,
+        prior_seeds: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Plan the next draft with PyTorch for CPU and other unsupported layouts."""
         width = self.config.context_width
         tail = self._tail.index_select(0, slots)
         extended = torch.cat([tail, prior_drafts.to(torch.int64)], dim=1)

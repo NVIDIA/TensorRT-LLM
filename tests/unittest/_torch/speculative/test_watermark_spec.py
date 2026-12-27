@@ -23,6 +23,7 @@ import gc
 import os
 import sys
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Generator
 
 import pytest
@@ -34,9 +35,15 @@ from utils.llm_data import llm_models_root
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheConfig
 from tensorrt_llm.watermark import GumbelWatermarkDetector, WatermarkConfig
+from tensorrt_llm.watermark.sampling import (
+    gumbel_sample_draft_step,
+    gumbel_sample_from_probs,
+    keyed_recovery,
+)
 
 PROMPTS = [
     "Write a short story about a robot who learns to paint.",
@@ -151,6 +158,280 @@ def _assert_matches_plain(
         for (_, expected), (_, actual) in zip(plain, speculative)
     )
     assert agreeing * 2 >= len(plain), f"only {agreeing}/{len(plain)} outputs match plain decoding"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_watermark_spec_guards_reject_bad_draft_buffers() -> None:
+    """Reject invalid metadata before any in-place store, including under python -O."""
+    rows, vocab = 4, 17
+    probs = torch.full((rows, vocab), 1 / vocab, device="cuda")
+    seeds = torch.arange(rows, device="cuda")
+    active = torch.ones(rows, dtype=torch.bool, device="cuda")
+    ids_out = torch.zeros((rows, 3), dtype=torch.int64, device="cuda")[:, 1]
+    seeds_out = torch.zeros_like(ids_out)
+    store = torch.full((rows + 1, vocab), -1.0, device="cuda")
+    args = [probs, seeds, active, seeds.int(), ids_out, seeds_out, seeds, store]
+    for i, bad in (
+        (0, probs.half()),
+        (0, probs[:, ::2]),
+        (0, probs[:, :0]),
+        (1, seeds.int()),
+        (1, seeds[:-1]),
+        (2, active.int()),
+        (2, active[:, None]),
+        (3, seeds.float()),
+        (3, seeds[1:]),
+        (4, ids_out.float()),
+        (4, ids_out[1:]),
+        (4, ids_out[:1].expand(rows)),
+        (5, seeds.int()),
+        (5, seeds[1:]),
+        (6, None),
+        (6, seeds[:-1]),
+        (6, seeds.float()),
+        (7, None),
+        (7, store.half()),
+        (7, store[:, :-1]),
+        (7, store[:0]),
+        (7, store[:, None, :]),
+        (7, store[:1].expand_as(store)),
+        *[(idx, tensor.to("meta")) for idx, tensor in enumerate(args)],
+    ):
+        wrong = args.copy()
+        wrong[i] = bad
+        with pytest.raises(ValueError):
+            gumbel_sample_draft_step(*wrong)
+    torch.testing.assert_close(ids_out, torch.zeros_like(ids_out))
+    torch.testing.assert_close(seeds_out, torch.zeros_like(seeds_out))
+    torch.testing.assert_close(store, torch.full_like(store, -1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_watermark_spec_guards_strided_draft_output() -> None:
+    """Permit distinct interleaved rows and reject both unit and non-unit stride collisions."""
+    rows, vocab = 5, 17
+    slots = torch.tensor([2, 4, 1, 3, 0], device="cuda")
+    active = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    probs = torch.eye(rows, vocab, device="cuda")
+    args = (probs, slots, active, slots.int(), slots.clone(), slots.clone(), slots)
+    storage = torch.empty(128, device="cuda")
+    for view in (storage[:21].unfold(0, vocab, 1), storage.as_strided((rows, vocab), (4, 6))):
+        with pytest.raises(ValueError):
+            gumbel_sample_draft_step(*args, view)
+    for strides in ((21, 1), (1, 5), (2, 5)):
+        view = storage.as_strided((rows, vocab), strides)
+        storage.fill_(-1)
+        gumbel_sample_draft_step(*args, view)
+        torch.testing.assert_close(view[slots], probs, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_watermark_spec_guards_reject_bad_recovery_buffers() -> None:
+    """Reject malformed row and window dimensions on gathered and slot-indexed recovery."""
+    rows, window, vocab = 4, 6, 17
+    accepted = torch.zeros((rows, window), dtype=torch.int32, device="cuda")
+    counts = torch.ones(rows, dtype=torch.int32, device="cuda")
+    target = torch.full((rows, window, vocab), 1 / vocab, device="cuda")
+    draft = target[:, :-1]
+    seeds = accepted.long()
+    active = accepted.bool()
+    slots = torch.arange(rows, device="cuda")
+    args = [accepted, counts, target, draft, seeds, active, slots]
+    for i, bad in (
+        (0, accepted.float()),
+        (0, accepted[:, :-1]),
+        (0, accepted[1:]),
+        (1, counts.float()),
+        (1, counts[:-1]),
+        (2, target.half()),
+        (2, target[:, :0]),
+        (2, target[:, :, :0]),
+        (3, draft.half()),
+        (3, draft[:, :-1]),
+        (3, draft[:, :, :-1]),
+        (3, draft[:0]),
+        (4, accepted),
+        (4, seeds[1:]),
+        (4, seeds[:, 0]),
+        (4, seeds[:, :-1]),
+        (5, accepted),
+        (5, active[1:]),
+        (5, active[:, :-1]),
+        (6, slots.int()),
+        (6, slots[1:]),
+        *[(idx, tensor.to("meta")) for idx, tensor in enumerate(args)],
+    ):
+        wrong = args.copy()
+        wrong[i] = bad
+        with pytest.raises(ValueError):
+            keyed_recovery(*wrong)
+    with pytest.raises(ValueError):
+        keyed_recovery(accepted, counts, target, draft[1:], seeds, active)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops.trtllm, "chain_speculative_sampling_watermarked"),
+    reason="needs the slot-indexed CUDA sampler",
+)
+@pytest.mark.parametrize("vocab,padding", [(127, 3), (16384, 12)])
+def test_watermarked_chain_matches_gathered_verification(vocab: int, padding: int) -> None:
+    """Replay the same capture with different slots and active positions, including scratch rows."""
+    batch, draft_len = 12, 5
+    rng = torch.Generator(device="cuda").manual_seed(1234)
+    store = torch.rand((batch + 1, draft_len + 2, vocab + padding), generator=rng, device="cuda")
+    target = torch.rand((batch, draft_len + 1, vocab), generator=rng, device="cuda")
+    store[:, :, :vocab].div_(store[:, :, :vocab].sum(-1, keepdim=True))
+    target.div_(target.sum(-1, keepdim=True))
+    slots = torch.randperm(batch, device="cuda", generator=rng)
+    slots[-2:] = batch
+    ids = store[slots, :draft_len, :vocab].argmax(-1).int().contiguous()
+    seed = torch.arange(batch, device="cuda")
+    offset = seed + 123
+    seeds = torch.arange(batch * (draft_len + 1), device="cuda").view(batch, -1)
+    active = torch.ones((batch, draft_len + 3), device="cuda", dtype=torch.bool)[:, : draft_len + 1]
+    op = torch.ops.trtllm.chain_speculative_sampling_watermarked
+
+    def sample() -> tuple[torch.Tensor, torch.Tensor]:
+        raw, counts = op(store, slots, ids, target, seed, offset, active)
+        return keyed_recovery(raw, counts, target, store, seeds, active, slots=slots), counts
+
+    sample()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed, counts = sample()
+    for i in range(4):
+        if i == 1:
+            active[: batch * 3 // 4] = False
+        elif i == 2:
+            active.copy_(seeds % 3 == 0)
+        elif i == 3:
+            active.fill_(False)
+        offset.add_(13)
+        slots.copy_(slots.roll(1))
+        draft = store[slots, :draft_len, :vocab]
+        raw, expected_counts = torch.ops.trtllm.chain_speculative_sampling(
+            draft, ids, target, seed, offset
+        )
+        expected = keyed_recovery(raw, expected_counts, target, draft, seeds, active)
+        graph.replay()
+        assert torch.equal(counts, expected_counts)
+        assert torch.equal(replayed, expected)
+
+    with pytest.raises(RuntimeError, match="slots"):
+        op(store, slots.int(), ids, target, seed, offset, active)
+    with pytest.raises(RuntimeError, match="active"):
+        op(store, slots, ids, target, seed, offset, active[:, :-1])
+    with pytest.raises(RuntimeError, match="draft_probs"):
+        op(store[:, :1], slots, ids, target, seed, offset, active)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("draft_len,vocab", [(0, 127), (5, 16387)])
+def test_watermark_recovery_matches_unfused_draw(draft_len: int, vocab: int) -> None:
+    """Exercise strided rows, padding and dynamic rejection positions under graph replay."""
+    batch, window = 8, draft_len + 1
+    rng = torch.Generator(device="cuda").manual_seed(15)
+    shape = (batch, window, 2 * vocab)
+    target = torch.rand(shape, generator=rng, device="cuda")[:, :, ::2]
+    draft = torch.rand(shape, generator=rng, device="cuda")[:, :draft_len, ::2]
+    accepted = torch.arange(batch * window * 2, dtype=torch.int32, device="cuda").view(batch, -1)[
+        :, ::2
+    ]
+    initial = accepted.clone()
+    seeds = torch.arange(batch * window * 2, dtype=torch.int64, device="cuda").view(batch, -1)[
+        :, ::2
+    ]
+    active = torch.ones((batch, 2 * window), device="cuda", dtype=torch.bool)[:, ::2]
+    active[5] = False
+    counts = torch.tensor([1, 1, 1, 2, window, 0, window + 1, -1], device="cuda", dtype=torch.int32)
+    if draft_len:
+        # Equal rows must draw from the target. A sole positive residual in another
+        # split must override all the target candidates from earlier splits.
+        draft[:3].copy_(target[:3, :draft_len])
+        target[1, 0, -1] = 1
+        draft[1, 0, -1] = 0
+        # A nonzero subnormal residual can have an infinite score.
+        target[2, 0, -1] = 1e-42
+        draft[2, 0, -1] = 0
+    target[7].zero_()
+
+    def reference() -> torch.Tensor:
+        rows = torch.arange(batch, device="cuda")
+        pos = (counts.long() - 1).clamp(0, draft_len)
+        base = target[rows, pos]
+        residual = base.clone()
+        if draft_len:
+            selected = draft[rows, pos.clamp(max=draft_len - 1)]
+            residual = (base - torch.where((pos < draft_len)[:, None], selected, 0)).clamp(min=0)
+            residual = torch.where(residual.sum(-1, keepdim=True) > 0, residual, base)
+        use_key = active[rows, pos]
+        keyed = gumbel_sample_from_probs(residual, seeds[rows, pos], use_key)
+        result = initial.clone()
+        result[rows, pos] = torch.where(use_key, keyed, initial[rows, pos])
+        return result
+
+    args = accepted, counts, target, draft, seeds, active
+    assert torch.equal(keyed_recovery(*args), reference())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = keyed_recovery(*args)
+    counts.add_(1)
+    active.logical_not_()
+    graph.replay()
+    assert torch.equal(replayed, reference())
+    assert torch.equal(accepted, initial)
+    assert replayed.data_ptr() != accepted.data_ptr()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("mapped", [False, True])
+def test_watermark_draft_step_records_selected_ids_and_seeds(mapped: bool) -> None:
+    """Inactive rows store the original draw, and mapping only changes history IDs."""
+    batch, vocab, step = 6, 16387, 2
+    columns = torch.arange(vocab, device="cuda")
+    id_map = None
+    if mapped:
+        id_map = columns.flip(0)
+        id_map[-2] = id_map[7]  # Same probability and same counter produce an exact tie.
+    worker = SimpleNamespace(_d2t=None if id_map is None else id_map - columns)
+    probs = torch.zeros((batch, vocab), device="cuda")
+    probs[:, [7, vocab - 2]] = 0.5
+    probs[1].zero_()
+    probs[1, 3] = 1
+    probs[-2:].fill_(1 / vocab)
+    seeds = torch.tensor([11, 23, -13, 41, 89, 50], device="cuda")
+    active = torch.tensor([True, False, True, False, False, False], device="cuda")
+    draws = torch.tensor([2, 3, 4, 5, 6, 7], device="cuda")
+    state = SimpleNamespace(
+        handler=SimpleNamespace(plan_draft_step=lambda *args: (seeds, active)),
+        drafts=torch.full((batch + 1, 5), -1, device="cuda"),
+        draft_seeds=torch.full((batch + 1, 5), -1, device="cuda"),
+        enabled=active,
+    )
+    # A padded capture can have two identical dummy rows routed to the scratch slot.
+    slots = torch.tensor([2, 0, 3, 1, batch, batch], device="cuda")
+    metadata = SimpleNamespace(batch_slot_ids=slots, watermark=state)
+    cache = torch.full((batch + 1, 5, vocab + 5), -1.0, device="cuda")
+    expected_cache = cache.clone()
+    expected_cache[slots[:-1], step, :vocab] = probs[:-1]
+    expected = torch.where(
+        active, gumbel_sample_from_probs(probs, seeds, active, id_map), draws.int()
+    )
+    expected_ids = state.drafts.clone()
+    expected_seeds = state.draft_seeds.clone()
+    expected_ids[:batch, step] = expected.long() if id_map is None else id_map[expected.long()]
+    expected_seeds[:batch, step] = seeds
+    actual = SpecWorkerBase._watermark_draft_step(
+        worker, metadata, batch, step, draws, probs, draft_probs_out=cache[:, step, :vocab]
+    )
+    assert torch.equal(cache, expected_cache)
+    assert actual.dtype == torch.int32
+    assert torch.equal(actual, expected)
+    assert torch.equal(state.drafts, expected_ids)
+    assert torch.equal(state.draft_seeds, expected_seeds)
+    if mapped:
+        assert torch.all(actual[active] == 7)
 
 
 @pytest.mark.high_cuda_memory
