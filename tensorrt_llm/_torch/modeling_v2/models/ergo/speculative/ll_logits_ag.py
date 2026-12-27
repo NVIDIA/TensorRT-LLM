@@ -40,10 +40,12 @@ from ..ops.comm.ergo_shard_exchange import (
     create_exchange,
     ergo_shard_exchange,
 )
+from ..ops.gemm.ergo_head_projection import HeadProjection, ergo_head_projection
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
     from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+    from tensorrt_llm.mapping import Mapping
 
     from ..ops.comm.ergo_shard_exchange import ShardExchange
 
@@ -192,6 +194,7 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         *,
         allow_context_logits_plan: bool,
         exchange: ShardExchange | None,
+        head_plans: dict[tuple[int, int], HeadProjection] | None = None,
     ) -> None:
         super().__init__(allow_context_logits_plan=allow_context_logits_plan)
         self._head = weakref.ref(head)
@@ -201,6 +204,8 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         self._tray = list(range(first, first + 4))
         # Peer memory for the row gather and the shard exchange; None keeps NCCL.
         self._exchange = exchange
+        # Head kernels of the exchanged projections by (rows, columns); cuBLAS for other shapes.
+        self._head_plans = dict(head_plans or {})
 
     def _project_shards(
         self,
@@ -220,7 +225,7 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
             gathered = ergo_shard_exchange(
                 exchange, f"head{width}_rows", hidden_states, group[0], degree
             )
-            local = _matmul_with_output_dtype(gathered, weight, torch.float32)
+            local = ergo_head_projection(self._head_plans, gathered, weight)
             if beside_exchange is not None:
                 beside_exchange()
             return ergo_shard_exchange(exchange, f"head{width}_cols", local, group[0], degree)
@@ -281,6 +286,36 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         )
 
 
+def _tray_head_plans(
+    weight: torch.Tensor, mapping: Mapping
+) -> dict[tuple[int, int], HeadProjection]:
+    """Head kernels of the tray projections of 5-12 requests per rank on every rank, or on none
+    (collective). They keep cuBLAS's FP32 bits on these shapes."""
+    from cutlass.base_dsl.common import DSLBaseError
+
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .filtered_markov import _COMPILE_ERRORS
+
+    columns = weight.shape[0] // 4
+    plans = {}
+    try:
+        if torch.cuda.get_device_capability(weight.device) == (10, 3):
+            for batch in range(WORLD_REQUESTS + 1, HEAD_REQUESTS + 1):
+                for width in (_TARGET_ROWS, _DRAFT_ROWS):
+                    rows = 4 * width * batch
+                    plans[(rows, columns)] = HeadProjection(
+                        weight.device, rows, weight.shape[1], columns, get_env_enable_pdl()
+                    )
+    except (DSLBaseError, *_COMPILE_ERRORS) as exc:
+        logger.warning(f"DEP16 tray head projections keep cuBLAS on rank {mapping.rank}: {exc}")
+        plans = {}
+    if not all(MnnvlMemory.get_comm(mapping).allgather(bool(plans))):
+        return {}
+    logger.info("DEP16 tray head projections of 5-12 requests per rank run the head kernel")
+    return plans
+
+
 def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsProcessor | None:
     """Use the same processor for both DSpark projections on every rank and return it. Their rows
     and shards move through peer memory where every rank can set it up, else through NCCL."""
@@ -329,6 +364,7 @@ def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsPr
         mapping.rank,
         allow_context_logits_plan=processor.allow_context_logits_plan,
         exchange=exchange,
+        head_plans=None if exchange is None else _tray_head_plans(head.weight, mapping),
     )
     model.logits_processor = draft.logits_processor = bound
     return bound

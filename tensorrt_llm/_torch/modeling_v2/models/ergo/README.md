@@ -527,6 +527,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
+  With peer memory on SM103, the tray projections run a kernel of persistent CTA
+  pairs that gives cuBLAS's FP32 logits bit for bit.
   On one NVLink fabric, the split projections exchange their rows, vocabulary
   shards and partial sums through peer memory: about 230 MB per rank for the
   vocabulary projection and 17 MB for the draft MLP. Without peer memory, they
