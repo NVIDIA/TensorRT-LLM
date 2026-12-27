@@ -12,7 +12,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class IndexTopkRowsUnsorted(OpWrapper):
     """Select the top-k causal positions from FP32 index logits without post-sorting."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="long and short rows sharing a padded FP32 score buffer",

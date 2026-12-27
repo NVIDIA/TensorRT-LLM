@@ -876,7 +876,8 @@ def run_merged_fp8(
     ):
         return None
     if x_fp8 is not None:
-        if rows <= CUBLAS_RESCALE_MAX_ROWS:
+        max_rescale_rows = 2048 if is_sm107(x.device) else CUBLAS_RESCALE_MAX_ROWS
+        if rows <= max_rescale_rows:
             return _cublas_rescale_split(
                 x_fp8, weight, input_scale, ws0, scales_rel, split_out, x.dtype
             )

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -16,6 +17,9 @@ from .kernels.dense.mtp_eh_norm import supports_mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
 from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
+
+# Diagnostic A/B switch (default on): run MTP step-0 sparse attention + o_proj only on picked rows.
+_MTP_PICK_ATTN = os.environ.get("TLLM_SHORTCUT_MTP_PICK_ATTN", "1") != "0"
 
 
 def _embed_eh_norm_q(
@@ -144,6 +148,15 @@ class DraftLayer:
 
         layer = core.num_layers
         attn_in, attn_in_q = core._norm_rounded_q(x, weights["norm_in"], weights.get("plan_x"))
+        use_pick_attn = (
+            _MTP_PICK_ATTN
+            and md.num_contexts > 0
+            and pick_rows is not None
+            and core.nvfp4_kv
+            and not core.batch_invariant
+            and not torch.cuda.is_current_stream_capturing()
+            and pick_rows.numel() < x.shape[0]
+        )
         mixed = core.attention(
             local_layer,
             weights,
@@ -154,10 +167,12 @@ class DraftLayer:
             plan,
             layer,
             x_q=attn_in_q,
+            pick_rows=pick_rows if use_pick_attn else None,
         )
         if pick_rows is not None:
             x = x[pick_rows]
-            mixed = mixed[pick_rows]
+            if not use_pick_attn:
+                mixed = mixed[pick_rows]
         if core.batch_invariant:
             x = x + mixed
             moe_input = core._norm(x, weights["pre_moe_norm"])
@@ -181,7 +196,7 @@ class DraftLayer:
                 use_ovl_rag = (
                     not use_lam
                     and all_rank_num_tokens is not None
-                    and all(n > 0 for n in all_rank_num_tokens)
+                    and any(n > 0 for n in all_rank_num_tokens)
                 )
                 if use_lam or use_ovl_rag:
                     rag_sizes = None

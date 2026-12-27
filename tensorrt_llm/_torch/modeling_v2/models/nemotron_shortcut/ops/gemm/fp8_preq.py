@@ -12,7 +12,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class Fp8PreqProjection(OpWrapper):
     """Run cuBLAS scaled FP8 GEMM on pre-quantized E4M3 activations and E4M3 weights."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="decode projection from producer-quantized E4M3 input to BF16",
