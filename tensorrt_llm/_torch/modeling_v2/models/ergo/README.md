@@ -414,6 +414,9 @@ verification. Batch sizes count requests per rank after graph padding.
   With paired shared experts, the residual join sums both BF16 contributions
   in FP32 for all batches on this path. It then rounds the sum to
   BF16 before normalization.
+  For 9–14 requests, band kernels project QKV and the attention output.
+  Each SM sums the whole K of one band of output channels in FP32 and
+  rounds once to BF16.
 
 On DP16, uniform verification with 6–16 requests per rank can run a single
 cooperative kernel for routed experts. The worker reserves its workspace only

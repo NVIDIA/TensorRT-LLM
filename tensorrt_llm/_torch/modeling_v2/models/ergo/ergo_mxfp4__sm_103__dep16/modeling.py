@@ -36,6 +36,7 @@ from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_fmha_sliding import FmhaSlidingAttention
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.comm.ergo_pair_exchange import ergo_pair_exchange
+from ..ops.gemm.ergo_band_projection import BandProjection, ergo_band_projection
 from ..ops.moe.context_experts import DecodeExperts
 from ..ops.moe.decode_placement import DecodePlacement
 from ..ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH, ergo_mxfp4_experts
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
 
 # Local layers of ten or more requests per rank attend on the trtllm-gen FMHA; the split kernel wins below.
 _FMHA_SLIDING_MIN_REQUESTS = 10
+# From nine requests per rank, band kernels project QKV and the attention output faster than cuBLAS.
+_BAND_PROJECTION_MIN_REQUESTS = 9
 
 
 class DecodeTarget(StagedDecodeTarget):
@@ -75,6 +78,7 @@ class DecodeTarget(StagedDecodeTarget):
     ) -> None:
         super().__init__(core, layers, tp_sum, pages=pages)
         self._sliding: dict[int, SlidingAttention | FmhaSlidingAttention] = {}
+        self._band: dict[tuple[int, str], BandProjection] = {}
         d = core.dims
         if self._shared_stream is None or not core.attention_dp:
             return
@@ -109,6 +113,25 @@ class DecodeTarget(StagedDecodeTarget):
             self._sliding.update(dict.fromkeys(batches, fmha))
             # The append launch of the native FMHA path normalizes and rotates the raw local rows.
             self._fused_sliding_rows = frozenset(QUERY_ROWS * n for n in batches)
+
+            from ..kernels.band_projection import MAX_ROWS
+
+            head_dim = core.checkpoint.head_dim
+            shapes = (
+                ("qkv", d.hidden, (d.heads_q + 2 * d.heads_kv) * head_dim),
+                ("o", d.heads_q * head_dim, d.hidden),
+            )
+            first = _BAND_PROJECTION_MIN_REQUESTS * QUERY_ROWS
+            self._band = {
+                (rows, name): BandProjection(device, rows, k, n, self._enable_pdl)
+                for rows in range(first, MAX_ROWS + 1, QUERY_ROWS)
+                for name, k, n in shapes
+            }
+
+    def _project(
+        self, x: torch.Tensor, weight: torch.Tensor, name: str, captured: bool, pdl: bool
+    ) -> torch.Tensor:
+        return ergo_band_projection(x, weight, name, self._band, captured, pdl)
 
     def prepare_communication(self) -> None:
         core = self.core
