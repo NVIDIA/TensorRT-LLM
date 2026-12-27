@@ -33,6 +33,8 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+from .moe.megamoe_local.local_impl import TrtllmCutedslMegaMoeLocalNvfp4Impl
+
 # The dep2ctx buckets above the bucket list's 4096 (1K grain plus the 12287 / 12288 band edge pair).
 DEP2CTX_BCG_GRID: Tuple[int, ...] = (
     5120,
@@ -172,7 +174,7 @@ def moe_backend(layer) -> Tuple[Optional[object], Optional[str]]:
         return None, "no MoE"
     experts = getattr(moe, "experts", None)
     backend = getattr(experts, "backend", experts)
-    if not hasattr(backend, "set_pad_mask"):
+    if not isinstance(backend, TrtllmCutedslMegaMoeLocalNvfp4Impl):
         return None, f"backend {type(backend).__name__} takes no pad mask"
     reason = backend.pad_mask_decline_reason()
     return (backend, None) if reason is None else (None, reason)

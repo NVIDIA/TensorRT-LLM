@@ -530,6 +530,8 @@ def test_each_forward_expands_the_current_block_table(monkeypatch):
 def test_a_captured_forward_expands_the_table_at_every_replay(monkeypatch):
     monkeypatch.setattr(msa_backend, "SUBPAGE_IN_GRAPH", True)
     metadata = _subpage_metadata(rows=4, max_blocks=32, factor=2)
+    # Warm up the subpage expansion and PDL wait barrier eagerly before graph capture.
+    metadata.msa_subpage_rows(0, 4)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()

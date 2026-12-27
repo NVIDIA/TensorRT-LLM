@@ -20,7 +20,8 @@ o = (P V + S M) * v8_scale / l. A CTA takes 128 query rows of one (batch, head) 
 keys; per key tile:
     * QK: S = Q' K'^T over the 192 channels of Q' and K' on the block-scaled NVFP4 MMA (kind::mxf4nvf4, m16n8k64,
       UE4M3 scales).
-    * Softmax (softmax.py): online, log2 units, lazy rescale at T = 4, I-ExpCast into E4M3 P, row sum of quantized P.
+    * Softmax (softmax.py): online, log2 units, lazy rescale at the threshold T of the build, I-ExpCast into E4M3
+      P, row sum of quantized P.
     * PV: O += P V on the FP8 MMA (m16n8k32), V being the E4M3 V minus its means of every 128 keys.
     * Means term: the block sums of P times v_mean on BF16 MMAs. v_mean holds one row per 16 keys, a tile's mean in
       all 8 of its rows; the means MMA weights the rows by the 16-key block sums of P, which add up to the tile's.
@@ -31,7 +32,7 @@ Schedule:
       softmax of its scores.
     * The means of the step pair (2m, 2m + 1) take phase 2m + 2: 16 BF16 m16n8k16 (8 channel tiles x 2 query
       n-tiles), their v_mean rows in pair buffer m % 2. Those of an unpaired last step take the last phase, n.
-    * Key tiles run diagonal first: the query tile's own key tile, then onward, wrapping; the partial last tile last.
+    * Key tiles run in index order, the partial last tile last.
 Ring:
     * Stage k % 3 of the TMA ring holds exactly what phase k reads, under one full barrier: K' and its scale atoms of
       step k, V of step k - 1 and, for an even phase, the v_mean rows of its step pair in one of two pair buffers.
@@ -59,9 +60,17 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from ...common.dsl import BarrierRedux, barrier_cta_red, barrier_cta_sync
 from ...common.mem import load_invariant, mbar_wait, sptr
 from ...common.state import State
+from ...constants import p_prescale_log2
 from ..ptx.fp8pv import atom_add_shared_u32_lane0, lane_zero, packed_pv_needed, stage_next
-from ..valid_len import valid_len
-from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
+from ..valid_len import live_rows, query_len, valid_len
+from .epilogue import (
+    inv_row_sums,
+    store_empty_lse,
+    store_lse,
+    store_partials,
+    store_rows,
+    store_zero_rows,
+)
 from .layout import (
     BAR_OFF,
     CNT_OFF,
@@ -112,13 +121,15 @@ def take_turn(st, sw):
     barrier_cta_sync(st.bid_wait, thread_count=64)
 
 
-def cta_state(tidx, qt, hh, bb, dist):
-    """Return the state st of thread tidx of the CTA of unit (query tile qt, head hh, batch bb); dist: its lookahead.
+def cta_state(tidx, qt, hh, bb, dist, rescale_threshold):
+    """Return the state st of thread tidx of the CTA of unit (query tile qt, head hh, batch bb); dist: its lookahead;
+    rescale_threshold: the rescale threshold of its softmax.
 
     The steps of a CTA body share st; start_ring and load_operands complete it, then no step assigns a field. Fields:
         tidx, warp, lane, g, q, grp   the thread: its rows are g = lane / 4 and g + 8 of the warp, q = lane % 4 its
                                       place in the quad; grp 0: warps 0-3 (rows 0-63), 1: warps 4-7 (rows 64-127)
-        qt, hh, bb, dist              the unit (query tile, head, batch) and the ldmatrix lookahead of the MMA phases
+        qt, hh, bb, dist              the unit (query tile, head, batch), the ldmatrix lookahead of the MMA phases
+        rescale_threshold             the rescale threshold of the softmax (trace time)
         bid_wait, bid_pass            the turn barriers of the warp pair (w, w + 4): this warp's and its partner's
         turn, turn_held               the turn of an MMA phase as mma_phase takes it: (take, pass, EARLY)
         sp, smem, fbar                shared memory: its pointer, its address, the address of the stages' full barriers
@@ -137,6 +148,7 @@ def cta_state(tidx, qt, hh, bb, dist):
     grp = warp >> 2  # 0: warps 0-3 (rows 0-63), 1: warps 4-7 (rows 64-127)
     pair = warp & 3  # warps w and w + 4 form a pair and alternate in issuing MMAs
     st = State(tidx=tidx, qt=qt, hh=hh, bb=bb, warp=warp, lane=lane, g=g, q=q, grp=grp, dist=dist)
+    st.rescale_threshold = rescale_threshold
     st.bid_wait = 1 + pair + 4 * grp  # this warp's turn barrier (64 threads: the pair)
     st.bid_pass = 5 + pair - 4 * grp  # its partner's
     # the turn of an MMA phase (mma_phase): take it, pass it EARLY steps before the end; turn_held: already taken
@@ -170,11 +182,11 @@ def start_ring(st, ops, H, nT):
     )
 
 
-def load_operands(st, ops, S, H, nT):
+def load_operands(st, ops, SQ, H, nQ):
     """Load what a thread keeps in registers over the key sequence."""
     q_ptr, qsf_ptr, ss_ptr, _, _ = ops
     qa, sfq = load_q(
-        q_ptr.toint(), qsf_ptr, st.qt, st.warp, st.lane, st.g, st.q, st.bb, st.hh, S, H, nT
+        q_ptr.toint(), qsf_ptr, st.qt, st.warp, st.lane, st.g, st.q, st.bb, st.hh, SQ, H, nQ
     )
     st.sc = load_invariant(Float32, ss_ptr.toint())
     st.lz = lane_zero(st.sc, st.lane)
@@ -196,15 +208,6 @@ def release_count(st, stage):
     return cute.arch.shuffle_sync(
         atom_add_shared_u32_lane0(st.smem + CNT_OFF + stage * 4 + st.lz * 4, st.lane), 0
     )
-
-
-@cute.jit
-def rot_tile(k, rot, nm1):
-    """Return the key tile of step k < nm1, diagonal first: (k + rot) mod nm1; the partial last tile stays last."""
-    t = k + rot
-    if t >= nm1:
-        t = t - nm1
-    return t
 
 
 def pair_buffer(st, k):
@@ -254,9 +257,8 @@ def issue_tile(st, stage, ktile, vtile, has_k, has_v, vma, vmb, nvm, vbuf):
         cute.copy(tma_atom_m, tMgM[(None, vma)], tM1sM[(None, stage)], tma_bar_ptr=bar_ptr + stage)
 
 
-# The key range of a CTA is rng = (t0, n, rot, lim), four functions of no argument: the n() >= 1 tiles from t0(), step
-# j taking tile range_tile(j) in the order of a whole unit (diagonal first with rot(), the last tile last) or, with rot
-# 0, of a key-range piece; lim(): the valid keys of the last tile.
+# The key range of a CTA is rng = (t0, n, lim), three functions of no argument: the n() >= 1 tiles from t0() in index
+# order, step j taking tile range_tile(j); lim(): the valid keys of the last tile.
 
 
 def valid_keys(st):
@@ -270,7 +272,7 @@ def range_tile(j, rng):
     n = rng[1]()
     t = n - 1
     if j < n - 1:
-        t = rot_tile(j, rng[2](), n - 1)
+        t = j
     return rng[0]() + t
 
 
@@ -404,7 +406,9 @@ def softmax_step(st, acc, sm, lim, stage=None, refill=None):
     * stage: the softmax counts its release by this warp (release_count), the count going to refill; None: no release.
     """
     release = (lambda: release_count(st, stage)) if stage is not None else None
-    return softmax_tile(acc, st.O, st.P, *sm, st.sc, st.q, lim, release, refill)
+    return softmax_tile(
+        acc, st.O, st.P, *sm, st.sc, st.q, lim, release, refill, st.rescale_threshold
+    )
 
 
 @cute.jit
@@ -506,10 +510,11 @@ def last_pv_phase(st, n, nzp):
 
 # ------------------------------------------------------------------------------------------------ CTA body
 @cute.jit
-def run_phases(st, ops, rng, S, H):
+def run_phases(st, ops, rng, SQ, SK, H):
     """Run the phases 0 .. n of a CTA over the key tiles of its range rng; return the softmax state. A single tile goes
     from its QK straight to the last phase."""
-    nT = (S + KT - 1) // KT
+    nQ = (SQ + QT - 1) // QT
+    nT = (SK + KT - 1) // KT
     n = rng[1]()
     refill = lambda old, k, stage: refill_loop(st, old, k, stage, rng)  # noqa: E731
     start_ring(st, ops, H, nT)
@@ -518,14 +523,14 @@ def run_phases(st, ops, rng, S, H):
     if st.grp == 1:
         # warp w takes the first turn of its pair
         pass_turn(st)
-    load_operands(st, ops, S, H, nT)
+    load_operands(st, ops, SQ, H, nQ)
     sm = softmax_init()
     nzp = Int32(0)  # step k - 2's P had a nonzero byte (or V / v_mean a non-finite value)
     # ---- phase 0: QK(0)
     acc = qk_phase(st, st.smem, (st.fbar, Int32(0)), st.turn)
     if n == 1:
         # the only tile of the range: masked from its valid keys; no phase reuses its stage
-        sm = softmax_step(st, acc, sm, rng[3]())
+        sm = softmax_step(st, acc, sm, rng[2]())
     else:
         sm = softmax_step(st, acc, sm, KT, stage=0, refill=lambda old: refill_first(st, old, rng))
     sk_i = Int32(1)  # stage of step k (loop-carried: no modulo in the loop)
@@ -536,7 +541,7 @@ def run_phases(st, ops, rng, S, H):
         sk_i, ph = stage_next(sk_i, ph, STAGES)
     # ---- phase n - 1 of n >= 2: PV(n - 2), means(n - 2), QK(n - 1) with the last tile's mask
     if n >= 2:
-        nzp, sm = last_qk_phase(st, n - 1, nzp, sm, rng[3]())
+        nzp, sm = last_qk_phase(st, n - 1, nzp, sm, rng[2]())
     # ---- phase n: PV(n - 1) from stage n % 3 and the means of the last step pair (or unpaired last step)
     # (every phase waits for its stage, so no copy is in flight after it)
     last_pv_phase(st, n, nzp)
@@ -548,12 +553,43 @@ def run_phases(st, ops, rng, S, H):
 
 @cute.jit
 def run_unit(
-    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, with_lens: cutlass.Constexpr
+    st,
+    ops,
+    rng,
+    whole,
+    vs_ptr,
+    o_ptr,
+    lse_ptr,
+    part_ptr,
+    slot,
+    SQ,
+    SK,
+    H,
+    rows_bounded: cutlass.Constexpr,
 ):
-    """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
-    length on as zeros) or the FP32 partials of piece `slot` for the merge."""
-    anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, S, H)
+    """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (with
+    rows_bounded, those from the length on as zeros) and their log2 LSE (lse_ptr, epilogue.store_lse), or the FP32
+    partials of piece `slot` for the merge."""
+    anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, SQ, SK, H)
     if whole:
+        if cutlass.const_expr(lse_ptr is not None):
+            store_lse(
+                lse_ptr,
+                anc0,
+                anc1,
+                l0,
+                l1,
+                p_prescale_log2(st.rescale_threshold),
+                st.g,
+                st.q,
+                st.warp,
+                st.qt,
+                st.bb,
+                st.hh,
+                SQ,
+                H,
+                valid_keys(st) if rows_bounded else None,
+            )
         # row sums over the quad; o = O * v8_scale / l, staged through stages 0 and 1 as bf16 rows
         f = inv_row_sums(l0, l1, st.q)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
@@ -571,51 +607,84 @@ def run_unit(
             o_ptr.toint(),
             st.bb,
             st.hh,
-            S,
+            SQ,
             H,
-            valid_keys(st) if with_lens else None,
+            valid_keys(st) if rows_bounded else None,
         )
     else:
         store_partials(part_ptr, slot, st.tidx, st.O, anc0, anc1, l0, l1)
 
 
 @cute.jit
-def unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, bid):
+def unit_body(
+    ops,
+    lens_ptr,
+    vs_ptr,
+    o_ptr,
+    lse_ptr,
+    part_ptr,
+    SQ,
+    SK,
+    H,
+    split,
+    n_full,
+    bid,
+    rescale_threshold,
+):
     """Run the CTA body: a whole unit (bid < n_full) or a key-range piece of a unit of the split tail.
 
-    * A whole unit runs all key tiles in its order (diagonal first) and stores its rows; piece p of `split` runs the
+    * A whole unit runs all key tiles in index order and stores its rows; piece p of `split` runs the
       tiles p nT / split .. (p + 1) nT / split - 1 in ascending order and leaves its partials.
     * With lengths the key tiles of the batch element end with the one that holds its last valid key: a piece
       without a tile among them leaves an anchor of -inf and zeros; without a valid query row a whole unit stores
       zeros without the phases and a piece returns (the merge stores zeros).
+    * With seq lengths the valid keys also bound the query rows; otherwise query_len and live_rows give them.
     """
     with_lens = lens_ptr is not None
-    nT = (S + KT - 1) // KT
+    rows_bounded = with_lens and lens_ptr.queries is not None
+    nQ = (SQ + QT - 1) // QT
+    nT = (SK + KT - 1) // KT
     tidx = Int32(cute.arch.thread_idx()[0])
     whole = bid < n_full
     unit = Int32(cutlass.select_(whole, bid, n_full + (bid - n_full) // split))
-    st = cta_state(tidx, unit % nT, (unit // nT) % H, unit // (nT * H), DIST)
+    st = cta_state(tidx, unit % nQ, (unit // nQ) % H, unit // (nQ * H), DIST, rescale_threshold)
     # a whole unit counts as the only piece of one
     piece = Int32(cutlass.select_(whole, Int32(0), (bid - n_full) % split))
     parts = Int32(cutlass.select_(whole, Int32(1), split))
-    nv = valid_len(lens_ptr.toint() if with_lens else None, st.bb, S)
-    if cutlass.const_expr(with_lens):
+    # nv: the valid keys; nq: the valid query rows
+    lens = lens_ptr.map(lambda p: p.toint()) if with_lens else None
+    nv = valid_len(lens.keys if with_lens else None, st.bb, SK)
+    nq = live_rows(lens, query_len(lens, st.bb, SQ, nv), nv) if with_lens else nv
+    if cutlass.const_expr(rows_bounded):
         if st.tidx == 0:
-            cute.arch.store(sptr(Int32, st.smem + LEN_OFF), nv)
-    # the range: the tiles of this CTA up to the last valid one, diagonal first for a whole unit
+            cute.arch.store(sptr(Int32, st.smem + LEN_OFF), nq)
+    # the range: the tiles of this CTA up to the last valid one
     r0 = piece * nT // parts
     kv = (nv + KT - 1) // KT
     r1 = cutlass.min((piece + 1) * nT // parts, kv) - r0
-    r2 = Int32(cutlass.select_(whole, st.qt % cutlass.max(kv - 1, Int32(1)), Int32(0)))
-    r3 = Int32(cutlass.select_(r0 + r1 == kv, (nv - 1) % KT + 1, Int32(KT)))
-    rng = (lambda: r0, lambda: r1, lambda: r2, lambda: r3)
+    r2 = Int32(cutlass.select_(r0 + r1 == kv, (nv - 1) % KT + 1, Int32(KT)))
+    rng = (lambda: r0, lambda: r1, lambda: r2)
     slot = bid - n_full
     if cutlass.const_expr(not with_lens):
-        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, False)
+        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, lse_ptr, part_ptr, slot, SQ, SK, H, False)
     else:
-        if st.qt * QT < nv:
+        if st.qt * QT < nq:
             if r0 < kv:
-                run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, True)
+                run_unit(
+                    st,
+                    ops,
+                    rng,
+                    whole,
+                    vs_ptr,
+                    o_ptr,
+                    lse_ptr,
+                    part_ptr,
+                    slot,
+                    SQ,
+                    SK,
+                    H,
+                    rows_bounded,
+                )
             else:
                 zero = cute.make_rmem_tensor(cute.make_layout(64), Float32)
                 zero.fill(0.0)
@@ -625,7 +694,9 @@ def unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, bid):
                 )
         else:
             if whole:
-                store_zero_rows(st.lane, st.warp, st.qt, o_ptr.toint(), st.bb, st.hh, S, H)
+                store_zero_rows(st.lane, st.warp, st.qt, o_ptr.toint(), st.bb, st.hh, SQ, H)
+                if cutlass.const_expr(lse_ptr is not None):
+                    store_empty_lse(lse_ptr, st.lane, st.warp, st.qt, st.bb, st.hh, SQ, H)
 
 
 # ------------------------------------------------------------------------------------------------ kernel
@@ -646,22 +717,43 @@ def attn_kernel(
     tma_s: cute.Tensor,
     tma_atom_m: cute.CopyAtom,
     tma_m: cute.Tensor,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     n_full: Int32,
     split: Int32,
     lens_ptr,
+    lse_ptr,
+    *,
+    rescale_threshold: cutlass.Constexpr,
 ):
     """Run the attention: CTAs 0 .. n_full - 1 take whole query tiles, the others key-range pieces of the split tail.
 
-    * S, H: the sequence length and the heads of the call; the pieces: split per unit, of the units from n_full on
-      (launch.split_plan); part_ptr: their partials.
+    * SQ, SK, H: the sequence lengths of q and of k and v and the heads of the call; the pieces: split per unit, of
+      the units from n_full on (launch.split_plan); part_ptr: their partials.
     * ss_ptr, vs_ptr: the score scale and v8_scale; flags_ptr: the per-tile flags of the V pass.
-    * lens_ptr: None, or the valid prefix lengths, which the body then reads.
+    * lens_ptr: None, or the valid lengths (constants.Lens), which the body then reads.
+    * lse_ptr: None, or the FP32 [B, SQ, H] log2 LSE output of the whole units (the merge writes that of the pieces).
+    * rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel
+      is traced otherwise).
     """
     bid_, _, _ = cute.arch.block_idx()
     # what the body reads: Q', its scales, the score scale, the V flags, and the TMA atoms and tensors of K', V,
     # the K' scales and v_mean
     tiles = (tma_atom_k, tma_k, tma_atom_v, tma_v, tma_atom_s, tma_s, tma_atom_m, tma_m)
     ops = (q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles)
-    unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, Int32(bid_))
+    unit_body(
+        ops,
+        lens_ptr,
+        vs_ptr,
+        o_ptr,
+        lse_ptr,
+        part_ptr,
+        SQ,
+        SK,
+        H,
+        split,
+        n_full,
+        Int32(bid_),
+        rescale_threshold,
+    )

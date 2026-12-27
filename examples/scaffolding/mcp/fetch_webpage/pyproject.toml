@@ -8,6 +8,6 @@ dependencies = [
     "mcp[cli]>=1.23.0,<2.0.0",
     "pymupdf>=1.24.0",
     "pyyaml>=6.0",
-    "uvicorn>=0.30.0",
-    "starlette>=0.38.0",
+    "uvicorn>=0.41.0",
+    "starlette>=1.10.0",
 ]

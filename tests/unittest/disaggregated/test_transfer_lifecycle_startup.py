@@ -4,7 +4,7 @@
 
 import argparse
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -337,10 +337,14 @@ def test_supervisor_gates_each_expected_rank_with_one_startup_deadline(
     """Both worlds must launch disjoint ranks and report evidence before one deadline."""
     ranks = mpi_gpu_count // 2
     expected_deadline = clock[0] + qualification._WORKER_TIMEOUT_S
+    monkeypatch.setenv("UCX_NET_DEVICES", "mlx5_0:1")
 
     def launch(command: list[str], **kwargs: object) -> Mock:
         assert float(command[command.index("--startup-deadline") + 1]) == expected_deadline
         role = command[command.index("--role") + 1]
+        worker_env = kwargs["env"]
+        assert isinstance(worker_env, Mapping)
+        assert worker_env["UCX_NET_DEVICES"] == "lo"
         assert (
             command[command.index("-n") + 1]
             == command[command.index("--endpoint-size") + 1]

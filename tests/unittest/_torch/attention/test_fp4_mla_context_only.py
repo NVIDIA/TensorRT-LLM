@@ -100,7 +100,6 @@ def _dummy_requests(monkeypatch, context_only: bool):
         else None
     )
     factory = object.__new__(DummyRequestFactory)
-    factory.kv_cache_manager_key = ResourceManagerType.KV_CACHE_MANAGER
     factory._config = SimpleNamespace(spec_config=None)
     # Stop as soon as the factory starts building a batch.
     monkeypatch.setattr(

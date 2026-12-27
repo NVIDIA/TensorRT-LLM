@@ -19,6 +19,8 @@ No process group: the sharder uses a simulated helper whose plan is already cach
 ``multi_gpu/test_token_sharded_tp_collectives.py``).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -26,11 +28,14 @@ from token_sharded_tp_test_utils import padded_rows, simulated_helper
 
 from tensorrt_llm._torch.distributed.ops import AllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modules import linear as linear_module
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
+from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanBlock
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_modules import (
     TokenShardedAdapter,
@@ -46,7 +51,8 @@ from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
     TokenShardPlan,
 )
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
-from tensorrt_llm.visual_gen.args import ParallelConfig
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -279,13 +285,13 @@ def test_convert_swaps_classes_in_place():
     convert_to_token_sharded_tp(model, _helper())
     b0, b1 = model.blocks
     row = b0.attn1.to_out[0]
-    assert isinstance(row, Linear) and isinstance(row, TokenShardedRow)
+    assert isinstance(row, TokenShardedRow) and isinstance(row, Linear)
     assert (row.reduce_output, row.all_reduce, row.use_fused_gemm_allreduce) == (False, None, False)
     assert isinstance(b0.attn1.qkv_proj, TokenShardedColumn)
     assert isinstance(b0.attn2.to_q, TokenShardedColumn)
     assert not isinstance(b0.attn2.to_k, TokenShardedColumn)  # reads the encoder states
     assert not isinstance(b0.add_k_proj, TokenShardedColumn)
-    assert isinstance(b0.ffn, MLP) and isinstance(b0.ffn, TokenShardedMLP)
+    assert isinstance(b0.ffn, TokenShardedMLP) and isinstance(b0.ffn, MLP)
     assert type(b0.ffn.down_proj) is Linear  # converted with its MLP
     assert (b0.ffn.down_proj.reduce_output, b0.ffn.down_proj.all_reduce) == (False, None)
     assert b0.attn1.norm_q.allreduce is not None
@@ -295,6 +301,70 @@ def test_convert_swaps_classes_in_place():
     assert type(b0.attn1.to_out[0]) is type(b1.attn1.to_out[0]) is type(b0.attn2.to_out[0])
     with pytest.raises(ValueError, match="already token-sharded"):
         convert_to_token_sharded_tp(model, _helper())
+
+
+@pytest.mark.parametrize(
+    ("layout", "visual_gen", "build_supported", "nvls_supported"),
+    [
+        (None, True, True, True),
+        ("token_sharded", True, True, True),
+        (None, False, True, True),
+        (None, True, False, True),
+        (None, True, True, False),
+    ],
+)
+def test_wan_token_sharded_tp_disables_fusion_before_weight_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str | None,
+    visual_gen: bool,
+    build_supported: bool,
+    nvls_supported: bool,
+) -> None:
+    monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
+    monkeypatch.setattr(linear_module, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(linear_module, "ENABLE_TORCH_DIST_NVLS", build_supported)
+    monkeypatch.setattr(linear_module, "get_sm_version", lambda: 90)
+    monkeypatch.setattr(linear_module, "ipc_nvls_supported", lambda: nvls_supported)
+    monkeypatch.setattr(torch.classes, "trtllm", SimpleNamespace(GemmAllreduceRunner=object))
+    if visual_gen:
+        vg_mapping = VisualGenMapping(world_size=_TP, rank=0, tp_size=_TP)
+        monkeypatch.setattr(VisualGenMapping, "tp_rank", property(lambda _: 0))
+        mapping = vg_mapping.to_llm_mapping()
+    else:
+        mapping = Mapping(world_size=_TP, rank=0, tp_size=_TP)
+    assert getattr(mapping, "_supports_torch_dist_gemm_allreduce", False) is visual_gen
+    monkeypatch.setattr(type(mapping), "tp_rank", property(lambda self: self.rank))
+    monkeypatch.setattr(type(mapping), "tp_group_pg", property(lambda _: object()))
+    config = DiffusionModelConfig(
+        pretrained_config=SimpleNamespace(
+            hidden_size=256, num_attention_heads=4, attention_head_dim=64, ffn_dim=256
+        ),
+        mapping=mapping,
+        parallel=ParallelConfig(tp_size=_TP, tp_layout=layout),
+        attention=AttentionConfig(backend="VANILLA"),
+        skip_create_weights_in_init=True,
+    )
+    block = WanBlock(config, _layer_idx=0)
+    rows = (block.attn1.to_out[0], block.attn2.to_out[0], block.ffn.down_proj)
+    token_sharded = layout == "token_sharded"
+    for linear in rows:
+        assert not linear._weights_created
+        assert linear.reduce_output
+        assert linear.all_reduce is not None
+        assert linear._enable_gemm_allreduce_fusion is not token_sharded
+    # Build and mapping capabilities are checked before weights exist. Local
+    # NVLS support must not bypass the later collective preparation.
+    eligible = build_supported and visual_gen and not token_sharded
+    assert block.ffn.down_proj.use_fused_gemm_allreduce is eligible
+    if token_sharded:
+        assert all(not linear.use_fused_gemm_allreduce for linear in rows)
+        convert_to_token_sharded_tp(_Model(block), _helper())
+        assert isinstance(block.attn1.to_out[0], TokenShardedRow)
+        assert isinstance(block.ffn, TokenShardedMLP)
+        assert all(not linear.reduce_output and linear.all_reduce is None for linear in rows)
+    elif visual_gen and build_supported:
+        with pytest.raises(ValueError, match="was built for the fused GEMM"):
+            convert_to_token_sharded_tp(_Model(block), _helper())
 
 
 def test_unknown_all_reduce_is_rejected_unless_listed():
@@ -338,6 +408,7 @@ def test_adapter_classes_convert_like_their_kind():
     convert_to_token_sharded_tp(model, _helper(), exceptions={"attn1.to_out.0": TokenShardedRow})
     row = model.blocks[0].attn1.to_out[0]
     assert isinstance(row, TokenShardedRow)
+    assert isinstance(row, Linear)
     assert (row.reduce_output, row.all_reduce) == (False, None)
 
 
@@ -360,8 +431,9 @@ def test_custom_adapters_prepare_their_module():
     block.joint = _JointProjection()
     model = _Model(block)
     convert_to_token_sharded_tp(model, _helper(), exceptions={"joint": _TokenShardedJoint})
-    assert isinstance(model.blocks[0].joint, _TokenShardedJoint)
-    assert model.blocks[0].joint.allreduce is None
+    joint = model.blocks[0].joint
+    assert isinstance(joint, _TokenShardedJoint) and isinstance(joint, _JointProjection)
+    assert joint.allreduce is None
 
 
 def _row_as_column(block):

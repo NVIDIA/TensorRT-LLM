@@ -71,6 +71,7 @@ from .modeling_utils import (
     register_auto_model,
     resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
+    resolve_text_recurrent_state_dtype,
 )
 
 if TYPE_CHECKING:
@@ -916,6 +917,8 @@ class MiniCPMV4_6Model(PreTrainedModel):
     def mamba_metadata_cls(self):
         """The Mamba metadata class of the language model's recurrent layers."""
         return getattr(self.llm, "mamba_metadata_cls", None)
+
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @staticmethod
     def get_recurrent_state_spec(

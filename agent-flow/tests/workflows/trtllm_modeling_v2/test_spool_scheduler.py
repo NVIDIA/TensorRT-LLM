@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -20,12 +21,7 @@ import pytest
 import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import executor as priority
-from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
-    placement,
-    rebuild,
-    sessions,
-    spoolctl,
-)
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute import placement, sessions, spoolctl
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
     scheduler as _spool_scheduler_scheduler,
 )
@@ -67,7 +63,6 @@ from agent_flow.workflows.trtllm_modeling_v2.infra.monitor.heartbeat import (
     ORCHESTRATOR_HEARTBEAT,
 )
 from agent_flow.workflows.trtllm_modeling_v2.infra.monitor.status import load_config
-from agent_flow.workflows.trtllm_modeling_v2.operators.inventory import Inventory
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import STAGE_PREFLIGHT
 from agent_flow.workflows.trtllm_modeling_v2.run.startup import bootstrap as preflight_stage
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import contract as c
@@ -755,8 +750,23 @@ def test_ranks_that_resolved_different_checkouts_are_refused(_spool_tree_spool, 
     assert str(checkouts["main"]) in record["detail"] and str(checkouts["wt"]) in record["detail"]
 
 
+def test_delivery_cwd_does_not_hide_a_foreign_import(_spool_tree_spool, checkouts, monkeypatch):
+    spool = _spool_tree_spool
+    scheduler = _spool_tree_scheduler(spool)
+    original = spoolctl.wait_for_job
+
+    def wait(root, name, **kwargs):
+        _spool_scheduler_pump(scheduler, lambda: SpoolPaths(root).receipt(name).exists())
+        return original(root, name, **kwargs)
+
+    monkeypatch.setattr(spoolctl, "wait_for_job", wait)
+    executor = SpoolCommandExecutor(spool, tree=checkouts["wt"])
+    request = CommandSpec(argv=f"cd {checkouts['main']} && {IMPORT}", cwd=str(checkouts["wt"]))
+    assert executor.execute(request).returncode == RC_MIXED_CHECKOUT
+
+
 def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeypatch):
-    """`--dry-run` stops once preflight has resolved the executor; the survey's probe is stubbed.
+    """`--dry-run` stops once preflight has resolved the executor without probing the spool.
 
     It stops before the first agent turn and leaves the checkpoint at preflight, so the real
     run re-runs it.
@@ -766,23 +776,24 @@ def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeyp
     spec = yaml.safe_load(task_file.read_text())
     spec["environment"].update(kind="session_spool", spool=str(spool))
     task_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
-    monkeypatch.setattr(preflight_stage, "run_inventory_probe", lambda *a, **k: Inventory())
     workflow = TrtllmModelingV2Workflow(
         workspace=tmp_path / "ws",
         command_runner=healthy_smi(),
         dry_run=True,
     )
     calls = _install(monkeypatch, workflow, Script(None))
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
 
     assert calls == [] and _state(tmp_path).stage == STAGE_PREFLIGHT
-    assert isinstance(workflow._command_executor, SpoolCommandExecutor)
-    assert workflow._command_executor.root == spool
+    assert isinstance(workflow.command_executor, SpoolCommandExecutor)
+    assert workflow.command_executor.root == spool
+    assert not list((spool / "pending").glob("*.sh"))
+    for removed in ("surface.md", "prior_art.md", "tree_map.md"):
+        assert not (tmp_path / "ws" / removed).exists()
 
     # And the gate runner really goes there: nothing is watching, so it
     # times out, but the work landed as a file.
-    result = workflow._shell_runner("echo gate-command", None, 0)
+    result = workflow.shell_runner("echo gate-command", None, 0)
     assert result.timed_out
     scripts = sorted((spool / "pending").glob("*.sh"))
     assert scripts and "echo gate-command" in scripts[-1].read_text(encoding="utf-8")
@@ -795,7 +806,7 @@ def test_cpu_introspection_does_not_reserve_a_gpu(tmp_path):
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
 
     flow = SimpleNamespace(
-        _shell_runner_override=None, task_data={"trtllm_repo_path": str(tmp_path)}
+        shell_runner_override=None, task_data={"trtllm_repo_path": str(tmp_path)}
     )
     result = SimpleNamespace(
         environment=RunEnvironment("session_spool", "/p", spool=str(tmp_path / "s"))
@@ -808,7 +819,7 @@ def test_cpu_introspection_does_not_reserve_a_gpu(tmp_path):
     def supplied(*args):
         return CommandResult(0)
 
-    flow._shell_runner_override = supplied
+    flow.shell_runner_override = supplied
     assert preflight_stage._cpu_probe_runner(flow, result) is supplied
 
 
@@ -830,12 +841,36 @@ def test_every_command_scrubs_the_allocations_launcher_environment():
         assert f"-u {name}" in command, name
     assert command.index(MULTI_TASK_SLURM_SCRUB) < command.index("mpirun")
     single = env.command("/p probe.py", single_process=True)
-    assert "${!PMIX@}" in single
+    assert "${!PMIX@}" in single and "${!PRTE@}" in single
+    assert "PRTE_ALLOW_RUN_AS_ROOT" in single
     assert "exec /p probe.py" in single
+
+    scrubbed = _spool_scheduler_scheduler.scrub_environment(
+        {
+            "PMIX_NAMESPACE": "slurm.pmix.1.0",
+            "PRTE_LAUNCHED": "1",
+            "OMPI_COMM_WORLD_SIZE": "4",
+            "OMPI_MCA_orte_hnp_uri": "parent-uri",
+            "SLURM_PROCID": "0",
+            "OMPI_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PMIX_MCA_gds": "hash",
+            "MV2FLOW_DECLARED_MPI_VARS": "OMPI_MCA_btl_tcp_if_include",
+        }
+    )
+    assert scrubbed == {
+        "OMPI_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+        "OMPI_MCA_btl_tcp_if_include": "bond0",
+        "MV2FLOW_DECLARED_MPI_VARS": "OMPI_MCA_btl_tcp_if_include",
+    }
+    assert not _spool_scheduler_scheduler.is_mpi_attached(scrubbed)
 
 
 def test_spool_exports_preserve_shell_quotes():
-    import re
     import subprocess
 
     env = RunEnvironment(kind="session_spool", python="/p", spool="/s", env={"EXAMPLE": "a b'$c"})
@@ -974,29 +1009,6 @@ def test_gate_jobs_reach_any_sessions_but_not_work_ones():
     assert executor.pool == [Path("/s/main"), Path("/s/shared"), Path("/s/gates")]
 
 
-def test_a_fresh_inode_leaves_a_mapped_library_untouched(tmp_path):
-    lib = tmp_path / "libs" / "libth_common.so"
-    lib.parent.mkdir()
-    lib.write_bytes(b"old-library-bytes")
-    os.chmod(lib, 0o755)
-    held = lib.open("rb")  # a running process's mapping
-    before = os.stat(lib).st_ino
-    try:
-        refreshed = rebuild.refresh_inodes(tmp_path)
-        assert refreshed == [lib]
-        assert os.stat(lib).st_ino != before
-        assert lib.read_bytes() == b"old-library-bytes"
-        assert os.stat(lib).st_mode & 0o777 == 0o755
-        # The build then rewrites the file in place -- the new inode, not the held one.
-        with lib.open("r+b") as handle:
-            handle.write(b"NEW")
-        held.seek(0)
-        assert held.read() == b"old-library-bytes"
-    finally:
-        held.close()
-    assert not list(lib.parent.glob(".*.tmp"))
-
-
 class _Stage(CheckRunner):
     def __init__(self):
         self.task_data = {"features": ["mtp"], "parallel": "tp1"}
@@ -1010,10 +1022,10 @@ class _Stage(CheckRunner):
 def test_the_first_units_inner_checks_go_ahead_of_every_other():
     stage = _Stage()
     for check in (
-        c.Check("core", "boot", "tp1", c.TIER_INNER),
-        c.Check("core", "serve", "tp1", c.TIER_DELIVERY),
-        c.Check("mtp", "boot", "tp1", c.TIER_INNER),
-        c.Check("mtp", "acceptance", "tp1", c.TIER_PROOF),
+        c.Check("core", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("core", "serve", "tp1", c.STAGE_DELIVERY),
+        c.Check("mtp", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("mtp", "acceptance", "tp1", c.STAGE_LANDING),
     ):
         stage._prioritized_check(check, None)
     assert stage.seen == [

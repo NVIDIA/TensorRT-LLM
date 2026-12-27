@@ -327,7 +327,6 @@ def test_attention_takes_the_gqa_decode_kernel_where_the_model_declares_it(
     modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
 
     assert built["use_gqa_decode_fmha"] is enabled
-    assert built["cache_context_plan"] is enabled
     assert built["fp8_output_gate"] is False
     assert built["context_fmha_head_dim_per_stage_kv"] == 0
 

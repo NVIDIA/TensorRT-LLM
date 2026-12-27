@@ -34,6 +34,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep import NcclEP
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import _BACKEND_SYNC_ATTRS, ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import MoESchedulerKind
 from tensorrt_llm._torch.utils import ActivationType
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # Nothing here allocates: the quant-config tests drive ``create_weights`` with
@@ -192,7 +193,8 @@ def test_comm_uses_backend_override_quantization(monkeypatch: pytest.MonkeyPatch
 
 def test_nccl_ep_layer_quantization_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
     """Late unquantized settings disable quantized dispatch and combine before context creation."""
-    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda: True)
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda mapping=None: True)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
     monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     fake_ep = SimpleNamespace(Layout=SimpleNamespace(RANK_MAJOR=object()))
@@ -210,7 +212,7 @@ def test_nccl_ep_layer_quantization_finalization(monkeypatch: pytest.MonkeyPatch
     wrapper.quant_config = global_config
     _create_backend(wrapper, model_config)
     comm = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True),
         num_slots=32,
         hidden_size=4096,
         quant_config=global_config,

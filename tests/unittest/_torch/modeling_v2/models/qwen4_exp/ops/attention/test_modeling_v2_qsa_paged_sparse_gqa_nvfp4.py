@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_paged_sparse_gqa
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_paged_sparse_gqa_nvfp4 as _entry,
 )
@@ -30,6 +31,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_sparse_gqa_nvfp4 requires a CUDA device"
@@ -298,7 +300,47 @@ def _capture_once(shape, seed, launches, where) -> None:
         torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The shapes both Qwen4 ModelCores call this entry with under NVFP4 KV (dep2 / dep4 ranks have
+#: tp1's heads): a context step too short for the row-tiled kernel, at Qwen4's tp1 heads (16 q
+#: over 2 KV heads of 256), max_batch_size 160 and an 8196-page table (max_seq_len 262144).
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV context step: 2 rows at 8190..8191 with their "
+        "positions, 16 q over 2 KV heads, split-K + merge",
+        spec=dict(
+            q_heads=16,
+            kv_heads=2,
+            head_dim=256,
+            tokens_per_block=32,
+            compress_ratio=4,
+            token_topk=2048,
+            q_dtype=torch.bfloat16,
+            q_layout="qkv_slice",
+            request_dtype=torch.int32,
+            pages=8196,
+            global_k=1.0,
+            global_v=1.0,
+            slot_pages=2,
+            layer=0,
+            segments=((8190, 2),),
+            slots=160,
+            prefill_pair=True,
+            launches=("splitk", "merge"),
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying, launches) -> None:  # noqa: F811
     certifying(op)
     spec = cell.spec

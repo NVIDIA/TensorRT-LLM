@@ -274,6 +274,16 @@ public:
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
 
+    // ---- Cold-page codec for external storage --------------------------------
+    //
+    // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as
+    // this manager's host, disk and remote levels by running it against caller-owned memory. Its per-layer-group
+    // properties are fixed at construction, and calling it takes no API lock: the codec may call into Python, and
+    // holding the lock across that would order it against the GIL. A codec is not required to be reentrant, so
+    // callers serialize their own calls, and use it only while this manager has no cold tier of its own running the
+    // codec, and not after shutdown(), which frees the pools the codec reads and writes.
+    IKvCacheColdPageCodec& coldPageCodec() noexcept;
+
     // ---- Query / info ------------------------------------------------------
 
     int tokensPerBlock() const noexcept;
@@ -365,7 +375,48 @@ public:
 
     // ---- Resize -----------------------------------------------------------
 
-    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
+    //! Resize \p level toward \p quota bytes.
+    //!
+    //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
+    //! defragment and relocate pages. The requested \p quota is quantized to the level's
+    //! allocation granularity (rounded up for a single locality domain, or divided across domains
+    //! and rounded down per domain), so a successful call may apply a quota that differs from the
+    //! exact byte count requested; call getQuota(level) for the applied quota.
+    //!
+    //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
+    //! relocated. The requested \p quota is quantized downward to the level's allocation
+    //! granularity (per domain when localized); rounding down keeps the target at or below the
+    //! request and gives repeated unaligned calls the same target, but does not make the shrink
+    //! reach that target or make a repeat a no-op. Per locality domain, each call splits that
+    //! domain's equal share of the request by the domain's current pool-group ratio, with floors
+    //! (min-slot constraints and any optional hot-level \p minBatchConstraints) taken off the top.
+    //! Shrinking reclaims only tail free slots and DROPPABLE pages above the highest immovable
+    //! slot, discarding those tail DROPPABLE pages by slot position regardless of retention
+    //! priority, without offloading them to colder tiers, and erasing any retained disk copies for
+    //! destroyed pages. A group that cannot shrink to its share (a HELD or LOCKED tail slot, a
+    //! live host registration, or a committed chain that spans another level, pool group, or
+    //! locality domain or has descendants below the cut) keeps the excess for that call, and no
+    //! other group or domain takes it over; a repeated call re-splits by the new ratio and cuts
+    //! again (the other groups down to their floors, and the held group once it is free). Host-
+    //! backed pools shrink only at existing CUDA registration chunk boundaries.
+    //!
+    //! Expanding grows tail backing without relocating pages, stepping down on allocation failure
+    //! and zeroing newly exposed GPU slots before publishing them. A partial restore scales saved
+    //! pre-shrink targets proportionally to the requested budget, falling back to pool-group order
+    //! if an allocation failure stops the restore or a group stayed above its share due to a pinned
+    //! tail.
+    //!
+    //! \p minBatchConstraints applies only when \p bestEfforts is true on the GPU (hot) level; it
+    //! computes a per-pool-group slot floor identically to KVCacheManagerConfig::constraints (scaled
+    //! by 1 / maxUtilForResume) before splitting the shrink budget across pool groups.
+    //!
+    //! Do not invoke live shrink while pool memory is exported or registered for external transfers
+    //! (unmapping tail chunks invalidates registered addresses). Because tail reclamation depends on
+    //! rank-local slot layout, lockstep TP ranks must reconcile results externally. Returns true if
+    //! the level reached \p quota or made progress toward it (inspect getQuota(level) for the
+    //! resulting quota).
+    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
+        std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------
@@ -549,6 +600,18 @@ public:
     void registerKvCache(KvCache* kvc);
     void unregisterKvCache(KvCache* kvc);
 
+    //! Batched KvCache::resize(): one API lock and one Python GIL hand-off per iteration instead
+    //! of one per active request (the executor's update_resources / scheduler loops call resize()
+    //! once per generation request per step). Per-cache semantics are exactly KvCache::resize();
+    //! entry i of the result is that cache's return value. Sizes must match.
+    std::vector<bool> resizeMany(std::vector<std::shared_ptr<KvCache>> const& caches,
+        std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths);
+
+    //! Batched KvCache::getSsmBlockBaseIndex() for ACTIVE caches; writes caches.size() values to out.
+    //! Lock-free like the scalar version (an ACTIVE cache holds its SSM page locked).
+    void getSsmBlockBaseIndices(
+        std::vector<std::shared_ptr<KvCache>> const& caches, LayerGroupId lgId, BeamIndex beamIdx, int* out) const;
+
     // Moving-average updates from closed KvCaches.
     void updateAvgReusedLength(double v)
     {
@@ -606,6 +669,25 @@ public:
     [[nodiscard]] ReentrantSharedMutex::Guard lockShared() const
     {
         return mApiMutex.lockShared();
+    }
+
+    //! Exclusive lock if it is free now, without waiting (see ReentrantSharedMutex::TryExclusiveGuard).
+    //! For bindings that keep the GIL across a short call when nothing contends for the lock.
+    [[nodiscard]] ReentrantSharedMutex::TryExclusiveGuard tryLockExclusive() const
+    {
+        return mApiMutex.tryLockExclusive();
+    }
+
+    //! Whether bindings may run short calls with the GIL held when the API lock is free (off by
+    //! default; a model opts its managers in).
+    [[nodiscard]] bool gilFastPath() const
+    {
+        return mGilFastPath.load(std::memory_order_relaxed);
+    }
+
+    void setGilFastPath(bool enabled)
+    {
+        mGilFastPath.store(enabled, std::memory_order_relaxed);
     }
 
     // White-box introspection (incl. test-only auto-tuner state mutation) reaches
@@ -718,6 +800,7 @@ private:
 
     //! Guards all mutable state reachable from this manager. See the scope note above.
     mutable ReentrantSharedMutex mApiMutex;
+    std::atomic<bool> mGilFastPath{false};
 
     //! One layer's run within its life cycle's sparse buffer list, as the sparse entry
     //! points name it: they take a layer's buffers and address them as a range.

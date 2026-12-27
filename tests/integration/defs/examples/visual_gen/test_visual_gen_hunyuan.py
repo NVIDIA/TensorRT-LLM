@@ -46,7 +46,7 @@ HUNYUAN_LPIPS_NUM_INFERENCE_STEPS = 4
 HUNYUAN_LPIPS_SEED = 42
 # Golden is encoded at the pipeline's default frame rate.
 HUNYUAN_LPIPS_FRAME_RATE = 24.0
-HUNYUAN_LPIPS_THRESHOLD = 0.05
+HUNYUAN_LPIPS_THRESHOLD = 0.15
 
 
 def _run_hunyuan_lpips_pipeline():

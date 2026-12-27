@@ -341,6 +341,49 @@ def test_radio_blocks_cuda_graph_matches_eager_multi_context(tiny_vit_config):
     torch.testing.assert_close(graph_out, eager_out, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
+def test_apply_pos_enc_dynamic_concatenates_per_image_encodings():
+    """Verify apply_pos_enc_dynamic uses a single torch.cat, deduplicates get_pos_enc by size,
+    preserves trailing rows, and handles empty image_sizes on CPU."""
+    patch_gen = modeling_radio.ViTPatchGenerator(
+        patch_size=16, embed_dim=64, input_dims=32, max_input_dims=64
+    )
+    image_sizes = [(32, 32), (16, 16), (32, 32)]
+    seq_len = sum(modeling_radio.calc_seq_lens(image_sizes, 16))
+    patches = torch.randn(1, seq_len, 64)
+    with (
+        torch.no_grad(),
+        mock.patch.object(torch, "cat", wraps=torch.cat) as cat_spy,
+        mock.patch.object(patch_gen, "get_pos_enc", wraps=patch_gen.get_pos_enc) as pos_spy,
+    ):
+        out_patches, full_pos = patch_gen.apply_pos_enc_dynamic(patches, image_sizes)
+    assert cat_spy.call_count == 1
+    assert pos_spy.call_count == 2  # (32, 32) computed once despite appearing twice
+    assert full_pos is not None
+    expected_pos = torch.cat([patch_gen.get_pos_enc(input_size=s) for s in image_sizes], dim=1)
+    torch.testing.assert_close(full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(out_patches, patches + expected_pos, rtol=0, atol=0)
+
+    # Trailing-patch fallback (patches.shape[1] > pos_len): only the prefix rows
+    # receive positional encodings, trailing rows stay untouched, and two
+    # torch.cat calls occur (one for full_pos_enc, one for the padded output).
+    trailing = torch.randn(1, 2, 64)
+    padded_patches = torch.cat([patches, trailing], dim=1)
+    with torch.no_grad(), mock.patch.object(torch, "cat", wraps=torch.cat) as pad_cat_spy:
+        pad_out, pad_full_pos = patch_gen.apply_pos_enc_dynamic(padded_patches, image_sizes)
+    assert pad_cat_spy.call_count == 2
+    assert pad_full_pos is not None
+    assert pad_full_pos.shape[1] == seq_len
+    torch.testing.assert_close(pad_full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(pad_out[:, :seq_len, :], patches + expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(pad_out[:, seq_len:, :], trailing, rtol=0, atol=0)
+
+    # Empty image_sizes should return patches untouched without allocating.
+    empty_out, empty_pos = patch_gen.apply_pos_enc_dynamic(patches, [])
+    assert empty_out is patches
+    assert empty_pos is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("vision_attn_backend", ["FLASHINFER", "TRTLLM"])
 def test_radio_forward_under_breakable_cuda_graph_uses_tower_metadata(

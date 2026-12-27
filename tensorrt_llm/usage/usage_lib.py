@@ -1741,14 +1741,16 @@ def report_exit(
                 return True
             _start_terminal_sender(session)
             _HEARTBEAT_STOP.set()
-            if session.terminal_thread is None:
+            terminal_thread = session.terminal_thread
+            if terminal_thread is None:
                 return True
             session.terminal_payload = _PendingTerminal(
                 session, payload, snapshot.get("startup_context"), deadline
             )
             session.terminal_ready.set()
 
-        session.terminal_completion.wait(timeout=max(0, deadline - time.monotonic()))
+        if session.terminal_completion.wait(timeout=max(0, deadline - time.monotonic())):
+            terminal_thread.join(timeout=max(0, deadline - time.monotonic()))
         return True
     except Exception:
         return claimed

@@ -29,16 +29,16 @@ block-FP8 (``FP8_BLOCK_SCALES``) checkpoint on sm_100 or sm_103 with tensor para
 
 The checkpoint declares the vision-language wrapper, and the language model's
 shape lives in its ``text_config``, so that is what this tree reads. The
-targets are text only: they load no vision tower, and each refuses a request
-that carries image or video input at admission
-(``validate_multimodal_request_data``). ``route`` therefore takes a deployment
-whether or not it disables the multimodal encoder.
+targets serve text only. Admission rejects media that require local encoding.
+The NVFP4 targets accept either value of ``disable_mm_encoder``. The block-FP8
+target requires ``disable_mm_encoder=True``.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
 
+from tensorrt_llm._torch.configs.glm5_next import get_glm5_next_state_dtype
 from tensorrt_llm.llmapi.llm_args import (
     DecodingBaseConfig,
     LoadFormat,
@@ -49,7 +49,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, recurrent_state_dtypes, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -228,6 +228,12 @@ def _tp4_refused(model_config: ModelConfig, llm_args: TorchLlmArgs, spec_config:
             f"max_num_tokens {llm_args.max_num_tokens} (it splits a step's rows over its 4 "
             "ranks: a multiple of 4)"
         )
+    # Its KDA layers keep BF16 Conv and FP32 recurrent states, not packed 2FP4 checkpoints.
+    if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        refused.append(
+            "KDA 2FP4 replay (it keeps FP32 KDA states: "
+            "kv_cache_config.mamba_state_config.kda_2fp4_replay False)"
+        )
     # The checkpoint's MTP module run in the forward as the one-model MTP-Eagle loop at three
     # drafts, or no speculation.
     if spec_config is None:
@@ -328,6 +334,9 @@ def _split_refused(model_config: ModelConfig, spec_config: Any) -> list[str]:
         ),
     }
     return [name for name, present in refused.items() if present]
+
+
+recurrent_state_dtypes("glm5_next", "glm5_next_text")(get_glm5_next_state_dtype)
 
 
 @routes("Glm5NextForConditionalGeneration")
@@ -456,13 +465,21 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
     return [name for name, present in refused.items() if present]
 
 
-def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, int]) -> list[str]:
+def fp8_model_refused(
+    model_config: ModelConfig,
+    compute_capability: Tuple[int, int],
+    *,
+    pin_num_layers: bool = True,
+) -> list[str]:
     """What the block-FP8 target does not run among the facts ``model_config`` states; empty when
     it runs them.
 
     The GPU, the checkpoint's shape and geometry, the mapping and the speculative configuration.
     ``route`` declines these together with the engine settings in :func:`_fp8_refused`, and the
     target's constructor raises on them for a direct construction.
+
+    ``pin_num_layers=False`` leaves the layer count out of the shape: the constructor builds the
+    layers the config lists, so a config of fewer layers (a layer-wise benchmark) builds too.
     """
     text_config = getattr(model_config.pretrained_config, "text_config", None)
     mapping = model_config.mapping
@@ -471,6 +488,9 @@ def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, 
         return None if text_config is None else {name: _field(text_config, name) for name in names}
 
     shape = None if text_config is None else tuple(_field(text_config, n) for n in _SHAPE_FIELDS)
+    want_shape = _SHAPE
+    if not pin_num_layers and shape is not None:
+        shape, want_shape = shape[1:], _SHAPE[1:]  # _SHAPE_FIELDS[0] is num_hidden_layers
     geometry = fields(_FP8_GEOMETRY)
     routing = fields(FP8_MOE_ROUTING)
     linear = None if text_config is None else _field(text_config, "linear_attn_config")
@@ -480,7 +500,7 @@ def fp8_model_refused(model_config: ModelConfig, compute_capability: Tuple[int, 
     refused = {
         f"compute capability {compute_capability} (only sm_100 or sm_103)": compute_capability
         not in _FP8_SMS,
-        f"text_config shape {shape} (only {_SHAPE})": shape != _SHAPE,
+        f"text_config shape {shape} (only {want_shape})": shape != want_shape,
         f"text_config geometry {geometry} (only {_FP8_GEOMETRY})": geometry != _FP8_GEOMETRY,
         f"MoE routing {routing} (only {FP8_MOE_ROUTING})": routing != FP8_MOE_ROUTING,
         "a KDA gate without gate_lower_bound": gate_lower_bound is None,
@@ -551,6 +571,9 @@ def _fp8_refused(
         ),
         f"allreduce_strategy={llm_args.allreduce_strategy} (only AUTO or ONESHOT)": (
             llm_args.allreduce_strategy not in _FP8_ALLREDUCE
+        ),
+        "KDA 2FP4 replay (only FP32 KDA states)": (
+            llm_args.kv_cache_config.mamba_state_config.kda_2fp4_replay
         ),
     }
     return fp8_model_refused(model_config, compute_capability) + [

@@ -35,6 +35,7 @@ def _pool_counts(
 
 
 def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh: bool) -> str:
+    """Prefix each KV diagnostic with ``", "``. Return an empty string if all values are N/A."""
     fields = {"num_paused_requests": _format_count(snapshot.get("numPausedRequests"))}
     allocation = snapshot.get("kvCacheStats")
     for name, source in (
@@ -63,7 +64,9 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         fields[name], fields[f"{name}_by_pg"] = _pool_counts(
             movements if movement_fresh else None, groups, source
         )
-    return ", ".join(f"{name} = {value}" for name, value in fields.items())
+    if all(value == "N/A" for value in fields.values()):
+        return ""
+    return "".join(f", {name} = {value}" for name, value in fields.items())
 
 
 def _format_pool_list(values: Sequence[float | None]) -> str:
@@ -169,7 +172,7 @@ class LoggerExposure:
             f"kv_capture_iter = {_format_count(snapshot.get('captureIter'))}, "
             f"kv_capture_time = {capture_text}, "
             f"kv_snapshot_fresh = {str(snapshot_fresh).lower()}, "
-            f"kv_movement_fresh = {str(movement_fresh).lower()}, "
+            f"kv_movement_fresh = {str(movement_fresh).lower()}"
             f"{diagnostic_text}"
         )
         self._previous_rank_snapshot = snapshot

@@ -17,35 +17,79 @@ import fcntl
 import os
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
-from tensorrt_llm.llmapi import mpi_session
+from tensorrt_llm.executor import mpi_session
 
 _FLASHINFER_WORKSPACE_ENV = "FLASHINFER_WORKSPACE_BASE"
 _FLASHINFER_CUBIN_ENV = "FLASHINFER_CUBIN_DIR"
 _FLASHINFER_ISOLATION_ENV = "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"
 _FLASHINFER_MANAGED_ENV = "TRTLLM_FLASHINFER_WORKSPACE_MANAGED"
+_DEFAULT_FLASHINFER_WORKSPACE_ROOT = mpi_session._FLASHINFER_WORKSPACE_ROOT
+_AMBIENT_FLASHINFER_ENV_VARS = (
+    _FLASHINFER_WORKSPACE_ENV,
+    _FLASHINFER_CUBIN_ENV,
+    _FLASHINFER_ISOLATION_ENV,
+    _FLASHINFER_MANAGED_ENV,
+    "TRTLLM_CACHE_DIR",
+)
 pytestmark = pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
 
 
 @pytest.fixture(autouse=True)
 def _isolate_flashinfer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in (
-        _FLASHINFER_WORKSPACE_ENV,
-        _FLASHINFER_CUBIN_ENV,
-        _FLASHINFER_ISOLATION_ENV,
-        _FLASHINFER_MANAGED_ENV,
-        "TRTLLM_CACHE_DIR",
-    ):
+    for name in _AMBIENT_FLASHINFER_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        mpi_session, "_FLASHINFER_WORKSPACE_ROOT", _DEFAULT_FLASHINFER_WORKSPACE_ROOT
+    )
 
 
 def _worker_flashinfer_env() -> tuple[str | None, str | None]:
     return os.environ.get(_FLASHINFER_WORKSPACE_ENV), os.environ.get(_FLASHINFER_CUBIN_ENV)
+
+
+def _probe_each_worker(
+    executor: MPIPoolExecutor,
+    num_workers: int,
+    fn: Callable[..., object],
+    *args: object,
+) -> list[object]:
+    futures = [
+        executor.submit(mpi_session._run_on_each_worker, fn, *args) for _ in range(num_workers)
+    ]
+    done, not_done = futures_wait(futures, timeout=mpi_session._identity_barrier_timeout())
+    assert not not_done, "timed out waiting for MPI pool workers"
+    return [future.result() for future in done]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def flashinfer_workspace_root(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    workspace_root = tmp_path_factory.mktemp("flashinfer_workspaces")
+    with pytest.MonkeyPatch.context() as mp:
+        for name in _AMBIENT_FLASHINFER_ENV_VARS:
+            mp.delenv(name, raising=False)
+        mp.setattr(mpi_session, "_FLASHINFER_WORKSPACE_ROOT", str(workspace_root))
+        yield workspace_root
+
+
+@pytest.fixture
+def captured_mpi_pool_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    class FakeMpiPoolExecutor:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor)
+    return captured
 
 
 def _run_worker_bootstrap(monkeypatch: pytest.MonkeyPatch, workspace_root: Path) -> None:
@@ -227,6 +271,7 @@ _ISOLATED_WORKER_ARGS = [
 )
 def test_mpi_pool_configures_worker_bootstrap(
     monkeypatch: pytest.MonkeyPatch,
+    captured_mpi_pool_kwargs: dict[str, object],
     n_workers: int,
     env_overrides: dict[str, str],
     expected: list[str],
@@ -238,13 +283,6 @@ def test_mpi_pool_configures_worker_bootstrap(
         _FLASHINFER_MANAGED_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    captured: dict[str, object] = {}
-
-    class FakeMpiPoolExecutor:
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
-
-    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor)
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
@@ -254,8 +292,8 @@ def test_mpi_pool_configures_worker_bootstrap(
 
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 
-    assert captured["python_args"] == expected
-    env = captured["env"]
+    assert captured_mpi_pool_kwargs["python_args"] == expected
+    env = captured_mpi_pool_kwargs["env"]
     assert isinstance(env, dict)
     assert all(env[key] == value for key, value in env_overrides.items())
 
@@ -270,6 +308,7 @@ def test_mpi_pool_configures_worker_bootstrap(
 @pytest.mark.parametrize("n_workers", [1, 2])
 def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     monkeypatch: pytest.MonkeyPatch,
+    captured_mpi_pool_kwargs: dict[str, object],
     n_workers: int,
     env_overrides: dict[str, str],
     expected_workspace: str | None,
@@ -279,13 +318,6 @@ def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     monkeypatch.setenv(_FLASHINFER_WORKSPACE_ENV, "/trtllm-managed")
     monkeypatch.setenv(_FLASHINFER_MANAGED_ENV, "1")
     monkeypatch.delenv(_FLASHINFER_ISOLATION_ENV, raising=False)
-    captured: dict[str, object] = {}
-
-    class FakeMpiPoolExecutor:
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
-
-    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor)
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
@@ -296,8 +328,8 @@ def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 
     expected_python_args = _ISOLATED_WORKER_ARGS if expect_bootstrap else _PLAIN_WORKER_ARGS
-    assert captured["python_args"] == expected_python_args
-    env = captured["env"]
+    assert captured_mpi_pool_kwargs["python_args"] == expected_python_args
+    env = captured_mpi_pool_kwargs["env"]
     assert isinstance(env, dict)
     assert env.get(_FLASHINFER_WORKSPACE_ENV) == expected_workspace
     assert env.get(_FLASHINFER_MANAGED_ENV) == expected_marker
@@ -349,3 +381,105 @@ def test_mpi_pool_propagates_explicit_workspace(
         session.shutdown()
 
     assert all(workspace == explicit for workspace, _ in worker_envs)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "parent_env, env_overrides, mpi_info, expected_python_args, expected_env, absent_keys",
+    [
+        pytest.param(
+            {"TRTLLM_CACHE_DIR": "/unified-cache"},
+            None,
+            {"env": "CCACHE_DIR=/spawn-ccache"},
+            [
+                "-c",
+                mpi_session._WORKER_ENV_BOOTSTRAP + mpi_session._FLASHINFER_WORKER_BOOTSTRAP,
+                "/unified-cache/flashinfer",
+            ],
+            {
+                "TRTLLM_CACHE_DIR": "/unified-cache",
+                "CCACHE_DIR": "/spawn-ccache",
+            },
+            {_FLASHINFER_WORKSPACE_ENV},
+            id="unified_cache_and_mpi_info",
+        ),
+        pytest.param(
+            {
+                "TRTLLM_CACHE_DIR": "/unified-cache",
+                _FLASHINFER_WORKSPACE_ENV: "/unified-cache/flashinfer",
+                _FLASHINFER_MANAGED_ENV: "1",
+            },
+            {_FLASHINFER_WORKSPACE_ENV: "/explicit"},
+            None,
+            _PLAIN_WORKER_ARGS,
+            {_FLASHINFER_WORKSPACE_ENV: "/explicit"},
+            {_FLASHINFER_MANAGED_ENV},
+            id="explicit_override_beats_unified_cache",
+        ),
+    ],
+)
+def test_create_mpi_pool_executor_configures_worker_options(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_mpi_pool_kwargs: dict[str, object],
+    parent_env: dict[str, str],
+    env_overrides: dict[str, str] | None,
+    mpi_info: dict[str, str] | None,
+    expected_python_args: list[str],
+    expected_env: dict[str, str],
+    absent_keys: set[str],
+) -> None:
+    for name in (
+        "CCACHE_DIR",
+        "FLASHINFER_NVCC_LAUNCHER",
+        "TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER",
+        "TRTLLM_FLASHINFER_CCACHE_COMMAND",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for key, value in parent_env.items():
+        monkeypatch.setenv(key, value)
+
+    def marker_init(*_args: object) -> None:
+        pass
+
+    mpi_session.create_mpi_pool_executor(
+        2,
+        marker_init,
+        (1,),
+        env=env_overrides,
+        mpi_info=mpi_info,
+        path=sys.path,
+    )
+
+    assert captured_mpi_pool_kwargs["max_workers"] == 2
+    assert captured_mpi_pool_kwargs["python_args"] == expected_python_args
+    assert captured_mpi_pool_kwargs["mpi_info"] == mpi_info
+    assert captured_mpi_pool_kwargs["path"] == sys.path
+    assert captured_mpi_pool_kwargs["initializer"] is marker_init
+    assert captured_mpi_pool_kwargs["initargs"] == (1,)
+    env = captured_mpi_pool_kwargs["env"]
+    assert isinstance(env, dict)
+    for key, value in expected_env.items():
+        assert env.get(key) == value
+    for key in absent_keys:
+        assert key not in env
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_mpi_pool_executor_fixture_isolates_flashinfer_workspaces(
+    flashinfer_workspace_root: Path,
+    mpi_pool_executor: MPIPoolExecutor,
+) -> None:
+    pids = _probe_each_worker(mpi_pool_executor, 2, os.getpid)
+    workspaces = _probe_each_worker(mpi_pool_executor, 2, os.getenv, _FLASHINFER_WORKSPACE_ENV)
+    cubin_dirs = _probe_each_worker(mpi_pool_executor, 2, os.getenv, _FLASHINFER_CUBIN_ENV)
+    managed = _probe_each_worker(mpi_pool_executor, 2, os.getenv, _FLASHINFER_MANAGED_ENV)
+
+    assert len(set(pids)) == 2
+    expected_workspaces = {
+        str(flashinfer_workspace_root / "rank-0"),
+        str(flashinfer_workspace_root / "rank-1"),
+    }
+    assert set(workspaces) == expected_workspaces
+    assert all(Path(ws).is_dir() for ws in expected_workspaces)
+    assert cubin_dirs == [None, None]
+    assert managed == ["1", "1"]

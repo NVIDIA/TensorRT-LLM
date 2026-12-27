@@ -128,3 +128,93 @@ def test_certified_cells(cell, mpi_pool_executor) -> None:
         assert r["set_diff"] == 0 and r["weight_bad"] == 0, r
         assert r["soft"] <= r["elems"] // 100, r
         assert r["situ_err"] <= 2e-2, r
+
+
+def _rank_runner_sort(rows: int, tile: int, seed: int) -> dict:
+    import tensorrt_llm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_front as kernel_mod
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.ops.moe import (
+        moe_front as op_mod,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    registry = vars(
+        sys.modules.setdefault("_k31_front_ws", types.ModuleType("_k31_front_ws"))
+    ).setdefault("by_world", {})
+    if WORLD not in registry:
+        mapping = Mapping(world_size=WORLD, tp_size=WORLD, rank=rank, gpus_per_node=WORLD)
+        registry[WORLD] = op_mod.front_workspace(mapping)
+    ws = registry[WORLD]
+    down, router, bias, _ = _weights(seed, WORLD, 0)
+    weight = op_mod.front_weight(down, router, rank, WORLD, None)
+    gen = torch.Generator(device="cuda").manual_seed(seed + 7)
+    x = torch.randn(rows, HIDDEN, device="cuda", generator=gen).to(torch.bfloat16)
+
+    ids, _, _, _, _, prerouted = kernel_mod.run_moe_front(
+        x,
+        weight,
+        bias,
+        1.0,
+        ws,
+        shared_cols=0,
+        gate_cap=GATE_CAP,
+        linear_cap=LINEAR_CAP,
+        sort=(tile, 0, NUM_EXPERTS, NUM_EXPERTS),
+    )
+    torch.cuda.synchronize()
+    e2p, p2t, total, tile_expert, tile_limit, num_tiles = prerouted
+    ids_cpu = ids.cpu().tolist()
+    e2p_cpu = e2p.cpu().tolist()
+    p2t_cpu = p2t.cpu().tolist()
+    total_val = int(total.item())
+    ntiles = int(num_tiles.item())
+    te_cpu = tile_expert[:ntiles].cpu().tolist()
+    tl_cpu = tile_limit[:ntiles].cpu().tolist()
+
+    # Build independent reference from the returned top-16 IDs (single-tile: rows <= tile).
+    by_expert: dict[int, list[int]] = {}
+    for tok, row_ids in enumerate(ids_cpu):
+        for eid in row_ids:
+            by_expert.setdefault(eid, []).append(tok)
+    active_experts = sorted(by_expert)
+    exp_ntiles = len(active_experts)
+    exp_total = exp_ntiles * tile
+    exp_te = active_experts
+    exp_tl = [ti * tile + len(by_expert[eid]) for ti, eid in enumerate(active_experts)]
+    exp_e2p = []
+    exp_p2t_live = {}
+    tile_of = {eid: ti for ti, eid in enumerate(active_experts)}
+    seen_pos: dict[int, int] = {}
+    for tok, row_ids in enumerate(ids_cpu):
+        for eid in row_ids:
+            pos = seen_pos.get(eid, 0)
+            seen_pos[eid] = pos + 1
+            perm = tile_of[eid] * tile + pos
+            exp_e2p.append(perm)
+            exp_p2t_live[perm] = tok
+
+    return dict(
+        rank=rank,
+        ntiles_ok=(ntiles == exp_ntiles),
+        total_ok=(total_val == exp_total),
+        te_ok=(te_cpu == exp_te),
+        tl_ok=(tl_cpu == exp_tl),
+        e2p_ok=(e2p_cpu == exp_e2p),
+        p2t_ok=all(p2t_cpu[p] == t for p, t in exp_p2t_live.items()),
+    )
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize(("rows", "tile"), [(7, 8), (15, 16)], ids=["m7-tile8", "m15-tile16"])
+def test_moe_front_single_tile_warp_sort_partial_warps(mpi_pool_executor, rows, tile) -> None:
+    """Exercise single-tile in-warp bitmap prefix sort across both sorting-warp counts (4 & 7)
+    with odd row counts producing partial final warps (e < n_e)."""
+    results = run_per_rank(
+        mpi_pool_executor, _rank_runner_sort, rows, tile, 17818 + rows, world=WORLD
+    )
+    for r in results:
+        assert r["ntiles_ok"] and r["total_ok"] and r["te_ok"] and r["tl_ok"], r
+        assert r["e2p_ok"] and r["p2t_ok"], r

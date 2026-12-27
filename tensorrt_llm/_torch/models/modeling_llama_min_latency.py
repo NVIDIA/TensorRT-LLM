@@ -345,8 +345,8 @@ class Llama4MinLatencyGatedMLP(GatedMLP):
         lora_params: Optional[dict] = None,
     ) -> torch.Tensor:
         # When gemm+swiglu is fused, we need to temporarily disable the activation function to avoid reapplying swiglu.
+        orig_activation = self.activation
         if self.enable_fused_gemm_swiglu:
-            orig_activation = self.activation
             self.activation = None
 
         # Call the parent's forward method.
@@ -529,8 +529,9 @@ class Llama4MinLatencyFusedMoE(ConfigurableMoE):
     ) -> torch.Tensor:
 
         # Use special min-latency MoE kernels when num_tokens <= 8.
+        is_fp8 = isinstance(x, torch.Tensor) and x.dtype == torch.float8_e4m3fn
         if self.enable_min_latency_fused_moe \
-            and x.dtype == torch.float8_e4m3fn \
+            and is_fp8 \
             and x.shape[0] <= MIN_LATENCY_FUSED_MOE_NUM_TOKENS:
             assert hasattr(self, "min_latency_quant_scales"
                            ), "Expect min_latency_quant_scales to be set"
@@ -540,7 +541,7 @@ class Llama4MinLatencyFusedMoE(ConfigurableMoE):
                 self.min_latency_quant_scales)
 
         # Default MoE implementation does not support FP8 input, so use high-precision one instead.
-        if x.dtype == torch.float8_e4m3fn:
+        if is_fp8:
             if x_high is not None:
                 x = x_high
             else:

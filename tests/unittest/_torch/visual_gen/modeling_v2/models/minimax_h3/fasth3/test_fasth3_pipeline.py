@@ -207,13 +207,9 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert config.attention.sparse_attention_config.algorithm == "vsa"
     assert config.attention.sparse_attention_config.vsa_sparsity == expected_sparsity
     assert config.primary_model_config.attention == config.attention
-    if expected_backend == "TRTLLM":
-        assert config.attention_metadata_state == {"metadata_cache": {}}
-        assert config.primary_model_config.attention_metadata_state == {"metadata_cache": {}}
-        assert (
-            config.primary_model_config.attention_metadata_state
-            is not config.attention_metadata_state
-        )
+    assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
 
     assert "fastvideo_inference" not in config.extra_attrs
     pipeline = SyntheticFastH3Pipeline()
@@ -224,10 +220,129 @@ def test_fasth3_manifest_metadata_controls_pipeline_defaults(
     assert pipeline.default_generation_params["num_inference_steps"] == 9
 
     config.attention = AttentionConfig(backend="VANILLA")
-    with pytest.raises(ValueError, match="FastH3 requires VSA"):
+    with pytest.raises(ValueError, match="algorithm='vsa' requires backend"):
         route(config, str(tmp_path))
 
     (tmp_path / "fastvideo_inference.json").unlink()
     assert route(config, str(tmp_path)) is MiniMaxH3Pipeline
     assert config.attention.backend == "VANILLA"
     assert config.attention.sparse_attention_config is None
+
+
+@pytest.mark.parametrize(
+    "recipe_kwargs,expected_type",
+    [
+        ({"qk_dtype": "fp8", "v_dtype": "fp8"}, "QuantAttentionConfig"),
+        (
+            {
+                "algorithm": "sage_attention",
+                "qk_dtype": "fp8",
+                "v_dtype": "fp8",
+                "q_block_size": 1,
+                "k_block_size": 16,
+                "smooth_k": True,
+            },
+            "SageQuantAttentionConfig",
+        ),
+        (
+            {
+                "algorithm": "sage_attention",
+                "qk_dtype": "fp8",
+                "v_dtype": "fp8",
+                "q_block_size": 1,
+                "k_block_size": 16,
+                "smooth_v": True,
+            },
+            "SageQuantAttentionConfig",
+        ),
+    ],
+)
+def test_fasth3_configure_checkpoint_accepts_quantized_trtllm_vsa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipe_kwargs: dict, expected_type: str
+) -> None:
+    import tensorrt_llm.visual_gen.args as vg_args
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3PrimsRoutedAttention,
+        resolve_h3_attention_cls,
+    )
+
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(
+        json.dumps({"hidden_size": 32}), encoding="utf-8"
+    )
+    (tmp_path / "modular_model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3ModularPipeline",
+                "transformer": ["diffusers", "MiniMaxH3Transformer3DModel"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "fastvideo_inference.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": "FastVideo/FastVideo-FastH3-8-Step-V2",
+                "num_inference_steps": 9,
+                "vsa_sparsity": 0.8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+    config.device = "cpu"
+    config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=recipe_kwargs)
+    assert route(config, str(tmp_path)) is FastH3Pipeline
+    assert type(config.attention.quant_attention_config).__name__ == expected_type
+    assert resolve_h3_attention_cls(config.attention) is H3PrimsRoutedAttention
+    assert config.attention_metadata_state is None
+    assert all(mc.attention_metadata_state is None for mc in config.model_configs.values())
+    assert not hasattr(config.primary_pretrained_config, "_fasth3_manifest")
+
+
+def test_fasth3_pipeline_owns_shared_attention_runtime() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=128,
+        hidden_size=256,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    fasth3_model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=AttentionConfig(
+            backend="CUTEDSL", sparse_attention_config=VideoSparseAttentionConfig()
+        ),
+        attention_metadata_state=None,
+        skip_create_weights_in_init=True,
+    )
+    fasth3_cfg = DiffusionPipelineConfig(
+        model_configs={"transformer": fasth3_model_cfg},
+        attention=fasth3_model_cfg.attention,
+        device="cpu",
+        skip_create_weights_in_init=True,
+    )
+    fasth3_pipeline = FastH3Pipeline(fasth3_cfg)
+    assert fasth3_model_cfg.attention_metadata_state is None
+    assert fasth3_pipeline.transformer is not None
+    assert fasth3_pipeline.transformer.attention_runtime is fasth3_pipeline.attention_runtime

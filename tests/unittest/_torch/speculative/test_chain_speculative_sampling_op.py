@@ -154,6 +154,32 @@ def test_first_token_follows_the_target(vocab: int) -> None:
     assert tv < 0.02, f"total-variation distance {tv:.4f} from the target"
 
 
+def test_unmasked_proposal_with_grammar_masked_target_stays_lossless() -> None:
+    """Rejection sampling with a grammar-masked target p and an unmasked proposal q, as in guided
+    DSpark. Trial tokens fall outside the grammar and are rejected; every emitted token is allowed
+    and the first follows the masked target."""
+    rows, vocab = 32768, 32
+    draft_probs, _, target_probs = _request(2, vocab, seed=9)
+    allowed = torch.zeros(vocab, dtype=torch.bool, device=DEV)
+    allowed[::3] = True
+    target_probs = target_probs * allowed
+    target_probs = target_probs / target_probs.sum(dim=-1, keepdim=True)
+    gen = torch.Generator(device=DEV).manual_seed(13)
+    trial_tokens = torch.stack(
+        [torch.multinomial(draft_probs[i], rows, True, generator=gen) for i in range(2)], dim=-1
+    )
+    # Most trial tokens lie outside the grammar, where p is 0: the out-of-support rejection path.
+    assert (~allowed[trial_tokens.long()]).any()
+    draft_probs, target_probs = _repeat(rows, draft_probs, target_probs)
+    tokens, num_tokens = rejection_sampling_one_model(
+        draft_probs, trial_tokens.int(), target_probs, *_independent_trials(rows)
+    )
+    emitted = torch.arange(3, device=DEV) < num_tokens.unsqueeze(-1)
+    assert allowed[tokens.long()[emitted]].all()
+    tv = _tv(tokens[:, 0], target_probs[0, 0])
+    assert tv < 0.02, f"total-variation distance {tv:.4f} from the masked target"
+
+
 def test_acceptance_rate_is_the_overlap() -> None:
     """A draft token sampled from q is accepted with probability sum(min(p, q))."""
     rows, vocab = 32768, 64
@@ -183,6 +209,29 @@ def test_bonus_token_follows_the_last_target() -> None:
     assert (num_tokens == num_draft + 1).all()
     tv = _tv(tokens[:, num_draft], target_probs[0, num_draft])
     assert tv < 0.02, f"total-variation distance {tv:.4f} from the last target"
+
+
+@pytest.mark.parametrize(
+    "draft,target",
+    [
+        ([0.5, 0.25, 0.25], [0.5, 0.5, 0.0]),
+        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    ],
+)
+def test_acceptance_probability_one_survives_uniform_endpoint(draft, target) -> None:
+    """Seed 6267487 makes the first curand_uniform draw exactly 1.0f; a draft
+    with acceptance probability 1 must still be accepted, plus its bonus.
+    The bonus distribution is non-degenerate: the second draw selects token 1,
+    while reusing the first draw (acceptance draw skipped) would select token 0,
+    so this also pins the RNG stream position."""
+    draft_probs = torch.tensor([[draft]], dtype=torch.float32, device=DEV)
+    draft_tokens = torch.zeros(1, 1, dtype=torch.int32, device=DEV)
+    target_probs = torch.tensor([[target, [0.25, 0.25, 0.5]]], dtype=torch.float32, device=DEV)
+    tokens, num_tokens = rejection_sampling_one_model(
+        draft_probs, draft_tokens, target_probs, *_rng(1, seed=6267487)
+    )
+    assert tokens.tolist() == [[0, 1]]
+    assert num_tokens.tolist() == [2]
 
 
 def test_empty_residual_falls_back_to_the_target() -> None:

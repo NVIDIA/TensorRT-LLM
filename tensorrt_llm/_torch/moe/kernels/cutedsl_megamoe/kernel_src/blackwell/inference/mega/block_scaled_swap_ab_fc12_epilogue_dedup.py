@@ -29,7 +29,7 @@ from .block_scaled_swap_ab_fc12_epilogue import (
 
 @dataclasses.dataclass(frozen=True)
 class GatedActEpilogueArgsDedup(GatedActEpilogueArgs):
-    """Base epilogue args plus the pre-reduced (T, R, H) buffer and this rank's index."""
+    """The combine plane has one slot per top-k pick on SM103 and per rank for rank reduction."""
 
     fc2_remote_output: Optional[cute.Tensor] = None
     local_rank: Optional[Int32] = None
@@ -41,7 +41,7 @@ class Fc2DedupBulkRouter:
 
     metadata: cute.Tensor  # domain-offset to the tile's first pool row
     order_base: Int64
-    remote_output: cute.Tensor  # local pre-reduced buffer (T, R, H); (T, 1, H) view of the output under REDG
+    remote_output: cute.Tensor  # BF16 plane (T, topk, H) on SM103 or rank subtotals (T, R, H)
     peer_rank_ptr_mapper: SymmetricBufferDevice
     local_rank: Int32
     hidden_base: Int32  # first hidden element of this CTA tile
@@ -53,6 +53,7 @@ class Fc2DedupBulkRouter:
     chunks_per_row: int
     element_bytes: int
     reduce_topk_in_kernel: bool
+    preserve_topk: bool
     mapping: FunctionMapping  # per-issue (epi_tid, iter_idx) -> token_in_cta_tile
     epi_tid: Int32
     dst_ptrs: Optional[cute.Tensor] = None  # i64 x copy_iters
@@ -80,7 +81,12 @@ class Fc2DedupBulkRouter:
                 if md.dst_token_cnt == Int32(1):
                     # Single copy on this rank: push straight to the source rank's pre-reduced row.
                     local_row = cute.domain_offset(
-                        (Int64(md.src_token), remote_slot, self.hidden_base), self.remote_output
+                        (
+                            Int64(md.src_token),
+                            md.src_topk if cutlass.const_expr(self.preserve_topk) else remote_slot,
+                            self.hidden_base,
+                        ),
+                        self.remote_output,
                     ).iterator.toint()
                     dst_ptrs[iter_idx] = self.peer_rank_ptr_mapper.map(local_row, md.src_rank)
                     valid[iter_idx] = Int32(2) if cutlass.const_expr(self.reduce_topk_in_kernel) else Int32(3)
@@ -217,7 +223,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
             valid_hidden = self._EpilogueFc2HiddenTileSize
         remote_output = self.optional_epi_args.fc2_remote_output
         if cutlass.const_expr(remote_output is None):
-            raise ValueError("The dedup FC2 epilogue needs fc2_remote_output (the pre-reduced (T, R, H) buffer).")
+            raise ValueError("The dedup FC2 epilogue needs fc2_remote_output (the return plane).")
         local_rank = self.optional_epi_args.local_rank
         if cutlass.const_expr(local_rank is None):
             raise ValueError("The dedup FC2 epilogue needs local_rank (the kernel's host-provided rank argument).")
@@ -230,6 +236,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
             hidden_base=hidden_base_this_cta_tile,
             valid_tokens_this_cta_tile=work_tile_info.valid_tokens_in_cta_tile,
             valid_hidden_this_cta_tile=valid_hidden,
+            preserve_topk=self.base.preserve_topk,
             world_size=self.dedup_world_size,
             topk=self.dedup_topk,
             chunk_bytes=self.dedup_chunk_bytes,
@@ -305,6 +312,7 @@ class SwapABGatedActEpilogueDedup(SwapABGatedActEpilogue):
     def impl_desc_require(cls) -> dict[str, object]:
         return {
             **super().impl_desc_require(),
+            "preserve_topk": bool,
             "dedup_world_size": int,
             "dedup_topk": int,
             # Order buffer layout [T, R, chunks_per_row, K, chunk_bytes] (from TokenCommDedup).
@@ -317,6 +325,7 @@ class SwapABGatedActEpilogueDedup(SwapABGatedActEpilogue):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         super().__init__(problem_desc, impl_desc)
+        self.preserve_topk = impl_desc.get("preserve_topk", False)
         self.dedup_world_size = int(impl_desc["dedup_world_size"])
         self.dedup_topk = int(impl_desc["dedup_topk"])
         self.dedup_chunk_bytes = int(impl_desc["dedup_chunk_bytes"])

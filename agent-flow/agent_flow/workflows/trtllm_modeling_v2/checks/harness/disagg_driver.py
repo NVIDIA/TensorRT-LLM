@@ -6,12 +6,14 @@
 
 Usage (under the tree's interpreter, the client of ``infra/compute/steps.servers_script``)::
 
-    disagg_driver.py --directory D --config C --model M --servers ctx0,gen0 <benchmark> [...]
+    disagg_driver.py --directory D --config C --model M --servers ctx0,gen0 \
+        [--protocol JSON] <benchmark> [...]
 
 It waits for each server's ``address.<name>`` in ``D`` (``exit.<name>`` says one ended), starts
 ``trtllm-serve disaggregated`` over them with the deployment's own config ``C``, and runs the
 tree's ``trtllm-eval`` command of ``<benchmark>`` with an ``LLM`` that sends each prompt to
-the proxy as ``tests/integration/defs/accuracy/test_disaggregated_serving.py`` does. One JSON
+the proxy as ``tests/integration/defs/accuracy/test_disaggregated_serving.py`` does, under the
+protocol ``JSON`` gives (:func:`eval_arguments`). One JSON
 line behind ``MV2FLOW_SESSION`` says what happened. Exits 0 when the benchmark ran to its end.
 """
 
@@ -28,9 +30,11 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SESSION_MARKER = "MV2FLOW_SESSION"
+# Runs standalone under the measured tree's interpreter (cannot import flow); mirrors
+# spec/verification.py::DEFAULT_DISAGG_TIMEOUT_S.
 DEFAULT_TIMEOUT_S = 7200
 STOP_GRACE_S = 90
 #: What the proxy must not read of the client's step.
@@ -51,7 +55,7 @@ def proxy_config(stated: dict[str, Any], model: str, ctx: list[str], gen: list[s
     return config
 
 
-def request_body(model: str, prompt: str, sampling: Any) -> dict[str, Any]:
+def request_body(model: str, prompt: str | list[int], sampling: Any) -> dict[str, Any]:
     """One completion request, sampled as the engine samples the same parameters."""
     body: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
     if sampling is not None:
@@ -71,51 +75,72 @@ def request_body(model: str, prompt: str, sampling: Any) -> dict[str, Any]:
     return body
 
 
+class EndpointChoice(NamedTuple):
+    index: int
+    text: str
+    token_ids: list[int]
+
+
+class EndpointOutput(NamedTuple):
+    prompt: str | None
+    prompt_token_ids: list[int] | None
+    outputs: list[EndpointChoice]
+
+
 class EndpointLLM:
     """What an evaluator needs of an ``LLM``, answered by the endpoint at ``url``."""
 
-    def __init__(self, url: str, model: str, tokenizer: Any) -> None:
+    def __init__(self, url: str, model: str, tokenizer: Any, *, token_ids: bool = False) -> None:
         self.url, self.model, self.tokenizer, self.args = url, model, tokenizer, None
+        self.token_ids = token_ids
         self._pool = ThreadPoolExecutor(max_workers=16)
 
-    def _complete(self, prompt: str, sampling: Any) -> Any:
-        from tensorrt_llm.executor.result import GenerationResultBase
-        from tensorrt_llm.llmapi import CompletionOutput, RequestOutput
-
-        class Result(GenerationResultBase):
-            """A finished generation built from an endpoint's answer."""
-
-            def __init__(self, outputs: list) -> None:
-                super().__init__(0, sampling)
-                self._outputs = outputs
-                self._streaming = False
-
-            @property
-            def outputs(self) -> list:
-                return self._outputs
-
-            def result(self):
-                return self
-
+    def _complete(self, prompt: str | list[int], sampling: Any) -> EndpointOutput:
+        # LongBenchV2 records prompt and generation lengths. Send the exact prompt IDs
+        # and request output IDs so the scored text and both lengths describe one response.
+        tokens = (
+            self.tokenizer.encode(prompt) if self.token_ids and isinstance(prompt, str) else prompt
+        )
+        body = request_body(self.model, tokens, sampling)
+        if self.token_ids:
+            body["detokenize"] = False
         request = urllib.request.Request(
             f"{self.url}/v1/completions",
-            data=json.dumps(request_body(self.model, prompt, sampling)).encode("utf-8"),
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         with serve_driver._DIRECT.open(request, timeout=3600) as reply:
             payload = json.loads(reply.read().decode("utf-8"))
-        result = Result(
-            [
-                CompletionOutput(text=choice["text"], index=index)
-                for index, choice in enumerate(payload["choices"])
-            ]
+        choices = []
+        for choice in payload["choices"]:
+            ids = choice["token_ids"] if self.token_ids else choice.get("token_ids") or []
+            text = (
+                self.tokenizer.decode(
+                    ids, skip_special_tokens=getattr(sampling, "skip_special_tokens", True)
+                )
+                if self.token_ids
+                else choice["text"]
+            )
+            choices.append(EndpointChoice(choice["index"], text, ids))
+        return EndpointOutput(
+            prompt if isinstance(prompt, str) else None,
+            tokens if isinstance(tokens, list) else None,
+            choices,
         )
-        output = RequestOutput._from_generation_result(result, prompt=prompt)
-        output.result = result.result
-        return output
 
-    def generate_async(self, prompt: str, sampling_params: Any = None, streaming: bool = False):
+    def generate_async(
+        self, prompt: str | list[int], sampling_params: Any = None, streaming: bool = False
+    ):
         return self._pool.submit(self._complete, prompt, sampling_params)
+
+    def generate(
+        self, prompts: str | list[str], sampling_params: Any = None
+    ) -> EndpointOutput | list[EndpointOutput]:
+        """Complete a text prompt or a batch, preserving the evaluator's input order."""
+        if isinstance(prompts, str):
+            return self._complete(prompts, sampling_params)
+        requests = [self.generate_async(prompt, sampling_params) for prompt in prompts]
+        return [request.result() for request in requests]
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=True)
@@ -125,15 +150,72 @@ def _late(signum, frame):  # noqa: ARG001
     raise SystemExit("the timeout was up before the benchmark ended")
 
 
-def score(url: str, model: str, name: str, arguments: list[str]) -> None:
-    """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``."""
+def eval_arguments(command: Any, protocol: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """``command``'s arguments for ``protocol`` (the test's ``evaluator_kwargs``), as it declares each.
+
+    A ``click.BOOL`` option is given ``true`` or ``false``. A flag's value is its default
+    instead (Click's ``default_map``, the second item): ``--flag`` sets one value only, so a
+    flag that defaults true could never be given false. A mapping or a list is JSON, anything
+    else its text, ``None`` left out. A key the command does not take is refused.
+    """
+    import click
+
+    options = {p.name: p for p in command.params if isinstance(p, click.Option)}
+    arguments: list[str] = []
+    defaults: dict[str, Any] = {}
+    for key, value in protocol.items():
+        if value is None:
+            continue
+        option = options.get(key)
+        if option is None:
+            raise ValueError(f"trtllm-eval {command.name} takes no option {key!r}")
+        flag = option.opts[0]
+        if option.is_flag:
+            if not isinstance(value, bool):
+                raise ValueError(f"{flag} of trtllm-eval {command.name} is a flag, not {value!r}")
+            defaults[key] = value
+        elif isinstance(option.type, click.types.BoolParamType) and isinstance(value, bool):
+            arguments += [flag, "true" if value else "false"]
+        elif isinstance(value, (dict, list, tuple)):
+            arguments += [flag, json.dumps(value, sort_keys=True)]
+        else:
+            arguments += [flag, str(value)]
+    return arguments, defaults
+
+
+def score(
+    url: str, model: str, name: str, arguments: list[str], protocol: dict[str, Any] | None = None
+) -> tuple[float, int]:
+    """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``.
+
+    ``arguments`` go to the command as they are, ``protocol`` through :func:`eval_arguments`.
+    """
     from tensorrt_llm.commands.eval import main as trtllm_eval
     from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
     from tensorrt_llm.logger import logger
 
     logger.set_level("info")  # as `trtllm-eval` sets it: the scores are logged
-    llm = EndpointLLM(url, model, load_hf_tokenizer(model))
-    trtllm_eval.commands[name].main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+    command = trtllm_eval.commands.get(name)
+    if command is None:
+        raise ValueError(f"trtllm-eval has no command for {name!r}")
+    given, defaults = eval_arguments(command, protocol or {})
+    llm = EndpointLLM(url, model, load_hf_tokenizer(model), token_ids=name == "longbench_v2")
+    try:
+        returned = command.main(
+            args=[*arguments, *given],
+            prog_name=name,
+            obj=llm,
+            standalone_mode=False,
+            default_map=defaults or None,
+        )
+    finally:
+        llm.shutdown()
+    if not isinstance(returned, tuple) or len(returned) != 2:
+        raise ValueError(f"{name} returned no structured score and sample count")
+    measured, samples = returned
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples < 1:
+        raise ValueError(f"{name} reported an invalid evaluated sample count: {samples!r}")
+    return float(measured), samples
 
 
 def run(options: argparse.Namespace) -> int:
@@ -184,7 +266,17 @@ def run(options: argparse.Namespace) -> int:
         proxy = runtime.start_server(argv, directory / "proxy.log", env)
         report.update(started=True, url="http://" + healthy("proxy"))
         signal.alarm(int(left()))
-        score(report["url"], options.model, *options.benchmark[:1], options.benchmark[1:])
+        measured, samples = score(
+            report["url"],
+            options.model,
+            *options.benchmark[:1],
+            options.benchmark[1:],
+            options.protocol,
+        )
+        report.update(score=measured, samples=samples)
+    except ValueError as exc:
+        report["error"] = str(exc)
+        return 1
     except SystemExit as exc:
         if not isinstance(exc.code, str):
             raise  # a signal, not a server: see runtime._terminate
@@ -209,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", required=True, help="the checkpoint directory")
     parser.add_argument("--servers", required=True, help="their names, context first")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds in all")
+    parser.add_argument(
+        "--protocol", type=json.loads, default={}, help="the test's evaluator_kwargs, as JSON"
+    )
     parser.add_argument("benchmark", nargs=argparse.REMAINDER, help="of trtllm-eval, and its own")
     return run(parser.parse_args(argv))
 

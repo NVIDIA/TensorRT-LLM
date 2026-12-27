@@ -100,7 +100,7 @@ def test_manager_initializes_capacity_only_policy_to_false() -> None:
             raise StopInitialization
 
     manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
-    mapping = SimpleNamespace(cp_config={})
+    mapping = SimpleNamespace(cp_config={}, pp_size=1)
 
     with (
         patch.object(kv_cache_v2_module, "get_pp_layers", return_value=([0], 1)),
@@ -747,6 +747,32 @@ def test_extending_for_longer_drafts_fills_the_new_pages() -> None:
     manager._fill_fresh_kv_pages.assert_not_called()
 
 
+def test_a_refused_extension_leaves_a_lazy_capacity_unchanged() -> None:
+    """A lazily grown cache has a logical capacity next to the block-aligned one."""
+    manager, cache = _generation_manager(draft_len=1)
+    request = _generation_request(15, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    assert manager.try_allocate_generation(request)
+    manager._logical_cap = {15: 102}
+    manager._cpp_cap = {15: 103}
+    manager._round_up_lazy_cap = lambda logical_cap: logical_cap
+
+    # The aligned capacity already holds one more draft.
+    request.py_draft_tokens = [0, 0]
+    cache.resize.reset_mock()
+    assert manager.try_extend_capacity_for_tokens(request)
+    cache.resize.assert_not_called()
+    assert manager._logical_cap == manager._cpp_cap == {15: 103}
+    assert manager.allocated_draft_slots(request) == 2
+
+    cache.resize.side_effect = lambda new_capacity, history_length=None: False
+    request.py_draft_tokens = [0, 0, 0]
+    assert not manager.try_extend_capacity_for_tokens(request)
+    assert manager._logical_cap == manager._cpp_cap == {15: 103}
+    assert manager.allocated_draft_slots(request) == 2
+    assert manager._inflight_draft_lens == {15: [2]}
+
+
 def _uneven_generation_batch(
     full_pool: bool = False,
 ) -> tuple[KVCacheManagerV2, SimpleNamespace, SimpleNamespace, MagicMock, MagicMock]:
@@ -962,20 +988,6 @@ def test_a_full_draft_pool_drafts_what_the_draft_manager_holds(
     manager.update_resources(batch)
     draft_manager.update_resources(batch)
     assert cache.capacity == draft_cache.capacity == request.max_beam_num_tokens - 1
-
-
-def test_the_fresh_page_fill_sees_pages_released_at_update() -> None:
-    manager, cache = _generation_manager(draft_len=2)
-    request = _generation_request(42, committed=101)
-    manager.kv_cache_map[request.py_request_id] = cache
-    assert manager.try_allocate_generation(request)
-    manager._fresh_page_fill = "zero"
-    manager._fill_fresh_kv_pages = MagicMock()
-
-    # One of two drafts is rejected, so the update shrinks the cache.
-    _finish_step(request, draft_len=2, accepted=1)
-    manager.update_resources(SimpleNamespace(generation_requests=[request]))
-    manager._fill_fresh_kv_pages.assert_called_once_with(42)
 
 
 @pytest.mark.parametrize("supported", [True, False], ids=["dynamic", "static_only"])

@@ -20,7 +20,10 @@ from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.context_logits_plan import ContextLogitsPlan
 from tensorrt_llm._torch.pyexecutor.llm_request import PyResult
-from tensorrt_llm.executor.result import compute_prompt_logprobs, prompt_logprobs_from_reduced
+from tensorrt_llm.llmapi.engine_client.result import (
+    compute_prompt_logprobs,
+    prompt_logprobs_from_reduced,
+)
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -188,6 +191,7 @@ def _run_column_lm_head(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_lm_head_float32_column_gather(
     mpi_pool_executor: MPIPoolExecutor,
+    mpi_pool_size: int,
     vocab_size: int,
     num_tokens: int,
     dtype: torch.dtype,
@@ -199,7 +203,7 @@ def test_lm_head_float32_column_gather(
     weight = (torch.randn(vocab_size, hidden_size, generator=generator) * 4 / hidden_size**0.5).to(
         dtype
     )
-    tensor_parallel_size = mpi_pool_executor.num_workers
+    tensor_parallel_size = mpi_pool_size
     assert tensor_parallel_size == 2
     arguments = [(tensor_parallel_size, hidden, weight)] * tensor_parallel_size
     results = mpi_pool_executor.map(_run_column_lm_head, *zip(*arguments))

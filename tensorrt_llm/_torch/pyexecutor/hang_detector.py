@@ -515,7 +515,13 @@ class HangDetector:
         on_detected: Optional[Callable[[], None]] = None,
         report_context: Optional[str] = None,
     ) -> None:
-        self.timeout = timeout if timeout is not None else 300
+        # TRTLLM_HANG_DETECTION_TIMEOUT (seconds) overrides the default 300 when the caller passes none,
+        # so a disaggregated server idling before its first request is not hard-killed while the client warms up.
+        self.timeout = (
+            timeout
+            if timeout is not None
+            else int(os.environ.get("TRTLLM_HANG_DETECTION_TIMEOUT", "300"))
+        )
         assert self.timeout > 0, "timeout must be greater than 0"
         self.on_detected = on_detected or (lambda: None)
         self.report_context = report_context
@@ -529,6 +535,7 @@ class HangDetector:
         # Monotonic stamp the watcher compares against; ``inf`` means disarmed.
         # A plain float store is the entire cost of ``checkpoint()``.
         self._deadline = math.inf
+        self._active_budget: float = float(self.timeout)
 
     def start(self):
         """Enable hang detection."""
@@ -616,11 +623,13 @@ class HangDetector:
 
         # All diagnostics are best-effort: nothing may prevent on_detected()
         # (hard-kill propagation) from firing.
+        budget = self._active_budget
+        budget_str = f"{int(budget)}" if float(budget).is_integer() else f"{budget:g}"
         if self.report_context is None:
-            report_message = f"Hang detected after {self.timeout} seconds."
+            report_message = f"Hang detected after {budget_str} seconds."
         else:
             report_message = (
-                f"{self.report_context}: no checkpoint for {self.timeout} seconds; "
+                f"{self.report_context}: no checkpoint for {budget_str} seconds; "
                 "dumping all thread stacks."
             )
         _best_effort_log_error(report_message)
@@ -653,11 +662,28 @@ class HangDetector:
     def checkpoint(self):
         """Reset hang detection timer."""
         if self.active:
+            self._active_budget = float(self.timeout)
             self._deadline = time.monotonic() + self.timeout
 
     def disarm(self) -> None:
         """Disarm hang detection until the next checkpoint."""
         self._deadline = math.inf
+
+    @contextmanager
+    def extend(self, seconds: float):
+        """Extend the hang deadline to at least ``seconds`` in scope without tightening it."""
+        if not self.active:
+            yield
+            return
+        budget = max(float(self.timeout), float(seconds))
+        new_deadline = time.monotonic() + budget
+        if self._deadline == math.inf or new_deadline > self._deadline:
+            self._active_budget = budget
+            self._deadline = new_deadline
+        try:
+            yield
+        finally:
+            self.checkpoint()
 
     def cancel_task(self) -> None:
         """Compatibility alias for :meth:`disarm`.
