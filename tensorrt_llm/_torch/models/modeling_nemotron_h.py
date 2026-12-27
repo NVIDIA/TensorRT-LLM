@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from torch import nn
@@ -813,7 +813,7 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
             rms_epsilon = model_config.pretrained_config.layer_norm_epsilon
         else:
             raise ValueError("layer_norm_epsilon or rms_norm_eps is not set")
-        model_config.pretrained_config.rms_norm_eps = rms_epsilon
+        setattr(model_config.pretrained_config, "rms_norm_eps", rms_epsilon)
 
         self._normalize_puzzle_config(model_config.pretrained_config)
 
@@ -863,7 +863,8 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                 "Set speculative_config.speculative_model to a separate MTP "
                 "head replacement checkpoint, or use a target checkpoint that "
                 "embeds MTP.")
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -1053,7 +1054,8 @@ class NemotronHMTPDecoderLayer(NemotronHLayer):
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers

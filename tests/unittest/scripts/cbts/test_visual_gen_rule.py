@@ -18,11 +18,18 @@ from __future__ import annotations
 
 import pytest
 
-__extra_import_path__ = ["~/jenkins/scripts/cbts"]
+__extra_import_path__ = ["~/jenkins/scripts/cbts", "~/scripts/attribution/scan"]
 from cbts.blocks import Block, Stage, YAMLIndex, compute_stage_test_counts
 from cbts.command.main import Selector
 from cbts.rules.base import PRInputs
-from cbts.rules.visual_gen import _VG_OUTWARD_PREFIXES, VisualGenRule, _is_vg_claim
+from cbts.rules.visual_gen import (
+    _NATIVE_ATTRIBUTION_TEST,
+    _NATIVE_HEADER_SUFFIXES,
+    _VG_OUTWARD_PREFIXES,
+    VisualGenRule,
+    _is_vg_claim,
+)
+from identify_build_inputs import HEADER_EXTENSIONS
 
 pytestmark = pytest.mark.cpu_only
 
@@ -37,6 +44,7 @@ OTHER_ENTRIES = (
     "unittest/api_stability --ignore=unittest/api_stability/visual_gen",
     "unittest/llmapi/apps/test_serve_lazy_import.py",
 )
+VG_V2_SOURCES = "tensorrt_llm/_torch/visual_gen/modeling_v2/"
 
 
 def _rule() -> tuple[VisualGenRule, dict[str, Stage]]:
@@ -93,6 +101,98 @@ def test_serve_visual_gen_change_narrows_to_visual_gen_entries() -> None:
     assert compute_stage_test_counts(
         rule.yaml_index, stages, result.affected_stages, result.block_filters
     ) == {CPU_STAGE: len(VISUAL_GEN_ENTRIES)}
+
+
+def _selection_with_attribution_check(changed_file: str) -> set[str]:
+    index = YAMLIndex()
+    index.blocks = [Block("l0_cpu", 0, {}, [*VISUAL_GEN_ENTRIES, _NATIVE_ATTRIBUTION_TEST])]
+    stages = {CPU_STAGE: Stage(CPU_STAGE, "l0_cpu", "x86_64", 1, 1)}
+    result = VisualGenRule(index, stages).apply(PRInputs(changed_files=[changed_file], diffs={}))
+    assert result is not None
+    assert result.scope == "visualgenonly"
+    assert result.affected_stages == {CPU_STAGE}
+    return set().union(*result.block_filters[("l0_cpu", 0)].values())
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        VG_V2_SOURCES + "models/example_family/csrc/exampleKernel.cuh",
+        VG_V2_SOURCES + "models/example_family/example_target/csrc/exampleParams.H",
+    ],
+)
+def test_native_header_change_keeps_the_attribution_check(header: str) -> None:
+    assert _NATIVE_ATTRIBUTION_TEST in _selection_with_attribution_check(header)
+
+
+@pytest.mark.parametrize("source", ["csrc/exampleKernel.cu", "example_target/pipeline.py"])
+def test_other_source_change_does_not_keep_the_attribution_check(source: str) -> None:
+    changed_file = VG_V2_SOURCES + "models/example_family/" + source
+    assert _NATIVE_ATTRIBUTION_TEST not in _selection_with_attribution_check(changed_file)
+
+
+def test_header_outside_the_modeling_v2_tree_does_not_keep_the_attribution_check() -> None:
+    header = "tensorrt_llm/_torch/visual_gen/kernels/exampleKernel.h"
+    assert _NATIVE_ATTRIBUTION_TEST not in _selection_with_attribution_check(header)
+
+
+def test_attribution_check_in_a_different_test_list_falls_back() -> None:
+    # The check is `cpu_only`, so a stage of a GPU test list does not run it.
+    index = YAMLIndex()
+    index.blocks = [
+        Block("l0_cpu", 0, {}, list(VISUAL_GEN_ENTRIES)),
+        Block("l0_b200", 0, {}, [_NATIVE_ATTRIBUTION_TEST]),
+    ]
+    stages = {
+        CPU_STAGE: Stage(CPU_STAGE, "l0_cpu", "x86_64", 1, 1),
+        "B200-PyTorch-1": Stage("B200-PyTorch-1", "l0_b200", "x86_64", 1, 1),
+    }
+    header = VG_V2_SOURCES + "models/example_family/csrc/exampleKernel.cuh"
+
+    result = VisualGenRule(index, stages).apply(PRInputs(changed_files=[header], diffs={}))
+
+    assert result is not None
+    assert result.scope is None
+    assert "native attribution" in result.reason
+
+
+def test_attribution_check_in_a_post_merge_block_falls_back() -> None:
+    # A post-merge stage does not run the check before the merge.
+    post_merge_stage = "CPU-Generic-Post-Merge-x86-1"
+    index = YAMLIndex()
+    index.blocks = [
+        Block("l0_cpu", 0, {"terms": {"stage": "pre_merge"}}, list(VISUAL_GEN_ENTRIES)),
+        Block("l0_cpu", 1, {"terms": {"stage": "post_merge"}}, [_NATIVE_ATTRIBUTION_TEST]),
+    ]
+    stages = {
+        CPU_STAGE: Stage(CPU_STAGE, "l0_cpu", "x86_64", 1, 1, mako={"stage": "pre_merge"}),
+        post_merge_stage: Stage(
+            post_merge_stage, "l0_cpu", "x86_64", 1, 1, mako={"stage": "post_merge"}
+        ),
+    }
+    header = VG_V2_SOURCES + "models/example_family/csrc/exampleKernel.cuh"
+
+    result = VisualGenRule(index, stages).apply(PRInputs(changed_files=[header], diffs={}))
+
+    assert result is not None
+    assert result.scope is None
+    assert "native attribution" in result.reason
+
+
+def test_native_header_change_falls_back_without_the_attribution_check() -> None:
+    rule, _ = _rule()
+    header = VG_V2_SOURCES + "models/example_family/csrc/exampleKernel.cuh"
+
+    result = rule.apply(PRInputs(changed_files=[header], diffs={}))
+
+    assert result is not None
+    assert result.scope is None
+    assert result.handled_files == {header}
+    assert "native attribution" in result.reason
+
+
+def test_native_header_suffixes_are_the_header_extensions_of_the_attribution_scan() -> None:
+    assert _NATIVE_HEADER_SUFFIXES == HEADER_EXTENSIONS
 
 
 def test_mixed_change_falls_back() -> None:

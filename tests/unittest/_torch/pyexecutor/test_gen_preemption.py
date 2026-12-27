@@ -462,6 +462,7 @@ def executor_for_preemption(p, reqs, scheduler):
         kv_cache_transceiver=None,
         _cancelled_disagg_model_request_ids=lambda: set(),
         ctx_decoder_batcher=None,
+        adp_prefill_sync=None,
         is_encoder_decoder=False,
         enable_attention_dp=False,
         enable_batch_waiting=False,

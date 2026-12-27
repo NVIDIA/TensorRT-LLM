@@ -12,7 +12,11 @@ import msgpack
 import pytest
 
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
-from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
+from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    NATIVE_TRANSFER_PROTOCOL_VERSION,
+    RankInfo,
+)
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     _RANK_INFO_CHALLENGE_TTL_S,
     MessageType,
@@ -132,6 +136,25 @@ def test_rank_info_server_rejects_wrong_key_and_consumes_challenge():
     server._rank_info.to_bytes.assert_not_called()
 
 
+def test_receiver_rejects_dkv_sender_before_connecting_to_incompatible_ranks() -> None:
+    receiver = _make_receiver()
+    receiver._rank_info_timeout_s = 60.0
+    receiver._rank_info_auth_key = None
+    receiver._incompatible_peers = {}
+    receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
+    receiver._get_or_connect_dealer = Mock()
+    local = RankInfo("gen", 0, 2, 0, 1, 0, [1], [], "", b"")
+    receiver._registrar = PeerRegistrar(local, SimpleNamespace(page_table=None))
+    sender = RankInfo("ctx", 0, 2, 0, 1, 0, [1], [], "", b"", dkv_size=2)
+    messenger = Mock()
+    messenger.receive.return_value = [sender.to_bytes()]
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
+        with pytest.raises(PeerIncompatibleError, match="DKV group"):
+            receiver._get_sender_info(Mock())
+    assert _ENDPOINT in receiver._incompatible_peers
+    receiver._get_or_connect_dealer.assert_not_called()
+
+
 def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
@@ -174,8 +197,6 @@ def test_receiver_rank_info_exchange(key):
     with (
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
-        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
-        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
     ):
         assert receiver._get_sender_info(Mock()) is sender_info
 
@@ -312,11 +333,13 @@ def test_server_warns_only_when_authentication_is_disabled(key):
         patch(f"{_TRANSFER_MODULE}.logger.warning") as warning,
     ):
         server = RankInfoServer(Mock(), addr="127.0.0.1", port=1234, rank_info_auth_key=key)
-        if key is None:
-            warning.assert_called_once()
-            assert "without authentication" in warning.call_args.args[0]
-        else:
-            warning.assert_not_called()
+        # Transfer session finalizers can log unrelated warnings on the same logger.
+        auth_warnings = [
+            item.args[0]
+            for item in warning.call_args_list
+            if "without authentication" in item.args[0]
+        ]
+        assert len(auth_warnings) == (1 if key is None else 0)
         assert _validate_rank_info_auth_key(key) == key
         server.shutdown()
 

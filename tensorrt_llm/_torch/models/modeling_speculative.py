@@ -1818,12 +1818,11 @@ def external_drafter_config_kwargs(model_config, spec_config) -> dict:
         # this and never writes back, so drafters read _runtime_position_ceiling.
         # None sizes position tables from max_position_embeddings: 1M for K3.
         max_seq_len=model_config.max_seq_len,
-        # The MoE combine wire format is an engine setting (moe_config), not a
-        # checkpoint property: a drafter's expert-parallel MoE communication uses
-        # the same format as the target's.
+        # Only MegaMoE ignores the engine flag and overrides on a draft.
+        is_speculative_draft=True,
         use_low_precision_moe_combine=model_config.
         use_low_precision_moe_combine,
-        # A MEGAMOE_CUTEDSL drafter shares the target's bucket workspaces, so its kernels must match.
+        # Only matching layouts and combine formats share bucket workspaces.
         megamoe_fuse_shared_expert=model_config.megamoe_fuse_shared_expert,
     )
     if shares_load_balancer:
@@ -1875,6 +1874,8 @@ def _build_mtp_one_model_draft(model_config, draft_config, lm_head, model):
                 f"while the target runs {model_config.moe_backend}.")
         _enable_trtllm_moe_preload_for_draft(model,
                                              mtp_model_config.moe_backend)
+    if mtp_model_config.moe_backend == "MEGAMOE_CUTEDSL":
+        mtp_model_config = mtp_model_config.copy_with(is_speculative_draft=True)
     return MTPForCausalLM(mtp_model_config,
                           model_config.pretrained_config.num_hidden_layers,
                           lm_head, model)
@@ -2119,6 +2120,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                             spec_config.speculative_model,
                             mapping=model_config.mapping.mapping_for_full_rows(
                             ),
+                            is_speculative_draft=True,
                             **draft_loader_moe_kwargs,
                             moe_max_num_tokens=model_config.moe_max_num_tokens,
                             max_num_tokens=model_config.max_num_tokens,
@@ -2139,6 +2141,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                             model_config.spec_config.speculative_model,
                             trust_remote_code=True,
                             attn_backend=model_config.attn_backend,
+                            is_speculative_draft=True,
                             **draft_loader_moe_kwargs,
                             mapping=model_config.mapping.mapping_for_full_rows(
                             ),
@@ -2158,6 +2161,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                         spec_config.speculative_model,
                         trust_remote_code=True,
                         attn_backend=model_config.attn_backend,
+                        is_speculative_draft=True,
                         **_draft_loader_moe_kwargs(
                             model_config,
                             _draft_moe_selection(model_config,

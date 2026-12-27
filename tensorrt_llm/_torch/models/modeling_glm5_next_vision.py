@@ -28,24 +28,19 @@ import copy
 import re
 from bisect import bisect_left
 from dataclasses import replace
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Dict,
-    List,
-    Mapping,
-    Optional,
-    Protocol,
-    Sequence,
-    Tuple,
-    cast,
-)
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 from PIL import Image
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 from tensorrt_llm._utils import prefer_pinned
 
@@ -107,10 +102,36 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers.image_processing_utils import BatchFeature
+    from transformers.image_utils import ImageInput
     from transformers.video_processing_utils import BaseVideoProcessor
+    from transformers.video_utils import VideoInput
 
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
     from ..recurrent_state_spec import RecurrentStateSpec
+
+    class _Glm5NextImageProcessor(Protocol):
+        max_image_tokens: int
+        merge_size: int
+
+        def __call__(self, *, images: ImageInput, return_tensors: str) -> BatchFeature: ...
+
+    class _Glm5NextProcessor(Protocol):
+        image_processor: _Glm5NextImageProcessor
+        video_processor: BaseVideoProcessor
+        image_token: str
+        video_token: str
+
+        def __call__(
+            self,
+            *,
+            text: list[str],
+            images: ImageInput | None,
+            videos: VideoInput | None,
+            return_tensors: str,
+            **kwargs: Any,
+        ) -> BatchFeature: ...
+
 
 _VISION_WEIGHT_PREFIX = "model.visual"
 
@@ -804,11 +825,6 @@ def _glm5_next_build_batched_input(multimodal_params: List[MultimodalParams]) ->
     }
 
 
-class _Glm5NextProcessorWithVideo(Protocol):
-    # Transformers attaches the video processor dynamically in ProcessorMixin.
-    video_processor: "BaseVideoProcessor"
-
-
 class Glm5NextFrameSampler(VideoFrameSampler):
     """GLM5-Next's HF frame rule, at a cost that scales with the selected frames.
 
@@ -876,7 +892,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: Optional[AutoTokenizer] = None,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
         trust_remote_code: bool = True,
         enable_tokenization_cache: bool = False,
         **kwargs,
@@ -891,7 +907,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         text_config = unwrap_glm5_next_text_config(config)
         dtype = getattr(text_config, "dtype", None) or torch.bfloat16
         self._dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
-        self._tokenizer = (
+        self._tokenizer: PreTrainedTokenizerBase = (
             tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_path)
         )
         # Text-only prompts are tokenized with add_special_tokens=True and the cache with False,
@@ -914,7 +930,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -922,7 +938,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_Glm5NextProcessor":
         if self._processor is None:
             from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
 
@@ -1094,7 +1110,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             videos, mm_processor_kwargs = prepare_video_inputs(
                 video_datas,
                 mm_processor_kwargs,
-                cast(_Glm5NextProcessorWithVideo, self.processor).video_processor,
+                self.processor.video_processor,
                 self.video_frame_sampler,
             )
             if "do_rescale" not in mm_processor_kwargs:

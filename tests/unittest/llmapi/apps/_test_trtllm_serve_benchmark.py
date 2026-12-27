@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import re
 
 import pytest
 
@@ -88,3 +89,8 @@ def test_trtllm_serve_benchmark(server: RemoteOpenAIServer, benchmark_root: str,
     result = run_command_with_output(benchmark_cmd, timeout=3600)
     assert result.returncode == 0
     assert "Serving Benchmark Result" in result.stdout, result.stdout
+    # The exit code and summary header alone pass when zero measured requests complete.
+    completed = re.search(r"^Successful requests:\s+(\d+)\s*$", result.stdout,
+                          re.MULTILINE)
+    assert completed is not None, result.stdout
+    assert int(completed.group(1)) > 0, result.stdout

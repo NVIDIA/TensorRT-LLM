@@ -14,13 +14,15 @@
 
 import copy
 import os
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple,
+                    Union)
 
 import torch
 from PIL.Image import Image
 from torch import nn
 from transformers import (AutoProcessor, AutoTokenizer, Llama4Config,
-                          Llama4VisionModel, LlamaConfig, PretrainedConfig)
+                          Llama4VisionModel, LlamaConfig, PretrainedConfig,
+                          PreTrainedTokenizerBase)
 from transformers.models.llama4.modeling_llama4 import Llama4MultiModalProjector
 from transformers.utils import (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME,
                                 WEIGHTS_INDEX_NAME, WEIGHTS_NAME)
@@ -65,6 +67,9 @@ from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
                              register_auto_model)
+
+if TYPE_CHECKING:
+    from transformers.models.llama4.processing_llama4 import Llama4Processor
 
 try:
     # Available in transformers<5
@@ -1296,7 +1301,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -1326,7 +1331,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     def get_mm_token_ids(self) -> Optional[torch.Tensor]:
@@ -1343,7 +1348,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "Llama4Processor":
         return self._processor
 
     @property

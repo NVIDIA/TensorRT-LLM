@@ -39,11 +39,44 @@ from .params import (
 )
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
+    from typing_extensions import NotRequired
+
     from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
     from .....pyexecutor.llm_request import LlmRequest
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
+
+    class _IndexerWorkspace(TypedDict):
+        page_capacity: int
+        block_table: torch.Tensor
+        masked_block_table: torch.Tensor
+        context_lengths: torch.Tensor
+        visible_lengths: torch.Tensor
+        request_context: torch.Tensor
+        valid_pages: torch.Tensor
+        radix_indices: torch.Tensor
+        radix_logits: torch.Tensor
+        schedules: dict[tuple[int, bool], torch.Tensor]
+        schedule_serials: dict[tuple[int, bool], tuple[int, int, int, int, bool, bool]]
+        holder: NotRequired[tuple[tuple, tuple]]
+
+    class _IndexerPrior(TypedDict):
+        prior: torch.Tensor
+        published: torch.Tensor
+        published_valid: torch.Tensor
+        keys: tuple[tuple[int, int, int, int] | None, ...]
+        serial: int
+        count: NotRequired[int]
+        decode_identities: NotRequired[tuple[tuple[int, int, int], ...]]
+
+
+# Compressed prefix size and query count that amortize fused selection on SM103.
+FULL_PREFILL_MIN_KEYS = 32768
+FULL_PREFILL_MIN_ROWS = 4096
+_FULL_PREFILL_MIN_SCORES = 1 << 29
 
 _SWA_TILE = 128
 _HEAD_DIM = 512
@@ -279,9 +312,18 @@ class CSA2PrimsTSMainBank:
     selected_only: bool = False
 
 
+def full_prefill_worthwhile(rows: int, keys: int) -> bool:
+    """Require enough local work to amortize the eager device status check."""
+    return (
+        rows >= FULL_PREFILL_MIN_ROWS
+        and keys >= FULL_PREFILL_MIN_KEYS
+        and rows * keys > _FULL_PREFILL_MIN_SCORES
+    )
+
+
 @dataclass
 class CSA2IndexerGroup:
-    """One packed indexer MQA call over query rows ``[first, last)``.
+    """One packed indexer group over query rows ``[first, last)``.
 
     This rank scores rows ``[lo, hi)`` (TP-split prefill groups allgather with
     ``sizes``); ``descriptors`` are its int32 ``[pieces, 5]`` prefix-gather
@@ -299,6 +341,9 @@ class CSA2IndexerGroup:
     width: int
     keys: int
     descriptors: torch.Tensor | None
+    # The fused selector needs a dense prefix in original token units.
+    throwaway_prefix_len: int | None = None
+    fallback_rows: int | None = None
 
 
 class _CoalescedUploads:
@@ -405,6 +450,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     Source causality, request isolation and windows are encoded in selections.
     """
 
+    kv_cache_manager: CSA2CacheManager | None
     _native_host_lengths: ClassVar[bool] = True
     graph_temporary_attrs: ClassVar[frozenset[str]] = frozenset({"_csa2_upload_slab"})
     indexer_max_chunk_size: int = 32768
@@ -832,16 +878,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def indexer_sm(self) -> int:
         return _indexer_sm_version(self.csa2_token_requests.device)
 
+    def _prefix_pages_mapped(self, owner: int, request: int, width: int) -> bool:
+        """Check the host page map before selection. Zero-filled holes can outrank negative scores."""
+        from .cache_manager import CSA2CacheRole
+
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
+        pages = ceil_div(width, self.csa2_global_page_sizes[owner])
+        return manager.batch_intervals_mapped(
+            [(owner, CSA2CacheRole.GLOBAL)],
+            np.zeros(1, dtype=np.int64),
+            np.asarray([pages], dtype=np.int64),
+            self.csa2_global_page_tables[owner].shape[1],
+            rows=np.asarray([request], dtype=np.int64),
+        )
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
-        Full layers and the candidate source group the rows of each KV owner as
-        in the DSA indexer: consecutive requests of a phase share one MQA call
-        up to ``indexer_max_chunk_size`` rows and the logits budget, longer
-        requests are split, decode rows join only when the native paged indexer
-        cannot serve them, and decode or captured rows span the admitted width
-        so replays see newly published keys. Reindex layers gather each context
-        request's prefix. All descriptors ride one upload.
+        Pack adjacent requests within the query and logits limits. Keep eligible
+        full-layer prefixes whole across query tiles. Only single-request groups
+        can use the fused runner. Decode joins these groups only when the native
+        paged indexer cannot serve it. Decode and captured rows span the admitted
+        width so replays see newly published keys. Reindex layers gather each
+        context prefix. All descriptors share one upload.
         """
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
@@ -870,10 +929,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
+        runner = getattr(self.kv_cache_manager, "throwaway_topk", None)
         self.csa2_indexer_groups = {}
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
+            fuse = (
+                runner is not None
+                and sm == 103
+                and ratio == 2
+                and owner != layout.candidate_source_layer_id
+                and not self.is_cuda_graph
+                and not torch.cuda.is_current_stream_capturing()
+            )
             raw = []
             for request in range(requests):
                 begin, end = ranges[request]
@@ -884,6 +952,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
+                # Keep eligible requests whole. Preserve packing when several requests fit one tile.
+                whole = None
+                if (
+                    fuse
+                    and is_prefill
+                    and end - begin >= FULL_PREFILL_MIN_ROWS
+                    and widest == (prefix + end - begin) // ratio
+                ):
+                    # Base the decision on the smallest shard so every TP rank agrees.
+                    _, _, sizes = _split_prefill_queries(
+                        end - begin, self.mapping, self.indexer_q_split_threshold
+                    )
+                    if full_prefill_worthwhile(min(sizes) if sizes else end - begin, widest):
+                        whole = (prefix, step)
+                        step = end - begin
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -892,15 +975,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         else min(max_positions, (prefix + stop - begin) // ratio)
                     )
                     piece = (start, stop, width, request)
-                    phase, group = raw[-1] if raw else (None, None)
+                    phase, group, _ = raw[-1] if raw else (None, None, None)
                     if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
                         merged = max(width, *(block[2] for block in group))
                         if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
-                    raw.append((is_prefill, [piece]))
+                    raw.append((is_prefill, [piece], whole))
             groups = self.csa2_indexer_groups[owner] = []
-            for is_prefill, pieces in raw:
+            for is_prefill, pieces, whole in raw:
                 first, last = pieces[0][0], pieces[-1][1]
                 if pieces[0][2] <= 0:
                     groups.append(
@@ -919,6 +1002,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         keys += piece_width
                         width = max(width, piece_width)
                 group = CSA2IndexerGroup(is_prefill, first, last, lo, hi, sizes, width, keys, None)
+                # Only a single request can own the runner's K storage.
+                if whole is not None and len(pieces) == 1:
+                    prefix, step = whole
+                    # Only local execution can depend on page residency or workspace capacity.
+                    # All TP ranks must use the same group boundaries for the allgather.
+                    group.fallback_rows = step
+                    if runner.can_run(width) and self._prefix_pages_mapped(
+                        owner, pieces[0][3], width
+                    ):
+                        group.throwaway_prefix_len = prefix + local_start
                 groups.append(group)
                 slices.append((group, offset, len(rows)))
         self.csa2_indexer_decode_planned = not native_decode
@@ -3820,7 +3913,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             else (device, request_count, count, manager.layout.index_topk, False)
         )
         if not hasattr(self, "_csa2_indexer_workspaces"):
-            self._csa2_indexer_workspaces = {}
+            self._csa2_indexer_workspaces: dict[tuple, _IndexerWorkspace] = {}
         if not self.is_cuda_graph:
             # Runtime metadata survives many batch geometries. Retain just
             # the latest eager arena per device; active descriptors still own
@@ -3829,7 +3922,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             for previous_key in tuple(self._csa2_indexer_workspaces):
                 if previous_key[0] == device and not previous_key[-1] and previous_key != key:
                     del self._csa2_indexer_workspaces[previous_key]
-        scratch = self._csa2_indexer_workspaces.get(key)
+        scratch: _IndexerWorkspace | None = self._csa2_indexer_workspaces.get(key)
         if scratch is None or scratch["page_capacity"] < required_pages:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 paged indexer metadata before graph capture")
@@ -4458,6 +4551,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             visit(value)
         return total
 
+    def release_graph_arenas(self) -> None:
+        """Release retired PrimTS arenas kept alive only for captured CUDA graphs."""
+        arenas = getattr(self, "_csa2_prims_ts_arenas", None)
+        if not isinstance(arenas, dict) or not arenas:
+            return
+        from ._prims_ts_bank import clear_retired_main_arenas
+
+        clear_retired_main_arenas(arenas)
+
     def get_workspace_bytes(self) -> int:
         """Report retained GPU workspace once per storage, excluding KV pools."""
         values = [
@@ -4495,9 +4597,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     def prepare_indexer_prior(self, layer_idx: int, topk: int) -> torch.Tensor:
         if not hasattr(self, "_csa2_priors"):
-            self._csa2_priors = {}
+            self._csa2_priors: dict[int, _IndexerPrior] = {}
             self.csa2_indexer_prior_capacity = {}
-        record = self._csa2_priors.get(layer_idx)
+        record: _IndexerPrior | None = self._csa2_priors.get(layer_idx)
         if record is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 temporal priors before graph capture")

@@ -26,7 +26,9 @@ from tensorrt_llm.scaffolding.controller import (
 )
 from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
 from tensorrt_llm.scaffolding.task import (
+    AssistantMessage,
     ChatTask,
+    GenerationTask,
     MCPCallTask,
     SystemMessage,
     Task,
@@ -85,7 +87,7 @@ class Supervisor(Controller):
             final_report_controller=self.final_report_controller.clone(),
         )
 
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: list[GenerationTask], **kwargs):
         supervisor_task = tasks[0]
 
         user_topic = [UserMessage(content=supervisor_task.input_str)]
@@ -125,8 +127,14 @@ class Supervisor(Controller):
 
         research_findings = {}
         for _ in range(self.max_research_iter):
+            previous_length = len(research_planning_task.messages)
             yield from self.research_planning_controller.process([research_planning_task])
 
+            replies = research_planning_task.messages[previous_length:]
+            if not replies or not isinstance(replies[-1], AssistantMessage):
+                # Let the reporter use the brief and any findings collected so far.
+                break
+            message = replies[-1]
             if research_planning_task.finish_reason != "tool_calls":
                 break
 
@@ -138,7 +146,7 @@ class Supervisor(Controller):
             # 1:1 pairing. So process every tool_call here; don't ``break``
             # out of the loop early on ``complete_research`` (that used to
             # orphan any tool_calls that came after it in the same message).
-            for tool_call in research_planning_task.messages[-1].tool_calls:
+            for tool_call in message.tool_calls or ():
                 tool_name = tool_call.function.name
                 try:
                     arguments = json.loads(tool_call.function.arguments)

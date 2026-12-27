@@ -229,7 +229,8 @@ class SymmetricMemoryAllReduce(nn.Module):
 
         # Perform MULTIMEM allreduce
         # Pass group name string (matching vLLM's implementation)
-        group_name_str = str(self.group.group_name)
+        group: dist.ProcessGroup = self.group
+        group_name_str = str(group.group_name)
         torch.ops.symm_mem.multimem_all_reduce_(
             self.buffer[: inp.numel()],
             "sum",

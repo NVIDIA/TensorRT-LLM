@@ -17,7 +17,8 @@
 O_j times v_scale over the row sum of P (column 128 of O_j), as BF16 into a shared-memory staging tile that the store
 warp stores by TMA. Main launch (epilogue_tile): one O tile at a time. Split launch (epilogue_split): the units of
 the last partial wave are split along KV into pieces that run on different SMs, each with its own anchor, and the
-pieces of an O tile are merged through global memory.
+pieces of an O tile are merged through global memory. A launch with an LSE output also writes the log2 LSE of every
+query row (_store_lse).
 """
 
 import cutlass
@@ -26,9 +27,9 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_vector, row_addr, sptr, store_vector
 from ...common.state import State
-from ...constants import HEAD_DIM
+from ...constants import HEAD_DIM, LSE_LANDING_BIAS_LOG2
 from ..ptx import div_rn_normal, ld_global_nc_f32, opaque_i32
 from ..valid_len import valid_len
 from .sched import PART
@@ -133,6 +134,7 @@ class EpilogueRole:
         split_info,
         split_args,
         score_scale_addr,
+        lse_args,
         live_rows=None,
     ):
         """Split launch epilogue for both O tiles of a KV piece: all publishes, then the merges.
@@ -270,6 +272,14 @@ class EpilogueRole:
                             for jj in cutlass.range_constexpr(8):
                                 acc[jj] = acc[jj] + s_a * vals_a[jj] + s_b * vals_b[jj]
                         self._stage_cols(ep, acc, col, row_addr, stage, live_rows)
+                if cutlass.const_expr(lse_args is not None):
+                    # after the staging, with the work tile again from the scheduler (lse_args: the state and the
+                    # scheduler): no LSE value stays live through the staging
+                    st, sched = lse_args
+                    tile_lse_args = self._lse_args(st, sched.get_current_work(), score_scale)
+                    self._store_lse(
+                        tile_lse_args, score_scale, stage, thread_idx, m_fin, l_fin, live_rows
+                    )
         cute.arch.fence_view_async_shared()
         o0_handle.release()
         o1_handle.release()
@@ -282,8 +292,9 @@ class EpilogueRole:
         return s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer
 
     @cute.jit
-    def load_row_sum(self, pv_thr_mma, tOtO):
-        """Row sum of P: column HEAD_DIM of O_j, where the softmax warpgroup left it at the end of the work tile."""
+    def load_row_sum(self, pv_thr_mma, tOtO, column=HEAD_DIM):
+        """Row sum of P: column HEAD_DIM of O_j, where the softmax warpgroup left it at the end of the work tile. With
+        column HEAD_DIM + 8, the final anchor of an LSE build."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         tOcO = pv_thr_mma.partition_C(cO)
         atom = cute.make_copy_atom(
@@ -300,14 +311,22 @@ class EpilogueRole:
         thr = tiled.get_slice(tidx % self.threads_per_wg)
         tT, tC = thr.partition_S(tOtO_i), thr.partition_D(tOcO_i)
         tTMrS = cute.make_rmem_tensor(tC.shape, self.pv_acc_dtype)
-        cute.copy(tiled, cute.make_tensor(tT.iterator + HEAD_DIM, tT.layout), tTMrS)
+        cute.copy(tiled, cute.make_tensor(tT.iterator + column, tT.layout), tTMrS)
         return tTMrS[0]
 
     @cute.jit
     def epilogue_tile(
-        self, thr_mma, tensor_args, pipeline_args, v_scale_addr, stage: int, live_rows=None
+        self,
+        thr_mma,
+        tensor_args,
+        pipeline_args,
+        v_scale_addr,
+        stage: int,
+        lse_args,
+        live_rows=None,
     ):
-        """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile."""
+        """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile.
+        With lse_args, also the LSE of its rows (_store_lse)."""
         tOtO, dest_O = tensor_args
         si_epi_consumer, mma_epi_consumer, epi_store_producer = pipeline_args
         ep = self._epi_copy(thr_mma, tOtO)
@@ -323,6 +342,12 @@ class EpilogueRole:
         oi_handle = mma_epi_consumer.wait_and_advance()
         row_sum = self.load_row_sum(thr_mma, tOtO)
         oi_final_handle = epi_store_producer.acquire_and_advance()
+        if cutlass.const_expr(lse_args is not None):
+            # from an opaque column offset: the compiler does not keep the address live across work tiles
+            row_max = self.load_row_sum(thr_mma, tOtO, opaque_i32(Int32(HEAD_DIM + 8)))
+            self._store_lse(
+                lse_args, lse_args[3], stage, ep.thread_idx, row_max, row_sum, live_rows
+            )
         scale = div_rn_normal(scale_output, row_sum)
         row_addr = self._stage_row(dest_O, ep.thread_idx)
         for i in cutlass.range_constexpr(ep.n_chunks):
@@ -339,6 +364,30 @@ class EpilogueRole:
             barrier_id=self.epi_bar_id + stage, number_of_threads=self.epi_bar_threads
         )
         return si_epi_consumer, mma_epi_consumer, epi_store_producer
+
+    @cute.jit
+    def _store_lse(
+        self, lse_args, score_scale, stage: int, thread_idx, row_max, row_sum, live_rows
+    ):
+        """Store this thread's log2 LSE for O tile `stage` into FP32 [B, SQ, H].
+
+        lse_args holds the tile's first-row LSE address, rows below the padded query length, and
+        the row stride in elements. row_max is the raw-score anchor, and row_sum is the landed P
+        sum putting the anchor's weight on 2^p_prescale_log2. The log2 LSE is
+        score_scale * row_max + log2(row_sum) - p_prescale_log2 - LSE_LANDING_BIAS_LOG2. A query
+        row past live_rows, or a row without valid keys, gets -inf.
+        """
+        lse_row0, rows, heads = lse_args[:3]
+        tile_row = stage * self.pv_mma_tiler[0] + thread_idx
+        if tile_row < rows:
+            lse = score_scale * row_max + cute.math.log2(row_sum, fastmath=True)
+            lse = lse - Float32(self.p_prescale_log2 + LSE_LANDING_BIAS_LOG2)
+            empty = row_sum == Float32(0.0)
+            if cutlass.const_expr(live_rows is not None):
+                empty = empty | (tile_row >= live_rows)
+            lse = cutlass.select_(empty, -Float32.inf, lse)
+            dst = lse_row0 + Int64(tile_row) * Int64(heads) * 4
+            cute.arch.store(gptr(Float32, dst), Float32(lse))
 
     @cute.jit
     def store_warp(self, mO_qdl, tma_atom_o, sO, epi_store_consumer, sched_args, last_addr=None):
@@ -389,8 +438,9 @@ class EpilogueRole:
         cute.arch.cp_async_bulk_wait_group(0, read=False)
 
     @cute.jit
-    def zero_rows(self, tile_sched_params, lens, o_addr, seqlen_q, seqlen_k, tidx):
-        """The idle warp of a launch with valid prefix lengths: zeros in the O rows of the units that no role runs.
+    def zero_rows(self, tile_sched_params, lens, o_addr, lse_addr, seqlen_q, seqlen_k, tidx):
+        """The idle warp of a launch with valid prefix lengths: zeros in the O rows of the units that no role runs,
+        and -inf in their LSE when the launch has an LSE output at lse_addr.
 
         * Those units have no valid query row in their batch element (with CTA pairs: their pair has none). lens: the
           addresses of the lengths (constants.Lens); seqlen_q, seqlen_k: the padded lengths of q and k.
@@ -428,5 +478,10 @@ class EpilogueRole:
                 for c in cutlass.range(lane, rows * 16, self.threads_per_warp, unroll=1):
                     dst = base + Int64(c >> 4) * row_bytes + Int64((c & 15) * 16)
                     store_vector(gptr(Int32, dst, 16), (z, z, z, z))
+                if cutlass.const_expr(self.lse):
+                    lse_row0 = row_addr(Int64(lse_addr), b, row0, h, seqlen_q, heads, 4)
+                    for r in cutlass.range(lane, rows, self.threads_per_warp, unroll=1):
+                        dst = lse_row0 + Int64(r) * Int64(heads) * Int64(4)
+                        cute.arch.store(gptr(Float32, dst), -Float32.inf)
             sched.advance_to_next_work()
             work = sched.get_current_work()

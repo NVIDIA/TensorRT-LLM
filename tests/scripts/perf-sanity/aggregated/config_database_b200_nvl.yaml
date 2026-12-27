@@ -3,7 +3,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -37,7 +36,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -71,7 +69,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -110,7 +107,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -144,7 +140,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -177,7 +172,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 256
   cuda_graph_config:
     enable_padding: true
@@ -216,7 +210,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -250,7 +243,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 32
   cuda_graph_config:
     enable_padding: true
@@ -284,7 +276,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp8
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -323,7 +314,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -356,7 +346,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 32
   cuda_graph_config:
     enable_padding: true
@@ -389,7 +378,6 @@ server_configs:
 - name: nvidia_DeepSeek_R1_0528_FP4_v2_1024_1024_conc2048_gpu8
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -424,7 +412,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 1024
   cuda_graph_config:
     enable_padding: true
@@ -458,7 +445,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 1024
   cuda_graph_config:
     enable_padding: true
@@ -492,7 +478,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 256
   cuda_graph_config:
     enable_padding: true
@@ -530,7 +515,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 256
   cuda_graph_config:
     enable_padding: true
@@ -568,7 +552,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -602,7 +585,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -636,7 +618,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 8
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
   enable_attention_dp: true
@@ -673,7 +654,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 4
   cuda_graph_config:
     enable_padding: true
@@ -707,7 +687,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 16
   cuda_graph_config:
     enable_padding: true
@@ -741,7 +720,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 256
   cuda_graph_config:
     enable_padding: true
@@ -779,7 +757,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc1_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -813,7 +790,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc384_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -847,7 +823,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc2048_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -883,7 +858,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc8_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -917,7 +891,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc256_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -951,7 +924,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc1536_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -985,7 +957,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc1_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1019,7 +990,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc32_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1053,7 +1023,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc2048_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1089,7 +1058,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc4_gpu2
   model_name: gpt_oss_120b_fp4
   gpus: 2
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1123,7 +1091,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc256_gpu2
   model_name: gpt_oss_120b_fp4
   gpus: 2
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1157,7 +1124,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc10_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1191,7 +1157,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc128_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1224,7 +1189,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_8192_conc896_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1258,7 +1222,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc1_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1292,7 +1255,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc32_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1326,7 +1288,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc1792_gpu4
   model_name: gpt_oss_120b_fp4
   gpus: 4
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1360,7 +1321,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc8_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1394,7 +1354,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc128_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1427,7 +1386,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc2048_gpu8
   model_name: gpt_oss_120b_fp4
   gpus: 8
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1460,7 +1418,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc768_gpu2
   model_name: gpt_oss_120b_fp4
   gpus: 2
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1497,7 +1454,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc1280_gpu2
   model_name: gpt_oss_120b_fp4
   gpus: 2
-  match_mode: scenario
   env_overrides:
     TRTLLM_ENABLE_PDL: 1
     NCCL_GRAPH_REGISTER: 0
@@ -1535,7 +1491,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 4
   cuda_graph_config:
     enable_padding: true
@@ -1569,7 +1524,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 8
   cuda_graph_config:
     enable_padding: true
@@ -1603,7 +1557,6 @@ server_configs:
   server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1"
   model_name: deepseek_r1_0528_fp4_v2
   gpus: 4
-  match_mode: scenario
   max_batch_size: 64
   cuda_graph_config:
     enable_padding: true
@@ -1641,7 +1594,6 @@ server_configs:
 - name: deepseek_ai_DeepSeek_R1_0528_1024_1024_conc8_gpu4
   model_name: deepseek_r1_0528_fp8
   gpus: 4
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 8
@@ -1669,7 +1621,6 @@ server_configs:
 - name: deepseek_ai_DeepSeek_R1_0528_1024_1024_conc16_gpu4
   model_name: deepseek_r1_0528_fp8
   gpus: 4
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 16
@@ -1697,7 +1648,6 @@ server_configs:
 - name: deepseek_ai_DeepSeek_R1_0528_8192_1024_conc8_gpu4
   model_name: deepseek_r1_0528_fp8
   gpus: 4
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 8
@@ -1726,7 +1676,6 @@ server_configs:
 - name: deepseek_ai_DeepSeek_R1_0528_8192_1024_conc16_gpu4
   model_name: deepseek_r1_0528_fp8
   gpus: 4
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 16
@@ -1755,7 +1704,6 @@ server_configs:
 - name: deepseek_ai_DeepSeek_R1_0528_8192_1024_conc32_gpu4
   model_name: deepseek_r1_0528_fp8
   gpus: 4
-  match_mode: scenario
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 32
@@ -1784,7 +1732,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc256_gpu1
   model_name: gpt_oss_120b_fp4
   gpus: 1
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -1814,7 +1761,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc4_gpu1
   model_name: gpt_oss_120b_fp4
   gpus: 1
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -1844,7 +1790,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc32_gpu1
   model_name: gpt_oss_120b_fp4
   gpus: 1
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -1874,7 +1819,6 @@ server_configs:
 - name: openai_gpt_oss_120b_8192_1024_conc256_gpu1
   model_name: gpt_oss_120b_fp4
   gpus: 1
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
@@ -1904,7 +1848,6 @@ server_configs:
 - name: openai_gpt_oss_120b_1024_1024_conc256_gpu2
   model_name: gpt_oss_120b_fp4
   gpus: 2
-  match_mode: scenario
   max_batch_size: 512
   cuda_graph_config:
     enable_padding: true
