@@ -431,6 +431,7 @@ class TestLlmRpcTp2:
 
 
 @pytest.mark.gpu2
+@pytest.mark.no_xdist
 @pytest.mark.parametrize(("bounce_mb", "preserve"), [(0, False), (32, False),
                                                      (0, True)])
 @skip_ray
