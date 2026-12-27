@@ -317,6 +317,75 @@ def test_fused_qk_norm_rope(
     )
 
 
+def test_fused_qk_norm_rope_partial_neox_non_power_of_two_pair_offset():
+    """Partial NeoX RoPE where the warp pair offset is not a power of two.
+
+    With head_dim=128 and rotary_dim=96 (partial_rotary_factor=0.75), each
+    lane holds 4 elements and the partner lane is 12 lanes away. An XOR
+    shuffle by 12 does not reach that lane, so this case rotates the wrong
+    element pairs if the kernel fetches its partner with __shfl_xor_sync.
+    The matrix above only covers factors 1.0 and 0.5, whose pair offsets
+    (16 and 8) are powers of two. One small case covers the regression
+    without adding a factor to the whole matrix.
+    """
+    device = "cuda"
+    head_dim = 128
+    rotary_dim = 96
+    num_heads_q, num_heads_k, num_heads_v = 8, 1, 1
+    num_tokens = 3
+    hidden_size = (num_heads_q + num_heads_k + num_heads_v) * head_dim
+
+    torch.random.manual_seed(0)
+    qkv = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    qkv_copy = qkv.clone()
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device) + 100
+    q_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device) * 5.0
+    k_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device) * 5.0
+
+    eps = 1e-5
+    base = 10000.0
+    torch.ops.trtllm.fused_qk_norm_rope(
+        qkv,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        rotary_dim,
+        eps,
+        q_weight,
+        k_weight,
+        base,
+        True,  # is_neox
+        position_ids,
+        1.0,  # factor
+        0,  # low
+        0,  # high
+        1.0,  # attention_factor
+        True,  # is_qk_norm
+        False,  # use_gemma
+        False,  # use_mrope
+        0,  # mrope_section1
+        0,  # mrope_section2
+    )
+
+    ref_output = torch_ref_rms_norm_rope(
+        qkv_copy,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        rotary_dim,
+        eps,
+        q_weight,
+        k_weight,
+        base,
+        True,
+        position_ids,
+    )
+
+    torch.testing.assert_close(qkv, ref_output, rtol=5e-2, atol=1e-1)
+
+
 @torch.inference_mode()
 def torch_ref_gemma_mrope(
     qkv,

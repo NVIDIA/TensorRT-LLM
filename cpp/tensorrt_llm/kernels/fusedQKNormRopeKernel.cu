@@ -264,16 +264,25 @@ __device__ __forceinline__ void fusedQKNormRopeHead(vec_T vec, OutT* qkv_out, in
         // Before data exchange with in warp, we need to sync.
         __syncwarp();
         int pairOffset = (rotary_dim / 2) / numElemsPerThread;
+        // The partner lane is laneId + pairOffset in the lower rotary half and
+        // laneId - pairOffset in the upper rotary half. An XOR shuffle gives
+        // that lane only when pairOffset is a power of two, which partial RoPE
+        // does not guarantee (for example, pairOffset is 12 when head_dim is
+        // 128 and rotary_dim is 96), so shuffle from the partner lane directly.
+        // Lanes past the rotary part keep their own data. It is not used.
+        int const pairLane = laneId < pairOffset ? laneId + pairOffset
+            : laneId < 2 * pairOffset            ? laneId - pairOffset
+                                                 : laneId;
         // Get the data from the other half of the warp.
         for (int i = 0; i < numElemsPerThread; i++)
         {
-            elements2[i] = __shfl_xor_sync(0xffffffff, elements[i], pairOffset);
+            elements2[i] = __shfl_sync(0xffffffff, elements[i], pairLane);
             if (laneId < pairOffset)
             {
                 elements2[i] = -elements2[i];
             }
         }
-        // __shfl_xor_sync does not provide memfence. Need to sync again.
+        // __shfl_sync does not provide memfence. Need to sync again.
         __syncwarp();
     }
 
