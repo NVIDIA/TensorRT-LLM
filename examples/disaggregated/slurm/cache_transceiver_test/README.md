@@ -65,6 +65,8 @@ itself flows over UCX/NIXL.
 resolved_config.json            # the validated config the job ran with
 logs/ctt-<jobid>.log            # batch-level log (stdout+stderr merged)
 logs/install.log                # TensorRT-LLM install log
+logs/ctx_addr_<jobid>.txt       # address gen dials (local unicast IPv4, else Slurm node name)
+logs/ctx_addr_<jobid>.log       # ctx address resolve-step log
 logs/sweep<i>_<role>_rank*.log  # per-rank logs: transfer START/DONE+verify, UCX_PROTO_INFO
 csv/<i>/ctx|gen/<instanceId>_*_{send,recv}.csv # C++ transceiver timing (Bandwidth(Gbps)); renamed to <instanceId>_*_{send,recv}__c<i>.csv per combination
 csv/<i>/ctx/py_*_*.csv                 # Python transceiver perf log (throughput_mbs)

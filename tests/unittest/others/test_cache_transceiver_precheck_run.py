@@ -1620,7 +1620,7 @@ class TestInternalApiContract:
         )
         assert hasattr(api.Distributed, "get")
 
-    def test_local_address_helpers_contract(self, api):
+    def test_local_address_helpers_contract(self, api) -> None:
         ip = api.get_local_ip()
         assert isinstance(ip, str)
         assert isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
@@ -1970,14 +1970,14 @@ def test_serve_gen_peers_honors_explicit_ipv4_slurm_nodename(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Honor an IPv4 literal in SLURMD_NODENAME without calling load_internal_apis."""
-    monkeypatch.setenv("SLURMD_NODENAME", "127.0.0.1")
+    monkeypatch.setenv("SLURMD_NODENAME", "192.0.2.9")
     monkeypatch.setattr(
         rp,
         "load_internal_apis",
         lambda: pytest.fail("load_internal_apis must not be called for an IPv4 literal"),
     )
     addr = _run_serve_gen_peers(tmp_path, monkeypatch)
-    assert addr["host"] == "127.0.0.1"
+    assert addr["host"] == "192.0.2.9"
 
 
 def test_serve_gen_peers_propagates_unexpected_resolver_error(
@@ -1987,7 +1987,7 @@ def test_serve_gen_peers_propagates_unexpected_resolver_error(
     """Let unexpected discovery errors propagate instead of falling back to hostname."""
     monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
 
-    def _boom():
+    def _boom() -> str:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(
@@ -2022,10 +2022,10 @@ def test_serve_gen_peers_propagates_zmq_bind_error_without_retry(
     bind_calls = []
 
     class _FailingSocket:
-        def setsockopt(self, *args, **kwargs):
+        def setsockopt(self, *args: object, **kwargs: object) -> None:
             pass
 
-        def bind_to_random_port(self, addr):
+        def bind_to_random_port(self, addr: str) -> int:
             bind_calls.append(addr)
             raise zmq.ZMQError(errno.EADDRINUSE)
 

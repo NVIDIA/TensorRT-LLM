@@ -17,7 +17,7 @@
 Four modes, all driven by `launch.slurm`:
   --emit-launch-vars CONFIG          print shell KEY=VAL used by launch.slurm
   --emit-ucx-env CONFIG --sweep K    print `export UCX_*=...` for sweep K
-  --resolve-ctx-addr HOST CONFIG     print verified local IPv4 for ctx, else HOST
+  --resolve-ctx-addr HOST CONFIG --out FILE  write local unicast IPv4 for ctx, else HOST, to FILE
   --aggregate CONFIG --out FILE       parse per-rank CSVs + logs into results.json
 
 RequestID encoding (shared with run_cache_transceiver_test.py) lets us attribute
@@ -39,6 +39,7 @@ import re
 import shlex
 import statistics
 import sys
+from typing import Optional
 
 import yaml
 
@@ -196,7 +197,8 @@ def emit_ucx_env(cfg, sweep_idx):
 # --------------------------------------------------------------------------- #
 # Mode: resolve-ctx-addr
 # --------------------------------------------------------------------------- #
-def _is_ipv4_literal(value):
+def _is_ipv4_literal(value: Optional[str]) -> bool:
+    """Return True when value is an IPv4 literal (tcp://{host}:{port} has no IPv6 brackets)."""
     if not isinstance(value, str):
         return False
     try:
@@ -205,8 +207,11 @@ def _is_ipv4_literal(value):
         return False
 
 
-def resolve_ctx_addr(fallback_host):
-    """Return a verified local routable IPv4 address for ctx rendezvous, else fallback_host."""
+def resolve_ctx_addr(fallback_host: str) -> str:
+    """Return a verified local unicast IPv4 address for ctx rendezvous, else fallback_host.
+
+    An explicit IPv4 literal in fallback_host is preserved as-is.
+    """
     if _is_ipv4_literal(fallback_host):
         return fallback_host
     from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
@@ -217,6 +222,10 @@ def resolve_ctx_addr(fallback_host):
         verified = _resolve_verified_local_unicast_addr(ip)
         if _is_ipv4_literal(verified):
             return verified
+    print(
+        f"WARNING: local IP {ip!r} failed local unicast check; falling back to {fallback_host!r}",
+        file=sys.stderr,
+    )
     return fallback_host
 
 
@@ -788,12 +797,11 @@ def main():
     args = ap.parse_args()
 
     if args.resolve_ctx_addr is not None:
+        if not args.out:
+            ap.error("--resolve-ctx-addr requires --out FILE")
         addr = resolve_ctx_addr(args.resolve_ctx_addr)
-        if args.out:
-            with open(args.out, "w") as f:
-                f.write(f"{addr}\n")
-        else:
-            print(addr)
+        with open(args.out, "w") as f:
+            f.write(f"{addr}\n")
         return
 
     cfg = load_config(args.config)

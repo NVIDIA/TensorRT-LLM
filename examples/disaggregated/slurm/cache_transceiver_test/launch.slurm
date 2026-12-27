@@ -72,14 +72,15 @@ if ! srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
 fi
 echo "Install OK."
 
-# Resolve the context node's verified routable IP inside the container so gen
-# connects directly by IP even if compute-node /etc/hosts lags Slurm BcastAddr.
-# Keep CTX_HOST/GEN_HOST as scheduler node names for --nodelist placement, and
-# export CTX_NODE before srun so Slurm's --export=ALL inherits the verified IP.
+# Resolve the context node's local unicast IPv4 inside the container (falling
+# back to CTX_HOST if none passes verification) so gen avoids stale
+# compute-node /etc/hosts entries. Keep CTX_HOST/GEN_HOST as scheduler node
+# names for --nodelist placement, and export CTX_NODE before srun so Slurm's
+# --export=ALL inherits the resolved destination.
 CTX_ADDR_FILE="${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.txt"
 rm -f "${CTX_ADDR_FILE}"
 if ! srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
-        --container-mounts="${MOUNTS}" --nodelist="${CTX_HOST}" -N1 --ntasks=1 \
+        --container-mounts="${MOUNTS}" --mpi=pmix --nodelist="${CTX_HOST}" -N1 --ntasks=1 \
         python3 "${HERE}/report.py" "${CONFIG}" --resolve-ctx-addr "${CTX_HOST}" \
         --out "${CTX_ADDR_FILE}" &> "${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log"; then
     echo "ERROR: failed to resolve ctx address on ${CTX_HOST}; see ${WORK}/logs/ctx_addr_${SLURM_JOB_ID}.log" >&2

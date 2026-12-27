@@ -74,6 +74,7 @@ import sys
 import tempfile
 import time
 import traceback
+from typing import Optional
 
 __extra_import_path__ = ["."]
 try:
@@ -2091,7 +2092,8 @@ def _consensus_abort_reason(runner):
     return runner.comm.bcast(reason, root=0)
 
 
-def _is_ipv4_literal(value):
+def _is_ipv4_literal(value: Optional[str]) -> bool:
+    """Return True when value is an IPv4 literal (tcp://{host}:{port} has no IPv6 brackets)."""
     if not isinstance(value, str):
         return False
     try:
@@ -2100,11 +2102,12 @@ def _is_ipv4_literal(value):
         return False
 
 
-def _rendezvous_host():
-    """Return a verified local routable IPv4 literal for peer rendezvous, else node name.
+def _rendezvous_host() -> str:
+    """Return a verified local unicast IPv4 literal for peer rendezvous, else node name.
 
-    On clusters where compute-node /etc/hosts lags behind Slurm BcastAddr,
-    publishing SLURMD_NODENAME lets remote gen leaders connect to a stale IP.
+    Preserves an explicit IPv4 literal in SLURMD_NODENAME as-is. Otherwise
+    verifies get_local_ip() against assigned local unicast interfaces so stale
+    compute-node /etc/hosts entries do not misroute peer connections.
     """
     nodename = os.environ.get("SLURMD_NODENAME") or ""
     if _is_ipv4_literal(nodename):
@@ -2115,7 +2118,13 @@ def _rendezvous_host():
         verified = api.resolve_verified_local_unicast_addr(ip)
         if _is_ipv4_literal(verified):
             return verified
-    return nodename or socket.gethostname()
+    fallback = nodename or socket.gethostname()
+    print(
+        f"[precheck] WARNING: local IP {ip!r} failed local unicast check; "
+        f"falling back to {fallback!r}",
+        flush=True,
+    )
+    return fallback
 
 
 def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
@@ -2130,6 +2139,7 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     if runner.is_leader:
         zmq, zctx = runner._zmq()
         host = _rendezvous_host()
+        print(f"[precheck ctx_{runner.server_idx}] rendezvous host={host}", flush=True)
         for gj in range(num_peers):
             s = zctx.socket(zmq.REP)
             s.setsockopt(zmq.LINGER, 0)

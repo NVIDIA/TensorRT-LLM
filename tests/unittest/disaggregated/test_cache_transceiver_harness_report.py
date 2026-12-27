@@ -23,6 +23,8 @@ import os
 import subprocess
 import sys
 import types
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import pytest
 
@@ -613,20 +615,13 @@ class TestAggregate:
 # ---------------------------------------------------------------------------
 # resolve_ctx_addr & launch.slurm CTX_NODE routing
 # ---------------------------------------------------------------------------
-def _patch_ctx_addr_resolvers(monkeypatch, *, get_local_ip_fn, verify_fn):
+def _patch_ctx_addr_resolvers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    get_local_ip_fn: Callable[[], str],
+    verify_fn: Callable[[str], Optional[str]],
+) -> None:
     """Stub the two TensorRT-LLM helper modules imported lazily by resolve_ctx_addr."""
-    pkg = types.ModuleType("tensorrt_llm")
-    pkg.__path__ = []
-    for name in (
-        "tensorrt_llm._torch",
-        "tensorrt_llm._torch.disaggregation",
-        "tensorrt_llm._torch.disaggregation.native",
-        "tensorrt_llm._torch.distributed",
-    ):
-        mod = types.ModuleType(name)
-        mod.__path__ = []
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.setitem(sys.modules, "tensorrt_llm", pkg)
     utils_mod = types.ModuleType("tensorrt_llm._torch.disaggregation.native.utils")
     utils_mod.get_local_ip = get_local_ip_fn
     init_mod = types.ModuleType("tensorrt_llm._torch.distributed.initialization")
@@ -636,7 +631,9 @@ def _patch_ctx_addr_resolvers(monkeypatch, *, get_local_ip_fn, verify_fn):
 
 
 class TestResolveCtxAddr:
-    def test_main_writes_verified_routable_ip(self, tmp_path, monkeypatch):
+    def test_main_writes_verified_routable_ip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: "10.20.30.40",
@@ -658,7 +655,25 @@ class TestResolveCtxAddr:
         report.main()
         assert out_path.read_text() == "10.20.30.40\n"
 
-    def test_falls_back_when_unverified(self, monkeypatch):
+    def test_main_requires_out_for_resolve_ctx_addr(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "report.py",
+                str(tmp_path / "config.json"),
+                "--resolve-ctx-addr",
+                "compute-node-stale",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            report.main()
+        assert exc_info.value.code == 2
+        assert "--resolve-ctx-addr requires --out" in capfd.readouterr().err
+
+    def test_falls_back_when_unverified(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: "255.255.255.255",
@@ -666,7 +681,7 @@ class TestResolveCtxAddr:
         )
         assert report.resolve_ctx_addr("compute-node-01") == "compute-node-01"
 
-    def test_preserves_explicit_ipv4_host(self, monkeypatch):
+    def test_preserves_explicit_ipv4_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: pytest.fail("discovery must not run for an IPv4 literal"),
@@ -674,8 +689,8 @@ class TestResolveCtxAddr:
         )
         assert report.resolve_ctx_addr("192.0.2.9") == "192.0.2.9"
 
-    def test_propagates_unexpected_resolver_error(self, monkeypatch):
-        def _boom():
+    def test_propagates_unexpected_resolver_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom() -> str:
             raise RuntimeError("boom")
 
         _patch_ctx_addr_resolvers(
@@ -689,7 +704,13 @@ class TestResolveCtxAddr:
 
 class TestLaunchSlurmCtxAddr:
     @staticmethod
-    def _run_launcher(tmp_path, sample_cfg, *, fail_resolve=False, empty_resolve=False):
+    def _run_launcher(
+        tmp_path: Path,
+        sample_cfg: dict[str, Any],
+        *,
+        fail_resolve: bool = False,
+        empty_resolve: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], str]:
         work_dir = tmp_path / "work"
         work_dir.mkdir()
         bin_dir = tmp_path / "bin"
@@ -711,10 +732,10 @@ class TestLaunchSlurmCtxAddr:
         srun = bin_dir / "srun"
         srun.write_text(
             f"""#!{sys.executable}
-import json, os, sys
+import argparse, json, os, sys
 
 args = sys.argv[1:]
-nodelist, export_str, cmd = None, "", []
+nodelist, mpi, export_str, cmd = None, None, "", []
 i = 0
 while i < len(args):
     a = args[i]
@@ -722,6 +743,10 @@ while i < len(args):
         nodelist = a.split("=", 1)[1]; i += 1
     elif a == "--nodelist":
         nodelist = args[i + 1]; i += 2
+    elif a.startswith("--mpi="):
+        mpi = a.split("=", 1)[1]; i += 1
+    elif a == "--mpi":
+        mpi = args[i + 1]; i += 2
     elif a.startswith("--export="):
         export_str = a.split("=", 1)[1]; i += 1
     elif a == "--export":
@@ -740,18 +765,24 @@ for item in parts:
         if not (has_all and k in eff_env):
             eff_env[k] = v
 
-if "--resolve-ctx-addr" in cmd:
-    if {fail_resolve!r}:
-        sys.exit(1)
-    out_path = cmd[cmd.index("--out") + 1]
-    with open(out_path, "w") as f:
-        f.write("" if {empty_resolve!r} else "10.20.30.40\\n")
+if any(a == "--resolve-ctx-addr" or a.startswith("--resolve-ctx-addr=") for a in cmd):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--resolve-ctx-addr", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("config")
+    parsed = ap.parse_args(cmd[2:])
     with open({str(record_file)!r}, "a") as f:
         f.write(json.dumps({{
             "step": "resolve",
             "nodelist": nodelist,
-            "fallback_host": cmd[cmd.index("--resolve-ctx-addr") + 1],
+            "mpi": mpi,
+            "config": parsed.config,
+            "fallback_host": parsed.resolve_ctx_addr,
         }}) + "\\n")
+    if {fail_resolve!r}:
+        sys.exit(1)
+    with open(parsed.out, "w") as f:
+        f.write("" if {empty_resolve!r} else "10.20.30.40\\n")
     sys.exit(0)
 
 if cmd and cmd[0] == "bash" and len(cmd) >= 3 and "--role" in cmd[2]:
@@ -790,25 +821,37 @@ sys.exit(0)
             if record_file.exists()
             else []
         )
-        return res, records
+        return res, records, str(cfg_path)
 
-    def test_routes_gen_to_resolved_ip_with_inherited_ctx_node(self, tmp_path, sample_cfg):
-        res, records = self._run_launcher(tmp_path, sample_cfg)
+    def test_routes_gen_to_resolved_ip_with_inherited_ctx_node(
+        self, tmp_path: Path, sample_cfg: dict[str, Any]
+    ) -> None:
+        res, records, cfg_path = self._run_launcher(tmp_path, sample_cfg)
         assert res.returncode == 0, f"launch.slurm failed:\n{res.stdout}\n{res.stderr}"
         by_step = {r["step"]: r for r in records}
         assert by_step["resolve"]["nodelist"] == "ctx-sched-node"
+        assert by_step["resolve"]["mpi"] == "pmix"
+        assert by_step["resolve"]["config"] == cfg_path
         assert by_step["resolve"]["fallback_host"] == "ctx-sched-node"
         assert by_step["ctx"]["nodelist"] == "ctx-sched-node"
         assert by_step["gen"]["nodelist"] == "gen-sched-node"
         assert by_step["gen"]["ctx_node"] == "10.20.30.40"
 
     @pytest.mark.parametrize("mode", ["nonzero_exit", "empty_output"])
-    def test_fails_fast_when_ctx_addr_resolution_fails(self, tmp_path, sample_cfg, mode):
-        res, records = self._run_launcher(
+    def test_fails_fast_when_ctx_addr_resolution_fails(
+        self, tmp_path: Path, sample_cfg: dict[str, Any], mode: str
+    ) -> None:
+        res, records, _ = self._run_launcher(
             tmp_path,
             sample_cfg,
             fail_resolve=(mode == "nonzero_exit"),
             empty_resolve=(mode == "empty_output"),
         )
-        assert res.returncode != 0
-        assert [r for r in records if r["step"] in ("ctx", "gen")] == []
+        assert res.returncode == 1
+        expected_err = (
+            "ERROR: failed to resolve ctx address"
+            if mode == "nonzero_exit"
+            else "ERROR: resolved ctx address file missing or empty"
+        )
+        assert expected_err in res.stderr
+        assert [r["step"] for r in records] == ["resolve"]
