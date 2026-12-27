@@ -29,6 +29,7 @@
 #include "kv_cache_manager_v2/storage/remoteTransfer.h"
 #include "kv_cache_manager_v2/utils/sharedPtr.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -179,6 +180,12 @@ public:
         return mOptions;
     }
 
+    //! True when the caller can copy directly to and from the claimed chunks on a CUDA stream.
+    [[nodiscard]] bool isMapped() const noexcept
+    {
+        return mTransferConfig.transport == RemoteTransport::kFabric;
+    }
+
     [[nodiscard]] RemoteTransferConfig const& transferConfig() const noexcept
     {
         return mTransferConfig;
@@ -223,6 +230,31 @@ private:
 //! Open `path` as a rendezvous directory: a directory, not a symlink, owned by this user and not writable by group or
 //! others, as remote_donor.ensure_rendezvous_directory makes it. Throws otherwise.
 [[nodiscard]] OwnedFd openRendezvousDirectory(std::string const& path);
+
+//! Collect independent copies on the migration stream. Call flush() before publishing the destination slots.
+class MappedCopyBatch
+{
+public:
+    MappedCopyBatch(RemoteMemClient& client, CUstream stream)
+        : mClient(client)
+        , mStream(stream)
+    {
+    }
+
+    //! No descriptor may cross a mapped fabric chunk or a host registration.
+    void add(CUdeviceptr dst, CUdeviceptr src, size_t bytes);
+    //! Submit pending copies. A failed enqueue retires the remote level.
+    void flush();
+
+private:
+    static constexpr size_t kCapacity = 1024;
+    RemoteMemClient& mClient;
+    CUstream mStream;
+    size_t mCount = 0;
+    std::array<CUdeviceptr, kCapacity> mDst;
+    std::array<CUdeviceptr, kCapacity> mSrc;
+    std::array<size_t, kCapacity> mBytes;
+};
 
 //! The client of `options.directory`, moving pages through the backend `transferConfig` selects.
 [[nodiscard]] SharedPtr<RemoteMemClient> makeRemoteMemClient(

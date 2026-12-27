@@ -7,8 +7,8 @@ against nested-loop oracles, the config/weight contract of the released
 drafter (incoai/Qwen3.8-27B-DFlash2), and the no-regression property that a
 checkpoint without the DFlash 2 fields resolves to plain DFlash. Also covers
 drafters whose hidden_size differs from target_hidden_size (usually narrower),
-with input/output adapters. The tiny end-to-end block-decode tests need CUDA +
-flash_attn and are skip-guarded.
+with input/output adapters and the LM head with output_adapter folded in. The
+tiny end-to-end block-decode tests need CUDA + flash_attn and are skip-guarded.
 """
 
 from types import SimpleNamespace
@@ -1391,3 +1391,225 @@ def test_block_decode_adapts_in_and_out_of_the_target_width(target_hidden):
 
     assert out.shape == (BLOCK, target_hidden)
     torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+
+# A vocabulary that the fold covers in several chunks, the last one partial.
+FOLD_VOCAB = 100
+FOLD_ROWS = 32
+
+
+def _fold_shell(
+    monkeypatch: pytest.MonkeyPatch, target_hidden: int = TARGET_HIDDEN, device: str = "cpu"
+) -> DFlashForCausalLM:
+    """A drafter without its backbone, with a one-rank mapping and a BF16 LM head of the target."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(DFlashForCausalLM, "_FOLD_ROWS", FOLD_ROWS)
+    monkeypatch.delenv("TRTLLM_DFLASH_FOLD_LM_HEAD", raising=False)
+    generator = torch.Generator().manual_seed(5)
+    hidden = TINY["hidden_size"]
+    shell = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    torch.nn.Module.__init__(shell)
+    shell.config = SimpleNamespace(hidden_size=hidden)
+    shell.model_config = SimpleNamespace(mapping=Mapping())
+    shell.target_hidden_size = target_hidden
+    shell._folded_lm_head = None
+    shell.draft_model_full = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
+    shell.output_adapter = torch.nn.Linear(hidden, target_hidden, bias=False, dtype=torch.bfloat16)
+    shell.lm_head = LMHead(FOLD_VOCAB, target_hidden, dtype=torch.bfloat16)
+    with torch.no_grad():
+        shell.output_adapter.weight.copy_(torch.randn(target_hidden, hidden, generator=generator))
+        shell.lm_head.weight.copy_(torch.randn(FOLD_VOCAB, target_hidden, generator=generator))
+    return shell.to(device)
+
+
+def _fold(shell: DFlashForCausalLM) -> None:
+    """What loading does: connect the drafter to the target, then run the post-load hook."""
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=shell.lm_head)
+    shell.load_weights_from_target_model(target)
+    shell.post_load_weights()
+
+
+def _folded_reference(shell: DFlashForCausalLM) -> torch.Tensor:
+    return shell.lm_head.weight.float() @ shell.output_adapter.weight.float()
+
+
+@pytest.mark.cpu_only
+def test_output_adapter_folds_into_the_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folded head gives lm_head(output_adapter(h)) in one GEMM that reads hidden_size."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    assert folded is not shell.lm_head
+    assert tuple(folded.weight.shape) == (FOLD_VOCAB, TINY["hidden_size"])
+    # Not a submodule, so checkpoint loading and refit do not look for its weight.
+    assert all(module is not folded for module in shell.modules())
+    # FP32 product, rounded once to BF16.
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_follows_a_refit_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Captured CUDA graphs read the folded weight, so a refit refills the same tensor."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    address = folded.weight.data_ptr()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    # A refit updates the weights in place and runs the post-load hooks.
+    shell.post_load_weights()
+    assert shell.draft_lm_head is folded
+    assert folded.weight.data_ptr() == address
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second hookup to the target keeps the folded head that captured CUDA graphs read."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    address = folded.weight.data_ptr()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    _fold(shell)
+    assert shell.draft_lm_head is folded
+    assert folded.weight.data_ptr() == address
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_is_rebuilt_for_a_head_that_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hookup to a head with another output dtype makes a new folded head."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16, output_dtype=torch.float32)
+    with torch.no_grad():
+        head.weight.copy_(shell.lm_head.weight)
+    shell.lm_head = head
+    _fold(shell)
+    assert shell.draft_lm_head is not folded
+    assert shell.draft_lm_head.output_dtype is torch.float32
+    torch.testing.assert_close(
+        shell.draft_lm_head.weight, _folded_reference(shell).to(torch.bfloat16)
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "opted_out",
+        "wider_drafter",
+        "tp2",
+        "attention_dp",
+        "fp16_head",
+        "fp16_output_adapter",
+        "quantized_head",
+        "not_an_lm_head",
+        "lm_head_bias",
+        "lm_head_lora",
+        "locality_domain_shards",
+        "no_output_adapter",
+    ],
+)
+def test_output_adapter_stays_unfolded(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Unless a narrower draft runs on one GPU with a dense BF16 LMHead, it keeps output_adapter."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm.mapping import Mapping
+
+    shell = _fold_shell(
+        monkeypatch,
+        target_hidden=NARROW_TARGET_HIDDEN if case == "wider_drafter" else TARGET_HIDDEN,
+    )
+    if case == "opted_out":
+        monkeypatch.setenv("TRTLLM_DFLASH_FOLD_LM_HEAD", "0")
+    elif case == "tp2":
+        shell.model_config.mapping = Mapping(world_size=2, tp_size=2)
+    elif case == "attention_dp":
+        # The attention-DP LM head is replicated and has tp_size 1 on each rank.
+        shell.model_config.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    elif case == "fp16_head":
+        shell.lm_head.to(torch.float16)
+    elif case == "fp16_output_adapter":
+        shell.output_adapter.to(torch.float16)
+    elif case == "quantized_head":
+        monkeypatch.setattr(LMHead, "has_any_quant", property(lambda self: True))
+    elif case == "not_an_lm_head":
+        shell.lm_head = torch.nn.Linear(TARGET_HIDDEN, FOLD_VOCAB, bias=False)
+    elif case == "lm_head_bias":
+        shell.lm_head.bias = torch.nn.Parameter(torch.zeros(FOLD_VOCAB, dtype=torch.bfloat16))
+    elif case == "lm_head_lora":
+        shell.lm_head.lora = object()
+    elif case == "locality_domain_shards":
+        shell.lm_head._locality_domain_weight_shards = [shell.lm_head.weight]
+    elif case == "no_output_adapter":
+        shell.output_adapter = None
+    _fold(shell)
+    assert shell.draft_lm_head is shell.lm_head
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs a GPU")
+def test_folded_lm_head_refit_reaches_a_captured_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CUDA graph captured before a refit gives the logits of the new weights."""
+    shell = _fold_shell(monkeypatch, device="cuda")
+    _fold(shell)
+    head = shell.draft_lm_head
+    hidden = torch.randn(BLOCK, TINY["hidden_size"], device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.no_grad():
+        head(hidden)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad():
+        logits = head(hidden)
+    graph.replay()
+    before = logits.clone()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    shell.post_load_weights()
+    graph.replay()
+    torch.cuda.synchronize()
+    # The refit scales the LM head by -2, so the replayed logits scale by -2.
+    torch.testing.assert_close(logits, before * -2.0)
+
+
+@needs_gpu
+def test_block_decode_with_the_folded_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The draft output skips output_adapter, and the folded head gives the unfolded logits."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    monkeypatch.delenv("TRTLLM_DFLASH_FOLD_LM_HEAD", raising=False)
+    weights = _narrow_weights()
+    drafter = _narrow_drafter().to("cuda")
+    drafter.load_weights(dict(weights))
+    generator = torch.Generator().manual_seed(7)
+    lm_head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16).to("cuda")
+    with torch.no_grad():
+        lm_head.weight.copy_(torch.randn(FOLD_VOCAB, TARGET_HIDDEN, generator=generator) * 0.05)
+    embed_tokens = torch.nn.Embedding(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16)
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed_tokens), lm_head=lm_head)
+    drafter.load_weights_from_target_model(target)
+    drafter.post_load_weights()
+    assert drafter.draft_lm_head is not lm_head
+
+    captured = torch.randn(CTX_LEN, TARGET_HIDDEN * NUM_CAPTURE, generator=generator) * 0.5
+    noise_embedding = torch.randn(BLOCK, TARGET_HIDDEN, generator=generator) * 0.5
+    out = _run_block_decode(drafter, captured, noise_embedding)
+    assert out.shape == (BLOCK, TINY["hidden_size"])
+
+    hidden = out.to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        folded_logits = drafter.draft_lm_head(hidden).float()
+        unfolded_logits = lm_head(drafter.output_adapter(hidden)).float()
+    torch.testing.assert_close(folded_logits, unfolded_logits, atol=2e-2, rtol=2e-2)

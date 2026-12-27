@@ -8,9 +8,12 @@ import inspect
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import MultistepDecodeGraph
 
 from tensorrt_llm._profiler import MetadataValue, record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -76,7 +79,10 @@ from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_cache_manager
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
-from tensorrt_llm._torch.speculative.interface import one_model_sampling_mode
+from tensorrt_llm._torch.speculative.interface import (
+    NONFINITE_REQUEST_FLAGS_KEY,
+    one_model_sampling_mode,
+)
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
     with_model_extra_attrs,
@@ -301,6 +307,7 @@ class DecoderRunner(ScheduledModelRunner):
                     early_copy=self.runtime_hooks.pack_early_copy,
                     step_epoch=self.runtime_hooks.pack_step_epoch,
                     prologue_op=self.runtime_hooks.pack_prologue_op,
+                    numa_local_pinned_buffers=self.runtime_hooks.numa_local_pinned_buffers,
                 )
         if self._step_pack is not None and self._step_pack.parallel_scatter:
             logger.info("[M3 host] step-input pack: parallel scatter for non-overlapping copies")
@@ -323,7 +330,11 @@ class DecoderRunner(ScheduledModelRunner):
         self.copy_plan = copy_plan_of(model)
         check_one_copy_path(model, self.copy_plan, self.runtime_hooks)
         self._copier = (
-            DeviceCopier(self.copy_plan, torch.device("cuda", torch.cuda.current_device()))
+            DeviceCopier(
+                self.copy_plan,
+                torch.device("cuda", torch.cuda.current_device()),
+                numa_local_pinned_buffers=self.runtime_hooks.numa_local_pinned_buffers,
+            )
             if self.copy_plan
             else None
         )
@@ -574,7 +585,7 @@ class DecoderRunner(ScheduledModelRunner):
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
-            self._host_uploader.synchronize()
+            self._host_uploader.clear()
         if self._h2d_cache is not None:
             # Its shadows keep destinations' storages alive; clear before the
             # graphs' private metadata buffers are released below.
@@ -795,6 +806,8 @@ class DecoderRunner(ScheduledModelRunner):
         is_dummy: bool,
     ) -> Any:
         scheduled_requests = forward_inputs.batch
+        if self.cuda_graph_runner is not None and self.cuda_graph_runner.multistep_enabled:
+            self.cuda_graph_runner.last_multistep_replay_key = None
         if (
             getattr(self._inputs, "_dspark_context_worker", False)
             and not is_dummy
@@ -991,68 +1004,67 @@ class DecoderRunner(ScheduledModelRunner):
                 and not self.cuda_graph_runner.needs_capture(key)
             ):
                 device_copy.begin()
-            with self._cuda_graph_metadata_prepare_scope(
-                attn_metadata,
-                key,
-                execution_requests,
-                execution_promoted_context_ids,
-                enable_spec_decode=enable_spec_decode,
-            ):
-                prepared = self._inputs.prepare_inputs(
-                    execution_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    cache_indirection_buffer,
-                    resource_manager,
-                    can_run_graph,
-                    execution_promoted_context_ids,
-                    use_lora_graph=use_lora_graph,
-                    enable_spec_decode=enable_spec_decode,
-                    runtime_draft_len=runtime_draft_len,
-                    is_dummy=is_dummy,
-                    gather_context_logits=gather_context_logits,
-                )
-            observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
-            if observe_step_contexts is not None:
-                # Every rank's context requests from this forward's count exchange (promoted final
-                # contexts included), this rank's promoted ones and every rank's tokens as the MoE
-                # launch takes them, before the balancer's iteration begins and before any MoE
-                # layer runs.
-                observe_step_contexts(
-                    self._inputs.step_contexts,
-                    promoted=len(execution_promoted_context_ids),
-                    tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
-                    execution_tokens=prepared.kwargs["input_ids"].size(dim=0),
-                )
-            if self._step_pack is not None and self._step_pack.issue_after_prepare:
-                # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
-                step_inputs.flush()
-            inputs = prepared.kwargs
-            runtime_draft_len = prepared.runtime_draft_len
-            if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
-                # The warmup expert placement counts only the live rows (no attention-DP
-                # dummies or graph padding) and, with min_pos, rows far into their response.
-                moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
-            # A drafter that keeps its context KV in the target's KV cache manager binds this step's
-            # requests to their draft pages from host state, so outside CUDA graphs.
             spec_worker = None
-            if spec_metadata is not None:
-                speculative_model = get_speculative_model(self._model)
-                spec_worker = getattr(speculative_model, "spec_worker", None)
-                if spec_worker is not None:
-                    draft_model = getattr(speculative_model, "draft_model", None)
-                    spec_worker.prepare_capture(draft_model, spec_metadata)
-                    spec_worker.prepare_managed_draft_cache(
-                        draft_model,
-                        spec_metadata,
+            try:
+                with self._cuda_graph_metadata_prepare_scope(
+                    attn_metadata,
+                    key,
+                    execution_requests,
+                    execution_promoted_context_ids,
+                    enable_spec_decode=enable_spec_decode,
+                ):
+                    prepared = self._inputs.prepare_inputs(
+                        execution_requests,
+                        kv_cache_manager,
                         attn_metadata,
+                        spec_metadata,
+                        new_tensors_device,
+                        cache_indirection_buffer,
                         resource_manager,
+                        can_run_graph,
+                        execution_promoted_context_ids,
+                        use_lora_graph=use_lora_graph,
+                        enable_spec_decode=enable_spec_decode,
+                        runtime_draft_len=runtime_draft_len,
+                        is_dummy=is_dummy,
+                        gather_context_logits=gather_context_logits,
                     )
-            if execution_promoted_context_ids:
-                self._inputs.record_promoted_iter_states(scheduled_requests)
-            self._inputs.record_input_copy()
+                observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
+                if observe_step_contexts is not None:
+                    # Every rank's context requests from this forward's count exchange (promoted final
+                    # contexts included), this rank's promoted ones and every rank's tokens as the MoE
+                    # launch takes them, before the balancer's iteration begins and before any MoE
+                    # layer runs.
+                    observe_step_contexts(
+                        self._inputs.step_contexts,
+                        promoted=len(execution_promoted_context_ids),
+                        tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
+                        execution_tokens=prepared.kwargs["input_ids"].size(dim=0),
+                    )
+                inputs = prepared.kwargs
+                runtime_draft_len = prepared.runtime_draft_len
+                if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
+                    # The warmup expert placement counts only the live rows (no attention-DP
+                    # dummies or graph padding) and, with min_pos, rows far into their response.
+                    moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
+                # A drafter that keeps its context KV in the target's KV cache manager binds this step's
+                # requests to their draft pages from host state, so outside CUDA graphs.
+                if spec_metadata is not None:
+                    speculative_model = get_speculative_model(self._model)
+                    spec_worker = getattr(speculative_model, "spec_worker", None)
+                    if spec_worker is not None:
+                        draft_model = getattr(speculative_model, "draft_model", None)
+                        spec_worker.prepare_capture(draft_model, spec_metadata)
+                        spec_worker.prepare_managed_draft_cache(
+                            draft_model,
+                            spec_metadata,
+                            attn_metadata,
+                            resource_manager,
+                        )
+                if execution_promoted_context_ids:
+                    self._inputs.record_promoted_iter_states(scheduled_requests)
+            finally:
+                self._inputs.record_input_copy()
 
             if (
                 can_run_graph
@@ -1660,6 +1672,71 @@ class DecoderRunner(ScheduledModelRunner):
     def steady_mtp_reads_output_rows(self) -> bool:
         """Whether steady MTP graph prepare can read the previous step's output rows."""
         return self._graphs.enabled and self._inputs.steady_decode_prepare_enabled
+
+    def prepare_multistep_decode(
+        self, request: LlmRequest, outputs: dict[str, Any], followups: int
+    ) -> "MultistepDecodeGraph | None":
+        """Prepare a single-request CUDA graph chain from this iteration's replay."""
+        from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import (
+            DecodeGraphInputs,
+            DecodeGraphOutputs,
+        )
+
+        graphs = self.cuda_graph_runner
+        key = graphs.last_multistep_replay_key if graphs is not None else None
+        if key is None or outputs.get("verify_lens") is not None:
+            logger.info_once(
+                "Multi-step graph requires a full decode replay",
+                key="multistep_requires_full_replay",
+            )
+            return None
+        if tuple(graphs.graph_metadata[key]["attn_metadata"].request_ids) != (
+            request.py_request_id,
+        ):
+            logger.info_once(
+                "Multi-step graph requires metadata for the current request",
+                key="multistep_requires_current_request",
+            )
+            return None
+        width = key.draft_len + 1
+        result = DecodeGraphOutputs(
+            tokens=outputs["new_tokens"].view(-1),
+            next_tokens=outputs["next_new_tokens"].view(-1),
+            draft_tokens=outputs["next_draft_tokens"].view(-1),
+            accepted=outputs["new_tokens_lens"].view(-1),
+            nonfinite=outputs.get(NONFINITE_REQUEST_FLAGS_KEY),
+        )
+        if (
+            result.tokens.numel() != width
+            or result.next_tokens.numel() != width
+            or result.draft_tokens.numel() != width - 1
+            or result.accepted.numel() != 1
+        ):
+            logger.info_once(
+                "Multi-step graph requires fixed-width sampler outputs",
+                key="multistep_requires_uniform_outputs",
+            )
+            return None
+        bindings = DecodeGraphInputs(
+            input_ids=graphs.shared_static_tensors["input_ids"][:width],
+            draft_tokens=self._buffers.draft_tokens_cuda.view(-1)[: width - 1],
+            position_offsets=self._buffers.previous_pos_id_offsets_cuda[:width],
+            kv_offsets=self._buffers.previous_kv_lens_offsets_cuda[:1],
+        )
+        # Modeling V2 updates the Engram lookback inside the decode child.
+        tensors = (
+            bindings.input_ids,
+            bindings.draft_tokens,
+            bindings.position_offsets,
+            bindings.kv_offsets,
+            result.tokens,
+            result.next_tokens,
+            result.draft_tokens,
+            result.accepted,
+        )
+        if result.nonfinite is not None:
+            tensors += (result.nonfinite,)
+        return graphs.prepare_multistep_chain(bindings, result, tensors, followups)
 
     @property
     def previous_request_ids(self):

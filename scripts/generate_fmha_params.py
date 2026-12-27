@@ -639,6 +639,9 @@ def _read_expression(schema: Schema, field_: Field) -> str:
         cpp = _ENUM_CPP[base]
         if cpp == "std::int64_t":
             return f"opt<std::int64_t>({source})" if optional else f"get<std::int64_t>({source})"
+        if optional and base == "DataType":
+            # DataType is a registered nanobind enum, so opt can read it directly.
+            return f"opt<{cpp}>({source})"
         if optional:
             raise ValueError(f"{field_.name}: Optional enums are not supported")
         return f"static_cast<{cpp}>(get<std::int64_t>({source}))"

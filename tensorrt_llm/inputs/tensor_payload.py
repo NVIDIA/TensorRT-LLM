@@ -506,6 +506,32 @@ def _check_values(tensor: torch.Tensor, max_abs: float) -> None:
             raise ValueError(f"Tensor payload holds NaN, Inf or values outside +-{max_abs}.")
 
 
+def base64_encoded_len(num_bytes: int) -> int:
+    """Return the length of the padded base64 encoding of ``num_bytes`` bytes."""
+    return 4 * ((num_bytes + 2) // 3)
+
+
+def max_base64_line_breaks(num_chars: int) -> int:
+    """Return the most line-break characters MIME-wrapped base64 text of ``num_chars`` holds.
+
+    Line wrapping adds up to two characters per 76.
+    """
+    return num_chars // 38 + 2
+
+
+def base64_char_limit(max_bytes: int, num_payloads: int = 1) -> int:
+    """Return the most base64 characters payloads may hold under ``max_bytes``.
+
+    The limit allows for the padding and MIME line breaks of each of the
+    ``num_payloads`` payloads.
+    """
+    if num_payloads <= 0:
+        return 0
+    extra = 2 * (num_payloads - 1)
+    encoded_limit = base64_encoded_len(max_bytes + extra)
+    return encoded_limit + max_base64_line_breaks(encoded_limit) + extra
+
+
 def load_base64_tensor(
     data: str, *, max_bytes: int, max_abs: Optional[float] = None
 ) -> torch.Tensor:
@@ -556,9 +582,8 @@ def load_base64_tensor_sized(
         )
     if not isinstance(data, str):
         raise TypeError(f"Tensor payload must be a base64 string, got {type(data).__name__}.")
-    encoded_limit = 4 * ((max_bytes + 2) // 3)
-    # Line-wrapped (MIME style) text adds up to two characters per 76.
-    if len(data) > encoded_limit + encoded_limit // 38 + 2:
+    encoded_limit = base64_encoded_len(max_bytes)
+    if len(data) > base64_char_limit(max_bytes):
         raise ValueError(
             f"Tensor payload is {len(data)} base64 characters, over the {max_bytes}-byte limit."
         )
@@ -614,4 +639,14 @@ async def async_load_base64_tensor(
     kwargs = {} if max_abs is None else {"max_abs": max_abs}
     return await BaseMediaIO._run_in_executor(
         load_base64_tensor, data, max_bytes=max_bytes, **kwargs
+    )
+
+
+async def async_load_base64_tensor_sized(
+    data: str, *, max_bytes: int, max_abs: Optional[float] = None
+) -> tuple[torch.Tensor, int]:
+    """Run :func:`load_base64_tensor_sized` off the event loop, as :func:`async_load_base64_tensor` does."""
+    kwargs = {} if max_abs is None else {"max_abs": max_abs}
+    return await BaseMediaIO._run_in_executor(
+        load_base64_tensor_sized, data, max_bytes=max_bytes, **kwargs
     )

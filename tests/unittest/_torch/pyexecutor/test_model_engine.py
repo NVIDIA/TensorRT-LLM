@@ -259,6 +259,157 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
                     expected.insert(0, call._release_model_owned_cuda_graphs())
                 self.assertEqual(engine.method_calls, expected)
 
+    @pytest.mark.cpu_only
+    def test_teardown_releases_dflash_dsv41_peft_and_preserves_reusable_spec_managers(self) -> None:
+        from tensorrt_llm._torch.models.deepseekv41_decoder_graph import PassGraphPool, _PassGraph
+        from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41Model
+        from tensorrt_llm._torch.pyexecutor.resource_manager import PeftCacheManager
+        from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+        from tensorrt_llm._torch.speculative.eagle3 import (
+            Eagle3OneModelDynamicTreeResourceManager,
+            Eagle3ResourceManager,
+        )
+        from tensorrt_llm._torch.speculative.mtp import MTPHiddenStatesManager
+
+        # 1. DFlashWorker.release_ctx_buffers clears both paged and dense arenas and resets init flag.
+        worker = object.__new__(DFlashWorker)
+        worker._ctx_buf_inited = True
+        worker._ctx_kv_manager = object()
+        worker._ctx_kv_buf = torch.empty(8)
+        worker._ctx_k_buf = torch.empty(8)
+        worker._ctx_v_buf = torch.empty(8)
+        worker._ctx_kv_ptrs = torch.empty(2)
+        worker._ctx_page_table = torch.empty(2)
+        worker._ctx_kv_indptr = torch.empty(2)
+        worker._ctx_kv_last_page_len = torch.empty(2)
+        worker._ctx_block_tables = torch.empty(2)
+        worker._ctx_block_tables_read = torch.empty(2)
+        worker._ctx_block_counts = torch.empty(2)
+        worker.release_ctx_buffers()
+        self.assertFalse(worker._ctx_buf_inited)
+        for attr in (
+            "_ctx_kv_manager",
+            "_ctx_kv_buf",
+            "_ctx_k_buf",
+            "_ctx_v_buf",
+            "_ctx_kv_ptrs",
+            "_ctx_page_table",
+            "_ctx_kv_indptr",
+            "_ctx_kv_last_page_len",
+            "_ctx_block_tables",
+            "_ctx_block_tables_read",
+            "_ctx_block_counts",
+        ):
+            self.assertIsNone(getattr(worker, attr))
+
+        # 2. DeepseekV41Model.clear_blocks_cuda_graph resets encoder/decoder pass graphs and releases pool.
+        released_owners: list[object] = []
+        abandoned_owners: list[object] = []
+        pool = PassGraphPool()
+        pool._handle = (9, 1)
+        pool._holders = 2
+        enc_graph = object.__new__(_PassGraph)
+        dec_graph = object.__new__(_PassGraph)
+        for g in (enc_graph, dec_graph):
+            g._pool_source = pool
+            g._pool = (9, 1)
+            g._graphs = {64: SimpleNamespace(graph=Mock())}
+            g._inputs = (torch.empty(2),)
+            g._row_ids = torch.empty(2)
+            g._live_rows = torch.empty(1)
+        dsv41 = object.__new__(DeepseekV41Model)
+        dsv41._encoder_pass_graph = enc_graph
+        dsv41._decoder_pass_graph = dec_graph
+        with patch(
+            "tensorrt_llm._torch.nccl_window_graph.release_nccl_window_graph_owner",
+            side_effect=released_owners.append,
+        ):
+            dsv41.clear_blocks_cuda_graph(release_nccl_window_owners=True)
+        self.assertEqual(released_owners, [(9, 1)])
+        self.assertIsNone(pool._handle)
+        self.assertEqual(pool._holders, 0)
+        for g in (enc_graph, dec_graph):
+            self.assertEqual(g._graphs, {})
+            self.assertIsNone(g._inputs)
+            self.assertIsNone(g._pool)
+
+        # Sticky abandonment: if one holder abandons while another still holds the pool,
+        # the final normal release must abandon rather than collectively release the owner.
+        from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.prefill_graphs import (
+            PassGraphPool as Dep2PassGraphPool,
+        )
+
+        for pool_cls, handle in ((PassGraphPool, (9, 2)), (Dep2PassGraphPool, (9, 3))):
+            released_owners.clear()
+            abandoned_owners.clear()
+            shared_pool = pool_cls()
+            shared_pool._handle = handle
+            shared_pool._holders = 2
+            with (
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.release_nccl_window_graph_owner",
+                    side_effect=released_owners.append,
+                ),
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.abandon_nccl_window_graph_owner",
+                    side_effect=abandoned_owners.append,
+                ),
+            ):
+                shared_pool.release(
+                    release_nccl_window_owners=False, abandon_nccl_window_owners=True
+                )
+                self.assertEqual(released_owners, [])
+                self.assertEqual(abandoned_owners, [])
+                shared_pool.release(release_nccl_window_owners=True)
+            self.assertEqual(released_owners, [])
+            self.assertEqual(abandoned_owners, [handle])
+            self.assertFalse(shared_pool._abandoned)
+
+        # 3. PeftCacheManager drops C++ handles on shutdown; cross-phase spec managers stay reusable.
+        peft = object.__new__(PeftCacheManager)
+        peft.impl = object()
+        peft._batch_peft_table = {1: []}
+        lora_mgr = SimpleNamespace(_cpp_peft_cache_manager=peft.impl)
+        peft._lora_manager = lora_mgr
+        peft.shutdown()
+        self.assertIsNone(peft.impl)
+        self.assertIsNone(peft._lora_manager)
+        self.assertIsNone(peft._batch_peft_table)
+        self.assertIsNone(lora_mgr._cpp_peft_cache_manager)
+
+        e3_hidden = torch.empty(4)
+        e3_indices = torch.empty(4)
+        e3 = object.__new__(Eagle3ResourceManager)
+        e3.sa_manager = Mock()
+        e3.hidden_states = e3_hidden
+        e3.batch_indices_cuda = e3_indices
+        e3.shutdown()
+        e3.sa_manager.shutdown.assert_called_once_with()
+        self.assertIs(e3.hidden_states, e3_hidden)
+        self.assertIs(e3.batch_indices_cuda, e3_indices)
+
+        e3_tree_hidden = torch.empty(4)
+        e3_tree_indices = torch.empty(4)
+        e3_tree_mgr = object()
+        e3_tree = object.__new__(Eagle3OneModelDynamicTreeResourceManager)
+        e3_tree.hidden_states = e3_tree_hidden
+        e3_tree.batch_indices_cuda = e3_tree_indices
+        e3_tree.spec_tree_manager = e3_tree_mgr
+        e3_tree.shutdown()
+        self.assertIs(e3_tree.hidden_states, e3_tree_hidden)
+        self.assertIs(e3_tree.batch_indices_cuda, e3_tree_indices)
+        self.assertIs(e3_tree.spec_tree_manager, e3_tree_mgr)
+
+        mtp_pool = torch.empty(4)
+        mtp = object.__new__(MTPHiddenStatesManager)
+        mtp.slot_manager = Mock()
+        mtp.sa_manager = Mock()
+        mtp.mtp_past_hidden_states_pool = mtp_pool
+        mtp.shutdown()
+        mtp.slot_manager.shutdown.assert_called_once_with()
+        mtp.sa_manager.shutdown.assert_called_once_with()
+        self.assertIs(mtp.mtp_past_hidden_states_pool, mtp_pool)
+
 
 class DecoderForwardTestCase(unittest.TestCase):
     def _make_engine(
@@ -992,7 +1143,17 @@ class ModelEngineTestCase(unittest.TestCase):
             torch_compile_bypass=nullcontext,
             context_promotion_supported=True,
         )
-        decoder._metadata = SimpleNamespace(attn_metadata=Mock())
+        spec_metadata = Mock()
+        decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=spec_metadata)
+        from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+        h2d_cache = Mock()
+        host_uploader = Mock()
+        spec_worker = Mock(spec=DFlashWorker)
+        decoder._h2d_cache = h2d_cache
+        decoder._host_uploader = host_uploader
+        decoder._model = SimpleNamespace(spec_worker=spec_worker)
+        engine.model = SimpleNamespace(modules=lambda: ())
 
         engine.wait_for_input_copy()
         engine.release_executor_resources(release_model_owned_graphs=False)
@@ -1002,7 +1163,16 @@ class ModelEngineTestCase(unittest.TestCase):
         decoder._graphs.breakable_cuda_graph_runner.clear.assert_called_once_with(
             release_nccl_window_owners=True
         )
+        host_uploader.clear.assert_called_once_with()
+        h2d_cache.clear.assert_called_once_with()
         self.assertIsNone(decoder.attn_metadata)
+        self.assertIs(decoder.spec_metadata, spec_metadata)
+        spec_worker.release_ctx_buffers.assert_not_called()
+
+        # Terminal release (release_model_owned_graphs=True) also clears spec_metadata and spec worker ctx buffers.
+        engine.release_executor_resources(release_model_owned_graphs=True)
+        self.assertIsNone(decoder.spec_metadata)
+        spec_worker.release_ctx_buffers.assert_called_once_with()
 
     def test_position_id_preparation(self) -> None:
         (model_engine, kv_cache_manager) = self.enterContext(create_model_engine_and_kvcache())

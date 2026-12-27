@@ -341,12 +341,12 @@ class InputTransformKernel(_SpatialTransformKernel):
             buf = cute.make_rmem_tensor((CHANNELS_PER_VECTOR,), self.dtype)
             buf.fill(0.0)
             if inside:
-                buf.store(src[(None, src_vec)].load())
+                buf.store(cute.slice_(src, (None, src_vec)).load())
             bufs.append(buf)
         for step in cutlass.range_constexpr((total + THREADS - 1) // THREADS):
             slot = tid + step * THREADS
             if slot < total:
-                win[(None, slot)].store(bufs[step].load())
+                cute.slice_(win, (None, slot)).store(bufs[step].load())
         cute.arch.sync_threads()
         return flat_view(smem, 2)
 
@@ -382,7 +382,7 @@ class InputTransformKernel(_SpatialTransformKernel):
                 buf = cute.make_rmem_tensor((lanes,), self.dtype)
                 buf.fill(0.0)
                 if inside:
-                    buf.store(src[(None, src_vec)].load())
+                    buf.store(cute.slice_(src, (None, src_vec)).load())
                 window.append(buf)
         return [[window[a * size + b].load().to(Float32) for b in range(size)] for a in range(size)]
 
@@ -497,7 +497,7 @@ class OutputTransformKernel(_SpatialTransformKernel):
             # The bias first: its load does not wait for the coordinate addresses.
             bias = None
             if cutlass.const_expr(self.has_bias):
-                bias = gb[(None, cv)].load().to(Float32)
+                bias = cute.slice_(gb, (None, cv)).load().to(Float32)
             tile = Int64(i - row0) * tw + j
             row = self._component_row(comp, pair, pairs, tile, tiles)
             first = row * cvec + cv

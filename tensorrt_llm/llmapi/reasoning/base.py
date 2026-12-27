@@ -38,6 +38,12 @@ class BaseReasoningParser(ABC):
     # Omit a terminal tokenizer EOS token from decoded text when this parser
     # disables ``skip_special_tokens`` and does not strip EOS in text parsing.
     omit_chat_eos: ClassVar[bool] = False
+    # Token sequences the model must not write at the reasoning block the
+    # prompt opens, as text the tokenizer encodes: the last token of an entry
+    # is banned where the tokens before it end the sequence, the prompt
+    # included. The chat endpoint adds them to a request's bad words where the
+    # deployment applies bad words on the device (``add_thinking_bad_words``).
+    thinking_bad_words: ClassVar[tuple[str, ...]] = ()
 
     # Opt in on parsers whose template prefills the reasoning marker into the
     # prompt and that select their mode from `enable_thinking`. Only those can

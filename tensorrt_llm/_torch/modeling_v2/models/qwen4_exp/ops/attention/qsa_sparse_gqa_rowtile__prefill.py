@@ -1264,7 +1264,7 @@ def _block_plan(selected_tokens, query_positions, request_indices, block_table, 
     fn(selected_tokens, *ptrs, *scalars)
 
 
-@triton.jit(do_not_specialize=["rows", "NUM_CACHE_PAGES", "NUM_REQUESTS"])
+@triton.jit(do_not_specialize=["rows", "NUM_CACHE_PAGES", "NUM_REQUESTS", "LONE_PROGRAMS"])
 def _rowtile_lone_kernel(
     q, k_cache, v_cache, block_table, selected_tokens, request_indices, row_info,
     lone_rows, lone_count, output, softmax_scale, rows,

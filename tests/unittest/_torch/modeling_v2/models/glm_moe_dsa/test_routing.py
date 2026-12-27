@@ -1011,6 +1011,8 @@ def test_tep4_requires_indexer_schedule(
         resolved = modeling_v2_resolve(model_config, _llm_args("auto"))
         assert _qualified(resolved) == _TEP4_TARGET
         assert modeling_v2_resolve(model_config, _llm_args("require")) is resolved
+        model_config.moe_disable_finalize_fusion = True
+        assert modeling_v2_resolve(model_config, _llm_args("auto")) is None
         return
     assert modeling_v2_resolve(model_config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match=re.escape(missed)):

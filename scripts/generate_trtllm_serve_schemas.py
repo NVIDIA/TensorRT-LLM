@@ -140,11 +140,17 @@ def _dwdp_launch_rules() -> list[dict]:
     to runtime validation, so no rule requires a field.
     """
 
-    def when(dwdp: dict, **then: dict) -> dict:
+    def when(
+        dwdp: dict,
+        *,
+        if_props: dict[str, dict] | None = None,
+        if_required: tuple[str, ...] = (),
+        **then: dict,
+    ) -> dict:
         return {
             "if": {
-                "properties": {"dwdp_config": {"type": "object", **dwdp}},
-                "required": ["dwdp_config"],
+                "properties": {"dwdp_config": {"type": "object", **dwdp}, **(if_props or {})},
+                "required": ["dwdp_config", *if_required],
             },
             "then": {"properties": then},
         }
@@ -156,6 +162,15 @@ def _dwdp_launch_rules() -> list[dict]:
         }
 
     unset = {"type": "null"}
+    standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
+    dspark_context_kv_only = {
+        "type": "object",
+        "properties": {
+            "decoding_type": {"const": "DSpark"},
+            "context_kv_only": {"const": True},
+        },
+        "required": ["decoding_type", "context_kv_only"],
+    }
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -174,10 +189,10 @@ def _dwdp_launch_rules() -> list[dict]:
             prefill_cuda_graph_backend={"const": "disabled"},
             sleep_config=unset,
             lora_config=unset,
-            speculative_config=unset,
+            speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
-            context_parallel_size={"const": 1},
+            context_parallel_size={"minimum": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -185,10 +200,42 @@ def _dwdp_launch_rules() -> list[dict]:
             tensor_parallel_size={"const": 1},
             disable_overlap_scheduler={"const": True},
         ),
-        # Standalone on an attention-DP instance.
+        # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
         when(
-            dwdp_fields(("enable_experts",), enable_experts=False),
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"minimum": 2}},
+            if_required=("context_parallel_size",),
+            cp_config={
+                "type": "object",
+                "properties": {"cp_type": {"const": "ULYSSES"}},
+            },
+            enable_attention_dp={"const": False},
+            tensor_parallel_size={"const": 1},
+        ),
+        # Standalone with context_parallel_size explicitly 1: attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"const": 1}},
+            if_required=("context_parallel_size",),
             tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
+        # Standalone with attention DP enabled (including when context_parallel_size is omitted
+        # or inherited in a disaggregated worker): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"enable_attention_dp": {"const": True}},
+            if_required=("enable_attention_dp",),
+            context_parallel_size={"const": 1},
+            tensor_parallel_size={"minimum": 2},
+        ),
+        # Standalone with tensor_parallel_size > 1 (including when context_parallel_size is
+        # omitted or inherited): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"tensor_parallel_size": {"minimum": 2}},
+            if_required=("tensor_parallel_size",),
+            context_parallel_size={"const": 1},
             enable_attention_dp={"const": True},
         ),
     ]
@@ -275,22 +322,37 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
-    # RemoteCacheConfig.validate_remote_cache().
+    # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
         {"required": ["level"], "properties": {"level": {"type": "object"}}},
     ]
-    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release().
+    for branch in definitions["RemoteDonorConfig"]["properties"]["ranks"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # KvCacheConfig.validate_remote_cache_config(), validate_defer_generation_only_release(),
+    # and validate_v2_host_scheduling_options().
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
             when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            when(_is_set_to("disagg_gen_prealloc_tokens", {"exclusiveMinimum": 0}), kv_v2),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
                     "properties": {
                         "disk_cache_size": {"enum": [0, None]},
+                        "enable_kv_pool_rebalance": {"not": {"const": True}},
+                    }
+                },
+            ),
+            # validate_mamba_snapshot_offsets(): KDA 2FP4 replay.
+            when(
+                _is_set_to("mamba_state_config", _is_set_to("kda_2fp4_replay", {"const": True})),
+                {
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
                         "enable_kv_pool_rebalance": {"not": {"const": True}},
                     }
                 },
@@ -306,6 +368,11 @@ def _cross_field_rules(definitions: dict) -> None:
     )
     # AttentionDpConfig.validate_attention_dp_config().
     home_wait = _is_set_to("kv_cache_routing_home_wait_rounds", {"type": "integer"})
+    work_aware_exclusive = (
+        "enable_kv_cache_aware_routing",
+        "kv_cache_routing_conversation_affinity",
+        "enable_kv_balanced_admission",
+    )
     definitions["AttentionDpConfig"].setdefault("allOf", []).extend(
         [
             when(home_wait, _is_set_to("kv_cache_routing_conversation_affinity", {"const": True})),
@@ -316,6 +383,11 @@ def _cross_field_rules(definitions: dict) -> None:
                         "kv_cache_routing_strict_conversation_affinity": {"not": {"const": True}}
                     }
                 },
+            ),
+            # enable_work_aware_routing excludes the other routing modes.
+            when(
+                _is_set_to("enable_work_aware_routing", {"const": True}),
+                {"properties": {name: {"not": {"const": True}} for name in work_aware_exclusive}},
             ),
         ]
     )
@@ -553,6 +625,13 @@ def _serve_schema() -> dict:
             "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
         }
     )
+    # Mirror MoeWarmupPlacementConfig._validate_cost_min_batch_size(), including the default LPT planner.
+    schema["$defs"]["MoeWarmupPlacementConfig"].update(
+        {
+            "if": _is_set_to("cost_min_batch_size_per_rank", {"type": "integer"}),
+            "then": _is_set_to("planner", {"const": "cost"}),
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
@@ -734,13 +813,45 @@ def _serve_schema() -> dict:
     return schema
 
 
+def _whole_any_case(*tokens: str) -> str:
+    """A pattern matching a whole string equal to one of `tokens` in any case."""
+    return "^(?:" + "|".join(_any_case(token) for token in tokens) + r")$(?![\s\S])"
+
+
+def _builtin_router() -> dict:
+    """The router is a built-in one, which owns no plugin arguments.
+
+    Its type, if set, is a built-in type in any case, around the whitespace extract_router_config() strips.
+    """
+    from tensorrt_llm.llmapi.disagg_utils import BUILTIN_ROUTER_TYPES
+
+    space = _stripped_whitespace()
+    names = "|".join(_any_case(name) for name in sorted(BUILTIN_ROUTER_TYPES))
+    return {
+        "properties": {
+            "type": {"type": "string", "pattern": rf"^{space}*(?:{names}){space}*$(?![\s\S])"}
+        }
+    }
+
+
+def _shortest_previous_turn() -> dict:
+    """The queue_order value shortest_previous_turn, which extract_disagg_cfg() matches in any case."""
+    from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN
+
+    return {"type": "string", "pattern": _whole_any_case(ORDER_SHORTEST_PREVIOUS_TURN)}
+
+
 def _router_schema(router_type: dict) -> dict:
     """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
-    Mirrors extract_disagg_cfg() (``max_queue_wait_s`` needs ``max_requests_per_server``), create_router()
-    (pooling needs the ``load_balancing`` type, matched case-insensitively), PooledLoadBalancingRouter (no
-    ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0). A null value is unset, as at runtime.
+    Mirrors extract_disagg_cfg() (max_queue_wait_s needs max_requests_per_server; for a built-in
+    router, queue_order is one of the SeatPool queue orders in any case, and shortest_previous_turn
+    needs max_requests_per_server and max_queue_wait_s), create_router() (pooling needs the load_balancing type, matched
+    case-insensitively), PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1,
+    wait > 0). A null value is unset, as at runtime.
     """
+    from tensorrt_llm.serve.seat_pool import QUEUE_ORDERS
+
     pooled_type = _any_case("load_balancing")
     conversation_type = _any_case("conversation")
     falsy = [False, None, 0, "", [], {}]
@@ -773,6 +884,13 @@ def _router_schema(router_type: dict) -> dict:
                 "description": "Pooled generation dispatch: seconds after which a waiting request goes "
                 "first (needs max_requests_per_server).",
             },
+            "queue_order": {
+                "description": "Pooled generation dispatch (built-in routers): the order waiting requests get a "
+                "seat in, in any case. 'priority' (the default): highest request priority first. "
+                "'shortest_previous_turn': shortest seat time of the conversation's previous request "
+                "first, a request without one at its arrival position (needs max_requests_per_server "
+                "and max_queue_wait_s).",
+            },
         },
         "additionalProperties": True,
         "allOf": [
@@ -788,6 +906,24 @@ def _router_schema(router_type: dict) -> dict:
             {
                 "if": _is_set_to("max_queue_wait_s", {"type": "number"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
+            },
+            {
+                "if": _builtin_router(),
+                "then": {
+                    "properties": {
+                        "queue_order": {
+                            "type": ["string", "null"],
+                            "pattern": _whole_any_case(*QUEUE_ORDERS),
+                        }
+                    },
+                    "if": _is_set_to("queue_order", _shortest_previous_turn()),
+                    "then": {
+                        "allOf": [
+                            _is_set_to("max_requests_per_server", {"type": "integer"}),
+                            _is_set_to("max_queue_wait_s", {"type": "number"}),
+                        ]
+                    },
+                },
             },
             {
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
@@ -868,6 +1004,28 @@ def generate_disagg_schema() -> dict:
         {
             "if": _is_set_to("output_length_prediction", {"type": "object"}),
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
+        }
+    )
+    # Mirror extract_disagg_cfg(): the shortest-previous-turn seat order ignores the predicted priority.
+    schema["allOf"].append(
+        {
+            "if": _is_set_to("output_length_prediction", {"type": "object"}),
+            "then": {
+                "properties": {
+                    "generation_servers": {
+                        "properties": {
+                            "router": {
+                                "if": _builtin_router(),
+                                "then": {
+                                    "properties": {
+                                        "queue_order": {"not": _shortest_previous_turn()}
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
         }
     )
     _cross_field_rules(schema["$defs"])

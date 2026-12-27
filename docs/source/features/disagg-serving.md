@@ -14,6 +14,7 @@
   - [trtllm-serve](#trtllm-serve)
   - [Multiple Instances](#multiple-instances)
   - [Coordinator and Worker Fleet](#coordinator-and-worker-fleet)
+  - [DeepSeek-V4.1 host Engram sharing](#deepseek-v41-host-engram-sharing)
 - [Environment Variables](#environment-variables)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
 
@@ -379,6 +380,31 @@ This priority queue and main's GEN admission by original arrival (`TLLM_GEN_ADMI
 
 `generation_servers.router: {type: load_balancing, max_requests_per_server: 64, max_queue_wait_s: 60}` additionally holds generation requests in the orchestrator until a server has a free seat (fewer than `max_requests_per_server` active requests), in the same order, with the cap also counted from the arrival at the orchestrator. Set `max_requests_per_server` to the number of requests a generation server runs at once: its `max_batch_size` × `pipeline_parallel_size`, times `tensor_parallel_size` with `enable_attention_dp` (a seat counts requests per server URL, and an attention-DP server spreads them over its ranks). A smaller value leaves decode batch slots unused; with attention DP, `max_batch_size` alone caps the server at one rank's share. `max_queue_wait_s` requires `max_requests_per_server`. A request held there longer than the context servers' `cache_transceiver_config.kv_transfer_timeout_ms`, less a 5% margin, fails with HTTP 503. A context server with the C++ transceiver (`transceiver_runtime: CPP`) counts that timeout from its KV send, a little before the request joins the queue, and has dropped the transfer by then (the margin covers that gap); the Python transceiver (the default) holds a send that its generation peer has not asked for up to three timeouts from the send, so there the bound is conservative (with `schedule_style: generation_first` the context server waits as long for the generation side); keep `max_queue_wait_s` at or below it. The orchestrator takes the smallest value the context servers report in `/server_info` (their own `--config`), and waits without a bound when they report `null` (no timeout); until a context server reports the key, it uses `context_servers.cache_transceiver_config.kv_transfer_timeout_ms` from the disaggregated config (`null` included), default 60000, and logs a warning. A seat is released when its request finishes. In a fleet, the worker sends that release to the coordinator in the background and retries it, with backoff of up to 5 s, until the coordinator accepts it: a full release queue or an unreachable coordinator delays it but does not drop it. The coordinator reclaims a seat by itself only after 6 hours (or `TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT`, if longer; that variable cannot shorten it, since a shorter expiry would hand on the seat of a generation still streaming). A seat waits for that expiry only when its release never arrives: the orchestrator worker died or was stopped before sending it (on shutdown a worker waits 5 s for pending releases), or the coordinator rejected it as malformed. A worker that gets no reply to a `/select` sends that release too, and a `/select` still waiting for a seat when its worker's connection closes leaves the queue. The Slurm benchmark launcher (`examples/disaggregated/slurm/benchmark/submit.py`) copies its `router_config` to both roles without the generation-only keys for the context servers, and copies the context workers' `kv_transfer_timeout_ms` (`null` included) into `context_servers`.
 
+`generation_servers.router.queue_order` picks which waiting request gets a freed seat:
+
+- `priority` (the default): the order above. You can also set it explicitly, on either router.
+- `shortest_previous_turn`: the request whose conversation's previous turn held a seat for the shortest time goes first, ties in arrival order. In agentic traffic, a short tool-call turn then does not wait behind long ones.
+
+```yaml
+generation_servers:
+  router:
+    type: load_balancing
+    max_requests_per_server: 64
+    max_queue_wait_s: 30
+    queue_order: shortest_previous_turn
+```
+
+With `shortest_previous_turn`:
+
+- **Conversation.** The request's `conversation_params.conversation_id`, from the body or a session header. With `subagent_affinity_scope: both`, sub-agents share their parent's conversation. An ID generated for a single request sizes no conversation.
+- **Turn length.** The time the request held a seat, from placement to finish, streaming included. A slow client therefore makes its conversation look longer. When one conversation has several requests at once, the last to finish sets the length.
+- **Which turns count.** A turn counts when its reply ends normally, a token limit included. For chat and completions, that is the end of the stream, `data: [DONE]`, or a JSON reply. For `/v1/responses`, it is status `completed` or `incomplete`. Failed, cancelled and cut-off turns, and streams with an error event, keep the previous length.
+- **New conversations.** A request without a previous turn keeps its arrival position: no request that arrived later goes ahead of it.
+- **Wait cap.** `max_queue_wait_s` is required: requests that waited that long go first, in arrival order. They still wait for a free seat, so keep the cap at or below half of the context servers' KV transfer timeout (30 s for the default 60000 ms). The orchestrator warns about a larger cap.
+- **Limits.** It requires `max_requests_per_server`, and cannot be combined with `output_length_prediction`, since it ignores the request priority. The orchestrator keeps the lengths of the 100000 most recent conversations and does not size IDs longer than 256 characters. A custom router plugin gets `queue_order` as written.
+- **Fleets.** Give the coordinator and every worker the same `generation_servers.router` settings and release. To turn it on in a running fleet, update the workers first, then the coordinator. Until then, a worker's requests keep their arrival position, and the coordinator warns once.
+- **Untrusted clients.** A client that reuses another conversation's ID changes that conversation's length. When untrusted clients reach the server, a gateway in front of it should set or validate the ID.
+
 With prediction on, the client's conversation ID sets the generation priority. The orchestrator replaces any `priority` the client sent with the predicted one. The prediction comes from the earlier replies of the conversation named by the request's `conversation_params.conversation_id`, either sent in the body or taken from the session header (see [request headers](subagent-routing.md#request-headers)). A request without a conversation ID, or the first request of a conversation, is predicted from its prompt length and the replies of all conversations. A client that reuses another conversation's ID therefore takes that conversation's predicted priority, and its replies change that conversation's later predictions. Treat the conversation ID as untrusted input: when untrusted clients reach the server, a gateway in front of it should set or validate the ID.
 
 #### Example: implicit coordinator + 4-worker fleet
@@ -455,6 +481,96 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request. Authentication mismatches exit immediately without waiting for the timeout.
 ```
+
+### DeepSeek-V4.1 host Engram sharing
+
+The PyTorch DeepSeek-V4.1 model can share host Engram tables across nodes in
+one multi-node NVLink (MNNVL) domain. This feature is off by default.
+Generation workers load the weights and scales into host NUMA memory.
+Context GPUs read those bytes directly through a read-only CUDA mapping.
+An import avoids a second pinned host table. Context workers still read the checkpoint for verification.
+With sharing enabled, `modeling_v2: auto` selects the built-in DeepSeek-V4.1 model.
+Use `modeling_v2: "off"` to select it explicitly. The `require` mode rejects sharing before loading weights.
+
+Use the same immutable checkpoint on both workers. Both workers must run as the same user.
+The GPUs must support host NUMA virtual memory management.
+Grant both workers access to the same IMEX channel.
+Keep node-local table sharing enabled. Leave `TRTLLM_ENGRAM_DISABLE_NODE_SHARE` unset.
+Shared tables do not support in-place refit.
+
+Create a new private directory on a shared filesystem for each launch.
+Set its mode to `0700` before either worker starts.
+Use a literal absolute path without symbolic links or environment variables.
+Treat handle files as credentials. Restrict directory access to trusted workers.
+Serving infers the direction from the server role. An explicit role must match the server role.
+Outside serving, set `role: gen_export` or `role: ctx_import` in `fabric_sharing`.
+
+For generation TP4 and context TP2, add this block to the generation worker's
+`--config` file.
+
+```yaml
+engram_config:
+  fabric_sharing:
+    directory: /shared/run-42/engram
+    num_export_shards: 2
+```
+
+Use the same directory in the context worker's `--config` file.
+
+```yaml
+engram_config:
+  fabric_sharing:
+    directory: /shared/run-42/engram
+    discovery_timeout_s: 60
+```
+
+- Set `num_export_shards` on generation workers to the context table parallelism.
+  Context workers derive the count from their own Engram exchange group.
+  A combined disaggregated configuration can use one top-level `engram_config` block.
+  The launcher ignores workers with `num_instances: 0` when it resolves roles and shard counts.
+  For a generation-only launch, set `num_export_shards` explicitly.
+  With both workers active and no context attention DP, the launcher can infer the shard count from the context TP size.
+  With context attention DP, specify the generation shard count. The launcher rejects known layout conflicts before loading weights.
+  With attention DP, table parallelism is the Engram exchange group size.
+  The context table parallelism must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
+  The ranks share one allocation through POSIX file descriptors.
+- For attention DP, each Engram exchange group supplies one replica.
+  Context workers discover all matching replicas in the directory.
+  For example, 24 heads and generation DEP16 give two groups of eight ranks.
+  Each owner publishes a separate mode `0600` file after it fills the table.
+  Instances on the same node can share one owner. Its record disappears when the owner exits normally.
+  An abrupt exit can leave a stale record.
+- Start generation workers first. A context worker waits up to `discovery_timeout_s` seconds
+  for each Engram table (0 to 3600, default 60). The waits are sequential.
+  The two Flash tables can therefore wait up to 120 seconds with the default.
+  Zero checks once. This limit applies to polling. Filesystem calls, CUDA calls,
+  verification and local loading can take additional time.
+  On NFS, prefer the default close-to-open consistency. With `nocto`, allow extra time
+  for directory caching in `discovery_timeout_s`. Check the mount's `acdirmax` value (default 60 seconds).
+  Use a mount with close-to-open consistency if the total exceeds 3600 seconds.
+- The context worker orders available records by its hostname and the record name.
+  If only one publisher is ready, all readers can select it. The worker compares every weight
+  and scale byte with its checkpoint in bounded chunks. It tries other available records
+  after an invalid handle, a failed import or a mismatch. It tries each record once
+  and continues polling for new records until it verifies a table or reaches the deadline.
+  This includes replacement records from a restarted generation worker.
+- A grouped allocation can fail before the generation worker publishes a handle.
+  The owner tells the entire group to load per-rank tables. Only the local allocation can trigger
+  the existing page-cache eviction policy. Set `TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0`
+  to disable that policy. If no usable record is available by the deadline,
+  the context worker logs a warning and loads locally. Reserve host memory for this case.
+
+A generation group can span NUMA nodes. Some generation GPUs then read the other
+NUMA node's memory on every decode step. Context lookups also consume fabric bandwidth.
+Measure decode latency and prefill latency with your workload before enabling sharing in production.
+
+**Failure and restart.** Local fallback is available only during loading.
+Context workers keep reading their imported tables. A generation worker exit,
+a node failure or an IMEX restart can invalidate a mapping. Affected context workers
+can stop and lose all in-flight requests. Drain and stop context workers first.
+Restart the generation workers before restarting the affected context workers.
+Remove the launch directory after all workers exit.
+To disable sharing, omit `fabric_sharing` from `engram_config` on both sides and restart.
 
 ### DeepSeek-V4.1 DSpark context KV
 
@@ -689,6 +805,22 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 
+* `TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC` defaults to `0`. Only `1` enables it.
+  Dedicated context workers can skip generation admission, receive and cancellation collectives.
+  The executor rejects each generation-only request before scheduling. Other requests continue.
+  Use identical settings on every rank. Set `TRTLLM_DISAGG_ROLE=context` on each executor rank.
+  This role also activates other context-worker behavior. For MPI workers, set both variables in the worker configuration.
+
+  ```yaml
+  context_servers:
+    env_overrides:
+      TRTLLM_DISAGG_ROLE: context
+      TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC: "1"
+  ```
+
+  If you already use top-level `env_overrides`, move the shared settings into both server sections.
+  Leave this switch off for workers that serve both request types.
+
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
   KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`
@@ -706,6 +838,13 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 * `TRTLLM_NIXL_KVCACHE_BACKEND`: Selects the transport NIXL itself uses. Valid values are `UCX` (default) and `LIBFABRIC`; an unsupported value logs a warning and falls back to `UCX`. `LIBFABRIC` additionally requires a NIXL build carrying the libfabric plugin — see the [disaggregated serving examples](source:examples/disaggregated/README.md).
 
 * `TRTLLM_GPU_KEEPALIVE`: If set to `1`, a generation worker that is waiting at the benchmark fill gate (`TLLM_BENCHMARK_REQ_QUEUES_SIZE`) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is `0`.
+
+* `TRTLLM_SHM_POSTPROC_RELAY`: Opt-in Rank-0 shared-memory relay subprocess for local postprocess workers in the MPI/IPC `worker_main` path (`1 <= num_postprocess_workers <= 64`, Linux only). Accepts `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no` (raises `ValueError` for unrecognized values on the MPI/IPC `worker_main` path); defaults to `0` (off), keeping `FusedIpcQueue` unchanged with no extra subprocess or `/dev/shm` usage. Ignored with a warning (including unrecognized values) on RPC/Ray workers, and inactive with a warning when `TLLM_ENGINE_PROTO_MODE` is not `off` (frontend postprocessing).
+  * **Container `/dev/shm` sizing**: The ring plus a 4 KiB header is preallocated in `/dev/shm` via `posix_fallocate`. The relay child unlinks the name immediately after attaching (with Rank 0 also unlinking after the startup handshake as a fallback), leaving only a brief startup window before child attach where killing the entire job can leave a named segment behind on persistent `/dev/shm`. Because the default 64 MiB ring plus header exceeds Docker's and Kubernetes' default 64 MiB `/dev/shm`, run with `--ipc=host` or `--shm-size` with headroom (for example `--shm-size=128m`); otherwise initialization logs a warning and falls back to `FusedIpcQueue`.
+  * **Frame size and timeout limits**: Only with the relay enabled, a single serialized response larger than `capacity - 56` bytes fails that request with an `ErrorResponse` (increase `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB` if large logprobs or payloads hit this limit). Ring pushes use a fixed 5 s timeout (not configurable); a push timeout is fatal, failing all in-flight requests and recording a sticky fatal error on the executor (the worker exits when the next request arrives, and health remains green until then).
+  * **Fault isolation scope**: Each postprocess worker runs in its own single-worker pool so a crashed or exited worker, or a transport-level send stall/disconnect after the worker's first accepted delivery, isolates only that lane and routes new requests to the remaining healthy lanes (if all lanes fault, the executor stops). A `PostprocWorker` that remains alive with a blocked Python loop is not detected because its receive socket uses an unbounded libzmq receive queue (`HWM=0`, matching `FusedIpcQueue`), and final responses already handed to a worker beyond the 256-entry per-lane recovery window before a crash may receive no `ErrorResponse` (also matching `FusedIpcQueue`).
+
+* `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB`: Size in MiB of the POSIX `/dev/shm` ring when `TRTLLM_SHM_POSTPROC_RELAY=1` is enabled. Defaults to `64` (valid integer range `1`–`2048`).
 
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
@@ -773,7 +912,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.
 
 *Q. What are the limitations of disaggregated serving in TRT-LLM?*
 
-A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.
+A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ. TensorRT LLM handles the heterogeneity of the KV cache. Both phases of a request must use the same `schedule_style`. The Python transceiver refuses either mismatched pairing. An unset `schedule_style` counts as `context_first`. On a refusal it writes no KV and fails the transfer and the generation request.
 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 

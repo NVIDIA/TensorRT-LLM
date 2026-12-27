@@ -1,12 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from tensorrt_llm.scaffolding.task import Task
 
 
 @dataclass
 class MCPCallTask(Task):
+    if TYPE_CHECKING:
+        output_str: str = field(init=False)
+
     # mcp inputs
     tool_name: Optional[str] = field(default=None)
     args: Optional[dict] = field(default=None)

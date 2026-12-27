@@ -182,7 +182,11 @@ def test_middleware_snapshot_format():
 # ---------------------------------------------------------------------------
 
 
-def test_isolated_serve_env_restores_global_state(tmp_path):
+def test_isolated_serve_env_restores_global_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An inherited embeddings limit must not reach the server under test.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     environ_before = dict(os.environ)
     media_executor_before = BaseMediaIO._executor
     prometheus_dir_before = getattr(tensorrt_llm._utils, "prometheus_multiproc_dir", _MISSING)
@@ -191,11 +195,13 @@ def test_isolated_serve_env_restores_global_state(tmp_path):
 
     with isolated_serve_env(tmp_path) as env:
         env.build_openai_server(AggConfig(return_perf_metrics=True))
+        assert "TRTLLM_MM_EMBEDS_MAX_BYTES" not in os.environ
         os.environ["A2_RESTORE_SENTINEL"] = "1"
         sink = env.record_terminations()
         assert usage_lib._SESSION is not None and sink == []
 
     assert dict(os.environ) == environ_before
+    assert os.environ["TRTLLM_MM_EMBEDS_MAX_BYTES"] == "1"
     assert BaseMediaIO._executor is media_executor_before
     prometheus_dir_after = getattr(tensorrt_llm._utils, "prometheus_multiproc_dir", _MISSING)
     if prometheus_dir_before is _MISSING:

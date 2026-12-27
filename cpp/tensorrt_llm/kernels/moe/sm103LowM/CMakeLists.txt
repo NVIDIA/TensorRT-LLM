@@ -21,7 +21,7 @@ if("103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
   add_library(
     moe_sm103_lowm_src OBJECT
     sm103LowMMoeFc1.cu sm103LowMMoeFc2.cu sm103LowMRouteQuant.cu
-    sm103FastSharedFc1.cu sm103FastSharedFc2.cu)
+    sm103FastSharedFc1.cu sm103FastSharedFc2.cu sm103DraftMoe.cu)
   # These kernels emit sm_103a-specific tcgen05/TMA/NVFP4 PTX and are built only
   # for 103a-real.
   set_cuda_architectures(moe_sm103_lowm_src 103)

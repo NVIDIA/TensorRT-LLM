@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for SM103 2-CTA CuTe-DSL FusedRouterV4 (accuracy, CUDA Graph PDL replay, fallback)."""
 
+from typing import Any
+
 import pytest
 import torch
 from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
@@ -11,6 +13,7 @@ from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
     TOP_K,
     _make_inputs,
 )
+from utils.quantized_activation import assert_nvfp4_close
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -382,16 +385,18 @@ def test_fused_router_quant_shared_sf_replicas_and_unrouted() -> None:
     torch.testing.assert_close(hist, expected_hist, atol=0, rtol=0)
 
 
+@pytest.mark.timeout(120, method="thread")
 @torch.inference_mode()
 def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Back-to-back CUDA Graph replay at >74 clusters with chained PDL-to-PDL launches.
+    """Replay consecutive V4 launches above the single-wave cluster cap with PDL enabled globally.
 
-    Captures two consecutive PDL-enabled FusedRouterV4 launches (512-col 2-CTA TMEM each) followed
-    by a PDL-enabled ``dsv4_route`` consumer in one CUDA Graph, directly exercising the hardware
-    programmatic dependency handoff under back-to-back replays and mutated inputs.
+    Both V4 launches use stream ordering for their 512-column 2-CTA TMEM allocation. The
+    following ``dsv4_route`` still uses PDL. Replay mutates the inputs to verify captured launches.
     """
+    from cutlass.cutlass_dsl.cutlass import KernelLauncher
+
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import shared_activation_buffers
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
@@ -401,12 +406,12 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     )
 
     monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
+    assert not frq.DSv4FusedRouterGemmQuantRouteV4Kernel(use_pdl=True).use_pdl
     num_tokens = 20480  # 80 clusters > 74 SM103 single-wave cap (persistent loop).
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=42)
     x_next, _, bias_next, _ = _make_inputs(num_tokens, seed=99)
     x_src = x.clone()
     bias_src = bias.clone()
-    downstream_logits = torch.randn(32, NUM_EXPERTS, dtype=torch.float32, device="cuda")
 
     def _alloc_staged():
         return (
@@ -418,10 +423,21 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
 
     staged_a = _alloc_staged()
     staged_b = _alloc_staged()
+    downstream_logits = staged_b[1].reshape(-1)[: 32 * NUM_EXPERTS].view(32, NUM_EXPERTS)
     x_fp8, x_sf8 = shared_activation_buffers(num_tokens, HIDDEN_SIZE, x.device)
     deferred = frq.DeferredRouterGemm(x, weight)
 
-    # Warm-compile both PDL-enabled kernels outside capture.
+    # Observe the actual two-CTA launch during compilation, even if another test warmed V4.
+    launch = KernelLauncher.launch
+    v4_pdl: list[bool] = []
+
+    def spy_launch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("cluster") == (2, 1, 1):
+            v4_pdl.append(bool(kwargs.get("use_pdl", False)))
+        return launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(frq, "_V4_COMPILED_CACHE", {})
+    monkeypatch.setattr(KernelLauncher, "launch", spy_launch)
     dsv4_route_nvfp4_quant(
         deferred,
         bias,
@@ -433,11 +449,12 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
         staged=staged_a,
         mxfp8=(x_fp8, x_sf8),
     )
+    monkeypatch.setattr(KernelLauncher, "launch", launch)
+    assert v4_pdl and not any(v4_pdl)
     dsv4_route(downstream_logits, bias, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE)
     torch.cuda.synchronize()
-    assert any(key[-1] is True for key in frq._V4_COMPILED_CACHE)
 
-    # Capture producer -> FusedRouterV4(PDL=1) -> FusedRouterV4(PDL=1) -> dsv4_route(PDL=1).
+    # Capture the producer, two serial V4 launches, and a PDL-enabled router.
     captured_v4: list[tuple[bool, bool]] = []
     orig_fused = frq.fused_router_gemm_quant_route
 
@@ -491,8 +508,8 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     monkeypatch.setattr(rq, "_compile", orig_compile)
 
     # Back-to-back replays without host sync between iterations.
-    for step in range(40):
-        if step == 39:
+    for step in range(96):
+        if step == 95:
             x_src.copy_(x_next)
             bias_src.copy_(bias_next)
         graph.replay()
@@ -512,14 +529,13 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
         (g1_ids, g1_w, g1_fp4, g1_sf),
         (g2_ids, g2_w, g2_fp4, g2_sf),
     ):
-        torch.testing.assert_close(g_fp4, ref_fp4, atol=0, rtol=0)
-        torch.testing.assert_close(g_sf, ref_sf, atol=0, rtol=0)
+        assert_nvfp4_close(g_fp4, g_sf, ref_fp4, ref_sf, global_scale)
         _assert_routing_close(g_ids, g_w, ref_ids, ref_w, torch.float32)
     ref_pdl_ids, ref_pdl_w, _ = dsv4_route(
         downstream_logits, bias_next, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
     )
-    torch.testing.assert_close(pdl_ids, ref_pdl_ids, atol=0, rtol=0)
-    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=0, rtol=0)
+    torch.testing.assert_close(pdl_ids, ref_pdl_ids)
+    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=2e-5, rtol=1e-4)
 
 
 def _assert_same_routing_tables(

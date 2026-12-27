@@ -72,6 +72,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "sampling_shared_prefix"
 """Registry name."""
@@ -143,7 +145,7 @@ def _table_rows(metadata: "TrtllmAttentionMetadata", num_rows: int) -> torch.Ten
 
     The V2 manager keeps the table indexed by the request's slot in its index mapper.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     request_ids = metadata.request_ids
     if request_ids is None or len(request_ids) < num_rows:
         raise RuntimeError(f"{LIB_NAME}: the batch's request ids are required with KV manager V2.")
@@ -679,7 +681,7 @@ class _StepBuffers:
             shared=shared,
             empty=empty,
             staging=staging,
-            copied=torch.cuda.Event(),
+            copied=host_completion_event("fence"),
         )
 
     def upload(self, grouping: _Grouping) -> None:

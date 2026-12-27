@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression coverage for TopK dispatch during DSA metadata initialization."""
 
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -36,6 +37,7 @@ def test_topk_flags_initialized_before_buffer_allocation(
     )
     metadata.kv_cache_manager = SimpleNamespace(
         tokens_per_block=128,
+        max_seq_len=262144,
         compressed_block_sizes={},
         get_cache_indices=Mock(),
     )
@@ -62,6 +64,8 @@ def test_topk_flags_initialized_before_buffer_allocation(
 
     metadata.create_buffers_for_mla_rope_append.assert_called_once_with(capture_graph=False)
     metadata.create_buffers_for_indexer.assert_called_once_with(capture_graph=False)
+    assert metadata.get_indexer_max_seq_len() == 262144
+    assert metadata.gvr_workspace is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -112,3 +116,59 @@ def test_temporal_gvr_allocates_real_prior_buffers(num_local_layers: int) -> Non
     assert metadata.gvr_prior_indices.is_cuda
     assert torch.count_nonzero(metadata.gvr_prior_indices).item() == 0
     assert metadata.kv_lens_row_reorder_buffer.shape == (4,)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_self_sampling_workspace_shared_only_with_graph_copies() -> None:
+    """Each executor owns one workspace, even when it creates several CUDA graphs."""
+    from tensorrt_llm._torch.kernels.blackwell.top_k import (
+        gvr_topk_decode_self_sampling_host as ss_host,
+    )
+
+    def make_metadata() -> dsa_metadata.DSAtrtllmAttentionMetadata:
+        metadata = object.__new__(dsa_metadata.DSAtrtllmAttentionMetadata)
+        metadata.sparse_metadata_params = DSAMetadataParams(
+            indexer_max_chunk_size=8192,
+            max_sparse_topk=2048,
+            index_head_dim=128,
+            enable_indexer_skip=False,
+            enable_heuristic_topk=True,
+            use_cute_dsl_topk=True,
+            use_cute_dsl_paged_mqa_logits=False,
+            q_split_threshold=8192,
+            use_self_sampling_topk=True,
+        )
+        metadata.kv_cache_manager = SimpleNamespace(
+            tokens_per_block=128,
+            max_seq_len=262145,
+            compressed_block_sizes={},
+            get_cache_indices=Mock(),
+        )
+        metadata.is_cuda_graph = False
+        metadata.create_buffers_for_mla_rope_append = Mock()
+        metadata.create_buffers_for_indexer = Mock()
+        metadata.__post_init__()
+        return metadata
+
+    with (
+        patch.object(dsa_metadata.TrtllmAttentionMetadata, "__post_init__"),
+        patch.object(dsa_metadata, "IS_CUTLASS_DSL_AVAILABLE", True),
+        patch.object(dsa_metadata, "get_sm_version", return_value=100),
+    ):
+        eager = make_metadata()
+        workspace = eager.gvr_workspace
+        assert workspace is not None and workspace.is_cuda
+        assert workspace.dtype == torch.int32
+        assert workspace.nbytes == ss_host.WS_BYTES
+        assert torch.count_nonzero(workspace).item() == 0
+        assert ss_host.kernel_view(workspace) is workspace
+
+        for _ in range(2):
+            graph = copy(eager)
+            graph.is_cuda_graph = True
+            graph.__post_init__()
+            assert graph.gvr_workspace is workspace
+
+        other = make_metadata()
+        assert other.gvr_workspace is not None
+        assert other.gvr_workspace.data_ptr() != workspace.data_ptr()

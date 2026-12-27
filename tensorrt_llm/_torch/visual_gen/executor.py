@@ -1513,6 +1513,9 @@ class DiffusionRemoteClient:
             # full PipelineOutput tensor does not pin in completed_responses for
             # the process lifetime.
             self._abandoned_request_ids: Set[int] = set()
+            self._active_response_waiters: Dict[int, Set[asyncio.Task]] = {}
+            self._waiter_exit_callbacks: Dict[int, List[Callable[[], None]]] = {}
+            self._deferred_exit_callbacks: List[Callable[[], None]] = []
             # Iteration-stats tracker — populated on lifecycle events (enqueue,
             # request started, response received) and drained by
             # ``get_iteration_stats`` for the /metrics HTTP endpoint.  Mirrors
@@ -1680,6 +1683,92 @@ class DiffusionRemoteClient:
             self._iter_stats.record_enqueue(self._queued_request_count())
         return req_ids
 
+    def _get_active_response_waiters(self) -> Dict[int, Set[asyncio.Task]]:
+        return self.__dict__.setdefault("_active_response_waiters", {})
+
+    def _get_waiter_exit_callbacks(self) -> Dict[int, List[Callable[[], None]]]:
+        return self.__dict__.setdefault("_waiter_exit_callbacks", {})
+
+    def _get_deferred_exit_callbacks(self) -> List[Callable[[], None]]:
+        return self.__dict__.setdefault("_deferred_exit_callbacks", [])
+
+    def on_response_waiter_exit(self, request_id: int, callback: Callable[[], None]) -> None:
+        """Invoke ``callback`` once active ``await_responses`` waiters for ``request_id`` exit.
+
+        Must run on ``self._event_loop`` (for example via ``call_soon_threadsafe``).
+        """
+        active_waiters = self._get_active_response_waiters()
+        if active_waiters.get(request_id):
+            self._get_waiter_exit_callbacks().setdefault(request_id, []).append(callback)
+            return
+
+        # If a cancellation raced ahead of a newly scheduled ``await_responses``
+        # task's first step, give that queued task one turn to enter or cancel
+        # before concluding no waiter is active.
+        loop = self._event_loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            callback()
+            return
+
+        deferred = self._get_deferred_exit_callbacks()
+        deferred.append(callback)
+
+        def _recheck() -> None:
+            if callback not in deferred:
+                return
+            deferred.remove(callback)
+            if active_waiters.get(request_id):
+                self._get_waiter_exit_callbacks().setdefault(request_id, []).append(callback)
+            else:
+                callback()
+
+        try:
+            loop.call_soon(_recheck)
+        except RuntimeError:
+            if callback in deferred:
+                deferred.remove(callback)
+            callback()
+
+    def _cleanup_response_waiters(self, timeout: float = 1.0) -> None:
+        """Cancel active ``await_responses`` waiters before closing ``_event_loop``."""
+        active_waiters = self.__dict__.get("_active_response_waiters")
+        loop = self._event_loop
+        if active_waiters:
+            pending_tasks = {
+                task for tasks in active_waiters.values() for task in tasks if not task.done()
+            }
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks and loop is not None and not loop.is_closed():
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(
+                            asyncio.gather(*pending_tasks, return_exceptions=True),
+                            timeout=timeout,
+                        )
+                    )
+                except (asyncio.TimeoutError, RuntimeError):
+                    pass
+            active_waiters.clear()
+        self._flush_waiter_exit_callbacks()
+
+    def _flush_waiter_exit_callbacks(self) -> None:
+        pending: List[Callable[[], None]] = []
+        deferred = self.__dict__.get("_deferred_exit_callbacks")
+        if deferred:
+            pending.extend(deferred)
+            deferred.clear()
+        callbacks_by_id = self.__dict__.get("_waiter_exit_callbacks")
+        if callbacks_by_id:
+            for cbs in callbacks_by_id.values():
+                pending.extend(cbs)
+            callbacks_by_id.clear()
+        for cb in pending:
+            try:
+                cb()
+            except Exception:
+                pass
+
     async def await_responses(
         self, request_ids: Union[int, List[int]], timeout: Optional[float] = None
     ) -> Union[DiffusionResponse, List[DiffusionResponse]]:
@@ -1695,53 +1784,76 @@ class DiffusionRemoteClient:
         is_single = isinstance(request_ids, int)
         ids = [request_ids] if is_single else request_ids
 
-        if self._worker_failure is not None:
-            responses = [
-                DiffusionResponse(request_id=req_id, error_msg=self._worker_failure)
-                for req_id in ids
-            ]
-            return responses[0] if is_single else responses
+        active_waiters = self._get_active_response_waiters()
+        task = asyncio.current_task()
+        if task is not None:
+            for req_id in ids:
+                active_waiters.setdefault(req_id, set()).add(task)
 
-        start_time = time.time()
-        results = {}
-
-        while len(results) < len(ids):
-            async with self.lock:
-                for req_id in ids:
-                    if req_id in self.completed_responses:
-                        results[req_id] = self.completed_responses.pop(req_id)
-
-            # All responses collected
-            if len(results) == len(ids):
-                break
-
+        try:
             if self._worker_failure is not None:
-                for req_id in ids:
-                    if req_id not in results:
-                        results[req_id] = DiffusionResponse(
-                            request_id=req_id,
-                            error_msg=self._worker_failure,
-                        )
-                break
+                responses = [
+                    DiffusionResponse(request_id=req_id, error_msg=self._worker_failure)
+                    for req_id in ids
+                ]
+                return responses[0] if is_single else responses
 
-            # Check if overall timeout exceeded
-            if timeout is not None:
-                elapsed = time.time() - start_time
-                if elapsed >= timeout:
+            start_time = time.time()
+            results = {}
+
+            while len(results) < len(ids):
+                async with self.lock:
+                    for req_id in ids:
+                        if req_id in self.completed_responses:
+                            results[req_id] = self.completed_responses.pop(req_id)
+
+                # All responses collected
+                if len(results) == len(ids):
                     break
-                # Wait for remaining time or AWAIT_TIMEOUT, whichever is shorter
-                wait_time = min(timeout - elapsed, AWAIT_TIMEOUT)
-            else:
-                wait_time = AWAIT_TIMEOUT
 
-            try:
-                await asyncio.wait_for(self.response_event.wait(), timeout=wait_time)
-            except asyncio.TimeoutError:
-                pass
-            self.response_event.clear()
+                if self._worker_failure is not None:
+                    for req_id in ids:
+                        if req_id not in results:
+                            results[req_id] = DiffusionResponse(
+                                request_id=req_id,
+                                error_msg=self._worker_failure,
+                            )
+                    break
 
-        out = [results.get(rid) for rid in ids]
-        return out[0] if is_single else out
+                # Check if overall timeout exceeded
+                if timeout is not None:
+                    elapsed = time.time() - start_time
+                    if elapsed >= timeout:
+                        break
+                    # Wait for remaining time or AWAIT_TIMEOUT, whichever is shorter
+                    wait_time = min(timeout - elapsed, AWAIT_TIMEOUT)
+                else:
+                    wait_time = AWAIT_TIMEOUT
+
+                try:
+                    await asyncio.wait_for(self.response_event.wait(), timeout=wait_time)
+                except asyncio.TimeoutError:
+                    pass
+                self.response_event.clear()
+
+            out = [results.get(rid) for rid in ids]
+            return out[0] if is_single else out
+        finally:
+            if task is not None:
+                callbacks_by_id = self._get_waiter_exit_callbacks()
+                to_notify: List[Callable[[], None]] = []
+                for req_id in ids:
+                    waiters = active_waiters.get(req_id)
+                    if waiters is not None:
+                        waiters.discard(task)
+                        if not waiters:
+                            active_waiters.pop(req_id, None)
+                            to_notify.extend(callbacks_by_id.pop(req_id, ()))
+                for cb in to_notify:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
 
     def await_responses_sync(
         self, request_ids: Union[int, List[int]], timeout: Optional[float] = None
@@ -2032,6 +2144,7 @@ class DiffusionRemoteClient:
         try:
             self._event_loop.run_until_complete(self._serve_forever())
         finally:
+            self._cleanup_response_waiters()
             self._event_loop.close()
             logger.info("DiffusionClient: Background thread stopped")
 

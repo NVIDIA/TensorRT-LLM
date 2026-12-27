@@ -301,9 +301,24 @@ killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cach
 and which can be deleted.
 
 The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
-enabled only for the exceptions described below. The
-configured values are forwarded to dynamically spawned MPI workers.
+TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
+and JIT-share isolation mechanisms described below. The configured values are
+forwarded to dynamically spawned MPI workers.
+
+Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.
+Each worker claims an exclusive `flock`-protected `worker-<N>/{triton,inductor}`
+slot under `<path>` (or `<path>/trtllm_local_cache_<uid>` when `<path>` is a
+sticky directory such as `/tmp`). Slots are reused across launches once earlier
+workers exit, and compiler subprocesses inherit the resolved paths. Explicit
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` settings take precedence; when
+`TRTLLM_CACHE_DIR` is also set, the other unified caches continue to resolve
+under `TRTLLM_CACHE_DIR`. The local root must be owned by the user, not group-
+or world-writable (`0700`, created automatically when absent or under a sticky
+directory), on an executable mount, and under trusted ancestors; otherwise
+TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
+Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
+worker claims its own local slot while preserving explicit overrides.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its

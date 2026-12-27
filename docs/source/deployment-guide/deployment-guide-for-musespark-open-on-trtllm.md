@@ -43,7 +43,7 @@ The examples below use `/path/to/musespark-open-checkpoint` — replace it with 
 * **Guided decoding is supported** with the `xgrammar` backend (`guided_decoding_backend: xgrammar`), including JSON-schema constrained output.
 * **Speculative decoding is supported** with a DFlash2 drafter and with model-free suffix-automaton (SA) drafting; see [Speculative Decoding](#speculative-decoding) below.
 * **Agentic workloads** (long multi-turn sessions, up to the full 1M-token context) have two curated recipes; see [Agentic Workloads](#agentic-workloads) below.
-* **Disaggregated serving:** the KV cache manager v2 keeps disaggregated serving on the NIXL backend with the Python transceiver runtime, which are the defaults (`cache_transceiver_config: {backend: NIXL, transceiver_runtime: PYTHON}`); other transceiver configurations are refused at startup. Some disaggregated configurations additionally require adjusting the attention-kernel library selection with `TLLM_FMHA_LIBS=-fallback` in the server environment (this removes the fallback attention library from the default selection order). On GB300 (`SM103`, aarch64) also set `UCX_TLS=cuda_copy,cuda_ipc,sm,self,tcp` in every worker environment: with the default UCX transport list, NIXL memory registration fails at startup (`registerMem: registration failed for the specified or all potential backends`).
+* **Disaggregated serving:** the KV cache manager v2 keeps disaggregated serving on the NIXL backend with the Python transceiver runtime, which are the defaults (`cache_transceiver_config: {backend: NIXL, transceiver_runtime: PYTHON}`); other transceiver configurations are refused at startup. On GB300 (`SM103`, aarch64) also set `UCX_TLS=cuda_copy,cuda_ipc,sm,self,tcp` in every worker environment: with the default UCX transport list, NIXL memory registration fails at startup (`registerMem: registration failed for the specified or all potential backends`).
 
 ## Deployment Steps
 
@@ -189,7 +189,7 @@ Token budgets for multimodal items count against `max_num_tokens` and `max_seq_l
 
 ## Speculative Decoding
 
-Muse Spark Open supports speculative decoding with a **DFlash2 drafter** — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is [`nvidia/Muse-Spark-Open-816B-A42B-DFlash2`](https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2). `examples/musespark_open/spec_dflash.yaml` holds a typical configuration, which drafts `K = 7` tokens per step:
+Muse Spark Open supports speculative decoding with a **DFlash2 drafter** — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is [`nvidia/Muse-Spark-Open-816B-A42B-DFlash2`](https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2). The DFlash2 measurements in this guide use its revision `22e2669e` (2026-10-28). `examples/musespark_open/spec_dflash.yaml` holds a typical configuration, which drafts `K = 7` tokens per step:
 
 ```yaml
 speculative_config:
@@ -207,11 +207,11 @@ The drafter pays off up to moderate concurrency. With the benchmark in [Benchmar
 
 | Concurrency | Output throughput (tokens/s), without / with DFlash2 | TTFT p50 (s) | TPOT p50 (ms) |
 |---|---|---|---|
-| 1 | 120 / 223 | 0.23 / 0.25 | 8.2 / 4.1 |
-| 32 | 1,267 / 1,615 | 0.89 / 0.73 | 23.6 / 15.2 |
-| 256 | 2,973 / 2,774 | 0.92 / 19.5 | 83.9 / 57.0 |
+| 1 | 116 / 266 | 0.23 / 0.24 | 8.4 / 2.7 |
+| 32 | 1,349 / 1,918 | 0.88 / 0.68 | 22.7 / 13.4 |
+| 256 | 2,942 / 3,126 | 0.98 / 27.6 | 84.0 / 45.1 |
 
-At 256 concurrent requests the server is at capacity: requests wait about 19 s for their first token, and throughput drops slightly. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0, and 3.3 on SPEED-Bench coding prompts at temperature 1.0.
+These runs used commit `4b604a2ad7` of the main branch. At 256 concurrent requests the server is at capacity. Requests wait about 28 s for their first token, and throughput is only 6 % higher than without the drafter. On GB300, the mean acceptance length was 4.3 tokens per step on SPEED-Bench coding prompts at temperature 0. At temperature 1.0, it was 3.5.
 
 DFlash requires the `TRTLLM` attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.
 
@@ -293,16 +293,18 @@ speculative_config:
 
 and set `kv_cache_config.pool_ratio` to `[0.29, 0.71]`: the drafter's layers join the sliding-window group, and this ratio keeps the two groups' share of tokens as in the recipes. Draft acceptance is strict. Leave `use_rejection_sampling` unset: with these recipes it passes validation, then fails during warm-up with an index-out-of-bounds error in a gather.
 
-The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-07), with a mean acceptance length of about 2.6 tokens per step:
+The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-14) at commit `4b604a2ad7` of the main branch, with a mean acceptance length of about 2.8 tokens per step:
 
 | Sessions | Speculation | Total throughput (tokens/s/GPU) | Output speed per session (tokens/s, p50 / p90) | TTFT (s, p50 / p90) |
 |---|---|---|---|---|
-| 24 | none | 16,227 | 34.1 / 99.6 | 1.0 / 3.5 |
-| 24 | DFlash2 | 22,717 | 61.9 / 171.3 | 1.4 / 2.9 |
-| 48 | none | 27,589 | 24.8 / 70.8 | 1.3 / 3.2 |
-| 48 | DFlash2 | 28,431 | 40.2 / 106.3 | 6.2 / 20.6 |
+| 24 | none | 16,367 | 34.6 / 96.5 | 1.0 / 3.3 |
+| 24 | DFlash2 | 24,698 | 69.3 / 185.3 | 1.4 / 2.6 |
+| 48 | none | 27,741 | 25.5 / 70.4 | 1.2 / 2.9 |
+| 48 | DFlash2 | 34,036 | 42.8 / 122.3 | 2.1 / 4.1 |
 
-At 24 sessions the drafter raises throughput by 40 % and nearly doubles the median output speed, for 0.4 s more median time to first token. At 48 sessions it adds 3 % throughput while the time to first token grows five- to six-fold, so add it to the balanced recipe rather than the max-throughput one.
+At 24 sessions, the drafter raises throughput by 51 % and doubles the median output speed. The median time to first token increases by 0.4 s. At 48 sessions, the drafter raises throughput by 23 % and the median output speed by 68 %. The median time to first token increases by 0.9 s.
+
+At 48 sessions the server runs close to its capacity, so the gain depends on the acceptance length. With the drafter's earlier revision (2026-10-16), the mean acceptance length was 2.5. Throughput then stayed at the level without speculation, and the median time to first token rose to 7.6 s. To measure the acceptance length on your own traffic, set `per_request_spec_decode_stats: true` in the configuration. Each finished choice of a chat completion then has a `speculative_decoding` object, unless the request drafted no tokens. A stream sends this object only in the chunk that has the finish reason. The acceptance length of the request is `1 + total_accepted_draft_tokens / num_spec_steps`.
 
 ### Measuring with AgentX
 
@@ -447,7 +449,6 @@ Before running the benchmark, adjust `ISL` and `OSL` for the server configuratio
 * **Startup fails with a paged-context FMHA error naming head dimension 64 on `SM103`:** chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on `SM103` (`kv_cache_config.dtype: fp8`); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.
 * **CUDA out-of-memory errors:** Reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`. With DFlash2 and the default `VANILLA` drafter backend, see the batch sizes for B200 in [Speculative Decoding](#speculative-decoding); `attention_backend: TRTLLM` keeps the drafter's context in the KV cache instead.
 * **The server stops making progress (0 % GPU utilization) with speculative decoding:** if the configuration also sets `guided_decoding_backend`, remove it unless requests need structured output (see [Speculative Decoding](#speculative-decoding)).
-* **Disaggregated serving produces attention-kernel errors:** Set `TLLM_FMHA_LIBS=-fallback` in the server environment for the affected configuration.
 * **Startup refuses the cache transceiver configuration:** keep the defaults (`backend: NIXL`, `transceiver_runtime: PYTHON`); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.
 * **Model fails to load:** Make sure the checkpoint path is a complete Hugging Face-format Muse Spark Open checkpoint with its tokenizer and processor files.
 * **Tool calls or reasoning content not parsed:** Pass `--tool_parser musespark` and `--reasoning_parser musespark` on the `trtllm-serve` command line; `auto` resolves to `musespark` only for a local checkpoint directory.

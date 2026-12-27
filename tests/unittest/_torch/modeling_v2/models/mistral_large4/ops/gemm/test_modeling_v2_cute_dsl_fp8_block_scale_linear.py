@@ -22,12 +22,13 @@ from tensorrt_llm.quantization.utils.fp8_utils import get_col_major_tma_aligned_
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
-pytestmark = pytest.mark.skipif(
+_requires_sm107 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires a VR200/SM107 device",
 )
 
 
+@_requires_sm107
 @pytest.mark.parametrize("cell", op.CELLS, ids=[cell.why for cell in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fixture
     certifying(op)
@@ -49,3 +50,19 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest fix
     # FP8 products are exact in FP32; accumulation order can straddle a BF16
     # rounding boundary. Use the packed GEMM's four-element/two-RMS ULP band.
     assert_within_ulp(actual, reference, element_ulp=4, rms_ulp=2)
+
+
+@pytest.mark.cpu_only
+def test_is_valid_refuses_bad_shapes_and_scale_layout() -> None:
+    x = torch.zeros((4, 256), dtype=torch.bfloat16)
+    w = torch.zeros((128, 256), dtype=torch.float8_e4m3fn)
+    ws = torch.zeros((128 * (256 // 32),), dtype=torch.uint8)
+    op.is_valid(x, w, ws)
+    with pytest.raises(ValueError, match="contiguous 2-D bf16"):
+        op.is_valid(x.float(), w, ws)
+    with pytest.raises(ValueError, match="incompatible shapes"):
+        op.is_valid(torch.zeros((4, 128), dtype=torch.bfloat16), w, ws)
+    with pytest.raises(ValueError, match="weight_scale"):
+        op.is_valid(x, w, ws[:-1])
+    with pytest.raises(ValueError, match="weight_scale"):
+        op.is_valid(x, w, ws.to(torch.int32))

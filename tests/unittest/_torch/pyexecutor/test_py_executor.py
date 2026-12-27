@@ -43,7 +43,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
-from tensorrt_llm._torch.distributed.communicator import ReduceOp
+from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
@@ -91,6 +91,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     SerializableSchedulerOutput,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    PyMicroBatchScheduler,
     split_encoder_from_decoder_context_requests,
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
@@ -135,11 +136,12 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _on_context_chunk_end=None,
         kv_cache_manager=Mock(),
     )
 
 
-def _run_forward_step(executor, batch, new_tensors=None):
+def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
     with (
         patch(
             "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream", return_value=Mock()
@@ -149,17 +151,72 @@ def _run_forward_step(executor, batch, new_tensors=None):
         ),
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
-        return PyExecutor._forward_step(executor, batch, new_tensors)
+        return PyExecutor._forward_step(executor, batch, new_tensors, microbatch_id=microbatch_id)
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the actual intermediate-PP producer and SamplerEvent host wait.
+
+    CUDA work is substituted here; GPU ordering/liveness validation remains
+    separate. The factory arguments catch an ordinary-event regression.
+    """
+    from tensorrt_llm._torch.pyexecutor.sampler import SampleState
+
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda: operations.append("record")
+    event.synchronize.side_effect = lambda: operations.append("host-wait")
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    context_request, generation_request = object(), object()
+    batch = types.SimpleNamespace(
+        context_requests_last_chunk=[context_request], generation_requests=[generation_request]
+    )
+    start, end = object(), object()
+    perf = Mock(record_perf_events=Mock(return_value=nullcontext()))
+    executor = types.SimpleNamespace(
+        perf_manager=perf,
+        _forward_step=Mock(
+            side_effect=lambda value, *, microbatch_id=None: operations.append("forward")
+        ),
+        _update_request_states=Mock(side_effect=lambda value: operations.append("update")),
+        sampler=types.SimpleNamespace(SampleState=SampleState),
+        runtime_draft_len=0,
+    )
+
+    state = PyExecutor._forward_step_inter_pp(executor, batch, start, end)
+
+    factory.assert_called_once_with(blocking=True)
+    perf.record_perf_events.assert_called_once_with(start, end)
+    executor._forward_step.assert_called_once_with(batch, microbatch_id=None)
+    executor._update_request_states.assert_called_once_with(batch)
+    event.record.assert_called_once_with()
+    event.synchronize.assert_not_called()
+    assert state.requests == [context_request, generation_request]
+    assert state.runtime_draft_len == 0
+    assert operations == ["forward", ("event", {"blocking": True}), "record", "update"]
+
+    # The PP loop performs this exact wrapper wait before relaying a batch;
+    # do not substitute a GPU stream wait for its host completion contract.
+    state.sampler_event.synchronize()
+    event.synchronize.assert_called_once_with()
+    assert operations[-1] == "host-wait"
 
 
 @pytest.mark.parametrize(
-    ("shutdown_method", "releases_model_owned_graphs"),
+    ("shutdown_method", "releases_model_owned_graphs", "legacy"),
     [
-        ("shutdown", True),
-        ("release_resources", False),
+        ("shutdown", True, False),
+        ("release_resources", False, False),
+        ("release_resources", False, True),
     ],
 )
-def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_graphs: bool) -> None:
+def test_shutdown_graph_lifecycle(
+    shutdown_method: str, releases_model_owned_graphs: bool, legacy: bool
+) -> None:
     engine = Mock()
     executor = object.__new__(PyExecutor)
     executor._closed = False
@@ -186,7 +243,24 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
-    executor.resource_manager = types.SimpleNamespace(resource_managers={})
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
+
+    observer = (
+        Mock()
+        if legacy
+        else KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
+    )
+    bind_compression_manager(
+        observer, types.SimpleNamespace(world_size=1), Mock(spec=KVCacheManagerV2), None
+    )
+    if not legacy:
+        observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
+        observer.shutdown = Mock(wraps=observer.shutdown)
+    key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    registered = {key: observer}
+    executor.llm_args = types.SimpleNamespace(extra_resource_managers=registered)
+    executor.resource_manager = types.SimpleNamespace(resource_managers=registered.copy())
     executor.virtual_memory_pools = None
     executor.sampler = object()
     executor.dwdp_manager = None
@@ -196,11 +270,32 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     with patch("torch.cuda.is_available", return_value=False):
         getattr(executor, shutdown_method)()
 
+    if releases_model_owned_graphs:
+        observer.shutdown.assert_called_once_with()
+    else:
+        from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+
+        creator = object.__new__(KvCacheCreator)
+        creator._llm_args = executor.llm_args
+        resources = registered.copy()
+        creator.teardown_managers(resources)
+        assert key not in resources and registered[key] is observer
+        if legacy:
+            observer.shutdown.assert_called_once_with()
+        else:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
+            observer.shutdown.assert_not_called()
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once()
     executor._profile_manager.cleanup.assert_called_once()
     engine.release_executor_resources.assert_called_once_with(
         release_model_owned_graphs=releases_model_owned_graphs
     )
+    if not releases_model_owned_graphs:
+        # Failure between profiling and the next bind still ends the observer's lifetime.
+        executor.shutdown()
+        observer.shutdown.assert_called_once_with()
+        if not legacy:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -358,6 +453,57 @@ def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     _run_forward_step(executor, batch)
 
     assert calls == [("finish", batch), "handoff"]
+
+
+@pytest.mark.parametrize(
+    "case", ["first", "last", "intermediate_pp", "last_pp", "dummy", "warmup", "failed"]
+)
+def test_context_chunk_end(case):
+    engine = Mock(route_capture=None)
+    pp = case.endswith("_pp")
+    engine.forward.return_value = None if pp else {}
+    if case == "failed":
+        engine.forward.side_effect = ValueError("model")
+    executor = _forward_step_executor(engine)
+    executor.dist = types.SimpleNamespace(is_last_pp_rank=case == "last_pp")
+    executor.is_warmup = case == "warmup"
+    observer = executor._on_context_chunk_end = Mock()
+    batch = ScheduledRequests()
+    req = types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=2)
+    if case == "first":
+        batch.context_requests_chunking = [req]
+    else:
+        batch.context_requests_last_chunk = [req]
+    _run_forward_step(executor, batch, microbatch_id=0 if pp else None)
+    engine.forward.assert_called_once()
+    if case == "failed":
+        executor._handle_errors.assert_called_once_with("model")
+    else:
+        executor._handle_errors.assert_not_called()
+    if case in ("first", "last", "intermediate_pp"):
+        observer.assert_called_once_with([req])
+    else:
+        observer.assert_not_called()
+
+
+def test_chunk_observer_runs_after_forward_handoff_and_before_position_changes():
+    ex = _forward_step_executor(Mock(route_capture=None))
+    batch = ScheduledRequests()
+    req = types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=4)
+    batch.context_requests_chunking = [req]
+    observed = []
+
+    def observe(requests):
+        ex._kv_connector_wait_for_save.assert_called_once()
+        ex._stream_ordering_events[1].record.assert_called_once_with(ex.execution_stream)
+        observed.append(requests[0].context_current_position)
+        raise ValueError("observer")
+
+    ex._on_context_chunk_end = observe
+    with pytest.raises(ValueError, match="observer"):
+        _run_forward_step(ex, batch)
+    assert observed == [0]
+    ex._handle_errors.assert_not_called()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():
@@ -1737,6 +1883,68 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
+@pytest.mark.parametrize("failed_step", [0, 4, 7])
+def test_multistep_nonfinite_logits_fail_before_response(failed_step):
+    from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
+
+    request = _sequence(4)
+    request.is_dummy = False
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor, responses = _nonfinite_logits_executor([request])
+    executor.sampler = Mock()
+    executor._accumulate_spec_dec_stats = Mock()
+    executor.kv_cache_manager = Mock()
+    first = SampleStateSpec(
+        requests=[request],
+        device=Mock(),
+        host=Mock(new_tokens_lens=[1], nonfinite_request_flags=torch.tensor([failed_step == 0])),
+        runtime_draft_len=5,
+    )
+    # Each packed follow-up ends with the flag from that verify step.
+    rows = torch.zeros((7, 13), dtype=torch.int32)
+    rows[:, 6] = 1
+    if failed_step:
+        rows[failed_step - 1, -1] = 1
+    executor.sampler.spec_step_fold = None
+    executor.sampler._store_copies_done = None
+    executor.sampler.fail_nonfinite_logits = True
+    executor.sampler._copy_to_host.side_effect = torch.clone
+    states = [
+        first,
+        *SpecSampler.multistep_samples(
+            executor.sampler, first, rows, {"new_tokens_lens": torch.tensor([1])}, torch.tensor([8])
+        ),
+    ]
+
+    def record_flags(state, resource_manager):
+        SpecSampler._record_nonfinite_requests(executor.sampler, state)
+
+    executor.sampler.update_requests.side_effect = record_flags
+    batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
+    executor.previous_batch = batch
+    executor.model_engine = Mock()
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor._take_capturable_guided_failures = Mock(return_value=None)
+    batch.scheduled_requests.all_requests.return_value = [request]
+
+    def build_responses(**kwargs):
+        assert request not in executor.active_requests
+        return []
+
+    executor._handle_responses = Mock(side_effect=build_responses)
+    executor._commit_overlap_samples(batch)
+    executor._process_previous_batch()
+    executor._handle_responses.assert_called_once()
+
+    assert [(rid, response.error_msg) for rid, response in responses] == [
+        (4, NONFINITE_LOGITS_ERROR)
+    ]
+    assert executor.active_requests == []
+    executor._terminate_request.assert_called_once_with(request)
+    executor._error_budget.consume.assert_not_called()
+
+
 def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     parent, other = _sequence(0), _sequence(2)
     child = _sequence(1, parent_request_id=0)
@@ -2761,6 +2969,51 @@ def test_async_encoder_step_lifecycle():
     executor.execution_stream.wait_event.assert_not_called()
     encoder_output.record_stream.assert_called_once_with(executor.execution_stream)
     assert active_request.py_encoder_output_ready_event is None
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_an_encoder_step_returns_a_ready_event_that_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the encoder step's producer on substituted CUDA bindings.
+
+    The TP encoder paths wait on the step's ready event from the host, so the producer creates
+    it through the host-completion factory, which makes it blocking under ``auto``. It records
+    the event on the encoder stream after the encoder's forward and returns that same event.
+    """
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda stream: operations.append(("record", stream))
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    hidden_states, sequence_lengths = object(), object()
+
+    def forward_encoder(
+        requests: list[object], *, resource_manager: object
+    ) -> tuple[object, object]:
+        operations.append("forward")
+        return hidden_states, sequence_lengths
+
+    executor = types.SimpleNamespace(
+        device_id=0,
+        encoder_stream=object(),
+        resource_manager=object(),
+        model_engine=types.SimpleNamespace(forward_encoder=forward_encoder),
+    )
+
+    result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
+
+    factory.assert_called_once_with(blocking=True)
+    assert operations == [
+        "forward",
+        ("event", {"blocking": True}),
+        ("record", executor.encoder_stream),
+    ]
+    assert result.ready_event is event
+    assert result.hidden_states is hidden_states
+    assert result.sequence_lengths is sequence_lengths
 
 
 def test_tp_encoder_step_synchronizes_and_publishes_inline():
@@ -4437,6 +4690,7 @@ def _make_batch_wait_executor(
     executor.inflight_req_ids = set()
     executor.scheduler = Mock(spec=["schedule_request", "take_lost_kv_requests"])
     executor.scheduler.take_lost_kv_requests.return_value = []
+    executor.scheduler.uncharged_park_ids = frozenset()
     executor.global_rank = 0
     return executor
 
@@ -4779,6 +5033,60 @@ class TestScheduleBatchWaiting:
             _schedule_batch_wait(executor, [ctx], [gen])
             executor._maybe_log_batch_wait_stats(force=True)
         mock_logger.info.assert_not_called()
+
+
+class TestScheduleUnchargedParks:
+    """`_schedule` with uncharged parks, which leave the batch before the forward pass.
+
+    Batch waiting and the context-MLA KV-length cap count only the charged
+    chunks. The parks stay in the batch, in order, for `prepare_resources`.
+    """
+
+    def test_a_park_does_not_end_a_hold_on_tokens(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, ratio=0.5, max_num_tokens=8128)
+        park = _make_batch_wait_ctx(1, chunk=8000, remaining=8000)
+        charged = _make_batch_wait_ctx(2, chunk=100, remaining=100)
+        gen = _make_batch_wait_gen(100)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        # Counted, the park's 8000 tokens would pass the 4064-token threshold.
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park]
+        assert charged.py_batch_wait_iters == 1
+        assert executor.batch_wait_iter_log == "batch_wait_hold = 1, "
+        # The executor releases the park without a counter, so no hold waits for it later.
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # Its load landed: the request comes back charged, and batch waiting does not hold it.
+        executor.scheduler.uncharged_park_ids = frozenset()
+        park.is_first_context_chunk = False
+        park.context_chunk_size = park.context_remaining_length = 100
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park, charged]
+
+    def test_parks_beside_generation_hold_nothing(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        park = _make_batch_wait_ctx(1)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park], [_make_batch_wait_gen(100)]) == [park]
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["held_iters"] == 0
+
+    def test_the_kv_length_cap_counts_only_charged_chunks(self):
+        """A park's attended KV does not push a charged chunk out; the cap still trims the rest."""
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=0)
+        # The real cap, not the stub's identity.
+        del executor._cap_context_by_total_kv_len
+        executor._get_ctx_mla_kv_len_cap = lambda: 1000
+        park = _make_batch_wait_ctx(1, chunk=900, remaining=900)
+        first = _make_batch_wait_ctx(2, chunk=600, remaining=600)
+        second = _make_batch_wait_ctx(3, chunk=600, remaining=600)
+        for req in (park, first, second):
+            req.orig_prompt_len = req.context_remaining_length
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park, first, second], []) == [park, first]
 
 
 # ---------------------------------------------------------------------------
@@ -7366,14 +7674,292 @@ class TestAdpBalanceExcludesPadDummies:
 
 
 def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecutor:
-    executor = PyExecutor.__new__(PyExecutor)
-    executor.kv_connector_manager = None
+    executor = make_partial_executor(
+        max_beam_width=2,
+        dist=Mock(
+            spec=Distributed,
+            pp_size=pp_size,
+            tp_size=1,
+            cp_size=1,
+            is_last_pp_rank=is_last_pp_rank,
+        ),
+        model_engine=types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0),
+        capturable_guided_decoder=None,
+        speculation_gate=None,
+        enable_iter_perf_stats=False,
+        enable_kv_cache_events=False,
+        _disagg_coordinator=Mock(),
+    )
     executor.dense_dwdp_manager = None
-    executor.dist = Mock(pp_size=pp_size, is_last_pp_rank=is_last_pp_rank)
+    for operation in (
+        "_update_requests",
+        "_handle_errors",
+        "_handle_canceled_requests",
+        "_handle_responses",
+        "_enqueue_responses",
+        "_commit_kv_cache_stats",
+        "_flush_iter_stats_synced",
+    ):
+        setattr(executor, operation, Mock(return_value=[]))
     executor.num_micro_batches = pp_size
     executor.send_handles = [object() for _ in range(pp_size)]
     executor.wait_on_pp_send_handles = Mock()
     return executor
+
+
+@pytest.mark.parametrize(("tp_size", "cp_size", "attention_dp"), [(2, 1, False), (1, 2, True)])
+def test_pp_single_beam_relay_does_not_add_collectives(
+    tp_size: int, cp_size: int, attention_dp: bool
+) -> None:
+    executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
+    executor.max_beam_width = 1
+    executor.enable_attention_dp = attention_dp
+    executor.dist.tp_size = tp_size
+    executor.dist.cp_size = cp_size
+    executor.dist.tp_cp_allgather.return_value = [None, None]
+    executor.dist.cp_allgather.return_value = [None, None]
+    request = LlmRequest(
+        request_id=7,
+        input_tokens=[1, 2],
+        max_new_tokens=4,
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    executor.active_requests = [request]
+    scheduled = ScheduledRequests()
+    scheduled.generation_requests = [request]
+    sample_state = SampleState(requests=[request])
+
+    executor._handle_executed_batch(
+        BatchStatePP(scheduled_requests=scheduled, sample_state=sample_state)
+    )
+
+    executor._update_requests.assert_called_once_with(sample_state)
+    executor._handle_errors.assert_not_called()
+    executor.dist.tp_cp_allgather.assert_not_called()
+    executor.dist.cp_allgather.assert_not_called()
+    assert executor.active_requests == [request]
+
+
+def test_sampler_error_reaches_each_pp_rank_without_partial_results():
+    payload = None
+    for rank in (2, 0, 1):
+        executor = _make_pp_relay_executor(pp_size=3, is_last_pp_rank=rank == 2)
+        executor.dist.is_second_last_pp_rank = rank == 1
+        executor._beam_relay_stream = None
+        executor.executed_batch_response_queue = Mock()
+        executor.sampler = Mock()
+        executor.sampler.prepare_pp_relay.side_effect = RuntimeError("relay probe")
+        request = Mock()
+        state = types.SimpleNamespace(requests=[request], host=object())
+        batch = BatchStatePP(
+            scheduled_requests=ScheduledRequests(), sample_state=state, microbatch_id=0
+        )
+
+        with (
+            patch.object(executor.dist, "recv_object", return_value=payload),
+            patch.object(executor.dist, "isend_object") as send,
+        ):
+            executor._ring_broadcast_sample_state(batch)
+
+        assert batch.relay_error == (
+            "Preparing the sample-state relay on the last pipeline rank failed: RuntimeError: relay probe"
+        )
+        executor.executed_batch_response_queue.put.assert_called_once_with(batch)
+        request.py_result.get_diff.assert_not_called()
+        request.py_result.apply_diff.assert_not_called()
+        if rank != 1:
+            payload = send.call_args.args[0]
+            assert payload == (None, [], [], batch.relay_error)
+        else:
+            send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("failed_column", "attention_dp"),
+    [(None, False), (0, False), (1, False), (1, True)],
+)
+def test_pp_relay_outcome_agrees_before_the_next_shared_schedule(
+    failed_column: int | None, attention_dp: bool
+) -> None:
+    ranks = []
+    batches = []
+    payloads = [None, None]
+    groups = [FakeDistGroup(world_size=2, tp_size=2) for _ in range(2)]
+    for pp_rank in (1, 0):
+        stage_ranks, stage_batches = [], []
+        for column in range(2):
+            executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=pp_rank == 1)
+            executor.enable_attention_dp = attention_dp
+            executor.dist.tp_size = 2
+            executor.dist.is_second_last_pp_rank = pp_rank == 0
+            executor.dist.tp_cp_allgather.side_effect = groups[pp_rank].rank(column).tp_cp_allgather
+            executor.dist.recv_object.return_value = payloads[column]
+            executor._beam_relay_stream = None
+            executor.executed_batch_response_queue = Mock()
+            request = LlmRequest(
+                request_id=7,
+                input_tokens=[1, 2],
+                max_new_tokens=4,
+                sampling_config=SamplingConfig(2),
+                is_streaming=False,
+            )
+            sibling = LlmRequest(
+                request_id=8,
+                input_tokens=[3],
+                max_new_tokens=4,
+                sampling_config=SamplingConfig(2),
+                is_streaming=False,
+            )
+            executor.active_requests = [request, sibling]
+            executor._handle_errors.side_effect = (
+                lambda message, *, requests, owner=executor: owner.active_requests.remove(
+                    requests[0]
+                )
+            )
+            if pp_rank == 1 and column == failed_column:
+                executor.sampler.prepare_pp_relay.side_effect = RuntimeError("relay probe")
+            scheduled = ScheduledRequests()
+            scheduled.generation_requests = [request]
+            batch = BatchStatePP(
+                scheduled_requests=scheduled,
+                sample_state=SampleState(requests=[request]),
+                microbatch_id=0,
+            )
+            executor._ring_broadcast_sample_state(batch)
+            if pp_rank == 1:
+                payloads[column] = executor.dist.isend_object.call_args.args[0]
+            stage_ranks.append(executor)
+            stage_batches.append(batch)
+        ranks.insert(0, stage_ranks)
+        batches.insert(0, stage_batches)
+
+    for pp_rank, group in enumerate(groups):
+        group.run(
+            lambda column: ranks[pp_rank][column]._handle_executed_batch(batches[pp_rank][column])
+        )
+        for column, executor in enumerate(ranks[pp_rank]):
+            failed = failed_column is not None and (not attention_dp or column == failed_column)
+            expected_ids = [8] if failed else [7, 8]
+            assert [request.request_id for request in executor.active_requests] == expected_ids
+            assert executor._update_requests.call_count == (0 if failed else 1)
+            assert executor._handle_errors.call_count == (1 if failed else 0)
+            next_batch = ScheduledRequests()
+            next_batch.generation_requests = executor.active_requests
+            schedule = SerializableSchedulerOutput.from_scheduler_result(
+                next_batch, [], len(expected_ids)
+            )
+            for peer in ranks[pp_rank] if not attention_dp else [executor]:
+                restored, _, _ = schedule.to_scheduler_result(peer.active_requests)
+                assert [
+                    request.request_id for request in restored.generation_requests
+                ] == expected_ids
+
+
+@pytest.mark.parametrize("kv_manager_v2", [False, True])
+def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool) -> None:
+    executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
+    executor._is_kv_manager_v2 = kv_manager_v2
+    executor._update_v2_context_resources = Mock()
+    executor._update_v2_generation_resources = Mock()
+    prompt = LlmRequest(
+        request_id=8,
+        input_tokens=[1, 2, 3, 4, 5, 6],
+        max_new_tokens=4,
+        sampling_config=SamplingConfig(2),
+        is_streaming=False,
+    )
+    prompt.context_current_position = 2
+    prompt.context_chunk_size = 2
+    decode = LlmRequest(
+        request_id=7,
+        input_tokens=[1],
+        max_new_tokens=4,
+        sampling_config=SamplingConfig(2),
+        is_streaming=False,
+    )
+    decode.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [prompt, decode]
+    executor._handle_errors.side_effect = (
+        lambda message, *, requests: executor.active_requests.remove(requests[0])
+    )
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_chunking = [prompt]
+    scheduled.generation_requests = [decode]
+    executor._add_inflight_ids(scheduled)
+    executed = BatchStatePP(
+        scheduled_requests=scheduled,
+        sample_state=SampleState(requests=[decode]),
+        relay_error="sample-state relay failed",
+    )
+
+    executor._handle_executed_batch(executed)
+
+    executor._handle_errors.assert_called_once_with("sample-state relay failed", requests=[decode])
+    executor._update_requests.assert_not_called()
+    assert executor.active_requests == [prompt]
+    assert prompt.context_current_position == 2
+    assert prompt.state == LlmRequestState.CONTEXT_INIT
+    completed = executor.resource_manager.update_resources.call_args.args[0]
+    assert completed.context_requests_chunking == [prompt]
+    assert completed.context_requests_last_chunk == completed.generation_requests == []
+    assert scheduled.generation_requests == [decode]
+    assert not executor.inflight_req_ids
+    if kv_manager_v2:
+        executor._update_v2_context_resources.assert_called_once_with(completed)
+        executor._update_v2_generation_resources.assert_called_once_with(completed)
+
+
+def test_pp_promoted_context_waits_until_its_sample_state_is_applied() -> None:
+    executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
+    requests = [
+        LlmRequest(
+            request_id=request_id,
+            input_tokens=[1, 2, 3, 4],
+            max_new_tokens=4,
+            sampling_config=SamplingConfig(2),
+            is_streaming=False,
+        )
+        for request_id in (7, 8)
+    ]
+    promoted, chunking = requests
+    for request in requests:
+        request.context_chunk_size = 2
+    executor.active_requests = requests
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_chunking = requests.copy()
+    executor._add_inflight_ids(scheduled)
+    promoted.context_current_position = 2
+    scheduled.reset_context_requests()
+    executor._add_promoted_inflight_ids(scheduled)
+    promoted.state = LlmRequestState.GENERATION_IN_PROGRESS
+    scheduler = PyMicroBatchScheduler(max_batch_size=4, max_num_tokens=16)
+
+    def assert_waiting() -> None:
+        _, contexts, generation = scheduler.schedule(requests, executor.inflight_req_ids)
+        assert contexts == [chunking]
+        assert generation == []
+        assert promoted.get_tokens(0) == [1, 2, 3, 4]
+
+    assert_waiting()
+
+    def apply_tokens(sample_state, resource_manager=None) -> None:
+        assert_waiting()
+        promoted.add_new_tokens([8, 9])
+
+    executor._update_requests.side_effect = apply_tokens
+    executor._handle_executed_batch(
+        BatchStatePP(
+            scheduled_requests=scheduled,
+            sample_state=SampleState(requests=[promoted]),
+        )
+    )
+
+    _, contexts, generation = scheduler.schedule(requests, executor.inflight_req_ids)
+    assert contexts == [chunking]
+    assert generation == [promoted]
+    assert [promoted.get_tokens(beam)[-1] for beam in range(2)] == [8, 9]
+    assert not executor.inflight_req_ids
 
 
 @pytest.mark.parametrize("pp_size", [3, 4, 5])
@@ -7441,6 +8027,8 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     else:
         executor._update_requests = Mock()
         executor.speculation_gate = None
+        executor.enable_attention_dp = False
+        executor.dist = Mock(tp_size=1, cp_size=1)
         executor._update_v2_context_resources = Mock()
         executor.kv_cache_transceiver = None
         executor._flush_pending_transfer_responses = Mock()
@@ -7464,7 +8052,9 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     gpu_forward_events_from_perf_pool=False,
                     guided_batch_id=None,
                     guided_failures=None,
+                    multistep_prefix=(),
                     microbatch_id=-1,
+                    relay_error=None,
                     guided_decoder_failures=[],
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
@@ -7496,9 +8086,18 @@ def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled(
         sample_state=types.SimpleNamespace(requests=[request, sibling], host=None),
         microbatch_id=0,
     )
-    executor = MagicMock(enable_iter_perf_stats=False, _disagg_pp_termination_handler=None)
-    executor.dist = MagicMock(is_last_pp_rank=False, is_second_last_pp_rank=False)
-    executor.dist.recv_object.return_value = ("host", [None, None], [(7, "bad grammar")])
+    executor = MagicMock(
+        enable_iter_perf_stats=False,
+        enable_attention_dp=False,
+        _disagg_pp_termination_handler=None,
+    )
+    executor.dist = MagicMock(
+        tp_size=1,
+        cp_size=1,
+        is_last_pp_rank=False,
+        is_second_last_pp_rank=False,
+    )
+    executor.dist.recv_object.return_value = ("host", [None, None], [(7, "bad grammar")], None)
     executor.send_handles = [None]
     executor._handle_guided_decoder_errors = types.MethodType(
         PyExecutor._handle_guided_decoder_errors, executor
@@ -7717,7 +8316,8 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import executor as native
 
@@ -7739,6 +8339,8 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     request.add_new_tokens([4])
     request.py_decoding_iter = 1
     executor.active_requests = [request]
+    executor._stage_responses_enabled = stage
+    executor._start_response_staging_iteration()
     batch = types.SimpleNamespace(all_requests=lambda: [request])
 
     executor._emit_first_token_responses(batch)
@@ -7752,6 +8354,9 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._emit_first_token_responses(batch)
     assert len(executor._response_channel.responses[42]) == 1
     executor._handle_responses(emit_first_iter=False)
+    if stage:
+        assert len(executor._response_channel.responses[42]) == 1
+        executor._flush_staged_responses()
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._response_channel.responses[42][-1].result.is_final
     executor._terminate_request.assert_called_once_with(request)

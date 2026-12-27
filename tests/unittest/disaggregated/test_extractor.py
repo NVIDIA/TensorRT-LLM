@@ -352,6 +352,7 @@ def _make_fake_v2_manager(
         num_locality_domains=num_locality_domains,
         get_disagg_role_mapper_kinds=lambda: role_mapper_kinds,
         get_disagg_role_layouts=lambda: {},
+        get_disagg_draft_layout=lambda: None,
     )
 
 

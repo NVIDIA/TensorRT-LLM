@@ -130,11 +130,14 @@ Some identifiers predate these terms: `NoTarget` and
 ```text
 modeling_v2/
 ├── _router_index.py           # Route registration and ModelCore resolution
+├── _features.py               # Feature support declarations and checks
 ├── _native.py                 # Loads family native libraries
 ├── multimodal.py              # Base class of vision-language targets
 ├── catalog/
 │   ├── _op.py                 # OpWrapper: the operation contract
-│   └── <category>/            # Operations used by more than one family
+│   └── <category>/            # Operations called directly by multiple families
+├── weight_layout/             # Shared weight layout contracts
+├── eplb/                      # Expert-parallel load balancing for ModelCores
 └── models/
     ├── __init__.py            # Imports every family's routing.py
     └── <family>/
@@ -160,9 +163,10 @@ Put code at the narrowest scope that uses it:
 |---|---|---|
 | ModelCore | Code only this ModelCore uses | `models/<family>/<model_core>/` |
 | Family | Code shared by ModelCores of one family | `models/<family>/` |
-| Catalog | Operations used by more than one family | `catalog/<category>/` |
+| Catalog | Operations called directly by multiple families | `catalog/<category>/` |
+| EPLB | Shared layer registration, slot management and routing for expert-parallel load balancing | `eplb/` |
 
-If two ModelCores need the same code, move it to the family instead of importing
+If two ModelCores in one family need the same code, move it to the family instead of importing
 it from a sibling ModelCore. Duplicating code between ModelCores is fine. At merge,
 identical kernel and op files follow the [code rules](CODE_RULES.md#kernel).
 Whether to merge other code is the family owners' decision.
@@ -176,6 +180,7 @@ it uses only runtime interfaces, for example:
 * `DecoderModel`, `DecoderModelForCausalLM`, `ModelConfig` and `Mapping`.
 * Attention and speculative metadata, and the KV cache managers.
 * Types, sampling and logits processing.
+* Shared MoE code in [`_torch/moe/core/`](../moe/core/), including the EPLB engine.
 * The multimodal base and utilities in `_torch/models/`: `MultimodalModelMixin`,
   `MultimodalEncoderMixin` and `modeling_multimodal_utils`. A vision-language
   target inherits the first through `MultimodalModelForCausalLM`
@@ -344,7 +349,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — | Item scheduling (vision tower runs inline without item-level scheduling), encoder data parallelism (replicated vision tower; not wired for encoder DP) |
 | GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 | — |
 | Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets | — |
-| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 | — |
+| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | MXFP4 helix8 on sm103, NVFP4 helix8 on sm107 | — |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
@@ -596,10 +601,20 @@ MoE layers into it:
 | Resolver | Builds a ModelCore for an EPLB deployment only if its innermost step target(s) declare the deployment's mode with `@MoeLoadBalancer.supported` (see [Routing](#routing)). |
 | Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and runs every forward in its layers' forward scope. |
 
-A ModelCore reaches the balancer only through
-[`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
-(`_torch/moe/fused_moe/moe_load_balancer.py`) is engine runtime, like the KV
-cache managers, not Modeling V1 model code.
+Modeling V1 and V2 register layers with the same [active load balancer](../moe/core/eplb/context.py).
+For static and online EPLB, the ModelCore owns the layers it registers through
+[`EplbLayers`](eplb/eplb.py). Only online EPLB uses a shared auxiliary stream and
+a forward scope to hand the layers back to the balancer.
+Targets that launch their own adaptive EPLB kernels derive their backend from
+[`AdaptiveEplbBackendModule`](eplb/adaptive_eplb.py).
+Dynamic and adaptive load balancers return their own layer handles.
+
+For static and online EPLB, wrap each expert call in [`eplb_call`](eplb/eplb.py).
+With a registered layer, `EplbLayer.call` passes its balancer handle to the
+stateless [routing op](eplb/eplb_route.py) to map expert IDs to slot IDs.
+Without EPLB, `eplb_call` returns the expert IDs unchanged.
+For all-to-all dispatch, [`catalog/comm/moe_alltoall.py`](catalog/comm/moe_alltoall.py)
+wraps the shared communication strategies in `_torch/moe/fused_moe/communication/`.
 
 ### Static EPLB in a ModelCore
 
@@ -663,27 +678,31 @@ ModelCore does three more, and its innermost step target(s) declare
    in `EplbLayer.host_experts`, this rank's share of its node, so the node
    holds every expert once. Those experts' checkpoint tensors are then read,
    which the ModelCore's coverage accounting has to expect.
+   `share_experts` records the slot layout for these host copies.
+   With `load_format=dummy`, the loader skips this step. DeepSeek R1 online EPLB
+   cannot finalize the load balancer without these host copies.
 6. **Binding.** After loading, call `EplbLayer.bind_slots(slot_weights)`
-   before taking any view of those weights. Binding moves them to memory the
-   balancer can write and registers every slot, and a view taken earlier
-   keeps reading the old storage. Binding the same weights again does
+   before taking any view of those weights. When a recorded layout exists,
+   `bind_slots` compares the names, shapes and dtypes against it.
+   It separately checks that each weight owns its entire storage and that weights do not share storage.
+   Only then does it move the weights to memory the balancer can write and register every slot.
+   Earlier views keep reading the old storage. Binding the same weights again does
    nothing, as when the model loader runs a post-load hook twice. Every
    per-slot value the expert kernel reads has to be a bound slot weight: a
    value derived once from the slot's expert, such as an output scale
    computed while taking the views, keeps the old expert's value after a
    move. The balancer needs host-accessible device memory, which Grace
    systems have and x86 systems get from GDRCopy.
-7. **The forward.** The balancer hands the layers to the GPU in their
-   registration order every forward and turns to a layer only once the one
-   before it is back, so a layer left open stalls the next forward. Run
-   every forward inside `EplbLayers.forward_scope()`: a layer's first call
-   hands back the earlier layers the forward has not, and leaving the scope
-   hands back every layer still open, in order, also when the forward
-   raised. Scopes nest, so a ModelCore opens one in its core's forward and
-   one around the draft steps that follow in the same engine step; a layer
-   that runs once per draft step then goes back when the outer scope ends,
-   also when the worker drafts nothing. Within that, place the two ends of
-   each layer's hand-over around its own work:
+7. **The forward.** Run every forward inside `EplbLayers.forward_scope()`.
+   The first call to a layer returns any earlier open layers to the load balancer.
+   The outermost scope returns the remaining layers in registration order, even if the forward raises.
+   The native worker waits for the first and last layers and those it updates.
+   A missing hand-back can stall the next forward.
+   If a global statistic fails, the scope still attempts to return the layers and join the stream.
+   A failed global statistic or cleanup prevents the load balancer from queuing another iteration.
+   A ModelCore can nest its forward scope inside one that also covers the draft steps.
+   The outer scope then returns the draft layer even if the worker drafts nothing.
+   Place the two ends of each layer's hand-over around its own work:
    * `EplbLayer.prepare()` before the layer's router starts waiting for the
      hand-over on the balancer's stream, which the layers share, so the
      router's work hides the wait.
@@ -698,6 +717,28 @@ ModelCore does three more, and its innermost step target(s) declare
      forward hands it back, and no call of the layer may follow in that
      forward. The forward's stream joins the balancer's when the scope ends,
      so the hand-back runs beside the rest of the forward.
+8. **Under an alltoall.** A target whose ranks route their own tokens and
+   exchange them with an alltoall (`comm/moe_alltoall`) registers its layers
+   with `EplbLayers.register(..., view=TokenView.ALLTOALL)` and runs the
+   dispatch, the expert kernels and the combine inside `eplb_call`. Each rank
+   then counts only its own tokens' experts, so the histogram the balancer
+   places by is the sum the forward's last dispatch gathers: pass
+   `EplbLayer.local_statistic()` to that dispatch, and the dispatch's gathered
+   statistic to `EplbLayer.gathered()`. Every rank routes every round, also with no tokens
+   of its own, so every rank carries its histogram on the same dispatch. A
+   layer registered with `repeat_count` (a draft layer) runs one pass per draft
+   step: pass `last=True` on the last round of each pass, and the pass that
+   completes `repeat_count` of them completes the histogram its dispatch
+   carries. A forward that runs fewer passes, as when drafting stops early,
+   carries none, and `release` completes an empty statistic on every rank. A
+   forward that raised after a dispatch carried the histogram and before
+   `gathered()` took what it returned is the exception to step 7: the layer
+   refuses to go back, since the other ranks may have handed the balancer
+   those histograms, and the next forward is refused too.
+   Such a target passes `offset_by_ep_rank=True` to `eplb_call`, which
+   spreads the ranks' tokens over an expert's replicas; a target that gathers
+   its tokens keeps the default, since there every rank has to pick the same
+   slot.
 
 ### Testing EPLB
 
@@ -708,7 +749,7 @@ A ModelCore that implements EPLB adds:
   its routing decisions for each EPLB mode and layout. Under online EPLB,
   also the host copies its load hands over, against what a slot holding the
   same expert loads.
-* **GPU:** the cells of the catalog EPLB entry and of its expert kernel at
+* **GPU:** the cells of the EPLB routing op and of the expert kernel at
   the shapes and slot windows the ModelCore calls them with (`TARGET_CELLS`),
   and its registrations against a real balancer in each mode it implements.
 * **Accuracy:** its benchmark with EPLB at every layout it admits, with
@@ -722,7 +763,8 @@ A ModelCore that implements EPLB adds:
 Wrap each kernel call that `forward` runs in a thin, stateless operation class
 that makes its contract explicit. Put the operation in the narrowest
 [scope](#code-layout) that uses it: the ModelCore's `ops/`, the family's `ops/`,
-or `catalog/` when more than one family uses it. The
+or `catalog/` when multiple families call it directly. Keep operations
+used only by EPLB in `eplb/` with their callers. The
 [`OpWrapper` base class](catalog/_op.py) defines:
 
 | Member | Purpose |
@@ -760,7 +802,7 @@ For MoE-specific tests and shared helpers, follow the
 | Tests | Location |
 |---|---|
 | Routing, loader and CI selection | `tests/unittest/_torch/modeling_v2/test_modeling_v2_*.py` |
-| Catalog operations | `tests/unittest/_torch/modeling_v2/<category>/`; MoE op contracts in `moe/ops/` |
+| Catalog and EPLB operations | `tests/unittest/_torch/modeling_v2/<category>/`; MoE op contracts in `moe/ops/` |
 | Family routing | `tests/unittest/_torch/modeling_v2/models/<family>/` |
 | Family-shared code | `tests/unittest/_torch/modeling_v2/models/<family>/<path of the code>/` |
 | ModelCore code | `tests/unittest/_torch/modeling_v2/models/<family>/<model_core>/` |
@@ -774,8 +816,8 @@ CI selects tests by the scope of the change:
   every ModelCore that imports it. A family's `routing.py`, and its native code
   outside a ModelCore, run the whole family.
 * A change to a catalog operation runs its category's tests and the tests of
-  every ModelCore that imports it. A change to code every model shares runs all
-  Modeling V2 tests.
+  every ModelCore that imports it. Changes to `eplb/` or other shared
+  infrastructure run all Modeling V2 tests.
 
 Exact source-to-test associations retain additional named family and component
 checks outside these prefixes. See the [CBTS selection rules](../../../jenkins/scripts/cbts/cbts/rules/README.md)

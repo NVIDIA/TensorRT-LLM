@@ -42,6 +42,7 @@ _BUILTIN_MODULES = (
     "tensorrt_llm.llmapi.reasoning.mistral_large_4",
     "tensorrt_llm.llmapi.reasoning.musespark",
     "tensorrt_llm.llmapi.reasoning.inkling",
+    "tensorrt_llm.llmapi.reasoning.ergo",
 )
 _Format = dict[str, Any]
 _FormatBuilder = Callable[[_Format, _Format | None], _Format | None]
@@ -235,6 +236,12 @@ class ReasoningParserFactory:
         """
         entry = REASONING_PARSERS.get(reasoning_parser.lower())
         return bool(entry and getattr(entry[0], "omit_chat_eos", False))
+
+    @classmethod
+    def thinking_bad_words(cls, reasoning_parser: str) -> tuple[str, ...]:
+        """See ``BaseReasoningParser.thinking_bad_words``."""
+        entry = REASONING_PARSERS.get(reasoning_parser.lower())
+        return tuple(entry[0].thinking_bad_words) if entry else ()
 
     @classmethod
     def structured_output_format(cls, reasoning_parser: str) -> _FormatBuilder:

@@ -122,9 +122,6 @@ section has the measurements and the commands to reproduce them.
   verification) uses that path. The recipe sets
   `kv_cache_config.dtype: fp8` accordingly; a 16-bit KV cache in that
   combination is refused.
-- **Disaggregated serving:** some disaggregated configurations currently
-  require `TLLM_FMHA_LIBS=-fallback` in the server environment (removes the
-  fallback attention library from the default selection order).
 - **Parsers:** pass `--tool_parser musespark` and
   `--reasoning_parser musespark`. `auto` resolves to `musespark` too, but only
   when the model argument is a local checkpoint directory, because it reads the
