@@ -521,7 +521,9 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   one batched matrix multiplication computes the gate and up projections
   from views of the same weights.
   For up to 16 requests, the five draft layers can share one expanded page
-  table per step when their block layouts match.
+  table per step when their block layouts match. One launch each builds the
+  drafter's inputs and its paged indices, and the first draft layer keeps its
+  residual in the step's noise block, not a copy.
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.

@@ -117,7 +117,8 @@ class ErgoDSparkWorker(DSparkWorker):
     _sharded: "ShardedSampling | None" = None
     # A context worker drafts the first block of each context-only request (enable_context_blocks).
     _context_blocks: bool = False
-    # TP8 (enable_tp8_draft_inputs): the first draft layer keeps its residual in the noise block.
+    # TP8 and DEP16 (enable_batched_draft_inputs): the first draft layer keeps its residual in the
+    # noise block.
     _reuses_draft_noise: bool = False
     # DEP16 (enable_early_context) and TP8 (enable_sharded_side_work). Not the processor itself:
     # this nn.Module would register it as a submodule, and reads would keep returning the class
@@ -922,9 +923,9 @@ class ErgoDSparkWorker(DSparkWorker):
         self.enable_decode_table(draft_model, ergo_draft_decode_table)
         self.enable_lean_glue(draft_model)
 
-    def enable_tp8_draft_inputs(self, draft_model: nn.Module) -> None:
-        """Build a TP8 step's drafter inputs and paged indices in one launch each, and keep the
-        first draft layer's residual in the step's noise block (load time)."""
+    def enable_batched_draft_inputs(self, draft_model: nn.Module) -> None:
+        """Build the drafter inputs and paged indices of a step of 1-16 requests in one launch each,
+        and keep the first draft layer's residual in the step's noise block (load time)."""
         from ..ops.spec.ergo_draft_inputs import ergo_draft_inputs, ergo_draft_paged_indices
 
         self.enable_fused_drafter_inputs(ergo_draft_inputs)

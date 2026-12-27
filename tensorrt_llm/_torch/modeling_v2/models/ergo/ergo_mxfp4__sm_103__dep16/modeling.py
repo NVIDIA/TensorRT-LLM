@@ -646,6 +646,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         if not all(available for available, _ in votes):
             return
         assert self.spec_worker is not None and self.draft_model is not None
+        self.spec_worker.enable_batched_draft_inputs(self.draft_model)
         if self.model.comm is not None:
             from ..ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
             from ..speculative.ergo_draft_projections import prepare_draft_mlp

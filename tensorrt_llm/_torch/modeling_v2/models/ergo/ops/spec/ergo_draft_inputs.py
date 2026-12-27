@@ -11,7 +11,7 @@ from tensorrt_llm.logger import logger
 
 from ...speculative.ergo_draft_book import dflash_paged_prelude_batched, gen_prepare_batched
 
-# The TP8 generation worker's decode graphs hold 1-16 requests.
+# The decode graphs of TP8 and DP16 generation workers hold 1-16 requests per rank.
 _BATCHES = range(1, 17)
 
 
