@@ -3,7 +3,8 @@
 """Direct unit coverage for :mod:`tensorrt_llm.media.encoding`.
 
 Exercises real PNG round-trips, ``video_to_bytes``, the path-based
-``resolve_video_format`` contract, and the two ways frames are piped to ffmpeg.
+``resolve_video_format`` contract, the two ways frames are piped to ffmpeg, and the yuv420p
+frames that the GPU makes for ffmpeg.
 """
 
 import hashlib
@@ -956,3 +957,178 @@ def test_chunked_pipe_stages_on_the_host_when_the_default_device_is_cuda(
     with torch.device("cuda"):
         process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
     assert process.received == video.contiguous().cpu().numpy().tobytes()
+
+
+# ---------------------------------------------------------------------------
+# yuv420p frames from the GPU (TRTLLM_VIDEO_ENCODING_GPU_YUV420P)
+# ---------------------------------------------------------------------------
+
+
+def _smooth_clip(
+    device: str = "cpu", frames: int = 4, height: int = 48, width: int = 64
+) -> torch.Tensor:
+    """Return a ``[T, H, W, 3]`` uint8 clip of smooth color ramps that change in each frame.
+
+    Its layout is what pipelines return: a channels-last view of planar frames.
+    """
+    rows, cols = torch.meshgrid(torch.arange(height), torch.arange(width), indexing="ij")
+    planar = torch.stack(
+        [torch.stack([2 * cols + t, 2 * rows + 20, 128 + cols - rows - t]) for t in range(frames)]
+    )
+    return planar.to(torch.uint8).to(device).permute(0, 2, 3, 1)
+
+
+def _ffmpeg_yuv420p(frames: torch.Tensor) -> np.ndarray:
+    """Return the rgb24 to yuv420p conversion of ffmpeg as ``[T, H * W * 3 // 2]`` uint8."""
+    num_frames, height, width, _ = frames.shape
+    converted = subprocess.run(
+        [
+            encoding._get_ffmpeg_path(),
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-i",
+            "pipe:0",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ],
+        input=frames.contiguous().cpu().numpy().tobytes(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(converted, dtype=np.uint8).reshape(num_frames, -1)
+
+
+def _decoded_rgb24(path: Path, shape: Tuple[int, ...]) -> np.ndarray:
+    """Return the frames of the video at ``path`` as ``[T, H, W, 3]`` uint8 RGB."""
+    decoded = subprocess.run(
+        [encoding._get_ffmpeg_path(), "-v", "error", "-i", str(path)]
+        + ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(decoded, dtype=np.uint8).reshape(-1, *shape[1:])
+
+
+def _input_pixel_format(cmd: List[str]) -> str:
+    """Return the pixel format of the frames that ffmpeg reads on stdin."""
+    return cmd[cmd.index("-pix_fmt") + 1]
+
+
+@pytest.mark.parametrize("value, expected", [("", False), ("0", False), (" 1 ", True)])
+def test_gpu_yuv420p_setting_reads_the_switch(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, value)
+    assert encoding._gpu_yuv420p_setting() is expected
+
+
+def test_gpu_yuv420p_setting_default_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(encoding._GPU_YUV_ENV, raising=False)
+    assert not encoding._gpu_yuv420p_setting()
+
+
+def test_gpu_yuv420p_setting_rejects_unknown_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, "yes")
+    with pytest.raises(ValueError, match="TRTLLM_VIDEO_ENCODING_GPU_YUV420P='yes'"):
+        encoding._gpu_yuv420p_setting()
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_gpu_yuv420p_does_not_apply_to_a_clip_on_the_cpu(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, value)
+    assert not encoding._gpu_yuv420p(_clip())
+
+
+@_needs_cuda
+def test_gpu_yuv420p_applies_to_an_even_uint8_clip_on_a_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, "1")
+    assert encoding._gpu_yuv420p(_clip("cuda"))
+    assert not encoding._gpu_yuv420p(_clip("cuda", height=31))
+    assert not encoding._gpu_yuv420p(_clip("cuda", width=47))
+    assert not encoding._gpu_yuv420p(_clip("cuda").float())
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, "0")
+    assert not encoding._gpu_yuv420p(_clip("cuda"))
+
+
+def test_rgb24_to_yuv420p_is_within_rounding_of_ffmpeg() -> None:
+    """The conversion differs from the ffmpeg conversion of the same frames only by rounding."""
+    if not encoding._check_ffmpeg_available():
+        pytest.skip("ffmpeg is required for its conversion")
+    frames = _smooth_clip()
+    expected = _ffmpeg_yuv420p(frames).astype(np.int16)
+    actual = encoding._rgb24_to_yuv420p(frames).numpy().astype(np.int16)
+    luma = frames.shape[1] * frames.shape[2]
+    difference = np.abs(actual - expected)
+    assert difference[:, :luma].max() <= 1
+    assert difference[:, luma:].max() <= 2
+
+
+@_needs_cuda
+@pytest.mark.parametrize("pipe_mode", ["serial", "chunked"])
+def test_gpu_yuv420p_gives_ffmpeg_the_converted_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pipe_mode: str
+) -> None:
+    """Ffmpeg reads yuv420p on stdin, and the bytes are those of the GPU conversion."""
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, pipe_mode)
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, "1")
+    video = _clip("cuda")
+    # The bytes of one rgb24 frame hold two yuv420p frames: seven frames take four groups.
+    monkeypatch.setattr(encoding, "_PIPE_GROUP_BYTES", video[0].numel())
+    process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4", _stereo_audio("cuda"))
+    assert process.received == encoding._rgb24_to_yuv420p(video).cpu().numpy().tobytes()
+    assert _input_pixel_format(process.cmd) == "yuv420p"
+    assert process.communicated == (pipe_mode == "serial")
+    if pipe_mode == "chunked":
+        frame_bytes = video[0].numel() // 2
+        assert [len(group) // frame_bytes for group in process.stdin.groups] == [2, 2, 2, 1]
+
+
+@_needs_cuda
+@pytest.mark.parametrize("pipe_mode", ["serial", "chunked"])
+def test_gpu_yuv420p_keeps_rgb24_for_an_odd_frame_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pipe_mode: str
+) -> None:
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, pipe_mode)
+    monkeypatch.setenv(encoding._GPU_YUV_ENV, "1")
+    video = _clip("cuda", height=31)
+    process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
+    assert _input_pixel_format(process.cmd) == "rgb24"
+    assert process.received == video.contiguous().cpu().numpy().tobytes()
+
+
+def test_chunked_pipe_refuses_gpu_yuv420p_for_a_clip_on_the_cpu() -> None:
+    with pytest.raises(ValueError, match="needs a clip on a CUDA device"):
+        encoding._pipe_frames_chunked(mock.Mock(), _clip(), yuv420p=True)
+
+
+@_needs_cuda
+def test_gpu_yuv420p_mp4_is_close_to_the_rgb24_mp4(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The two MP4s decode to the same number of frames, within 40 dB PSNR of each other."""
+    if not encoding._check_ffmpeg_available():
+        pytest.skip("ffmpeg is required to encode")
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "chunked")
+    video = _smooth_clip("cuda", frames=8)
+    decoded = {}
+    for value in ("0", "1"):
+        monkeypatch.setenv(encoding._GPU_YUV_ENV, value)
+        path = tmp_path / f"gpu_yuv420p_{value}.mp4"
+        encoding._FfmpegCliEncoder().encode_video(video, str(path), _FRAME_RATE)
+        decoded[value] = _decoded_rgb24(path, tuple(video.shape)).astype(np.float64)
+    assert decoded["0"].shape == decoded["1"].shape == tuple(video.shape)
+    mse = np.mean((decoded["0"] - decoded["1"]) ** 2)
+    assert mse == 0 or 10 * np.log10(255**2 / mse) >= 40
