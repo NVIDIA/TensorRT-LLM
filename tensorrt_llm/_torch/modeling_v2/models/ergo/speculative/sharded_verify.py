@@ -83,15 +83,29 @@ def _store_packet(peers, r, offs, packet, mask):
     """Packets at ``offs`` of rank ``r``'s buffer where ``mask``. A weak 8-byte store is not single-copy atomic, so a
     poll could pair the new epoch with the old word; a relaxed system-scope store is."""
     addr = tl.load(peers + r) + offs.to(tl.int64) * 8
-    tl.inline_asm_elementwise(
-        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.relaxed.sys.global.b64 [$1], $3;\n\t"
-        "mov.b32 $0, 0;\n\t}",
-        "=r,l,r,l",
-        [addr, mask.to(tl.int32), packet],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
+    if offs.numel <= 32:
+        # Inline PTX runs in every thread holding an element, and every warp holds all of a short vector: the first
+        # warp alone stores it (its lanes' copies of one packet coalesce), as tl.store would.
+        tl.inline_asm_elementwise(
+            "{\n\t.reg .pred p, q;\n\t.reg .u32 t;\n\tmov.u32 t, %tid.x;\n\tsetp.ne.b32 p, $2, 0;\n\t"
+            "setp.lt.u32 q, t, 32;\n\tand.pred p, p, q;\n\t@p st.relaxed.sys.global.b64 [$1], $3;\n\t"
+            "mov.b32 $0, 0;\n\t}",
+            "=r,l,r,l",
+            [addr, mask.to(tl.int32), packet],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+    else:
+        tl.inline_asm_elementwise(
+            "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.relaxed.sys.global.b64 [$1], $3;\n\t"
+            "mov.b32 $0, 0;\n\t}",
+            "=r,l,r,l",
+            [addr, mask.to(tl.int32), packet],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
 
 
 @triton.jit
