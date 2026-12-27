@@ -227,7 +227,8 @@ def test_global_verify(cell, device, plans, certifying):  # noqa: F811
 
 
 def _merge_twin(plan: VerifyPlan, device: torch.device, **merge) -> VerifyPlan:
-    """`plan`'s workspace with both decode widths compiled with the merge options `merge`."""
+    """`plan`'s workspace with both decode widths compiled with the merge options `merge`. Its
+    nine-row kernel also serves one-request steps."""
     from cuda.bindings import driver
 
     ctas = torch.cuda.get_device_properties(device).multi_processor_count
@@ -237,6 +238,7 @@ def _merge_twin(plan: VerifyPlan, device: torch.device, **merge) -> VerifyPlan:
         plan,
         single=compile_paged_read(1, ctas, stream, **kw),
         verify=compile_paged_read(QUERY_ROWS, ctas, stream, **kw),
+        verify_one=None,
     )
 
 
@@ -266,7 +268,7 @@ def _check_twin(plan: VerifyPlan, twin: VerifyPlan, lengths: tuple[int, ...], de
 @pytest.fixture(scope="module")
 def whole_rows(device, plans) -> VerifyPlan:
     """The TP8 verify plan with whole-row merges only."""
-    return _merge_twin(plans[1][1], device, half_merge=False)
+    return _merge_twin(plans[1][1], device, half_merge=False, merge_helpers=True)
 
 
 @pytest.mark.parametrize(
@@ -278,3 +280,29 @@ def test_global_verify_half_merge_matches(lengths, device, plans, whole_rows):
     """Requests with a merger for every half row merge half rows: the same bits as whole-row
     merges."""
     _check_twin(plans[1][1], whole_rows, lengths, device)
+
+
+@pytest.fixture(scope="module")
+def without_helpers(device, plans) -> VerifyPlan:
+    """The TP8 verify plan whose short requests merge on their own contributors."""
+    return _merge_twin(plans[1][1], device, half_merge=True)
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # Short requests of three to five contributors get every helper they need.
+        (60000, 2000, 3000, 4000, 30000, 1500),
+        (1200, 50000, 9, 3000),
+        # Helpers run out: one request gets fewer than it needs, the later ones none.
+        (3000, 400, 500, 600, 700, 800, 900, 1000),
+        (2500,) + (600,) * 15,
+        # One request runs the kernel without helpers.
+        (16000,),
+    ],
+    ids=lambda x: str(x),
+)
+def test_global_verify_merge_helpers_match(lengths, device, plans, without_helpers):
+    """Short requests merged with helper CTAs of the longest request: the same bits as merging on
+    their own contributors."""
+    _check_twin(plans[1][1], without_helpers, lengths, device)

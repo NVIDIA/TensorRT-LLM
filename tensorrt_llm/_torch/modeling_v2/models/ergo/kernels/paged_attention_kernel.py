@@ -61,10 +61,14 @@ UNIT_OVERHEAD = 24
 BAR_TMEM = 1
 BAR_SOFTMAX = 2
 BAR_MERGE = 3
+BAR_PLAN = 8
 TMEM_Q = 0
 TMEM_S = HEAD_DIM // 2
 TMEM_O = TMEM_S + 2 * TILE
 META_N = 8
+# Merge helper plan words: the grants of the CTA's first and last units. Then the helped unit or
+# -1, the helper's merger slot and the helped unit's grant.
+PLAN_N = 8
 
 
 class PagedGlobalAttentionKernel:
@@ -73,6 +77,9 @@ class PagedGlobalAttentionKernel:
     warps = WARPS
     fp8_stages = 2
     supported_kv_heads = (1, 2)
+    # Units whose merges would take several rounds borrow mergers. Only the transposed verify
+    # kernel has a schedule warp that posts `_helper_plan`.
+    merge_helpers = False
 
     def __init__(
         self,
@@ -391,6 +398,7 @@ class PagedGlobalAttentionKernel:
             self._dequant_loop(ring, v_smem, warp - Int32(V_DQ_WARP0), lane, sched, bars, 1)
             self._merge_phase(
                 table,
+                meta,
                 a,
                 b,
                 u0,
@@ -413,6 +421,7 @@ class PagedGlobalAttentionKernel:
             self._dequant_loop(ring, k_smem, warp - Int32(K_DQ_WARP0), lane, sched, bars, 0)
             self._merge_phase(
                 table,
+                meta,
                 a,
                 b,
                 u0,
@@ -453,6 +462,7 @@ class PagedGlobalAttentionKernel:
                 )
             self._merge_phase(
                 table,
+                meta,
                 a,
                 b,
                 u0,
@@ -1035,6 +1045,7 @@ class PagedGlobalAttentionKernel:
     def _merge_phase(
         self,
         table,
+        plan,
         a,
         b,
         u0,
@@ -1052,10 +1063,38 @@ class PagedGlobalAttentionKernel:
         lane,
         thread_idx,
     ) -> None:
-        """Only the two boundary units of a CTA can need contributions from another CTA."""
+        """Only the two boundary units of a CTA can need contributions from another CTA; a helper
+        also merges rows of the unit in its `plan`."""
         if const_expr(not self.four_heads):
             scratch = Int32(ring.iterator.toint())
             P.bar_sync(BAR_MERGE, MERGE_THREADS)
+            g0 = Int32(0)
+            g1 = Int32(0)
+            if const_expr(self.merge_helpers):
+                P.bar_sync(BAR_PLAN, MERGE_THREADS + 32)
+                g0 = plan[0]
+                g1 = plan[1]
+                hv = plan[2]
+                # The helped unit has fewer contributors than the helper's own: it is usually
+                # ready first.
+                if hv >= Int32(0):
+                    self._merge_unit(
+                        table,
+                        hv,
+                        pt,
+                        na,
+                        out,
+                        out_s_tok,
+                        ws,
+                        cnt,
+                        cta,
+                        warp,
+                        lane,
+                        thread_idx,
+                        scratch,
+                        plan[4],
+                        plan[3],
+                    )
             for u in range(u0, u1 + 1):
                 if u == u0 or u == u1:
                     self._merge_unit(
@@ -1072,19 +1111,108 @@ class PagedGlobalAttentionKernel:
                         lane,
                         thread_idx,
                         scratch,
+                        cutlass.select_(u == u0, g0, g1),
                     )
 
     @cute.jit
+    def _helper_plan(self, table, meta, plan, cta: Int32) -> None:
+        """One warp while the tiles stream: short units borrow interior CTAs of the longest unit as
+        mergers. Every share is then one round, and each row keeps its one warp and merge order."""
+        lane = cute.arch.lane_idx()
+        u0 = meta[2]
+        u1 = meta[3]
+        pt = meta[4]
+        na = meta[5]
+        units = meta[6]
+        one_round = (self.q_rows + MERGE_WARPS - 1) // MERGE_WARPS
+        if lane == Int32(0):
+            plan[0] = Int32(0)
+            plan[1] = Int32(0)
+            plan[2] = Int32(-1)
+        cute.arch.sync_warp()
+        # A single unit has no other unit to lend it mergers.
+        if units > Int32(1):
+            best = Int32(-1)
+            small = Int32(0)
+            ncs = []
+            for j in cutlass.range_constexpr(MAX_UNITS // 32):
+                u = lane + 32 * j
+                key = Int32(-1)
+                nc = Int32(0)
+                if u < units:
+                    cn = self._contrib(table[2 * u], (table[2 * u + 1] + PAGE - 1) // PAGE, pt, na)
+                    nc = cn[1]
+                    key = nc * MAX_UNITS + (MAX_UNITS - 1 - u)
+                ncs.append(nc)
+                best = cutlass.max(best, key)
+                small = small | cutlass.select_(
+                    (nc > Int32(1)) & (nc < Int32(one_round)), Int32(1), Int32(0)
+                )
+            for k in cutlass.range_constexpr(5):
+                best = cutlass.max(best, cute.arch.shuffle_sync_bfly(best, offset=1 << k))
+            if cute.arch.vote_ballot_sync(small != Int32(0)) != Uint32(0):
+                big = MAX_UNITS - 1 - best % MAX_UNITS
+                nc_big = best // MAX_UNITS
+                cb = self._contrib(table[2 * big], (table[2 * big + 1] + PAGE - 1) // PAGE, pt, na)
+                # Its interior CTAs have that unit alone and merge one round of it.
+                pool = cutlass.select_(nc_big >= Int32(one_round), nc_big - 2, Int32(0))
+                k_help = cta - cb[0] - 1
+                carry = Int32(0)
+                for j in cutlass.range_constexpr(MAX_UNITS // 32):
+                    u = lane + 32 * j
+                    nc = ncs[j]
+                    need = cutlass.select_(
+                        (nc > Int32(1)) & (nc < Int32(one_round)), Int32(one_round) - nc, Int32(0)
+                    )
+                    incl = need
+                    for k in cutlass.range_constexpr(5):
+                        v = cute.arch.shuffle_sync_up(incl, 1 << k)
+                        incl = incl + cutlass.select_(lane >= Int32(1 << k), v, Int32(0))
+                    off = carry + incl - need
+                    grant = cutlass.min(need, cutlass.max(pool - off, Int32(0)))
+                    if u < units:
+                        if u == u0:
+                            plan[0] = grant
+                        if u == u1:
+                            plan[1] = grant
+                        if (k_help >= off) & (k_help < off + grant):
+                            plan[2] = u
+                            plan[3] = nc + k_help - off
+                            plan[4] = grant
+                    carry = carry + cute.arch.shuffle_sync(incl, 31)
+        cute.arch.barrier_arrive(barrier_id=BAR_PLAN, number_of_threads=MERGE_THREADS + 32)
+
+    @cute.jit
     def _merge_unit(
-        self, table, u, pt, na, out, out_s_tok, ws, cnt, cta, warp, lane, thread_idx, scratch
+        self,
+        table,
+        u,
+        pt,
+        na,
+        out,
+        out_s_tok,
+        ws,
+        cnt,
+        cta,
+        warp,
+        lane,
+        thread_idx,
+        scratch,
+        helpers=0,
+        slot=-1,
     ) -> None:
-        """Weight FP32 partials by their log-sum-exp and round the merged output once to BF16."""
+        """Weight FP32 partials by their log-sum-exp and round the merged output once to BF16.
+        `helpers` CTAs take the merger slots after the contributors'; a helper passes its `slot`."""
         first = table[2 * u]
         L = table[2 * u + 1]
         n = (L + PAGE - 1) // PAGE
         c0, nc = self._contrib(first, n, pt, na)
         if nc > Int32(1):
             j = cta - c0
+            readers = nc
+            if const_expr(self.merge_helpers):
+                j = cutlass.select_(Int32(slot) >= Int32(0), Int32(slot), j)
+                readers = nc + Int32(helpers)
             R = self.q_rows
             mergers = nc
             if const_expr(self.boundary_merge):
@@ -1093,6 +1221,9 @@ class PagedGlobalAttentionKernel:
                 late = (c0 + nc) * pt // na > first + n + Int32(UNIT_OVERHEAD)
                 late = late & ((nc - 1) * Int32(MERGE_WARPS) >= Int32(R))
                 mergers = nc - cutlass.select_(late, Int32(1), Int32(0))
+            if const_expr(self.merge_helpers):
+                mergers = mergers + Int32(helpers)
+            if const_expr(self.boundary_merge or self.merge_helpers):
                 r0 = R * j // mergers
                 r1 = cutlass.select_(j < mergers, R * (j + 1) // mergers, r0)
             else:
@@ -1225,7 +1356,7 @@ class PagedGlobalAttentionKernel:
                 if thread_idx == Int32(0):
                     # The last CTA must observe all completions before it resets the counters.
                     old = P.atom_acq_rel_add_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1))
-                    if old == Uint32(nc - 1):
+                    if old == Uint32(readers - 1):
                         P.st_g_u32(cnt + Int64(8) * Int64(u), Uint32(0))
                         P.st_g_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(0))
 

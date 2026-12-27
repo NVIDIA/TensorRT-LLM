@@ -57,6 +57,10 @@ class PagedGlobalVerify(OpWrapper):
             why="one long single-token request has a merging CTA for every half row",
             spec={"width": 1, "lengths": (173000,)},
         ),
+        Cell(
+            why="short requests of two to five contributors borrow mergers from the longest",
+            spec={"lengths": (60000, 2000, 3000, 4000, 30000, 1500)},
+        ),
     )
 
     def __call__(
