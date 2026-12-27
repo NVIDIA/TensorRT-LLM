@@ -62,6 +62,9 @@ V_DTYPES = ("fp8", "nvfp4")
 LSE_RMS_TOLERANCE = 0.03
 LSE_BIAS_TOLERANCE = 0.01
 LSE_MAX_TOLERANCE = 0.1
+# A per-modality key offset concentrates attention onto the tagged keys and reduces cross-key
+# averaging of 4-bit NVFP4 QK quantization error.
+LSE_TAGGED_MAX_TOLERANCE = 0.2
 LSE_ZERO_SCORE_TOLERANCE = 1e-4
 LSE_LANDING_BIAS_LOG2 = {
     "fp8": deco_attention.constants.LSE_LANDING_BIAS_LOG2,
@@ -1188,7 +1191,8 @@ def test_deco_lse_follows_the_scores(require_deco_kernels, v_dtype: str) -> None
             error = lse - ref_lse
             assert error.square().mean().sqrt() < LSE_RMS_TOLERANCE, (qk_smoothing, tagged)
             assert error.mean().abs() < LSE_BIAS_TOLERANCE, (qk_smoothing, tagged)
-            assert error.abs().max() < LSE_MAX_TOLERANCE, (qk_smoothing, tagged)
+            max_tol = LSE_TAGGED_MAX_TOLERANCE if tagged else LSE_MAX_TOLERANCE
+            assert error.abs().max() < max_tol, (qk_smoothing, tagged)
             parts.append((out.float(), lse.transpose(1, 2)[..., None]))
         (out_a, lse_a), (out_b, lse_b) = parts
         merged = out_a + torch.sigmoid(lse_b - lse_a) * (out_b - out_a)

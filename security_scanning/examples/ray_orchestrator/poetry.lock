@@ -2213,14 +2213,14 @@ files = [
 
 [[package]]
 name = "smart-open"
-version = "10.0.6"
+version = "10.1.0"
 description = "Utils for streaming large files (S3, HDFS, GCS, SFTP, Azure Blob Storage, gzip, bz2, zst...)"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "smart_open-10.0.6-py3-none-any.whl", hash = "sha256:e8b3ec55711f11d7ddcaf551a82ad8cdd0a34180920e0e0b3fad7c4b16f92138"},
-    {file = "smart_open-10.0.6.tar.gz", hash = "sha256:9c80dde96594f2c7ca23d0ccca041f7e488598b723b48e4e20678a58ddc736ee"},
+    {file = "smart_open-10.1.0-py3-none-any.whl", hash = "sha256:7a264667e66cf0f81b58c20541b79934018c5eb6044d9cef0a2fee619e6a7eb5"},
+    {file = "smart_open-10.1.0.tar.gz", hash = "sha256:b84499f4e4ebb644509311309e945a005eefaef576fcd57fb6cf29b2a438a1fa"},
 ]
 
 [package.dependencies]
@@ -2229,7 +2229,7 @@ wrapt = "*"
 [package.extras]
 all = ["smart_open[azure,gcs,http,lz4,s3,ssh,webhdfs,zst]"]
 azure = ["azure-common", "azure-core", "azure-storage-blob (>=12.7.0)"]
-dev = ["awscli", "boto3-stubs[s3]", "moto[server]", "numpy", "pre-commit", "pyopenssl", "pytest (<9.2)", "pytest-rerunfailures", "pytest-timeout", "pytest-xdist[psutil]", "pytest_benchmark", "responses", "smart_open[all]", "typing_extensions"]
+dev = ["boto3-stubs[s3]", "moto[s3]", "numpy", "pre-commit", "pytest (<9.2)", "pytest-rerunfailures", "pytest-timeout", "pytest-xdist[psutil]", "pytest_benchmark", "responses", "smart_open[all]", "typing_extensions"]
 gcs = ["google-cloud-storage (>=2.6.0)"]
 http = ["requests"]
 lz4 = ["lz4"]
