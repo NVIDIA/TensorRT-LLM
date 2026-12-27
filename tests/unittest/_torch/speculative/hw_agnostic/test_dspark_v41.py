@@ -42,6 +42,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("layer_ids", [None, []])
 def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
     spec = SimpleNamespace(
@@ -53,6 +54,7 @@ def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
         _build_spec_metadata(spec, SimpleNamespace(vocab_size=128), 2, 32)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("mode, embedded", [
     (SpeculativeDecodingMode.DFLASH, False),
     (SpeculativeDecodingMode.DSPARK, False),
@@ -79,6 +81,7 @@ def test_dflash_and_standalone_dspark_metadata_validate_target_layer_ids(
         _build_spec_metadata(spec, model_cfg, 2, 32)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("bad_ids", [[1, 1], [-1], [32]])
 def test_embedded_dspark_metadata_rejects_duplicate_and_oob_capture_layers(bad_ids) -> None:
     spec = SimpleNamespace(

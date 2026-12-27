@@ -1467,9 +1467,12 @@
           "anyOf": [
             {
               "items": {
+                "minimum": 0,
                 "type": "integer"
               },
-              "type": "array"
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
             },
             {
               "type": "null"
@@ -1884,9 +1887,12 @@
           "anyOf": [
             {
               "items": {
+                "minimum": 0,
                 "type": "integer"
               },
-              "type": "array"
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
             },
             {
               "type": "null"

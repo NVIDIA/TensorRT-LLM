@@ -330,6 +330,12 @@ def _cross_field_rules(definitions: dict) -> None:
     for branch in definitions["RemoteDonorConfig"]["properties"]["ranks"]["anyOf"]:
         if branch.get("type") == "array":
             branch.update(minItems=1, uniqueItems=True)
+    # DFlashDecodingConfig / DSparkDecodingConfig _validate_target_layer_ids().
+    for def_name in ("DFlashDecodingConfig", "DSparkDecodingConfig"):
+        for branch in definitions[def_name]["properties"]["target_layer_ids"]["anyOf"]:
+            if branch.get("type") == "array":
+                branch["items"]["minimum"] = 0
+                branch.update(minItems=1, uniqueItems=True)
     # KvCacheConfig.validate_remote_cache_config(), validate_defer_generation_only_release(),
     # and validate_v2_host_scheduling_options().
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
