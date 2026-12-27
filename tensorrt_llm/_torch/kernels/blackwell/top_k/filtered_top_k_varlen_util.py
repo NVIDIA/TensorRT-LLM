@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import functools
 import math
 
 import cutlass
@@ -104,13 +105,25 @@ def float_as_uint32(float_val):
     return llvm.bitcast(cutlass.Uint32.mlir_type, float_val.ir_value())
 
 
+@functools.lru_cache(maxsize=None)
+def _query_max_smem_per_block(device_idx: int) -> int:
+    return torch.cuda.get_device_properties(device_idx).shared_memory_per_block_optin
+
+
 def _get_max_smem_per_block(device=None) -> int | None:
     """Return the CUDA device's opt-in shared memory limit per block, or None on CPU."""
     if not torch.cuda.is_available():
         return None
-    return torch.cuda.get_device_properties(
-        device if device is not None else torch.cuda.current_device()
-    ).shared_memory_per_block_optin
+    if device is None:
+        device_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        device_idx = device
+    elif isinstance(device, torch.device):
+        device_idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        resolved = torch.device(device)
+        device_idx = resolved.index if resolved.index is not None else torch.cuda.current_device()
+    return _query_max_smem_per_block(device_idx)
 
 
 def _align128(n: int) -> int:
