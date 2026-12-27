@@ -570,3 +570,37 @@ def test_update_quant_config_from_compressed_tensors_accepts_nvfp4_case_insensit
     )
     assert quant_config.quant_algo == QuantAlgo.NVFP4
     assert quant_config.group_size == 16
+
+
+def test_update_quant_config_from_compressed_tensors_does_not_mutate_kv_cache_on_invalid_recipe():
+    quant_config = QuantConfig()
+    with pytest.raises(ValueError, match="Unsupported quant_bits"):
+        update_quant_config_from_compressed_tensors(
+            quant_config,
+            _compressed_tensors_config(
+                kv_cache_scheme={"num_bits": 8, "type": "float"},
+                input_activations={"strategy": "tensor_group"},
+            ),
+        )
+    assert quant_config.kv_cache_quant_algo is None
+    assert quant_config.quant_algo is None
+    assert quant_config.group_size == 128
+
+    fp8_block_qc = QuantConfig()
+    with pytest.raises(ValueError, match="Supported: 128"):
+        update_quant_config_from_compressed_tensors(
+            fp8_block_qc,
+            _compressed_tensors_config(
+                kv_cache_scheme={"num_bits": 8, "type": "float"},
+                weights={"num_bits": 8, "type": "float", "strategy": "block"},
+                input_activations={
+                    "num_bits": 8,
+                    "type": "float",
+                    "strategy": "group",
+                    "group_size": 64,
+                },
+            ),
+        )
+    assert fp8_block_qc.kv_cache_quant_algo is None
+    assert fp8_block_qc.quant_algo is None
+    assert fp8_block_qc.group_size == 128

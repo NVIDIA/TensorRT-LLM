@@ -57,14 +57,15 @@ def update_quant_config_from_compressed_tensors(
     quant_format = hf_quant_config.get("format")
     normalized_format = quant_format.lower() if isinstance(quant_format, str) else quant_format
 
-    # kv_cache_scheme (llm-compressor): FP8 per-tensor KV cache. Handled
-    # before the weight-algo branches so recipes that early-return (MXFP4
-    # pack-quantized) still pick up the KV-cache quantization.
+    # kv_cache_scheme (llm-compressor): FP8 per-tensor KV cache. Validate
+    # before the weight-algo branches and commit only after the entire recipe
+    # passes validation so rejected configs never leave caller state mutated.
+    pending_kv_cache_algo = None
     kv_cache_scheme = hf_quant_config.get("kv_cache_scheme")
     if kv_cache_scheme is not None:
         if kv_cache_scheme.get("num_bits") == 8 and kv_cache_scheme.get("type") == "float":
             if quant_config.kv_cache_quant_algo in (None, QuantAlgo.FP8):
-                quant_config.kv_cache_quant_algo = QuantAlgo.FP8
+                pending_kv_cache_algo = QuantAlgo.FP8
             else:
                 raise ConfigInputError(
                     f"Specified kv_cache_quant_algo={quant_config.kv_cache_quant_algo}, "
@@ -86,6 +87,8 @@ def update_quant_config_from_compressed_tensors(
         group_size = weights_quant_config["group_size"]
         if group_size != 32:
             raise ValueError(f"Unsupported group_size: {group_size}. Supported: 32 for MXFP4.")
+        if pending_kv_cache_algo is not None:
+            quant_config.kv_cache_quant_algo = pending_kv_cache_algo
         quant_config.quant_algo = QuantAlgo.W4A16_MXFP4
         quant_config.group_size = group_size
         hf_exclude_modules = hf_quant_config.get("modules_to_not_convert", None)
@@ -97,6 +100,7 @@ def update_quant_config_from_compressed_tensors(
     inputs_quant_config = group_config["input_activations"]
     inputs_quant_strategy = inputs_quant_config["strategy"]
     inputs_num_bits, inputs_quant_type = _parse_quant_args(inputs_quant_config)
+    pending_group_size = None
 
     if (
         weights_num_bits == 8
@@ -108,17 +112,17 @@ def update_quant_config_from_compressed_tensors(
         if weights_quant_strategy == "channel":
             if inputs_quant_strategy != "token":
                 raise ValueError(f"Unsupported inputs_quant_strategy: {inputs_quant_strategy}.")
-            quant_config.quant_algo = QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN
+            pending_quant_algo = QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN
         elif weights_quant_strategy == "block":
             if inputs_quant_strategy != "group":
                 raise ValueError(f"Unsupported inputs_quant_strategy: {inputs_quant_strategy}.")
-            quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
             group_size = inputs_quant_config["group_size"]
 
             # TRT-LLM only supports group_size=128 for FP8_BLOCK_SCALES.
             if group_size != 128:
                 raise ValueError(f"Unsupported group_size: {group_size}. Supported: 128.")
-            quant_config.group_size = group_size
+            pending_quant_algo = QuantAlgo.FP8_BLOCK_SCALES
+            pending_group_size = group_size
 
         else:
             raise ValueError(
@@ -148,8 +152,8 @@ def update_quant_config_from_compressed_tensors(
                 f"Unsupported input_activations group_size: {inputs_group_size}. "
                 "Supported: 16 for NVFP4."
             )
-        quant_config.quant_algo = QuantAlgo.NVFP4
-        quant_config.group_size = group_size
+        pending_quant_algo = QuantAlgo.NVFP4
+        pending_group_size = group_size
     else:
         raise ValueError(
             f"Unsupported quant_bits: weights={weights_num_bits} "
@@ -159,6 +163,12 @@ def update_quant_config_from_compressed_tensors(
             f"format={quant_format!r}. "
             "Supported: 8 (FP8, type='float') or 4 (NVFP4, type='float')."
         )
+
+    if pending_kv_cache_algo is not None:
+        quant_config.kv_cache_quant_algo = pending_kv_cache_algo
+    quant_config.quant_algo = pending_quant_algo
+    if pending_group_size is not None:
+        quant_config.group_size = pending_group_size
 
     hf_exclude_modules = hf_quant_config.get("modules_to_not_convert", None)
     if hf_exclude_modules is not None:
