@@ -160,7 +160,7 @@ class ShardedSampling:
         from cutlass.base_dsl.common import DSLBaseError
         from cutlass.utils import HardwareInfo
 
-        from .sharded_markov_kernel import DRAW_CTAS
+        from .sharded_markov_kernel import CTAS, DRAW_CTAS, PROBS_CTAS_PER_SM
 
         buffers = _PeerBuffers.create(mapping, packet_bytes(max_rows), fill=0xFF)
         if buffers is None:
@@ -168,11 +168,13 @@ class ShardedSampling:
         plan, compiled = None, None
         try:
             _TIMEOUT.register()
-            # A row's draw clusters wait on its clusters on the other ranks. With more than
-            # (RANKS - 1) / RANKS of the rows resident on each GPU (one CTA per SM always fits),
-            # some row runs on every rank at once, so the draws finish in any dispatch order.
-            resident = HardwareInfo(w1.device.index).get_max_active_clusters(DRAW_CTAS)
-            if RANKS * resident > (RANKS - 1) * max_rows:
+            # A row's draw clusters wait on its clusters on the other ranks; one CTA per SM always fits.
+            # If each GPU holds more than (RANKS - 1) / RANKS of the rows, draws finish in any order.
+            info = HardwareInfo(w1.device.index)
+            resident = info.get_max_active_clusters(DRAW_CTAS)
+            # The proposal launch's CTAS CTAs per row and position all fit at once.
+            proposals = PROBS_CTAS_PER_SM * info.get_max_active_clusters(1)
+            if RANKS * resident > (RANKS - 1) * max_rows and proposals >= CTAS * max_rows * DEPTH:
                 plan = cls(
                     mapping.tp_rank,
                     buffers.peer_ptrs,
@@ -187,8 +189,9 @@ class ShardedSampling:
             else:
                 compiled = False
                 logger.warning(
-                    f"Ergo sharded sampling on rank {mapping.tp_rank}: draws of {max_rows} rows "
-                    f"could stall with {resident} resident on a GPU; sampling unsharded"
+                    f"Ergo sharded sampling on rank {mapping.tp_rank}: drafts of {max_rows} rows "
+                    f"could stall with {resident} draw clusters or {proposals} proposal CTAs "
+                    "resident on a GPU; sampling unsharded"
                 )
         except (DSLBaseError, *_COMPILE_ERRORS) as exc:
             compiled = False
@@ -372,11 +375,34 @@ class ShardedSampling:
         ]
 
     def compile_kernels(self) -> None:
-        """Compile and load every exchange kernel before any launch can wait on a peer."""
+        """Compile and load every exchange kernel before any launch can wait on a peer. ValueError if a
+        kernel that waits within its own launch cannot hold its whole grid on the GPU."""
         from types import SimpleNamespace
+
+        import cuda.bindings.driver as cuda
 
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        waiting = {
+            id(K._shard_stats): 9 * self.max_rows,
+            id(K._shard_masses): TILES * self.max_rows,
+        }
+
+        def check_resident(kernel, compiled) -> None:
+            need = waiting.get(id(kernel))
+            if need is None:
+                return
+            status, per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                cuda.CUfunction(compiled.function),
+                32 * compiled.metadata.num_warps,
+                compiled.metadata.shared,
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS or per_sm * sms < need:
+                raise ValueError(
+                    f"{kernel.fn.__name__}: a GPU holds {per_sm * sms} of {need} programs at once"
+                )
 
         i32, i64, f32, u8 = torch.int32, torch.int64, torch.float32, torch.uint8
         rules, tail, biases = (
@@ -419,7 +445,9 @@ class ShardedSampling:
                 zeros((1, 9), i32),
             )
             for kernel, grid, args, options in launches:
-                kernel.warmup(*args, grid=grid, **options)._init_handles()
+                compiled = kernel.warmup(*args, grid=grid, **options)
+                compiled._init_handles()
+                check_resident(kernel, compiled)
 
     def verify(
         self,

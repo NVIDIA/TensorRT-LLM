@@ -42,6 +42,8 @@ RANKS = 8
 SHARD = VOCAB // RANKS
 CTAS = 2
 THREADS = 512
+# Two proposal CTAs per SM (at most 64 registers a thread, what the kernel needs): a TP8 batch's grid fits at once.
+PROBS_CTAS_PER_SM = 2
 PER_CTA = SHARD // CTAS
 VPT = PER_CTA // (THREADS * 4)
 PCV = PER_CTA // 4
@@ -365,6 +367,8 @@ class ShardedDrawKernel:
                 P.griddep_launch()
 
 
+# A CTA waits on the other ranks' CTAs of its row and position: TP8 plans check at init that the whole grid fits
+# on a GPU at once.
 class ShardedProbsKernel:
     """Proposal probabilities of all eight positions, bit for bit those of the replicated sampler."""
 
@@ -416,6 +420,7 @@ class ShardedProbsKernel:
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.pdl,
+            min_blocks_per_mp=PROBS_CTAS_PER_SM,
         )
 
     @cute.jit
