@@ -158,6 +158,9 @@ class ShardedSampling:
         pdl = all(enabled for _, enabled in votes)
         # Eligible ranks run the CuTe DSL Markov sampler already.
         from cutlass.base_dsl.common import DSLBaseError
+        from cutlass.utils import HardwareInfo
+
+        from .sharded_markov_kernel import DRAW_CTAS
 
         buffers = _PeerBuffers.create(mapping, packet_bytes(max_rows), fill=0xFF)
         if buffers is None:
@@ -165,17 +168,28 @@ class ShardedSampling:
         plan, compiled = None, None
         try:
             _TIMEOUT.register()
-            plan = cls(
-                mapping.tp_rank,
-                buffers.peer_ptrs,
-                w1.device,
-                w1,
-                w2,
-                max_rows=max_rows,
-                pdl=pdl,
-                keepalive=buffers,
-            )
-            compiled = True
+            # A row's draw clusters wait on its clusters on the other ranks. With more than
+            # (RANKS - 1) / RANKS of the rows resident on each GPU (one CTA per SM always fits),
+            # some row runs on every rank at once, so the draws finish in any dispatch order.
+            resident = HardwareInfo(w1.device.index).get_max_active_clusters(DRAW_CTAS)
+            if RANKS * resident > (RANKS - 1) * max_rows:
+                plan = cls(
+                    mapping.tp_rank,
+                    buffers.peer_ptrs,
+                    w1.device,
+                    w1,
+                    w2,
+                    max_rows=max_rows,
+                    pdl=pdl,
+                    keepalive=buffers,
+                )
+                compiled = True
+            else:
+                compiled = False
+                logger.warning(
+                    f"Ergo sharded sampling on rank {mapping.tp_rank}: draws of {max_rows} rows "
+                    f"could stall with {resident} resident on a GPU; sampling unsharded"
+                )
         except (DSLBaseError, *_COMPILE_ERRORS) as exc:
             compiled = False
             logger.warning(
