@@ -2366,8 +2366,7 @@ class ModelLoader:
             from tensorrt_llm._torch.speculative.utils import \
                 validate_recurrent_spec_config
 
-            family_cls = resolve_recurrent_kv_cache_manager_cls(
-                config.pretrained_config)
+            family_cls = resolve_recurrent_kv_cache_manager_cls(config)
             supports_tree = getattr(family_cls, "supports_tree_spec_acceptance",
                                     False)
             supported_host_modes = frozenset()

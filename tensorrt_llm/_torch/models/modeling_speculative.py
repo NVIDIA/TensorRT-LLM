@@ -2094,7 +2094,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             if (isinstance(model_config, ModelConfig)
                     and model_config.get_num_mamba_layers() > 0):
                 family_cls = resolve_recurrent_kv_cache_manager_cls(
-                    model_config.pretrained_config)
+                    model_config)
                 validate_recurrent_spec_config(
                     spec_config,
                     model_config=model_config,

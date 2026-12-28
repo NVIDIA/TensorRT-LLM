@@ -171,6 +171,7 @@ def _run_model_loader_validation(
     spec_config,
     *,
     use_v2: bool = True,
+    modeling_v2_target: type | None = None,
 ) -> ModelConfig:
     llm_args = TorchLlmArgs(
         model="dummy",
@@ -193,7 +194,7 @@ def _run_model_loader_validation(
     checkpoint_loader.load_config.return_value = model_cfg
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.model_loader.modeling_v2_resolve_on_all_ranks",
-        lambda cfg, args: None,
+        lambda cfg, args: modeling_v2_target,
     )
     return loader._load_and_validate_config("dummy", checkpoint_loader)
 
@@ -559,6 +560,58 @@ def test_spec_dec_one_engine_allows_nemotron_h_mtp_dynamic_tree(
         raise _ValidationPassed("reached draft model construction")
 
     monkeypatch.setattr(modeling_speculative, "get_draft_model", _sentinel_get_draft_model)
+    with pytest.raises(_ValidationPassed):
+        SpecDecOneEngineForCausalLM(nn.Module(), model_cfg)
+
+
+def test_modeling_v2_target_override_admits_branching_mtp_dynamic_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_utils import resolve_recurrent_kv_cache_manager_cls
+    from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheManager
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    class _TreeTargetOverride:
+        @staticmethod
+        def get_recurrent_state_spec(
+            pretrained_config: object, *, quant_config: object = None
+        ) -> RecurrentStateSpec:
+            return RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+
+        @staticmethod
+        def get_recurrent_kv_cache_manager_cls(pretrained_config: object) -> type:
+            return NemotronHybridCacheManager
+
+    pretrained_cfg = _llama_config()
+    assert resolve_recurrent_kv_cache_manager_cls(pretrained_cfg) is None
+    spec_config = _mtp_dynamic_tree_config()
+
+    resolved = _run_model_loader_validation(
+        monkeypatch,
+        pretrained_cfg,
+        spec_config,
+        use_v2=True,
+        modeling_v2_target=_TreeTargetOverride,
+    )
+    assert resolved.modeling_v2_target is _TreeTargetOverride
+
+    class _ValidationPassed(RuntimeError):
+        pass
+
+    model_cfg = ModelConfig(
+        pretrained_config=pretrained_cfg,
+        spec_config=spec_config,
+        modeling_v2_target=_TreeTargetOverride,
+    )
+    monkeypatch.setattr(
+        modeling_speculative,
+        "get_draft_model",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_ValidationPassed("reached draft init")),
+    )
     with pytest.raises(_ValidationPassed):
         SpecDecOneEngineForCausalLM(nn.Module(), model_cfg)
 
