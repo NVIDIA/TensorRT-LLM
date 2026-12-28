@@ -70,7 +70,12 @@ def reuse_cache(monkeypatch):
     monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_DONE", {})
     monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_POOL", {})
     monkeypatch.setattr(session_reuse, "_ORPHANED_DEFERRED", [])
-    monkeypatch.setattr(session_reuse, "_LOCK_STATE", threading.local())
+    # Reset only the current test thread's attributes on _LOCK_STATE so
+    # concurrent background threads keep their live thread-local container.
+    monkeypatch.setattr(session_reuse._LOCK_STATE, "deferred", [], raising=False)
+    monkeypatch.setattr(session_reuse._LOCK_STATE, "flushing", False, raising=False)
+    monkeypatch.setattr(session_reuse._LOCK_STATE, "flush_count", 0, raising=False)
+    monkeypatch.setattr(session_reuse._LOCK_STATE, "tracked_locks", [], raising=False)
     # No real MPI / NVML in pure-logic tests: record the calls instead.
     resets = []
     monkeypatch.setattr(session_reuse, "submit_sync_per_worker", lambda s, fn: resets.append(s))
@@ -4092,3 +4097,306 @@ def test_reuse_cache_fixture_does_not_swallow_outer_retire_thread_fallback(monke
     assert pool.shutdown_calls == 1
     assert outer_victim._released
     assert outer_victim_pool.shut
+
+
+def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thread(
+    reuse_cache,
+):
+    """drain() must not exit while a background GC finalizer directly re-caches a pool."""
+    import gc
+
+    victim = reuse_cache.acquire(_FakePool, 2)
+    victim_pool = victim._real
+
+    class _CyclicWrapper:
+        def __init__(self, session):
+            self.session = session
+            self.ref = None
+
+        def __del__(self):
+            self.session.shutdown()
+
+    cyc = _CyclicWrapper(victim)
+    cyc.ref = cyc
+    del victim, cyc
+
+    class _GcTriggerPool(_FakePool):
+        def shutdown(self, wait=True):
+            # Trigger cyclic GC outside any reuse lock so __del__ returns victim_pool
+            # directly into reuse_cache._pools without incrementing _GLOBAL_FLUSH_COUNT.
+            gc.collect()
+            super().shutdown()
+
+    s_trigger = reuse_cache.acquire(_GcTriggerPool, 3)
+    s_trigger.shutdown()
+
+    flushed_before = session_reuse._global_flush_count()
+    reuse_cache.drain()
+    assert session_reuse._global_flush_count() == flushed_before
+    assert reuse_cache._pools == {}
+    assert victim_pool.shut
+
+    # Also verify a background GC finalizer that retires (rather than re-caches)
+    # a pool is joined before drain() returns.
+    victim2 = reuse_cache.acquire(_FakePool, 2)
+    victim2_pool = victim2._real
+    victim2._submit_failed = True
+    cyc2 = _CyclicWrapper(victim2)
+    cyc2.ref = cyc2
+    del victim2, cyc2
+
+    s_trigger2 = reuse_cache.acquire(_GcTriggerPool, 3)
+    s_trigger2.shutdown()
+    reuse_cache.drain()
+    assert reuse_cache._pools == {}
+    assert victim2_pool.shut
+    assert not session_reuse._RETIRE_THREADS
+
+
+def test_sync_fallback_return_event_interrupt_preserves_pool_ownership(reuse_cache, monkeypatch):
+    """Interrupting on the return event of _start_retire or _try_cache_or_retire preserves ownership."""
+
+    def _fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+
+    for target_name, target_code in (
+        ("_start_retire", SessionReuseCache._start_retire.__code__),
+        ("_try_cache_or_retire", SessionReuseCache._try_cache_or_retire.__code__),
+    ):
+        s_keep = reuse_cache.acquire(_FakePool, 2)
+        s_dup = reuse_cache.acquire(_FakePool, 2)
+        dup_pool = s_dup._real
+        s_keep.shutdown()
+
+        fired = [False]
+
+        def _trace_return(frame, event, arg, tc=target_code, flag=fired):
+            if event == "return" and not flag[0] and frame.f_code is tc:
+                flag[0] = True
+                raise KeyboardInterrupt
+            return _trace_return
+
+        with _restore_trace(_trace_return):
+            with pytest.raises(KeyboardInterrupt):
+                s_dup.shutdown()
+
+        assert fired[0], f"return-event trace did not fire for {target_name}"
+        assert s_dup._released
+        assert not [e for e in session_reuse._RETIRE_EVENTS if not e.is_set()]
+        assert any(
+            p is dup_pool and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
+        )
+        reuse_cache.drain()
+        assert dup_pool.shut
+
+
+def test_outer_thread_deferred_callback_during_lock_state_swap_is_not_stranded(monkeypatch):
+    """Deferred callbacks queued by an outer thread while _LOCK_STATE is swapped still flush."""
+    outer_pending: list = []
+    outer_threads: list = []
+    outer_done: dict = {}
+    outer_pool: dict = {}
+    outer_orphaned: list = []
+    outer_lock_state = threading.local()
+    monkeypatch.setattr(session_reuse, "_PENDING_REAP_POOLS", outer_pending)
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREADS", outer_threads)
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_DONE", outer_done)
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_POOL", outer_pool)
+    monkeypatch.setattr(session_reuse, "_ORPHANED_DEFERRED", outer_orphaned)
+    monkeypatch.setattr(session_reuse, "_LOCK_STATE", outer_lock_state)
+    monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "1")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(session_reuse, "_prefetcher", lambda: None)
+    monkeypatch.setattr(session_reuse, "submit_sync_per_worker", lambda _s, _fn: None)
+
+    outer_cache = SessionReuseCache()
+    victim = outer_cache.acquire(_FakePool, 4)
+    victim_pool = victim._real
+
+    entered = threading.Event()
+    swapped = threading.Event()
+    queued = threading.Event()
+    restored = threading.Event()
+
+    class _SwappedDeferredPool(_FakePool):
+        def release_exit_joins(self):
+            entered.set()
+            assert swapped.wait(timeout=5.0)
+            with session_reuse._RETIRE_LOCK:
+                victim.shutdown()
+            queued.set()
+            assert restored.wait(timeout=5.0)
+
+    SessionReuseCache._start_retire(_SwappedDeferredPool(2), broken=True)
+    assert entered.wait(timeout=5.0)
+
+    with pytest.MonkeyPatch.context() as inner_mp:
+        inner_mp.setattr(session_reuse, "_LOCK_STATE", threading.local())
+        swapped.set()
+        assert queued.wait(timeout=5.0)
+
+    restored.set()
+    for t in list(outer_threads):
+        t.join(timeout=5.0)
+
+    outer_cache.drain()
+    assert victim._released
+    assert victim_pool.shut
+
+
+def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse_cache):
+    """If MpiPoolSession.shutdown() is interrupted after claiming _shutting_down, retry finishes teardown."""
+    import ast
+    import pathlib
+
+    # Load MpiPoolSession.shutdown's real method body without importing mpi4py/bindings.
+    mpi_src = (
+        pathlib.Path(__file__).resolve().parents[3] / "tensorrt_llm" / "executor" / "mpi_session.py"
+    ).read_text()
+    tree = ast.parse(mpi_src)
+    shutdown_node = None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "MpiPoolSession":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "shutdown":
+                    shutdown_node = item
+                    break
+    assert shutdown_node is not None
+    ns = {
+        "threading": threading,
+        "logger": type(
+            "L",
+            (),
+            {
+                "info": staticmethod(lambda *a, **k: None),
+                "warning": staticmethod(lambda *a, **k: None),
+            },
+        )(),
+        "_abandon_mpi_pool_threads": lambda *_a, **_k: None,
+        "_abandon_mpi_thread": lambda *_a, **_k: None,
+    }
+    exec(compile(ast.Module(body=[shutdown_node], type_ignores=[]), "<mpi_session>", "exec"), ns)
+    real_shutdown = ns["shutdown"]
+
+    class _FakeExecutor:
+        def __init__(self):
+            self.shutdown_calls = []
+
+        def shutdown(self, wait=True):
+            self.shutdown_calls.append(wait)
+
+    class _RealLikeMpiPoolSession:
+        def __init__(self, n_workers):
+            self.n_workers = n_workers
+            self.mpi_pool = _FakeExecutor()
+            self._submit_lock = threading.Lock()
+            self._shutting_down = False
+            self._shutdown_done = threading.Event()
+            self._shutdown_wait_done = threading.Event()
+            self._shutdown_pool = None
+            self._shutdown_pool_thread = None
+            self._shutdown_wait_claimed = False
+            self._pool_dead = False
+            self._reuse_worker_pids = ()
+
+        def _get_submit_lock(self):
+            return self._submit_lock
+
+        def _get_shutdown_done(self):
+            return self._shutdown_done
+
+        def _get_shutdown_wait_done(self):
+            return self._shutdown_wait_done
+
+        def _shutdown_owned_executor(self, pool, wait=True):
+            pool.shutdown(wait=wait)
+
+        def release_exit_joins(self):
+            self._pool_dead = True
+
+        shutdown = real_shutdown
+
+    fake_session = _RealLikeMpiPoolSession(2)
+    exec_pool = fake_session.mpi_pool
+    session_reuse._PENDING_REAP_POOLS.append((fake_session, True, False))
+
+    fired = [False]
+
+    def _interrupt_after_claim(frame, event, arg):
+        if (
+            event == "line"
+            and not fired[0]
+            and frame.f_code is real_shutdown.__code__
+            and frame.f_locals.get("self") is fake_session
+            and fake_session._shutting_down
+        ):
+            fired[0] = True
+            raise KeyboardInterrupt
+        return _interrupt_after_claim
+
+    with _restore_trace(_interrupt_after_claim):
+        with pytest.raises(KeyboardInterrupt):
+            reuse_cache.drain()
+
+    assert fired[0]
+    assert fake_session._shutting_down
+    assert exec_pool.shutdown_calls == []
+    assert any(
+        p is fake_session and needs_sd for p, needs_sd, _ in session_reuse._PENDING_REAP_POOLS
+    )
+
+    reuse_cache.drain()
+    assert exec_pool.shutdown_calls == [False]
+    assert fake_session.mpi_pool is None
+    assert fake_session._shutdown_done.is_set()
+    assert not session_reuse._PENDING_REAP_POOLS
+
+
+def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache, capsys):
+    """A pool whose shutdown() raises inside drain() is retried via pending-reap escalation."""
+
+    class _FlakyShutdownPool(_FakePool):
+        def __init__(self, n_workers, **kwargs):
+            super().__init__(n_workers, **kwargs)
+            self.calls = 0
+
+        def shutdown(self, wait=True):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient shutdown failure")
+            super().shutdown()
+
+    s = reuse_cache.acquire(_FlakyShutdownPool, 2)
+    pool = s._real
+    s.shutdown()
+
+    reuse_cache.drain()
+    out = capsys.readouterr().out
+    assert "drained 1 cached pool(s)" not in out
+    assert "queued for pending reap" in out
+    assert pool.shut
+    assert pool.calls == 2
+    assert not session_reuse._PENDING_REAP_POOLS
+
+    # Persistent shutdown failure must still terminate boundedly and reap workers.
+    class _AlwaysFailShutdownPool(_FakePool):
+        def __init__(self, n_workers, **kwargs):
+            super().__init__(n_workers, **kwargs)
+            self.calls = 0
+
+        def shutdown(self, wait=True):
+            self.calls += 1
+            raise RuntimeError("persistent shutdown failure")
+
+    s2 = reuse_cache.acquire(_AlwaysFailShutdownPool, 3)
+    pool2 = s2._real
+    s2.shutdown()
+
+    reuse_cache.drain()
+    out2 = capsys.readouterr().out
+    assert "drained 1 cached pool(s)" not in out2
+    assert pool2.calls == 2
+    assert pool2.exit_joins_released
+    assert not session_reuse._PENDING_REAP_POOLS
