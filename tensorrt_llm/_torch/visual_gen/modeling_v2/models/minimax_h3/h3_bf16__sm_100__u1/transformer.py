@@ -401,6 +401,7 @@ class H3Bf16Sm100U1TransformerBlock(MiniMaxH3TransformerBlock):
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
         *,
+        step_context: Any = None,
         precomputed_mod: Optional[torch.Tensor] = None,
         prev_ff_output: Optional[torch.Tensor] = None,
         prev_gate_mlp: Optional[torch.Tensor] = None,
@@ -510,6 +511,7 @@ class H3Bf16Sm100U1TransformerBlock(MiniMaxH3TransformerBlock):
                 valid_seq_len,
                 vsa_metadata=vsa_metadata,
                 token_tags=token_tags,
+                step_context=step_context,
             )
             hidden_states, norm_hidden_states = h3_gate_res_norm_mod(
                 hidden_states,
@@ -805,12 +807,15 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        stack_cache: Any = None,
         step_check_out: Optional[
             tuple[torch.Tensor, int, int, list[bool]]
             | tuple[torch.Tensor, int, int, int, list[bool]]
         ] = None,
+        *,
+        step_context: Any = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
-        del attention_kwargs
+        del attention_kwargs, stack_cache
         if position_ids is None:
             if static_context is None:
                 raise ValueError("position_ids is required when static_context is not provided.")
@@ -1067,7 +1072,9 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
             else (None,) * len(self.transformer_blocks)
         )
         for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
-            block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
+            block_kwargs = dict(
+                valid_seq_len=valid_seq_len, step_context=step_context, **attention_inputs
+            )
             if block_mod is not None:
                 block_kwargs["precomputed_mod"] = block_mod
             if can_defer:
