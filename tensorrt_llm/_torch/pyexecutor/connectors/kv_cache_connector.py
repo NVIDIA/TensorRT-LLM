@@ -183,25 +183,14 @@ def _grouped_pages_key(groups: Optional[List[List[int]]]) -> tuple:
 
 def _request_data_key(data: RequestData) -> tuple:
     """One request's part of a batch every tensor-parallel rank must agree on, page slots included."""
-    return (
-        data.request_id,
-        data.computed_position,
-        data.num_scheduled_tokens,
-        tuple(data.new_block_ids),
-        _grouped_pages_key(data.new_block_ids_by_layer_group),
-    )
+    new, pages = tuple(data.new_block_ids), _grouped_pages_key(data.new_block_ids_by_layer_group)
+    return (data.request_id, data.computed_position, data.num_scheduled_tokens, new, pages)
 
 
 def _prefix_load_key(load: PrefixLoad) -> tuple:
     """A confirmed transfer every tensor-parallel rank must agree on: its range and destination."""
-    return (
-        load.reservation_id,
-        load.request_id,
-        load.start,
-        load.end,
-        load.is_async,
-        _grouped_pages_key(load.block_ids_by_layer_group),
-    )
+    pages = _grouped_pages_key(load.block_ids_by_layer_group)
+    return (load.reservation_id, load.request_id, load.start, load.end, load.is_async, pages)
 
 
 def _scheduler_output_key(
@@ -209,18 +198,11 @@ def _scheduler_output_key(
 ) -> Optional[tuple]:
     """What every tensor-parallel rank's scheduler output must agree on, in a fixed order.
 
-    The leader builds the connector metadata from its own output and allocations,
-    and every rank binds it, so a load or save lands in the page slots the leader
-    allocated. The ranks must therefore describe the same batch: the same requests
-    at the same computed position, scheduling the same number of tokens into the
-    same page slots per layer group, the same confirmed prefix transfers, and the
-    same allocations reported since the last metadata (``allocations``: request id
-    -> committed connector tokens and page slots per layer group, where a
-    parked request's asynchronous load is written). Only what each rank decides
-    on its own is compared: a request's content reaches every rank through the
-    executor's one request broadcast. Scheduled requests keep their order,
-    which is the order of the model's rows and of sampling; transfers and
-    allocations are sorted, since they are keyed by request.
+    Every rank binds the leader's metadata, so the ranks must describe the same
+    batch (requests, positions, tokens, page slots), confirmed prefix transfers
+    and allocations reported since the last metadata (``allocations``: request
+    id -> committed connector tokens and page slots). Request content reaches
+    every rank through the executor's request broadcast and is not compared.
     """
     if output is None:
         return None
@@ -1266,10 +1248,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._leader_bcast_seq = 0
         # Request ids of the batch the pending scheduler output describes, in order.
         self._scheduled_order: tuple = ()
-        # Page slots per layer group reported by `update_state_after_alloc` since
-        # the last metadata, by request id. Without attention DP every rank records
-        # its own, and `handle_metadata` checks them against the leader's, which
-        # the leader's metadata writes loads into.
+        # Allocations reported since the last metadata, by request id; checked
+        # against the leader's by `handle_metadata` (no attention DP).
         self._reported_allocations: Dict[int, tuple] = {}
 
     @staticmethod
@@ -1339,13 +1319,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         """
         Run locally under ADP, or broadcast the TP leader's result to its workers.
 
-        Every rank pairs its call with the leader's by position alone, so the
-        broadcast carries the leader's call number, call site and ``key`` (for
-        a per-request call, the request id and computed-token count; a callable
-        is evaluated only when there is a broadcast). A follower whose own call
-        differs raises with both sides: a silent shift would hand it the
-        leader's answer for another call, which surfaces much later as a load
-        this rank never started, or as a load into another request's pages.
+        The broadcast carries the leader's call number, call site and ``key``
+        (a callable is evaluated only when there is a broadcast). A follower
+        whose own call differs raises instead of taking the leader's answer for
+        another call.
         """
         if self.enable_attention_dp:
             # V2 request callbacks are owner-local. ADP owners can call
@@ -2158,10 +2135,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             or mpi_world_size() <= 1
         ):
             return
-        # Without attention DP the pass's first call is a broadcast on every
-        # rank, also with nothing scheduled, so a rank whose batch is empty
-        # while the leader's is not fails the check instead of leaving the
-        # leader alone in a collective.
+        # Without attention DP the pass's first call broadcasts on every rank, also
+        # with nothing scheduled, so an empty follower fails the check instead.
         metadata = self._run_on_leader(
             lambda: None if output is None else self.scheduler.build_connector_meta(output),
             site="handle_metadata",
@@ -2423,9 +2398,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if self.capacity_only or _is_dummy_request(req):
             return
         if not self.enable_attention_dp and mpi_world_size() > 1:
-            # Every TP rank records its own slots and committed connector tokens;
-            # the leader's metadata is checked against them before any rank binds
-            # it (see `handle_metadata`).
+            # Each TP rank records its own; see `handle_metadata`.
             self._reported_allocations[req.request_id] = (
                 int(getattr(req, "py_num_connector_matched_tokens", 0) or 0),
                 _grouped_pages_key(block_ids_by_layer_group or [block_ids]),
