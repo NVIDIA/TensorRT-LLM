@@ -40,7 +40,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -375,10 +375,15 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 
-    async def cluster_info(self, local_generation: bool = False) -> Response:
+    async def _uds_app(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
+        # Only the private listener sets this ASGI scope key. Both transports
+        # still pass through the same request authentication middleware.
+        scope["trtllm.coordinator_uds"] = True
+        await self.app(scope, receive, send)
+
+    async def cluster_info(self, raw_req: Request, local_generation: bool = False) -> Response:
         info = await self._coordinator.cluster_info()
-        # Older frontend versions forward the entire response to public clients.
-        if not local_generation:
+        if not (local_generation and raw_req.scope.get("trtllm.coordinator_uds")):
             info.pop("local_generation_owner_pid", None)
         return self._response(info)
 
@@ -431,7 +436,8 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app,
+                    self._uds_app,
+                    interface="asgi3",  # Uvicorn can infer ASGI 2 for a bound method.
                     uds=uds,
                     lifespan="off",
                     backlog=COORDINATOR_UDS_BACKLOG,

@@ -39,7 +39,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -70,6 +70,7 @@ from tensorrt_llm.serve.disagg_coordinator import (
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
+    CompletionResponse,
     ConversationParams,
     DisaggregatedParams,
 )
@@ -194,11 +195,11 @@ class _CoordinatorThread:
         self._cluster = DisaggCoordinatorService(
             config, _client_factory, allow_local_generation=bool(uds)
         )
+        server = CoordinatorServer(self._cluster, request_auth_key=config.internal_request_auth_key)
         self._server = uvicorn.Server(
             uvicorn.Config(
-                CoordinatorServer(
-                    self._cluster, request_auth_key=config.internal_request_auth_key
-                ).app,
+                server._uds_app if uds else server.app,
+                interface="asgi3",
                 host="127.0.0.1",
                 port=self.port,
                 uds=uds,
@@ -1078,7 +1079,7 @@ async def test_failed_dispatch_setup_releases_existing_reservation():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["stream_cancel", "retry", "setup_error"])
+@pytest.mark.parametrize("outcome", ["success", "stream_cancel", "retry", "setup_error"])
 async def test_context_first_dispatch_owns_no_local_lease(outcome):
     from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
 
@@ -1114,8 +1115,38 @@ async def test_context_first_dispatch_owns_no_local_lease(outcome):
             patch.object(http, "start_reservation_renewal") as start,
             patch.object(http, "_take_or_start_reservation_renewal") as take,
         ):
-            if outcome == "stream_cancel":
+            if outcome == "success":
+                reply = {
+                    "id": "cmpl-7",
+                    "model": "m",
+                    "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }
+
+                @asynccontextmanager
+                async def generate(url, *, data, **kwargs):
+                    assert url == "http://gen:8000/v1/completions"
+                    body = msgpack.unpackb(data, raw=False)
+                    assert body["prompt"] == [1]
+                    handoff = body["disaggregated_params"]
+                    assert handoff["request_type"] == "generation_only"
+                    assert handoff["ctx_request_id"] == 5
+                    assert handoff["disagg_request_id"] == 7
+                    yield SimpleNamespace(
+                        status=200, headers={}, json=AsyncMock(return_value=reply)
+                    )
+
+                post.side_effect = generate
+                result = await service._send_disagg_request_ctx_first(request)
+                assert isinstance(result, CompletionResponse)
+                assert result.id == "cmpl-7"
+                assert result.choices[0].text == "done"
+                assert result.choices[0].finish_reason == "stop"
+                assert result.usage.total_tokens == 2
+                post.assert_called_once()
+            elif outcome == "stream_cancel":
                 stream = await service._send_disagg_request_ctx_first(request)
+                assert isinstance(stream, AsyncGenerator)
                 router.set_local_generation(None, lambda: False)
                 await stream.aclose()
             elif outcome == "retry":
