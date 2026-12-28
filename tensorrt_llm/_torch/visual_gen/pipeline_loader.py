@@ -130,10 +130,6 @@ class PipelineLoader:
             return checkpoint_dir
 
         revision = self.args.revision
-        logger.info(
-            f"'{checkpoint_dir}' not found locally; "
-            f"attempting HuggingFace Hub download (revision={revision})"
-        )
         try:
             entry = next(
                 (
@@ -142,6 +138,12 @@ class PipelineLoader:
                     if checkpoint_dir in candidate.hf_ids
                 ),
                 None,
+            )
+            if revision is None and entry is not None:
+                revision = entry.hf_revisions.get(checkpoint_dir)
+            logger.info(
+                f"'{checkpoint_dir}' not found locally. "
+                f"Attempting Hugging Face Hub download (revision={revision})."
             )
             if entry is not None and entry.pipeline_cls.__name__ in (
                 "LTX23Pipeline",

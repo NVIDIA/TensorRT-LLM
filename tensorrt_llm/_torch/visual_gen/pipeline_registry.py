@@ -94,6 +94,7 @@ class _PipelineEntry:
 
     pipeline_cls: Type["BasePipeline"]
     hf_ids: List[str] = field(default_factory=list)
+    hf_revisions: Dict[str, str] = field(default_factory=dict)
     defaults: Dict[str, Any] = field(default_factory=dict)
     download_patterns: List[str] = field(default_factory=list)
     doc: str = ""
@@ -111,6 +112,7 @@ def register_pipeline(
     name: str,
     *,
     hf_ids: Optional[List[str]] = None,
+    hf_revisions: Optional[Dict[str, str]] = None,
     defaults: Optional[Dict[str, Any]] = None,
     download_patterns: Optional[List[str]] = None,
     doc: str = "",
@@ -146,6 +148,7 @@ def register_pipeline(
         PIPELINE_REGISTRY[name] = _PipelineEntry(
             pipeline_cls=cls,
             hf_ids=list(hf_ids or []),
+            hf_revisions=dict(hf_revisions or {}),
             defaults=dict(defaults or {}),
             download_patterns=list(download_patterns or []),
             doc=doc,

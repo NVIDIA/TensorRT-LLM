@@ -56,9 +56,10 @@ Stream a video chunk at a time with LongLive 2.0 5B on one GPU.
 python models/longlive2.py --num-frames 61 --output longlive2.mp4
 ```
 
-The engine uses the official merged BF16 checkpoint and downloads the Wan2.2
-TI2V-5B tokenizer, text encoder, and VAE on first use. Pass `--model` to use
-a local directory containing the original `model_bf16.pt` file.
+The engine downloads the official merged BF16 checkpoint at revision
+`8521079b863720a57c1a8d9b19c8d9e6ccb04c0f` by default. It downloads the Wan2.2
+TI2V-5B tokenizer, text encoder, and VAE on first use. Pass `--model` to use a
+local directory that contains the original `model_bf16.pt` file.
 For offline deployment, include the `tokenizer/`, `text_encoder/`, and `vae/`
 directories from `Wan-AI/Wan2.2-TI2V-5B-Diffusers` at revision
 `b8fff7315c768468a5333511427288870b2e9635` in that directory.

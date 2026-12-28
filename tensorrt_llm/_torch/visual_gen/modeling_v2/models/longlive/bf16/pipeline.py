@@ -23,9 +23,9 @@ from tensorrt_llm.llmapi.utils import download_hf_partial
 
 from ..checkpoint import WAN_COMPONENTS_ID, WAN_COMPONENTS_REVISION, load_denoiser_weights
 from ..denoiser import LATENT_CHANNELS, LATENT_CHUNK_FRAMES, LayerCache, LongLiveDenoiser
+from .scheduler import LongLiveScheduler
 
 if TYPE_CHECKING:
-    from diffusers import UniPCMultistepScheduler
     from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
 
     from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
@@ -37,24 +37,6 @@ TEMPORAL_SCALE = 4
 CHUNK_FRAMES = LATENT_CHUNK_FRAMES * TEMPORAL_SCALE
 MAX_FRAMES = 128 * TEMPORAL_SCALE - (TEMPORAL_SCALE - 1)
 PROMPT_TOKENS = 512
-
-
-def _new_scheduler(steps: int) -> UniPCMultistepScheduler:
-    from diffusers import UniPCMultistepScheduler
-
-    scheduler = UniPCMultistepScheduler(
-        prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=5.0
-    )
-    # LongLive 2 starts at training sigma 999/1000 and ends at zero.
-    sigmas = torch.linspace(
-        float(torch.tensor(0.999, dtype=torch.float32, device="cpu")),
-        0,
-        steps + 1,
-        dtype=torch.float64,
-        device="cpu",
-    )[:-1]
-    scheduler.set_timesteps(sigmas=sigmas.numpy())
-    return scheduler
 
 
 def _decode_chunk(
@@ -71,8 +53,9 @@ def _decode_chunk(
         for index, frame in enumerate(projected.split(1, dim=2))
     ]
     pixels = torch.cat(decoded, dim=2)
-    if vae.config.patch_size is not None:
-        pixels = unpatchify(pixels, vae.config.patch_size)
+    patch_size = vae.config.get("patch_size")
+    if patch_size is not None:
+        pixels = unpatchify(pixels, patch_size)
     return pixels
 
 
@@ -82,7 +65,6 @@ class _GenerationState:
     caches: list[LayerCache]
     decode_history: list[torch.Tensor | str | None]
     requested_frames: int
-    steps: int
     latent_offset: int = 0
     frames_sent: int = 0
 
@@ -293,7 +275,6 @@ class LongLive2Pipeline(BasePipeline):
             caches=self.transformer.new_cache(prompt),
             decode_history=[None] * self._decoder_cache_size,
             requested_frames=params.num_frames,
-            steps=params.num_inference_steps,
         )
         event = torch.cuda.Event()
         event.record()
@@ -303,12 +284,13 @@ class LongLive2Pipeline(BasePipeline):
         start = state.latent_offset
         end = start + LATENT_CHUNK_FRAMES
         latent = state.noise[:, :, start:end].contiguous()
-        scheduler = _new_scheduler(state.steps)
+        scheduler = LongLiveScheduler()
         device_timesteps = scheduler.timesteps.to(self.device)
         rotary = self.transformer.rotary(latent, start)
-        for index, timestep in self._profile_denoise_steps(scheduler.timesteps):
+        for index, _ in self._profile_denoise_steps(scheduler.timesteps):
             flow = self.transformer(latent, device_timesteps[index], rotary, state.caches)
-            latent = scheduler.step(flow, timestep, latent, return_dict=False)[0]
+            assert flow is not None
+            latent = scheduler.step(flow, latent)
 
         if end < state.noise.size(2):
             self.transformer(

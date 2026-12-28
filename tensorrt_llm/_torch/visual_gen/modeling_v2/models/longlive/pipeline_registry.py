@@ -4,11 +4,12 @@
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
 
 from .bf16.pipeline import LongLive2Pipeline
-from .checkpoint import CHECKPOINT_FILE, HF_ID, PIPELINE_NAME
+from .checkpoint import CHECKPOINT_FILE, HF_ID, HF_REVISION, PIPELINE_NAME
 
 register_pipeline(
     PIPELINE_NAME,
     hf_ids=[HF_ID],
+    hf_revisions={HF_ID: HF_REVISION},
     download_patterns=[CHECKPOINT_FILE],
     doc="LongLive 2.0 5B BF16 text-to-video generation with chunked VisualGen sessions.",
 )(LongLive2Pipeline)

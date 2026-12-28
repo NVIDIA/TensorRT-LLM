@@ -7,6 +7,7 @@ from zipfile import BadZipFile, ZipFile
 import torch
 
 HF_ID = "Efficient-Large-Model/LongLive-2.0-5B"
+HF_REVISION = "8521079b863720a57c1a8d9b19c8d9e6ccb04c0f"
 PIPELINE_NAME = "LongLive2Pipeline"
 CHECKPOINT_FILE = "model_bf16.pt"
 WAN_COMPONENTS_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
@@ -30,15 +31,18 @@ def load_denoiser_weights(directory: str) -> dict[str, torch.Tensor]:
     checkpoint = torch.load(
         Path(directory) / CHECKPOINT_FILE, map_location="cpu", weights_only=True, mmap=True
     )
-    generator = checkpoint.get("generator")
+    generator = checkpoint.get("generator") if isinstance(checkpoint, dict) else None
     if (
-        checkpoint.get("checkpoint_format") != "longlive_generator_merged_lora"
+        not isinstance(checkpoint, dict)
+        or checkpoint.get("checkpoint_format") != "longlive_generator_merged_lora"
         or checkpoint.get("model_name") != "Wan2.2-TI2V-5B"
         or checkpoint.get("dtype") != "bfloat16"
         or not isinstance(generator, dict)
         or not generator
         or any(
-            not name.startswith("model.") or not isinstance(weight, torch.Tensor)
+            not isinstance(name, str)
+            or not name.startswith("model.")
+            or not isinstance(weight, torch.Tensor)
             for name, weight in generator.items()
         )
     ):

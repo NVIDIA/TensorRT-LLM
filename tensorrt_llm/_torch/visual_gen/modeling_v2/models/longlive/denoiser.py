@@ -36,7 +36,7 @@ class LayerCache:
 
 def _rotary_grid(
     frames: int, height: int, width: int, start: int, head_dim: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     spatial_dim = head_dim // 6
     temporal_dim = head_dim // 2 - 2 * spatial_dim
     axes = (
@@ -44,22 +44,20 @@ def _rotary_grid(
         (0, height, spatial_dim, (1, height, 1)),
         (0, width, spatial_dim, (1, 1, width)),
     )
-    phases = []
+    rotations = []
     for offset, length, channels, shape in axes:
-        positions = torch.arange(offset, offset + length, device=device, dtype=torch.float64)
-        inverse_freq = 10000 ** (
-            -torch.arange(channels, device=device, dtype=torch.float64) / channels
-        )
-        phase = (positions[:, None] * inverse_freq).view(*shape, channels)
-        phases.append(phase.expand(frames, height, width, channels))
-    angles = torch.cat(phases, dim=-1).flatten(0, 2)[:, None]
-    return angles.cos().float(), angles.sin().float()
+        positions = torch.arange(offset, offset + length, device="cpu")
+        rates = 10000 ** (torch.arange(channels, device="cpu", dtype=torch.float64) / channels)
+        angles = torch.outer(positions, rates.reciprocal())
+        rotation = torch.polar(torch.ones_like(angles), angles).to(device)
+        rotations.append(rotation.view(*shape, channels).expand(frames, height, width, channels))
+    return torch.cat(rotations, dim=-1).flatten(0, 2)[:, None]
 
 
-def _apply_rope(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    a, b = x.float().unflatten(-1, (-1, 2)).unbind(-1)
-    cos, sin = rotary
-    return torch.stack((a * cos - b * sin, a * sin + b * cos), dim=-1).flatten(-2).to(x.dtype)
+def _apply_rope(x: torch.Tensor, rotary: torch.Tensor) -> torch.Tensor:
+    # Apply the rotation in complex128 before rounding back to BF16.
+    pairs = torch.view_as_complex(x.double().unflatten(-1, (-1, 2)))
+    return torch.view_as_real(pairs * rotary).flatten(-2).to(x.dtype)
 
 
 class _RMSNorm(nn.Module):
@@ -133,7 +131,7 @@ class _Block(nn.Module):
         self,
         x: torch.Tensor,
         modulation: torch.Tensor,
-        rotary: tuple[torch.Tensor, torch.Tensor],
+        rotary: torch.Tensor,
         cache: LayerCache,
         commit: bool,
     ) -> torch.Tensor:
@@ -195,7 +193,7 @@ class LongLiveDenoiser(nn.Module):
         context = self.text_embedding(prompt)
         return [LayerCache(block.cross_attn.project_kv(context)) for block in self.blocks]
 
-    def rotary(self, latent: torch.Tensor, frame_offset: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def rotary(self, latent: torch.Tensor, frame_offset: int) -> torch.Tensor:
         return _rotary_grid(
             latent.size(2),
             latent.size(3) // 2,
@@ -209,7 +207,7 @@ class LongLiveDenoiser(nn.Module):
         self,
         latent: torch.Tensor,
         timestep: torch.Tensor,
-        rotary: tuple[torch.Tensor, torch.Tensor],
+        rotary: torch.Tensor,
         caches: list[LayerCache],
         *,
         commit: bool = False,
