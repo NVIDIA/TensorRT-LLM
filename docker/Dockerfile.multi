@@ -214,15 +214,20 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACH
     ARTIFACTORY_CREDENTIAL_ID=${ARTIFACTORY_CREDENTIAL_ID} \
     python3 ${BUILD_WHEEL_SCRIPT} "$@"
 
-# Mooncake store client built from a pinned commit plus 3rdparty/patches/mooncake_store_*.patch.
-# An empty MOONCAKE_PATCHED keeps the PyPI wheel requirements.txt pins.
+# Opt-in: MOONCAKE_PATCHED=1 builds the Mooncake store client from a pinned commit plus
+# 3rdparty/patches/mooncake_store_*.patch (the KV store's SSD tier) and installs it over the
+# PyPI wheel that requirements.txt pins. The patched client lacks the PyPI wheel's expert-parallel,
+# intra-node NVLink and etcd support, and the GPU lend bridge
+# (examples/disaggregated/mooncake_gpu_lend) builds only against an unpatched release.
 FROM ${DEVEL_IMAGE} AS mooncake_patched
-ARG MOONCAKE_PATCHED="1"
+ARG MOONCAKE_PATCHED=""
+ARG GITHUB_MIRROR=""
 RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
     --mount=type=bind,source=3rdparty/patches,target=/opt/mooncake_patches \
     --mount=type=secret,id=github_clone_token \
     mkdir -p /out && \
     if [ -n "${MOONCAKE_PATCHED}" ] && [ ! -f /etc/redhat-release ]; then \
+      GITHUB_MIRROR=${GITHUB_MIRROR} \
       bash /opt/docker/common/install_mooncake_patched.sh store /opt/mooncake_patches /out/store; \
     fi
 

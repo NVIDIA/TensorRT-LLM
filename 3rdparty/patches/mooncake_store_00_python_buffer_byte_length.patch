@@ -1,0 +1,131 @@
+diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
+index bfc4dbfa..576ef9da 100644
+--- a/mooncake-integration/store/store_py.cpp
++++ b/mooncake-integration/store/store_py.cpp
+@@ -491,6 +491,27 @@ inline int to_py_ret(ErrorCode error_code) {
+     return static_cast<int>(error_code);
+ }
+ 
++// View a Python buffer as the bytes it covers. `buffer_info::size` counts
++// elements, not bytes, so the byte length is size * itemsize; a span cannot
++// describe a non-contiguous buffer, so those are rejected. Call this before
++// releasing the GIL: it may raise.
++inline std::span<const char> contiguous_buffer_span(
++    const py::buffer_info &info) {
++    if (info.size > 0) {
++        py::ssize_t expected_stride = info.itemsize;
++        for (py::ssize_t dim = info.ndim - 1; dim >= 0; --dim) {
++            if (info.shape[dim] > 1 && info.strides[dim] != expected_stride) {
++                throw py::value_error(
++                    "value must be a C-contiguous buffer (bytes, bytearray, "
++                    "or a contiguous array); got a strided view");
++            }
++            expected_stride *= info.shape[dim];
++        }
++    }
++    return {static_cast<const char *>(info.ptr),
++            static_cast<size_t>(info.size * info.itemsize)};
++}
++
+ #include "store_py_internal.h"
+ 
+ }  // namespace
+@@ -2958,12 +2979,9 @@ PYBIND11_MODULE(_store, m) {
+                     return to_py_ret(ErrorCode::INVALID_PARAMS);
+                 }
+                 py::buffer_info info = buf.request(/*writable=*/false);
++                const auto value = contiguous_buffer_span(info);
+                 py::gil_scoped_release release;
+-                return self.store_->upsert(
+-                    key,
+-                    std::span<const char>(static_cast<char *>(info.ptr),
+-                                          static_cast<size_t>(info.size)),
+-                    config);
++                return self.store_->upsert(key, value, config);
+             },
+             py::arg("key"), py::arg("value"),
+             py::arg("config") = ReplicateConfig{},
+@@ -3016,9 +3034,7 @@ PYBIND11_MODULE(_store, m) {
+ 
+                 for (const auto &buf : buffers) {
+                     infos.emplace_back(buf.request(/*writable=*/false));
+-                    const auto &info = infos.back();
+-                    spans.emplace_back(static_cast<const char *>(info.ptr),
+-                                       static_cast<size_t>(info.size));
++                    spans.emplace_back(contiguous_buffer_span(infos.back()));
+                 }
+ 
+                 py::gil_scoped_release release;
+@@ -3225,12 +3241,9 @@ PYBIND11_MODULE(_store, m) {
+                py::buffer buf,
+                const ReplicateConfig &config = ReplicateConfig{}) {
+                 py::buffer_info info = buf.request(/*writable=*/false);
++                const auto value = contiguous_buffer_span(info);
+                 py::gil_scoped_release release;
+-                return self.store_->put(
+-                    key,
+-                    std::span<const char>(static_cast<char *>(info.ptr),
+-                                          static_cast<size_t>(info.size)),
+-                    config);
++                return self.store_->put(key, value, config);
+             },
+             py::arg("key"), py::arg("value"),
+             py::arg("config") = ReplicateConfig{})
+@@ -3276,9 +3289,7 @@ PYBIND11_MODULE(_store, m) {
+ 
+                 for (const auto &buf : buffers) {
+                     infos.emplace_back(buf.request(/*writable=*/false));
+-                    const auto &info = infos.back();
+-                    spans.emplace_back(static_cast<const char *>(info.ptr),
+-                                       static_cast<size_t>(info.size));
++                    spans.emplace_back(contiguous_buffer_span(infos.back()));
+                 }
+ 
+                 py::gil_scoped_release release;
+diff --git a/mooncake-wheel/tests/test_dummy_client.py b/mooncake-wheel/tests/test_dummy_client.py
+index 2cd5e72c..324adc45 100644
+--- a/mooncake-wheel/tests/test_dummy_client.py
++++ b/mooncake-wheel/tests/test_dummy_client.py
+@@ -325,6 +325,42 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
+         time.sleep(default_kv_lease_ttl / 1000)
+         self.assertEqual(self.store.remove(key), 0)
+ 
++    def test_put_typed_buffer_stores_all_bytes(self):
++        """put/upsert/put_batch must use the byte length, not the element count."""
++        import array
++
++        key = "test_put_typed_buffer"
++        batch_keys = [f"{key}_batch_{i}" for i in range(2)]
++        value = array.array("f", [1.5] * 1024)  # 1024 elements, 4096 bytes
++        expected = value.tobytes()
++        self.assertEqual(len(expected), 4 * len(value))
++
++        self.assertEqual(self.store.put(key, value), 0)
++        self.assertEqual(self.store.get_size(key), len(expected))
++        self.assertEqual(self.store.get(key), expected)
++
++        self.assertEqual(self.store.upsert(key, value), 0)
++        self.assertEqual(self.store.get_size(key), len(expected))
++        self.assertEqual(self.store.get(key), expected)
++
++        batch_values = [value, bytearray(expected)]
++        self.assertEqual(self.store.put_batch(batch_keys, batch_values), 0)
++        for batch_key in batch_keys:
++            self.assertEqual(self.store.get_size(batch_key), len(expected))
++            self.assertEqual(self.store.get(batch_key), expected)
++
++        # A strided view has no single contiguous byte range and must be rejected
++        # instead of being stored with the wrong bytes.
++        strided_key = key + "_strided"
++        with self.assertRaises(ValueError):
++            self.store.put(strided_key, memoryview(expected)[::2])
++        self.assertEqual(self.store.is_exist(strided_key), 0)
++
++        time.sleep(default_kv_lease_ttl / 1000)
++        self.assertEqual(self.store.remove(key), 0)
++        for batch_key in batch_keys:
++            self.assertEqual(self.store.remove(batch_key), 0)
++
+     def test_batch_is_exist_operations(self):
+         """Test batch is_exist operations through the Python interface."""
+         batch_size = 20

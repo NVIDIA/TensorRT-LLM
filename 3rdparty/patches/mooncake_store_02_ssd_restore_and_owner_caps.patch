@@ -1,3 +1,18 @@
+diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
+index 576ef9da..0547743c 100644
+--- a/mooncake-integration/store/store_py.cpp
++++ b/mooncake-integration/store/store_py.cpp
+@@ -2551,6 +2551,10 @@ PYBIND11_MODULE(_store, m) {
+             "  enable_ssd_offload: Enable SSD offload (default false).\n"
+             "  ssd_offload_path: SSD storage directory path (overrides env "
+             "var).\n"
++            "  ssd_egm_capacity_bytes: With enable_egm_store_pool and "
++            "enable_ssd_offload, this owner's SSD capacity in bytes; it also "
++            "caps the SSD backend's bucket limits (default 0: the "
++            "environment's limits).\n"
+             "  tenant_id: Tenant identifier (default 'default').\n"
+             "  enable_client_http_server: Enable client HTTP endpoints "
+             "(default false).\n"
 diff --git a/mooncake-store/include/client_service.h b/mooncake-store/include/client_service.h
 index 1de3d63c..d479d1d8 100644
 --- a/mooncake-store/include/client_service.h
@@ -6,7 +21,7 @@ index 1de3d63c..d479d1d8 100644
      std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
          const std::vector<std::string>& keys, const std::string& tenant_id,
          ReplicaType replica_type);
-+    // R1: second-chance eviction (OBJECT_HAS_LEASE = kept by the master).
++    // second-chance eviction (OBJECT_HAS_LEASE = kept by the master).
 +    std::vector<tl::expected<void, ErrorCode>>
 +    BatchEvictDiskReplicaSecondChance(const std::vector<std::string>& keys,
 +                                      const std::string& tenant_id,
@@ -106,7 +121,7 @@ index 43cfddb7..abe25bd1 100644
      BatchEvictDiskReplica(const std::vector<std::string>& keys,
                            const std::string& tenant_id,
                            ReplicaType replica_type);
-+    // R1: second-chance eviction (OBJECT_HAS_LEASE = kept by the master).
++    // second-chance eviction (OBJECT_HAS_LEASE = kept by the master).
 +    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
 +    BatchEvictDiskReplicaSecondChance(const std::vector<std::string>& keys,
 +                                      const std::string& tenant_id,
@@ -123,7 +138,7 @@ index aa53a161..4fc7e6f5 100644
          const TenantId& tenant_id, ReplicaType replica_type);
  
 +    /**
-+     * @brief R1: like BatchEvictDiskReplica, but a LOCAL_DISK replica read
++     * @brief Like BatchEvictDiskReplica, but a LOCAL_DISK replica read
 +     * within second_chance::kReadWindowNs (and not yet kept for that read)
 +     * is kept and reported as OBJECT_HAS_LEASE; the caller re-queues it.
 +     */
@@ -144,7 +159,7 @@ index aa53a161..4fc7e6f5 100644
 +                              const ReplicaID* expected_replica_id,
 +                              bool second_chance)
          -> tl::expected<bool, ErrorCode>;
-+    // R1: consecutive second-chance refusals (reset by any eviction) and a
++    // consecutive second-chance refusals (reset by any eviction) and a
 +    // running total for the log.
 +    std::atomic<uint32_t> second_chance_refusal_run_{0};
 +    std::atomic<uint64_t> second_chance_kept_total_{0};
@@ -167,7 +182,7 @@ index 7515cb08..d81d7d44 100644
      // Replica IDs scope this action to the current write. PutEnd does not
      // carry a generation token, so a stale End from the same client cannot
      // otherwise be distinguished from the current write.
-+    // R1: last read stamp and the read stamp that last bought a reprieve.
++    // last read stamp and the read stamp that last bought a reprieve.
 +    mutable int64_t last_read_ns GUARDED_BY(lock) = 0;
 +    mutable int64_t reprieved_read_ns GUARDED_BY(lock) = 0;
      HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
@@ -177,14 +192,14 @@ index 7515cb08..d81d7d44 100644
          lease_->GrantReadLease(ttl);
      }
  
-+    // R1 second chance (offset_second_chance.h): stamp a read (get / exist /
++    // Second chance (offset_second_chance.h): stamp a read (get / exist /
 +    // prefetch; DRAM and SSD hits alike). Per object, not per group.
 +    void MarkRead() const {
 +        SpinLocker locker(&lock);
 +        last_read_ns = second_chance::NowNs();
 +    }
 +
-+    // R1: true = keep the disk replica this time (one reprieve per read).
++    // true = keep the disk replica this time (one reprieve per read).
 +    bool TakeDiskSecondChance(int64_t now_ns, uint32_t refusal_run) const {
 +        SpinLocker locker(&lock);
 +        if (!second_chance::ShouldKeep(now_ns, last_read_ns,
@@ -236,7 +251,7 @@ index 6abb3511..fda60928 100644
          const UUID& client_id, const std::vector<std::string>& keys,
          const std::string& tenant_id, ReplicaType replica_type);
  
-+    // R1: second-chance variant (OBJECT_HAS_LEASE = kept, re-queue it).
++    // second-chance variant (OBJECT_HAS_LEASE = kept, re-queue it).
 +    std::vector<tl::expected<void, ErrorCode>>
 +    BatchEvictDiskReplicaSecondChance(const UUID& client_id,
 +                                      const std::vector<std::string>& keys,
@@ -247,7 +262,7 @@ index 6abb3511..fda60928 100644
      KvEventPublisher::Stats GetKvEventStats() const;
  
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 3c3cd224..5f42028d 100644
+index 3c3cd224..305b4f30 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
 @@ -24,6 +24,10 @@
@@ -261,7 +276,20 @@ index 3c3cd224..5f42028d 100644
  namespace mooncake {
  struct FileRecord {
      std::string path;
-@@ -224,6 +228,11 @@ struct FileStorageConfig {
+@@ -199,9 +203,11 @@ YLT_REFL(OffsetAllocatorPersistedMetadata, version, allocator_state, insert_seq,
+ //     record) and the value region is aligned to 4 KiB within the record
+ //     (zero padding derived from key_len), so that DMA writers (e.g. GDS)
+ //     can share the layout.
++// v4: allocator_state carries 4-bit size classes (16 leaf bins per top bin,
++//     uint16 used-bin masks), which a v3 reader cannot parse.
+ // Older metadata is rejected on load (fresh start) because its data-file
+ // records cannot be parsed with the current record layout.
+-inline constexpr uint32_t kOffsetAllocatorPersistVersion = 3;
++inline constexpr uint32_t kOffsetAllocatorPersistVersion = 4;
+ 
+ struct FileStorageConfig {
+     // type of the storage backend
+@@ -224,6 +230,11 @@ struct FileStorageConfig {
      int64_t total_size_limit =
          2ULL * 1024 * 1024 * 1024 * 1024;  // Maximum total storage size (2 TB)
  
@@ -273,7 +301,7 @@ index 3c3cd224..5f42028d 100644
      // Interval between heartbeats sent to the control plane (in seconds)
      uint32_t heartbeat_interval_seconds = 10;
  
-@@ -962,8 +971,11 @@ class BucketStorageBackend : public StorageBackendInterface {
+@@ -962,8 +973,11 @@ class BucketStorageBackend : public StorageBackendInterface {
  
      tl::expected<std::string, ErrorCode> GetBucketDataPath(int64_t bucket_id);
  
@@ -286,7 +314,7 @@ index 3c3cd224..5f42028d 100644
  
      tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
          const std::unordered_map<std::string, int64_t>& offloading_objects,
-@@ -1100,6 +1112,11 @@ class BucketStorageBackend : public StorageBackendInterface {
+@@ -1100,6 +1114,11 @@ class BucketStorageBackend : public StorageBackendInterface {
          test_datasync_failure_.store(enabled, std::memory_order_relaxed);
      }
  
@@ -298,7 +326,7 @@ index 3c3cd224..5f42028d 100644
     private:
      std::atomic<bool> test_datasync_failure_{false};
      // Alignment helper functions for O_DIRECT I/O
-@@ -1152,6 +1169,9 @@ class BucketStorageBackend : public StorageBackendInterface {
+@@ -1152,6 +1171,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      std::set<std::pair<int64_t, int64_t>> GUARDED_BY(mutex_) lru_index_;
      int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
      BucketBackendConfig bucket_backend_config_;
@@ -308,7 +336,7 @@ index 3c3cd224..5f42028d 100644
  
      mutable Mutex offloading_mutex_;
      std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)
-@@ -1553,17 +1573,27 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1553,17 +1575,27 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      // Evict keys from the FIFO index until both byte and key-count watermarks
      // are satisfied (or until the eviction cap is reached). Allocations remain
      // pinned in out_pending until notification succeeds.
@@ -323,7 +351,7 @@ index 3c3cd224..5f42028d 100644
      // Restore prepared victims when the master rejects their removal.
      void RestorePreparedEviction(PendingEviction&& pending);
  
-+    // R1: put victims the master kept (read recently) back at the FIFO tail
++    // put victims the master kept (read recently) back at the FIFO tail
 +    // with a fresh seq. Same extent, no rewrite. Returns the count.
 +    size_t RequeueKeptEviction(PendingEviction& pending,
 +                               const std::vector<std::string>& kept_keys);
@@ -339,7 +367,7 @@ index 3c3cd224..5f42028d 100644
  
      // Record restart-persistence tombstones for prepared victims whose
      // eviction has become final.  No-op when persistence is disabled.
-@@ -1618,6 +1648,21 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1618,6 +1650,21 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      std::atomic<int64_t> metadata_load_fallbacks_{0};
      std::atomic<int64_t> metadata_consecutive_failures_{0};
  
@@ -353,7 +381,7 @@ index 3c3cd224..5f42028d 100644
 +    bool serial_offload_{true};
 +    std::unique_ptr<detail::OffsetWriterPool> writer_pool_;
 +
-+    // R1 second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
++    // Second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
 +    // at construction, default off.
 +    bool second_chance_{false};
 +    std::atomic<int64_t> second_chance_requeues_{0};
@@ -361,7 +389,7 @@ index 3c3cd224..5f42028d 100644
      // ---- Test-only hooks ----
      std::atomic<int> test_metadata_write_failure_step_{0};
      // Skip the destructor's final checkpoint (simulates an abrupt crash).
-@@ -1631,6 +1676,32 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1631,6 +1678,32 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      void SetSkipFinalCheckpointForTest() {
          test_skip_final_checkpoint_.store(true, std::memory_order_relaxed);
      }
@@ -426,7 +454,7 @@ index 3af1ab91..d2e895aa 100644
  
  tl::expected<EgmStorePoolConfig, ErrorCode> ParseEgmStorePoolConfig(
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index efb4ef0c..58078fe4 100644
+index efb4ef0c..14813d55 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -1,12 +1,16 @@
@@ -446,13 +474,17 @@ index efb4ef0c..58078fe4 100644
  #include "storage_backend.h"
  #include "storage/distributed/distributed_storage_backend.h"
  #include "client_metric.h"
-@@ -20,6 +24,19 @@ namespace mooncake {
+@@ -20,6 +24,23 @@ namespace mooncake {
  
  namespace {
  
-+// R1 hardening: set once a whole second-chance eviction batch failed with
-+// RPC_FAIL while the plain eviction RPC worked (a master without
-+// BatchEvictDiskReplicaSecondChance). Process-wide; FIFO from then on.
++// Set once kSecondChanceRpcRejections whole second-chance eviction batches in
++// a row failed with RPC_FAIL while the plain eviction RPC worked (a master
++// without BatchEvictDiskReplicaSecondChance). One such batch can also be a
++// transient failure, so it alone does not turn second chance off.
++// Process-wide; FIFO from then on.
++constexpr int kSecondChanceRpcRejections = 3;
++std::atomic<int> g_second_chance_rpc_rejections{0};
 +std::atomic<bool> g_second_chance_rpc_disabled{false};
 +
 +bool AllRpcFail(const std::vector<tl::expected<void, ErrorCode>>& results) {
@@ -466,7 +498,7 @@ index efb4ef0c..58078fe4 100644
  std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
      const std::vector<std::string>& storage_keys,
      const std::vector<StorageObjectMetadata>& metadatas) {
-@@ -41,17 +58,42 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
+@@ -41,17 +62,42 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
  FileStorage::FileStorage(const FileStorageConfig& config,
                           std::shared_ptr<Client> client,
                           const std::string& local_rpc_addr,
@@ -513,7 +545,7 @@ index efb4ef0c..58078fe4 100644
  
      if (config.pinned_restore_arena_size > 0) {
          if (config.use_uring) {
-@@ -83,6 +125,28 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+@@ -83,6 +129,28 @@ FileStorage::FileStorage(const FileStorageConfig& config,
      }
  
      storage_backend_ = create_storage_backend_result.value();
@@ -542,7 +574,7 @@ index efb4ef0c..58078fe4 100644
      if (auto distributed_backend =
              std::dynamic_pointer_cast<DistributedStorageBackend>(
                  storage_backend_)) {
-@@ -96,7 +160,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+@@ -96,7 +164,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
      // mechanism. This must happen before any I/O threads start so that they
      // can lazily pick up the registration on their first I/O call.
  #ifdef USE_URING
@@ -552,7 +584,7 @@ index efb4ef0c..58078fe4 100644
          auto aligned_allocator =
              std::static_pointer_cast<AlignedClientBufferAllocator>(
                  client_buffer_allocator_);
-@@ -120,10 +185,23 @@ FileStorage::~FileStorage() {
+@@ -120,10 +189,23 @@ FileStorage::~FileStorage() {
      if (heartbeat_thread_.joinable()) {
          heartbeat_thread_.join();
      }
@@ -576,7 +608,7 @@ index efb4ef0c..58078fe4 100644
  }
  
  tl::expected<void, ErrorCode> FileStorage::Init() {
-@@ -221,6 +299,11 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
+@@ -221,6 +303,11 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                  std::chrono::seconds(config_.heartbeat_interval_seconds));
          }
      });
@@ -588,7 +620,7 @@ index efb4ef0c..58078fe4 100644
      client_buffer_gc_running_.store(true);
      client_buffer_gc_thread_ =
          std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-@@ -368,6 +451,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -368,6 +455,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              TenantId(task.tenant_id).MakeScopedKey(task.key);
          storage_object_sizes.emplace(storage_key, task.size);
          task_by_storage_key.emplace(storage_key, task);
@@ -596,11 +628,11 @@ index efb4ef0c..58078fe4 100644
      }
  
      auto bucket_backend =
-@@ -685,14 +769,59 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
+@@ -685,14 +773,69 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
      std::optional<ErrorCode> first_error;
      std::unordered_map<TenantId, std::vector<std::string>, TenantIdHash>
          keys_by_tenant;
-+    // R1: the storage keys in the same order, to report kept keys back.
++    // The storage keys in the same order, to report kept keys back.
 +    std::unordered_map<TenantId, std::vector<const std::string*>,
 +                       TenantIdHash>
 +        storage_keys_by_tenant;
@@ -610,7 +642,7 @@ index efb4ef0c..58078fe4 100644
 +        storage_keys_by_tenant[tenant_id].push_back(&storage_key);
      }
  
-+    // R1: an offset backend with second chance on installs a sink; only then
++    // An offset backend with second chance on installs a sink; only then
 +    // may the master keep (OBJECT_HAS_LEASE) read-recent keys, which the
 +    // backend re-queues instead of dropping.
 +    std::vector<std::string>* kept_sink = second_chance::tls_kept_keys;
@@ -625,31 +657,41 @@ index efb4ef0c..58078fe4 100644
 +        if (kept_sink != nullptr) {
 +            results = client_->BatchEvictDiskReplicaSecondChance(
 +                keys, tenant_id.value(), ReplicaType::LOCAL_DISK);
-+            // R1 hardening: a whole batch of RPC_FAIL = the master may lack
-+            // the second-chance RPC. Retry with the plain RPC; if that one
-+            // gets through, turn second chance off for this process.
++            // A whole batch of RPC_FAIL: the master may lack the
++            // second-chance RPC. Retry with the plain RPC; if that one gets
++            // through kSecondChanceRpcRejections times in a row, turn second
++            // chance off for this process.
 +            if (results.size() == keys.size() && AllRpcFail(results)) {
 +                auto plain = client_->BatchEvictDiskReplica(
 +                    keys, tenant_id.value(), ReplicaType::LOCAL_DISK);
-+                if (plain.size() == keys.size() && !AllRpcFail(plain)) {
-+                    if (!g_second_chance_rpc_disabled.exchange(true)) {
-+                        LOG(ERROR) << "[SecondChance] master rejected "
-+                                      "BatchEvictDiskReplicaSecondChance for a "
-+                                      "whole batch ("
-+                                   << keys.size()
-+                                   << " keys, RPC_FAIL) while the plain "
-+                                      "eviction RPC works: second-chance "
-+                                      "eviction OFF for this process (FIFO)";
-+                    }
-+                    kept_sink = nullptr;
-+                } else {
++                if (plain.size() != keys.size() || AllRpcFail(plain)) {
 +                    LOG(WARNING) << "[SecondChance] second-chance and plain "
 +                                    "eviction RPCs both failed for "
 +                                 << keys.size()
 +                                 << " keys (master unreachable?); keeping "
 +                                    "second chance on";
++                } else if (g_second_chance_rpc_rejections.fetch_add(1) + 1 >=
++                           kSecondChanceRpcRejections) {
++                    if (!g_second_chance_rpc_disabled.exchange(true)) {
++                        LOG(ERROR) << "[SecondChance] master rejected "
++                                      "BatchEvictDiskReplicaSecondChance for "
++                                   << kSecondChanceRpcRejections
++                                   << " whole batches in a row (RPC_FAIL) "
++                                      "while the plain eviction RPC works: "
++                                      "second-chance eviction OFF for this "
++                                      "process (FIFO)";
++                    }
++                    kept_sink = nullptr;
++                } else {
++                    LOG(WARNING) << "[SecondChance] second-chance eviction "
++                                    "RPC failed for a whole batch of "
++                                 << keys.size()
++                                 << " keys while the plain RPC worked; "
++                                    "keeping second chance on for now";
 +                }
 +                results = std::move(plain);
++            } else {
++                g_second_chance_rpc_rejections.store(0);
 +            }
 +        } else {
 +            results = client_->BatchEvictDiskReplica(keys, tenant_id.value(),
@@ -658,7 +700,7 @@ index efb4ef0c..58078fe4 100644
          if (results.size() != keys.size()) {
              LOG(ERROR) << "BatchEvictDiskReplica returned " << results.size()
                         << " result(s) for " << keys.size()
-@@ -711,6 +840,13 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
+@@ -711,6 +854,13 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
                          << keys[i] << ", tenant_id=" << tenant_id;
                      continue;
                  }
@@ -672,7 +714,7 @@ index efb4ef0c..58078fe4 100644
                  if (!first_error.has_value()) {
                      first_error = results[i].error();
                  }
-@@ -896,7 +1032,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -896,7 +1046,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
      // Drive any pending L2->L1 promotion work for this client. Failures
      // inside ProcessPromotionTasks are logged per-key and do not propagate;
      // promotion is best-effort and must never break offload.
@@ -683,7 +725,7 @@ index efb4ef0c..58078fe4 100644
  
      // Proactive disk watermarks keep LOCAL_DISK usage below the configured
      // low watermark even when no new write arrives to trigger reactive
-@@ -1052,32 +1190,17 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1052,32 +1204,17 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      // from the local SSD backend into it. AllocateBatch returns a
      // shared_ptr<AllocatedBatch> whose BufferHandles RAII-release the
      // staging space when the local goes out of scope.
@@ -724,7 +766,7 @@ index efb4ef0c..58078fe4 100644
      ErrorCode write_err = client_->PromotionWrite(
          alloc_result.value().memory_descriptor, tx_slices);
      if (write_err != ErrorCode::OK) {
-@@ -1181,6 +1304,11 @@ std::optional<int64_t> FileStorage::LookupLocalObjectSize(
+@@ -1181,6 +1318,11 @@ std::optional<int64_t> FileStorage::LookupLocalObjectSize(
  }
  
  tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
@@ -736,7 +778,7 @@ index efb4ef0c..58078fe4 100644
      if (client_ == nullptr) {
          return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
      }
-@@ -1199,25 +1327,207 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
+@@ -1199,25 +1341,213 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
                       << heartbeat_result.error();
          return tl::make_unexpected(heartbeat_result.error());
      }
@@ -775,61 +817,67 @@ index efb4ef0c..58078fe4 100644
 +    // Per-key semantics are those of PromoteOneKeyFromLocalDisk: AllocStart
 +    // failure -> NotifyPromotionFailure; any later failure -> the guard
 +    // notifies; success -> NotifyPromotionSuccess. Only the SSD reads are
-+    // batched (and skipped for promote-on-restore hits).
++    // batched (and skipped for promote-on-restore hits). Each chunk allocates
++    // its DRAM replicas only when it starts, so no allocation waits behind
++    // the SSD reads of earlier chunks and outlives the master's promotion
++    // timeout.
 +    struct Staged {
 +        const PromotionTaskItem* task;
 +        std::string storage_key;
 +        Replica::Descriptor descriptor;
 +        std::unique_ptr<PromotionStateGuard> guard;
 +    };
-+    std::vector<Staged> staged;
-+    staged.reserve(tasks.size());
 +    size_t attempted = 0, pressure = 0, ok = 0;
-+    for (const auto& task : tasks) {
-+        if (task.size <= 0) {
-+            LOG(WARNING) << "Promotion: skipping key=" << task.key
-+                         << " with non-positive size=" << task.size;
-+            continue;
-+        }
-+        ++attempted;
-+        auto alloc_result = client_->PromotionAllocStart(
-+            task.key, task.tenant_id, static_cast<uint64_t>(task.size), {});
-+        if (!alloc_result) {
-+            VLOG(1) << "PromotionAllocStart failed for key=" << task.key
-+                    << ", error=" << alloc_result.error()
-+                    << " (likely no free DRAM); releasing master slot";
-+            if (alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
-+                ++pressure;
-+            }
-+            auto release =
-+                client_->NotifyPromotionFailure(task.key, task.tenant_id);
-+            if (!release) {
-+                VLOG(1) << "Promotion: NotifyPromotionFailure failed for key="
-+                        << task.key << ", error=" << release.error();
-+            }
-+            continue;
-+        }
-+        staged.push_back(Staged{
-+            &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
-+            alloc_result.value().memory_descriptor,
-+            std::make_unique<PromotionStateGuard>(client_.get(), task.key,
-+                                                  task.tenant_id)});
-     }
- 
--    return {};
-+    for (size_t begin = 0; begin < staged.size();
++    for (size_t begin = 0; begin < tasks.size();
 +         begin += kPromotionLoadChunk) {
-+        const size_t end = std::min(staged.size(), begin + kPromotionLoadChunk);
++        const size_t end = std::min(tasks.size(), begin + kPromotionLoadChunk);
++        std::vector<Staged> staged;
++        staged.reserve(end - begin);
++        for (size_t t = begin; t < end; ++t) {
++            const auto& task = tasks[t];
++            if (task.size <= 0) {
++                LOG(WARNING) << "Promotion: skipping key=" << task.key
++                             << " with non-positive size=" << task.size;
++                continue;
++            }
++            ++attempted;
++            auto alloc_result = client_->PromotionAllocStart(
++                task.key, task.tenant_id, static_cast<uint64_t>(task.size), {});
++            if (!alloc_result) {
++                VLOG(1) << "PromotionAllocStart failed for key=" << task.key
++                        << ", error=" << alloc_result.error()
++                        << " (likely no free DRAM); releasing master slot";
++                if (alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
++                    ++pressure;
++                }
++                auto release =
++                    client_->NotifyPromotionFailure(task.key, task.tenant_id);
++                if (!release) {
++                    VLOG(1) << "Promotion: NotifyPromotionFailure failed for "
++                               "key="
++                            << task.key << ", error=" << release.error();
++                }
++                continue;
++            }
++            staged.push_back(Staged{
++                &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
++                alloc_result.value().memory_descriptor,
++                std::make_unique<PromotionStateGuard>(client_.get(), task.key,
++                                                      task.tenant_id)});
++        }
++        if (staged.empty()) {
++            continue;
++        }
 +        std::vector<std::string> keys;
 +        std::vector<int64_t> sizes;
-+        for (size_t i = begin; i < end; ++i) {
-+            keys.push_back(staged[i].storage_key);
-+            sizes.push_back(staged[i].task->size);
++        for (const auto& st : staged) {
++            keys.push_back(st.storage_key);
++            sizes.push_back(st.task->size);
 +        }
 +        auto sources = LoadPromotionSources(keys, sizes);
-+        for (size_t i = begin; i < end; ++i) {
++        for (size_t i = 0; i < staged.size(); ++i) {
 +            auto& st = staged[i];
-+            auto& src = sources[i - begin];
++            auto& src = sources[i];
 +            if (!src) {
 +                LOG(WARNING) << "Promotion: BatchLoad failed for key="
 +                             << st.task->key;
@@ -864,15 +912,15 @@ index efb4ef0c..58078fe4 100644
 +                             << " (no SSD read)";
 +            }
 +        }
-+        // Release this chunk's guards (failure notifies) and staging now.
-+        for (size_t i = begin; i < end; ++i) staged[i].guard.reset();
++        // This chunk's guards (failure notifies) and staging go here.
 +    }
 +    if (succeeded != nullptr) *succeeded = ok;
 +    if (all_dram_pressure != nullptr) {
 +        *all_dram_pressure = attempted > 0 && pressure == attempted;
-+    }
+     }
 +}
-+
+ 
+-    return {};
 +std::vector<std::optional<FileStorage::PromotionSource>>
 +FileStorage::LoadPromotionSources(const std::vector<std::string>& storage_keys,
 +                                  const std::vector<int64_t>& sizes) {
@@ -954,7 +1002,7 @@ index efb4ef0c..58078fe4 100644
  }
  
  tl::expected<void, ErrorCode> FileStorage::BatchLoad(
-@@ -1284,9 +1594,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+@@ -1284,9 +1614,10 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
      // every remote read of an offloaded object fails with "No rkey for MR
      // access" (the pool is only reachable through the address-range lookup,
      // and with remote_accessible=false the rkey array is left empty).
@@ -967,7 +1015,7 @@ index efb4ef0c..58078fe4 100644
      if (!error_code) {
          LOG(ERROR) << "Failed to register local memory: " << error_code.error();
          return error_code;
-@@ -1347,6 +1658,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -1347,6 +1678,12 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              }
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -980,7 +1028,7 @@ index efb4ef0c..58078fe4 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -1405,17 +1722,30 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
+@@ -1405,17 +1742,31 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
  }
  
  bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
@@ -1011,7 +1059,8 @@ index efb4ef0c..58078fe4 100644
 +    // SSD bytes; keep them briefly for a promotion of the same page.
 +    if (restore_cache_) {
 +        for (const auto& [storage_key, slice] : batch->slices) {
-+            restore_cache_->Insert(storage_key, batch, slice.ptr, slice.size);
++            restore_cache_->Insert(storage_key, batch, slice.ptr, slice.size,
++                                   static_cast<size_t>(batch->total_size));
 +        }
      }
 -    VLOG(1) << "batch_id " << batch_id
@@ -1064,7 +1113,7 @@ index fdc34d8c..e3b5960e 100644
          // refreshed.
          metadata.GrantReadLease(
              std::chrono::milliseconds(default_kv_lease_ttl_));
-+        metadata.MarkRead();  // R1 second chance
++        metadata.MarkRead();  // Second chance
      }
      return true;
  }
@@ -1072,7 +1121,7 @@ index fdc34d8c..e3b5960e 100644
              results.emplace(key, std::move(replica_list));
              metadata.GrantReadLease(
                  std::chrono::milliseconds(default_kv_lease_ttl_));
-+            metadata.MarkRead();  // R1 second chance
++            metadata.MarkRead();  // Second chance
          }
      }
  
@@ -1080,7 +1129,7 @@ index fdc34d8c..e3b5960e 100644
      // when the client is reading it. Read path is group-agnostic: only the
      // object's own lease is refreshed.
      metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
-+    metadata.MarkRead();  // R1 second chance (DRAM and SSD hits)
++    metadata.MarkRead();  // Second chance (DRAM and SSD hits)
  
      // Promotion-on-hit eligibility: only when no MEMORY replica is
      // present but at least one LOCAL_DISK replica is. Decided here while
@@ -1098,7 +1147,7 @@ index fdc34d8c..e3b5960e 100644
          return false;
      }
  
-+    // R1 second chance: keep a LOCAL_DISK replica read within the window
++    // Second chance: keep a LOCAL_DISK replica read within the window
 +    // (once per read); the caller re-queues it at its FIFO tail.
 +    if (second_chance && replica_type == ReplicaType::LOCAL_DISK &&
 +        metadata.HasReplica(target_pred)) {
@@ -1170,7 +1219,7 @@ index fdc34d8c..e3b5960e 100644
          // DRAM replica survives until the follow-up get() arrives.
          metadata.GrantReadLease(
              std::chrono::milliseconds(default_kv_lease_ttl_));
-+        metadata.MarkRead();  // R1 second chance
++        metadata.MarkRead();  // Second chance
      }
      return {};
  }
@@ -1333,7 +1382,7 @@ index a87ea646..b59f75d7 100644
          &WrappedMasterService::CreateCopyTask,
          &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 8234cc00..40197c7a 100644
+index 8234cc00..846181a5 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -1,5 +1,9 @@
@@ -1625,7 +1674,7 @@ index 8234cc00..40197c7a 100644
 +    std::vector<std::string> kept_keys;
 +    tl::expected<void, ErrorCode> notify_result;
 +    {
-+        // R1: lets the handler use the second-chance RPC and report the
++        // lets the handler use the second-chance RPC and report the
 +        // keys the master kept.
 +        second_chance::ScopedKeptKeysSink sink(second_chance_ ? &kept_keys
 +                                                              : nullptr);
@@ -1862,7 +1911,7 @@ index 8234cc00..40197c7a 100644
              if (!notify_result) {
                  return tl::make_unexpected(notify_result.error());
              }
-+            // R1: kept keys went back to the tail; scan on while still over
++            // kept keys went back to the tail; scan on while still over
 +            // the high watermark (bounded rounds).
 +            for (int round = 0;
 +                 kept > 0 && round < second_chance::kMaxRequeueRounds;
@@ -1921,7 +1970,7 @@ index 8234cc00..40197c7a 100644
                      allocator_->get_metrics().largest_free_region_;
                  if (evicted_this_turn == 0) break;  // no victims at all
 +                if (kept > 0) {
-+                    // R1: re-queued victims freed nothing; they do not use
++                    // re-queued victims freed nothing; they do not use
 +                    // the eviction budget, rounds are bounded instead.
 +                    fallback_total_evicted -= kept;
 +                    if (++requeue_rounds > second_chance::kMaxRequeueRounds) {
@@ -2137,26 +2186,103 @@ index 8234cc00..40197c7a 100644
      for (const auto& plan : read_plans) {
          // Read header first.  The CRC is NOT verified here: records are
          // CRC-validated once during recovery, and during normal operation
-@@ -5663,6 +6050,22 @@ CreateStorageBackend(const FileStorageConfig& config) {
+@@ -5663,6 +6050,19 @@ CreateStorageBackend(const FileStorageConfig& config) {
                  throw std::invalid_argument(
                      "Invalid StorageBackend configuration");
              }
-+            // MOONCAKE_BUCKET_OWNER_CAP=0 keeps the env caps unclamped.
-+            const char* owner_cap = std::getenv("MOONCAKE_BUCKET_OWNER_CAP");
-+            if (!(owner_cap && std::strcmp(owner_cap, "0") == 0)) {
-+                const int64_t env_logical = bucket_backend_config.max_total_size;
-+                const int64_t env_physical =
-+                    bucket_backend_config.max_physical_bytes;
-+                if (ClampBucketCapsToOwner(bucket_backend_config,
-+                                           config.owner_reservation_bytes)) {
-+                    LOG(INFO) << "[Bucket] owner-cap clamp: owner="
-+                              << config.owner_reservation_bytes
-+                              << " logical " << env_logical << " -> "
-+                              << bucket_backend_config.max_total_size
-+                              << " physical " << env_physical << " -> "
-+                              << bucket_backend_config.max_physical_bytes;
-+                }
++            // An owner's reservation bounds the bucket caps it inherits.
++            const int64_t env_logical = bucket_backend_config.max_total_size;
++            const int64_t env_physical =
++                bucket_backend_config.max_physical_bytes;
++            if (ClampBucketCapsToOwner(bucket_backend_config,
++                                       config.owner_reservation_bytes)) {
++                LOG(INFO) << "[Bucket] owner-cap clamp: owner="
++                          << config.owner_reservation_bytes << " logical "
++                          << env_logical << " -> "
++                          << bucket_backend_config.max_total_size
++                          << " physical " << env_physical << " -> "
++                          << bucket_backend_config.max_physical_bytes;
 +            }
              return std::make_shared<BucketStorageBackend>(
                  config, bucket_backend_config);
          }
+diff --git a/mooncake-store/tests/offset_allocator_test.cpp b/mooncake-store/tests/offset_allocator_test.cpp
+index 6bb6cabe..ea2d23c9 100644
+--- a/mooncake-store/tests/offset_allocator_test.cpp
++++ b/mooncake-store/tests/offset_allocator_test.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <array>
+ #include <chrono>
+ #include <future>
+ #include <limits>
+@@ -14,50 +15,23 @@
+ 
+ namespace mooncake::offset_allocator {
+ 
+-// 240 bins, according to https://github.com/sebbbi/OffsetAllocator
+-constexpr uint32 NUM_BINS = 240;
+-const uint32 bin_sizes[] = {
+-    0,          1,          2,          3,          4,          5,
+-    6,          7,          8,          9,          10,         11,
+-    12,         13,         14,         15,         16,         18,
+-    20,         22,         24,         26,         28,         30,
+-    32,         36,         40,         44,         48,         52,
+-    56,         60,         64,         72,         80,         88,
+-    96,         104,        112,        120,        128,        144,
+-    160,        176,        192,        208,        224,        240,
+-    256,        288,        320,        352,        384,        416,
+-    448,        480,        512,        576,        640,        704,
+-    768,        832,        896,        960,        1024,       1152,
+-    1280,       1408,       1536,       1664,       1792,       1920,
+-    2048,       2304,       2560,       2816,       3072,       3328,
+-    3584,       3840,       4096,       4608,       5120,       5632,
+-    6144,       6656,       7168,       7680,       8192,       9216,
+-    10240,      11264,      12288,      13312,      14336,      15360,
+-    16384,      18432,      20480,      22528,      24576,      26624,
+-    28672,      30720,      32768,      36864,      40960,      45056,
+-    49152,      53248,      57344,      61440,      65536,      73728,
+-    81920,      90112,      98304,      106496,     114688,     122880,
+-    131072,     147456,     163840,     180224,     196608,     212992,
+-    229376,     245760,     262144,     294912,     327680,     360448,
+-    393216,     425984,     458752,     491520,     524288,     589824,
+-    655360,     720896,     786432,     851968,     917504,     983040,
+-    1048576,    1179648,    1310720,    1441792,    1572864,    1703936,
+-    1835008,    1966080,    2097152,    2359296,    2621440,    2883584,
+-    3145728,    3407872,    3670016,    3932160,    4194304,    4718592,
+-    5242880,    5767168,    6291456,    6815744,    7340032,    7864320,
+-    8388608,    9437184,    10485760,   11534336,   12582912,   13631488,
+-    14680064,   15728640,   16777216,   18874368,   20971520,   23068672,
+-    25165824,   27262976,   29360128,   31457280,   33554432,   37748736,
+-    41943040,   46137344,   50331648,   54525952,   58720256,   62914560,
+-    67108864,   75497472,   83886080,   92274688,   100663296,  109051904,
+-    117440512,  125829120,  134217728,  150994944,  167772160,  184549376,
+-    201326592,  218103808,  234881024,  251658240,  268435456,  301989888,
+-    335544320,  369098752,  402653184,  436207616,  469762048,  503316480,
+-    536870912,  603979776,  671088640,  738197504,  805306368,  872415232,
+-    939524096,  1006632960, 1073741824, 1207959552, 1342177280, 1476395008,
+-    1610612736, 1744830464, 1879048192, 2013265920, 2147483648, 2415919104,
+-    2684354560, 2952790016, 3221225472, 3489660928, 3758096384, 4026531840,
+-};
++// Bin sizes follow the allocator's SmallFloat size classes
++// (https://github.com/sebbbi/OffsetAllocator): MANTISSA_BITS bits of mantissa,
++// with every bin whose size fits in 32 bits.
++constexpr uint32 NUM_BINS = (33 - MANTISSA_BITS) << MANTISSA_BITS;
++constexpr std::array<uint32, NUM_BINS> MakeBinSizes() {
++    std::array<uint32, NUM_BINS> sizes{};
++    constexpr uint32 mantissa_value = 1u << MANTISSA_BITS;
++    for (uint32 bin = 0; bin < NUM_BINS; ++bin) {
++        const uint32 exponent = bin >> MANTISSA_BITS;
++        const uint32 mantissa = bin & (mantissa_value - 1);
++        sizes[bin] = exponent == 0
++                         ? mantissa
++                         : (mantissa | mantissa_value) << (exponent - 1);
++    }
++    return sizes;
++}
++constexpr std::array<uint32, NUM_BINS> bin_sizes = MakeBinSizes();
+ 
+ // Forward declaration
+ class AllocatorWrapper;
