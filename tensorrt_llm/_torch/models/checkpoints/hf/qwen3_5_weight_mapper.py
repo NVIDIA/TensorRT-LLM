@@ -22,6 +22,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.weight_owner import is_moe_weight_owner
 from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization import QuantAlgo
 
 _FP8_2D_BLOCK_SIZE = 128
@@ -65,9 +66,9 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
        into the grouped-interleaved layout consumed by the Qwen3Next mapper.
        INT4 projections are concatenated directly in per-rank dense order,
        preserving the two output channels stored in each byte.
-       For FP8_BLOCK_SCALES checkpoints, the packed qkvz tensor is then
-       dequantized to bf16 as a temporary workaround for TP loading
-       (handled in _dequantize_linear_attn_fp8_qkvz).  For MIXED_PRECISION
+       For FP8_BLOCK_SCALES, the mapper dequantizes excluded QKVZ projections
+       to BF16. Unsharded QKVZ projections can retain block FP8.
+       For MIXED_PRECISION
        checkpoints and global FP8 checkpoints with per-tensor FP8 in_proj, the projections are
        requantized onto one shared scale and kept FP8
        (_requantize_linear_attn_fp8_qkvz), falling back to bf16 dequant
@@ -415,13 +416,29 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             target_dtype = torch.bfloat16
         return (weight.to(torch.float32) * expanded_scales).to(target_dtype).contiguous()
 
-    def _dequantize_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
+    @staticmethod
+    def validate_qkvz_mapping(mapping: Mapping) -> None:
+        """The GDN projection and its scale rows must stay on the same rank."""
+        attn_tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+        if attn_tp_size != 1:
+            raise ValueError(
+                f"Block-FP8 in_proj_qkvz requires attention TP=1, got {attn_tp_size}. "
+                "Remove the model_kwargs.quantization_config override or keep in_proj_qkvz "
+                "in modules_to_not_convert."
+            )
+
+    def _prepare_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
+        """Retain TP1 block-FP8 QKVZ only when the resolved config requests it."""
         updated_weights = dict(weights)
         for name in list(weights):
             if not name.endswith(".linear_attn.in_proj_qkvz.weight"):
                 continue
             scale_name = name.replace(".weight", ".weight_scale_inv")
             if scale_name not in weights:
+                continue
+            module_name = name.removesuffix(".weight")
+            if not self.config.quant_config.is_module_excluded_from_quantization(module_name):
+                self.validate_qkvz_mapping(self.config.mapping)
                 continue
             updated_weights[name] = self._dequantize_fp8_block_scale_weight(
                 weights[name], weights[scale_name]
@@ -881,7 +898,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             )
         packed_weights = self._pack_split_projections(normalized_weights, dense_layout=dense_layout)
         if quant_algo == QuantAlgo.FP8_BLOCK_SCALES and not is_modelopt_pb_wo:
-            packed_weights = self._dequantize_linear_attn_fp8_qkvz(packed_weights)
+            packed_weights = self._prepare_linear_attn_fp8_qkvz(packed_weights)
 
         if not getattr(self.config.pretrained_config, "num_experts", 0):
             packed_weights = self._remap_dense_mlp_weights(packed_weights)

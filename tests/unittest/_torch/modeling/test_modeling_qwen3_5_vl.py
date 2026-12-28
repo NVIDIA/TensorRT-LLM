@@ -28,6 +28,7 @@ from tensorrt_llm._torch.models.modeling_qwen3_5 import (
     _normalize_qwen35_exclude_modules,
     _normalize_qwen35_quant_config_dict,
     _normalize_qwen35_vl_config,
+    _validate_qkvz_overrides,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
@@ -138,6 +139,51 @@ def _write_qwen35_dense_vl_config(
     config.update(extra_config)
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return tmp_path
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("text_only", [False, True])
+@pytest.mark.parametrize("with_exclusions", [False, True])
+def test_qwen35_block_fp8_qkvz_explicit_config_override(
+    tmp_path: Path, text_only: bool, with_exclusions: bool
+) -> None:
+    quantization = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.layers.0.linear_attn.in_proj_b",
+        ],
+    }
+    if not with_exclusions:
+        quantization.pop("modules_to_not_convert")
+    checkpoint_dir = _write_qwen35_dense_vl_config(
+        tmp_path, text_only=text_only, quantization_config=quantization
+    )
+    default = ModelConfig.from_pretrained(str(checkpoint_dir))
+    explicit = ModelConfig.from_pretrained(
+        str(checkpoint_dir), model_kwargs={"quantization_config": deepcopy(quantization)}
+    )
+    for config in (default, explicit):
+        _normalize_qwen35_exclude_modules(config)
+        assert config.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+        if with_exclusions:
+            assert config.quant_config.is_module_excluded_from_quantization("lm_head")
+            assert config.quant_config.is_module_excluded_from_quantization(
+                "model.layers.0.linear_attn.in_proj_ba"
+            )
+    qkvz = "model.layers.0.linear_attn.in_proj_qkvz"
+    assert default.quant_config.is_module_excluded_from_quantization(qkvz)
+    assert not explicit.quant_config.is_module_excluded_from_quantization(qkvz)
+
+    tp2 = Mapping(world_size=2, tp_size=2)
+    _validate_qkvz_overrides(default.copy_with(mapping=tp2))
+    with pytest.raises(ValueError, match="attention TP=1.*model_kwargs.quantization_config"):
+        _validate_qkvz_overrides(explicit.copy_with(mapping=tp2))
+    attention_dp = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    _validate_qkvz_overrides(explicit.copy_with(mapping=attention_dp))
 
 
 @pytest.mark.cpu_only

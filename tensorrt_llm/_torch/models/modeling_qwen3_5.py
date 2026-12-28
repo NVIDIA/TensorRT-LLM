@@ -253,24 +253,32 @@ class Qwen35ConfigCompat:
     def _inherit_quantization_config(config_dict: dict, text_config: dict) -> dict:
         """Copy top-level quantization_config into text_config with name normalization.
 
-        Also adds a temporary workaround that keeps packed linear-attention
-        in_proj_qkvz on the bf16 path until FP8 block-scale TP loading is
-        fixed for that layout.
+        Keep the packed linear-attention projection in BF16 by default.
         """
-        if "quantization_config" in text_config:
+        quant = text_config.get("quantization_config", config_dict.get("quantization_config"))
+        if not isinstance(quant, dict):
             return text_config
-        if "quantization_config" not in config_dict:
+        block_fp8 = Qwen35ConfigCompat._uses_block_fp8(quant)
+        if "quantization_config" in text_config and not block_fp8:
             return text_config
 
-        quantization_config = dict(config_dict["quantization_config"])
-        if "modules_to_not_convert" in quantization_config:
+        # Apply checkpoint defaults before ModelConfig applies explicit model_kwargs.
+        quantization_config = dict(quant)
+        if block_fp8 or "modules_to_not_convert" in quantization_config:
             modules = Qwen35ConfigCompat._normalize_exclude_modules(
-                quantization_config["modules_to_not_convert"]
+                quantization_config.get("modules_to_not_convert") or []
             )
             modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(text_config, modules)
             quantization_config["modules_to_not_convert"] = sorted(set(modules))
         text_config["quantization_config"] = quantization_config
         return text_config
+
+    @staticmethod
+    def _uses_block_fp8(quant: dict) -> bool:
+        """Match the Hugging Face FP8 block-scale formats that ModelConfig accepts."""
+        return quant.get("quant_method") == "fp8" and (
+            bool(quant.get("weight_block_size")) or quant.get("activation_scheme") == "static"
+        )
 
     @staticmethod
     def _normalize_exclude_modules(modules: list[str]) -> list[str]:
@@ -295,10 +303,7 @@ class Qwen35ConfigCompat:
 
     @staticmethod
     def _add_qkvz_bf16_workaround(text_config: dict, modules: list[str]) -> list[str]:
-        """Keep packed linear-attention qkvz on bf16 path for all linear-attention layers.
-
-        Temporary until FP8 block-scale TP loading is fixed for this layout.
-        """
+        """Apply the default BF16 exclusion to all packed linear-attention projections."""
         try:
             layer_types = get_qwen3_hybrid_layer_types(SimpleNamespace(**text_config))
         except (ValueError, AttributeError):
@@ -391,11 +396,11 @@ def _normalize_qwen35_quantization_config(model_config) -> None:
         return
 
     modules = quantization_config.get("modules_to_not_convert")
-    if modules is None:
+    if modules is None and not Qwen35ConfigCompat._uses_block_fp8(quantization_config):
         return
 
     text_config = getattr(model_config, "text_config", None)
-    normalized_modules = Qwen35ConfigCompat._normalize_exclude_modules(modules)
+    normalized_modules = Qwen35ConfigCompat._normalize_exclude_modules(modules or [])
     if text_config is not None:
         normalized_modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(
             text_config.to_dict(), normalized_modules
@@ -553,6 +558,28 @@ def _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=False):
         normalized.add("lm_head")
 
     qc.exclude_modules = sorted(normalized)
+
+
+def _validate_qkvz_overrides(model_config: ModelConfig) -> None:
+    """Check a Hugging Face block-FP8 override before allocating decoder weights."""
+    qc = model_config.quant_config
+    config = model_config.pretrained_config
+    quant = getattr(config, "quantization_config", None)
+    if (
+        qc is None
+        or qc.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
+        or model_config.mapping.tp_size == 1
+        or not isinstance(quant, dict)
+        or not Qwen35ConfigCompat._uses_block_fp8(quant)
+    ):
+        return
+    text_config = getattr(config, "text_config", None) or config
+    for idx, kind in enumerate(get_qwen3_hybrid_layer_types(text_config)):
+        if kind == "linear_attention" and not qc.is_module_excluded_from_quantization(
+            f"model.layers.{idx}.linear_attn.in_proj_qkvz"
+        ):
+            Qwen3_5MoeHfWeightMapper.validate_qkvz_mapping(model_config.mapping)
+            break
 
 
 def _normalize_qwen35_quant_config_dict(
@@ -724,6 +751,7 @@ class Qwen3_5MoeForCausalLM(Qwen3NextForCausalLM):
     def __init__(self, model_config):
         keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
         _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep_lm_head_quant)
+        _validate_qkvz_overrides(model_config)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep_lm_head_quant)
         super().__init__(model_config)
 
@@ -743,6 +771,7 @@ class Qwen3_5ForCausalLM(Qwen3NextForCausalLM):
     def __init__(self, model_config):
         keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
         _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep_lm_head_quant)
+        _validate_qkvz_overrides(model_config)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep_lm_head_quant)
         super().__init__(model_config)
 
