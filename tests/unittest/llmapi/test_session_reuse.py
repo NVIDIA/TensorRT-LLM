@@ -315,6 +315,62 @@ def test_abort_after_release_never_kills_cached_pool(reuse_cache):
     assert s2._real is real  # still reusable
 
 
+@pytest.mark.parametrize("how", ["release_exit_joins", "pool_dead_flag", "abandon"])
+def test_dead_or_abandoned_pool_is_retired_never_cached(reuse_cache, how):
+    s1 = reuse_cache.acquire(_FakePool, 2)
+    real = s1._real
+    if how == "release_exit_joins":
+        s1.release_exit_joins()
+        s1.shutdown()
+        assert real.exit_joins_released
+    elif how == "pool_dead_flag":
+        real._pool_dead = True
+        s1.shutdown()
+    else:
+        s1.abandon()
+        s1.shutdown()
+        assert real.exit_joins_released
+
+    assert reuse_cache._pools == {}
+    assert _wait(lambda: real.shut)
+    s2 = reuse_cache.acquire(_FakePool, 2)
+    assert s2._real is not real
+
+
+def test_late_abandon_or_release_exit_joins_after_release_keeps_cached_pool(reuse_cache):
+    s1 = reuse_cache.acquire(_FakePool, 2)
+    real = s1._real
+    s1.shutdown()
+    s1.release_exit_joins()
+    s1.abandon()
+    assert not real.exit_joins_released
+    assert not real.shut
+    s2 = reuse_cache.acquire(_FakePool, 2)
+    assert s2._real is real
+
+
+def test_abandon_after_shutdown_abort_does_not_retire_twice(reuse_cache):
+    shutdown_calls = []
+
+    class _CountingPool(_FakePool):
+        def shutdown(self):
+            shutdown_calls.append("shutdown")
+            super().shutdown()
+
+        def shutdown_abort(self, *args, **kwargs):
+            shutdown_calls.append("shutdown_abort")
+            super().shutdown_abort(*args, **kwargs)
+
+    s1 = reuse_cache.acquire(_CountingPool, 2)
+    real = s1._real
+    s1.shutdown_abort()
+    s1.release_exit_joins()
+    s1.abandon()
+    reuse_cache.drain()
+    assert real.exit_joins_released
+    assert shutdown_calls == ["shutdown_abort"]
+
+
 def test_disable_after_patch_bypasses_cache(reuse_cache, monkeypatch):
     # The kill switch must keep meaning "off" even after the seams were
     # patched: acquire() consults it on every call.

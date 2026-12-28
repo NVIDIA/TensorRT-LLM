@@ -310,6 +310,7 @@ class _ReusableSession:
         self._real = real
         self._cache = cache
         self._dead = False
+        self._exit_joins_released = False
         self._released = False
         self._failed_items_at_acquire = cache.failed_items
 
@@ -317,13 +318,28 @@ class _ReusableSession:
         # Only fires for names NOT set on the wrapper (plain attribute reads
         # of _real/_cache/... resolve normally, no recursion hazard). Reads
         # after release stay delegated (harmless); destructive calls are
-        # gated in shutdown()/shutdown_abort() below.
+        # gated in shutdown()/release_exit_joins()/abandon()/shutdown_abort()
+        # below.
         return getattr(self.__dict__["_real"], name)
 
-    def shutdown(self):
+    def _is_real_dead(self) -> bool:
+        return bool(
+            self._exit_joins_released
+            or getattr(self._real, "_pool_dead", False)
+            or getattr(self._real, "_abandoned", False)
+        )
+
+    def shutdown(self, *args, **kwargs):
         if self._dead or self._released:
             return
         self._released = True
+        if self._is_real_dead():
+            print(
+                "[session-reuse] retiring pool: marked dead before shutdown",
+                flush=True,
+            )
+            self._cache._retire(self._real)
+            return
         if self._cache.failed_items > self._failed_items_at_acquire:
             # The pool may carry worker-side state the health probe cannot
             # see (the failure fence's reason): never hand it out again.
@@ -334,6 +350,24 @@ class _ReusableSession:
             self._cache._retire(self._real)
             return
         self._cache._release(self._real)
+
+    def release_exit_joins(self):
+        if self._released:
+            return None
+        self._exit_joins_released = True
+        self._cache._forget(self._real)
+        return self._real.release_exit_joins()
+
+    def abandon(self):
+        if self._dead or self._released:
+            return None
+        self._dead = True
+        self._exit_joins_released = True
+        self._released = True
+        self._cache._forget(self._real)
+        self._real.release_exit_joins()
+        self._cache._retire(self._real)
+        return None
 
     def shutdown_abort(self, *args, **kwargs):
         if self._released:
