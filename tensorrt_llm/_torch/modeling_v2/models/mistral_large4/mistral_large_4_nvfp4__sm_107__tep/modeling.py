@@ -1431,7 +1431,7 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tep(
         )
         self.softcap = float(cfg.softmax_tanh_gating)
         self.runtime_hooks = build_tep_runtime_hooks(
-            model_config.mapping, use_cuda_graph=model_config.use_cuda_graph
+            model_config.mapping, use_cuda_graph=model_config.use_cuda_graph, perf_hooks=True
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)

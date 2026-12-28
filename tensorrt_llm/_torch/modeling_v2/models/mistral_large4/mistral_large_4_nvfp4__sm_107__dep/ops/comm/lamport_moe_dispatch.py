@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Gather every attention-DP rank's routed-expert inputs in one-shot Lamport stores."""
+"""Gather every attention-DP rank's routed-expert inputs in one-shot or tiled Lamport stores."""
 
 from __future__ import annotations
 
@@ -15,10 +15,182 @@ from ...kernels.comm import _moe_lamport_kernel as _k
 from ._moe_workspace import MoeCommWorkspace
 from ._moe_workspace import build_moe_comm_workspace as build_moe_comm_workspace
 
-#: The most ranks the kernel's row counts address.
+#: Allowed warp-parallel header polling batch sizes for CuTe sparse dispatch.
+_RECV_BATCH_CHOICES = (1, 2, 4, 8)
+#: Minimum EP world size where sparse-routed dispatch beats broadcast.
+_SPARSE_MIN_WORLD = 8
+#: Minimum widest row count per rank for W=8 sparse dispatch (W=8 M<=32 stays on broadcast).
+_SPARSE_W8_MIN_ROWS = 33
+#: The most ranks the CuTe sparse kernel's row counts address.
+_MAX_WORLD_SPARSE = 16
+#: The most ranks the Triton dense kernel's row counts address.
 _MAX_WORLD = 8
 #: A gathered row travels zero-padded to 16 B, eight 16-bit words.
 _ROW_ALIGN = 8
+
+
+def _get_cute_sparse_dispatch():
+    from ...kernels.comm import _moe_lamport_sparse_dispatch_cute as _cute_k
+
+    return _cute_k
+
+
+def _use_sparse_cute(
+    counts: Sequence[int], workspace: MoeCommWorkspace, local_experts: int
+) -> bool:
+    """Return True when CuTe sparse-routed dispatch is preferred over Triton broadcast."""
+    if local_experts <= 0 or not (_SPARSE_MIN_WORLD <= workspace.world <= _MAX_WORLD_SPARSE):
+        return False
+    return workspace.world > _SPARSE_MIN_WORLD or max(counts) >= _SPARSE_W8_MIN_ROWS
+
+
+def _select_recv_batch(rem_peers: int, round_widest: int, sm_count: int) -> int:
+    """Choose warp-parallel header polling batch size so recv CTAs target ~1..2x SM count."""
+    total_tasks = rem_peers * round_widest
+    if rem_peers > 7 and total_tasks >= sm_count * 7:
+        return 8
+    if total_tasks >= sm_count * 2:
+        return 4
+    if total_tasks >= sm_count:
+        return 2
+    return 1
+
+
+def precompile_sparse_dispatch(
+    device_id: int,
+    *,
+    hidden: int,
+    world: int,
+    local_experts: int,
+    threads: int | None = None,
+    store_mode: str | None = None,
+    poll_mode: str | None = None,
+    use_pdl: bool = True,
+) -> None:
+    """Compile sparse Lamport dispatch CuTe DSL variants ahead of CUDA-graph capture."""
+    if (
+        local_experts <= 0
+        or world < _SPARSE_MIN_WORLD
+        or world > _MAX_WORLD_SPARSE
+        or hidden % 256 != 0
+    ):
+        return
+    cute_k = _get_cute_sparse_dispatch()
+    th = cute_k.DEFAULT_THREADS if threads is None else int(threads)
+    sm = cute_k.DEFAULT_STORE_MODE if store_mode is None else str(store_mode)
+    pm = cute_k.DEFAULT_POLL_MODE if poll_mode is None else str(poll_mode)
+    batch_choices = _RECV_BATCH_CHOICES if world > _SPARSE_MIN_WORLD else (1, 2, 4)
+    for sync_ack in (False, True):
+        for recv_batch in batch_choices:
+            cute_k.get_compiled_sparse_dispatch(
+                device_id,
+                hidden=hidden,
+                world=world,
+                local_experts=local_experts,
+                sync_ack=sync_ack,
+                threads=th,
+                recv_batch=recv_batch,
+                store_mode=sm,
+                poll_mode=pm,
+                use_pdl=use_pdl,
+            )
+
+
+def _call_sparse_cute(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    counts: Sequence[int],
+    workspace: MoeCommWorkspace,
+    *,
+    local_experts: int,
+    threads: int | None = None,
+    recv_batch: int | None = None,
+    store_mode: str | None = None,
+    poll_mode: str | None = None,
+    max_blocks_per_sm_cap: int | None = None,
+    use_pdl: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cute_k = _get_cute_sparse_dispatch()
+    total, widest = sum(counts), max(counts)
+    tile_rows = workspace.max_rows
+    hidden = codes.shape[1] * 2
+    scales_words = codes.shape[1] // 16
+    out_codes = codes.new_empty((total, codes.shape[1]))
+    out_scales = scales.new_empty((total * scales_words * 2,))
+    out_ids = ids.new_empty((total, ids.shape[1]))
+    out_weights = weights.new_empty((total, weights.shape[1]))
+    padded = [int(c) for c in counts] + [0] * (_MAX_WORLD_SPARSE - len(counts))
+    multi_round = widest > tile_rows
+    sync_ack = multi_round or min(counts) == 0
+    device_id = workspace.buffer.device.index
+    th = cute_k.DEFAULT_THREADS if threads is None else int(threads)
+    sm = cute_k.DEFAULT_STORE_MODE if store_mode is None else str(store_mode)
+    pm = cute_k.DEFAULT_POLL_MODE if poll_mode is None else str(poll_mode)
+    region_bytes = workspace.region_words * 2
+    ack_off_bytes = workspace.ack_off * 2
+    payload_base_bytes = cute_k.payload_base_bytes_for(tile_rows)
+    rem_peers = workspace.world - 1
+
+    codes_u8 = codes.view(torch.uint8).reshape(-1)
+    scales_u8 = scales.view(torch.uint8).reshape(-1)
+    ids_u8 = ids.view(torch.uint8).reshape(-1)
+    weights_u8 = weights.view(torch.uint8).reshape(-1)
+    out_codes_u8 = out_codes.view(torch.uint8).reshape(-1)
+    out_scales_u8 = out_scales.view(torch.uint8).reshape(-1)
+    out_ids_u8 = out_ids.view(torch.uint8).reshape(-1)
+    out_weights_u8 = out_weights.view(torch.uint8).reshape(-1)
+    buf_u8 = workspace.buffer.view(torch.uint8).reshape(-1)
+
+    for row_off in range(0, max(widest, 1), tile_rows):
+        round_widest = max(0, min(tile_rows, widest - row_off))
+        if recv_batch is not None:
+            rb = int(recv_batch)
+        else:
+            rb = _select_recv_batch(rem_peers, round_widest, workspace.programs)
+        compiled = cute_k.get_compiled_sparse_dispatch(
+            device_id,
+            hidden=hidden,
+            world=workspace.world,
+            local_experts=local_experts,
+            sync_ack=sync_ack,
+            threads=th,
+            recv_batch=rb,
+            store_mode=sm,
+            poll_mode=pm,
+            use_pdl=use_pdl,
+        )
+        max_ctas = compiled.max_resident_ctas
+        if max_blocks_per_sm_cap is not None:
+            max_ctas = min(max_ctas, compiled.sm_count * max(1, int(max_blocks_per_sm_cap)))
+        peer_batches = (round_widest + rb - 1) // rb if round_widest > 0 else 0
+        num_batches = rem_peers * peer_batches
+        programs = min(max(round_widest, num_batches, 1), max_ctas)
+        compiled.launch(
+            codes_u8,
+            scales_u8,
+            ids_u8,
+            weights_u8,
+            out_codes_u8,
+            out_scales_u8,
+            out_ids_u8,
+            out_weights_u8,
+            buf_u8,
+            workspace.peers,
+            workspace.state,
+            workspace.rank,
+            *padded,
+            region_bytes,
+            row_off,
+            tile_rows,
+            round_widest,
+            ack_off_bytes,
+            payload_base_bytes,
+            programs,
+        )
+    return out_codes, out_scales, out_ids, out_weights
+
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=512)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, topk=4, max_rows=512)
@@ -34,7 +206,8 @@ class LamportMoeDispatch(OpWrapper):
     gathered over ``sum(counts)`` rows, the same dtypes, rank ``p``'s rows at
     ``sum(counts[:p])``, freshly allocated. A 16-bit word 0x8000 comes back as 0x0000 in every
     gathered row, the rank's own included. Every rank calls with the same ``counts`` and
-    ``workspace`` geometry.
+    ``workspace`` geometry. When ``max(counts) > workspace.max_rows``, rows are streamed in
+    ``ceil(max(counts) / workspace.max_rows)`` sequential Lamport rounds with in-band acks.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -57,6 +230,10 @@ class LamportMoeDispatch(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(64,) * 4, payload="bits"),
         ),
         Cell(
+            why="dep4 tiled multi-round dispatch past the 512-row workspace limit",
+            spec=dict(_ML4_DEP4, counts=(1025, 512, 64, 1)),
+        ),
+        Cell(
             why="dep8 two-node decode graph at 16 rows/rank, captured and replayed",
             spec=dict(_ML4_DEP8, counts=(16,) * 8, graph=True, sites=_MOE_LAYERS),
         ),
@@ -64,20 +241,30 @@ class LamportMoeDispatch(OpWrapper):
             why="dep8 two-node eager ragged counts up to the 512-row workspace limit",
             spec=dict(_ML4_DEP8, counts=(512, 1, 16, 257, 1, 40, 300, 3)),
         ),
+        Cell(
+            why="dep8 two-node sparse CuTe dispatch at 64 rows/rank (local_experts=16)",
+            spec=dict(_ML4_DEP8, counts=(64,) * 8, local_experts=16),
+        ),
+        Cell(
+            why="dep8 two-node tiled sparse CuTe dispatch past 512 rows (local_experts=16)",
+            spec=dict(_ML4_DEP8, counts=(1025, 512, 64, 1, 700, 36, 36, 36), local_experts=16),
+        ),
     )
 
     note = """
-    Transport: ``_moe_lamport_kernel.dispatch_kernel`` over a ``MoeCommWorkspace`` built by
-    ``build_moe_comm_workspace(hidden, max_rows, rank, world)``. Each rank stores its rows into
-    every peer's slot region over NVLink and polls its own regions until all peer rows arrive.
+    Transport: ``_moe_lamport_sparse_dispatch_cute.LamportMoeSparseDispatchCuteKernel`` when
+    ``_use_sparse_cute`` holds (world >= 8, ``max(counts) >= 33`` at W=8 or any count at W>8,
+    ``local_experts > 0``, ``topk == 4``), otherwise ``_moe_lamport_kernel.dispatch_kernel``, both
+    over a ``MoeCommWorkspace`` built by ``build_moe_comm_workspace(hidden, max_rows, rank, world)``.
 
     Preconditions:
     - Collective, and the device slot counter pairs calls by position: every rank makes the same
       sequence of ``lamport_moe_dispatch`` and ``lamport_moe_combine`` calls with identical
       ``counts``.
-    - ``max(counts) <= workspace.max_rows``: larger steps use ``a2a_moe_dispatch`` or NCCL.
-    - Grid capped at ``workspace.programs`` (device SM count) so every program is resident while
-      polling.
+    - Multi-round tiling streams ``ceil(max(counts) / workspace.max_rows)`` rounds into the
+      rank-ordered ``[sum(counts)]`` outputs with ``SYNC_ACK=True`` so 3-slot Lamport safety
+      holds even when some ranks hold 0 rows in later rounds.
+    - Grid capped at resident CTA capacity so every program is resident while polling.
     """
 
     def __call__(
@@ -88,39 +275,82 @@ class LamportMoeDispatch(OpWrapper):
         weights: torch.Tensor,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        local_experts: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden = codes.shape[1] * 2
+        if (
+            _use_sparse_cute(counts, workspace, local_experts)
+            and ids.shape[1] == 4
+            and hidden % 256 == 0
+            and workspace.buffer.is_cuda
+        ):
+            return _call_sparse_cute(
+                codes,
+                scales,
+                ids,
+                weights,
+                counts,
+                workspace,
+                local_experts=local_experts,
+            )
+        n = codes.shape[0]
         total, widest = sum(counts), max(counts)
-        widths = (codes.shape[1] // 2, codes.shape[1] // 16, ids.shape[1] * 2, ids.shape[1])
+        tile_rows = workspace.max_rows
+        scale_bytes_per_row = (scales.numel() // n) if n > 0 else (codes.shape[1] // 8)
+        widths = (codes.shape[1] // 2, scale_bytes_per_row // 2, ids.shape[1] * 2, ids.shape[1])
         row = triton.cdiv(sum(widths), _ROW_ALIGN) * _ROW_ALIGN
         out_codes = codes.new_empty((total, codes.shape[1]))
         out_scales = scales.new_empty((total * widths[1] * 2,))
         out_ids = ids.new_empty((total, ids.shape[1]))
         out_weights = weights.new_empty((total, weights.shape[1]))
         padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
-        _k.dispatch_kernel[(min(workspace.world * widest, workspace.programs),)](
-            codes.view(torch.int16),
-            scales.view(torch.int16),
-            ids.view(torch.int16),
-            weights.view(torch.int16),
-            out_codes.view(torch.int16),
-            out_scales.view(torch.int16),
-            out_ids.view(torch.int16),
-            out_weights.view(torch.int16),
-            workspace.buffer.view(torch.int16),
-            workspace.peers,
-            workspace.state,
-            workspace.rank,
-            *padded,
-            workspace.max_rows * workspace.hidden,
-            CODES=widths[0],
-            SCALES=widths[1],
-            IDS=widths[2],
-            WEIGHTS=widths[3],
-            ROW=row,
-            WORLD=workspace.world,
-            BLOCK=triton.next_power_of_2(row),
-            num_warps=4,
-        )
+        multi_round = widest > tile_rows
+        sync_ack = multi_round or min(counts) == 0
+        region = workspace.region_words
+        ack_off = workspace.ack_off
+        block = triton.next_power_of_2(row)
+        codes_i16 = codes.view(torch.int16)
+        scales_i16 = scales.view(torch.int16)
+        ids_i16 = ids.view(torch.int16)
+        weights_i16 = weights.view(torch.int16)
+        out_codes_i16 = out_codes.view(torch.int16)
+        out_scales_i16 = out_scales.view(torch.int16)
+        out_ids_i16 = out_ids.view(torch.int16)
+        out_weights_i16 = out_weights.view(torch.int16)
+        buf_i16 = workspace.buffer.view(torch.int16)
+        for row_off in range(0, max(widest, 1), tile_rows):
+            round_widest = max(0, min(tile_rows, widest - row_off))
+            programs = min(max(workspace.world * round_widest, 1), workspace.programs)
+            _k.dispatch_kernel[(programs,)](
+                codes_i16,
+                scales_i16,
+                ids_i16,
+                weights_i16,
+                out_codes_i16,
+                out_scales_i16,
+                out_ids_i16,
+                out_weights_i16,
+                buf_i16,
+                workspace.peers,
+                workspace.state,
+                workspace.rank,
+                *padded,
+                region,
+                row_off,
+                tile_rows,
+                ack_off,
+                CODES=widths[0],
+                SCALES=widths[1],
+                IDS=widths[2],
+                WEIGHTS=widths[3],
+                ROW=row,
+                WORLD=workspace.world,
+                BLOCK=block,
+                MULTICAST=False,
+                SYNC_ACK=sync_ack,
+                num_warps=4,
+            )
         return out_codes, out_scales, out_ids, out_weights
 
     def reference(
@@ -128,17 +358,26 @@ class LamportMoeDispatch(OpWrapper):
         per_rank: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        local_experts: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """The concatenations, every 16-bit word 0x8000 replaced by 0x0000.
 
-        ``per_rank`` is every rank's ``(codes, scales, ids, weights)`` in rank order, the
-        collective exception to mirroring ``__call__``. ``workspace`` is ignored."""
+        When sparse CuTe routing is active (``_use_sparse_cute``), rows with no selected expert in
+        this rank's ``[rank * local_experts, (rank + 1) * local_experts)`` window have their
+        output ``ids`` set to ``-1`` (matching sparse-routed dispatch).
+        """
         out = []
         for parts in zip(*per_rank):
             cat = torch.cat(list(parts), dim=0).clone()
             words = cat.view(torch.int16)
             words.masked_fill_(words == _k.SENTINEL.value, 0)
             out.append(cat)
+        if _use_sparse_cute(counts, workspace, local_experts):
+            lo = workspace.rank * local_experts
+            hi = lo + local_experts
+            hits = ((out[2] >= lo) & (out[2] < hi)).any(dim=1)
+            out[2][~hits] = -1
         return tuple(out)
 
     def is_valid(
@@ -149,9 +388,15 @@ class LamportMoeDispatch(OpWrapper):
         weights: torch.Tensor,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        local_experts: int = 0,
     ) -> None:
+        assert local_experts >= 0, local_experts
         n = codes.shape[0]
-        assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
+        max_world = (
+            _MAX_WORLD_SPARSE if _use_sparse_cute(counts, workspace, local_experts) else _MAX_WORLD
+        )
+        assert len(counts) == workspace.world <= max_world, (len(counts), workspace.world)
         assert max(counts) > 0, "at least one rank must send a row"
         assert counts[workspace.rank] == n == ids.shape[0] == weights.shape[0], (
             f"counts[{workspace.rank}]={counts[workspace.rank]} must be this rank's rows ({n}); "
@@ -168,10 +413,12 @@ class LamportMoeDispatch(OpWrapper):
         assert row <= workspace.hidden, (
             f"packed row width {row} exceeds workspace hidden {workspace.hidden}"
         )
-        assert max(counts) <= workspace.max_rows, (
-            f"{max(counts)} rows exceed the workspace's {workspace.max_rows}: the stores would "
-            "run past every peer's slot region"
-        )
+        assert workspace.max_rows > 0 and min(counts) >= 0, (workspace.max_rows, counts)
+        if max(counts) > workspace.max_rows or min(counts) == 0:
+            assert workspace.region_words > workspace.ack_off, (
+                f"tiled/zero-row Lamport dispatch needs trailing ack words "
+                f"(region={workspace.region_words}, ack_off={workspace.ack_off})"
+            )
         assert ids.dtype == torch.int32 and weights.dtype == torch.bfloat16, (
             ids.dtype,
             weights.dtype,

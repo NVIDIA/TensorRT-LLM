@@ -242,7 +242,16 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_cute_dsl_fp8_mqa_logits.py
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_cluster_radix_topk_decode.py
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_cute_dsl_ds_mla_sparse_decode.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/activation/test_modeling_v2_silu_and_mul_fp8_quantize.py
   - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/gemm/test_modeling_v2_fused_fp8_linears.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/moe/test_modeling_v2_moe_finalize.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/norm/test_modeling_v2_fused_add_rmsnorm_quantize.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_modeling_v2_dep_dispatch_and_prologues.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_modeling_v2_sparse_meta_fused.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/attention/test_modeling_v2_ctx_smallq_mla.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/attention/test_modeling_v2_d2_vup_widening.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/attention/test_modeling_v2_ssmax_q_absorb_rope.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_shard_meta.py
   - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/gemm/test_modeling_v2_ml4_mx_gemv.py
   - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/moe/test_modeling_v2_ml4_moe_engine.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fmha_dense_fp8.py

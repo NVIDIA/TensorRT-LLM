@@ -13,9 +13,29 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 
-from ._moe_workspace import MoeCommHandle
+from ..norm.fused_add_rmsnorm_quantize import add2_rmsnorm_fp8_quantize
+from ._moe_workspace import MoeCommHandle, use_one_shot
 from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
+
+
+def moe_combine_epilogue(
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    emit_fp8: bool = False,
+):
+    """Fused post-combine epilogue: ``residual += bf16(routed + shared)`` + RMSNorm (+ optional R128c4 FP8)."""
+    o_bf16, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
+        routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
+    )
+    if emit_fp8:
+        return o_bf16, fp8_codes, fp8_scale
+    return o_bf16
+
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, one_shot_max_rows=512)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, one_shot_max_rows=512)
@@ -62,17 +82,29 @@ class MoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         comm: MoeCommHandle,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> torch.Tensor:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_combine(
-                partial, shared, residual, norm_weight, eps, counts, comm.lamport
+                partial,
+                shared,
+                residual,
+                norm_weight,
+                eps,
+                counts,
+                comm.lamport,
+                sparse_ids=sparse_ids,
+                local_experts=local_experts,
             )
         if comm.a2a is not None:
             routed = a2a_moe_combine(partial, comm.a2a)
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
-        mlp = torch.add(routed, shared)
+        routed.add_(shared)
+        mlp = routed
         if residual is None:
             return mlp
         residual.add_(mlp)
@@ -89,7 +121,7 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         hits: Optional[Sequence[torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_combine.reference(
                 partials, shared, residual, norm_weight, eps, counts, comm.lamport
             )
@@ -120,12 +152,24 @@ class MoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         comm: MoeCommHandle,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> None:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             lamport_moe_combine.is_valid(
-                partial, shared, residual, norm_weight, eps, counts, comm.lamport
+                partial,
+                shared,
+                residual,
+                norm_weight,
+                eps,
+                counts,
+                comm.lamport,
+                sparse_ids=sparse_ids,
+                local_experts=local_experts,
             )
             return
+        del sparse_ids, local_experts
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
         if comm.a2a is not None:
             a2a_moe_combine.is_valid(partial, comm.a2a)

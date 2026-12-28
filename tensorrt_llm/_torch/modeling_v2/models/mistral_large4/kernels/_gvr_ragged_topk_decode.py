@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Dynamic ragged split-K self-sampling GVR top-K decode kernel (CuTe DSL, Blackwell SM100/SM103).
+"""Dynamic ragged split-K self-sampling GVR top-K decode kernel (CuTe DSL, SM100/SM103/SM107).
 
-Launches a fixed single-wave CTA grid (e.g. 152 CTAs = 38 x next_n on GB300) and computes a
-minimax-optimal per-request split factor ``r_b >= 1`` on-device in warp 0 from ``kv_lens``
-(before waiting on PDL). Short requests and uniform batches where extra SMs cannot reduce
-makespan stay at ``r_b = 1`` with zero workspace writes or atomics; long / straggler rows in
-ragged batches dynamically split across idle SMs using the shared 20 MiB GVR scratch slab,
+Launches a fixed single-wave CTA grid sized automatically from device SM count
+(``(num_sms // next_n) * next_n``, e.g. 212 CTAs on 212-SM SM107 or 152 CTAs on 152-SM SM103)
+and computes a minimax-optimal per-request split factor ``r_b >= 1`` on-device in warp 0 from
+``kv_lens`` (before waiting on PDL). Short requests and uniform batches where extra SMs cannot
+reduce makespan stay at ``r_b = 1`` with zero workspace writes or atomics; long / straggler rows
+in ragged batches dynamically split across idle SMs using the shared 20 MiB GVR scratch slab,
 merging in the last-arriving CTA and restoring all workspace counters to zero before exit.
 """
 
@@ -49,6 +50,7 @@ __all__ = [
     "CompiledGvrRaggedTopk",
     "GvrRaggedSplitTopkDecodeKernel",
     "build_gvr_ragged_topk",
+    "compute_single_wave_grid_ctas",
     "run_gvr_ragged_topk",
 ]
 
@@ -68,6 +70,7 @@ MAX_REQS_PER_LAUNCH = 32  # 1 warp = 32 requests = 128 rows at next_n=4
 DEFAULT_MIN_SPLIT_LEN = 65536
 DEFAULT_MAX_R = 16
 _NEG_INF = float("-inf")
+_POS_INF = float("inf")
 
 
 class GvrRaggedSplitTopkDecodeKernel:
@@ -509,36 +512,41 @@ class GvrRaggedSplitTopkDecodeKernel:
                 sok = Int32(0)
                 if SMP > Int32(0):
                     if SMAX > SMIN:
-                        sok = Int32(1)
+                        if SMIN > cutlass.Float32(_NEG_INF):
+                            if SMAX < cutlass.Float32(_POS_INF):
+                                w_try = (SMAX - SMIN) * cutlass.Float32(1.0 / 256.0)
+                                if w_try > cutlass.Float32(0.0):
+                                    if w_try < cutlass.Float32(_POS_INF):
+                                        w = w_try
+                                        sok = Int32(1)
                 if sok != Int32(0):
-                    w = (SMAX - SMIN) * cutlass.Float32(1.0 / 256.0)
                     sc_s = cute.arch.rcp_approx(w)
                     if shas != Int32(0):
                         for t in cutlass.range_constexpr(4):
-                            bq = _gvr_dev.f2s_rz((fsa[t] - SMIN) * sc_s)
-                            if bq > Int32(NBS - 1):
-                                bq = Int32(NBS - 1)
-                            _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
+                            bq_u = _gvr_dev.f2u_rz((fsa[t] - SMIN) * sc_s)
+                            if bq_u > Uint32(NBS - 1):
+                                bq_u = Uint32(NBS - 1)
+                            _gvr_dev.atomic_add_cta(s_hist.iterator + Int32(bq_u), Int32(1))
                         for t in cutlass.range_constexpr(4):
-                            bq = _gvr_dev.f2s_rz((fsb[t] - SMIN) * sc_s)
-                            if bq > Int32(NBS - 1):
-                                bq = Int32(NBS - 1)
-                            _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
+                            bq_u = _gvr_dev.f2u_rz((fsb[t] - SMIN) * sc_s)
+                            if bq_u > Uint32(NBS - 1):
+                                bq_u = Uint32(NBS - 1)
+                            _gvr_dev.atomic_add_cta(s_hist.iterator + Int32(bq_u), Int32(1))
                     j = tidx + Int32(BLK)
                     while j < SMP:
                         p4 = j * SS2 * Int32(2)
                         _gvr_dev.ld_g_f32x4(atom128, x_addr, p4, fma_)
                         _gvr_dev.ld_g_f32x4(atom128, x_addr, p4 + Int32(1), fmb_)
                         for t in cutlass.range_constexpr(4):
-                            bq = _gvr_dev.f2s_rz((fma_[t] - SMIN) * sc_s)
-                            if bq > Int32(NBS - 1):
-                                bq = Int32(NBS - 1)
-                            _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
+                            bq_u = _gvr_dev.f2u_rz((fma_[t] - SMIN) * sc_s)
+                            if bq_u > Uint32(NBS - 1):
+                                bq_u = Uint32(NBS - 1)
+                            _gvr_dev.atomic_add_cta(s_hist.iterator + Int32(bq_u), Int32(1))
                         for t in cutlass.range_constexpr(4):
-                            bq = _gvr_dev.f2s_rz((fmb_[t] - SMIN) * sc_s)
-                            if bq > Int32(NBS - 1):
-                                bq = Int32(NBS - 1)
-                            _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
+                            bq_u = _gvr_dev.f2u_rz((fmb_[t] - SMIN) * sc_s)
+                            if bq_u > Uint32(NBS - 1):
+                                bq_u = Uint32(NBS - 1)
+                            _gvr_dev.atomic_add_cta(s_hist.iterator + Int32(bq_u), Int32(1))
                         j = j + Int32(BLK)
                 cute.arch.barrier()
 
@@ -562,7 +570,11 @@ class GvrRaggedSplitTopkDecodeKernel:
                 if sok != Int32(0):
                     if tot0 >= TGT:
                         T = _fmaf(cutlass.Float32(b1v), w, SMIN)
-                if T <= cutlass.Float32(_NEG_INF):
+                t_ok = Int32(0)
+                if T > cutlass.Float32(_NEG_INF):
+                    if T < cutlass.Float32(_POS_INF):
+                        t_ok = Int32(1)
+                if t_ok == Int32(0):
                     T = GMIN
                 if sok != Int32(0):
                     if tot0 >= TGT:
@@ -810,9 +822,10 @@ class GvrRaggedSplitTopkDecodeKernel:
                                     s_cbuf2[i_m] = (Uint64(Uint32(gvy)) << Uint64(32)) | Uint64(
                                         Uint32(gvx)
                                     )
-                                    bq = _gvr_dev.f2s_rz((_gvr_dev.f32_of_i32(gvx) - TF) * SC)
-                                    if bq > Int32(NBS - 1):
-                                        bq = Int32(NBS - 1)
+                                    bq_u = _gvr_dev.f2u_rz((_gvr_dev.f32_of_i32(gvx) - TF) * SC)
+                                    if bq_u > Uint32(NBS - 1):
+                                        bq_u = Uint32(NBS - 1)
+                                    bq = Int32(bq_u)
                                     _red_shared_add1(hb_pin + (bq << Int32(2)))
                                     i_m = i_m + Int32(BLK)
                                 cute.arch.barrier()
@@ -908,9 +921,10 @@ class GvrRaggedSplitTopkDecodeKernel:
                                 vx = Int32(Uint32(pk64 & Uint64(0xFFFFFFFF)))
                                 idv = Int32(pk64 >> Uint64(32))
                                 xv = _gvr_dev.f32_of_i32(vx)
-                                bq = _gvr_dev.f2s_rz((xv - TF) * SC)
-                                if bq > Int32(NBS - 1):
-                                    bq = Int32(NBS - 1)
+                                bq_u = _gvr_dev.f2u_rz((xv - TF) * SC)
+                                if bq_u > Uint32(NBS - 1):
+                                    bq_u = Uint32(NBS - 1)
+                                bq = Int32(bq_u)
                                 if bq >= B_bin:
                                     p = _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
                                     if p < lim1:
@@ -930,9 +944,10 @@ class GvrRaggedSplitTopkDecodeKernel:
                             while i_e < n:
                                 xv = _gvr_dev.ldg_f32(x_addr, i_e)
                                 if xv >= TF:
-                                    bq = _gvr_dev.f2s_rz((xv - TF) * SC)
-                                    if bq > Int32(NBS - 1):
-                                        bq = Int32(NBS - 1)
+                                    bq_u = _gvr_dev.f2u_rz((xv - TF) * SC)
+                                    if bq_u > Uint32(NBS - 1):
+                                        bq_u = Uint32(NBS - 1)
+                                    bq = Int32(bq_u)
                                     if bq >= B_bin:
                                         p = _gvr_dev.atomic_add_cta(s_hist.iterator + bq, Int32(1))
                                         if p < lim1:
@@ -1392,7 +1407,15 @@ class CompiledGvrRaggedTopk:
     grid_ctas: int
 
 
-_RAGGED_CACHE: dict[tuple[int, int, int, bool], CompiledGvrRaggedTopk] = {}
+_RAGGED_CACHE: dict[tuple[int, int, int, bool, int], CompiledGvrRaggedTopk] = {}
+
+
+def compute_single_wave_grid_ctas(sm_count: int, next_n: int = 4) -> int:
+    """Return single-wave CTA count aligned to ``next_n`` (e.g. 212 = 53 * 4 on 212-SM SM107)."""
+    if next_n <= 0:
+        raise ValueError(f"next_n must be positive, got {next_n}")
+    grid_ctas = (int(sm_count) // int(next_n)) * int(next_n)
+    return max(int(next_n), grid_ctas)
 
 
 def build_gvr_ragged_topk(
@@ -1404,18 +1427,16 @@ def build_gvr_ragged_topk(
     sm_count: int | None = None,
 ) -> CompiledGvrRaggedTopk:
     """Compile the single-wave dynamic ragged split-K GVR decode kernel once before capture."""
-    key = (int(device_id), int(next_n), int(top_k), bool(use_pdl))
-    hit = _RAGGED_CACHE.get(key)
-    if hit is not None:
-        return hit
     sms = (
         int(sm_count)
         if sm_count is not None
         else int(torch.cuda.get_device_properties(device_id).multi_processor_count)
     )
-    grid_ctas = (sms // next_n) * next_n
-    if grid_ctas < next_n:
-        grid_ctas = next_n
+    grid_ctas = compute_single_wave_grid_ctas(sms, next_n)
+    key = (int(device_id), int(next_n), int(top_k), bool(use_pdl), int(grid_ctas))
+    hit = _RAGGED_CACHE.get(key)
+    if hit is not None:
+        return hit
 
     kern = GvrRaggedSplitTopkDecodeKernel(next_n=next_n, top_k=top_k, use_pdl=use_pdl)
     r0, c0 = cute.sym_int(), cute.sym_int()

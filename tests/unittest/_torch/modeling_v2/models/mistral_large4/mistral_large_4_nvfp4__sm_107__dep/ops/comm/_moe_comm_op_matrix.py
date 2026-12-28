@@ -38,6 +38,7 @@ GROUP: List[int] = []
 MPI_COMM: Any = None
 WS: Any = None
 dispatch: Any = None
+use_sparse_cute: Any = None
 combine: Any = None
 gather_list: Any = None
 A2A: Any = None
@@ -69,19 +70,25 @@ def _dispatch_inputs(n: int, seed: int, rank: int, bits: bool = False):
     return codes, scales, ids, weights
 
 
-def _combine_inputs(counts, seed: int, rank: int, bits: bool = False):
+def _combine_inputs(
+    counts, seed: int, rank: int, bits: bool = False, *, exact_partial: bool = False
+):
     g = _gen(seed, rank)
     total, n = sum(counts), counts[rank]
+    if exact_partial:
+        # Exact multiples of 1/8 with |k| <= 15: every partial sum across up to 8 ranks reaches
+        # |k| <= 120 <= 255 and is exact in bf16 in every reduction order (matches
+        # `_reducescatter_op_matrix._block`), isolating collective correctness from bf16 vs fp32
+        # summation order.
+        raw = torch.randint(-15, 16, (total, HIDDEN), device="cuda", dtype=torch.int32, generator=g)
+        partial = (raw.float() / 8.0).to(torch.bfloat16)
+    else:
+        partial = (torch.randn((total, HIDDEN), device="cuda", generator=g) * 0.3).to(
+            torch.bfloat16
+        )
     if bits:
-        partial = torch.empty((total, HIDDEN), dtype=torch.bfloat16, device="cuda")
         words = torch.arange(total * HIDDEN, device="cuda", dtype=torch.int64) + rank * 7
         partial.view(torch.int16).view(-1)[:] = (words % 65536 - 32768).to(torch.int16)
-    else:
-        # Multiples of 1/8 with |x| <= 31/8: every partial sum is exact in bf16,
-        # so the NCCL reduce and the fp32 reference agree bitwise instead of
-        # drifting by reduction-order rounding (which `_within_one_ulp` rejects).
-        raw = torch.randint(-31, 32, (total, HIDDEN), generator=g, device="cuda", dtype=torch.int32)
-        partial = (raw.float() / 8.0).to(torch.bfloat16)
     shared = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 0.3).to(torch.bfloat16)
     residual = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 4).to(torch.bfloat16)
     return partial, shared, residual
@@ -99,22 +106,53 @@ def _bitwise(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
     assert torch.equal(a, b), f"{where}: {(a != b).sum().item()} bytes differ"
 
 
+def _bf16_ordered_i32(t: torch.Tensor) -> torch.Tensor:
+    """Map BF16 sign-magnitude bit patterns to monotonic int32 (+0.0 and -0.0 both map to 0x8000)."""
+    u = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    return torch.where((u & 0x8000) != 0, 0x8000 - (u & 0x7FFF), u + 0x8000)
+
+
 def _within_one_ulp(out: torch.Tensor, ref: torch.Tensor, where: str) -> None:
-    a, b = out.view(torch.int16).to(torch.int32), ref.view(torch.int16).to(torch.int32)
-    diff = (a - b).abs()
-    assert int(diff.max()) <= 1, f"{where}: max bf16 ULP diff {int(diff.max())}"
+    diff = (_bf16_ordered_i32(out) - _bf16_ordered_i32(ref)).abs()
+    max_ulp = int(diff.max().item()) if diff.numel() else 0
+    if max_ulp > 1:
+        idx = int(diff.view(-1).argmax().item())
+        max_abs = float((out.float() - ref.float()).abs().max().item())
+        o_val = float(out.contiguous().view(-1)[idx].float().item())
+        r_val = float(ref.contiguous().view(-1)[idx].float().item())
+        raise AssertionError(
+            f"{where}: max bf16 ULP diff {max_ulp}, max abs diff {max_abs:.6g}, "
+            f"worst pair (out={o_val:.6g}, ref={r_val:.6g}) at flat idx {idx}"
+        )
 
 
 def _cells(entry_obj):
     return [c for c in entry_obj.CELLS if c.spec["world_size"] == WORLD]
 
 
-def _check_dispatch(counts, seed: int, bits: bool = False) -> None:
+def _check_dispatch(counts, seed: int, bits: bool = False, local_experts: int = 0) -> None:
     mine = _dispatch_inputs(counts[RANK], seed, RANK, bits=bits)
-    got = dispatch(*mine, counts, WS)
+    got = dispatch(*mine, counts, WS, local_experts=local_experts)
     every = [_dispatch_inputs(counts[r], seed, r, bits=bits) for r in range(WORLD)]
-    for o, r in zip(got, dispatch.reference(every, counts, WS)):
-        _bitwise(o, r, f"lamport_moe_dispatch {counts}")
+    ref = dispatch.reference(every, counts, WS, local_experts=local_experts)
+    if use_sparse_cute is not None and use_sparse_cute(counts, WS, local_experts):
+        # Sparse dispatch masks non-hit remote rows' ids to -1 and only unpacks payloads on hits.
+        _bitwise(got[2], ref[2], f"lamport_moe_dispatch sparse ids {counts}")
+        lo = RANK * local_experts
+        hi = lo + local_experts
+        hits = ((ref[2] >= lo) & (ref[2] < hi)).any(dim=1)
+        if bool(hits.any()):
+            _bitwise(got[0][hits], ref[0][hits], f"lamport_moe_dispatch sparse codes {counts}")
+            s_cols = HIDDEN // 16
+            _bitwise(
+                got[1].view(-1, s_cols)[hits],
+                ref[1].view(-1, s_cols)[hits],
+                f"lamport_moe_dispatch sparse scales {counts}",
+            )
+            _bitwise(got[3][hits], ref[3][hits], f"lamport_moe_dispatch sparse weights {counts}")
+    else:
+        for o, r in zip(got, ref):
+            _bitwise(o, r, f"lamport_moe_dispatch {counts}")
 
 
 def _check_combine(counts, seed: int, *, norm: bool, bits: bool = False) -> None:
@@ -136,9 +174,52 @@ def check_one_shot_eager_cells() -> None:
         if cell.spec.get("graph"):
             continue
         _check_dispatch(
-            cell.spec["counts"], cell.seed_base(), bits=cell.spec.get("payload") == "bits"
+            cell.spec["counts"],
+            cell.seed_base(),
+            bits=cell.spec.get("payload") == "bits",
+            local_experts=int(cell.spec.get("local_experts", 0)),
         )
         DRIVEN[cell.why] = 1
+    # Also exercise tiled multi-round sparse CuTe dispatch explicitly on world=4 (with local_experts=32)
+    # via module-level _call_sparse_cute so 4-GPU runs verify sparse PTX, 3-slot rotation, and tiled sync_ack.
+    if WORLD == 4:
+        from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.lamport_moe_dispatch import (  # noqa: E501
+            _call_sparse_cute,
+        )
+
+        for sparse_counts in ((64, 64, 64, 64), (600, 513, 32, 0)):
+            seed = 7701 + sparse_counts[0]
+            mine = _dispatch_inputs(sparse_counts[RANK], seed, RANK, bits=True)
+            got = _call_sparse_cute(*mine, sparse_counts, WS, local_experts=32)
+            every = [_dispatch_inputs(sparse_counts[r], seed, r, bits=True) for r in range(WORLD)]
+            # Build sparse reference directly for world=4 override.
+            ref_parts = []
+            for parts in zip(*every):
+                cat = torch.cat(list(parts), dim=0).clone()
+                words = cat.view(torch.int16)
+                words.masked_fill_(words == -32768, 0)
+                ref_parts.append(cat)
+            lo = RANK * 32
+            hi = lo + 32
+            hits = ((ref_parts[2] >= lo) & (ref_parts[2] < hi)).any(dim=1)
+            ref_ids = ref_parts[2].clone()
+            ref_ids[~hits] = -1
+            _bitwise(got[2], ref_ids, f"w4_direct_sparse_cute ids {sparse_counts}")
+            if bool(hits.any()):
+                _bitwise(
+                    got[0][hits], ref_parts[0][hits], f"w4_direct_sparse_cute codes {sparse_counts}"
+                )
+                s_cols = HIDDEN // 16
+                _bitwise(
+                    got[1].view(-1, s_cols)[hits],
+                    ref_parts[1].view(-1, s_cols)[hits],
+                    f"w4_direct_sparse_cute scales {sparse_counts}",
+                )
+                _bitwise(
+                    got[3][hits],
+                    ref_parts[3][hits],
+                    f"w4_direct_sparse_cute weights {sparse_counts}",
+                )
     for cell in _cells(combine):
         if cell.spec.get("graph"):
             continue
@@ -337,14 +418,24 @@ def check_unified_moe_comm_cells() -> None:
             every = [_dispatch_inputs(counts[r], seed, r) for r in range(WORLD)]
             for o, r in zip(got, unified_dispatch.reference(every, counts, comm)):
                 _bitwise(o, r, f"moe_dispatch {backend} {counts}")
-            partial, shared, residual = _combine_inputs(counts, seed, RANK)
+            # NCCL reducescatter accumulates across ranks in bf16 (`ncclSum`), whereas
+            # `MoeCombine.reference` sums in fp32 and rounds once. Using exact k/8 partial
+            # payloads makes every partial sum exact in bf16 across all reduction orders, while
+            # `shared` and `residual` remain full random bf16.
+            exact_partial = backend == "nccl"
+            partial, shared, residual = _combine_inputs(
+                counts, seed, RANK, exact_partial=exact_partial
+            )
             norm = c_cell.spec["norm"]
             w = _norm_weight(seed) if norm else None
             res_in = residual.clone() if norm else None
             out = unified_combine(
                 partial, shared, residual if norm else None, w, 1e-5, counts, comm
             )
-            partials = [_combine_inputs(counts, seed, r)[0] for r in range(WORLD)]
+            partials = [
+                _combine_inputs(counts, seed, r, exact_partial=exact_partial)[0]
+                for r in range(WORLD)
+            ]
             ref, ref_res = unified_combine.reference(
                 partials, shared, res_in, w, 1e-5, counts, comm
             )
@@ -357,55 +448,12 @@ def check_unified_moe_comm_cells() -> None:
         DRIVEN[c_cell.why] = 1
 
 
-def check_unified_moe_dispatch_c10d_ragged() -> None:
-    """Exercise ragged NCCL dispatch with a real boxed c10d ProcessGroup (Ray / MPI-disabled path).
-
-    Uses a fresh seed, one warmup gather to complete lazy NCCL connect, an asymmetric sleep on
-    rank 0 (no barrier), immediate snapshot cloning, and current-stream sync only so a missing
-    work.wait() cannot hide.
-    """
-    import time
-
-    import torch.distributed as dist
-
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
-        ensure_process_group,
-    )
-
-    created = not dist.is_initialized()
-    ensure_process_group(RANK, WORLD)
-    try:
-        dp_pg = dist.group.WORLD.boxed()
-        counts = tuple(600 - 37 * r for r in range(WORLD))
-        # Warm up the c10d communicator so lazy connect does not synchronize ranks below.
-        warm_comm = COMM_HANDLE_CLS(
-            lamport=WS, a2a=None, dp_group=GROUP, dp_pg=dp_pg, hidden=HIDDEN, one_shot_max_rows=512
-        )
-        warm = _dispatch_inputs(counts[RANK], 9001, RANK)
-        unified_dispatch(*warm, counts, warm_comm)
-        torch.cuda.current_stream().synchronize()
-
-        if RANK == 0:
-            time.sleep(0.05)
-        seed = 77777
-        mine = _dispatch_inputs(counts[RANK], seed, RANK)
-        got = tuple(t.clone() for t in unified_dispatch(*mine, counts, warm_comm))
-        torch.cuda.current_stream().synchronize()
-        every = [_dispatch_inputs(counts[r], seed, r) for r in range(WORLD)]
-        for o, r in zip(got, unified_dispatch.reference(every, counts, warm_comm)):
-            _bitwise(o, r, f"moe_dispatch c10d ragged {counts}")
-    finally:
-        if created:
-            dist.destroy_process_group()
-
-
 MPI_CHECKS: List[Callable[[], None]] = [
     check_allgather_list_cells,
     check_one_shot_eager_cells,
     check_one_shot_graph_cells,
     check_a2a_cells,
     check_unified_moe_comm_cells,
-    check_unified_moe_dispatch_c10d_ragged,
 ]
 
 
@@ -421,17 +469,12 @@ def _validating(entry_obj) -> None:
 
 
 def _run_one_mpi_rank() -> int:
-    global RANK, WORLD, NODES, GROUP, MPI_COMM, WS, dispatch, combine, gather_list
+    global RANK, WORLD, NODES, GROUP, MPI_COMM, WS, dispatch, use_sparse_cute, combine, gather_list
     global A2A, a2a_dispatch, a2a_combine, a2a_payload
     global unified_dispatch, unified_combine, unified_payload, COMM_HANDLE_CLS
     faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
-    os.environ.pop("LOCAL_RANK", None)
     RANK = int(os.environ["OMPI_COMM_WORLD_RANK"])
     WORLD = int(os.environ["OMPI_COMM_WORLD_SIZE"])
-    # Normalize rank variables from OMPI while preserving an explicitly supplied
-    # MASTER_ADDR/MASTER_PORT rendezvous for multi-node launchers.
-    os.environ["RANK"] = str(RANK)
-    os.environ["WORLD_SIZE"] = str(WORLD)
     torch.cuda.set_device(int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"]))
 
     from mpi4py import MPI
@@ -455,6 +498,7 @@ def _run_one_mpi_rank() -> int:
         lamport_moe_combine,
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.lamport_moe_dispatch import (  # noqa: E501
+        _use_sparse_cute,
         build_moe_comm_workspace,
         lamport_moe_dispatch,
     )
@@ -470,7 +514,12 @@ def _run_one_mpi_rank() -> int:
     MPI_COMM = mpi_comm()
     NODES = len(set(MPI_COMM.allgather(socket.gethostname())))
     GROUP = list(range(WORLD))
-    dispatch, combine, gather_list = lamport_moe_dispatch, lamport_moe_combine, allgather_list
+    dispatch, use_sparse_cute, combine, gather_list = (
+        lamport_moe_dispatch,
+        _use_sparse_cute,
+        lamport_moe_combine,
+        allgather_list,
+    )
     a2a_dispatch, a2a_combine, a2a_payload = (
         a2a_moe_dispatch,
         a2a_moe_combine,

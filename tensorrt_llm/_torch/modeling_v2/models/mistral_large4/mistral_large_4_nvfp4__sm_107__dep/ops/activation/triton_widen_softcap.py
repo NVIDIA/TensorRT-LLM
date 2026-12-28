@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _widen_softcap_kernel as _kernel,
@@ -26,8 +27,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
 #: The checkpoint's vocabulary and ``softmax_tanh_gating``.
 VOCAB_SIZE = 204800
 SOFTCAP = 30.0
-#: Columns per CTA.
-_BLOCK_V = 4096
+#: Columns per CTA and warp count tuned for SM107 (212 SMs).
+_BLOCK_V = 2048
+_NUM_WARPS = 4
 
 
 class TritonWidenSoftcap(OpWrapper):
@@ -68,6 +70,7 @@ class TritonWidenSoftcap(OpWrapper):
         rows, cols = x.shape
         out = x.new_empty((rows, cols), dtype=torch.float32)
         inv_cap = float(np.float32(1.0) / np.float32(cap))
+        pdl = get_env_enable_pdl()
         _kernel.softcap_gather_kernel[(rows, 1, triton.cdiv(cols, _BLOCK_V))](
             x,
             rows,
@@ -77,8 +80,10 @@ class TritonWidenSoftcap(OpWrapper):
             inv_cap,
             float(cap),
             BLOCK_V=_BLOCK_V,
-            num_warps=4,
+            USE_PDL=pdl,
+            num_warps=_NUM_WARPS,
             enable_fp_fusion=False,
+            launch_pdl=pdl,
         )
         return out
 

@@ -107,6 +107,7 @@ except ImportError:
 
 
 __all__ = [
+    "FencedSteadyDSABackend",
     "GIL_SWITCH_US",
     "MistralLarge4PerfCacheManager",
     "MistralLarge4SparseHandoffDepth3PrefetchPerfCacheManager",
@@ -979,6 +980,8 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
     """
 
     DSA_BLOCK_PATCH_MAX_SPAN = 128
+    _GLOBAL_INDEXER_UPLOAD_EVENTS: dict[tuple[int, int, int], torch.cuda.Event] = {}
+    _indexer_upload_fenced: bool = False
     # Bypass DSAtrtllmAttentionMetadata's cross-bucket global shadow so steady decode
     # patches + batch-size transitions use the compact pinned-ring fallback without
     # full-width shadow rebuilds, GPU memsets, or host_ix_mirror allocations.
@@ -1058,6 +1061,22 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
             and bool(getattr(cache_mgr, "tokens_per_block", 0))
             and not getattr(cache_mgr, "_use_per_layer_page_tables", False)
         )
+
+    def _shared_indexer_upload_event(self) -> Optional[torch.cuda.Event]:
+        """Return the process-wide upload event for this physical (manager, bt, ix) pool."""
+        if not self._indexer_upload_fenced:
+            return None
+        cache_mgr = self.kv_cache_manager
+        dev_bt = getattr(self, "block_table", None)
+        dev_ix = getattr(self, "indexer_k_cache_block_offsets", None)
+        if cache_mgr is None or dev_bt is None or dev_ix is None or not dev_ix.is_cuda:
+            return None
+        key = (id(cache_mgr), int(dev_bt.data_ptr()), int(dev_ix.data_ptr()))
+        event = self._GLOBAL_INDEXER_UPLOAD_EVENTS.get(key)
+        if event is None:
+            event = torch.cuda.Event()
+            self._GLOBAL_INDEXER_UPLOAD_EVENTS[key] = event
+        return event
 
     def _wait_ix_row_event(self) -> None:
         ix_buf = getattr(self, "indexer_k_cache_block_offsets", None)
@@ -1304,15 +1323,27 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
 
         max_blk_id = int(cache_mgr.num_blocks) - 1
         page_scale = int(cache_mgr.indexer_k_cache_page_scale)
-        if ix_patches:
+        upload_event = self._shared_indexer_upload_event()
+        if (ix_patches or bt_patches or churn_rows) and hasattr(
+            self, "_invalidate_global_ix_bt_shadow"
+        ):
+            # Invalidate any cross-bucket global shadow tracking these device tables by address.
+            self._invalidate_global_ix_bt_shadow(
+                cache_mgr, self.block_table, self.indexer_k_cache_block_offsets
+            )
+        if upload_event is not None and (ix_patches or churn_rows):
+            upload_event.synchronize()
+        if ix_patches or churn_rows:
             self._wait_ix_row_event()
         for s, lo, hi, cur_row in ix_patches:
+            cols = np.arange(lo, hi, dtype=np.int32)
+            live_mask = cols < cur_nb[s]
             clamped = np.clip(cur_row[lo:hi], 0, max_blk_id).astype(np.int32, copy=False)
-            page_vals = (clamped * page_scale).astype(np.int32, copy=False)
+            page_vals = np.where(live_mask, clamped * page_scale, 0).astype(np.int32, copy=False)
             host_slice = self.host_indexer_k_cache_block_offsets[s, lo:hi]
             host_slice.copy_(torch.from_numpy(page_vals))
             step_inputs.copy_(self.indexer_k_cache_block_offsets[s, lo:hi], host_slice)
-            snap.raw_blocks[s, lo:hi] = cur_row[lo:hi]
+            snap.raw_blocks[s, lo:hi] = np.where(live_mask, cur_row[lo:hi], 0)
 
         for s, bt_lo, bt_hi, cur_row in bt_patches:
             cols = np.arange(bt_lo, bt_hi, dtype=np.int32)
@@ -1323,19 +1354,19 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 bt_src = maybe_pin_memory(bt_src)
             step_inputs.copy_(self.block_table[s, bt_lo:bt_hi], bt_src)
 
-        if churn_rows:
-            self._wait_ix_row_event()
         for s, cur_row in churn_rows:
-            clamped_all = np.clip(cur_row, 0, max_blk_id).astype(np.int32, copy=False)
+            nb_s = min(cur_nb[s], n_cols)
+            clamped_all = np.clip(cur_row[:n_cols], 0, max_blk_id).astype(np.int32, copy=False)
             page_vals = (
-                clamped_all
+                clamped_all.copy()
                 if page_scale == 1
                 else (clamped_all * page_scale).astype(np.int32, copy=False)
             )
+            if nb_s < n_cols:
+                page_vals[nb_s:] = 0
             host_row = self.host_indexer_k_cache_block_offsets[s, :n_cols]
             host_row.copy_(torch.from_numpy(page_vals))
             self.indexer_k_cache_block_offsets[s, :n_cols].copy_(host_row, non_blocking=True)
-            nb_s = cur_nb[s]
             if self.block_table.is_cuda:
                 stage_slot, stage = self._get_bt_row_stage(bt_width, self.block_table.device)
                 stage[:nb_s].copy_(torch.from_numpy(clamped_all[:nb_s]))
@@ -1351,7 +1382,11 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 self.block_table[s, :nb_s].copy_(torch.from_numpy(clamped_all[:nb_s]))
                 if nb_s < bt_width:
                     self.block_table[s, nb_s:bt_width].fill_(-1)
-            snap.raw_blocks[s, :] = cur_row
+            snap.raw_blocks[s, :nb_s] = cur_row[:nb_s]
+            if nb_s < n_cols:
+                snap.raw_blocks[s, nb_s:] = 0
+        if (ix_patches or churn_rows) and upload_event is not None:
+            upload_event.record()
         if (
             churn_rows or (ix_patches and not step_inputs.is_open())
         ) and self.indexer_k_cache_block_offsets.is_cuda:
@@ -1374,6 +1409,27 @@ class MistralLarge4SteadyDSABackend(DSATrtllmAttention):
     """DSA attention backend subclass declaring :class:`MistralLarge4SteadyDSAMetadata`."""
 
     Metadata = MistralLarge4SteadyDSAMetadata
+
+
+class _FencedSteadyDSAMetadata(MistralLarge4SteadyDSAMetadata):
+    """Protect the shared INDEX_KEY host mirror across buckets, direct copies and full prepare."""
+
+    _indexer_upload_fenced: bool = True
+
+    def prepare_for_indexer_k_cache(self) -> None:
+        upload_event = self._shared_indexer_upload_event()
+        if upload_event is not None:
+            upload_event.synchronize()
+        super().prepare_for_indexer_k_cache()
+        upload_event = self._shared_indexer_upload_event()
+        if upload_event is not None:
+            upload_event.record()
+
+
+class FencedSteadyDSABackend(MistralLarge4SteadyDSABackend):
+    """Steady metadata for TP groups sharing a distributed indexer selection."""
+
+    Metadata = _FencedSteadyDSAMetadata
 
 
 class Ml4HbmAwareAdmissionPlanner:

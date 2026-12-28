@@ -86,31 +86,55 @@ class LamportMoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> torch.Tensor:
         hidden = partial.shape[1]
         norm = residual is not None
         out = torch.empty_like(shared)
         padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
-        _k.combine_kernel[(min(workspace.world * max(counts), workspace.programs),)](
-            partial,
-            shared,
-            residual if norm else shared,
-            residual if norm else out,
-            norm_weight if norm else shared,
-            out,
-            workspace.buffer.view(torch.int16),
-            workspace.peers,
-            workspace.state,
-            workspace.rank,
-            *padded,
-            workspace.max_rows * workspace.hidden,
-            eps,
-            H=hidden,
-            WORLD=workspace.world,
-            BLOCK=triton.next_power_of_2(hidden),
-            NORM=norm,
-            num_warps=8,
-        )
+        widest = max(counts)
+        tile_rows = workspace.max_rows
+        multi_round = widest > tile_rows
+        sync_ack = multi_round or min(counts) == 0
+        region = workspace.region_words
+        ack_off = workspace.ack_off
+        use_sparse = sparse_ids is not None and local_experts > 0
+        eff_local = int(local_experts) if use_sparse else 0
+        eff_topk = int(sparse_ids.shape[1]) if use_sparse else 0
+        buf_i16 = workspace.buffer.view(torch.int16)
+        block = triton.next_power_of_2(hidden)
+        for row_off in range(0, max(widest, 1), tile_rows):
+            round_widest = max(0, min(tile_rows, widest - row_off))
+            programs = min(max(workspace.world * round_widest, 1), workspace.programs)
+            _k.combine_kernel[(programs,)](
+                partial,
+                shared,
+                residual if norm else shared,
+                residual if norm else out,
+                norm_weight if norm else shared,
+                out,
+                buf_i16,
+                workspace.peers,
+                workspace.state,
+                workspace.rank,
+                *padded,
+                region,
+                eps,
+                sparse_ids if use_sparse else workspace.state,
+                row_off,
+                tile_rows,
+                ack_off,
+                H=hidden,
+                WORLD=workspace.world,
+                BLOCK=block,
+                NORM=norm,
+                LOCAL_EXPERTS=eff_local,
+                TOPK=eff_topk,
+                SYNC_ACK=sync_ack,
+                num_warps=8,
+            )
         return out
 
     def reference(
@@ -154,7 +178,11 @@ class LamportMoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> None:
+        del sparse_ids, local_experts
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
         assert max(counts) > 0, "at least one rank must combine a row"
         assert partial.shape == (sum(counts), workspace.hidden), (
@@ -164,9 +192,12 @@ class LamportMoeCombine(OpWrapper):
         assert shared.shape == (counts[workspace.rank], workspace.hidden), (
             "shared must be this rank's rows"
         )
-        assert max(counts) <= workspace.max_rows, (
-            f"{max(counts)} rows exceed the workspace's {workspace.max_rows}"
-        )
+        assert workspace.max_rows > 0 and min(counts) >= 0, (workspace.max_rows, counts)
+        if max(counts) > workspace.max_rows or min(counts) == 0:
+            assert workspace.region_words > workspace.ack_off, (
+                f"tiled/zero-row Lamport combine needs trailing ack words "
+                f"(region={workspace.region_words}, ack_off={workspace.ack_off})"
+            )
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
         if residual is not None:
             assert residual.shape == shared.shape and residual.is_contiguous()

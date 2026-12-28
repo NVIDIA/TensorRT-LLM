@@ -12,6 +12,9 @@ import triton
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+    layer_norm_fp8_quantize_r128c4,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear,
 )
@@ -31,9 +34,11 @@ def layer_norm_fp8_quantize(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(layer_norm(x, ...), use_r128c4_layout=True)``: e4m3
     codes ``[rows, N]`` and the uint8 R128c4 scale (each K128 exponent in its four K32 slots,
-    the rows rounded up to 128, the padding rows zero). One launch, one program per row of the
-    padded scale tile."""
+    the rows rounded up to 128, the padding rows zero). Uses the tiled SM107 R128c4 prologue
+    kernel for large prefill rows (``rows > 212``) and the single-pass kernel otherwise."""
     rows, n = x.shape
+    if rows > 212 and n % 2048 == 0:
+        return layer_norm_fp8_quantize_r128c4(x, norm_weight, norm_bias, eps)
     codes = torch.empty((rows, n), dtype=torch.float8_e4m3fn, device=x.device)
     padded = (rows + SF_TILE_ROWS - 1) // SF_TILE_ROWS * SF_TILE_ROWS
     scale = torch.empty((padded * n // 32,), dtype=torch.uint8, device=x.device)

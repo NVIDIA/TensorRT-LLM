@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel
+from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel, moe_finalize_row_kernel
 
 #: Mistral Large 4: hidden 6144, top-4.
 HIDDEN = 6144
@@ -48,14 +48,22 @@ class MoeFinalize(OpWrapper):
             why="dep decode large-block path (rows >= 512, BLOCK_H=2048), graph replay included",
             spec=dict(rows=(512, 1024), local_experts=16),
         ),
+        Cell(
+            why="dep prefill a2a skip_empty path (rows=4096, BLOCK_H=2048, skip_empty=True)",
+            spec=dict(rows=(4096,), local_experts=16, skip_empty=True),
+        ),
     )
 
     note = """
     Bits: accumulates in fp32 in k order and rounds once to bf16, bitwise equal to ``reference``
-    and the runner's finalize kernel (each bf16*bf16 product is exact in fp32).
+    and the runner's finalize kernel (each bf16*bf16 product is exact in fp32). When
+    ``skip_empty=True`` or ``skip_zero_rows=True``, rows whose ``idx`` entries are all negative
+    return immediately without writing ``out`` (for A2A combine payloads or sparse Lamport
+    combines where unrouted rows are never read).
 
     Launch: one Triton program per token and ``BLOCK_H`` columns (1024 below 512 rows, 2048 from
-    512 rows up), 4 warps, PDL controlled by ``TRTLLM_ENABLE_PDL``.
+    512 rows up) for ``skip_empty=False``, or one program per token looping ``BLOCK_H`` tiles for
+    ``skip_empty=True``; 4 warps, PDL controlled by ``TRTLLM_ENABLE_PDL``.
 
     Not certified: hidden widths not divisible by ``BLOCK_H``; NaN or infinite expert outputs.
     """
@@ -66,25 +74,46 @@ class MoeFinalize(OpWrapper):
         idx: torch.Tensor,
         weights: torch.Tensor,
         out: torch.Tensor,
+        *,
+        skip_zero_rows: bool = False,
+        skip_empty: bool = False,
     ) -> torch.Tensor:
         rows, topk = idx.shape
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
             pdl = get_env_enable_pdl()
-            moe_finalize_kernel[(rows, hidden // block_h)](
-                permuted,
-                permuted.stride(0),
-                idx,
-                weights,
-                out,
-                out.stride(0),
-                TOPK=topk,
-                BLOCK_H=block_h,
-                USE_PDL=pdl,
-                num_warps=warps,
-                launch_pdl=pdl,
-            )
+            if skip_empty:
+                moe_finalize_row_kernel[(rows,)](
+                    permuted,
+                    permuted.stride(0),
+                    idx,
+                    weights,
+                    out,
+                    out.stride(0),
+                    HIDDEN=hidden,
+                    TOPK=topk,
+                    BLOCK_H=block_h,
+                    USE_PDL=pdl,
+                    SKIP_EMPTY=True,
+                    num_warps=warps,
+                    launch_pdl=pdl,
+                )
+            else:
+                moe_finalize_kernel[(rows, hidden // block_h)](
+                    permuted,
+                    permuted.stride(0),
+                    idx,
+                    weights,
+                    out,
+                    out.stride(0),
+                    TOPK=topk,
+                    BLOCK_H=block_h,
+                    USE_PDL=pdl,
+                    SKIP_ZERO_ROWS=skip_zero_rows,
+                    num_warps=warps,
+                    launch_pdl=pdl,
+                )
         return out
 
     def reference(
@@ -93,6 +122,9 @@ class MoeFinalize(OpWrapper):
         idx: torch.Tensor,
         weights: torch.Tensor,
         out: torch.Tensor,
+        *,
+        skip_zero_rows: bool = False,
+        skip_empty: bool = False,
     ) -> torch.Tensor:
         """The k-ordered fp32 sum of the weighted rows, rounded to bf16."""
         hidden = out.shape[1]
@@ -103,7 +135,10 @@ class MoeFinalize(OpWrapper):
             acc = torch.where(
                 (p >= 0)[:, None], torch.addcmul(acc, weights[:, k : k + 1].float(), rows), acc
             )
-        return acc.to(torch.bfloat16)
+        res = acc.to(torch.bfloat16)
+        if skip_empty or skip_zero_rows:
+            return torch.where((idx >= 0).any(dim=1)[:, None], res, out)
+        return res
 
     def is_valid(
         self,
@@ -111,7 +146,11 @@ class MoeFinalize(OpWrapper):
         idx: torch.Tensor,
         weights: torch.Tensor,
         out: torch.Tensor,
+        *,
+        skip_zero_rows: bool = False,
+        skip_empty: bool = False,
     ) -> None:
+        del skip_zero_rows, skip_empty
         assert permuted.dtype == torch.bfloat16 and permuted.stride(1) == 1, (
             f"permuted must be bf16 with unit stride over hidden; got {permuted.dtype}, "
             f"strides {tuple(permuted.stride())}"

@@ -541,7 +541,8 @@ def select_cluster_size(
     available_clusters: tuple[int, ...] = DEFAULT_VERIFY_CLUSTERS,
 ) -> int:
     """Pick the largest cluster size in `available_clusters` that keeps `rows * cluster` within
-    one SM wave and gives each CTA enough columns to amortize DSMEM histogram reduction.
+    one SM wave (and preserves 8-CTA parallelism up to 10 waves on >=192-SM SM107 GPUs through
+    B=64) and gives each CTA enough columns to amortize DSMEM histogram reduction.
 
     Pure function of host-known static shapes `(rows, width, sm_count)`, safe for CUDA-graph
     capture without inspecting device lengths.
@@ -551,12 +552,14 @@ def select_cluster_size(
         raise ValueError("available_clusters must contain at least one valid cluster size")
     if rows <= 0:
         return candidates[0]
-    max_cluster = _COMPACT_SM_MAX_CLUSTER if sm_count < _WIDE_CLUSTER_MIN_SMS else max(candidates)
+    wide_device = sm_count >= _WIDE_CLUSTER_MIN_SMS
+    max_cluster = max(candidates) if wide_device else _COMPACT_SM_MAX_CLUSTER
     best = candidates[0]
     for cluster in candidates:
+        cta_budget = sm_count * 10 if (wide_device and cluster == 8) else sm_count
         if (
             cluster <= max_cluster
-            and rows * cluster <= sm_count
+            and rows * cluster <= cta_budget
             and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0)
         ):
             best = cluster

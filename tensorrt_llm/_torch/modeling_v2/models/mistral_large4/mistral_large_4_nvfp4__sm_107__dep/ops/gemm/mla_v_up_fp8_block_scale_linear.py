@@ -12,6 +12,9 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+    v_up_fp8_quantize_r128c4_into,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear,
 )
@@ -24,6 +27,30 @@ HEADS = 64
 KV_LORA = 512
 V_DIM = 128
 HIDDEN = 6144
+
+__all__ = [
+    "HEADS",
+    "HIDDEN",
+    "KV_LORA",
+    "MlaVUpFp8BlockScaleLinear",
+    "SF_TILE_ROWS",
+    "V_DIM",
+    "mla_v_up_fp8_block_scale_linear",
+    "v_up_fp8_quantize",
+    "v_up_fp8_quantize_into",
+]
+
+
+def v_up_fp8_quantize_into(
+    lat: torch.Tensor,
+    v_b_t: torch.Tensor,
+    codes: torch.Tensor,
+    scale_u8: torch.Tensor,
+    row_offset: int,
+    scale_end: int,
+) -> None:
+    """Fused per-head MLA V-up and K128 R128c4 FP8 quantize into preallocated slices."""
+    v_up_fp8_quantize_r128c4_into(lat, v_b_t, codes, scale_u8, row_offset, scale_end)
 
 
 def _launch_config(rows: int) -> tuple[int, int, int, int]:
@@ -52,8 +79,9 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     scale = torch.empty((padded * heads * v // 32,), dtype=torch.uint8, device=lat.device)
     if rows:
         block_m, block_k, warps, stages = _launch_config(rows)
+        n_m_blocks = (rows + block_m - 1) // block_m
         pdl = get_env_enable_pdl()
-        v_up_fp8_quantize_kernel[(heads, padded // block_m)](
+        v_up_fp8_quantize_kernel[(heads, n_m_blocks)](
             lat,
             lat.stride(0),
             lat.stride(1),
@@ -64,6 +92,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
             codes,
             scale.view(torch.int32),
             rows,
+            padded,
             heads,
             KV=kv,
             V=v,

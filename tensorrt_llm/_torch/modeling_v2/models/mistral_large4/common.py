@@ -100,6 +100,8 @@ def _step_common(
         scheduler_metadata_buffer=md.scheduler_metadata_buffer,
         radix_aux_indices=md.radix_aux_indices,
         radix_aux_logits=md.radix_aux_logits,
+        kv_cache_manager=mgr,
+        sparse_offload_state=getattr(md, "sparse_offload_state", None),
     )
     if include_all_rank_num_tokens:
         state["all_rank_num_tokens"] = [int(n) for n in md.all_rank_num_tokens]
