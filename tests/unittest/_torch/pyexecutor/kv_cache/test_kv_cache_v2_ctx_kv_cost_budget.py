@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU-only unit tests for the opt-in KV-weighted quadratic context chunk budget."""
+"""CPU-only unit tests for the opt-in ContextChunkCostPolicy and QuadraticKvCostBudget."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -29,7 +29,12 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
 from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
+    ContextChunkCostPass,
+    ContextChunkCostPolicy,
+    QuadraticKvCostBudget,
+    RuntimeHooks,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
     BudgetTracker,
     KVCacheV2Scheduler,
@@ -49,6 +54,7 @@ pytestmark = pytest.mark.cpu_only
 
 KV_CAP = 24100.0
 KV_REF = 208618.0
+DEFAULT_POLICY = QuadraticKvCostBudget(KV_CAP, KV_REF)
 
 
 def _make_ctx_req(
@@ -78,7 +84,7 @@ def _make_sched(
     max_num_tokens: int = 16384,
     chunk_policy: ContextChunkingPolicy = ContextChunkingPolicy.EQUAL_PROGRESS,
     chunk_unit_size: int = 32,
-    context_kv_cost_budget: tuple[float, float] | None = (KV_CAP, KV_REF),
+    context_chunk_cost_policy: ContextChunkCostPolicy | None = DEFAULT_POLICY,
     context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
     context_starvation_iterations: int | None = None,
     **kwargs,
@@ -91,7 +97,7 @@ def _make_sched(
         ctx_chunk_config=(chunk_policy, chunk_unit_size) if chunk_unit_size > 0 else None,
         context_scheduling_policy=context_scheduling_policy,
         context_starvation_iterations=context_starvation_iterations,
-        context_kv_cost_budget=context_kv_cost_budget,
+        context_chunk_cost_policy=context_chunk_cost_policy,
         **kwargs,
     )
     assert isinstance(sched, KVCacheV2Scheduler)
@@ -100,8 +106,8 @@ def _make_sched(
 
 @pytest.mark.parametrize("is_disagg", [False, True], ids=["agg", "disagg"])
 def test_runtime_hooks_default_and_disagg_wiring(monkeypatch, is_disagg: bool) -> None:
-    """Default RuntimeHooks leaves the budget off, and only disagg workers forward it."""
-    assert RuntimeHooks().context_kv_cost_budget is None
+    """Default RuntimeHooks leaves the policy off, and only disagg workers forward it."""
+    assert RuntimeHooks().context_chunk_cost_policy is None
 
     captured: dict[str, object] = {}
 
@@ -122,7 +128,7 @@ def test_runtime_hooks_default_and_disagg_wiring(monkeypatch, is_disagg: bool) -
     engine = SimpleNamespace(
         mm_encoder_item_scheduling_enabled=False,
         model=SimpleNamespace(
-            runtime_hooks=RuntimeHooks(context_kv_cost_budget=(KV_CAP, KV_REF)),
+            runtime_hooks=RuntimeHooks(context_chunk_cost_policy=DEFAULT_POLICY),
             model_config=SimpleNamespace(
                 pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
             ),
@@ -146,8 +152,32 @@ def test_runtime_hooks_default_and_disagg_wiring(monkeypatch, is_disagg: bool) -
         scheduler_config=SchedulerConfig(use_python_scheduler=True),
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
     )
-    expected = (KV_CAP, KV_REF) if is_disagg else None
-    assert captured["context_kv_cost_budget"] == expected
+    expected = DEFAULT_POLICY if is_disagg else None
+    assert captured["context_chunk_cost_policy"] == expected
+
+
+@pytest.mark.parametrize(
+    ("max_effective_tokens", "kv_ref_tokens", "min_first_chunk_tokens"),
+    [
+        (0.0, KV_REF, 1024),
+        (-1.0, KV_REF, 1024),
+        (float("inf"), KV_REF, 1024),
+        (float("nan"), KV_REF, 1024),
+        (KV_CAP, 0.0, 1024),
+        (KV_CAP, -10.0, 1024),
+        (KV_CAP, float("inf"), 1024),
+        (KV_CAP, KV_REF, -1),
+    ],
+)
+def test_quadratic_kv_cost_budget_rejects_invalid_params(
+    max_effective_tokens: float, kv_ref_tokens: float, min_first_chunk_tokens: int
+) -> None:
+    with pytest.raises(ValueError):
+        QuadraticKvCostBudget(
+            max_effective_tokens=max_effective_tokens,
+            kv_ref_tokens=kv_ref_tokens,
+            min_first_chunk_tokens=min_first_chunk_tokens,
+        )
 
 
 @pytest.mark.parametrize(
@@ -159,25 +189,30 @@ def test_runtime_hooks_default_and_disagg_wiring(monkeypatch, is_disagg: bool) -
         (1_048_576, 3990, 3994),
     ],
 )
-def test_budget_tracker_quadratic_root_and_hold_release(
+def test_quadratic_kv_cost_pass_root_and_budget_tracker_hold_release(
     c_cur: int, expected_min_u: int, expected_max_u: int
 ) -> None:
-    budget = BudgetTracker(16384, 64, kv_cost_cap=KV_CAP)
-    u = budget.max_kv_cost_tokens(c_cur, KV_REF)
+    cost_pass = DEFAULT_POLICY.begin_pass(16384)
+    budget = BudgetTracker(16384, 64, ctx_cost=cost_pass)
+    probe_req = SimpleNamespace(context_current_position=c_cur)
+
+    u = cost_pass.max_chunk_tokens(probe_req)
     assert expected_min_u <= u <= expected_max_u
     assert u * (1.0 + (c_cur + 0.5 * u) / KV_REF) <= KV_CAP + 1e-6
     assert (u + 1) * (1.0 + (c_cur + 0.5 * (u + 1)) / KV_REF) > KV_CAP
 
     budget.hold(4096, 1)
-    assert budget.kv_cost_held == pytest.approx(KV_CAP * 0.25)
-    assert budget.remaining_kv_cost == pytest.approx(KV_CAP * 0.75)
+    assert cost_pass.kv_cost_held == pytest.approx(KV_CAP * 0.25)
+    assert cost_pass.remaining_kv_cost == pytest.approx(KV_CAP * 0.75)
     budget.release(4096, 1)
-    assert budget.kv_cost_held == pytest.approx(0.0)
-    assert budget.remaining_kv_cost == pytest.approx(KV_CAP)
+    assert cost_pass.kv_cost_held == pytest.approx(0.0)
+    assert cost_pass.remaining_kv_cost == pytest.approx(KV_CAP)
 
-    disabled = BudgetTracker(16384, 64, kv_cost_cap=None)
-    assert disabled.remaining_kv_cost is None
-    assert disabled.max_kv_cost_tokens(450_000, KV_REF, min_floor=1024) == 1024
+    # Unbounded max_num_tokens skips proportional holds without error.
+    unbounded_pass = DEFAULT_POLICY.begin_pass(None)
+    unbounded_pass.hold(4096)
+    assert unbounded_pass.kv_cost_held == 0.0
+    assert unbounded_pass.max_chunk_tokens(probe_req) == u
 
 
 def test_scheduler_cold_unclamped_high_c_clamped_and_multi_req_packing() -> None:
@@ -316,8 +351,8 @@ def test_deferred_skipped_and_parked_requests_do_not_leak_kv_cost() -> None:
     assert r_after.context_chunk_size == 7584
 
 
-def test_pregrown_force_chunk_destination_and_disabled_budget_bypass() -> None:
-    # (a) Pregrown SWA chunk replays its exact pregrown length without KV-cost clamp.
+def test_pregrown_force_chunk_destination_and_disabled_policy_bypass() -> None:
+    # (a) Pregrown SWA chunk replays its exact pregrown length without cost-policy clamp.
     mgr = make_kv_cache_manager(tokens_per_block=32)
     sched = _make_sched(mgr)
     sched._swa_scratch_reuse = True
@@ -325,28 +360,28 @@ def test_pregrown_force_chunk_destination_and_disabled_budget_bypass() -> None:
     mgr.kv_cache_map[1].capacity = 500_000 + 8192
     action, cost, _ = sched._try_schedule_context_chunked(
         pregrown_req,
-        BudgetTracker(16384, 64, kv_cost_cap=KV_CAP),
+        BudgetTracker(16384, 64, ctx_cost=DEFAULT_POLICY.begin_pass(16384)),
         preempt_for_pages=lambda _r: False,
     )
     assert action is ScheduleAction.SCHEDULED
     assert cost == 8192
     assert pregrown_req.context_chunk_size == 8192
 
-    # (b) FORCE_CHUNK bypasses the KV-cost clamp.
+    # (b) FORCE_CHUNK bypasses the cost policy.
     mgr_fc = make_kv_cache_manager(tokens_per_block=32)
     sched_fc = _make_sched(mgr_fc, chunk_policy=ContextChunkingPolicy.FORCE_CHUNK)
     fc_req = _make_ctx_req(2, c_cur=450_000, remaining=16384)
     fc_req.expect_snapshot_points = [450_000 + 12000]
     action_fc, cost_fc, _ = sched_fc._try_schedule_context_chunked(
         fc_req,
-        BudgetTracker(16384, 64, kv_cost_cap=KV_CAP),
+        BudgetTracker(16384, 64, ctx_cost=DEFAULT_POLICY.begin_pass(16384)),
         preempt_for_pages=lambda _r: False,
     )
     assert action_fc is ScheduleAction.SCHEDULED
     assert cost_fc == 12000
     assert fc_req.context_chunk_size == 12000
 
-    # (c) Atomic remote-tail destination replay bypasses the KV-cost clamp.
+    # (c) Atomic remote-tail destination replay bypasses the cost policy.
     mgr_dst = make_kv_cache_manager(tokens_per_block=32)
     sched_dst = _make_sched(mgr_dst)
     dst_req = _make_ctx_req(3, c_cur=450_000, remaining=12000)
@@ -355,11 +390,86 @@ def test_pregrown_force_chunk_destination_and_disabled_budget_bypass() -> None:
     assert ids(out_dst.context_requests) == [3]
     assert dst_req.context_chunk_size == 12000
 
-    # (d) None or non-positive budget leaves high-C chunking identical to baseline.
-    for budget_arg in (None, (0.0, KV_REF), (KV_CAP, 0.0)):
+    # (d) None policy or a policy returning None from begin_pass leaves chunking uncapped.
+    class _NoOpPolicy:
+        def begin_pass(self, max_num_tokens: int | None) -> ContextChunkCostPass | None:
+            return None
+
+    for policy_arg in (None, _NoOpPolicy()):
         mgr_off = make_kv_cache_manager(tokens_per_block=32)
-        sched_off = _make_sched(mgr_off, context_kv_cost_budget=budget_arg)
+        sched_off = _make_sched(mgr_off, context_chunk_cost_policy=policy_arg)
         req_off = _make_ctx_req(4, c_cur=450_000, remaining=16384)
         out_off = sched_off.schedule_request([req_off], set())
         assert ids(out_off.context_requests) == [4]
         assert req_off.context_chunk_size == 16384
+
+
+def test_custom_context_chunk_cost_policy_protocol() -> None:
+    """KVCacheV2Scheduler delegates cleanly to any ContextChunkCostPolicy implementation."""
+    events: list[tuple[str, int]] = []
+
+    class _FixedCapPass:
+        def __init__(self, cap: int) -> None:
+            self._remaining = cap
+
+        def hold(self, num_tokens: int) -> None:
+            events.append(("hold", num_tokens))
+
+        def release(self, num_tokens: int) -> None:
+            events.append(("release", num_tokens))
+
+        def has_budget(self, chunk_unit_size: int) -> bool:
+            return self._remaining >= chunk_unit_size
+
+        def max_chunk_tokens(self, req: object, *, reserved_tokens: int = 0) -> int:
+            return self._remaining
+
+        def commit(self, req: object, chunk_tokens: int) -> None:
+            events.append(("commit", chunk_tokens))
+            self._remaining -= chunk_tokens
+
+    class _FixedCapPolicy:
+        def __init__(self, cap: int) -> None:
+            self._cap = cap
+
+        def begin_pass(self, max_num_tokens: int | None) -> _FixedCapPass:
+            events.append(("begin_pass", max_num_tokens or 0))
+            return _FixedCapPass(self._cap)
+
+    mgr = make_kv_cache_manager(tokens_per_block=32)
+    sched = _make_sched(mgr, context_chunk_cost_policy=_FixedCapPolicy(2048))
+    req_a = _make_ctx_req(1, c_cur=0, remaining=1024)
+    req_b = _make_ctx_req(2, c_cur=0, remaining=4096)
+    req_c = _make_ctx_req(3, c_cur=0, remaining=1024)
+
+    out = sched.schedule_request([req_a, req_b, req_c], set())
+    assert ids(out.context_requests) == [1, 2]
+    assert req_a.context_chunk_size == 1024
+    assert req_b.context_chunk_size == 1024
+    assert events == [
+        ("begin_pass", 16384),
+        ("hold", 0),
+        ("commit", 1024),
+        ("commit", 1024),
+    ]
+
+
+def test_oop_retry_gate_reattempts_when_cost_policy_shrinks_chunk() -> None:
+    """_oop_gate_check invalidates a cached OOM skip when cost_cap drops below chunk_rec."""
+    mgr = make_kv_cache_manager(tokens_per_block=32)
+    sched = _make_sched(mgr, ctx_oop_retry_gate=True)
+    sched._oop_gate_signature = lambda: (0,)
+    req = _make_ctx_req(7, c_cur=450_000, remaining=16384)
+    sched._oop_gate_fail[7] = ((0,), 16384, 0, "alloc", 0)
+    sched._oop_gate_iter = 1
+
+    # Without a cost policy, remaining_tokens == 16384 >= chunk_rec replays SKIP.
+    plain_budget = BudgetTracker(16384, 64)
+    assert (
+        sched._oop_gate_check(req, plain_budget, preempt_for_pages=lambda _r: False)
+        is ScheduleAction.SKIP
+    )
+
+    # With the cost policy, cost_cap (~7588) < chunk_rec (16384) forces a fresh attempt.
+    cost_budget = BudgetTracker(16384, 64, ctx_cost=DEFAULT_POLICY.begin_pass(16384))
+    assert sched._oop_gate_check(req, cost_budget, preempt_for_pages=lambda _r: False) is None

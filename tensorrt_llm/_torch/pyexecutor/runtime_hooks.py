@@ -18,6 +18,7 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple
 
@@ -236,6 +237,132 @@ class DFlashRuntimePolicy:
     standalone_dspark_owns_context: bool = False
     # A standalone DSpark context drafter projects captures and transfers its draft pages.
     supports_context_kv_only: bool = False
+
+
+class ContextChunkCostPass(Protocol):
+    """Per-iteration context chunk cost tracker used by ``KVCacheV2Scheduler``."""
+
+    def hold(self, num_tokens: int) -> None:
+        """Reserve cost corresponding to *num_tokens* held for later requests in the pass."""
+
+    def release(self, num_tokens: int) -> None:
+        """Release cost previously reserved by ``hold``."""
+
+    def has_budget(self, chunk_unit_size: int) -> bool:
+        """Whether enough cost budget remains to attempt another context chunk."""
+
+    def max_chunk_tokens(self, req: Any, *, reserved_tokens: int = 0) -> int:
+        """Return the maximum chunk size in tokens for *req* under the remaining cost budget."""
+
+    def commit(self, req: Any, chunk_tokens: int) -> None:
+        """Record a committed context chunk of *chunk_tokens* tokens for *req*."""
+
+
+class ContextChunkCostPolicy(Protocol):
+    """Factory for per-iteration context chunk cost trackers on ``RuntimeHooks``."""
+
+    def begin_pass(self, max_num_tokens: Optional[int]) -> Optional[ContextChunkCostPass]:
+        """Create a pass-scoped cost tracker for one scheduling iteration, or None to disable."""
+
+
+class _QuadraticKvCostPass:
+    """Per-iteration tracker enforcing ``U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens``."""
+
+    __slots__ = (
+        "max_num_tokens",
+        "kv_cost_cap",
+        "kv_ref_tokens",
+        "min_first_chunk_tokens",
+        "kv_cost_used",
+        "kv_cost_held",
+        "ctx_requests_committed",
+    )
+
+    def __init__(
+        self,
+        *,
+        max_num_tokens: Optional[int],
+        max_effective_tokens: float,
+        kv_ref_tokens: float,
+        min_first_chunk_tokens: int,
+    ) -> None:
+        self.max_num_tokens = max_num_tokens
+        self.kv_cost_cap = max_effective_tokens
+        self.kv_ref_tokens = kv_ref_tokens
+        self.min_first_chunk_tokens = min_first_chunk_tokens
+        self.kv_cost_used = 0.0
+        self.kv_cost_held = 0.0
+        self.ctx_requests_committed = 0
+
+    @property
+    def remaining_kv_cost(self) -> float:
+        return self.kv_cost_cap - self.kv_cost_used - self.kv_cost_held
+
+    def _proportional_cost(self, num_tokens: int) -> float:
+        if not self.max_num_tokens:
+            return 0.0
+        return self.kv_cost_cap * (num_tokens / self.max_num_tokens)
+
+    def hold(self, num_tokens: int) -> None:
+        self.kv_cost_held += self._proportional_cost(num_tokens)
+
+    def release(self, num_tokens: int) -> None:
+        self.kv_cost_held = max(0.0, self.kv_cost_held - self._proportional_cost(num_tokens))
+
+    def has_budget(self, chunk_unit_size: int) -> bool:
+        return self.ctx_requests_committed == 0 or self.remaining_kv_cost >= chunk_unit_size
+
+    def max_chunk_tokens(self, req: Any, *, reserved_tokens: int = 0) -> int:
+        min_floor = self.min_first_chunk_tokens if self.ctx_requests_committed == 0 else 0
+        rem = self.remaining_kv_cost
+        if reserved_tokens > 0:
+            rem -= self._proportional_cost(reserved_tokens)
+        if rem <= 0.0:
+            return min_floor
+        c_ref = self.kv_ref_tokens
+        lin = 1.0 + req.context_current_position / c_ref
+        return max(min_floor, int(2.0 * rem / (lin + math.sqrt(lin * lin + 2.0 * rem / c_ref))))
+
+    def commit(self, req: Any, chunk_tokens: int) -> None:
+        self.ctx_requests_committed += 1
+        if chunk_tokens > 0:
+            self.kv_cost_used += chunk_tokens * (
+                1.0 + (req.context_current_position + 0.5 * chunk_tokens) / self.kv_ref_tokens
+            )
+
+
+@dataclass(frozen=True)
+class QuadraticKvCostBudget:
+    """Quadratic KV-weighted context chunk cost policy for disaggregated attention-DP workers.
+
+    Limits chunk ``U`` at cached position ``C`` by
+    ``U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens``, while preserving a
+    ``min_first_chunk_tokens`` forward-progress floor for the first context chunk in a pass.
+    """
+
+    max_effective_tokens: float
+    kv_ref_tokens: float
+    min_first_chunk_tokens: int = 1024
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.max_effective_tokens) or self.max_effective_tokens <= 0:
+            raise ValueError(
+                f"max_effective_tokens must be finite and positive, got {self.max_effective_tokens}"
+            )
+        if not math.isfinite(self.kv_ref_tokens) or self.kv_ref_tokens <= 0:
+            raise ValueError(f"kv_ref_tokens must be finite and positive, got {self.kv_ref_tokens}")
+        if self.min_first_chunk_tokens < 0:
+            raise ValueError(
+                f"min_first_chunk_tokens must be non-negative, got {self.min_first_chunk_tokens}"
+            )
+
+    def begin_pass(self, max_num_tokens: Optional[int]) -> _QuadraticKvCostPass:
+        return _QuadraticKvCostPass(
+            max_num_tokens=max_num_tokens,
+            max_effective_tokens=float(self.max_effective_tokens),
+            kv_ref_tokens=float(self.kv_ref_tokens),
+            min_first_chunk_tokens=int(self.min_first_chunk_tokens),
+        )
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -458,10 +585,9 @@ class RuntimeHooks:
     # remainder, and a request ordered as short whose first preparation shows a long remainder is
     # retried after the rest of the iteration. Without demotion it does nothing.
     exact_context_demotion: bool = False
-    # Optional `(max_effective_tokens, kv_ref_tokens)` quadratic context chunking budget.
-    # For a disaggregated worker, the V2 scheduler limits chunk `U` at position `C` by
-    # `U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens`. None disables it.
-    context_kv_cost_budget: Optional[tuple[float, float]] = None
+    # Optional per-iteration context chunk cost policy for disaggregated V2 scheduling
+    # (e.g., ``QuadraticKvCostBudget``). None disables it.
+    context_chunk_cost_policy: Optional[ContextChunkCostPolicy] = None
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None

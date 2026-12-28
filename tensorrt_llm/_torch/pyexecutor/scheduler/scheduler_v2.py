@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import enum
-import math
 import os
 import time
 from collections import Counter
@@ -53,6 +52,8 @@ from .scheduler import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
+
+    from ..runtime_hooks import ContextChunkCostPass, ContextChunkCostPolicy
 
 # ---- Out-of-pages context retry gate ----
 # With the KV pool full, every pass re-runs the reuse probe and claim (prepare_context) and the
@@ -103,16 +104,13 @@ class BudgetTracker:
         max_num_tokens: Optional[int],
         max_num_requests: int,
         peft_cache_manager=None,
-        kv_cost_cap: Optional[float] = None,
+        ctx_cost: Optional["ContextChunkCostPass"] = None,
     ):
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = max_num_requests
         self.num_tokens = 0
         self.num_requests = 0
-        self.kv_cost_cap = kv_cost_cap
-        self.kv_cost_used = 0.0
-        self.kv_cost_held = 0.0
-        self.ctx_requests_committed = 0
+        self.ctx_cost = ctx_cost
         # Requests admitted with a 0-token charge because the KV connector will
         # park them for an asynchronous load; they still count in num_requests.
         self.num_uncharged_parks = 0
@@ -160,44 +158,15 @@ class BudgetTracker:
         """Set tokens and request slots aside for requests scheduled later in the iteration."""
         self.num_tokens += num_tokens
         self.num_requests += num_requests
-        if self.kv_cost_cap is not None and self.max_num_tokens:
-            self.kv_cost_held += self.kv_cost_cap * (num_tokens / self.max_num_tokens)
+        if self.ctx_cost is not None:
+            self.ctx_cost.hold(num_tokens)
 
     def release(self, num_tokens: int, num_requests: int) -> None:
         """Return what ``hold`` set aside."""
         self.num_tokens -= num_tokens
         self.num_requests -= num_requests
-        if self.kv_cost_cap is not None and self.max_num_tokens:
-            self.kv_cost_held = max(
-                0.0, self.kv_cost_held - self.kv_cost_cap * (num_tokens / self.max_num_tokens)
-            )
-
-    @property
-    def remaining_kv_cost(self) -> Optional[float]:
-        """Return the remaining KV-weighted effective token budget, or None when disabled."""
-        if self.kv_cost_cap is None:
-            return None
-        return self.kv_cost_cap - self.kv_cost_used - self.kv_cost_held
-
-    def max_kv_cost_tokens(
-        self, c_cur: int, c_ref: float, min_floor: int = 0, reserved_tokens: int = 0
-    ) -> int:
-        """Return the largest chunk U with U * (1 + (c_cur + 0.5 * U) / c_ref) <= remaining."""
-        rem = self.remaining_kv_cost
-        if rem is None:
-            return min_floor
-        if reserved_tokens > 0 and self.kv_cost_cap is not None and self.max_num_tokens:
-            rem -= self.kv_cost_cap * (reserved_tokens / self.max_num_tokens)
-        if rem <= 0.0:
-            return min_floor
-        lin = 1.0 + c_cur / c_ref
-        return max(min_floor, int(2.0 * rem / (lin + math.sqrt(lin * lin + 2.0 * rem / c_ref))))
-
-    def commit_kv_cost(self, tokens: int, c_cur: int, c_ref: float) -> None:
-        """Record a scheduled context chunk against the KV-weighted budget."""
-        self.ctx_requests_committed += 1
-        if self.kv_cost_cap is not None and tokens > 0:
-            self.kv_cost_used += tokens * (1.0 + (c_cur + 0.5 * tokens) / c_ref)
+        if self.ctx_cost is not None:
+            self.ctx_cost.release(num_tokens)
 
     def commit_peft(self, req: LlmRequest, peft_pages: int) -> None:
         """Record only PEFT consumption without affecting token/request budgets.
@@ -341,8 +310,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _connector_admission_query: bool = False
     _admission_pass_active: bool = False
     _uncharged_park_ids: frozenset[int] = frozenset()
-    _ctx_kv_cost_cap: Optional[float] = None
-    _ctx_kv_cost_c_ref: float = 0.0
+    _ctx_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None
 
     def __init__(
         self,
@@ -366,7 +334,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
-        context_kv_cost_budget: Optional[tuple[float, float]] = None,
+        context_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None,
         enable_context_only_preemption: Optional[bool] = None,
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
@@ -418,11 +386,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 TLLM_V2_CTX_DEMOTE_MAX_ITERS; 0 sets no limit.
             exact_context_demotion: Check a demotion estimate once against the
                 prefix cache. Acts only when context_demote_uncached_tokens > 0.
-            context_kv_cost_budget: Optional `(max_effective_tokens, kv_ref_tokens)`
-                quadratic context chunking budget. With context chunking, it limits
-                chunk `U` at cached position `C` by
-                `U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens`.
-                None or non-positive values disable the budget.
+            context_chunk_cost_policy: Optional per-iteration context chunk cost
+                policy (``ContextChunkCostPolicy``). Active only when context
+                chunking is enabled; None disables it.
             enable_context_only_preemption: With recompute pause off and no
                 pipeline parallelism, let a context-only request be a
                 preemption victim. TLLM_V2_CTX_ONLY_PREEMPTION overrides it.
@@ -647,19 +613,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
-        self._ctx_kv_cost_cap = None
-        self._ctx_kv_cost_c_ref = 0.0
-        if (
-            self.chunking_enabled
-            and context_kv_cost_budget is not None
-            and context_kv_cost_budget[0] > 0
-            and context_kv_cost_budget[1] > 0
-        ):
-            self._ctx_kv_cost_cap = float(context_kv_cost_budget[0])
-            self._ctx_kv_cost_c_ref = float(context_kv_cost_budget[1])
+        self._ctx_chunk_cost_policy = context_chunk_cost_policy if self.chunking_enabled else None
+        if self._ctx_chunk_cost_policy is not None:
             logger.info(
-                f"KVCacheV2Scheduler: context_kv_cost_budget="
-                f"({self._ctx_kv_cost_cap}, {self._ctx_kv_cost_c_ref})"
+                f"KVCacheV2Scheduler: context_chunk_cost_policy={self._ctx_chunk_cost_policy}"
             )
 
         self._ctx_req_chunk_cap = (
@@ -1466,11 +1423,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_beam_width = 0
         has_chunking = False
 
+        ctx_cost = (
+            self._ctx_chunk_cost_policy.begin_pass(self.max_num_tokens)
+            if self._ctx_chunk_cost_policy is not None
+            else None
+        )
         budget = BudgetTracker(
             self.max_num_tokens,
             self.max_num_requests,
             self.peft_cache_manager,
-            kv_cost_cap=self._ctx_kv_cost_cap,
+            ctx_cost=ctx_cost,
         )
 
         # Use indexed iteration (while + req_it_end) so that MAX_UTIL
@@ -2086,12 +2048,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if len(scheduled_ctx) == 1:
                         scheduled_remote_mode = remote_mode
                     budget.commit(req, tokens, peft_pages)
-                    if self._ctx_kv_cost_cap is not None and tokens > 0:
-                        budget.commit_kv_cost(
-                            req.context_chunk_size,
-                            req.context_current_position,
-                            self._ctx_kv_cost_c_ref,
-                        )
+                    if budget.ctx_cost is not None and tokens > 0:
+                        budget.ctx_cost.commit(req, req.context_chunk_size)
                     # Register the block only once the request has cleared its
                     # budget and is committed. Registering earlier, inside the check
                     # above, would let a request that then fails to schedule defer
@@ -3066,22 +3024,20 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         ):
             return False
-        rem_kv = budget.remaining_kv_cost
         if (
-            rem_kv is not None
+            budget.ctx_cost is not None
             and self.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
-            and budget.ctx_requests_committed > 0
-            and rem_kv < self.chunk_unit_size
+            and not budget.ctx_cost.has_budget(self.chunk_unit_size)
         ):
             return False
         return True
 
-    def _kv_cost_chunk_cap(
+    def _ctx_cost_chunk_cap(
         self, req: LlmRequest, budget: BudgetTracker, token_cap: Optional[int]
     ) -> Optional[int]:
-        """Return the KV-weighted chunk cap for *req*, or None when not applicable."""
+        """Return the cost-policy chunk cap for *req*, or None when not applicable."""
         if (
-            budget.kv_cost_cap is None
+            budget.ctx_cost is None
             or self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
             or not self._ctx_chunk_cap_applies(req)
         ):
@@ -3091,12 +3047,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if token_cap is not None and budget.remaining_tokens is not None
             else 0
         )
-        return budget.max_kv_cost_tokens(
-            req.context_current_position,
-            self._ctx_kv_cost_c_ref,
-            min_floor=1024 if budget.ctx_requests_committed == 0 else 0,
-            reserved_tokens=reserved_tokens,
-        )
+        return budget.ctx_cost.max_chunk_tokens(req, reserved_tokens=reserved_tokens)
 
     def _first_chunk_waits_for_budget(self, req: LlmRequest, budget: BudgetTracker) -> bool:
         """Whether a first chunk should wait for the next iteration's budget.
@@ -3243,7 +3194,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         destination = req.py_csa2_remote_tail_mode == "destination"
         limit = None if pregrown > 0 or destination else self._context_chunk_limit()
         cost_cap = (
-            None if pregrown > 0 or destination else self._kv_cost_chunk_cap(req, budget, token_cap)
+            None
+            if pregrown > 0 or destination
+            else self._ctx_cost_chunk_cap(req, budget, token_cap)
         )
         if cost_cap is not None:
             if cost_cap <= 0:
@@ -4906,7 +4859,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 cap = self._ctx_chunk_cap_this_pass
                 if cap is not None and self._ctx_chunk_cap_applies(req):
                     limit = cap if limit is None else min(limit, cap)
-                cost_cap = self._kv_cost_chunk_cap(req, budget, token_cap)
+                cost_cap = self._ctx_cost_chunk_cap(req, budget, token_cap)
                 if cost_cap is not None:
                     limit = cost_cap if limit is None else min(limit, cost_cap)
                 if limit is not None and limit < chunk_rec:

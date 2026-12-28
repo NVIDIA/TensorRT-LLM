@@ -6548,8 +6548,8 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
-            context_kv_cost_budget=(model_hooks.context_kv_cost_budget
-                                    if is_disagg else None),
+            context_chunk_cost_policy=(model_hooks.context_chunk_cost_policy
+                                       if is_disagg else None),
             store_lease_touch=model_hooks.store_lease_touch,
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies
