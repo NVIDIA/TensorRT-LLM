@@ -4640,6 +4640,27 @@ def _gen_cancel_rank(
     return engine
 
 
+def test_zero_gen_peer_intent_reaches_its_local_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    requests = []
+    for engine in engines:
+        request = _request(8)
+        _enable_context_first(engine, request)
+        request.py_disaggregated_params.disagg_request_id = 0
+        request.py_disaggregated_params.ctx_request_id = 101
+        engine.active_requests = [request]
+        requests.append(request)
+
+    assert engines[0].disagg.cancel_gen_logically(requests[0]) is ReceiveCancellation.PENDING
+    for _ in range(3):
+        group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+
+    assert all(
+        req.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED for req in requests
+    )
+
+
 @pytest.mark.parametrize(
     ("peer_first_by_rank", "backend_failure"),
     [

@@ -27,7 +27,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -72,6 +72,7 @@ from tensorrt_llm._torch.disaggregation.base.transfer import (
     SessionStatus,
     TxSessionBase,
     WaitResult,
+    uses_local_zero_gen_id,
 )
 from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     QuiescenceFatalEvent,
@@ -616,6 +617,13 @@ class AgentResult(Enum):
 # KV_AGENT_RESULT is [type, frame]; the frame is one binary struct carrying instance_rank,
 # unique_rid, slice_id, is_last, status and transfer_size.
 _KV_RESULT_FRAME = struct.Struct("<qqq?Bq")
+_MAX_KV_RESULT_RID = (1 << 63) - 1
+
+
+def _valid_kv_result_rid(rid: object) -> bool:
+    return type(rid) is int and 0 <= rid <= _MAX_KV_RESULT_RID
+
+
 # Per-writer KV result report token length.
 _KV_RESULT_REPORT_TOKEN_BYTES = 16
 _AGENT_RESULT_CODE = {
@@ -5113,10 +5121,17 @@ class Receiver(ReceiverBase):
             release_admission = self._acquire_ownership_admission()
         pre_cancel = False
         cancelled_by_peer = False
+        rid = rx_session.disagg_request_id
         try:
             with self._sessions_lock:
                 if self._shutdown:
                     raise RuntimeError("cannot create an RxSession after Receiver shutdown")
+                if not _valid_kv_result_rid(rid):
+                    raise ReceiveAdmissionFenced(
+                        "receive session ID must be a non-negative signed 64-bit integer"
+                    )
+                if self._resolve_session_entry(rid, self._sessions.get(rid)) is not None:
+                    raise ReceiveAdmissionFenced(f"receive session {rid} is already registered")
                 sender = self._live_recovery_sender()
                 with sender._admission_lock if sender is not None else nullcontext():
                     if sender is not None and (sender._agent_failed or sender._shutdown_requested):
@@ -5124,12 +5139,12 @@ class Receiver(ReceiverBase):
                             "NIXL receive admission is closed during agent recovery"
                         )
                     if getattr(rx_session, "_enforce_physical_ownership", False):
-                        self._sessions[rx_session.disagg_request_id] = rx_session
+                        self._sessions[rid] = rx_session
                     else:
-                        self._sessions[rx_session.disagg_request_id] = weakref.ref(rx_session)
-                if rx_session.disagg_request_id in self._pre_cancelled_rids:
+                        self._sessions[rid] = weakref.ref(rx_session)
+                if rid in self._pre_cancelled_rids:
                     pre_cancel = True
-                    cancelled_by_peer = self._pre_cancelled_rids.pop(rx_session.disagg_request_id)
+                    cancelled_by_peer = self._pre_cancelled_rids.pop(rid)
         finally:
             if release_admission is not None:
                 release_admission()
@@ -5988,13 +6003,12 @@ class RxSession(RxSessionBase):
                 self._aux_physical_owner.cancel_unpublished()
             if self._retirement is not None:
                 self._retirement.close()
-            with self._receiver._sessions_lock:
-                session_entry = self._receiver._sessions.get(self.disagg_request_id)
-                if (
-                    self._receiver._resolve_session_entry(self.disagg_request_id, session_entry)
-                    is self
-                ):
-                    self._receiver._sessions.pop(self.disagg_request_id, None)
+            rid = self.disagg_request_id
+            if _valid_kv_result_rid(rid):
+                with self._receiver._sessions_lock:
+                    session_entry = self._receiver._sessions.get(rid)
+                    if self._receiver._resolve_session_entry(rid, session_entry) is self:
+                        self._receiver._sessions.pop(rid, None)
             if self._aux_buffer is not None and self.aux_slot is not None:
                 self._aux_buffer.free_slot(self.aux_slot)
                 self.aux_slot = None
@@ -7332,6 +7346,8 @@ class TransferWorker:
     def create_rx_session(self, request: LlmRequest) -> RxSession:
         params = request.py_disaggregated_params
         assert params is not None
+        if uses_local_zero_gen_id(request):
+            params = replace(params, disagg_request_id=params.ctx_request_id)
         return RxSession(
             request_id=request.py_request_id,
             params=params,

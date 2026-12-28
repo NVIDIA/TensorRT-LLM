@@ -44,6 +44,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     KVSendTask,
     MessageType,
     PeerIncompatibleError,
+    ReceiveAdmissionFenced,
     Receiver,
     RxSession,
     Sender,
@@ -576,15 +577,40 @@ def _cancel_off_the_wire(side, rid: int) -> None:
     side._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode("ascii")])
 
 
-def _receiving_over(receiver: Receiver, rid: int) -> RxSession:
+def _receiving_over(receiver: Receiver, rid: int, local_id: int | None = None) -> RxSession:
     """A session on a real receiver, which is what a cancel off the wire arrives at."""
     return RxSession(
-        request_id=rid,
+        request_id=rid if local_id is None else local_id,
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         prompt_len=TOKENS,
         prompt_embeds_digest=None,
     )
+
+
+def test_overlapping_receive_cannot_replace_a_live_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    receiver = _wired_receiver()
+    first = _receiving_over(receiver, 101, local_id=8)
+    with pytest.raises(ReceiveAdmissionFenced, match="already registered"):
+        _receiving_over(receiver, 101, local_id=9)
+    assert receiver._get_session(101) is first
+
+    clear_session = receiver.clear_session
+
+    def close_with_overlap(rid: int) -> None:
+        with pytest.raises(ReceiveAdmissionFenced, match="already registered"):
+            _receiving_over(receiver, rid, local_id=9)
+        assert receiver._get_session(rid) is first
+        clear_session(rid)
+
+    monkeypatch.setattr(receiver, "clear_session", close_with_overlap)
+    assert first.close()
+    monkeypatch.setattr(receiver, "clear_session", clear_session)
+    second = _receiving_over(receiver, 101, local_id=9)
+    assert receiver._get_session(101) is second
+    assert first.close()
+    assert receiver._get_session(101) is second
+    assert second.close()
 
 
 def test_a_cancel_parked_before_the_session_existed_is_still_the_peers():

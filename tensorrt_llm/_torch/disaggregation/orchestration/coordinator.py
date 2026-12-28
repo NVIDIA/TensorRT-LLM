@@ -1438,7 +1438,7 @@ class DisaggTransferCoordinator:
         for request_id, request in candidates.items():
             if not request.is_generation_only_request or request.py_disaggregated_params is None:
                 continue
-            rid = request.py_disaggregated_params.disagg_request_id
+            rid = get_unique_rid(request)
             if type(rid) is not int or rid < 0 or rid not in wire_intents:
                 continue
             if request.py_kv_receive_cancel_outcome is not None or (

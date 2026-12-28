@@ -12,6 +12,7 @@ starts nothing still decides whether a request stays paired with a session the s
 import inspect
 import re
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -31,10 +32,13 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     KVRecvTask,
     SessionStatus,
     TaskStatus,
+    TransferWorker,
     _LogicalOutcomes,
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
 from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
 
@@ -313,6 +317,107 @@ def _transceiver_over(worker):
     # built for anyone else.
     transceiver._create_cache_extent = lambda req: _extent(name=get_unique_rid(req))
     return transceiver
+
+
+class _NativeRecordingWorker:
+    def __init__(self, receiver, aux_buffer=None):
+        self._receiver = receiver
+        self._aux_buffer = aux_buffer
+        self._config = SimpleNamespace(rx_timeout_s=None)
+        self._retirement_watchdog = None
+
+    def create_rx_session(self, request):
+        return TransferWorker.create_rx_session(self, request)
+
+
+def _zero_gen_request(local_id, source_id, style, supplied_id=0):
+    request = LlmRequest(
+        request_id=local_id,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+    )
+    request.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=supplied_id,
+        ctx_request_id=source_id,
+        schedule_style=style,
+    )
+    return request
+
+
+def _zero_gen_transceiver(worker, profile):
+    transceiver = _transceiver_over(worker)
+    del transceiver._validate_bridge_req
+    transceiver._mapping = SimpleNamespace(rank=0, world_size=1, cp_size=1)
+    transceiver._context_first_ownership = profile == "bf16-ownership"
+    transceiver._context_first_ownership_logged = False
+    transceiver._fp4_mla_bridge_enabled = profile == "fp4-ownership"
+    transceiver._ctx_sync_over_cp = False
+    transceiver._pending_rank_info_admissions = None
+    transceiver._cancelled_gen_receives = {}
+    transceiver._gen_idle_agreed = False
+    transceiver._ever_had_recv_session = False
+    transceiver.kv_transfer_timeout_ms = None
+    return transceiver
+
+
+@pytest.mark.parametrize(
+    ("profile", "style", "supplied_id"),
+    [
+        ("ordinary", DisaggScheduleStyle.CONTEXT_FIRST, 0),
+        ("ordinary-unset", DisaggScheduleStyle.CONTEXT_FIRST, None),
+        ("bf16-ownership", DisaggScheduleStyle.CONTEXT_FIRST, 0),
+        ("fp4-ownership", DisaggScheduleStyle.GENERATION_FIRST, 0),
+    ],
+)
+def test_zero_gen_receives_keep_local_and_peer_ids(profile, style, supplied_id):
+    from test_task_handle import _wired_receiver
+
+    receiver = _wired_receiver()
+    worker = _NativeRecordingWorker(receiver)
+    transceiver = _zero_gen_transceiver(worker, profile)
+
+    for local_id, source_id in ((8, 101), (9, 202)):
+        request = _zero_gen_request(local_id, source_id, style, supplied_id)
+        transceiver.request_and_receive_async(request)
+        assert request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+
+    assert set(transceiver._recv_sessions) == {8, 9}
+    assert [(receiver._get_session(key).request_id, key) for key in (101, 202)] == [
+        (8, 101),
+        (9, 202),
+    ]
+    assert [
+        (call.args[0]._unique_rid, call.args[0]._params.ctx_request_id)
+        for call in receiver.dispatch_task.call_args_list
+    ] == [(101, 101), (202, 202)]
+
+
+@pytest.mark.parametrize(
+    "source_id", [-3, 1 << 63, [1]], ids=["negative", "too-wide", "unhashable"]
+)
+def test_invalid_zero_gen_source_preserves_admission_and_aux_cleanup(source_id):
+    from test_task_handle import _wired_receiver
+
+    receiver = _wired_receiver()
+    aux_buffer = MagicMock()
+    aux_buffer.alloc_slot.return_value = SimpleNamespace(id=7)
+    worker = _NativeRecordingWorker(receiver, aux_buffer)
+    transceiver = _zero_gen_transceiver(worker, "fp4-ownership")
+    request = _zero_gen_request(8, source_id, DisaggScheduleStyle.GENERATION_FIRST)
+
+    transceiver.request_and_receive_async(request)
+
+    assert receiver._sessions == {}
+    assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+    assert transceiver._rank_info_start_failures == {8: request}
+    aux_buffer.free_slot.assert_called_once_with(7)
+    healthy = _zero_gen_request(9, 202, DisaggScheduleStyle.GENERATION_FIRST)
+    transceiver.request_and_receive_async(healthy)
+    assert transceiver._recv_sessions[9] is receiver._get_session(202)
 
 
 def test_a_session_that_cannot_be_built_leaves_nothing_behind():

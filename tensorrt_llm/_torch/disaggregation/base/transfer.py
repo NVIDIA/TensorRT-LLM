@@ -82,6 +82,18 @@ class SessionArgsBase:
     prompt_len: int
 
 
+def uses_local_zero_gen_id(request: LlmRequest) -> bool:
+    """A single GEN receive keeps zero for validation and uses its CTX source on the wire."""
+    params = request.py_disaggregated_params
+    return (
+        params is not None
+        and params.disagg_request_id == 0
+        and params.ctx_request_id is not None
+        and request.is_generation_only_request
+        and request.py_sequence_group.size == 1
+    )
+
+
 def get_unique_rid(request: LlmRequest) -> Optional[int]:
     """This rank's own handle on a request, which has to equal ``py_request_id``.
 
@@ -94,7 +106,7 @@ def get_unique_rid(request: LlmRequest) -> Optional[int]:
     """
     if request.py_disaggregated_params:
         rid = request.py_disaggregated_params.disagg_request_id
-        if rid is not None:
+        if rid is not None and not (rid == 0 and uses_local_zero_gen_id(request)):
             return rid
     return request.request_id
 
