@@ -538,7 +538,7 @@ def _pack_hit_bitmap(
     return wrapped.to(torch.int32)
 
 
-# A fixed length of 4224 spans 33 tiles and tests padding on the last tile.
+# 4224 = 33 full tiles of 128, an odd count: the second warp group runs one out-of-bounds tile.
 _EMISSION_CASES = [
     (1, 4096, 1, 128),
     (4, 4224, 3, 128),
