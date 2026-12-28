@@ -471,6 +471,46 @@ def test_advance_trims_the_final_chunk(monkeypatch, frame_counts):
         assert advance.done is (index == len(frame_counts) - 1)
 
 
+@pytest.mark.parametrize("fail_second_chunk", [False, True])
+def test_infer_combines_chunks_and_closes_session(
+    monkeypatch: pytest.MonkeyPatch, fail_second_chunk: bool
+) -> None:
+    pipeline = object.__new__(LongLive2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    request = DiffusionRequest(0, ["A robot"], VisualGenParams(num_frames=3, frame_rate=12))
+    state = _GenerationState(
+        noise=torch.empty(0),
+        caches=[LayerCache(text=(torch.empty(0), torch.empty(0)))],
+        decode_history=[None],
+        requested_frames=3,
+    )
+
+    def next_chunk(session: _GenerationState) -> torch.Tensor:
+        if session.frames_sent == 0:
+            session.frames_sent += 2
+            return torch.full((1, 2, 1, 1, 3), 11, dtype=torch.uint8)
+        if fail_second_chunk:
+            raise RuntimeError("second chunk failed")
+        session.frames_sent += 1
+        return torch.full((1, 1, 1, 1, 3), 22, dtype=torch.uint8)
+
+    open_session = Mock(return_value=(state, None))
+    monkeypatch.setattr(pipeline, "open_session", open_session)
+    monkeypatch.setattr(pipeline, "_next_chunk", next_chunk)
+    if fail_second_chunk:
+        with pytest.raises(RuntimeError, match="second chunk failed"):
+            pipeline.infer(request)
+    else:
+        output = pipeline.infer(request)
+        assert output.video is not None
+        assert output.video.shape == (1, 3, 1, 1, 3)
+        assert output.video[0, :, 0, 0, 0].tolist() == [11, 11, 22]
+        assert output.frame_rate == 12
+    open_session.assert_called_once_with(request, None)
+    assert not state.caches
+    assert not state.decode_history
+
+
 def test_reference_timesteps_reset_for_each_chunk():
     scheduler = LongLiveScheduler()
     assert scheduler.timesteps.tolist() == [999, 937, 833, 624]
