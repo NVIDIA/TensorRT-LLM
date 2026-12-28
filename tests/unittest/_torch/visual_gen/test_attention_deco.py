@@ -2267,7 +2267,9 @@ def test_deco_key_order_cache_validation_and_inference_mode(
         with pytest.raises(ValueError, match="perm must be a contiguous int32 tensor"):
             check_perm(bad_perm, 2, seq_len, cpu)
 
-    # run_attention routes key_tags properly (self, cross, and unequal-length visual fallback).
+    # run_attention derives perm via key_order and passes perm (not key_tags) to prepare
+    # (self, cross, and unequal-length visual fallback under inference_mode).
+    seen_perms: list[torch.Tensor | None] = []
     seen_key_tags: list[torch.Tensor | None] = []
     monkeypatch.setattr(deco_attention, "rank_pair", lambda rank, qk=None: (32, 32))
     monkeypatch.setattr(
@@ -2276,8 +2278,9 @@ def test_deco_key_order_cache_validation_and_inference_mode(
     monkeypatch.setattr(deco_attention, "workspace_size", lambda *a, **kw: 256)
     monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
 
-    def fake_prepare(q, k, v, workspace, *a, key_tags=None, **kw):
+    def fake_prepare(q, k, v, workspace, *a, key_tags=None, perm=None, **kw):
         seen_key_tags.append(key_tags)
+        seen_perms.append(perm)
         return q
 
     monkeypatch.setattr(deco_attention, "prepare", fake_prepare)
@@ -2294,10 +2297,12 @@ def test_deco_key_order_cache_validation_and_inference_mode(
     )
     with torch.inference_mode():
         deco_attention.run_attention(q_s, k_x_inf, k_x_inf, token_tags=t16, shared_sequence=False)
-    assert seen_key_tags[0] is t16
-    assert seen_key_tags[1] is t24
-    assert seen_key_tags[2] is modality_tags((Modality.VISUAL, 25), device=cpu)
-    assert not seen_key_tags[2].is_inference()
+    assert seen_key_tags == [None, None, None]
+    assert seen_perms[0] is deco_attention.key_order(16, cpu, key_tags=t16)
+    assert seen_perms[1] is deco_attention.key_order(24, cpu, key_tags=t24)
+    vis25 = modality_tags((Modality.VISUAL, 25), device=cpu)
+    assert not vis25.is_inference()
+    assert seen_perms[2] is deco_attention.key_order(25, cpu, key_tags=vis25)
 
 
 def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
@@ -2558,38 +2563,32 @@ def test_deco_rescale_threshold_on_rising_scores(
     assert m_txt == u_txt
     assert m_aud == u_aud
 
-    identity = torch.arange(seq_len, dtype=torch.int32, device=device)
+    identity = torch.arange(seq_len, dtype=torch.int32, device=device)[None].contiguous()
     for qk in deco_attention.qk_formats():
         size = deco_attention.workspace_size(2, seq_len, num_heads, device, v_dtype, qk=qk)
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
+        with pytest.raises(ValueError, match="perm and key_tags cannot be combined"):
+            deco_attention.prepare(
+                q, k, v, workspace, v_dtype, qk=qk, key_tags=key_tags, perm=identity
+            )
         operands = deco_attention.prepare(
             q, k, v, workspace, v_dtype, valid_seq_lens=lens, qk=qk, key_tags=key_tags
         )
         out = deco_attention.attention(operands, torch.empty_like(q))
         index = perm_masked[:, :, None, None].long().expand_as(k)
         k_moved, v_moved = (torch.gather(x, 1, index) for x in (k, v))
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                deco_attention.api,
-                "key_order",
-                lambda s, d, *, key_tags=None, valid_kv_lens=None: (
-                    identity[None].expand(valid_kv_lens.shape[0], s).contiguous()
-                    if valid_kv_lens is not None
-                    else identity[None]
-                ),
-            )
-            moved = deco_attention.prepare(
-                q,
-                k_moved,
-                v_moved,
-                workspace.clone(),
-                v_dtype,
-                valid_seq_lens=lens,
-                basis=operands.basis,
-                qk=qk,
-                key_tags=key_tags,
-            )
-            assert torch.equal(out, deco_attention.attention(moved, torch.empty_like(q))), qk
+        moved = deco_attention.prepare(
+            q,
+            k_moved,
+            v_moved,
+            workspace.clone(),
+            v_dtype,
+            valid_seq_lens=lens,
+            basis=operands.basis,
+            qk=qk,
+            perm=identity,
+        )
+        assert torch.equal(out, deco_attention.attention(moved, torch.empty_like(q))), qk
 
 
 def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) -> None:
@@ -3114,13 +3113,20 @@ def test_deco_cross_query_tags(require_deco_kernels, deco_recipe, kernel_inputs:
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_cuda_graph_with_a_key_padding_mask(
-    require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str
+    require_deco_kernels,
+    deco_recipe,
+    kernel_inputs: list,
+    monkeypatch: pytest.MonkeyPatch,
+    v_dtype: str,
 ) -> None:
-    """A replay recomputes the weighted bases for changed Q/K, modality tags and padding."""
+    """A replay recomputes the weighted bases for changed Q/K, modality tags and padding, and
+    layers sharing tags/mask inside one captured graph reuse a single key_order and prefix_lengths."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_heads = 2, 2048, 2
     attn = _backend(num_heads, deco_recipe(v_dtype))
+    attn2 = _backend(num_heads, deco_recipe(v_dtype))
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device)
+    q2, k2, v2 = _random_qkv(batch_size, seq_len, num_heads, device, seed=3)
     token_tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     token_tags[1800:] = 1
     lengths = torch.tensor([[2000], [1850]], device=device)
@@ -3130,12 +3136,33 @@ def test_deco_cuda_graph_with_a_key_padding_mask(
     attn.forward(q, k, v, token_tags=token_tags.clone(), key_padding_mask=key_padding_mask.clone())
     rows, _, grams = kernel_inputs[-1]
     assert rows is None and grams.shape == (2, batch_size, num_heads, HEAD_DIM, HEAD_DIM)
+
+    captured_perms: list[torch.Tensor] = []
+    captured_lens: list[torch.Tensor] = []
+    orig_prepare = deco_attention.prepare
+
+    def spy_prepare(*args, **kwargs):
+        captured_perms.append(kwargs["perm"])
+        captured_lens.append(kwargs["valid_seq_lens"])
+        return orig_prepare(*args, **kwargs)
+
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_out = attn.forward(q, k, v, token_tags=token_tags, key_padding_mask=key_padding_mask)
-    captured_grams = kernel_inputs[-1][2]
+    with monkeypatch.context() as mp:
+        mp.setattr(deco_attention, "prepare", spy_prepare)
+        with torch.cuda.graph(graph):
+            graph_out = attn.forward(
+                q, k, v, token_tags=token_tags, key_padding_mask=key_padding_mask
+            )
+            graph_out2 = attn2.forward(
+                q2, k2, v2, token_tags=token_tags, key_padding_mask=key_padding_mask
+            )
+    assert len(captured_perms) == 2
+    assert captured_perms[0] is captured_perms[1]
+    assert captured_lens[0] is captured_lens[1]
+    captured_grams = kernel_inputs[-2][2]
 
     new_q, new_k, new_v = _random_qkv(batch_size, seq_len, num_heads, device, seed=1)
+    new_q2, new_k2, new_v2 = _random_qkv(batch_size, seq_len, num_heads, device, seed=4)
     audio_first = torch.zeros_like(token_tags)
     audio_first[:300] = 2
     for new_mask, new_tags in (
@@ -3146,16 +3173,25 @@ def test_deco_cuda_graph_with_a_key_padding_mask(
         expected = attn.forward(
             new_q, new_k, new_v, token_tags=new_tags, key_padding_mask=new_mask
         ).clone()
+        expected_grams = kernel_inputs[-1][2]
+        expected2 = attn2.forward(
+            new_q2, new_k2, new_v2, token_tags=new_tags, key_padding_mask=new_mask
+        ).clone()
         q.copy_(new_q)
         k.copy_(new_k)
         v.copy_(new_v)
+        q2.copy_(new_q2)
+        k2.copy_(new_k2)
+        v2.copy_(new_v2)
         key_padding_mask.copy_(new_mask)
         token_tags.copy_(new_tags)
         graph_out.fill_(float("nan"))
+        graph_out2.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(graph_out, expected)
-        assert torch.equal(captured_grams, kernel_inputs[-1][2])
+        assert torch.equal(graph_out2, expected2)
+        assert torch.equal(captured_grams, expected_grams)
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)

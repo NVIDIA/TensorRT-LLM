@@ -39,7 +39,6 @@ from .api import (
 from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
-    capture_graph,
     key_order,
     modality_grams,
     modality_grams_and_k_mean,
@@ -50,6 +49,7 @@ from .inputs import (
     sample_rows,
     smoothing_basis_inputs,
 )
+from .runtime import capture_graph
 from .target import default_rank
 
 
@@ -223,6 +223,12 @@ def run_attention(
     key_tags = kv_token_tags if kv_token_tags is not None else token_tags
     if key_tags is not None and key_tags.device != q.device:
         key_tags = key_tags.to(device=q.device)
+    perm = key_order(
+        seq_len_kv,
+        q.device,
+        key_tags=key_tags,
+        valid_kv_lens=valid_lengths,
+    )
     with torch.cuda.device(q.device):
         num_bytes = workspace_size(
             batch_size,
@@ -251,7 +257,7 @@ def run_attention(
             qk_smoothing=qk_smoothing,
             k_mean=k_mean,
             valid_kv_lens=None if shared_sequence else valid_lengths,
-            key_tags=key_tags,
+            perm=perm,
         )
         if not with_lse:
             return attention(operands, torch.empty_like(q))

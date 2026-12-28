@@ -31,7 +31,7 @@ import triton.language as tl
 from .._deco_eligibility import indexed_device as _indexed
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
-from .runtime import Basis, not_under_capture
+from .runtime import Basis, capture_cached, capture_graph, capture_token, not_under_capture
 
 # Sort key of a position outside the order of a tagged sequence. The key exceeds every priority.
 _NOT_DRAWN = 1 << 30
@@ -170,23 +170,6 @@ def _version(tensor: torch.Tensor | None) -> int | None:
     return None if tensor is None or tensor.is_inference() else tensor._version
 
 
-def capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
-    """Get the capturing PyTorch graph that owns temporary allocations, or None in eager mode."""
-    if device.type != "cuda" or not torch.cuda.current_stream(device).is_capturing():
-        return None
-    with torch.cuda.device(device):
-        try:
-            graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
-        except RuntimeError:
-            # A CUDA runtime capture is not registered with the PyTorch allocator.
-            graph = None
-    if not isinstance(graph, torch.cuda.CUDAGraph):
-        raise RuntimeError(
-            "DeCo operations that allocate temporary tensors require torch.cuda.CUDAGraph during capture."
-        )
-    return graph
-
-
 def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> torch.Tensor:
     """Wait for a cached tensor on its consumer stream. An eager call warms it before capture."""
     tensor, ready = cached
@@ -240,12 +223,23 @@ def _cached_call(
     *,
     non_inference: bool = False,
 ):
-    """Run ``compute()`` and cache the result outside capture when every non-None tensor has a version counter."""
+    """Run ``compute()`` and cache the result by tensor identity and version.
+
+    Outside CUDA graph capture, caches up to ``limit`` entries in ``entries`` when every non-None
+    tensor has a version counter. Inside a PyTorch CUDA graph capture, caches within the active
+    ``(capture_id, stream)`` so all layers sharing the same tensors inside one graph run
+    ``compute()`` once per graph replay and keep its output storage live throughout capture.
+    """
     versions = tuple(_version(t) for t in tensors)
+    has_versions = all(t is None or v is not None for t, v in zip(tensors, versions))
+    token = capture_token(device)
+    if token is not None:
+        if has_versions:
+            cap_key = (id(entries), versions, extra_key, device)
+            return capture_cached(cap_key, tensors, compute, non_inference=non_inference)
+        return compute()
     cache_key = None
-    if capture_graph(device) is None and all(
-        t is None or v is not None for t, v in zip(tensors, versions)
-    ):
+    if has_versions:
         cache_key = (*versions, *extra_key, device)
         cached = _cached_lookup(entries, tensors, cache_key, device)
         if cached is not None:

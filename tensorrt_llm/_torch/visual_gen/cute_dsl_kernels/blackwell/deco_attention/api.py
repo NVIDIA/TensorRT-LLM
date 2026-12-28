@@ -89,7 +89,7 @@ from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN
 from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
 from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
-from .inputs import Compensation, _check_key_tags, key_order, rank_pair, sample_rows
+from .inputs import Compensation, _check_key_tags, check_perm, key_order, rank_pair, sample_rows
 from .runtime import Basis
 
 
@@ -335,6 +335,7 @@ def prepare(
     valid_kv_lens: torch.Tensor | None = None,
     valid_q_lens: torch.Tensor | None = None,
     key_tags: torch.Tensor | None = None,
+    perm: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -394,9 +395,12 @@ def prepare(
             queries of each batch element. Mutually exclusive with valid_seq_lens. Keys and queries past them have no
             influence, the output rows past the valid queries are zero, and so is every row of a batch element without
             valid keys. The default draw maps the rows of K into the valid keys, and those of Q into the valid queries.
-        key_tags: None, or a 1-D integer tensor [SK] on the input device tagging each key modality (0 visual, > 0
-            other modalities, < 0 padding). Preparation gathers K and V in ``inputs.key_order`` order; exact attention
-            does not change.
+        key_tags: None, or a 1-D integer tensor [SK] on the input device tagging each key modality (0 visual,
+            positive other modalities, negative padding). Mutually exclusive with perm. Preparation gathers K and V in
+            ``inputs.key_order`` order without changing exact attention.
+        perm: None, or a contiguous int32 key permutation ``[1, SK]`` or ``[B, SK]`` on the input device (for example
+            from ``inputs.key_order``). Mutually exclusive with key_tags. When None, preparation derives ``perm`` via
+            ``inputs.key_order``.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
@@ -503,14 +507,19 @@ def prepare(
     comp = Compensation(
         rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
     )
-    if key_tags is not None:
-        _check_key_tags(key_tags, kv_shape[1], device)
-    perm = key_order(
-        kv_shape[1],
-        device,
-        key_tags=key_tags,
-        valid_kv_lens=None if lens is None else lens.keys,
-    )
+    if perm is not None:
+        if key_tags is not None:
+            raise ValueError("perm and key_tags cannot be combined")
+        check_perm(perm, shape[0], kv_shape[1], device)
+    else:
+        if key_tags is not None:
+            _check_key_tags(key_tags, kv_shape[1], device)
+        perm = key_order(
+            kv_shape[1],
+            device,
+            key_tags=key_tags,
+            valid_kv_lens=None if lens is None else lens.keys,
+        )
     buffers = family.prepare(q, k, v, workspace, pv, lens, comp, perm, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)
