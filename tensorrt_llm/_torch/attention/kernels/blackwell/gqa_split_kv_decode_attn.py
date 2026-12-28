@@ -1840,6 +1840,8 @@ class GqaSplitKvDecodeAttnKernel:
                         Float32(0.0),
                         Float32(0.0),
                     )
+            # Publish each partial before the combine warp reads it through the async proxy.
+            cute.arch.fence_proxy("async.global")
         elif warp == 2:
             wwk = cute.make_rmem_tensor((4,), Uint32)
             kvq_k = Float32(0.0)
