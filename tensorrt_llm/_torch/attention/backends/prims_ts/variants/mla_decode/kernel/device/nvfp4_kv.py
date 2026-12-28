@@ -223,9 +223,7 @@ def copy_fp8_record(dst, raw, thread_idx, raw_empty):
             raw + row * Int32(512) + lane * Int32(16), dtype=Int32
         ).load(count=4, alignment=16)
         store_shared_u32x4(dst, offset, words[0], words[1], words[2], words[3])
-    cute.arch.sync_warp()
-    if prims.elect_sync():
-        prims.mbarrier_arrive(raw_empty, scope=prims.MemScope.CTA)
+    release_raw_record(raw_empty)
 
 
 @cute.jit
@@ -687,10 +685,8 @@ def publish_nvfp4_kv(barrier, count, *, cta_group: cutlass.Constexpr[int] = 1):
 @cute.jit
 def release_raw_record(raw_empty):
     """Arrive once per warp on a raw-empty barrier after the warp's snapshot."""
-    # Raw storage is disjoint from every expanded destination. Each warp
-    # snapshots all of its bytes before its release-arrival. The raw-empty
-    # barrier has eight arrivals; the metadata TMA producer acquires it and
-    # proxy-fences before any overwrite.
+    # Order each lane's reads before the elected lane permits TMA to refill the buffer.
+    cute.arch.fence_view_async_shared()
     cute.arch.sync_warp()
     if prims.elect_sync():
         prims.mbarrier_arrive(raw_empty, scope=prims.MemScope.CTA)

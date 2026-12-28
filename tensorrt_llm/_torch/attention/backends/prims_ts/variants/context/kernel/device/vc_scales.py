@@ -38,6 +38,7 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
+from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.resources import StageInfo
 
 # First of the two named barrier ids, one per softmax group, that publish a
@@ -80,7 +81,7 @@ class VCKScaleTable:
         num_tiles = Int32(num_tiles)
         warp_id_in_sg = cute.arch.warp_idx() % len(cfg.softmax0_warp_ids)
         thread = warp_id_in_sg * cute.arch.WARP_SIZE + cute.arch.lane_idx()
-        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+        prims.barrier_cta_sync(barrier_id, thread_count=num_threads)
         for pass_idx in cutlass.range_constexpr(
             (self.words + num_threads - 1) // num_threads
         ):
@@ -89,7 +90,7 @@ class VCKScaleTable:
                 table[tile_idx - first_tile] = Float32(
                     vc_k_scale[(kv_head, k_base + tile_idx)]
                 )
-        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+        prims.barrier_cta_sync(barrier_id, thread_count=num_threads)
         return Float32(table[Int32(0)])
 
     @cute.jit
