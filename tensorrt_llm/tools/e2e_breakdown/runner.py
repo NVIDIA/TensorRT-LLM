@@ -86,11 +86,8 @@ from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executo
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.utils import (
-    get_draft_kv_cache_manager,
-    get_static_draft_len,
-    resolve_draft_len,
-)
+from tensorrt_llm._torch.speculative import get_draft_request_manager
+from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
 from tensorrt_llm._utils import global_mpi_rank, global_mpi_size, mpi_barrier, mpi_comm
 from tensorrt_llm.executor._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
 from tensorrt_llm.executor.base_worker import _init_hf_modules
@@ -1439,7 +1436,7 @@ class BreakdownRunner:
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
             use_mrope=config.use_mrope,
             max_beam_width=config.max_beam_width,
-            draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            draft_kv_cache_manager=get_draft_request_manager(config.spec_config, rm),
             capture_sampling_params=_sampling_params(case),
             **factory._dummy_request_kwargs(rm, size),
             **add_kwargs,
@@ -1488,7 +1485,7 @@ class BreakdownRunner:
             max_num_draft_tokens=config.max_total_draft_tokens,
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
             use_mrope=config.use_mrope,
-            draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            draft_kv_cache_manager=get_draft_request_manager(config.spec_config, rm),
             capture_sampling_params=_sampling_params(case),
         )
         if requests is None:
