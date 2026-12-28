@@ -290,6 +290,29 @@ def test_an_unreadable_registry_is_never_overwritten(tmp_path):
     assert path.read_text() == "{not json"
 
 
+def test_the_node_budget_never_exceeds_its_memory_and_a_new_scope_restarts_the_slope(
+    tmp_path, logs
+):
+    # Co-located workers of the job count 8 GPUs on a 4-GPU node without a
+    # cgroup limit: the budget stays at the node's memory.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", limit=None, usage=600 * GIB)
+    shd.NodeRegistry(str(tmp_path / "registry.json"), node.job).put(
+        "other", {"weight": 6, "lent": 0}
+    )
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    assert donor._auto_pass()["budget"] == MEMTOTAL
+    # Samples of another usage scope do not continue the slope.
+    donor._auto_sample()
+    clock.now += 30
+    donor._auto_sample()
+    assert len(donor._auto_samples) == 2
+    donor._auto_node = lambda: {"usage": 600 * GIB, "lent_node": 0, "usage_source": "other"}
+    donor._auto_sample()
+    assert len(donor._auto_samples) == 1
+    donor.close()
+
+
 def test_an_unusable_registry_refuses_startup(tmp_path, logs):
     # Without its registry entry a donor's uncharged segment could never be
     # published to the job's other servers: it refuses to start instead.
@@ -445,8 +468,9 @@ def test_growth_guard_holds_then_resamples_before_the_first_lend(tmp_path, logs)
     assert delays == [m.guard_resample_seconds] * m.guard_resamples + [m.topup_seconds]
     assert donor._auto_next_delay(False, held) == m.guard_resample_seconds
     # A lend that failed backs off, doubling, then falls back to the cadence.
-    failed = [donor._auto_next_delay(True) for _ in range(m.lend_retries + 1)]
-    assert failed == [30.0, 60.0, 120.0, m.topup_seconds]
+    failed = [donor._auto_next_delay(True) for _ in range(m.lend_retries + 2)]
+    # The quick passes start again after the normal-cadence one.
+    assert failed == [30.0, 60.0, 120.0, m.topup_seconds, 30.0]
     donor._auto_lent = GIB  # after the first lend a hold waits for the cadence
     assert donor._auto_next_delay(False, held) == m.topup_seconds
 

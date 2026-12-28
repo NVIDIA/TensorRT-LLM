@@ -1720,6 +1720,7 @@ class StoreHostDonor:
         self._auto_lent = 0
         self._auto_passes = 0
         self._auto_samples: deque = deque()
+        self._auto_sample_scope: Optional[tuple] = None
         self._auto_retries = 0
         self._auto_resamples = 0
         self._auto_head: Optional[tuple] = None
@@ -3174,6 +3175,11 @@ class StoreHostDonor:
         if node["usage"] is None:
             return
         now = self._probes.clock()
+        # Readings of another scope (node or a cgroup) do not form one slope.
+        scope = (node.get("usage_source"), node.get("foreign_cgroup_donors", 0) > 0)
+        if scope != self._auto_sample_scope:
+            self._auto_samples.clear()
+            self._auto_sample_scope = scope
         self._auto_samples.append((now, node["usage"] - node["lent_node"]))
         while (
             self._auto_samples
@@ -3229,7 +3235,9 @@ class StoreHostDonor:
                     per_gpu = min(per_gpu, node["cgroup_limit"] / active)
                 if m.budget_per_gpu is not None:
                     per_gpu = min(per_gpu, m.budget_per_gpu)
-                budget, buffer = int(per_gpu * active), int(buffer_per_gpu * active)
+                # Co-located workers can count more GPUs than the node has.
+                budget = int(min(per_gpu * active, node["memtotal"]))
+                buffer = int(buffer_per_gpu * active)
                 amount, reason, terms = measured_lend(
                     node_budget=budget,
                     node_buffer=buffer,
@@ -3346,6 +3354,8 @@ class StoreHostDonor:
         if failed:
             self._auto_resamples = 0
             if self._auto_retries >= m.lend_retries:
+                # The quick passes start again after this normal-cadence one.
+                self._auto_retries = 0
                 return m.topup_seconds
             delay = min(m.topup_seconds, m.lend_retry_seconds * (2**self._auto_retries))
             self._auto_retries += 1
@@ -3519,9 +3529,18 @@ def active_donor() -> Optional[StoreHostDonor]:
 
 
 def egm_lending_stopped() -> bool:
-    """Whether the active donor stopped lending EGM for good, so it adopts nothing."""
+    """Whether the active donor stopped lending EGM for good, so it adopts nothing.
+
+    A measured donor first takes up a stop the job published since it started.
+    """
     donor = active_donor()
-    return donor is not None and donor.egm_stop is not None
+    if donor is None:
+        return False
+    if donor.measured is not None and donor.egm and donor.egm_stop is None:
+        with donor._node_serialized():
+            if donor._uncharged_seen():
+                donor.stop_lending("egm_uncharged")
+    return donor.egm_stop is not None
 
 
 def adopt_store_segment(
