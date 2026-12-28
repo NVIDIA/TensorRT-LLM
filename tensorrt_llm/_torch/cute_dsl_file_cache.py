@@ -28,10 +28,12 @@ import inspect
 import io
 import os
 import re
+import stat
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Protocol
 
 from .._jit_share import _cute_identity, _export_kernel, _load_kernel, _trusted_dir
 from ..logger import logger
@@ -230,42 +232,145 @@ def _store(path: str, module) -> tuple[float, float]:
     return written - start, time.perf_counter() - written
 
 
-@contextlib.contextmanager
-def _entry_lock(path: str, *, shared: bool = False) -> Iterator[bool]:
-    """Yield whether this process acquired the lock before the deadline."""
+def _close_lock(fd: int) -> None:
+    # The OS can reuse the descriptor even if close reports an error.
+    try:
+        os.close(fd)
+    except OSError as exc:
+        logger.warning_once(
+            f"[cute_dsl_file_cache] cannot close entry lock: {exc}",
+            key="cute_dsl_file_cache.lock.close",
+        )
+
+
+def _create_group_lock(lock: str, directory: str, gid: int) -> None:
+    """Publish a fully initialized lock without replacing a concurrent writer's inode."""
+    tmp = os.path.join(directory, f".tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        # chmod can widen an inherited ACL mask. Respect the directory's policy instead.
+        if "system.posix_acl_default" in os.listxattr(directory) or (
+            "system.posix_acl_access" in os.listxattr(fd)
+        ):
+            raise PermissionError("cannot set group lock permissions under a default ACL")
+        if os.fstat(fd).st_gid != gid:
+            os.fchown(fd, -1, gid)
+        os.fchmod(fd, 0o660)
+        info = os.fstat(fd)
+        if info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o660:
+            raise PermissionError("cannot set group lock ownership or permissions")
+        with contextlib.suppress(FileExistsError):
+            os.link(tmp, lock)
+    finally:
+        _close_lock(fd)
+        os.unlink(tmp)
+
+
+def _open_entry_lock(path: str, shared: bool) -> int:
+    # The artifact directory must protect the lock name against replacement too.
+    directory, name = os.path.split(path)
+    lock = os.path.join(directory, f".{name}.lock")
+    flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= os.O_RDONLY if shared else os.O_RDWR
+    try:
+        return os.open(lock, flags)
+    except FileNotFoundError:
+        pass
+    if path.endswith(".mlir"):
+        info = os.stat(directory)
+        if info.st_mode & stat.S_IWGRP:
+            _create_group_lock(lock, directory, info.st_gid)
+            return os.open(lock, flags)
+    return os.open(lock, flags | os.O_CREAT, 0o600)
+
+
+def _acquire_entry_lock(fd: int, shared: bool) -> bool:
+    """Always try once. After contention, accept a lock only before the deadline."""
     import fcntl
 
-    lock_dir = os.path.join(os.path.dirname(path), ".locks")
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    first = True
+    while first or time.monotonic() < deadline:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            first = False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.02))
+        else:
+            return first or time.monotonic() < deadline
+    return False
+
+
+@contextlib.contextmanager
+def _entry_lock(path: str, *, shared: bool = False) -> Iterator[bool]:
+    """Keep the lock inode for all processes. Release even a late lock before fallback."""
+    fd = None
     try:
-        os.makedirs(lock_dir, exist_ok=True)
-        fd = os.open(
-            os.path.join(lock_dir, os.path.basename(path)),
-            os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
-            0o600,
-        )
-    except OSError:
-        yield False
-        return
-    try:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        deadline = time.monotonic() + _LOCK_WAIT_SECONDS
-        while True:
-            try:
-                fcntl.flock(fd, mode | fcntl.LOCK_NB)
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(remaining, 0.02))
-            except OSError:
-                break
-            else:
-                yield True
-                return
-        yield False
+        try:
+            fd = _open_entry_lock(path, shared)
+            acquired = _acquire_entry_lock(fd, shared)
+        except OSError as exc:
+            logger.warning_once(
+                f"[cute_dsl_file_cache] cannot lock {path}: {exc}",
+                key=f"cute_dsl_file_cache.lock.{os.path.dirname(path)}",
+            )
+            acquired = False
+        if acquired:
+            yield True
+            return
     finally:
-        # Keep the lock inode so all processes continue to lock the same file.
-        os.close(fd)
+        if fd is not None:
+            _close_lock(fd)
+    yield False
+
+
+class _Compiled(Protocol):
+    ir_module: object | None
+
+
+def _compile_with_cache(
+    path: str | None,
+    load_hit: Callable[[str], _Compiled | None],
+    compile_fn: Callable[[], _Compiled],
+    steps: list[str],
+) -> tuple[str, _Compiled]:
+    """Keep warm reads lock-free and serialize the recheck, compilation and publication."""
+    if path is not None:
+        start = time.perf_counter()
+        fn = load_hit(path)
+        steps.append(f"load {time.perf_counter() - start:.3f}s")
+        if fn is not None:
+            return "hit", fn
+
+    lock = _entry_lock(path) if path is not None else contextlib.nullcontext(False)
+    start = time.perf_counter()
+    with lock as locked:
+        if path is not None:
+            steps.append(f"lock {time.perf_counter() - start:.3f}s")
+        if locked and path is not None:
+            start = time.perf_counter()
+            fn = load_hit(path)
+            steps.append(f"reload {time.perf_counter() - start:.3f}s")
+            if fn is not None:
+                return "hit", fn
+        start = time.perf_counter()
+        fn = compile_fn()
+        steps.append(f"compile {time.perf_counter() - start:.3f}s")
+        if locked and path is not None and fn.ir_module is not None:
+            try:
+                write, rename = _store(path, fn.ir_module)
+                steps.append(f"write {write:.3f}s, rename {rename:.3f}s")
+            except Exception as e:  # noqa: BLE001 - a failed store must never fail the compile
+                logger.warning_once(
+                    f"[cute_dsl_file_cache] entries are not stored in {os.path.dirname(path)} "
+                    f"({type(e).__name__}: {e})",
+                    key="cute_dsl_file_cache.store",
+                )
+    return ("uncached" if path is None else "miss"), fn
 
 
 def _record(outcome: str, function_name: str, key, seconds: float, steps: str) -> None:
@@ -398,42 +503,12 @@ def install_cute_dsl_file_cache() -> None:
                 f"({type(e).__name__}: {e})",
                 key=f"cute_dsl_file_cache.key.{ctx.function_name}",
             )
-        keyed = time.perf_counter()
-        steps = f"key {keyed - start:.3f}s"
+        steps = [f"key {time.perf_counter() - start:.3f}s"]
         path = os.path.join(directory, f"{dsl.name.lower()}_{key}.mlir") if key else None
-        if path is not None:
-            fn = load_hit(self, ctx, path)
-            loaded = time.perf_counter()
-            steps += f", load {loaded - keyed:.3f}s"
-            if fn is not None:
-                _record("hit", ctx.function_name, key, loaded - start, steps)
-                return fn
-        lock = _entry_lock(path) if path is not None else contextlib.nullcontext(False)
-        lock_start = time.perf_counter()
-        with lock as locked:
-            if path is not None:
-                steps += f", lock {time.perf_counter() - lock_start:.3f}s"
-            if locked and path is not None:
-                # Another process may have built or repaired this entry while we waited.
-                fn = load_hit(self, ctx, path)
-                if fn is not None:
-                    _record("hit", ctx.function_name, key, time.perf_counter() - start, steps)
-                    return fn
-            compile_start = time.perf_counter()
-            fn = backend_compile(self, ctx)
-            steps += f", compile {time.perf_counter() - compile_start:.3f}s"
-            if locked and path is not None and fn.ir_module is not None:
-                try:
-                    write, rename = _store(path, fn.ir_module)
-                    steps += f", write {write:.3f}s, rename {rename:.3f}s"
-                except Exception as e:  # noqa: BLE001 - a failed store must never fail the compile
-                    logger.warning_once(
-                        f"[cute_dsl_file_cache] entries are not stored in {directory} "
-                        f"({type(e).__name__}: {e})",
-                        key="cute_dsl_file_cache.store",
-                    )
-        outcome = "uncached" if path is None else "miss"
-        _record(outcome, ctx.function_name, key, time.perf_counter() - start, steps)
+        outcome, fn = _compile_with_cache(
+            path, functools.partial(load_hit, self, ctx), lambda: backend_compile(self, ctx), steps
+        )
+        _record(outcome, ctx.function_name, key, time.perf_counter() - start, ", ".join(steps))
         return fn
 
     compiler.CompileCallable._compile = compile_marked
@@ -520,6 +595,10 @@ class KernelCache(dict):
             raise KeyError(key)
         name, obj, meta = paths
         if not _trusted_dir(os.path.dirname(obj)):
+            logger.warning_once(
+                f"[cute_dsl_file_cache] untrusted kernel directory {os.path.dirname(obj)}",
+                key=f"cute_dsl_file_cache.untrusted.{os.path.dirname(obj)}",
+            )
             raise KeyError(key)
         with _entry_lock(obj, shared=True) as locked:
             if not locked:
