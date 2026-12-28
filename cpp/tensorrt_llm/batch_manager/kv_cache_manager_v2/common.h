@@ -59,6 +59,13 @@ enum class CacheTier : int
     REMOTE = 3,
 };
 
+//! Storage format identifier of a cache level (virtualLevels.h). Format 0 (kNativeFormat) is the uncompressed/native
+//! representation (level 0 holds native multi-pool pages; deeper format-0 levels pack them losslessly). Formats
+//! 1, 2, ... identify arbitrary caller-defined compressed/transformed representations (e.g. NVFP4, 2-bit, TurboQuant,
+//! block-level compression), each backed by its registered cold-page codec.
+using CacheFormat = int;
+inline constexpr CacheFormat kNativeFormat = 0;
+
 // PageIndexMode — how converted page indices relate to layers within a layer group.
 // Mirrors _common.py::PageIndexMode.
 enum class PageIndexMode : int

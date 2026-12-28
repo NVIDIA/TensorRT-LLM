@@ -46,6 +46,45 @@ class SharedPageLock;
 class Page;
 using RetentionExpiryQueue = std::multimap<std::chrono::steady_clock::time_point, WeakPtr<Page>>;
 
+using MigrationRecorder
+    = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
+using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
+
+//! Why a page changed level (diagnostic counters in StorageManager).
+enum class MoveCause : uint8_t
+{
+    kEvict = 0,       //!< evicted along an evict route
+    kTransfer = 1,    //!< moved explicitly via transferBlocks() along a transfer route
+    kRestore = 2,     //!< restored on resume/reuse along a restore route
+    kPrefetch = 3,    //!< explicit prefetch
+    kFallThrough = 4, //!< skipped a full or group-skipping intermediate level along the eviction chain
+};
+inline constexpr size_t kNumMoveCauses = 5;
+
+//! Result of KvCache::transferBlocks() for one request.
+struct BlockTransferResult
+{
+    std::vector<BlockOrdinal> moved; //!< block ordinals moved to dstLevel in this call
+    bool retry = false;              //!< true when any named block stayed due to temporary contention or capacity
+};
+
+//! Snapshot of one page's placement and lifecycle state (one per block of a query).
+struct PageInfo
+{
+    int8_t level = -1;           //!< cache level index; -1 = no page
+    uint8_t status = 2;          //!< PageStatus: 0 LOCKED, 1 HELD, 2 DROPPABLE (diagnostic)
+    bool committed = false;      //!< in the reuse tree
+    bool full = false;           //!< committed with tokens_per_block tokens (diagnostic)
+    bool lockedByCaller = false; //!< locked by the querying request (diagnostic)
+    bool queued = false;         //!< in an eviction queue (diagnostic)
+    uint8_t priority = 0;        //!< 0..100 (diagnostic)
+    uint16_t numLockers = 0;     //!< requests/beams sharing its lock; 0 when not LOCKED
+    int32_t slot = -1;           //!< slot id at its level
+    uint32_t bytes = 0;          //!< bytes of the page at its level (diagnostic)
+    int8_t evictionTarget = -1;  //!< page's own eviction target; -1 = none (diagnostic)
+    int8_t restoreLevel = -1;    //!< legal restore destination on resume/reuse; -1 = unavailable
+};
+
 //! One allocation for the pages a request creates together, with their holders and locks, so
 //! that walking a request's pages stays local in memory however long the process has run.
 using PageSlab = SlabArena<UncommittedPage, PageHolder, UniqPageLock>;
@@ -82,6 +121,15 @@ public:
 
     //! Apply a request claim, preserving priority when unspecified and replacing its duration.
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
+
+    //! Optional per-page eviction target override (nullopt = use the level's default eviction successor).
+    //! Written by StorageManager::setEvictionTarget(); preserved across same-format moves and commit, cleared when
+    //! moving to a level with a different format.
+    [[nodiscard]] std::optional<CacheLevel> evictionTarget() const noexcept
+    {
+        return mEvictionTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mEvictionTarget}};
+    }
+
     void inheritRetention(Page const& source);
     bool hasRetentionConsumers() const;
     FuncGuard<std::function<void()>> borrowRetentionForCopy();
@@ -106,10 +154,12 @@ public:
 
 private:
     friend class StorageManager;
+    friend class UncommittedPage; // convertToCommitted() hands the pressure target to the committed page
     Priority mPriority;
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
-    std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;
+    RetentionExpiryQueue::iterator mRetentionExpiry; // end() when unscheduled
+    int8_t mEvictionTarget = -1;                     // a cache level, or -1 = none
 };
 
 // ---------------------------------------------------------------------------
@@ -163,6 +213,8 @@ public:
 class UncommittedPage : public Page
 {
 public:
+    //! A peer fills this whole page at the read-in-place level. Keep this flag alongside Page's pressure target.
+    bool incoming = false;
     KvCache* kvCache;
     BlockOrdinal ordinal;
     BeamIndex beamIndex;
@@ -182,7 +234,8 @@ public:
     // `numTokensInBlock` records the page's token count. See
     // CommittedPage::numTokensInBlock for its attention and SSM interpretations.
     // An attention page takes the retention of `retentionSource` if given (the block's page it supersedes), else its
-    // own.
+    // own. The committed page keeps this page's pressure target (it is the same page in the same slot), or, when
+    // this page has none, the one of the page it supersedes.
     SharedPtr<CommittedPage> convertToCommitted(SharedPtr<Block> block, CachedCudaEvent readyEvent,
         int numTokensInBlock, Page const* retentionSource = nullptr);
 };
