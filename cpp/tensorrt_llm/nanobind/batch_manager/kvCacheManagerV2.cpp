@@ -536,6 +536,11 @@ static nb::bytes digestBytes(kv::Digest const& digest)
     return nb::bytes(reinterpret_cast<char const*>(digest.data()), digest.size());
 }
 
+static nb::object prefixKeyBytes(std::optional<kv::BlockKey> const& key)
+{
+    return key ? digestBytes(*key) : nb::none();
+}
+
 static kv::Digest castDigest(nb::handle value)
 {
     if (!nb::isinstance<nb::bytes>(value))
@@ -2421,9 +2426,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     nb::gil_scoped_release release;
                     key = self.committedPrefixKey(numTokens);
                 }
-                if (!key)
-                    return nb::none();
-                return nb::bytes(reinterpret_cast<char const*>(key->data()), key->size());
+                return prefixKeyBytes(key);
+            })
+        .def("_get_committed_prefix_keys",
+            [](kv::KvCache const& self, std::vector<int> const& tokenCounts)
+            {
+                std::vector<std::optional<kv::BlockKey>> keys;
+                {
+                    nb::gil_scoped_release release;
+                    keys = self.committedPrefixKeys(tokenCounts);
+                }
+                nb::list result;
+                for (auto const& key : keys)
+                {
+                    result.append(prefixKeyBytes(key));
+                }
+                return result;
             })
         .def_prop_ro("reuse_scope", &kv::KvCache::reuseScope)
         .def_prop_ro("locality_domain_id",

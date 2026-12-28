@@ -224,16 +224,19 @@ both workers to disable this path.
 
 With `all_reusable`
 block reuse and a positive `swa_endpoint_rewind_tokens`, the DP8 context worker
-retains the last two windows of a continuing prefix. Cache pressure can still
-evict these windows.
+retains the last two windows of a continuing prefix. A retry at the same
+committed block keeps the previous window. A fork protects the shared window
+from retirement as either branch grows. The metadata limit and cache pressure
+can still evict these windows.
 
 The DP8 KV-aware router tries explicit ranks and optional cold-start warmup
 first. For remaining requests without children, a rank needs a free slot.
 Its prefix match must be at least 1,024 tokens long and within 4,096 tokens
 of the longest match. Its match rate must exceed
 `kv_cache_routing_match_rate_threshold`. The router minimizes
-`active_tokens - matched_tokens`. A burst sharing one prefix can fill a rank
-to `max_num_active_requests`. Only the subsequent pass uses
+`active_tokens - matched_tokens`. A match gets priority only when it saves
+at least as many tokens as the extra work queued on that rank compared with
+the least loaded rank with space. The subsequent pass uses
 `kv_cache_routing_fair_share_multiplier` and `kv_cache_routing_load_balance_weight`.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
@@ -294,9 +297,17 @@ accumulates in FP32. The order of the reductions can affect rounding.
 
 With `attention_dp_config.enable_kv_balanced_admission: true`, paged DP16
 generation workers can account for each request's maximum output length.
-This requires a fixed GPU-only pool with block reuse disabled. The planner
-reserves space for speculative steps, padding and the free pages required
-to resume a request. Setting `max_util_for_resume: 1.0` removes the resume
+In `kv_cache_config`, set `host_cache_size: 0`, `enable_block_reuse: false`
+and `enable_kv_pool_rebalance: false`. Disable other cache tiers. Leaving
+`host_cache_size` unset can create a host tier automatically. If any rank cannot
+use the completion budget, the worker logs a warning and routes by prompt length.
+
+The budget covers the E4M3 full-attention pool. It assumes the BF16 sliding
+window and DSpark draft pools can serve the active batch. When customizing
+`pool_ratio`, size those pools for the maximum concurrent batch, especially
+for short prompts. Either pool can run out of pages before the global pool.
+The planner reserves space for speculative steps, padding and the free pages
+required to resume a request. Setting `max_util_for_resume: 1.0` removes the resume
 reserve. When a placement would exceed the budget, the planner prefers ranks
 that keep the padded batch small.
 It leaves requests queued when no rank can fit them. Set realistic output

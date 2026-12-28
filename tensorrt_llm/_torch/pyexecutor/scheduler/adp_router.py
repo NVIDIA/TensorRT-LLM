@@ -374,8 +374,8 @@ class ADPRouter(ABC):
                 prompts to storage every rank loads from
                 (`KvCacheConnectorManager.shares_prefixes_across_ranks`). A
                 conversation's earlier prompt is then restorable on any rank.
-            prefer_cached_prefix: Give ranks with long prefix matches first access
-                to their free slots before balancing the remaining requests.
+            prefer_cached_prefix: Prefer a rank with a long prefix match when
+                the saved prefill covers its extra queued work.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -1348,7 +1348,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         threshold = max(min_prefix_tokens, max(matches) - match_tolerance)
         min_match = self.match_rate_threshold * _item_num_input_tokens(item)
         # Rotate equal-cost choices deterministically on every rank.
-        return min(
+        owner = min(
             (
                 r
                 for r, match in enumerate(matches)
@@ -1357,6 +1357,11 @@ class KVCacheAwareADPRouter(ADPRouter):
             key=lambda r: (active_tokens[r] - matches[r], (r - item.id) % len(matches)),
             default=None,
         )
+        if owner is None:
+            return None
+        # Bypass fair share only if the saved prefill covers the extra work on this rank.
+        least_work = min(active_tokens[r] for r, n in enumerate(active_requests) if n < capacity)
+        return owner if active_tokens[owner] - least_work <= matches[owner] else None
 
     def route_requests(
         self,

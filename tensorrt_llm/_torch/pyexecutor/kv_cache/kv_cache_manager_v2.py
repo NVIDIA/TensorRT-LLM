@@ -869,7 +869,7 @@ class _PrefixWindow:
     handle: PlannedDropHandle
     keys: tuple[bytes, ...]
     parent: int | None
-    child: int | None = None
+    extensions: int = 0
 
 
 class _PrefixWindowRetention:
@@ -877,7 +877,7 @@ class _PrefixWindowRetention:
 
     Radix keys already include the reuse scope. Index the complete blocks in the
     rewind margin so a short edit at a turn boundary can still find its parent.
-    Each branch owns its own native plan, including references to shared pages.
+    Keep shared branch points until the metadata limit evicts them.
     """
 
     # Bound metadata for idle branches even when their pages have been evicted.
@@ -895,45 +895,47 @@ class _PrefixWindowRetention:
         block = self._block_size
         end = cache.num_committed_tokens
         last = end // block
-        if last < 2:
+        matched = reused // block
+        # A retry or a different partial tail does not advance the committed window.
+        if last < 2 or matched >= last:
             return
         handle = cache.plan_committed_block_drop()
         if handle is None:
             return
+
+        first = max(2, last - self._rewind_blocks)
+        counts = [n * block for n in range(last, first - 1, -1)]
+        if 2 <= matched < first:
+            counts.append(matched * block)
+        digests = cache._get_committed_prefix_keys(counts)
         parent = None
-        if reused >= 2 * block:
-            key = cache._get_committed_prefix_key(reused // block * block)
+        if matched >= 2:
+            key = digests.pop() if matched < first else digests[last - matched]
             if key is not None and (matches := self._index.get(key)):
                 # Prefer the nearest endpoint, then the newest one for identical retries.
                 parent = min(matches, key=lambda i: (abs(matches[i] - reused), -i))
 
-        keys = []
+        keys = tuple(k for k in digests if k is not None)
         self._sequence += 1
-        for n in range(last, max(1, last - self._rewind_blocks - 1), -1):
-            key = cache._get_committed_prefix_key(n * block)
-            if key is not None:
-                self._index.setdefault(key, {})[self._sequence] = end
-                keys.append(key)
-        self._windows[self._sequence] = _PrefixWindow(handle, tuple(keys), parent)
+        for key in keys:
+            self._index.setdefault(key, {})[self._sequence] = end
+        self._windows[self._sequence] = _PrefixWindow(handle, keys, parent)
 
         # Register the new plan before releasing any pages shared with the old one.
         if parent is not None:
-            # A fork starts a separate history. Extending the old branch later
-            # must not release the common window retained by the new branch.
             anchor = self._windows[parent]
-            if anchor.child is not None:
-                self._windows[anchor.child].parent = None
-            anchor.child = self._sequence
+            anchor.extensions += 1
             previous = anchor.parent
+            # Only a linear extension can retire its grandparent. A fork protects it on every branch.
             if previous is not None:
-                self._drop(previous)
+                window = self._windows.get(previous)
+                if window is not None and window.extensions == 1:
+                    self._drop(previous)
         if len(self._windows) > self._MAX_WINDOWS:
             self._drop(next(iter(self._windows)))
 
     def _drop(self, seq: int) -> None:
         window = self._windows.pop(seq)
-        if window.child is not None:
-            self._windows[window.child].parent = None
         for key in window.keys:
             matches = self._index[key]
             del matches[seq]

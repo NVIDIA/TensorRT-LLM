@@ -392,6 +392,18 @@ class _GenerationAdmission:
         if failed:
             raise RuntimeError(f"Cannot determine generation KV capacity on ranks {failed}")
         if any(not row[0] or row[1:] != limits[0][1:] for row in limits):
+            if dist.tp_rank == 0:
+                reason = (
+                    "KV eviction is enabled. Set kv_cache_config.host_cache_size: 0 and "
+                    "disable lower cache tiers"
+                    if isinstance(cache, ErgoKVCacheManager) and cache.can_evict
+                    else "the ranks need compatible fixed GPU pools with block reuse disabled "
+                    "and enough space for a maximum-length request"
+                )
+                logger.warning_once(
+                    f"Ergo DEP16 is using prompt-only KV admission because {reason}.",
+                    key="ergo.dep16.prompt_only_admission",
+                )
             return None
         return replace(local, capacity=min(row[0] for row in limits))
 
