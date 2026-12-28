@@ -285,7 +285,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _ctx_decoder_held = False
     # A positive forward limit enables overlap prefetch.
     _prefetch_batch_size = 0
-    # Request ID and free GPU blocks before the last unsuccessful allocation.
+    # Request ID and free GPU blocks before the last GPU capacity rejection.
     _prefetch_floor: Optional[tuple[int, int]] = None
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
@@ -985,19 +985,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._prefetch_floor is not None and free <= self._prefetch_floor[1]:
             return ScheduleAction.SKIP
         action, _ = self._try_schedule_disagg_gen_init(req, budget)
-        if action is ScheduleAction.SCHEDULED:
-            remaining = self.kv_cache_manager.num_free_gpu_blocks()
-            if (
-                remaining >= self._prefetch_batch_size
-                and self.kv_cache_manager.prefetch_growth_fits(active_requests, remaining)
-            ):
-                self._prefetch_floor = None
-                return action
-            # A shrink can leave a remote-tail prefix pinned on a GPU-only worker.
-            self.release_context_admission(req)
-            action = ScheduleAction.SKIP
+        # Preparation can wait on host history or a completion ledger. Only
+        # back off on GPU free space after a GPU capacity check fails.
+        self._prefetch_floor = None
+        if action is not ScheduleAction.SCHEDULED:
+            return action
+        remaining = self.kv_cache_manager.num_free_gpu_blocks()
+        if remaining >= self._prefetch_batch_size and self.kv_cache_manager.prefetch_growth_fits(
+            active_requests, remaining
+        ):
+            return action
+        # A shrink can leave a remote-tail prefix pinned on a GPU-only worker.
+        self.release_context_admission(req)
         self._prefetch_floor = (req.py_request_id, free)
-        return action
+        return ScheduleAction.SKIP
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
@@ -2859,8 +2860,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req, self.kv_cache_manager, admitted=False
                 )
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
-            # A failed resize can still own a matched prefix. Release it before
-            # the retry floor can prevent a new admission attempt.
+            # A failed resize can still own a matched prefix that running decodes need.
             if self._prefetch_batch_size and self._holds_context_cache(req):
                 self.release_context_admission(req)
             return ScheduleAction.SKIP, 0

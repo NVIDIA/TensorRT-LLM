@@ -282,8 +282,19 @@ def test_prefetch_keeps_running_decodes_before_received_requests() -> None:
     assert ids(out.generation_requests) == [2, 0]
 
 
+def test_prefetch_retries_failed_preparation_without_more_gpu_space() -> None:
+    manager = make_kv_cache_manager()
+    manager.prepare_disagg_gen_init.side_effect = [False, True]
+    sched = make_scheduler(manager, max_batch_size=1)
+    sched.set_prefetch_batch_size(1)
+    requests = [make_gen_request(0), make_disagg_request(1)]
+    assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
+    assert ids(sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests) == [1]
+
+
 def test_prefetch_clears_allocation_floor_when_blocker_leaves() -> None:
-    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=lambda req: req.py_request_id != 1)
+    manager = make_kv_cache_manager()
+    manager.prefetch_growth_fits.side_effect = [False, True]
     sched = make_scheduler(manager, max_batch_size=1)
     sched.set_prefetch_batch_size(1)
     manager.num_free_gpu_blocks.return_value = 4
