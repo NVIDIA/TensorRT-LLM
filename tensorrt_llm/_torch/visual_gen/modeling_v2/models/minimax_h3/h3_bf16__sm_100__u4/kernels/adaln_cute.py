@@ -3,22 +3,19 @@
 
 # Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
 
-"""Blackwell SM100+ CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation (R3).
+"""Blackwell SM100+ CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation.
 
-Extends ``comb_v12`` SM100 CuTe-DSL ``gate_res_norm_mod`` (``D = 5376, eps = 1e-5,
-gate_col = 2, shift_col = 3, scale_col = 4``) with:
+Implements SM100 CuTe-DSL ``gate_res_norm_mod`` (``D = 5376, eps = 1e-5,
+gate_col = 2, shift_col = 3, scale_col = 4``) with configurable launch modes:
 - ``TRTLLM_H3_ADALN_MODE``:
-  * ``v1`` (default, Wave-4 verified winner): pre-barrier ``w/scale/shift`` load hoisting.
-  * ``stock``: original 1-row/CTA 224-thread SM100 kernel.
-  * ``v2``: 4-row CTA register-pinned ``w`` (retained for ABBA comparison).
-  * ``persist_w`` (R3): 3-warp (96-thread/CTA) persistent grid-strided kernel with
-    85.7% 256-bit vector bandwidth (3x ``v8`` + 1x ``v4``) and register-pinned ``w``
-    across rows at full occupancy.
-  * ``persist_smem`` (R3): 7-warp (224-thread/CTA) persistent grid-strided kernel
-    caching ``w`` once per CTA in 10.5 KB bank-conflict-free shared memory (3 SOA
-    16-byte chunks -> 0-way bank conflicts, zero live ``w`` register pressure).
-- ``TRTLLM_H3_ADALN_PF_MODE`` (R3): ``off`` (default, Wave-4 verified winner: -5.65%..-6.33%
-  latency / -3.31%..-3.76% energy across M=9216..9984), ``stock`` (``pf_dist=925``), ``auto``
+  * ``v1`` (default): pre-barrier ``w/scale/shift`` load hoisting.
+  * ``stock``: 1-row/CTA 224-thread SM100 kernel.
+  * ``v2``: 4-row CTA register-pinned ``w``.
+  * ``persist_w``: 3-warp (96-thread/CTA) persistent grid-strided kernel with
+    256-bit vector loads and register-pinned ``w`` across rows.
+  * ``persist_smem``: 7-warp (224-thread/CTA) persistent grid-strided kernel
+    caching ``w`` once per CTA in 10.5 KB bank-conflict-free shared memory.
+- ``TRTLLM_H3_ADALN_PF_MODE``: ``off`` (default), ``stock`` (``pf_dist=925``), ``auto``
   (``304`` for ``M <= 12288``, ``925`` for ``M > 12288``), or ``short`` (``304``).
 - ``TRTLLM_H3_ADALN_MINB`` (default ``5``) and ``TRTLLM_H3_ADALN_M_POLICY``
   (``first`` default | ``normal``).
@@ -104,11 +101,7 @@ def resolve_pf_dist(pf_mode: str, rows: int) -> int:
 
 
 def _resolve_adaln_runtime_cfg() -> tuple[str, int, bool, str]:
-    """Read R3 AdaLN runtime configuration from environment variables.
-
-    Wave-4 GB200 steady-state ABBA defaults: ``mode='v1'``, ``pf_mode='off'``
-    (-5.65%..-6.33% latency, -3.31%..-3.76% energy across M=9216..9984).
-    """
+    """Read AdaLN runtime configuration from environment variables (defaults: ``mode='v1'``, ``pf_mode='off'``)."""
     mode = os.environ.get("TRTLLM_H3_ADALN_MODE", "v1").strip().lower()
     if mode not in VALID_ADALN_MODES:
         mode = "v1"

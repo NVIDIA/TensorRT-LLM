@@ -138,7 +138,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         return cute.make_tensor(tensor.iterator, cute.make_layout(new_shape, stride=new_stride))
 
     class VaeGateUpSwiGLUW6:
-        """Wave-6 persistent warp-specialized 2-CTA FP16 tcgen05 GEMM + fused SwiGLU."""
+        """Persistent warp-specialized 2-CTA FP16 tcgen05 GEMM + fused SwiGLU."""
 
         def __init__(
             self,

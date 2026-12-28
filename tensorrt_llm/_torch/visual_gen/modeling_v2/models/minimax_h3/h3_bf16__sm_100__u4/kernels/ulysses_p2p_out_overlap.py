@@ -2574,21 +2574,16 @@ def _run_flashinfer_chunk(
         return out_buf
 
     if not is_layer_force_flashinfer(layer_idx) and can_use_dit_attn_cute(q, k, v, scale):
-        try:
-            return run_dit_attn_cute(
-                q,
-                k,
-                v,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=int(head_offset),
-                pre_certified=pre_certified,
-                pre_flags=pre_flags,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                f"H3UlyssesP2POutOverlap CuTe-DSL 2-CTA attn chunk failed; falling back to FlashInfer: {exc}"
-            )
+        return run_dit_attn_cute(
+            q,
+            k,
+            v,
+            scale,
+            layer_idx=layer_idx,
+            head_offset=int(head_offset),
+            pre_certified=pre_certified,
+            pre_flags=pre_flags,
+        )
     if (
         flashinfer_cute_dsl_sdpa_available()
         and q.is_cuda
@@ -2596,30 +2591,23 @@ def _run_flashinfer_chunk(
         and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and s_run >= FLASHINFER_CUTE_MIN_SEQ_LEN
     ):
-        try:
-            wrapper, _, _ = _get_fi_wrapper(
-                q.device, batch, s_run, num_heads, head_dim, q.dtype, scale
-            )
-            q_rag = (
-                q.view(batch * s_run, num_heads, head_dim)
-                if q.is_contiguous()
-                else q.contiguous().view(batch * s_run, num_heads, head_dim)
-            )
-            k_rag = (
-                k.view(batch * s_run, num_heads, head_dim)
-                if k.is_contiguous()
-                else k.contiguous().view(batch * s_run, num_heads, head_dim)
-            )
-            v_rag = (
-                v.view(batch * s_run, num_heads, head_dim)
-                if v.is_contiguous()
-                else v.contiguous().view(batch * s_run, num_heads, head_dim)
-            )
-            return wrapper.run(q_rag, k_rag, v_rag).view(batch, s_run, num_heads, head_dim)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                f"H3UlyssesP2POutOverlap FlashInfer chunk failed; falling back to PyTorch SDPA: {exc}"
-            )
+        wrapper, _, _ = _get_fi_wrapper(q.device, batch, s_run, num_heads, head_dim, q.dtype, scale)
+        q_rag = (
+            q.view(batch * s_run, num_heads, head_dim)
+            if q.is_contiguous()
+            else q.contiguous().view(batch * s_run, num_heads, head_dim)
+        )
+        k_rag = (
+            k.view(batch * s_run, num_heads, head_dim)
+            if k.is_contiguous()
+            else k.contiguous().view(batch * s_run, num_heads, head_dim)
+        )
+        v_rag = (
+            v.view(batch * s_run, num_heads, head_dim)
+            if v.is_contiguous()
+            else v.contiguous().view(batch * s_run, num_heads, head_dim)
+        )
+        return wrapper.run(q_rag, k_rag, v_rag).view(batch, s_run, num_heads, head_dim)
 
     out_bhsd = F.scaled_dot_product_attention(
         q.transpose(1, 2),
@@ -2726,10 +2714,9 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     can_ce = ce.available and (rank_offsets_i32 is None or rank_offsets_host is not None)
     use_p1_fix = _p1_fix_enabled()
     local_copy_mode = resolve_local_out_copy_mode()
-    # Round-3 Opt 1: when local_copy_mode == "ce_async" (default), ALL 4 peers (3 remote + local
-    # self) launch asynchronously on CE streams concurrently with Chunk-1 FMHA, eliminating the
-    # serialized Stream-7 LocalOutCopyV8 kernel. Set TRTLLM_H3_LOCAL_OUT_COPY_MODE=v8_stream7 to
-    # revert to the baseline Pillar-1 Stream-7 LocalOutCopyV8 path for clean ABBA comparison.
+    # When local_copy_mode == "ce_async" (default), all 4 peers (3 remote + local self) launch
+    # asynchronously on CE streams concurrently with Chunk-1 FMHA. Set
+    # TRTLLM_H3_LOCAL_OUT_COPY_MODE=v8_stream7 to select the Stream-7 LocalOutCopyV8 path.
     use_async_local_ce = can_ce and (local_copy_mode == "ce_async")
     skip_self_ce = (not use_async_local_ce) and use_p1_fix
     skip_pad_memset_ce = use_p1_fix or use_async_local_ce
@@ -2782,43 +2769,29 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                     mt_u = (int(local_rows) + 127) // 128
                     rank_m_tiles = (mt_u, mt_u, mt_u, mt_u)
                 if all(0 <= mt <= PRODUCER_NORM_MAX_M_TILES for mt in rank_m_tiles):
-                    try:
-                        prod_partials = ws.producer_norm_tensor(
-                            prod_slot,
-                            h_local,
-                            norm_byte_offset=prod_norm_off,
+                    prod_partials = ws.producer_norm_tensor(
+                        prod_slot,
+                        h_local,
+                        norm_byte_offset=prod_norm_off,
+                    )
+                    pre_flags0, pre_cert0, pre_flags1, pre_cert1 = (
+                        certify_dit_attn_split_chunks_from_producer(
+                            prod_partials,
+                            s_run,
+                            s_run,
+                            h0,
+                            h1,
+                            rank_m_tiles,
+                            s_k=s_run,
                         )
-                        pre_flags0, pre_cert0, pre_flags1, pre_cert1 = (
-                            certify_dit_attn_split_chunks_from_producer(
-                                prod_partials,
-                                s_run,
-                                s_run,
-                                h0,
-                                h1,
-                                rank_m_tiles,
-                                s_k=s_run,
-                            )
-                        )
-                        used_prod_cert = True
-                        _bump_r4_stat("split_cert_14h_producer")
-                    except Exception as exc:  # noqa: BLE001
-                        pre_flags0 = pre_cert0 = pre_flags1 = pre_cert1 = None
-                        used_prod_cert = False
-                        logger.warning(
-                            "H3UlyssesP2POutOverlap producer split-cert failed; "
-                            f"falling back to norm_partials split-cert: {exc}"
-                        )
+                    )
+                    used_prod_cert = True
+                    _bump_r4_stat("split_cert_14h_producer")
         if not used_prod_cert:
-            try:
-                pre_flags0, pre_cert0, pre_flags1, pre_cert1 = certify_dit_attn_split_chunks(
-                    q0_sl, k0_sl, q1_sl, k1_sl
-                )
-                _bump_r4_stat("split_cert_14h")
-            except Exception as exc:  # noqa: BLE001
-                pre_flags0 = pre_cert0 = pre_flags1 = pre_cert1 = None
-                logger.warning(
-                    f"H3UlyssesP2POutOverlap split-cert 14h failed; falling back to per-chunk cert: {exc}"
-                )
+            pre_flags0, pre_cert0, pre_flags1, pre_cert1 = certify_dit_attn_split_chunks(
+                q0_sl, k0_sl, q1_sl, k1_sl
+            )
+            _bump_r4_stat("split_cert_14h")
 
     # V10 B3_t2 Split-KV tail path: eliminates the 149th partial Q-tile wave across all local heads
     # when 1 <= s_run % 256 <= 32 (S in {37893, 37898, 37912}; S=37886 has remainder 254 -> passthrough).
@@ -2865,150 +2838,145 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 head_offset=dst_head_off1,
                 world_size=world_size,
             ):
-                try:
-                    out0_main = run_dit_attn_cute(
-                        q0_main,
-                        k0_sl,
-                        v0_sl,
-                        scale,
-                        layer_idx=layer_idx,
-                        head_offset=eff_head_offset,
+                out0_main = run_dit_attn_cute(
+                    q0_main,
+                    k0_sl,
+                    v0_sl,
+                    scale,
+                    layer_idx=layer_idx,
+                    head_offset=eff_head_offset,
+                )
+                ce.launch_async(
+                    out0_main,
+                    ptrs_host,
+                    ws.rank,
+                    local_rows,
+                    eff_head_offset,
+                    compute_stream,
+                    chunk_idx=0,
+                    rank_offsets_host=rank_offsets_host,
+                    skip_self=False,
+                    skip_pad_memset=True,
+                )
+                run_dit_attn_cute_static_p2p_scatter(
+                    q1_main,
+                    k1_sl,
+                    v1_sl,
+                    ptrs_gpu,
+                    r1_eff,
+                    r2_eff,
+                    r3_eff,
+                    s_main,
+                    ws.rank,
+                    dst_head_off1,
+                    eff_full_heads,
+                    scale,
+                    layer_idx=layer_idx,
+                )
+                q0_tail_3d = q0_sl[0, s_main:s_run]
+                k0_3d = k0_sl[0]
+                v0_3d = v0_sl[0]
+                q1_tail_3d = q1_sl[0, s_main:s_run]
+                k1_3d = k1_sl[0]
+                v1_3d = v1_sl[0]
+                if (
+                    _splitkv_tail_dual_enabled()
+                    and dst_head_off1 == eff_head_offset + h0
+                    and h0 > 0
+                    and h1 > 0
+                    and (q0_tail_3d.stride(0) % 128 == 0)
+                    and (q0_tail_3d.stride(1) % 128 == 0)
+                    and (k0_3d.stride(0) % 128 == 0)
+                    and (k0_3d.stride(1) % 128 == 0)
+                    and (v0_3d.stride(0) % 128 == 0)
+                    and (v0_3d.stride(1) % 128 == 0)
+                    and (q1_tail_3d.stride(0) % 128 == 0)
+                    and (q1_tail_3d.stride(1) % 128 == 0)
+                    and (k1_3d.stride(0) % 128 == 0)
+                    and (k1_3d.stride(1) % 128 == 0)
+                    and (v1_3d.stride(0) % 128 == 0)
+                    and (v1_3d.stride(1) % 128 == 0)
+                ):
+                    _launch_split_kv_tail_dual_p2p(
+                        q0_tail_3d,
+                        k0_3d,
+                        v0_3d,
+                        q1_tail_3d,
+                        k1_3d,
+                        v1_3d,
+                        h0=h0,
+                        h1=h1,
+                        ptrs_gpu=ptrs_gpu,
+                        s_main=s_main,
+                        r1=r1_eff,
+                        r2=r2_eff,
+                        r3=r3_eff,
+                        r4=r4_eff,
+                        dst_head_offset=eff_head_offset,
+                        full_heads=eff_full_heads,
+                        scale=scale,
                     )
-                    ce.launch_async(
-                        out0_main,
-                        ptrs_host,
-                        ws.rank,
-                        local_rows,
-                        eff_head_offset,
-                        compute_stream,
-                        chunk_idx=0,
-                        rank_offsets_host=rank_offsets_host,
-                        skip_self=False,
-                        skip_pad_memset=True,
+                    _bump_r4_stat("splitkv_tail_dual_b3t2")
+                elif (
+                    dst_head_off1 == eff_head_offset + h0
+                    and _are_contiguous_head_views(q0_sl, q1_sl, h0)
+                    and _are_contiguous_head_views(k0_sl, k1_sl, h0)
+                    and _are_contiguous_head_views(v0_sl, v1_sl, h0)
+                ):
+                    _launch_split_kv_tail_p2p(
+                        q0_tail_3d,
+                        k0_3d,
+                        v0_3d,
+                        num_heads=h0 + h1,
+                        ptrs_gpu=ptrs_gpu,
+                        s_main=s_main,
+                        r1=r1_eff,
+                        r2=r2_eff,
+                        r3=r3_eff,
+                        r4=r4_eff,
+                        dst_head_offset=eff_head_offset,
+                        full_heads=eff_full_heads,
+                        scale=scale,
                     )
-                    run_dit_attn_cute_static_p2p_scatter(
-                        q1_main,
-                        k1_sl,
-                        v1_sl,
-                        ptrs_gpu,
-                        r1_eff,
-                        r2_eff,
-                        r3_eff,
-                        s_main,
-                        ws.rank,
-                        dst_head_off1,
-                        eff_full_heads,
-                        scale,
-                        layer_idx=layer_idx,
+                else:
+                    _launch_split_kv_tail_p2p(
+                        q0_tail_3d,
+                        k0_3d,
+                        v0_3d,
+                        num_heads=h0,
+                        ptrs_gpu=ptrs_gpu,
+                        s_main=s_main,
+                        r1=r1_eff,
+                        r2=r2_eff,
+                        r3=r3_eff,
+                        r4=r4_eff,
+                        dst_head_offset=eff_head_offset,
+                        full_heads=eff_full_heads,
+                        scale=scale,
                     )
-                    q0_tail_3d = q0_sl[0, s_main:s_run]
-                    k0_3d = k0_sl[0]
-                    v0_3d = v0_sl[0]
-                    q1_tail_3d = q1_sl[0, s_main:s_run]
-                    k1_3d = k1_sl[0]
-                    v1_3d = v1_sl[0]
-                    if (
-                        _splitkv_tail_dual_enabled()
-                        and dst_head_off1 == eff_head_offset + h0
-                        and h0 > 0
-                        and h1 > 0
-                        and (q0_tail_3d.stride(0) % 128 == 0)
-                        and (q0_tail_3d.stride(1) % 128 == 0)
-                        and (k0_3d.stride(0) % 128 == 0)
-                        and (k0_3d.stride(1) % 128 == 0)
-                        and (v0_3d.stride(0) % 128 == 0)
-                        and (v0_3d.stride(1) % 128 == 0)
-                        and (q1_tail_3d.stride(0) % 128 == 0)
-                        and (q1_tail_3d.stride(1) % 128 == 0)
-                        and (k1_3d.stride(0) % 128 == 0)
-                        and (k1_3d.stride(1) % 128 == 0)
-                        and (v1_3d.stride(0) % 128 == 0)
-                        and (v1_3d.stride(1) % 128 == 0)
-                    ):
-                        _launch_split_kv_tail_dual_p2p(
-                            q0_tail_3d,
-                            k0_3d,
-                            v0_3d,
-                            q1_tail_3d,
-                            k1_3d,
-                            v1_3d,
-                            h0=h0,
-                            h1=h1,
-                            ptrs_gpu=ptrs_gpu,
-                            s_main=s_main,
-                            r1=r1_eff,
-                            r2=r2_eff,
-                            r3=r3_eff,
-                            r4=r4_eff,
-                            dst_head_offset=eff_head_offset,
-                            full_heads=eff_full_heads,
-                            scale=scale,
-                        )
-                        _bump_r4_stat("splitkv_tail_dual_b3t2")
-                    elif (
-                        dst_head_off1 == eff_head_offset + h0
-                        and _are_contiguous_head_views(q0_sl, q1_sl, h0)
-                        and _are_contiguous_head_views(k0_sl, k1_sl, h0)
-                        and _are_contiguous_head_views(v0_sl, v1_sl, h0)
-                    ):
-                        _launch_split_kv_tail_p2p(
-                            q0_tail_3d,
-                            k0_3d,
-                            v0_3d,
-                            num_heads=h0 + h1,
-                            ptrs_gpu=ptrs_gpu,
-                            s_main=s_main,
-                            r1=r1_eff,
-                            r2=r2_eff,
-                            r3=r3_eff,
-                            r4=r4_eff,
-                            dst_head_offset=eff_head_offset,
-                            full_heads=eff_full_heads,
-                            scale=scale,
-                        )
-                    else:
-                        _launch_split_kv_tail_p2p(
-                            q0_tail_3d,
-                            k0_3d,
-                            v0_3d,
-                            num_heads=h0,
-                            ptrs_gpu=ptrs_gpu,
-                            s_main=s_main,
-                            r1=r1_eff,
-                            r2=r2_eff,
-                            r3=r3_eff,
-                            r4=r4_eff,
-                            dst_head_offset=eff_head_offset,
-                            full_heads=eff_full_heads,
-                            scale=scale,
-                        )
-                        _launch_split_kv_tail_p2p(
-                            q1_tail_3d,
-                            k1_3d,
-                            v1_3d,
-                            num_heads=h1,
-                            ptrs_gpu=ptrs_gpu,
-                            s_main=s_main,
-                            r1=r1_eff,
-                            r2=r2_eff,
-                            r3=r3_eff,
-                            r4=r4_eff,
-                            dst_head_offset=dst_head_off1,
-                            full_heads=eff_full_heads,
-                            scale=scale,
-                        )
-                    ce.join_stream(compute_stream, chunk_idx=0, skip_self=False)
-                    if layer_idx >= 0:
-                        record_phase_b_end(group_name, layer_idx)
-                    ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
-                    if layer_idx >= 0:
-                        record_phase_a_start(group_name, layer_idx)
-                    _bump_r4_stat("splitkv_tail_b3t2")
-                    return dst_local
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3UlyssesP2POutOverlap Split-KV tail path failed ({exc}); falling back to standard overlap."
+                    _launch_split_kv_tail_p2p(
+                        q1_tail_3d,
+                        k1_3d,
+                        v1_3d,
+                        num_heads=h1,
+                        ptrs_gpu=ptrs_gpu,
+                        s_main=s_main,
+                        r1=r1_eff,
+                        r2=r2_eff,
+                        r3=r3_eff,
+                        r4=r4_eff,
+                        dst_head_offset=dst_head_off1,
+                        full_heads=eff_full_heads,
+                        scale=scale,
                     )
+                ce.join_stream(compute_stream, chunk_idx=0, skip_self=False)
+                if layer_idx >= 0:
+                    record_phase_b_end(group_name, layer_idx)
+                ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
+                if layer_idx >= 0:
+                    record_phase_a_start(group_name, layer_idx)
+                _bump_r4_stat("splitkv_tail_b3t2")
+                return dst_local
 
     # Chunk 0 FMHA on compute_stream.
     out0 = _run_flashinfer_chunk(
@@ -3077,30 +3045,23 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         r1_eff, r2_eff, r3_eff, r4_eff = _resolve_four_peer_boundaries(
             rank_offsets_host, local_rows
         )
-        try:
-            run_dit_attn_cute_static_p2p_scatter(
-                q1_sl,
-                k1_sl,
-                v1_sl,
-                ptrs_gpu,
-                r1_eff,
-                r2_eff,
-                r3_eff,
-                r4_eff,
-                ws.rank,
-                dst_head_off1,
-                eff_full_heads,
-                scale,
-                layer_idx=layer_idx,
-            )
-            used_direct_p2p_c1 = True
-            _bump_r4_stat("direct_p2p_c1")
-        except Exception as exc:  # noqa: BLE001
-            used_direct_p2p_c1 = False
-            logger.warning(
-                "H3UlyssesP2POutOverlap direct P2P epilogue scatter failed; "
-                f"falling back to Chunk-1 + PersistentV8: {exc}"
-            )
+        run_dit_attn_cute_static_p2p_scatter(
+            q1_sl,
+            k1_sl,
+            v1_sl,
+            ptrs_gpu,
+            r1_eff,
+            r2_eff,
+            r3_eff,
+            r4_eff,
+            ws.rank,
+            dst_head_off1,
+            eff_full_heads,
+            scale,
+            layer_idx=layer_idx,
+        )
+        used_direct_p2p_c1 = True
+        _bump_r4_stat("direct_p2p_c1")
 
     if (
         not used_direct_p2p_c1
@@ -3123,33 +3084,26 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         )
         covered_rows = ((s_run + 511) // 512) * 512
         if r4_eff <= covered_rows:
-            try:
-                run_dit_attn_cute_runtime_p2p_scatter(
-                    q1_sl,
-                    k1_sl,
-                    v1_sl,
-                    ptrs_gpu,
-                    r1_eff,
-                    r2_eff,
-                    r3_eff,
-                    r4_eff,
-                    ws.rank,
-                    dst_head_off1,
-                    eff_full_heads,
-                    scale,
-                    layer_idx=layer_idx,
-                    head_offset=dst_head_off1,
-                    pre_certified=pre_cert1,
-                    pre_flags=pre_flags1,
-                )
-                used_direct_p2p_c1 = True
-                _bump_r4_stat("runtime_direct_p2p_c1")
-            except Exception as exc:  # noqa: BLE001
-                used_direct_p2p_c1 = False
-                logger.warning(
-                    "H3UlyssesP2POutOverlap runtime direct P2P epilogue scatter failed; "
-                    f"falling back to Chunk-1 + PersistentV8: {exc}"
-                )
+            run_dit_attn_cute_runtime_p2p_scatter(
+                q1_sl,
+                k1_sl,
+                v1_sl,
+                ptrs_gpu,
+                r1_eff,
+                r2_eff,
+                r3_eff,
+                r4_eff,
+                ws.rank,
+                dst_head_off1,
+                eff_full_heads,
+                scale,
+                layer_idx=layer_idx,
+                head_offset=dst_head_off1,
+                pre_certified=pre_cert1,
+                pre_flags=pre_flags1,
+            )
+            used_direct_p2p_c1 = True
+            _bump_r4_stat("runtime_direct_p2p_c1")
 
     if not used_direct_p2p_c1:
         # Chunk 1 FMHA on compute_stream (runs concurrently with CE DMA of Chunk 0!).
@@ -4175,30 +4129,23 @@ def _run_ulysses_fmha_p2p_out_overlap_paired_entry(
             r1_eff, r2_eff, r3_eff, r4_eff = _resolve_four_peer_boundaries(
                 rank_offsets_host, local_rows
             )
-            try:
-                run_dit_attn_cute_static_p2p_scatter(
-                    q1_sl,
-                    k1_sl,
-                    v1_sl,
-                    ptrs_gpu,
-                    r1_eff,
-                    r2_eff,
-                    r3_eff,
-                    r4_eff,
-                    ws.rank,
-                    dst_head_off1,
-                    eff_full_heads,
-                    scale,
-                    layer_idx=layer_idx,
-                )
-                used_direct_p2p_c1 = True
-                _bump_r4_stat("direct_p2p_c1_paired")
-            except Exception as exc:  # noqa: BLE001
-                used_direct_p2p_c1 = False
-                logger.warning(
-                    "H3UlyssesP2POutOverlap paired direct P2P epilogue scatter failed; "
-                    f"falling back to Chunk-1 + PersistentV8: {exc}"
-                )
+            run_dit_attn_cute_static_p2p_scatter(
+                q1_sl,
+                k1_sl,
+                v1_sl,
+                ptrs_gpu,
+                r1_eff,
+                r2_eff,
+                r3_eff,
+                r4_eff,
+                ws.rank,
+                dst_head_off1,
+                eff_full_heads,
+                scale,
+                layer_idx=layer_idx,
+            )
+            used_direct_p2p_c1 = True
+            _bump_r4_stat("direct_p2p_c1_paired")
         if (
             not used_direct_p2p_c1
             and mode != "ce4"
@@ -4220,31 +4167,24 @@ def _run_ulysses_fmha_p2p_out_overlap_paired_entry(
             )
             covered_rows = ((s_run + 511) // 512) * 512
             if r4_eff <= covered_rows:
-                try:
-                    run_dit_attn_cute_runtime_p2p_scatter(
-                        q1_sl,
-                        k1_sl,
-                        v1_sl,
-                        ptrs_gpu,
-                        r1_eff,
-                        r2_eff,
-                        r3_eff,
-                        r4_eff,
-                        ws.rank,
-                        dst_head_off1,
-                        eff_full_heads,
-                        scale,
-                        layer_idx=layer_idx,
-                        head_offset=dst_head_off1,
-                    )
-                    used_direct_p2p_c1 = True
-                    _bump_r4_stat("runtime_direct_p2p_c1_paired")
-                except Exception as exc:  # noqa: BLE001
-                    used_direct_p2p_c1 = False
-                    logger.warning(
-                        "H3UlyssesP2POutOverlap paired runtime direct P2P epilogue scatter failed; "
-                        f"falling back to Chunk-1 + PersistentV8: {exc}"
-                    )
+                run_dit_attn_cute_runtime_p2p_scatter(
+                    q1_sl,
+                    k1_sl,
+                    v1_sl,
+                    ptrs_gpu,
+                    r1_eff,
+                    r2_eff,
+                    r3_eff,
+                    r4_eff,
+                    ws.rank,
+                    dst_head_off1,
+                    eff_full_heads,
+                    scale,
+                    layer_idx=layer_idx,
+                    head_offset=dst_head_off1,
+                )
+                used_direct_p2p_c1 = True
+                _bump_r4_stat("runtime_direct_p2p_c1_paired")
         if not used_direct_p2p_c1:
             out1 = _run_flashinfer_chunk(
                 qkv_c1,

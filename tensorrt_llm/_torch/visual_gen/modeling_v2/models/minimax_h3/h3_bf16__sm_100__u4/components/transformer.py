@@ -1135,8 +1135,8 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         step_context: Any = None,
         pre_refined_text_embeds: Optional[torch.Tensor] = None,
     ) -> MiniMaxH3StaticContext:
-        del step_context
         """Project/refine text and build RoPE once for an entire request."""
+        del step_context
         self.reset_closed_loop_step_counter()
         if pre_refined_text_embeds is not None:
             text_embeds = pre_refined_text_embeds

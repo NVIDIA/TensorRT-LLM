@@ -1684,24 +1684,17 @@ def u2_qkv_qk_norm_rope_ce(
                     if rank == 0
                     else (q_peer_dst, q_local, k_peer_dst, k_local, v_peer_dst, v_local)
                 )
-                try:
-                    ok_pf = run_u2_peer_first_into(
-                        x,
-                        weight,
-                        weight_q,
-                        weight_k,
-                        cos,
-                        sin,
-                        *outs_dp,
-                        peer_half=peer,
-                        split_heads=r_h0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3 Ulysses-2 peer-first QKV kernel raised on rank {rank} ({exc}); "
-                        f"completing CE exchange on slot {slot}."
-                    )
-                    ok_pf = False
+                ok_pf = run_u2_peer_first_into(
+                    x,
+                    weight,
+                    weight_q,
+                    weight_k,
+                    cos,
+                    sin,
+                    *outs_dp,
+                    peer_half=peer,
+                    split_heads=r_h0,
+                )
                 if ok_pf:
                     pool.barrier(channel=slot)
                     return qkv_full
@@ -1714,16 +1707,9 @@ def u2_qkv_qk_norm_rope_ce(
             ):
                 compute_stream = torch.cuda.current_stream(x.device)
                 ce_stream = pool.ce_stream
-                try:
-                    ok_peer_half = run_u2_half_into(
-                        x, weight, weight_q, weight_k, cos, sin, q_send, k_send, v_send, peer
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3 Ulysses-2 head-split peer QKV raised on rank {rank} ({exc}); "
-                        f"falling back on slot {slot}."
-                    )
-                    ok_peer_half = False
+                ok_peer_half = run_u2_half_into(
+                    x, weight, weight_q, weight_k, cos, sin, q_send, k_send, v_send, peer
+                )
                 if ok_peer_half:
                     ev_ready = pool.ev_qkv_ready[0]
                     ev_ready.record(compute_stream)
@@ -1737,16 +1723,9 @@ def u2_qkv_qk_norm_rope_ce(
                             pool.barrier(channel=slot)
                         pool.ev_qkv_done.record(ce_stream)
 
-                    try:
-                        ok_local_half = run_u2_half_into(
-                            x, weight, weight_q, weight_k, cos, sin, q_local, k_local, v_local, rank
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            f"H3 Ulysses-2 head-split local QKV raised on rank {rank} ({exc}); "
-                            f"falling back on slot {slot}."
-                        )
-                        ok_local_half = False
+                    ok_local_half = run_u2_half_into(
+                        x, weight, weight_q, weight_k, cos, sin, q_local, k_local, v_local, rank
+                    )
                     if ok_local_half:
                         compute_stream.wait_event(pool.ev_qkv_done)
                         if not use_ce_barrier:
@@ -1801,22 +1780,15 @@ def u2_qkv_qk_norm_rope_ce(
                         else:
                             outs_c = (q_s_c, q_loc_c, k_s_c, k_loc_c, v_s_c, v_loc_c)
 
-                        try:
-                            chunk_ok = run_u2_into(
-                                x.narrow(0, row_start, m_c),
-                                weight,
-                                weight_q,
-                                weight_k,
-                                cos.narrow(0, row_start, m_c),
-                                sin.narrow(0, row_start, m_c),
-                                *outs_c,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                f"H3 Ulysses-2 msplit QKV raised on rank {rank} ({exc}); "
-                                f"falling back on slot {slot}."
-                            )
-                            chunk_ok = False
+                        chunk_ok = run_u2_into(
+                            x.narrow(0, row_start, m_c),
+                            weight,
+                            weight_q,
+                            weight_k,
+                            cos.narrow(0, row_start, m_c),
+                            sin.narrow(0, row_start, m_c),
+                            *outs_c,
+                        )
                         if not chunk_ok:
                             all_ok = False
                             break
@@ -1850,16 +1822,7 @@ def u2_qkv_qk_norm_rope_ce(
                     k0, k1 = k_send, k_local
                     v0, v1 = v_send, v_local
 
-                try:
-                    ok_u2 = run_u2_into(
-                        x, weight, weight_q, weight_k, cos, sin, q0, q1, k0, k1, v0, v1
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3 Ulysses-2 QKV kernel raised on rank {rank} ({exc}); "
-                        f"completing CE exchange on slot {slot}."
-                    )
-                    ok_u2 = False
+                ok_u2 = run_u2_into(x, weight, weight_q, weight_k, cos, sin, q0, q1, k0, k1, v0, v1)
                 if ok_u2:
                     pq_u8.copy_(sq_u8)
                     pk_u8.copy_(sk_u8)
@@ -2039,27 +2002,20 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
                     if rank == 0
                     else (q_peer_dst, q_local, k_peer_dst, k_local, v_peer_dst, v_local)
                 )
-                try:
-                    ok_pf_norm = run_u2_peer_first_norm_into(
-                        x,
-                        weight,
-                        weight_q,
-                        weight_k,
-                        cos,
-                        sin,
-                        *outs_dp,
-                        local_norm_self_f32,
-                        send_norm_f32,
-                        peer,
-                        valid_local_rows,
-                        split_heads=r_h0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3 Ulysses-2 peer-first QKV+norm raised on rank {rank} ({exc}); "
-                        f"falling back on reserved slot {slot}."
-                    )
-                    ok_pf_norm = False
+                ok_pf_norm = run_u2_peer_first_norm_into(
+                    x,
+                    weight,
+                    weight_q,
+                    weight_k,
+                    cos,
+                    sin,
+                    *outs_dp,
+                    local_norm_self_f32,
+                    send_norm_f32,
+                    peer,
+                    valid_local_rows,
+                    split_heads=r_h0,
+                )
                 if ok_pf_norm:
                     if _U2_SM_P2P_NORM_COPY and not capturing and u2_comm_sync_cute_available():
                         run_sm_p2p_copy_norm_512b(
@@ -2077,27 +2033,20 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
             if is_symmetric and qkv_qk_rope_u2_half_norm_cute_available():
                 tmp_send_norm = torch.zeros((2, HALF_HEADS), dtype=torch.float32, device=x.device)
                 tmp_local_norm = torch.zeros((2, HALF_HEADS), dtype=torch.float32, device=x.device)
-                try:
-                    ok_half_peer = run_u2_half_norm_into(
-                        x,
-                        weight,
-                        weight_q,
-                        weight_k,
-                        cos,
-                        sin,
-                        q_send,
-                        k_send,
-                        v_send,
-                        tmp_send_norm,
-                        peer,
-                        valid_local_rows,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"H3 Ulysses-2 half-norm peer QKV raised on rank {rank} ({exc}); "
-                        f"falling back on reserved slot {slot}."
-                    )
-                    ok_half_peer = False
+                ok_half_peer = run_u2_half_norm_into(
+                    x,
+                    weight,
+                    weight_q,
+                    weight_k,
+                    cos,
+                    sin,
+                    q_send,
+                    k_send,
+                    v_send,
+                    tmp_send_norm,
+                    peer,
+                    valid_local_rows,
+                )
                 if ok_half_peer:
                     send_norm_f32[:, :HALF_HEADS].copy_(tmp_send_norm)
                     ev_ready = pool.ev_qkv_ready[0]
@@ -2113,27 +2062,20 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
                             pool.barrier(channel=slot)
                         pool.ev_qkv_done.record(ce_stream)
 
-                    try:
-                        ok_half_local = run_u2_half_norm_into(
-                            x,
-                            weight,
-                            weight_q,
-                            weight_k,
-                            cos,
-                            sin,
-                            q_local,
-                            k_local,
-                            v_local,
-                            tmp_local_norm,
-                            rank,
-                            valid_local_rows,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            f"H3 Ulysses-2 half-norm local QKV raised on rank {rank} ({exc}); "
-                            f"falling back on reserved slot {slot}."
-                        )
-                        ok_half_local = False
+                    ok_half_local = run_u2_half_norm_into(
+                        x,
+                        weight,
+                        weight_q,
+                        weight_k,
+                        cos,
+                        sin,
+                        q_local,
+                        k_local,
+                        v_local,
+                        tmp_local_norm,
+                        rank,
+                        valid_local_rows,
+                    )
                     if ok_half_local:
                         local_norm_self_f32[:, :HALF_HEADS].copy_(tmp_local_norm)
                         pool._send_norm_dirty[slot & 1] = True

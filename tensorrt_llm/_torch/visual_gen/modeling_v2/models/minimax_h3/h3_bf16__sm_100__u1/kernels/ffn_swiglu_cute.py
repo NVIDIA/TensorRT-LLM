@@ -33,7 +33,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 try:
     from .....catalog.gemm.gate_up_swiglu_quack import (
@@ -1212,10 +1211,7 @@ def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
         and weight.dtype == torch.bfloat16
         and gate_up_swiglu_quack_shape_ok(x.shape[1], weight.shape[0] // 2)
     ):
-        try:
-            return gate_up_swiglu_quack_bf16(x, weight)
-        except Exception as exc:
-            logger.warning(f"QuACK gemm_act fallback failed. Using unfused BF16 SwiGLU: {exc}")
+        return gate_up_swiglu_quack_bf16(x, weight)
     gate, up = F.linear(x, weight).chunk(2, dim=-1)
     return F.silu(gate) * up
 

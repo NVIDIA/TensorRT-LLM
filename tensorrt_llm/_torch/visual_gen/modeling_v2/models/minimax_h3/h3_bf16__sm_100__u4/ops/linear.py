@@ -119,7 +119,6 @@ _DEFAULT_SM100_NUM_SMS = 152
 _AUTO_TACTIC = "__auto__"
 _REGISTERED_TO_OUT_ROWS: set[int] = set()
 _REGISTERED_GEMM_SHAPES: dict[tuple[int, int, int], str] = {}
-_TUNABLE_UNAVAILABLE = False
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -350,7 +349,6 @@ def register_h3_gemm_tunable_tactic(
     explicitly registered shapes use pinned tactics while all other projections remain on stock
     ``F.linear`` with zero online tuning overhead.
     """
-    global _TUNABLE_UNAVAILABLE
     n_i, rows, k_i = int(n), int(m), int(k)
     if not tactic_name or rows < int(min_rows) or rows > int(max_rows):
         return False
@@ -364,11 +362,10 @@ def register_h3_gemm_tunable_tactic(
             f"ignoring conflicting tactic {tactic_name} (TunableOp uses first-entry-wins)."
         )
         return False
-    if _TUNABLE_UNAVAILABLE or not torch.cuda.is_available() or get_sm_version() != 100:
+    if not torch.cuda.is_available() or get_sm_version() != 100:
         return False
     tun = getattr(torch.cuda, "tunable", None)
     if tun is None or not hasattr(tun, "read_file") or not hasattr(tun, "get_validators"):
-        _TUNABLE_UNAVAILABLE = True
         return False
     try:
         tun.tuning_enable(False)
@@ -406,8 +403,7 @@ def register_h3_gemm_tunable_tactic(
             f"(N={n_i}, K={k_i}); using stock BLAS."
         )
         return False
-    except Exception as exc:  # noqa: BLE001
-        _TUNABLE_UNAVAILABLE = True
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.warning(f"{label}: unavailable ({type(exc).__name__}: {exc}); using stock BLAS.")
         return False
 

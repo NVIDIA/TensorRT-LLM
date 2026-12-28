@@ -14,7 +14,6 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _FLASH_ATTN_VARLEN_FN: Any = None
-_STRIDED_QKV_SUPPORTED: bool | None = None
 _VARLEN_FWD: Any = None
 _FLASH_ATTN_RESOLVED = False
 
@@ -63,13 +62,10 @@ def _call_flash_attn_varlen(
     offsets: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    global _STRIDED_QKV_SUPPORTED
     fn = _get_flash_attn_varlen_fn()
     seq_len = int(q.shape[0])
-    if _STRIDED_QKV_SUPPORTED is False:
-        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     try:
-        out = fn(
+        return fn(
             q,
             k,
             v,
@@ -83,15 +79,9 @@ def _call_flash_attn_varlen(
             deterministic=False,
             return_attn_probs=False,
         )
-        if _STRIDED_QKV_SUPPORTED is None and not (
-            q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
-        ):
-            _STRIDED_QKV_SUPPORTED = True
-        return out
     except RuntimeError:
         if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
             raise
-        _STRIDED_QKV_SUPPORTED = False
         return fn(
             q.contiguous(),
             k.contiguous(),

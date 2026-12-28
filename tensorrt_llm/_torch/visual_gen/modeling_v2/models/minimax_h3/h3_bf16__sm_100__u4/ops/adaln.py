@@ -23,12 +23,7 @@ _ADALN_FINAL_CUTE_ENABLED = os.environ.get(
 
 
 def step_boundary_fp32_pack_enabled(env: dict[str, str] | None = None) -> bool:
-    """Return True when Block-0 fused FP32->BF16 + AdaLN pack entry is enabled.
-
-    Wave-4 GB200 steady-state ABBA verified -20.0%..-21.3% latency and -15.0%..-15.5%
-    energy across M=9216..9984 with bit-exact x_bf16 output; ON by default
-    (opt-out via ``TRTLLM_H3_STEP_BOUNDARY_FP32_PACK=0``).
-    """
+    """Return True when Block-0 fused FP32->BF16 + AdaLN pack entry is enabled (default ON)."""
     src = os.environ if env is None else env
     raw = src.get("TRTLLM_H3_STEP_BOUNDARY_FP32_PACK", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")

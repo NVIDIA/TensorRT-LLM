@@ -312,7 +312,7 @@ def detect_blend_mode(vae_obj, device: Union[torch.device, str] = "cpu") -> str:
 
 
 # =============================================================================
-# 3. Wave-6 Triton Kernels
+# 3. Triton Post-Stitch Kernels
 # =============================================================================
 
 if _TRITON_AVAILABLE:

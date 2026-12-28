@@ -1201,8 +1201,8 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         *,
         step_context: Any = None,
     ) -> MiniMaxH3StaticContext:
-        del step_context
         """Project/refine text and build RoPE once for an entire request."""
+        del step_context
         text_embeds = self.context_embedder(encoder_hidden_states.to(self.context_embedder.dtype))
         text_embeds = self.token_refiner(text_embeds)
         return MiniMaxH3StaticContext(

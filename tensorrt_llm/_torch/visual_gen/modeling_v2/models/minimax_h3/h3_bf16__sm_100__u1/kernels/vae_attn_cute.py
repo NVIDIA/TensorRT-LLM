@@ -24,14 +24,14 @@ _FA4_IMPORT_ATTEMPTED: bool = False
 
 
 def _get_fa4_fwd():
-    """Lazily resolve FlashAttention-4 CuTe-DSL forward through the V2 catalog module."""
+    """Lazily resolve third-party FlashAttention-4 CuTe-DSL forward."""
     global _FA4_FWD, _FA4_IMPORT_ATTEMPTED
     if not _FA4_IMPORT_ATTEMPTED:
         _FA4_IMPORT_ATTEMPTED = True
         try:
-            from .....catalog.attention import flash_attention_4 as _catalog_fa4
+            from flash_attn.cute.interface import _flash_attn_fwd
 
-            _FA4_FWD = getattr(_catalog_fa4, "_flash_attn_fwd", None)
+            _FA4_FWD = _flash_attn_fwd
         except (AttributeError, ImportError, OSError):
             _FA4_FWD = None
     return _FA4_FWD

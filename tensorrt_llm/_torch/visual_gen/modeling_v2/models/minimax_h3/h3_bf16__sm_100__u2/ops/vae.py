@@ -46,21 +46,15 @@ from ..kernels.vae_qkv_qk_rope_cute import (
     vae_qkv_qk_rope_cute_available,
 )
 
-_FA4_CACHE: tuple[bool, object, object] = (False, None, None)
-
 
 def _get_catalog_fa4():
-    global _FA4_CACHE
-    loaded, fa4_mod, cat_fa4 = _FA4_CACHE
-    if not loaded:
-        try:
-            from .....catalog.attention import flash_attention_4 as fa4_mod
-            from .....catalog.attention.flash_attention_4 import flash_attention_4 as cat_fa4
-        except (AttributeError, ImportError, OSError):
-            fa4_mod = None
-            cat_fa4 = None
-        _FA4_CACHE = (True, fa4_mod, cat_fa4)
-    return fa4_mod, cat_fa4
+    try:
+        from flash_attn.cute.interface import _flash_attn_fwd
+
+        from .....catalog.attention.flash_attention_4 import flash_attention_4 as cat_fa4
+    except (AttributeError, ImportError, OSError):
+        return None, None
+    return _flash_attn_fwd, cat_fa4
 
 
 def _apply_vae_qk_norm_rope_ref(
@@ -655,11 +649,10 @@ class H3VaeFlashAttention4(OpWrapper):
     )
 
     def available(self) -> bool:
-        fa4_mod, cat_fa4 = _get_catalog_fa4()
+        fa4_fwd, cat_fa4 = _get_catalog_fa4()
         return (
             cat_fa4 is not None
-            and fa4_mod is not None
-            and getattr(fa4_mod, "_flash_attn_fwd", None) is not None
+            and fa4_fwd is not None
             and torch.cuda.is_available()
             and get_sm_version() == 100
         )

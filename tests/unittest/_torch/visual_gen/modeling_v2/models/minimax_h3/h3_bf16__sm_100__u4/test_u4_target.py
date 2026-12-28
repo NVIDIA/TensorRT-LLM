@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels.vae_swiglu_cute import (
+    VAE_SWIGLU_K_DIM,
+    VAE_SWIGLU_N_DIM,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.ops import (
     adaln,
     qkv_qk_rope,
@@ -16,29 +21,21 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.pipeline import (
     MiniMaxH3Bf16Sm100U4Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
+    HEAD_DIM,
+    K_DIM,
+    N_QKV,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
-pytestmark = pytest.mark.cpu_only
 
-_U4_OPS_CELLS = [
-    ("adaln", adaln.norm_mod.CELLS),
-    ("qkv_qk_rope", qkv_qk_rope.h3_qkv_qk_norm_rope.CELLS),
-    ("ulysses_qkv", ulysses_qkv.h3_ulysses_p2p_out_overlap.CELLS),
-    ("vae", vae.h3_vae_gate_up_swiglu.CELLS),
-]
+def _is_sm100() -> bool:
+    return torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-@pytest.mark.parametrize(
-    ("name", "cells"), _U4_OPS_CELLS, ids=lambda x: x if isinstance(x, str) else ""
-)
-def test_u4_ops_declare_nonempty_cells(name: str, cells) -> None:
-    assert name
-    assert len(cells) >= 1
-    for cell in cells:
-        assert cell.why and isinstance(cell.spec, dict)
-
-
+@pytest.mark.cpu_only
 def test_u4_pipeline_subclasses_family_base_and_preserves_audio_concurrent_route() -> None:
     assert MiniMaxH3Bf16Sm100U4Pipeline.__bases__ == (H3PipelineBase,)
     cfg = DiffusionPipelineConfig(
@@ -65,11 +62,111 @@ def test_u4_pipeline_subclasses_family_base_and_preserves_audio_concurrent_route
     )
 
 
-def test_u4_vae_gate_up_swiglu_reference_uses_true_fp32_matmul() -> None:
+@pytest.mark.cpu_only
+def test_u4_adaln_qkv_ulysses_and_vae_contracts_and_references() -> None:
+    assert adaln.norm_mod.CELLS
+    assert qkv_qk_rope.h3_qkv_qk_norm_rope.CELLS
+    assert ulysses_qkv.h3_ulysses_p2p_out_overlap.CELLS
+    assert vae.h3_vae_gate_up_swiglu.CELLS
+    assert vae.h3_vae_attention.CELLS
+
+    # AdaLN FP32-in validation & reference
+    x_f32 = torch.randn(1, 8, 16, dtype=torch.float32)
+    w = torch.ones(16, dtype=torch.bfloat16)
+    mod = torch.zeros(2, 6 * 16, dtype=torch.bfloat16)
+    idx = torch.zeros(8, dtype=torch.long)
+    adaln.norm_mod_fp32_in.is_valid(x_f32, w, mod, idx, 1e-5, 1, 0)
+    with pytest.raises(AssertionError):
+        adaln.norm_mod_fp32_in.is_valid(x_f32.to(torch.bfloat16), w, mod, idx, 1e-5, 1, 0)
+    x_bf16, norm_out = adaln.norm_mod_fp32_in.reference(x_f32, w, mod, idx, 1e-5, 1, 0)
+    assert x_bf16.dtype == torch.bfloat16 and norm_out.shape == x_f32.shape
+
+    # 4-rank Ulysses QKV gather -> out scatter round-trip reference
+    per_rank = [
+        tuple(torch.randn(1, 3, 8, 4, dtype=torch.bfloat16) for _ in range(3)) for _ in range(4)
+    ]
+    gathered = [
+        ulysses_qkv.ulysses_qkv_all_to_all.reference(per_rank, rank=r, hnd=False)[0]
+        for r in range(4)
+    ]
+    for r in range(4):
+        assert gathered[r].shape == (1, 12, 2, 4)
+        scattered = ulysses_qkv.h3_ulysses_p2p_out.reference(
+            gathered, rank=r, heads_first=False, local_rows=3
+        )
+        assert torch.equal(scattered, per_rank[r][0])
+
+    # VAE SwiGLU reference uses true FP32 matmul and [up; gate] split
     x = torch.randn(2, 4, 16, dtype=torch.float16)
     weight = torch.randn(32, 16, dtype=torch.float16)
     bias = torch.randn(32, dtype=torch.float16)
     out = vae.h3_vae_gate_up_swiglu.reference(x, weight, bias)
-    assert out.shape == (2, 4, 16)
-    assert out.dtype == torch.float16
-    assert torch.isfinite(out).all()
+    lin = F.linear(x.float(), weight.float(), bias.float())
+    up, gate = lin.chunk(2, dim=-1)
+    torch.testing.assert_close(out, (up * F.silu(gate)).to(torch.float16), atol=1e-3, rtol=1e-3)
+    with pytest.raises(AssertionError):
+        vae.h3_vae_gate_up_swiglu.is_valid(x, weight, bias)
+
+    # VAE unpatchify & uint8 postprocess references
+    u_in = torch.randn(1, 4, 3 * 2 * 2 * 2, dtype=torch.float16)
+    u_out = vae.h3_vae_unpatchify_fp16.reference(u_in, 1, 2, 2, 3, 2, 2, 2)
+    assert u_out.shape == (1, 3, 2, 4, 4) and u_out.dtype == torch.float16
+    assert vae.h3_vae_video_to_uint8.can_use(u_out) is False  # CPU rejected
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
+    torch.manual_seed(2)
+    dev = torch.device("cuda")
+
+    # 1. AdaLN norm_mod & norm_mod_fp32_in
+    x_f32 = torch.randn(1, 64, 5376, device=dev, dtype=torch.float32) * 0.2
+    w = torch.ones(5376, device=dev, dtype=torch.bfloat16)
+    mod = torch.randn(2, 6 * 5376, device=dev, dtype=torch.bfloat16) * 0.05
+    idx = torch.zeros(64, device=dev, dtype=torch.long)
+    x_b, n_o = adaln.norm_mod_fp32_in(x_f32, w, mod, idx, 1e-5, 1, 0)
+    x_br, n_r = adaln.norm_mod_fp32_in.reference(x_f32, w, mod, idx, 1e-5, 1, 0)
+    assert torch.equal(x_b, x_br)
+    torch.testing.assert_close(n_o, n_r, atol=2.5e-2, rtol=2.5e-2)
+
+    # 2. Fused QKV + QK-Norm + RoPE
+    qx = torch.randn(128, K_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+    qw = torch.randn(N_QKV, K_DIM, device=dev, dtype=torch.bfloat16) * 0.02
+    nq = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    nk = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    ang = torch.linspace(0.0, 1.0, 128 * HEAD_DIM, device=dev, dtype=torch.float32).view(
+        128, HEAD_DIM
+    )
+    cos, sin = torch.cos(ang), torch.sin(ang)
+    qkv_qk_rope.h3_qkv_qk_norm_rope.is_valid(qx, qw, nq, nk, cos, sin)
+    q_o, k_o, v_o = qkv_qk_rope.h3_qkv_qk_norm_rope(qx, qw, nq, nk, cos, sin)
+    q_r, k_r, v_r = qkv_qk_rope.h3_qkv_qk_norm_rope.reference(qx, qw, nq, nk, cos, sin)
+    torch.testing.assert_close(q_o, q_r, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k_o, k_r, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(v_o, v_r, atol=3e-2, rtol=3e-2)
+
+    # 3. VAE Gate+Up+SwiGLU & VAE Attention & VideoToUint8
+    vx = torch.randn(1, 256, VAE_SWIGLU_K_DIM, device=dev, dtype=torch.float16) * 0.1
+    vw = torch.randn(VAE_SWIGLU_N_DIM, VAE_SWIGLU_K_DIM, device=dev, dtype=torch.float16) * 0.02
+    vb = torch.randn(VAE_SWIGLU_N_DIM, device=dev, dtype=torch.float16) * 0.01
+    vae.h3_vae_gate_up_swiglu.is_valid(vx, vw, vb)
+    sw_o = vae.h3_vae_gate_up_swiglu(vx, vw, vb)
+    sw_r = vae.h3_vae_gate_up_swiglu.reference(vx, vw, vb)
+    torch.testing.assert_close(sw_o, sw_r, atol=3e-2, rtol=3e-2)
+
+    aq = torch.randn(1, 256, 32, 64, device=dev, dtype=torch.float16) * 0.2
+    ak = torch.randn(1, 256, 32, 64, device=dev, dtype=torch.float16) * 0.2
+    av = torch.randn(1, 256, 32, 64, device=dev, dtype=torch.float16) * 0.2
+    vae.h3_vae_attention.is_valid(aq, ak, av)
+    torch.testing.assert_close(
+        vae.h3_vae_attention(aq, ak, av),
+        vae.h3_vae_attention.reference(aq, ak, av),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    vid = torch.randn(1, 3, 4, 32, 32, device=dev, dtype=torch.float16)
+    vae.h3_vae_video_to_uint8.is_valid(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    u8_o = vae.h3_vae_video_to_uint8(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    u8_r = vae.h3_vae_video_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1

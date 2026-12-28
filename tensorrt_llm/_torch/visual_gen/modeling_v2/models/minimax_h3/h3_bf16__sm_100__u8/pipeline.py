@@ -343,6 +343,8 @@ def _matches_u8_topology(config: DiffusionPipelineConfig) -> bool:
         or getattr(parallel, "parallel_vae_split_dim", "width") != "width"
         or getattr(parallel, "text_encoder_tp_size", 1) != _TARGET_TEXT_ENCODER_TP_SIZE
         or getattr(parallel, "async_ulysses", False)
+        or getattr(parallel, "ulysses_head_plan", None) is not None
+        or getattr(parallel, "tp_layout", None) == "token_sharded"
         or attn2d != (1, 1)
     ):
         return False
@@ -458,6 +460,12 @@ def matches_u8_config(config: DiffusionPipelineConfig) -> bool:
         return False
     if getattr(config, "runtime_lora", None) is not None:
         return False
+    extra_attrs = getattr(config, "extra_attrs", None) or {}
+    if isinstance(extra_attrs, dict):
+        if extra_attrs.get("workflow", "fl2va") == "ref2va":
+            return False
+        if extra_attrs.get("ulysses_peer_write", True) is False:
+            return False
     cpu_offload = getattr(config, "cpu_offload_config", None)
     if cpu_offload is not None and getattr(cpu_offload, "enable", False):
         return False
@@ -471,8 +479,11 @@ def matches_u8_config(config: DiffusionPipelineConfig) -> bool:
     if cuda_graph is not None and getattr(cuda_graph, "enable", False):
         return False
     tc_cfg = getattr(config, "torch_compile", None)
-    if tc_cfg is not None and not getattr(tc_cfg, "enable", True):
-        return False
+    if tc_cfg is not None:
+        if not getattr(tc_cfg, "enable", True):
+            return False
+        if bool(getattr(tc_cfg, "enable_fullgraph", False)):
+            return False
     return True
 
 
@@ -639,6 +650,10 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-rng")
             self._rng_executor = executor
         return executor
+
+    def wake_up(self) -> None:
+        with self._execution_context():
+            super().wake_up()
 
     def sleep(self) -> None:
         with self._execution_context():

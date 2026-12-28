@@ -4754,13 +4754,7 @@ def _runtime_native_env_enabled() -> bool:
 
 
 def _online_outlier_env_enabled() -> bool:
-    """When True (opt-in), outlier layers (e.g. L45..49) use 1-pass online 2-CTA CuTe-DSL instead of FlashInfer.
-
-    Defaults to ``False``: GB200 Wave-5 steady-state measurements proved 1-pass online softmax
-    (7.33-7.39 ms) is +250..+290 us slower than FlashInfer NHD (7.08-7.10 ms), so L45..L49
-    stay on FlashInfer while L0..L44 run ``native_zero_launch`` + ``native_guarded`` (2 startup
-    binaries total, 0 measured compile misses).
-    """
+    """Opt-in 1-pass online 2-CTA CuTe-DSL for outlier layers (defaults to False, FlashInfer NHD)."""
     return _env_flag("TRTLLM_H3_DIT_ATTN_ONLINE_OUTLIER", "0")
 
 
@@ -4770,7 +4764,7 @@ def _online_all_env_enabled() -> bool:
 
 
 def _tail_split_env_enabled() -> bool:
-    """Default OFF: GB200 Wave-2 benchmarks proved unsplit beats tail-split by 150-370 us."""
+    """Opt-in tail-row splitting for SM100 CuTe-DSL attention (default OFF)."""
     return _env_flag("TRTLLM_H3_DIT_ATTN_TAIL_SPLIT", "0")
 
 
@@ -4788,7 +4782,7 @@ def _tail_backend_env() -> str:
 
 
 def _head_selective_env_enabled() -> bool:
-    """Default OFF: baseline ABBA showed head-selective index_select/index_copy_ regressed +157.4 ms."""
+    """Opt-in head-selective attention routing (default OFF)."""
     return _env_flag("TRTLLM_H3_DIT_ATTN_HEAD_SELECTIVE", "0")
 
 

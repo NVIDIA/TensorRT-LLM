@@ -260,7 +260,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
         return cute.make_tensor(tensor.iterator, cute.make_layout(new_shape, stride=new_stride))
 
     class VaeGemmResW6Kernel:
-        """Wave-6 SM100 2-CTA persistent FP16 GEMM + bias + scaled residual + deterministic row_sum_sq."""
+        """SM100 2-CTA persistent FP16 GEMM + bias + scaled residual + deterministic row_sum_sq."""
 
         def __init__(
             self,
@@ -1444,7 +1444,7 @@ def run_vae_gemm_res_ss_w6(
     *,
     emit_sum_sq: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run Wave-6 GEMM + bias + scaled residual, optionally emitting deterministic `partial_ss [P, M]`."""
+    """Run SM100 GEMM + bias + scaled residual, optionally emitting deterministic `partial_ss [P, M]`."""
     k_dim = inp.shape[-1]
     out_shape = (*inp.shape[:-1], VAE_OUT_DIM)
     inp_2d = _ensure_aligned_contiguous(inp.reshape(-1, k_dim))
@@ -1631,10 +1631,7 @@ if not _custom_ops_registered():
             and x.dtype == torch.float32
             and x.shape[-1] == VAE_OUT_DIM
         ):
-            try:
-                return run_vae_rmsnorm_rstd_fp16_w6(x, partial_ss, weight, eps=float(eps))
-            except Exception as exc:
-                logger.warning("vae_rmsnorm_rstd_fp16_w6 failed; using eager fallback: %s", exc)
+            return run_vae_rmsnorm_rstd_fp16_w6(x, partial_ss, weight, eps=float(eps))
         return _fallback_rmsnorm_fp16(x, weight, float(eps))
 
     @_vae_rmsnorm_rstd_fp16_w6_op.register_fake
@@ -1655,7 +1652,7 @@ def apply_vae_gemm_res_ss_w6(
     scale: torch.Tensor,
     residual: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fullgraph-safe Wave-6 GEMM + scaled residual + deterministic `partial_ss [P, M]`."""
+    """Fullgraph-safe SM100 GEMM + scaled residual + deterministic `partial_ss [P, M]`."""
     return torch.ops.trtllm.minimax_h3_v2_vae_gemm_res_ss_w6_u1(inp, weight, bias, scale, residual)
 
 
@@ -1665,7 +1662,7 @@ def apply_vae_rmsnorm_rstd_fp16_w6(
     weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Fullgraph-safe Wave-6 zero-reduction 1-pass RMSNorm consuming `partial_ss` -> FP16."""
+    """Fullgraph-safe zero-reduction 1-pass RMSNorm consuming `partial_ss` -> FP16."""
     return torch.ops.trtllm.minimax_h3_v2_vae_rmsnorm_rstd_fp16_w6_u1(
         x, partial_ss, weight, float(eps)
     )

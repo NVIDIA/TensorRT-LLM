@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import pytest
+import torch
+import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.ops import (
@@ -15,31 +17,25 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
     MiniMaxH3Bf16Sm100U1Pipeline,
     _validate_step_check_flags,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
+    HEAD_DIM,
+    K_DIM,
+    N_QKV,
+    NUM_HEADS,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     build_t2va_timestep_plan_specs,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
-pytestmark = pytest.mark.cpu_only
 
-_U1_OPS_CELLS = [
-    ("dit_attn_cute", dit_attn_cute.h3_dit_attn_cute.CELLS),
-    ("qkv_qk_rope", qkv_qk_rope.h3_qkv_qk_norm_rope.CELLS),
-    ("vae", vae.h3_vae_qkv_qk_rope.CELLS),
-]
+def _is_sm100() -> bool:
+    return torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-@pytest.mark.parametrize(
-    ("name", "cells"), _U1_OPS_CELLS, ids=lambda x: x if isinstance(x, str) else ""
-)
-def test_u1_ops_declare_nonempty_cells(name: str, cells) -> None:
-    assert name
-    assert len(cells) >= 1
-    for cell in cells:
-        assert cell.why and isinstance(cell.spec, dict)
-
-
+@pytest.mark.cpu_only
 def test_u1_pipeline_subclasses_family_base_directly() -> None:
     assert MiniMaxH3Bf16Sm100U1Pipeline.__bases__ == (H3PipelineBase,)
     cfg = DiffusionPipelineConfig(
@@ -55,6 +51,7 @@ def test_u1_pipeline_subclasses_family_base_directly() -> None:
     assert cfg.attention.backend == "CUTEDSL"
 
 
+@pytest.mark.cpu_only
 def test_u1_t2va_timestep_plan_specs_and_step_check_flags() -> None:
     specs = build_t2va_timestep_plan_specs(
         [1.0, 0.5], [1.0, 0.25], has_default_rows=True, has_audio_rows=True
@@ -63,6 +60,177 @@ def test_u1_t2va_timestep_plan_specs_and_step_check_flags() -> None:
     assert specs[0] == ([1.0], 0, 0)
     assert specs[1] == ([0.25, 0.5], 1, 0)
 
-    # Zero-velocity flag must raise
     with pytest.raises(RuntimeError, match="all zeros"):
         _validate_step_check_flags([[0, 2]], [0])
+
+
+@pytest.mark.cpu_only
+def test_u1_dit_attn_cute_cells_valid_can_use_and_reference() -> None:
+    op = dit_attn_cute.h3_dit_attn_cute
+    assert op.CELLS
+    q = torch.randn(1, 16, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+    v = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+
+    with pytest.raises(AssertionError):
+        op.is_valid(q, k, v)  # CPU tensors rejected
+    with pytest.raises(AssertionError):
+        op.is_valid(q.float(), k.float(), v.float())
+    with pytest.raises(AssertionError):
+        op.is_valid(q, k[:, :, :2, :], v[:, :, :2, :])
+
+    assert op.can_use(enabled=False, q=q, k=k, v=v) is False
+    assert (
+        op.can_use(
+            enabled=True,
+            q=q,
+            k=k,
+            v=v,
+            key_padding_mask=torch.ones(1, 12, dtype=torch.bool),
+        )
+        is False
+    )
+    assert op.can_use(enabled=True, q=q, k=k, v=v) is False  # CPU tensors rejected
+
+    ref = op.reference(q, k, v)
+    expected = (
+        F.scaled_dot_product_attention(
+            q.transpose(1, 2).float(),
+            k.transpose(1, 2).float(),
+            v.transpose(1, 2).float(),
+        )
+        .transpose(1, 2)
+        .to(torch.bfloat16)
+    )
+    torch.testing.assert_close(ref, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.cpu_only
+def test_u1_qkv_qk_rope_and_vae_ops_contracts_and_references() -> None:
+    qkv_op = qkv_qk_rope.h3_qkv_qk_norm_rope
+    assert qkv_op.CELLS
+    x = torch.randn(2, K_DIM, dtype=torch.bfloat16)
+    w = torch.randn(N_QKV, K_DIM, dtype=torch.bfloat16) * 0.02
+    nq = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
+    nk = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
+    cos = torch.ones(2, HEAD_DIM, dtype=torch.float32)
+    sin = torch.zeros(2, HEAD_DIM, dtype=torch.float32)
+
+    assert (
+        qkv_op.can_use(
+            enabled=False,
+            weight=w,
+            norm_q_weight=nq,
+            norm_k_weight=nk,
+            hidden_states=x.unsqueeze(0),
+            rotary_emb=(cos, sin),
+        )
+        is False
+    )
+    assert (
+        qkv_op.can_use(
+            enabled=True,
+            weight=w,
+            norm_q_weight=nq,
+            norm_k_weight=nk,
+            hidden_states=x.unsqueeze(0),
+            rotary_emb=None,
+        )
+        is False
+    )
+    with pytest.raises(AssertionError):
+        qkv_op.is_valid(x, w, nq, nk, cos, sin)
+    q_ref, k_ref, v_ref = qkv_op.reference(x, w, nq, nk, cos, sin)
+    assert q_ref.shape == (2, NUM_HEADS * HEAD_DIM)
+    assert k_ref.shape == q_ref.shape and v_ref.shape == q_ref.shape
+    assert torch.isfinite(q_ref).all() and torch.isfinite(v_ref).all()
+
+    assert vae.h3_vae_qkv_qk_rope.CELLS
+    assert vae.h3_vae_attn.CELLS
+    assert vae.h3_vae_rmsnorm.CELLS
+    assert vae.h3_vae_swiglu.CELLS
+    assert vae.h3_vae_pixel_to_uint8.CELLS
+    assert (
+        vae.h3_vae_qkv_qk_rope.can_use(
+            enabled=False,
+            weight_device=torch.device("cpu"),
+            hidden_states=torch.zeros(1, 4, vae.VAE_QKV_HIDDEN_DIM, dtype=torch.float16),
+            rotary_emb=None,
+        )
+        is False
+    )
+    with pytest.raises(AssertionError):
+        vae.h3_vae_rmsnorm.is_valid(torch.ones(2, 16, dtype=torch.float16), torch.ones(16), 1e-6)
+
+    video = torch.tensor([0.0, 0.5, -1.0], dtype=torch.float16).view(1, 3, 1, 1, 1)
+    out_u8 = vae.h3_vae_pixel_to_uint8.reference(video, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    assert out_u8.dtype == torch.uint8 and out_u8.shape == (1, 1, 1, 1, 3)
+    assert out_u8[0, 0, 0, 0].tolist() == [128, 191, 0]
+
+    y = torch.randn(2, 8, 16, dtype=torch.float16)
+    sw = vae.h3_vae_swiglu.reference(y)
+    up, gate = y.float().chunk(2, dim=-1)
+    torch.testing.assert_close(sw, (up * F.silu(gate)).to(torch.float16), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+
+    # 1. DiT attention
+    q = torch.randn(1, 256, 56, 128, device=dev, dtype=torch.bfloat16) * 0.25
+    k = torch.randn(1, 256, 56, 128, device=dev, dtype=torch.bfloat16) * 0.25
+    v = torch.randn(1, 256, 56, 128, device=dev, dtype=torch.bfloat16) * 0.25
+    dit_attn_cute.h3_dit_attn_cute.is_valid(q, k, v)
+    out = dit_attn_cute.h3_dit_attn_cute(q, k, v)
+    ref = dit_attn_cute.h3_dit_attn_cute.reference(q, k, v)
+    torch.testing.assert_close(out, ref, atol=2.5e-2, rtol=2.5e-2)
+
+    # 2. Fused QKV + QK-Norm + RoPE
+    x = torch.randn(128, K_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+    w = torch.randn(N_QKV, K_DIM, device=dev, dtype=torch.bfloat16) * 0.02
+    nq = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    nk = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    ang = torch.linspace(0.0, 1.0, 128 * HEAD_DIM, device=dev, dtype=torch.float32).view(
+        128, HEAD_DIM
+    )
+    cos, sin = torch.cos(ang), torch.sin(ang)
+    qkv_qk_rope.h3_qkv_qk_norm_rope.is_valid(x, w, nq, nk, cos, sin)
+    q_o, k_o, v_o = qkv_qk_rope.h3_qkv_qk_norm_rope(x, w, nq, nk, cos, sin)
+    q_r, k_r, v_r = qkv_qk_rope.h3_qkv_qk_norm_rope.reference(x, w, nq, nk, cos, sin)
+    torch.testing.assert_close(q_o, q_r, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k_o, k_r, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(v_o, v_r, atol=3e-2, rtol=3e-2)
+
+    # 3. VAE QKV + RoPE, RMSNorm, SwiGLU, pixel_to_uint8
+    vx = (
+        torch.randn(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=torch.float16)
+        * 0.1
+    )
+    vw = (
+        torch.randn(vae.VAE_QKV_QKV_DIM, vae.VAE_QKV_HIDDEN_DIM, device=dev, dtype=torch.float16)
+        * 0.02
+    )
+    vb = torch.randn(vae.VAE_QKV_QKV_DIM, device=dev, dtype=torch.float16) * 0.01
+    vang = torch.linspace(
+        0.0, 1.0, vae.VAE_QKV_SEQ_LEN * vae.VAE_QKV_ROTARY_DIM, device=dev, dtype=torch.float32
+    ).view(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_ROTARY_DIM)
+    vcos, vsin = torch.cos(vang), torch.sin(vang)
+    vae.h3_vae_qkv_qk_rope.is_valid(vx, vw, vb, vcos, vsin)
+    vq, vk, vv = vae.h3_vae_qkv_qk_rope(vx, vw, vb, vcos, vsin)
+    vqr, vkr, vvr = vae.h3_vae_qkv_qk_rope.reference(vx, vw, vb, vcos, vsin)
+    torch.testing.assert_close(vq, vqr, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(vk, vkr, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(vv, vvr, atol=3e-2, rtol=3e-2)
+
+    vae.h3_vae_attn.is_valid(vq, vk, vv)
+    va_o = vae.h3_vae_attn(vq, vk, vv)
+    va_r = vae.h3_vae_attn.reference(vq, vk, vv)
+    torch.testing.assert_close(va_o, va_r, atol=2e-2, rtol=2e-2)
+
+    vid = torch.randn(1, 3, 4, 32, 32, device=dev, dtype=torch.float16)
+    vae.h3_vae_pixel_to_uint8.is_valid(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    u8_o = vae.h3_vae_pixel_to_uint8(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    u8_r = vae.h3_vae_pixel_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1

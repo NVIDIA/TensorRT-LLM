@@ -65,7 +65,7 @@ _ASYM_ALIGN_ROWS = (
 _ASYM_MIN_MEAN_ROWS = 1536
 _ASYM_HARD_MIN_M = 1024
 _ASYM_HARD_MAX_M = 8192
-_ASYM_SWIGLU_BANDED_THRESHOLD = 5120  # Matches ffn_swiglu_cute_u8.BANDED_THRESHOLD
+_ASYM_SWIGLU_BANDED_THRESHOLD = 5120
 _ASYM_DEFAULT_NON_BANDED_MAX_M = (
     5056  # Safe default cap strictly < 5120 (zero banded=True JIT risk)
 )
@@ -109,7 +109,7 @@ _SEG1_QKV_WAVE20_MIN_M = (
     4865  # Empirical SM100 wave step at c_qkv >= 20 (M > 4864: 770 us -> 847 us)
 )
 _SEG1_QKV_WAVE20_MULT = 1.040
-# ffn_swiglu_cute_u8: 37 blocks (18x256 main + 1x128 tail -> eff_b=37.04; 898..1002 us across b=35..40)
+# FFN gate+up+SwiGLU: 37 blocks (18x256 main + 1x128 tail -> eff_b=37.04; 898..1002 us across b=35..40)
 _SEG1_SWIGLU_REF_US = 935.0
 _SEG1_SWIGLU_TAIL_OVERHEAD = 0.04
 _SEG1_FFN_DOWN_REF_US = 552.0  # cuBLAS 384x160: 30 M-tiles of 160 rows, 75% tile + 25% linear
@@ -136,7 +136,7 @@ _SEG1_SCATTER_GRID_US_PER_ROW = 0.0185
 
 # Colocated Round-4 active-kernel Segment-1 LUT path (`h3.seg1_lut/2`, M=4352..5248 step 16).
 # Generated on GPU by `workers/sp_r4_seg1_tactics_lut/profile_seg1_lut.py` using the active
-# `cublaslt_pinned_bf16` tactics + `ffn_swiglu_cute_u8` + `qkv_qk_rope_p2p_cute` + `adaln_cute_u8`.
+# `cublaslt_pinned_bf16` tactics + `ffn_swiglu_cute` + `qkv_qk_rope_p2p_cute` + `adaln_cute_u8`.
 DEFAULT_SEG1_LUT_V8_PATH: Path | None = None
 DEFAULT_SEG1_LUT_V9_PATH: Path | None = None
 
@@ -565,7 +565,7 @@ def _parse_lut_row(row: Mapping[str, object]) -> _Seg1LutEntry:
 def _load_external_seg1_lut(
     json_path: str,
 ) -> dict[int, _Seg1LutEntry] | None:
-    """Load an external ``seg1_lut_v8.json`` (`h3.seg1_lut/2`) or ``micro_m_sweep.json`` LUT."""
+    """Load an external ``seg1_lut_v9.json`` (`h3.seg1_lut/2`) or ``micro_m_sweep.json`` LUT."""
     key = json_path.strip()
     if not key:
         return None
@@ -882,7 +882,7 @@ def segment1_work_components_us(
     if rows > _ASYM_QKV_FULL_M_MAX:
         qkv_us *= 1.18
 
-    # 2. FFN gate+up+SwiGLU (ffn_swiglu_cute_u8)
+    # 2. FFN gate+up+SwiGLU (ffn_swiglu_cute)
     b_sw = (rows + 127) // 128
     main_sw = rows // 256
     tail_sw = b_sw - 2 * main_sw
@@ -1616,10 +1616,10 @@ def compute_asymmetric_shard_rows(
                     and world_size * (out_slot_max // eff_align) >= total_units
                 ):
                     eff_max_m = min(eff_max_m, out_slot_max)
-            # Default cap of 5056 (strictly < ffn_swiglu_cute_u8.BANDED_THRESHOLD = 5120) when
+            # Default cap of 5056 (strictly < _ASYM_SWIGLU_BANDED_THRESHOLD = 5120) when
             # mean_rows < 5120: unlocks M=4880..5056 for fast ranks while eliminating any
             # banded=True CuTe-DSL JIT transition. Set H3_ASYM_SHARD_MAX_M=5120 (or 5248) to
-            # explore larger M with a calibrated v8 LUT.
+            # explore larger M with a calibrated v9 LUT.
             if mean_rows < _ASYM_SWIGLU_BANDED_THRESHOLD:
                 non_banded_max = (_ASYM_DEFAULT_NON_BANDED_MAX_M // eff_align) * eff_align
                 if (

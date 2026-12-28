@@ -1835,16 +1835,11 @@ def run_gated_res(
     """Execute fused SM100 CuTe-DSL BF16 GEMM + gated-residual into preallocated ``out``."""
     k_dim = int(x.shape[1])
     if k_dim == TO_OUT_K_DIM and (out.data_ptr() & 31) == 0:
-        try:
-            from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
+        from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
 
-            if gemm_gated_res_w5_available(x.device):
-                h3_gemm_gated_res_w5(x, weight, residual, gate, idx, out=out)
-                return
-        except Exception as exc:
-            logger.warning(
-                f"gemm_gated_res_w5 failed for to_out; falling back to GemmGatedRes: {exc}"
-            )
+        if gemm_gated_res_w5_available(x.device):
+            h3_gemm_gated_res_w5(x, weight, residual, gate, idx, out=out)
+            return
     with torch.cuda.device(x.device):
         if k_dim == DOWN_PROJ_K_DIM:
             ensure_down_proj_precompiled(x.device)
@@ -1870,10 +1865,7 @@ def _fallback_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         and weight.dtype == torch.bfloat16
         and bf16_gemm_quack_shape_ok(x.shape[1], weight.shape[0])
     ):
-        try:
-            return torch.ops.trtllm.visual_gen_v2_bf16_gemm_quack(x, weight)
-        except Exception as exc:
-            logger.warning(f"QuACK BF16 GEMM fallback failed. Using F.linear: {exc}")
+        return torch.ops.trtllm.visual_gen_v2_bf16_gemm_quack(x, weight)
     return F.linear(x, weight)
 
 
@@ -1934,15 +1926,10 @@ def _exec_gated_res_2d(
         and torch.cuda.get_device_capability(x.device)[0] >= 10
     ):
         if x.shape[1] == TO_OUT_K_DIM:
-            try:
-                from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
+            from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
 
-                if gemm_gated_res_w5_available(x.device):
-                    return h3_gemm_gated_res_w5(x, weight, residual, gate, idx)
-            except Exception as exc:
-                logger.warning(
-                    f"gemm_gated_res_w5 failed for to_out; falling back to GemmGatedRes: {exc}"
-                )
+            if gemm_gated_res_w5_available(x.device):
+                return h3_gemm_gated_res_w5(x, weight, residual, gate, idx)
         x_c = _ensure_aligned_16(x)
         w_c = _ensure_aligned_16(weight)
         res_c = _ensure_aligned_32(residual)

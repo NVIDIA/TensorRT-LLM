@@ -45,7 +45,6 @@ H3_TO_OUT_TACTIC_TILE_32 = (
 H3_TO_OUT_DEFAULT_TACTIC = H3_TO_OUT_TACTIC_TILE_511
 
 _REGISTERED_TO_OUT_ROWS: set[int] = set()
-_TUNABLE_UNAVAILABLE = False
 
 __all__ = [
     "H3_DOWN_PROJ_K",
@@ -95,7 +94,6 @@ def register_h3_to_out_tunable_tactic(
     is never turned on. When ``H3_CUBLASLT_PIN_OUT=0`` or no calibrated ``out_proj`` tactic table is
     loaded, it preserves the exact ``baseline`` ``tile_511`` window behavior.
     """
-    global _TUNABLE_UNAVAILABLE
     if h3_cublaslt_pin_active(H3_TO_OUT_K, H3_TO_OUT_N):
         return False
     rows = int(m)
@@ -104,11 +102,10 @@ def register_h3_to_out_tunable_tactic(
         return False
     if rows in _REGISTERED_TO_OUT_ROWS:
         return True
-    if _TUNABLE_UNAVAILABLE or not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() < 100:
         return False
     tun = getattr(torch.cuda, "tunable", None)
     if tun is None or not hasattr(tun, "read_file") or not hasattr(tun, "get_validators"):
-        _TUNABLE_UNAVAILABLE = True
         return False
     try:
         # Disable online tuning before enabling TunableOp so unregistered shapes stay on
@@ -148,8 +145,7 @@ def register_h3_to_out_tunable_tactic(
             return True
         logger.warning(f"H3ToOutTunable: read_file rejected tactic for M={rows}; using stock BLAS.")
         return False
-    except Exception as exc:  # noqa: BLE001
-        _TUNABLE_UNAVAILABLE = True
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.warning(
             f"H3ToOutTunable: unavailable ({type(exc).__name__}: {exc}); using stock BLAS."
         )

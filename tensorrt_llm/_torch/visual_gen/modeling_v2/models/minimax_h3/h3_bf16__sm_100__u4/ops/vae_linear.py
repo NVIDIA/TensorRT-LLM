@@ -105,7 +105,6 @@ class _CublasLtMatmulHeuristicResult(ctypes.Structure):
 
 
 _CUBLASLT_LIB: ctypes.CDLL | None = None
-_CUBLASLT_LOAD_FAILED = False
 _DEVICE_HANDLES: dict[int, ctypes.c_void_p] = {}
 _DEVICE_WORKSPACES: dict[int, torch.Tensor] = {}
 _HEURISTIC_TACTIC_CACHE: dict[
@@ -113,7 +112,6 @@ _HEURISTIC_TACTIC_CACHE: dict[
 ] = {}
 
 _REGISTERED_VAE_TUNABLE_SHAPES: dict[tuple[str, int, int, int], str] = {}
-_TUNABLE_UNAVAILABLE = False
 
 _PINNED_MODULE_ID_COUNTER = itertools.count(1)
 _PINNED_MODULES: weakref.WeakValueDictionary[int, "MiniMaxH3VaePinnedLinear"] = (
@@ -124,11 +122,9 @@ _TRACKED_PINNED_LINEARS: weakref.WeakSet["MiniMaxH3VaePinnedLinear"] = weakref.W
 
 def _load_cublaslt() -> ctypes.CDLL | None:
     """Locate and bind the exact ``libcublasLt.so`` loaded by PyTorch once per process."""
-    global _CUBLASLT_LIB, _CUBLASLT_LOAD_FAILED
+    global _CUBLASLT_LIB
     if _CUBLASLT_LIB is not None:
         return _CUBLASLT_LIB
-    if _CUBLASLT_LOAD_FAILED:
-        return None
 
     # Prefer the exact libcublasLt DSO already mapped by PyTorch to avoid dual-library handles.
     cands: list[str | None] = []
@@ -177,7 +173,6 @@ def _load_cublaslt() -> ctypes.CDLL | None:
             continue
 
     if lib is None:
-        _CUBLASLT_LOAD_FAILED = True
         logger.warning("H3VaeLinear: libcublasLt.so not found; falling back to stock F.linear.")
         return None
 
@@ -912,7 +907,6 @@ def register_h3_vae_gemm_tunable_tactic(
     Leaves DiT BF16 entries registered by ``ops/linear.py`` untouched and keeps
     online tuning disabled (``tuning_enable(False)``).
     """
-    global _TUNABLE_UNAVAILABLE
     n_i, rows, k_i = int(n), int(m), int(k)
     if not tactic_name or rows < int(min_rows) or rows > int(max_rows):
         return False
@@ -920,11 +914,10 @@ def register_h3_vae_gemm_tunable_tactic(
     prev = _REGISTERED_VAE_TUNABLE_SHAPES.get(key)
     if prev is not None:
         return prev == tactic_name
-    if _TUNABLE_UNAVAILABLE or not torch.cuda.is_available() or get_sm_version() < 100:
+    if not torch.cuda.is_available() or get_sm_version() < 100:
         return False
     tun = getattr(torch.cuda, "tunable", None)
     if tun is None or not hasattr(tun, "read_file") or not hasattr(tun, "get_validators"):
-        _TUNABLE_UNAVAILABLE = True
         return False
 
     try:
@@ -957,8 +950,7 @@ def register_h3_vae_gemm_tunable_tactic(
             f"{label}: read_file rejected {op_cls} {tactic_name} for M={rows} (N={n_i}, K={k_i})."
         )
         return False
-    except Exception as exc:  # noqa: BLE001
-        _TUNABLE_UNAVAILABLE = True
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.warning(f"{label}: unavailable ({type(exc).__name__}: {exc}).")
         return False
 

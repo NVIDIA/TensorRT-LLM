@@ -15,7 +15,7 @@
 
 """MiniMax-H3 spatial tiling with lossless batching, zero-SM CE P2P, and fused single-pass stitching.
 
-Wave-6 Post-Stage Upgrades (``F9 / I4: post:vae_recv``):
+Zero-SM Copy-Engine peer transfer and post-stage tiling:
   Motivation for zero-SM Copy-Engine peer transfer:
     Rank 0 posted early NCCL ``irecv``s on ``stitch_stream`` BEFORE decoding its own local tiles.
     Because NCCL ``SendRecv`` launches persistent SM-spinning kernels while waiting for Rank 1 to
@@ -135,7 +135,7 @@ def resolve_vae_recv_mode(override: str | None = None) -> str:
     return mode
 
 
-# Wave-8 SP3 multi-clip adaptive VAE tile balancing & Audio VAE placement constants.
+# Multi-clip adaptive VAE tile balancing & Audio VAE placement constants.
 # Audio VAE contention on Clips 0..2 adds tile-equivalent load to whichever rank hosts Audio VAE
 # (~3.00 clean tile-equivalents at 7.89 ms/tile) to whichever rank hosts Audio VAE.
 DEFAULT_AUDIO_TILE_EQUIV: float = 0.5
@@ -153,7 +153,7 @@ _ADAPTIVE_SPLIT_ALIASES: frozenset[str] = frozenset(
     }
 )
 # Master post-stage preset profiles (TRTLLM_H3_VAE_POST_PROFILE -> (tile_split, audio_rank)).
-# Wave-8 promoted default: B5b ("b5_adapt" = adaptive tile splitting + Audio@auto_fast + ce_p2p).
+# Default post-stage profile: adaptive tile splitting + Audio@auto_fast + ce_p2p.
 DEFAULT_VAE_POST_PROFILE: str = "b5_r0_adapt"
 _VAE_POST_PROFILES: dict[str, tuple[str, str]] = {
     "b0": ("audio_clip0_15_13", "1"),
@@ -1178,7 +1178,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         self._w8_telemetry_source = str(telemetry_source or "")
 
     def reset_w8_adaptive_state(self) -> None:
-        """Reset Wave-8 self-measured VAE EMA telemetry and hysteresis state."""
+        """Reset self-measured VAE EMA telemetry and hysteresis state."""
         self._w8_vae_speed_ratio_ema = None
         self._w8_audio_tile_equiv_ema = None
         self._w8_prev_shift_k = None

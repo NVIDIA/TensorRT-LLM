@@ -9,7 +9,7 @@ CUDA-graph captured in ``TiledAutoencoderKLMiniMaxH3._run_decoder_wave``):
   - Geometry: ``K = 2048``, ``I = 8192``, ``N = 2 * I = 16384``, FP16 inputs/weights/bias/output.
   - Native diffusers ``SwiGLU.proj`` ``[up; gate]`` layout (``gate_first=False``): zero weight or
     bias repacking at load time.
-  - Tuned Blackwell GB200 configuration (Wave-2 ABBA champion, ``cute_c4x1_nsub2_acol_gn16_h4_tanh``):
+  - Default Blackwell SM100 configuration (``cute_c4x1_nsub2_acol_gn16_h4_tanh``):
       * ``preferred_cluster_mn=(4, 1)`` with ``(2, 1)`` fallback (2x TMA B-multicast + CLC)
       * ``nsub=2``, ``a_collector=True`` (``FILL``/``LASTUSE`` raw ``tcgen05_mma`` halving
         SMEM->TC operand-A reads under sustained ``SwPowerCap``)
@@ -40,8 +40,7 @@ K_DIM = VAE_SWIGLU_K_DIM
 I_DIM = VAE_SWIGLU_I_DIM
 N_DIM = VAE_SWIGLU_N_DIM
 
-# Tuned Blackwell SM100+ defaults (Wave-2 ABBA winner: 4.120 ms / 148.3 ms @ M=89,850,
-# -10.03 ms vs tuned and -14.13 ms vs default across 36 layers).
+# Default Blackwell SM100+ tile and cluster parameters.
 _DEFAULT_CLUSTER_SHAPE_MN = (2, 1)
 _DEFAULT_PREFERRED_CLUSTER_MN = (4, 1)
 _DEFAULT_NSUB = 2

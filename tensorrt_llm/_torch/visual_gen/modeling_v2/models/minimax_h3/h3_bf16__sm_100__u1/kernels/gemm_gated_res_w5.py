@@ -251,7 +251,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         return (base_ptr + stage_idx * 4).align(16)
 
     class GemmGatedResW5:
-        """Wave-5 7-warp 2-CTA SM100 256x256x64 ``nsub=1`` BF16 GEMM + fused gated-residual."""
+        """7-warp 2-CTA SM100 256x256x64 ``nsub=1`` BF16 GEMM + fused gated-residual."""
 
         def __init__(
             self,

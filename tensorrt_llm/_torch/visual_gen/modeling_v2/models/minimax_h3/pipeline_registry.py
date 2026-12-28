@@ -58,8 +58,11 @@ def _is_dense_cutedsl_bf16_graph_off(config) -> bool:
         return False
 
     extra_attrs = getattr(config, "extra_attrs", None) or {}
-    if isinstance(extra_attrs, dict) and extra_attrs.get("workflow", "fl2va") == "ref2va":
-        return False
+    if isinstance(extra_attrs, dict):
+        if extra_attrs.get("workflow", "fl2va") == "ref2va":
+            return False
+        if extra_attrs.get("ulysses_peer_write", True) is False:
+            return False
 
     if getattr(config, "runtime_lora", None) is not None:
         return False
@@ -152,6 +155,8 @@ def _is_dense_cutedsl_bf16_graph_off(config) -> bool:
 
     parallel = getattr(config, "parallel", None)
     if parallel is not None:
+        if getattr(parallel, "ulysses_head_plan", None) is not None:
+            return False
         if bool(getattr(parallel, "async_ulysses", False)):
             return False
         attn2d_size = getattr(parallel, "attn2d_size", (1, 1))

@@ -3,16 +3,14 @@
 
 # Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
 
-"""SM100 Blackwell CuTe-DSL communication & synchronization micro-kernels for MiniMax-H3 V2 U2.
+"""SM100 Blackwell CuTe-DSL communication & synchronization micro-kernels for MiniMax-H3 U2.
 
-Provides two silicon-verified (``i2b_screen002``) primitives:
-  - **``run_sm_p2p_copy_norm_512b`` (Fix C):** 1-CTA (128-thread) SM NVLink P2P copy of the
+Provides two SM100 NVLink P2P primitives:
+  - **``run_sm_p2p_copy_norm_512b``:** 1-CTA (128-thread) SM NVLink P2P copy of the
     512 B ``qk_max`` norm buffer with fused ``st.relaxed.gpu.global`` zeroing of the local send
-    slot, eliminating ``peer_norm_u8.copy_`` CE contention and the async send-norm zero event
-    chain before ``pool.barrier`` (``-49.16 us/call`` 2-orient mean, bit-for-bit exact).
+    slot.
   - **``put_slab_signal_i32``:** 1-thread ``st.release.sys.global.u32`` monotonic slab-arrival
-    signal used by ``LinearGemmTwoSourceLocalFirstC21Sm100`` (3-slab local-first FullK,
-    ``-20.01 us/call`` 2-orient mean, 16/16 ABBA pairs faster).
+    signal used by ``LinearGemmTwoSourceLocalFirstC21Sm100``.
 
 Design invariant: intentionally omits ``from __future__ import annotations`` so every
 ``@dsl_user_op`` / ``@cute.kernel`` / ``@cute.jit`` annotation evaluates eagerly under CuTe-DSL.

@@ -64,6 +64,9 @@ def _make_config(
     cuda_graph: bool = False,
     torch_compile: bool = True,
     enable_autotune: bool = True,
+    enable_fullgraph: bool = False,
+    ulysses_head_plan: str | None = None,
+    ulysses_peer_write: bool | None = None,
     dtype: torch.dtype = torch.bfloat16,
     quant_algo: QuantAlgo | None = None,
     workflow: str = "fl2va",
@@ -71,20 +74,28 @@ def _make_config(
 ) -> DiffusionPipelineConfig:
     attn = AttentionConfig(backend=backend)
     qcfg = QuantConfig(quant_algo=quant_algo)
+    extra_attrs: dict[str, object] = {"workflow": workflow}
+    if ulysses_peer_write is not None:
+        extra_attrs["ulysses_peer_write"] = ulysses_peer_write
     return DiffusionPipelineConfig(
         device=device,
         attention=attn,
         cuda_graph=CudaGraphConfig(enable=cuda_graph),
-        torch_compile=TorchCompileConfig(enable=torch_compile, enable_autotune=enable_autotune),
+        torch_compile=TorchCompileConfig(
+            enable=torch_compile,
+            enable_autotune=enable_autotune,
+            enable_fullgraph=enable_fullgraph,
+        ),
         parallel=ParallelConfig(
             ulysses_size=ulysses_size,
+            ulysses_head_plan=ulysses_head_plan,
             parallel_vae_size=parallel_vae_size,
             parallel_vae_split_dim=parallel_vae_split_dim,
             text_encoder_tp_size=text_encoder_tp_size,
         ),
         mapping=Mapping(world_size=world_size, tp_size=1, cp_size=world_size, rank=0),
         quant_config=qcfg,
-        extra_attrs={"workflow": workflow},
+        extra_attrs=extra_attrs,
         model_configs={
             "transformer": DiffusionModelConfig(
                 pretrained_config=SimpleNamespace(torch_dtype=dtype),
@@ -150,6 +161,8 @@ def test_route_selects_u8_on_unanimous_sm100_cutedsl() -> None:
         {"dtype": torch.float16},
         {"quant_algo": QuantAlgo.FP8},
         {"workflow": "ref2va"},
+        {"ulysses_peer_write": False},
+        {"enable_fullgraph": True},
         {"device": "cpu"},
     ],
 )
@@ -261,3 +274,57 @@ def test_family_fast_packing_helpers_match_stock_bit_for_bit() -> None:
         for (cu, ci), (ru, ri) in zip(cand, ref, strict=True):
             assert torch.equal(cu, ru)
             assert torch.equal(ci, ri)
+
+
+@pytest.mark.parametrize(("world", "pvae", "te_tp"), [(2, 2, 1), (4, 4, 1), (8, 8, 4)])
+def test_route_rejects_ulysses_head_plan_and_disabled_peer_write(
+    world: int, pvae: int, te_tp: int
+) -> None:
+    for overrides in ({"ulysses_head_plan": "whole"}, {"ulysses_peer_write": False}):
+        cfg = _make_config(
+            world_size=world,
+            ulysses_size=world,
+            parallel_vae_size=pvae,
+            text_encoder_tp_size=te_tp,
+            **overrides,
+        )
+        if world == 8:
+            assert matches_u8_config(cfg) is False
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
+            patch.object(reg, "get_sm_version", return_value=100),
+            patch.object(reg, "matches_h3_bf16_sm100_u8", return_value=matches_u8_config(cfg)),
+        ):
+            assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"enable_fullgraph": True},
+        {"workflow": "ref2va"},
+        {"ulysses_head_plan": "whole"},
+        {"ulysses_peer_write": False},
+    ],
+)
+def test_matches_u8_config_mirrors_router_guards(overrides) -> None:
+    cfg = _make_config(
+        world_size=8,
+        ulysses_size=8,
+        parallel_vae_size=8,
+        text_encoder_tp_size=4,
+        **overrides,
+    )
+    assert matches_u8_config(cfg) is False
+
+
+def test_matches_u8_config_rejects_token_sharded_tp_layout() -> None:
+    cfg = _make_config(
+        world_size=8,
+        ulysses_size=8,
+        parallel_vae_size=8,
+        text_encoder_tp_size=4,
+    )
+    object.__setattr__(cfg.parallel, "tp_layout", "token_sharded")
+    assert matches_u8_config(cfg) is False
