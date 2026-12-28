@@ -3163,6 +3163,7 @@ class KVCacheManagerV2(BaseResourceManager):
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    _max_util_for_resume: float = 0.95
     # Context-MLA admission token cap attached by KvCacheCreator after capacity
     # estimation; None when uncapped or before final sizing.
     fp8_ctx_mla_kv_len_cap: Optional[int] = None
@@ -3854,6 +3855,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._declare_regions()
 
         max_util_for_resume = kv_cache_config.max_util_for_resume
+        self._max_util_for_resume = float(max_util_for_resume)
         quota = sys.maxsize
         # With sparse KV cache offload, the sparse cache arenas and the buffers
         # sized for max_batch_size rows are allocated beside the pools, outside
@@ -12074,6 +12076,36 @@ class KVCacheManagerV2(BaseResourceManager):
     def get_storage_statistics(self, cache_level: CacheLevel) -> list:
         """Per-pool-group storage statistics at ``cache_level``, as the storage reports them."""
         return self._get_storage_statistics(cache_level)
+
+    def gpu_resume_headroom(self) -> tuple[bool, int]:
+        """Return ``(can_resume, min_available_slots)`` for the GPU tier."""
+        impl = getattr(self, "impl", None)
+        if impl is None or not hasattr(impl, "get_storage_statistics"):
+            return True, sys.maxsize
+        stats = self.get_storage_statistics(GPU_LEVEL)
+        if not isinstance(stats, (list, tuple)) or not stats:
+            return True, sys.maxsize
+        max_util = np.float32(self._max_util_for_resume)
+        can_resume = True
+        min_available = sys.maxsize
+        for stat in stats:
+            total = stat.total
+            unavailable = stat.unavailable
+            available = stat.available
+            if not (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and isinstance(unavailable, int)
+                and not isinstance(unavailable, bool)
+                and isinstance(available, int)
+                and not isinstance(available, bool)
+            ):
+                return True, sys.maxsize
+            if total > 0 and (np.float32(unavailable) / np.float32(total)) > max_util:
+                can_resume = False
+            if available < min_available:
+                min_available = available
+        return can_resume, min_available
 
     def _cold_pool_group_membership(self) -> tuple[tuple[int, frozenset[int]], ...]:
         """Cached ``(cold pool group id, life cycle ids)`` pairs shared by all cold levels.

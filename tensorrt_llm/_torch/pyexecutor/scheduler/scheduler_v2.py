@@ -15,6 +15,7 @@
 
 import enum
 import os
+import sys
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Callable, Optional
@@ -287,6 +288,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     _num_gen_init_transfer_budget_holds = 0
     _num_ctx_decoder_hold_passes = 0
     _num_ctx_decoder_held_requests = 0
+    _CTX_ADMISSION_RETRY_ITERS = 16
+    _phase2_gpu_headroom: Optional[tuple[bool, int, int]] = None
+    _ctx_kv_admission_failed = False
     # Out-of-pages retry gate defaults (set per instance by _oop_gate_init); an instance built
     # without __init__ attempts every pass.
     _oop_gate_track = False
@@ -733,6 +737,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Claimable reuse (probe results capped like the claim) of this scheduling
         # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
+        self._ctx_admission_blocked: dict[int, tuple[int, int, int]] = {}
+        self._phase2_gpu_headroom: Optional[tuple[bool, int, int]] = None
+        self._ctx_kv_admission_failed = False
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
         # Otherwise it ranks on the local cache only.
@@ -1887,6 +1894,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
+        self._phase2_gpu_headroom = None
         for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_ctx)):
             if starved_pass:
                 if not starved_ctx:
@@ -1998,6 +2006,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         )
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
+                        self._phase2_gpu_headroom = None
                         self._lost_kv_error = error
                         self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                         continue
@@ -2050,6 +2059,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         if req.is_first_context_chunk:
                             first_chunk_contributors[first_new_block] = req.py_request_id
 
+        self._phase2_gpu_headroom = None
         if not self._adp_prefill_hold:
             self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
@@ -2096,6 +2106,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
                 }
             self._ctx_demote_released.intersection_update(active_ids)
+
+        if self._ctx_admission_blocked:
+            active_ids = {req.py_request_id for req in active_requests}
+            self._ctx_admission_blocked = {
+                rid: state
+                for rid, state in self._ctx_admission_blocked.items()
+                if rid in active_ids
+            }
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(
@@ -2761,6 +2779,38 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
 
+    @staticmethod
+    def _manager_gpu_resume_headroom(manager) -> tuple[bool, int]:
+        fn = getattr(manager, "gpu_resume_headroom", None)
+        if fn is None:
+            return True, sys.maxsize
+        headroom = fn()
+        if (
+            isinstance(headroom, tuple)
+            and len(headroom) == 2
+            and isinstance(headroom[0], bool)
+            and isinstance(headroom[1], int)
+            and not isinstance(headroom[1], bool)
+        ):
+            return headroom
+        return True, sys.maxsize
+
+    def _snapshot_gpu_resume_headroom(self) -> tuple[bool, int, int]:
+        cached = self._phase2_gpu_headroom
+        if cached is not None:
+            return cached
+        can_resume, target_avail = self._manager_gpu_resume_headroom(self.kv_cache_manager)
+        draft_avail = sys.maxsize
+        draft_mgr = self._joint_draft_manager or self.draft_kv_cache_manager
+        if draft_mgr is not None and draft_mgr is not self.kv_cache_manager:
+            draft_can_resume, raw_draft_avail = self._manager_gpu_resume_headroom(draft_mgr)
+            can_resume = can_resume and draft_can_resume
+            if getattr(draft_mgr, "has_cache_tier_below_gpu", False) is True:
+                draft_avail = raw_draft_avail
+        snapshot = (can_resume, target_avail, draft_avail)
+        self._phase2_gpu_headroom = snapshot
+        return snapshot
+
     def _try_schedule_context(
         self,
         req: LlmRequest,
@@ -2785,6 +2835,34 @@ class KVCacheV2Scheduler(RequestScheduler):
         rollback below also drops its bound.
         """
         first_chunk = req.is_first_context_chunk
+        fresh_first_chunk = (
+            first_chunk
+            and not self._holds_context_cache(req)
+            and not self.has_cp_helix
+            and self.kv_cache_manager.dkv is None
+        )
+        if fresh_first_chunk:
+            gpu_can_resume, target_avail, draft_avail = self._snapshot_gpu_resume_headroom()
+            if not gpu_can_resume:
+                return (
+                    ScheduleAction.SKIP if self.chunking_enabled else ScheduleAction.STOP,
+                    0,
+                    False,
+                )
+            if self.chunking_enabled and self.kv_cache_manager.has_cache_tier_below_gpu:
+                if target_avail < 1 or draft_avail < 1:
+                    return ScheduleAction.SKIP, 0, False
+                if not self._oop_gate_track:
+                    blocked = self._ctx_admission_blocked.get(req.py_request_id)
+                    if blocked is not None:
+                        prev_target_avail, prev_draft_avail, since_iter = blocked
+                        if (
+                            target_avail <= prev_target_avail
+                            and draft_avail <= prev_draft_avail
+                            and (self._sched_iter - since_iter) < self._CTX_ADMISSION_RETRY_ITERS
+                        ):
+                            return ScheduleAction.SKIP, 0, False
+        self._ctx_kv_admission_failed = False
         gate = False
         if self.chunking_enabled:
             if (
@@ -2806,10 +2884,29 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
 
-        if first_chunk and result[0] is not ScheduleAction.SCHEDULED:
+        self._phase2_gpu_headroom = None
+        if result[0] is ScheduleAction.SCHEDULED:
+            self._ctx_admission_blocked.pop(req.py_request_id, None)
+        elif first_chunk:
             # Failed admission must not retain prefix-reuse holds. Suspension
             # alone cannot release them when the last cache tier is full.
             self.release_context_admission(req)
+            if (
+                self.chunking_enabled
+                and not gate
+                and fresh_first_chunk
+                and self._ctx_kv_admission_failed
+                and self.kv_cache_manager.has_cache_tier_below_gpu
+            ):
+                _, post_target_avail, post_draft_avail = self._snapshot_gpu_resume_headroom()
+                if post_target_avail < sys.maxsize or post_draft_avail < sys.maxsize:
+                    self._ctx_admission_blocked[req.py_request_id] = (
+                        post_target_avail,
+                        post_draft_avail,
+                        self._sched_iter,
+                    )
+            elif not self._ctx_kv_admission_failed:
+                self._ctx_admission_blocked.pop(req.py_request_id, None)
 
         if gate:
             # After the release: the recorded page counts include what it gave back.
@@ -2941,6 +3038,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Prepare first so block reuse updates context_remaining_length
         # before budget check.
         if not self._prepare_context_pair(req):
+            self._ctx_kv_admission_failed = True
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
             self._preempt_for_resume(req, preempt_for_pages)
             return ScheduleAction.STOP, 0, False
@@ -2967,6 +3065,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._defer_for_completion_headroom(req):
             return ScheduleAction.SKIP, 0, False
         if not self._try_allocate_context(req, context_tokens + draft_len):
+            self._ctx_kv_admission_failed = True
             # Out of pages. Give up one started request so this one can
             # proceed, and retry next iteration: a failed resize leaves a
             # first chunk suspended, so the retry has to go back through
@@ -3067,6 +3166,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
         if not self._prepare_context_pair(req):
+            self._ctx_kv_admission_failed = True
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
@@ -3248,6 +3348,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # V2 resizes KV cache directly in the scheduler, so include
         # draft tokens for last chunk.
         if not self._try_allocate_context(req, resize_tokens):
+            self._ctx_kv_admission_failed = True
             # Out of pages, as in _try_schedule_context_full.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False

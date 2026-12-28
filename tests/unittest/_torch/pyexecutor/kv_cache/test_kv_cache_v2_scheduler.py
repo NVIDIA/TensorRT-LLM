@@ -18,12 +18,14 @@ Managers are mocked. Native-prefix tests use real nanobind requests.
 No GPU required.
 """
 
+import sys
 from collections import deque
 from collections.abc import Callable, Hashable
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, PropertyMock, call, patch
 
+import numpy as np
 import pytest
 import torch
 from test_common.interface_checks import verify_instance
@@ -8274,3 +8276,455 @@ class TestConnectorAdmission:
         assert req.context_chunk_size == 512
         mgr.resize_context.assert_called_once_with(req, 512)
         assert sched.uncharged_park_ids == frozenset({0})
+
+
+class TestAdpTokenCountAndGpuHeadroomBackoff:
+    """Tests for O(1) ADP token counting, GPU resume headroom, and V2 context backoff."""
+
+    @staticmethod
+    def _make_adp_executor() -> PyExecutor:
+        executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
+        executor.dist = Mock()
+        executor.dist.tp_allgather_int64 = Mock(
+            side_effect=lambda payload: np.array([payload], dtype=np.int64)
+        )
+        executor.max_batch_size = 64
+        executor.attention_dp_enable_balance = True
+        executor.attention_dp_time_out_iters = 60
+        executor.attention_dp_batching_wait_iters = 0
+        executor.attention_dp_min_generation_requests = 0
+        executor.attention_dp_low_occupancy_timeout_iters = 0
+        executor.adp_ctx_waiting_iters_count = 0
+        executor.adp_ctx_batching_wait_iters_count = 0
+        return executor
+
+    def test_balance_adp_requests_uses_o1_get_num_tokens_without_copying_tokens(self) -> None:
+        """Context token count uses get_num_tokens(0) without materializing get_tokens(0)."""
+        executor = self._make_adp_executor()
+        ctx_req = SimpleNamespace(
+            get_num_tokens=lambda beam=0: 8192,
+            get_tokens=Mock(side_effect=AssertionError("get_tokens(0) must not be called")),
+        )
+        gen_req = SimpleNamespace(is_attention_dp_dummy=False)
+
+        balanced = executor._balance_adp_requests([ctx_req], [gen_req])
+
+        assert balanced == [ctx_req]
+        ctx_req.get_tokens.assert_not_called()
+        payload = executor.dist.tp_allgather_int64.call_args[0][0]
+        assert payload == [1, 1, 8193, 1]
+
+    def test_balance_adp_requests_falls_back_when_get_num_tokens_missing_or_non_int(self) -> None:
+        """Legacy mocks without an int get_num_tokens(0) fall back to len(get_tokens(0))."""
+        executor = self._make_adp_executor()
+        no_attr = SimpleNamespace(get_tokens=lambda beam=0: [0] * 3)
+        mock_ret = Mock()
+        mock_ret.get_tokens.return_value = [0] * 5
+        bool_ret = SimpleNamespace(
+            get_num_tokens=lambda beam=0: True,
+            get_tokens=lambda beam=0: [0] * 7,
+        )
+
+        executor._balance_adp_requests([no_attr, mock_ret, bool_ret], [])
+
+        payload = executor.dist.tp_allgather_int64.call_args[0][0]
+        assert payload == [3, 0, 15, 0]
+
+    def test_gpu_resume_headroom_float32_threshold_and_min_available(self) -> None:
+        """gpu_resume_headroom matches float32 max_util_for_resume and returns min available."""
+        manager = object.__new__(KVCacheManagerV2)
+        manager._max_util_for_resume = 0.95
+        manager.impl = Mock()
+
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=95, available=5),
+            SimpleNamespace(total=200, unavailable=100, available=100),
+            SimpleNamespace(total=0, unavailable=0, available=10),
+        ]
+        assert manager.gpu_resume_headroom() == (True, 5)
+
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=96, available=4),
+            SimpleNamespace(total=200, unavailable=50, available=150),
+        ]
+        assert manager.gpu_resume_headroom() == (False, 4)
+
+        # Boundary parity with float32 division (diverges from float64 in both directions).
+        assert 19_000_001 / 20_000_001 > 0.95
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=20_000_001, unavailable=19_000_001, available=1_000_000),
+        ]
+        assert manager.gpu_resume_headroom() == (True, 1_000_000)
+
+        assert 31_876_711 / 33_554_433 <= 0.95
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=20_000_001, unavailable=19_000_001, available=1_000_000),
+            SimpleNamespace(total=33_554_433, unavailable=31_876_711, available=500_000),
+        ]
+        assert manager.gpu_resume_headroom() == (False, 500_000)
+
+    def test_gpu_resume_headroom_defensive_fallbacks(self) -> None:
+        """Missing impl, empty stats, or non-int/bool values default to (True, sys.maxsize)."""
+        no_impl = object.__new__(KVCacheManagerV2)
+        assert no_impl.gpu_resume_headroom() == (True, sys.maxsize)
+
+        manager = object.__new__(KVCacheManagerV2)
+        manager._max_util_for_resume = 0.95
+        manager.impl = Mock()
+
+        manager.impl.get_storage_statistics.return_value = []
+        assert manager.gpu_resume_headroom() == (True, sys.maxsize)
+
+        for total, unavailable, available in (
+            (True, 1, 0),
+            (False, 0, 0),
+            (100, True, 0),
+            (100, False, 100),
+            (100, 96, True),
+            (100, 96, False),
+            (Mock(), 99, 1),
+        ):
+            manager.impl.get_storage_statistics.return_value = [
+                SimpleNamespace(total=total, unavailable=unavailable, available=available),
+            ]
+            assert manager.gpu_resume_headroom() == (True, sys.maxsize)
+
+        for bad_headroom in ((False, True), (False, False), (True, True), (True, False)):
+            assert KVCacheV2Scheduler._manager_gpu_resume_headroom(
+                SimpleNamespace(gpu_resume_headroom=lambda h=bad_headroom: h)
+            ) == (True, sys.maxsize)
+        assert KVCacheV2Scheduler._manager_gpu_resume_headroom(
+            SimpleNamespace(gpu_resume_headroom=lambda: (False, 4))
+        ) == (False, 4)
+
+    @pytest.mark.parametrize("chunking", [True, False], ids=["chunked", "non_chunked"])
+    def test_headroom_gate_blocks_fresh_first_chunks_and_caches_snapshot_per_pass(
+        self, chunking: bool
+    ) -> None:
+        """Above max_util_for_resume, fresh first chunks skip/stop with one headroom query."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        mgr.gpu_resume_headroom = Mock(return_value=(False, 4))
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64) if chunking else None,
+        )
+        reqs = [make_ctx_request(i, 128) for i in range(4)]
+
+        out = sched.schedule_request(reqs, set())
+
+        assert out.context_requests == []
+        mgr.prepare_context.assert_not_called()
+        mgr.resize_context.assert_not_called()
+        mgr.gpu_resume_headroom.assert_called_once()
+
+    def test_headroom_gate_does_not_block_continuation_or_existing_cache(self) -> None:
+        """Continuation chunks and requests with an existing KV cache bypass the fresh gate."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        mgr.gpu_resume_headroom = Mock(return_value=(False, 0))
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        cont = make_ctx_request(0, 128, is_first_context_chunk=False)
+        existing_first = make_ctx_request(1, 128, is_first_context_chunk=True)
+        mgr.kv_cache_map[1] = Mock(is_active=True, capacity=0)
+
+        out = sched.schedule_request([cont, existing_first], set())
+
+        assert ids(out.context_requests) == [0, 1]
+        assert mgr.prepare_context.call_count == 2
+        mgr.gpu_resume_headroom.assert_not_called()
+
+    def test_gpu_only_zero_available_still_preempts_victim(self) -> None:
+        """Without a tier below GPU, zero available slots never skips preemption."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            resize_context_fn=lambda req, n: False,
+        )
+        mgr.gpu_resume_headroom = Mock(return_value=(True, 0))
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        blocked = make_ctx_request(1, 128)
+        victim = make_ctx_request(2, 128, is_first_context_chunk=False)
+        mgr.kv_cache_map[2] = Mock(is_active=True, capacity=64)
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert mgr.prepare_context.call_count == 1
+        assert ids(out.recompute_paused_requests) == [2]
+
+    def test_non_chunked_headroom_stop_prevents_bypass_and_skips_backoff_map(self) -> None:
+        """Non-chunked mode returns STOP to preserve FCFS order and never uses backoff entries."""
+        headroom = (False, 4)
+        allow_prepare = True
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: allow_prepare
+            or req.py_request_id != 0,
+        )
+        mgr.gpu_resume_headroom = Mock(side_effect=lambda: headroom)
+        cross_mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=None,
+            cross_kv_cache_manager=cross_mgr,
+            no_schedule_until_state=LlmRequestState.ENCODER_INIT,
+        )
+        blocked_ctx = make_ctx_request(0, 128)
+        holding_ctx = make_ctx_request(1, 128)
+        mgr.kv_cache_map[1] = Mock(is_active=True, capacity=0)
+        enc_req = make_encoder_request(2, 64)
+
+        budget = BudgetTracker(max_num_tokens=1024, max_num_requests=100)
+        assert sched._try_schedule_context(blocked_ctx, budget, lambda _req: False) == (
+            ScheduleAction.STOP,
+            0,
+            False,
+        )
+
+        # Above max_util_for_resume: STOP prevents holding_ctx and enc_req from bypassing.
+        out = sched.schedule_request([blocked_ctx, holding_ctx, enc_req], set())
+        assert out.context_requests == []
+        assert out.encoder_requests == []
+        mgr.prepare_context.assert_not_called()
+
+        # Below threshold but prepare fails: STOP preserves FCFS and leaves backoff map empty.
+        headroom = (True, 10)
+        allow_prepare = False
+        out = sched.schedule_request([blocked_ctx, holding_ctx, enc_req], set())
+        assert out.context_requests == []
+        assert out.encoder_requests == []
+        assert sched._ctx_admission_blocked == {}
+        assert mgr.prepare_context.call_count == 1
+
+        # Pre-existing backoff entry is ignored in non-chunked mode.
+        sched._ctx_admission_blocked[0] = (10, sys.maxsize, sched._sched_iter)
+        out = sched.schedule_request([blocked_ctx, holding_ctx, enc_req], set())
+        assert out.context_requests == []
+        assert out.encoder_requests == []
+        assert mgr.prepare_context.call_count == 2
+
+    def test_draft_headroom_and_watermarks_for_joint_and_unpaired_managers(self) -> None:
+        """Draft headroom enforces can_resume always and gates/watermarks avail only when tiered."""
+        # Unpaired GPU-only draft: gates on can_resume, does not skip on avail=0, watermarks maxsize.
+        target = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        draft_gpu_only = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        target_hr = (True, 30)
+        draft_hr = (False, 2)
+        target.gpu_resume_headroom = Mock(side_effect=lambda: target_hr)
+        draft_gpu_only.gpu_resume_headroom = Mock(side_effect=lambda: draft_hr)
+        sched = make_scheduler(
+            target,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            draft_kv_cache_manager=draft_gpu_only,
+        )
+        assert sched._joint_draft_manager is None
+        req0 = make_ctx_request(0, 128)
+        assert sched.schedule_request([req0], set()).context_requests == []
+        target.prepare_context.assert_not_called()
+
+        draft_hr = (True, 0)
+        assert ids(sched.schedule_request([req0], set()).context_requests) == [0]
+        assert target.prepare_context.call_count == 1
+
+        can_prepare = False
+        target.prepare_context.side_effect = lambda r, reuse_limit=None: can_prepare
+        req1 = make_ctx_request(1, 128)
+        draft_hr = (True, 20)
+        assert sched.schedule_request([req1], set()).context_requests == []
+        assert sched._ctx_admission_blocked[1][:2] == (30, sys.maxsize)
+        assert target.prepare_context.call_count == 2
+
+        draft_hr = (True, 25)
+        assert sched.schedule_request([req1], set()).context_requests == []
+        assert target.prepare_context.call_count == 2
+
+        can_prepare = True
+        target_hr = (True, 31)
+        assert ids(sched.schedule_request([req1], set()).context_requests) == [1]
+        assert target.prepare_context.call_count == 3
+
+        # Unpaired tiered draft: skips on avail=0 and wakes on draft_avail rise.
+        target_u = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        draft_tiered = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        target_u.gpu_resume_headroom = Mock(return_value=(True, 50))
+        draft_u_hr = (True, 0)
+        draft_tiered.gpu_resume_headroom = Mock(side_effect=lambda: draft_u_hr)
+        sched_u = make_scheduler(
+            target_u,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            draft_kv_cache_manager=draft_tiered,
+        )
+        req_u = make_ctx_request(2, 128)
+        assert sched_u.schedule_request([req_u], set()).context_requests == []
+        target_u.prepare_context.assert_not_called()
+
+        draft_u_hr = (True, 20)
+        draft_tiered.admit_mirror.side_effect = [False, True]
+        assert sched_u.schedule_request([req_u], set()).context_requests == []
+        assert sched_u._ctx_admission_blocked[2][:2] == (50, 20)
+        assert draft_tiered.admit_mirror.call_count == 1
+        assert sched_u.schedule_request([req_u], set()).context_requests == []
+        assert draft_tiered.admit_mirror.call_count == 1
+
+        draft_u_hr = (True, 21)
+        assert ids(sched_u.schedule_request([req_u], set()).context_requests) == [2]
+        assert draft_tiered.admit_mirror.call_count == 2
+
+        # Joint tiered draft: skips on draft can_resume=False / avail=0 and wakes on rise.
+        target_j = make_kv_cache_manager(
+            enable_joint_kv_cache_reuse=True,
+            has_cache_tier_below_gpu=True,
+        )
+        draft_j = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        target_j.gpu_resume_headroom = Mock(return_value=(True, 50))
+        draft_j_hr = (False, 4)
+        draft_j.gpu_resume_headroom = Mock(side_effect=lambda: draft_j_hr)
+        sched_j = make_scheduler(
+            target_j,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            draft_kv_cache_manager=draft_j,
+        )
+        assert sched_j._joint_draft_manager is draft_j
+        req_j = make_ctx_request(3, 128)
+        assert sched_j.schedule_request([req_j], set()).context_requests == []
+        draft_j.prepare_context_cache.assert_not_called()
+
+        draft_j_hr = (True, 0)
+        assert sched_j.schedule_request([req_j], set()).context_requests == []
+        draft_j.prepare_context_cache.assert_not_called()
+
+        draft_j_hr = (True, 10)
+        draft_j.prepare_context_cache.side_effect = [None, 0]
+        target_j.prepare_context_cache.side_effect = [0]
+        assert sched_j.schedule_request([req_j], set()).context_requests == []
+        assert draft_j.prepare_context_cache.call_count == 1
+        assert sched_j.schedule_request([req_j], set()).context_requests == []
+        assert draft_j.prepare_context_cache.call_count == 1
+
+        draft_j_hr = (True, 11)
+        assert ids(sched_j.schedule_request([req_j], set()).context_requests) == [3]
+        assert draft_j.prepare_context_cache.call_count == 2
+
+    def test_watermarked_backoff_skips_until_headroom_grows_or_retry_window_expires(self) -> None:
+        """Failed chunked admission backs off until available slots grow or retry window elapses."""
+        avail = 3
+        allow_alloc = False
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            resize_context_fn=lambda req, n: allow_alloc,
+        )
+        mgr.gpu_resume_headroom = Mock(side_effect=lambda: (True, avail))
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        req = make_ctx_request(0, 128)
+
+        # Pass 1: attempt admission, fail resize, record watermark at avail=3.
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+        assert 0 in sched._ctx_admission_blocked
+
+        # Next RETRY_ITERS - 1 passes at avail <= 3: skipped without calling prepare_context.
+        for _ in range(sched._CTX_ADMISSION_RETRY_ITERS - 1):
+            assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+
+        # Pass 1 + RETRY_ITERS: periodic retry fires even though avail is unchanged.
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 2
+
+        # Next pass at same avail is backed off again, then avail growth retries immediately.
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 2
+
+        avail = 4
+        allow_alloc = True
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert mgr.prepare_context.call_count == 3
+        assert 0 not in sched._ctx_admission_blocked
+
+    def test_oop_retry_gate_takes_precedence_over_headroom_backoff_map(self) -> None:
+        """When ctx_oop_retry_gate is active, _ctx_admission_blocked defers to the OOP gate."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            resize_context_fn=lambda req, n: False,
+        )
+        mgr.impl = Mock()
+        mgr.impl.cache_tier_list = [0]
+        mgr.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=70, available=30, evictable=0)
+        ]
+        mgr.gpu_resume_headroom = Mock(return_value=(True, 30))
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            ctx_oop_retry_gate=True,
+        )
+        assert sched._oop_gate_track is True
+        req = make_ctx_request(0, 128)
+
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+        assert sched._ctx_admission_blocked == {}
+        assert 0 in sched._oop_gate_fail
+
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+        assert sched._ctx_admission_blocked == {}
+
+    def test_non_kv_failure_does_not_record_watermark_and_stale_entries_pruned(self) -> None:
+        """Budget skips do not watermark a request, and inactive requests are pruned."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            resize_context_fn=lambda req, n: False,
+        )
+        mgr.gpu_resume_headroom = Mock(return_value=(True, 3))
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=64,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+        )
+        gen = make_gen_request(10)
+        budget_skipped = make_ctx_request(1, 128)
+        # Generation consumes 1 token, leaving 63 < chunk_unit_size=64, so ctx skips on budget.
+        out = sched.schedule_request([gen, budget_skipped], set())
+        assert ids(out.generation_requests) == [10]
+        assert out.context_requests == []
+        assert 1 not in sched._ctx_admission_blocked
+
+        # Without gen, budget fits, resize fails on KV, and request 1 is watermarked.
+        assert sched.schedule_request([budget_skipped], set()).context_requests == []
+        assert 1 in sched._ctx_admission_blocked
+
+        # Once request 1 leaves active_requests, its watermark entry is pruned.
+        sched.schedule_request([], set())
+        assert 1 not in sched._ctx_admission_blocked
+
+    def test_headroom_snapshot_invalidated_after_admission_attempt_in_same_pass(self) -> None:
+        """Admitting one fresh request invalidates the cached snapshot for later requests."""
+        headroom = (True, 5)
+
+        def on_resize(req, _n):
+            nonlocal headroom
+            headroom = (False, 0)
+            return True
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            resize_context_fn=on_resize,
+        )
+        mgr.gpu_resume_headroom = Mock(side_effect=lambda: headroom)
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        reqs = [make_ctx_request(0, 128), make_ctx_request(1, 128)]
+
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == [0]
+        assert mgr.prepare_context.call_count == 1
+        assert mgr.gpu_resume_headroom.call_count == 2

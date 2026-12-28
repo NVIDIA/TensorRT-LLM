@@ -13016,10 +13016,16 @@ class PyExecutor:
         # predicates built from it are about batch occupancy, not usefulness.
         num_real_generation_requests = sum(1 for req in generation_requests
                                            if not req.is_attention_dp_dummy)
-        num_scheduled_tokens = sum([
-            req.get_num_tokens(0) if isinstance(req, LlmRequest) else len(
-                req.get_tokens(0)) for req in context_requests
-        ]) + num_scheduled_generation_requests
+        num_scheduled_context_tokens = 0
+        for req in context_requests:
+            get_num_tokens = getattr(req, "get_num_tokens", None)
+            num_tokens = (get_num_tokens(0)
+                          if callable(get_num_tokens) else None)
+            num_scheduled_context_tokens += (num_tokens if isinstance(
+                num_tokens, int) and not isinstance(num_tokens, bool) else len(
+                    req.get_tokens(0)))
+        num_scheduled_tokens = (num_scheduled_context_tokens +
+                                num_scheduled_generation_requests)
         # Note: We use tp_allgather instead of tp_cp_allgather because we want to
         # balance the requests across DP ranks; not CP ranks within those DP ranks.
         responses_list = self.dist.tp_allgather_int64([
