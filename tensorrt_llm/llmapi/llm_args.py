@@ -7947,23 +7947,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "The maximum size in bytes of GPU memory that can be allocated for the KV cache. If both `max_gpu_total_bytes` and `free_gpu_memory_fraction` are specified, memory corresponding to the minimum will be allocated."
     )
 
-    context_server_free_gpu_memory_bytes: NonNegativeInt = Field(
-        default=0,
-        status="prototype",
-        description=
-        "On a disaggregated context server, the GPU memory in bytes that stays "
-        "free after the KV cache is allocated: the KV cache is made smaller "
-        "when free_gpu_memory_fraction would leave less. The transfer and "
-        "store libraries allocate device memory outside PyTorch after setup. "
-        "0 applies no floor. PyTorch backend with KV cache manager V2 only.")
-    context_server_torch_memory_margin_bytes: NonNegativeInt = Field(
-        default=0,
-        status="prototype",
-        description=
-        "On a disaggregated context server, the smallest margin in bytes that "
-        "the PyTorch memory cap keeps below the memory free after setup. 0 "
-        "keeps the model's margin (1 GiB by default). PyTorch backend only.")
-
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     iteration_stats_interval: PositiveInt = Field(
         default=1,

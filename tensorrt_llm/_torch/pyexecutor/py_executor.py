@@ -7794,9 +7794,6 @@ class PyExecutor:
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
-        elif getattr(self.draft_kv_cache_manager, "trims_idle_context_mirrors",
-                     False) is True:
-            self.draft_kv_cache_manager.trim_context_mirrors(scheduled_batch)
         cross_kv_cache_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER)
         if cross_kv_cache_manager is not None:
