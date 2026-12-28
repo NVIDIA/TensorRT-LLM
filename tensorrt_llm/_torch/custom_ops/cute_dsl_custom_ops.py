@@ -4450,6 +4450,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 relu2_clamp: Optional positive normal float32 soft-cap for
                     ``ActivationType.Relu2`` whose reciprocal is also normal.
                     It cannot combine with ``swiglu_limit_scalar``.
+                    The epilogue uses approximate FP32 tanh, verified bit-exact
+                    across all BF16 inputs on SM103 for clamps 7.0 and 16.0.
                 has_row_scales: Whether ``forward`` receives contiguous
                     float32 ``[orig_m, top_k]`` per-route scales. Sorted
                     ``Relu2`` inputs only.
@@ -4645,6 +4647,21 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """Compile the kernel ``tactic`` runs on ``inputs``, without running it."""
             self.forward(inputs, tactic, launch=False)
 
+        def _default_mma_tiler_mn(
+            self,
+            orig_m: int,
+            n: int,
+            k: int,
+        ) -> tuple[int, int]:
+            """Return the untuned default MMA (M, N) tile shape."""
+            use_wide_n = (not self.use_expert_counts
+                          and self.activation_type == ActivationType.Relu2
+                          and self.scaling_vector_size == 16
+                          and orig_m * self.num_local_experts
+                          >= 1024 * self.num_experts and n % 256 == 0
+                          and k % 32 == 0)
+            return (self.tile_size, 256 if use_wide_n else 128)
+
         def forward(self,
                     inputs: List,
                     tactic: Optional[tuple],
@@ -4803,9 +4820,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
             else:
-                mma_tiler_mn = (self.tile_size, 128)
                 cluster_shape_mn = (self.tile_size // 128, 1)
                 raster_along_m = False
+                mma_tiler_mn = self._default_mma_tiler_mn(orig_m, n, k)
             assert mma_tiler_mn[
                 0] == self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
 
@@ -4960,7 +4977,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         ``relu2_clamp``: optional positive normal float32 soft-cap for
         ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
-        combine with ``swiglu_limit_scalar``.
+        combine with ``swiglu_limit_scalar``. The epilogue uses approximate
+        FP32 tanh, verified bit-exact across all BF16 inputs on SM103 for
+        clamps 7.0 and 16.0.
         ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
         per-route scales applied before requantization; sorted ``Relu2``
         only.
@@ -5045,7 +5064,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         ``relu2_clamp``: optional positive normal float32 soft-cap for
         ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
-        combine with ``swiglu_limit_scalar``.
+        combine with ``swiglu_limit_scalar``. The epilogue uses approximate
+        FP32 tanh, verified bit-exact across all BF16 inputs on SM103 for
+        clamps 7.0 and 16.0.
         ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
         per-route scales applied before requantization; sorted ``Relu2``
         only.

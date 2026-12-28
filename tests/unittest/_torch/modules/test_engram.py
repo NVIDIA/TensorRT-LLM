@@ -1346,6 +1346,7 @@ def test_sm103_engram_adp_receive_wait_survives_compile_dce(max_num_streams: int
 
     ex = EngramAdpExchange.__new__(EngramAdpExchange)
     ex._use_sm103_cuda = True
+    ex._cuda_rlx = True
     ex._local_raw_ptrs = [int(buf.data_ptr())]
     ex._fast_row_flags_byte_base = flags_byte_base
     ex._state = state

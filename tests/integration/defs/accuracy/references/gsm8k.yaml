@@ -426,12 +426,6 @@ Qwen/Qwen3.8-Flash-Next:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: NVFP4
     accuracy: 96.02
-moonshotai/Kimi-K2.5:
-  - quant_algo: NVFP4
-    kv_cache_quant_algo: FP8
-    accuracy: 93.06
-  - quant_algo: NVFP4
-    accuracy: 93.06
 # Kimi K3 (KimiLinear KDA/MLA hybrid + latent MoE): bf16 with MXFP4-packed
 # routed experts. Measured 96.51/96.44 (flexible/strict) at the K3 enablement
 # commit, DEP16 on 16 GB300s (examples/kimi_k3/README.md expected scores).

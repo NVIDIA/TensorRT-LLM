@@ -113,7 +113,6 @@ TRUST_REMOTE_CODE_MODELS = {  # these models require explicit trust_remote_code=
     *GLM53_FLASH_NVFP4_MODELS,
     *DEEPSEEK_V41_MODELS,
     *QWEN38_MTP_MODELS,
-    "kimi_k2.5_fp4",
     "kimi_k3",
     "minimax_m3_fp4",
     "nemotron_3_super_120b_nvfp4",

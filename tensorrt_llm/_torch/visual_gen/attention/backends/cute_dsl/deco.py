@@ -15,22 +15,24 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Cross-attention can take token_tags [SQ] for Q and kv_token_tags [SK] for K.
+layout. Each call must pass ``token_tags``. Cross-attention must also pass ``kv_token_tags``.
 Explicit cross-attention layers send key padding masks to VANILLA to preserve holes.
 Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
-and those of all valid text/audio rows by the remaining weight. A single valid group gets
-full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
-CUDA graph capture.
+and those of all other valid rows pooled together by the remaining weight. A single valid
+group gets full weight. Scalar ``Modality`` tags represent one modality and sample uniformly.
+Warm up each kernel configuration before CUDA graph capture.
 """
 
 from typing import Any
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
+from tensorrt_llm._torch.visual_gen.utils import kernel_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -46,8 +48,8 @@ except (ImportError, OSError) as e:
     _deco_import_error = e
 
 # Performance thresholds, including preparation. Short text refiners stay on VANILLA.
-MIN_SEQ_LEN = 8192
-MIN_CROSS_SEQ_LEN = 2048
+MIN_SEQ_LEN = _deco_eligibility.SELF_ATTENTION_MIN_SEQ_LEN
+MIN_CROSS_SEQ_LEN = _deco_eligibility.CROSS_ATTENTION_MIN_SEQ_LEN
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -68,16 +70,6 @@ def supported_qk_dtypes() -> tuple[str, ...]:
         return deco_attention.qk_formats()
     except NotImplementedError:
         return ()
-
-
-def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
-    """Keep aligned contiguous tensors and strided views into fused QKV projections."""
-    assert deco_attention is not None
-    aligned = x.data_ptr() % deco_attention.TENSOR_ALIGNMENT == 0
-    if aligned and (x.is_contiguous() or deco_attention.token_rows(x)):
-        return x
-    # contiguous() would keep an already-contiguous view with a misaligned address.
-    return x.clone(memory_format=torch.contiguous_format)
 
 
 class DeCoAttention(AttentionBackend):
@@ -161,6 +153,14 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
+        token_tags, kv_token_tags = kernel_tags(
+            kwargs.get("token_tags"),
+            kwargs.get("kv_token_tags"),
+            q.shape[1],
+            k.shape[1],
+            q.device,
+            cross_attention=self.is_cross_attention,
+        )
         key_padding_mask = kwargs.get("key_padding_mask")
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
@@ -172,7 +172,6 @@ class DeCoAttention(AttentionBackend):
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
-                token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
                 return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
@@ -181,9 +180,7 @@ class DeCoAttention(AttentionBackend):
             deco_attention.capture_graph(q.device)
         return self._delegate(q, k, v, **kwargs)
 
-    def _shares_qk_sequence(
-        self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: torch.Tensor | None
-    ) -> bool:
+    def _shares_qk_sequence(self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: object) -> bool:
         """Only rows of the same sequence share modality tags and padding."""
         return not self.is_cross_attention and q.shape[1] == k.shape[1] and kv_token_tags is None
 
@@ -195,21 +192,18 @@ class DeCoAttention(AttentionBackend):
         attention_mask: Any,
         key_padding_mask: torch.Tensor | None,
     ) -> str | None:
-        if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[2] % k.shape[2]:
-            return "q, k and v of mismatched shapes"
-        if self.is_cross_attention and key_padding_mask is not None:
-            return "a cross-attention key mask without a guaranteed valid prefix"
-        if not q.is_cuda:
-            return "inputs that are not on a CUDA device"
-        if q.numel() == 0 or k.numel() == 0:
-            return "empty inputs"
-        sq, sk = q.shape[1], k.shape[1]
-        min_length = MIN_CROSS_SEQ_LEN if self.is_cross_attention or sq != sk else MIN_SEQ_LEN
-        if min(sq, sk) < min_length:
-            return f"a sequence shorter than the {min_length}-row dispatch threshold"
-        if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
-            dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
-            return f"{' and '.join(dtypes)} inputs"
+        reason = _deco_eligibility.ineligible_reason(
+            q,
+            k,
+            v,
+            quantize_min_seq_len=MIN_SEQ_LEN,
+            cross_min_seq_len=MIN_CROSS_SEQ_LEN,
+            allow_cross_and_gqa=True,
+            is_cross_attention=self.is_cross_attention,
+            key_padding_mask=key_padding_mask,
+        )
+        if reason is not None:
+            return reason
         if attention_mask != PredefinedAttentionMask.FULL:
             return "an attention mask"
         return None
@@ -253,75 +247,24 @@ class DeCoAttention(AttentionBackend):
         """Prepare operands and launch attention outside the compiled caller."""
         kernels = deco_attention
         assert kernels is not None
-        kernels.capture_graph(q.device)
-        batch_size, seq_len, num_heads, _ = q.shape
-        if token_tags is not None and token_tags.numel() != seq_len:
-            raise ValueError(
-                f"DeCo-Attention got {token_tags.numel()} query token tags for {seq_len} queries."
-            )
-        if kv_token_tags is not None and kv_token_tags.numel() != k.shape[1]:
-            raise ValueError(
-                f"DeCo-Attention got {kv_token_tags.numel()} key token tags for {k.shape[1]} keys."
-            )
-        shared_sequence = self._shares_qk_sequence(q, k, kv_token_tags)
-        if not shared_sequence and token_tags is not None and kv_token_tags is None:
-            # The Gram helper shares tags by default. Zero tags sample K uniformly.
-            kv_token_tags = torch.zeros(k.shape[1], dtype=torch.int32, device=q.device)
-        valid_lengths = None
-        if key_padding_mask is not None:
-            valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
-                dim=1, dtype=torch.int32
-            )
-
-        # The kernels take grouped K/V heads as they are: Q head i attends K/V head
-        # i // (num_heads // num_kv_heads).
-        q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
-        rows, grams, k_mean = kernels.smoothing_basis_inputs(
+        return kernels.run_attention(
             q,
             k,
-            self._rank,
-            key_padding_mask,
-            valid_lengths,
-            token_tags,
-            q_rate=config.q_sample_rate,
-            k_rate=config.k_sample_rate,
-            min_rows=config.min_sample_rows,
+            v,
+            pv=config.v_dtype,
             qk=config.qk_dtype,
+            rank=self._rank,
+            bases=config.basis,
             qk_smoothing=config.qk_smoothing,
+            q_sample_rate=config.q_sample_rate,
+            k_sample_rate=config.k_sample_rate,
+            min_sample_rows=config.min_sample_rows,
+            key_padding_mask=key_padding_mask,
+            token_tags=token_tags,
             kv_token_tags=kv_token_tags,
+            shared_sequence=self._shares_qk_sequence(q, k, kv_token_tags),
         )
-        with torch.cuda.device(q.device):
-            num_bytes = kernels.workspace_size(
-                batch_size,
-                seq_len,
-                num_heads,
-                q.device,
-                config.v_dtype,
-                self._rank,
-                bases=config.basis,
-                qk=config.qk_dtype,
-                qk_smoothing=config.qk_smoothing,
-                seq_len_kv=k.shape[1],
-            )
-            workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
-            operands = kernels.prepare(
-                q,
-                k,
-                v,
-                workspace,
-                config.v_dtype,
-                self._rank,
-                rows=rows,
-                grams=grams,
-                valid_seq_lens=valid_lengths if shared_sequence else None,
-                bases=config.basis,
-                qk=config.qk_dtype,
-                qk_smoothing=config.qk_smoothing,
-                k_mean=k_mean,
-                valid_kv_lens=None if shared_sequence else valid_lengths,
-            )
-            return kernels.attention(operands, torch.empty_like(q))
 
     @torch.compiler.disable
     def _note_unquantized(self, reason: str) -> None:

@@ -415,7 +415,7 @@ class VCPreparations:
     the grouped token ranges the attention calls carry."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch):
-        self.prepared, self.attention_calls, self.grouped = 0, 0, set()
+        self.prepared, self.attention_calls, self.grouped, self.tag_layouts = 0, 0, set(), set()
         prepare, attn_impl = visual_trtllm.prepare_vc_operands, Flux3Attention._attn_impl
 
         def counted_prepare(*args, **kwargs):
@@ -425,6 +425,10 @@ class VCPreparations:
         def counted_attn_impl(*args, **kwargs):
             self.attention_calls += 1
             self.grouped.add(kwargs.get("grouped_tokens"))
+            token_tags = kwargs.get("token_tags")
+            self.tag_layouts.add(
+                tuple(token_tags.tolist()) if isinstance(token_tags, torch.Tensor) else token_tags
+            )
             return attn_impl(*args, **kwargs)
 
         monkeypatch.setattr(visual_trtllm, "prepare_vc_operands", counted_prepare)
@@ -451,6 +455,13 @@ def test_vc_attention_matches_diffusers_reference(monkeypatch, flow_map, qk_dtyp
     actual = model(**kwargs, **targets)["x_image"]
     assert calls.prepared == calls.attention_calls > 0
     assert calls.grouped == {None, (0, 28), (0, 32)}
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
+    assert calls.tag_layouts == {
+        Modality.VISUAL,
+        (0,) * 28 + (1,) * 7,
+        (0,) * 32 + (1,) * 12,
+    }
     expected = reference_outputs(reference, samples, TIMESTEPS, TARGETS if flow_map else None)
     for (start, end), sample_expected in zip(bounds(SHAPES["i2i"][0]), expected):
         assert_parity(actual[start:end], sample_expected, relative_l2=2e-2, cosine=0.9999)

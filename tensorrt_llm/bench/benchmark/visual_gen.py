@@ -218,9 +218,9 @@ def visual_gen_command(
         with open(visual_gen_args, "r") as f:
             extra_args = yaml.safe_load(f) or {}
 
-    visual_gen_args = VisualGenArgs(**extra_args) if extra_args else None
+    model_args = VisualGenArgs(**extra_args) if extra_args else None
 
-    n_workers = visual_gen_args.parallel_config.n_workers if visual_gen_args is not None else 1
+    n_workers = model_args.parallel_config.n_workers if model_args is not None else 1
     parallel_config = extra_args.get("parallel_config", {})
     if parallel_config:
         logger.info(f"World size: {n_workers}")
@@ -270,7 +270,7 @@ def visual_gen_command(
     logger.info(f"Initializing VisualGen ({model_path})")
     visual_gen = VisualGen(
         model=model_path,
-        args=visual_gen_args,
+        args=model_args,
     )
 
     try:

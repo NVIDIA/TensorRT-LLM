@@ -412,27 +412,57 @@ def test_fc1_only_args_drop_exactly_the_fc2_arguments(prerouted):
 
 
 def test_fp4_moe_fake_refuses_the_lamport_output():
-    """The ops' fake fails closed with a Lamport buffer: whether the rows come back in it depends on the kernel the
-    host picks per call, which a trace cannot know."""
+    """Reject runtime-dependent FC2 layouts before tracing either NVFP4 op."""
     import inspect
 
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _fp4_block_scale_moe_fake
+    from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_nvfp4 import TrtllmTrtllmGenNvfp4Impl
+    from tensorrt_llm._torch.utils import Fp4QuantizedTensor, torch_compiling
+
+    packed = torch.empty((4, 64), dtype=torch.uint8, device="meta")
+    scales = torch.empty((4, 8), dtype=torch.uint8, device="meta")
+    logits = torch.empty((4, 8), device="meta")
+    backend = TrtllmTrtllmGenNvfp4Impl.__new__(TrtllmTrtllmGenNvfp4Impl)
+    layer = ConfigurableMoE.__new__(ConfigurableMoE)
+    torch.nn.Module.__init__(layer)
+    layer.backend = backend
+    layer.register_to_config = True
+    layer._enable_perfect_router = False
+    ctx = MoERunContext(
+        token_selected_experts=None,
+        token_final_scales=None,
+        x=packed,
+        x_sf=scales,
+        do_finalize=False,
+    )
+    with torch_compiling(False):
+        assert backend.supports_unfinalized_output()
+    with torch_compiling(True):
+        assert not backend.supports_unfinalized_output()
+        with pytest.raises(NotImplementedError, match="runtime tactic"):
+            backend.run_moe(ctx)
+        with pytest.raises(NotImplementedError, match="runtime tactic"):
+            layer(Fp4QuantizedTensor(packed, scales, False), logits, do_finalize=False)
 
     params = inspect.signature(_fp4_block_scale_moe_fake).parameters
     kwargs = {name: None for name, p in params.items() if p.default is inspect.Parameter.empty}
     kwargs.update(
-        hidden_states=torch.empty((4, 64), dtype=torch.uint8, device="meta"),
+        hidden_states=packed,
         num_experts=8,
         top_k=2,
         do_finalize=False,
         lamport_fc2_out=torch.empty((16, 128), dtype=torch.bfloat16, device="meta"),
     )
-    with pytest.raises(NotImplementedError, match="eager-only"):
+    with pytest.raises(NotImplementedError, match="Lamport FC2"):
         _fp4_block_scale_moe_fake(**kwargs)
     kwargs["lamport_fc2_out"] = None
-    assert (
-        len(_fp4_block_scale_moe_fake(**kwargs)) == 3
-    )  # rows, top-k weights, expanded -> permuted
+    with pytest.raises(NotImplementedError, match="packed NVFP4"):
+        _fp4_block_scale_moe_fake(**kwargs)
+    kwargs["do_finalize"] = True
+    (output,) = _fp4_block_scale_moe_fake(**kwargs)
+    assert output.shape == (4, 128)
 
 
 def test_both_fp4_ops_trace_through_the_one_fake():
@@ -695,6 +725,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         mxe4m3_mxe2m1_block_scale_moe_runner_ext as op,
     )
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import ROUTING_TABLE_TILES
 
     monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
     m, offset = 5, 16
@@ -704,16 +735,21 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     # Deliberately route position 0 to a remote expert for every token.
     logits[:, [0, offset, offset + 1]] = torch.tensor([9.0, 5.0, 3.0], device="cuda")
     bias = torch.zeros(shape.num_experts, device="cuda", dtype=torch.float32)
-    ids, weights, x, scale, tables = dspark_draft_route_mxfp8(
-        logits,
-        bias,
-        torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16),
-        shape.top_k,
-        _DSV41_ROUTED_SCALE,
-        torch.bfloat16,
-        local_experts=(offset, shape.local),
-        routing_tiles=(_TILE,),
-    )
+    hidden_states = torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16)
+
+    def route(tiles):
+        return dspark_draft_route_mxfp8(
+            logits,
+            bias,
+            hidden_states,
+            shape.top_k,
+            _DSV41_ROUTED_SCALE,
+            torch.bfloat16,
+            local_experts=(offset, shape.local),
+            routing_tiles=tiles,
+        )
+
+    ids, weights, x, scale, tables = route((_TILE,))
     assert tables is not None
     inputs[2:4] = [x, scale.flatten()]
     inputs[-2:] = [weights, ids]
@@ -729,7 +765,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
 
     monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
     routes = dict(topk_weights=weights, topk_ids=ids)
-    table_kwargs = dict(routing_tables=tables, routing_tiles=[_TILE])
+    table_kwargs = dict(routing_tables=tables, routing_tiles=(_TILE,))
     input_weights = weights.clone()
     native = op(*args, False, **routes)
     tabled = op(*args, False, **routes, **table_kwargs)
@@ -768,6 +804,25 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     (placeholder,) = op(*args, True, **buffered)
     assert placeholder.numel() == 0
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    if local_experts == 16:
+        route(ROUTING_TABLE_TILES)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            *_graph_outputs, graph_tables = route(ROUTING_TABLE_TILES)
+        assert graph_tables is not None
+        graph_tables.fill_(7)
+        graph.replay()
+        for table, tile in zip(graph_tables, ROUTING_TABLE_TILES):
+            num_ctas = int(table[4, 0].item())
+            assert num_ctas > 0
+            observed_padding = False
+            for cta_idx in range(num_ctas):
+                padding_begin = int(table[3, cta_idx].item())
+                padding = table[1, padding_begin : (cta_idx + 1) * tile]
+                observed_padding |= padding.numel() > 0
+                assert torch.all(padding == -1), (tile, cta_idx, padding)
+            assert observed_padding
 
 
 @pytest.mark.parametrize("num_tokens", [1, 2, 6, 48])

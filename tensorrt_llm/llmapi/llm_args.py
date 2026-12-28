@@ -2256,8 +2256,24 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
     planner: Literal["lpt", "cost"] = Field(
         default="lpt",
         description=
-        "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost "
-        "(active experts and routed rows per rank; better at EP16 / EP32).",
+        "LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. "
+        "On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank "
+        "in each pass, even without a target.",
+        status="prototype")
+    cost_min_batch_size_per_rank: Optional[PositiveInt] = Field(
+        default=None,
+        strict=True,
+        le=2**31 - 1,  # Match the executor batch size type (SizeType32).
+        description=
+        "Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. "
+        "This lower bound applies only to round max_migrations of the initial adaptation. "
+        "Higher measured loads take precedence. None uses measured rows. "
+        "An earlier deadline can freeze placement before this round. "
+        "A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. "
+        "Main uses one plus the draft length of rank zero's last counted forward. "
+        "Other passes use their registered rows per request. "
+        "Leave this field unset if draft length varies or steady load is unknown. "
+        "A high minimum can increase migration work. Route counters and migration thresholds stay unchanged.",
         status="prototype")
     min_pos: int = Field(
         default=0,
@@ -2321,6 +2337,13 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
         "normalized routing distribution delta; 0 disables extrapolation.",
         status="prototype")
+
+    @model_validator(mode="after")
+    def _validate_cost_min_batch_size(self) -> "MoeWarmupPlacementConfig":
+        if self.cost_min_batch_size_per_rank is not None and self.planner != "cost":
+            raise ValueError(
+                "cost_min_batch_size_per_rank requires planner='cost'")
+        return self
 
 
 class _MoeLoadBalancerConfigBase(StrictBaseModel):
@@ -2803,7 +2826,7 @@ class MoeConfig(StrictBaseModel):
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
         "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
+        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
         "ignored otherwise.",
         status="prototype",
     )
@@ -2811,7 +2834,8 @@ class MoeConfig(StrictBaseModel):
     use_low_precision_moe_combine: bool = Field(
         default=False,
         description=
-        "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance."
+        "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets "
+        "use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput."
     )
 
     @field_validator("load_balancer", mode="before")
@@ -2857,9 +2881,7 @@ class MoeConfig(StrictBaseModel):
             request = _moe_tactic_request(self.tactic, "moe_config.tactic")
             if not any(impl_cls.capabilities.supports_per_layer_dynamic_eplb
                        for impl_cls in request.impls):
-                matched = [
-                    impl_cls.descriptor.impl_id for impl_cls in request.impls
-                ]
+                matched = request.impl_ids()
                 raise ValueError(
                     "per-layer dynamic EPLB requires a moe_config.tactic that "
                     "matches an implementation consuming per-layer dynamic "
@@ -2905,9 +2927,7 @@ class MoeConfig(StrictBaseModel):
             request = _moe_tactic_request(self.tactic, "moe_config.tactic")
             if not any(impl_cls.capabilities.supports_adaptive_eplb
                        for impl_cls in request.impls):
-                matched = [
-                    impl_cls.descriptor.impl_id for impl_cls in request.impls
-                ]
+                matched = request.impl_ids()
                 raise ValueError(
                     f"moe_config.tactic={self.tactic!r} matches {matched}, none "
                     f"of which supports adaptive EPLB; {why}. Use a tactic "
@@ -3105,6 +3125,25 @@ class AttentionDpConfig(StrictBaseModel):
             "prompt minus the conversation's previous prompt (all of it for a "
             "first turn). Existing conversation->rank pins are unaffected. Only "
             "used when kv_cache_routing_conversation_affinity is True.")
+    kv_cache_routing_cached_token_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        status="prototype",
+        description="Fraction of cached or already processed prompt tokens "
+        "to add to pending prefill work. Only used with conversation affinity "
+        "and 'least_prefill' placement in the generic attention-DP router. "
+        "Model-specific routers such as Kimi K3.1 ignore it. Zero disables "
+        "weighting. Conversation pins and uncached estimates stay unchanged.")
+    kv_cache_routing_cached_token_threshold: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Only used with a positive kv_cache_routing_cached_token_weight "
+        "in the generic 'least_prefill' conversation router. Weight a prompt "
+        "only when its total length exceeds this threshold in tokens. Zero "
+        "includes all nonempty prompts.")
     kv_cache_routing_home_wait_rounds: Optional[PositiveInt] = Field(
         default=None,
         description=
@@ -3170,6 +3209,19 @@ class AttentionDpConfig(StrictBaseModel):
                 raise ValueError(
                     "attention_dp_config.timeout_iters must be greater or equal to 0 when enable_balance is true"
                 )
+        if self.kv_cache_routing_cached_token_weight:
+            if (not self.kv_cache_routing_conversation_affinity
+                    or self.kv_cache_routing_new_conv_placement
+                    != "least_prefill"):
+                logger.warning_once(
+                    "kv_cache_routing_cached_token_weight requires conversation "
+                    "affinity and 'least_prefill' placement.",
+                    key="attention_dp_config.cached_token_weight")
+        elif self.kv_cache_routing_cached_token_threshold:
+            logger.warning_once(
+                "kv_cache_routing_cached_token_threshold has no effect when "
+                "kv_cache_routing_cached_token_weight is zero.",
+                key="attention_dp_config.cached_token_threshold")
         if (self.kv_cache_routing_home_wait_rounds is not None
                 and not self.kv_cache_routing_conversation_affinity):
             raise ValueError(
@@ -3379,6 +3431,13 @@ RejectionSampleMethod = Literal["standard", "block"]
 
 
 class DecodingBaseConfig(StrictBaseModel):
+    if TYPE_CHECKING:
+
+        # Each concrete config defines its own discriminator field.
+        @property
+        def decoding_type(self) -> str:
+            ...
+
     max_draft_len: Optional[NonNegativeInt] = Field(
         default=None, description="The maximum number of draft tokens.")
 
@@ -3918,12 +3977,22 @@ class MooncakeStoreConfig(StrictBaseModel):
         False,
         telemetry=False,
         description="With host_tier_chain, keep each block in one tier: a "
-        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
-        "the load, retried until 16.5 s. A server that finds a block relies on "
-        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
-        "10 s by default) to keep the block until it loads, and a removal the "
-        "lease still refuses keeps the copy, so the lease must outlast that "
-        "lookup-to-load gap and stay below 16.5 s.")
+        "pool hit loaded into GPU pages has its pool copy removed "
+        "exclusive_delete_delay_s after the load, retried for 4.5 s more. A "
+        "server that finds a block relies on the read lease its lookup takes "
+        "(the master's --default_kv_lease_ttl, 10 s by default) to keep the "
+        "block until it loads, and a removal the lease still refuses keeps the "
+        "copy, so the lease must outlast that lookup-to-load gap and stay "
+        "below exclusive_delete_delay_s.")
+    exclusive_delete_delay_s: float = Field(
+        12.0,
+        gt=0,
+        allow_inf_nan=False,
+        telemetry=False,
+        description="With exclusive_pool, seconds from a load to the first "
+        "try at removing the loaded blocks' pool copies. Must exceed the "
+        "master's --default_kv_lease_ttl, which refuses an earlier removal. "
+        "A shorter delay keeps fewer blocks in two tiers at once.")
 
     local_reuse_backoff: Literal["off", "align"] = Field(
         "off",
@@ -4294,8 +4363,11 @@ class StoreHostDonorConfig(StrictBaseModel):
     bound there (in a container this needs --cap-add SYS_NICE). Every server
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
-    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With
-    TLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.
+    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+
+    With protocol 'nvlink' the pool is an NVLink pool: every share is EGM
+    (host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a
+    Mooncake client of its own.
     """
     master: Optional[str] = Field(
         None,
@@ -4304,14 +4376,15 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="The pool: a master's 'host:port', or the "
         "'file://<manifest>' a master published (as mooncake_store.pool). "
         "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
-    protocol: Literal["rdma"] = Field(
+    protocol: Literal["rdma", "nvlink"] = Field(
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma "
-        "can be set: the pool commits a tcp segment only when it writes it, so "
-        "room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink "
-        "instead.")
+        description="Transport the pool reaches this memory over; it must "
+        "match the pool's. 'nvlink' lends EGM segments to an NVLink pool, "
+        "each on a client of its own, and needs a Mooncake wheel with the EGM "
+        "store pool. Not tcp: the pool commits a tcp segment only when it "
+        "writes it, so room checks could not hold.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -4395,8 +4468,19 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="GPU memory each rank lends to the pool, as a binary size "
         "('64GiB') or a byte count. The rank allocates it after CUDA graph "
         "capture, from memory the KV cache leaves free. It needs a Mooncake "
-        "binding whose mount_segment takes caller memory; startup refuses the "
-        "setting otherwise.")
+        "binding whose mount_segment takes caller memory, or "
+        "hbm_lend_bridge_path; startup refuses the setting otherwise.")
+    hbm_lend_bridge_path: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="A native bridge that mounts the GPU memory lend through "
+        "the Mooncake client, for a Mooncake binding whose mount_segment "
+        "cannot take caller memory. Build it for the Mooncake release this "
+        "process imports with "
+        "examples/disaggregated/mooncake_gpu_lend/build_bridge.sh; its build "
+        "record (<path>.mooncake_store.sha256) must name the Mooncake store "
+        "library this process loads.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",
@@ -6697,6 +6781,24 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "TTFT under load at the cost of fairness). Only the KV cache "
             "manager V2 scheduler supports 'shortest_uncached_first'."),
         status="prototype")
+
+    context_demote_uncached_tokens: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="With chunked V2 prefill, demote requests whose estimated "
+        "uncached token count exceeds this threshold. Estimates come from "
+        "attention DP with conversation affinity or active work-aware routing, "
+        "or from the prefix probe on disaggregated context workers without "
+        "attention DP. Requests without estimates are not demoted but can wait behind "
+        "an earlier started prefill. Zero disables demotion. None uses "
+        "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).")
+
+    context_demote_max_iters: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="Maximum scheduling iterations to demote a long prefill "
+        "before restoring its arrival order. Zero sets no limit. "
+        "None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).")
 
     context_starvation_iterations: Optional[PositiveInt] = Field(
         default=None,
@@ -9794,6 +9896,74 @@ _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
 _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
+class EngramFabricConfig(StrictBaseModel):
+    """Share DeepSeek-V4.1 host Engram tables across one NVLink domain."""
+
+    role: Optional[Literal["gen_export", "ctx_import"]] = Field(
+        default=None,
+        description=
+        "Infer the direction from the server role. Set it explicitly outside serving."
+    )
+    # Require literal, nonempty components other than "." and "..".
+    directory: str = Field(
+        pattern=r"^(?:/(?:\.{0,2}[^./$\x00]|\.\.\.)[^/$\x00]*)+/?$",
+        description=
+        "Absolute path to a private shared directory for this launch.")
+    num_export_shards: Optional[int] = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        description=
+        "Generation shard count. Context workers use their Engram exchange size."
+    )
+    discovery_timeout_s: float = Field(
+        default=60.0,
+        strict=True,
+        ge=0,
+        le=3600,
+        allow_inf_nan=False,
+        description=
+        "Maximum polling time per context table in seconds. Zero checks once.")
+
+    def for_server(self, server_role: Optional[str]) -> "EngramFabricConfig":
+        """Resolve the role without changing a shared configuration."""
+        if server_role is None:
+            if self.role is None:
+                raise ValueError(
+                    "Set engram_config.fabric_sharing.role outside disaggregated serving"
+                )
+            return self
+        expected = "gen_export" if server_role == "generation" else "ctx_import"
+        if self.role is not None and self.role != expected:
+            raise ValueError(
+                f"engram_config.fabric_sharing.role={self.role} conflicts with --server_role {server_role}"
+            )
+        return self if self.role else self.model_copy(update={"role": expected})
+
+    def shard_count(self, exchange_size: int) -> int:
+        """Check the layout before allocating the table."""
+        count = self.num_export_shards
+        if self.role == "ctx_import":
+            if count is not None and count != exchange_size:
+                raise ValueError(
+                    f"num_export_shards={count} must match context Engram exchange size {exchange_size}"
+                )
+            return exchange_size
+        if self.role != "gen_export" or count is None or exchange_size % count:
+            raise ValueError(
+                f"Set num_export_shards to a divisor of generation Engram exchange size {exchange_size}"
+            )
+        return count
+
+
+class EngramRuntimeConfig(StrictBaseModel):
+    """Runtime settings for the Engram module."""
+
+    fabric_sharing: Optional[EngramFabricConfig] = Field(
+        default=None,
+        description="Share host Engram tables over MNNVL. Disabled by default.")
+
+
 class TorchCompileConfig(StrictBaseModel):
     """Configuration for torch.compile."""
     enable_fullgraph: bool = Field(
@@ -9907,6 +10077,35 @@ def generation_prompt_readers(
         and transceiver.transceiver_runtime != "PYTHON",
     }
     return [name for name, on in full_prompt_readers.items() if on]
+
+
+class ExecutorRuntimeConfig(StrictBaseModel):
+    """Configure executor I/O scheduling and streaming response delivery."""
+
+    stagger_stream_interval: bool = Field(
+        default=False,
+        description="Spread periodic stream responses across decoding iterations "
+        "by request ID. Keep the first content and final emission rules.")
+    stage_responses: bool = Field(
+        default=False,
+        description=
+        "With overlap and pipeline parallel size 1, publish responses "
+        "at the next GPU wait without changing request intake. This can add "
+        "one iteration. Early first tokens bypass staging.")
+    rank0_io_gate_ms: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description="Maximum delay in milliseconds for rank-zero MPI worker I/O "
+        "during a forward or sampling launch. Requires overlap and pipeline "
+        "parallel size 1. Zero disables the gate. A positive value replaces "
+        "the intake wait of enable_client_io_during_gpu_wait but preserves "
+        "its response staging.")
+    packed_postproc: bool = Field(
+        default=False,
+        description="Forward packed stream updates from attention DP peers to "
+        "MPI worker-side IPC postprocessing workers. Requires the engine "
+        "protocol mode to be off and num_postprocess_workers above zero.")
 
 
 class TorchLlmArgs(BaseLlmArgs):
@@ -10309,15 +10508,25 @@ class TorchLlmArgs(BaseLlmArgs):
         "iter_perf_stats_interval iterations while enable_iter_perf_stats is true.",
         status="beta")
 
+    executor_runtime_config: Optional[ExecutorRuntimeConfig] = Field(
+        default=None,
+        description=
+        "Optional executor I/O scheduling and response delivery settings.",
+        status="prototype")
+
     enable_client_io_during_gpu_wait: bool = Field(
         default=False,
         description=
-        "With the overlap scheduler, publish the iteration's responses and "
-        "parse newly received requests while the executor waits on the GPU, "
-        "so the response and request threads do not compete with the "
-        "executor's own host work. Responses reach clients up to one "
-        "iteration later, and a new request is scheduled up to one iteration "
-        "later.",
+        "With overlap and pipeline parallel size 1, publish responses and "
+        "parse new requests during GPU waits. Either can take one extra "
+        "iteration. Early first tokens bypass staging. A positive "
+        "executor_runtime_config.rank0_io_gate_ms replaces the intake wait "
+        "but preserves response staging.",
+        status="prototype")
+
+    engram_config: Optional[EngramRuntimeConfig] = Field(
+        default=None,
+        description="Runtime settings for DeepSeek-V4.1 Engram tables.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(
@@ -10489,7 +10698,9 @@ class TorchLlmArgs(BaseLlmArgs):
         "Controls checkpoint storage I/O independently of checkpoint format. "
         "'auto' selects rank-striped read-ahead for compatible built-in "
         "PyTorch/HF loads and selects native I/O otherwise. "
-        "'native' preserves the existing loader. "
+        "'native' starts no background readers: it prefetches the checkpoint "
+        "into the page cache when host memory allows, then maps each "
+        "SafeTensors file one time. "
         "'rank_striped_read_ahead' lets node-local ranks read disjoint "
         "SafeTensors extents while native mapping, materialization, and H2D "
         "continue. For 'auto' and 'rank_striped_read_ahead', incompatible "
@@ -11356,7 +11567,7 @@ class TorchLlmArgs(BaseLlmArgs):
             derive_dflash_ctx_memory_budget_bytes,
             estimate_checkpoint_weight_bytes, validate_dflash_ctx_buffer_budget)
 
-        spec_cfg = spec_config if spec_config is not None else self.speculative_config
+        spec_cfg: DFlashDecodingConfig = spec_config if spec_config is not None else self.speculative_config
 
         # Token budget: max_batch_size * (1 + max_draft_len) must fit
         # max_num_tokens or the config corrupts memory at engine init. Under
@@ -11566,10 +11777,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 _DYNAMIC_TREE_REJECTION_MAX_TOPK = 32
                 rs_dynamic_tree_active = getattr(self.speculative_config,
                                                  "use_dynamic_tree", False)
-                rs_dynamic_tree_topk_unsupported = (
-                    rs_dynamic_tree_active
-                    and (self.speculative_config.dynamic_tree_max_topK
-                         or 0) > _DYNAMIC_TREE_REJECTION_MAX_TOPK)
+                tree_topk = None
+                if rs_dynamic_tree_active:
+                    tree_config: EagleDecodingConfig | MTPDecodingConfig = self.speculative_config
+                    tree_topk = tree_config.dynamic_tree_max_topK
+                rs_dynamic_tree_topk_unsupported = ((
+                    tree_topk or 0) > _DYNAMIC_TREE_REJECTION_MAX_TOPK)
                 mtp_unsupported_combo = (
                     rs_sa_active or rs_dynamic_tree_topk_unsupported
                     or (is_new_rejection_method and
@@ -11594,7 +11807,7 @@ class TorchLlmArgs(BaseLlmArgs):
                         if rs_dynamic_tree_topk_unsupported:
                             reasons.append(
                                 "dynamic_tree_max_topK="
-                                f"{self.speculative_config.dynamic_tree_max_topK}"
+                                f"{tree_topk}"
                                 " exceeds the dynamic-tree rejection kernel limit "
                                 f"of {_DYNAMIC_TREE_REJECTION_MAX_TOPK} tried "
                                 "siblings per level")
@@ -11756,9 +11969,11 @@ class TorchLlmArgs(BaseLlmArgs):
         # An embedded DSpark draft samples temperature-only target tokens without PP:
         # from vocabulary shards (TP > 1 or ADP with enable_lm_head_tp_in_adp) or from a
         # replicated BF16 head via the fused Blackwell Gumbel-Max epilogue.
-        dspark_temperature = (spec_config.spec_dec_mode.is_dspark()
-                              and spec_config.draft_is_embedded_in_target
-                              and self.pipeline_parallel_size == 1)
+        dspark_temperature = False
+        if spec_config.spec_dec_mode.is_dspark():
+            dspark_config: DSparkDecodingConfig = spec_config
+            dspark_temperature = (dspark_config.draft_is_embedded_in_target
+                                  and self.pipeline_parallel_size == 1)
         # Batches never select temperature_only with rejection sampling,
         # penalties or a watermark.
         if (spec_config.use_rejection_sampling or spec_config.enable_penalty
@@ -11774,6 +11989,26 @@ class TorchLlmArgs(BaseLlmArgs):
                 "attention DP or relaxed acceptance, or an embedded DSpark draft without "
                 "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_executor_runtime_config(self) -> 'TorchLlmArgs':
+        config = self.executor_runtime_config
+        if config is None:
+            return self
+        if ((config.stage_responses or config.rank0_io_gate_ms)
+                and (self.disable_overlap_scheduler
+                     or self.pipeline_parallel_size > 1)):
+            logger.warning("stage_responses and rank0_io_gate_ms require the "
+                           "overlap scheduler and pipeline_parallel_size=1.")
+        if config.packed_postproc and (not self.enable_attention_dp
+                                       or not self.num_postprocess_workers):
+            logger.warning("packed_postproc requires attention DP and IPC "
+                           "postprocessing workers on the MPI worker.")
+        if self.orchestrator_type == "ray" and (config.rank0_io_gate_ms
+                                                or config.packed_postproc):
+            logger.warning(
+                "rank0_io_gate_ms and packed_postproc require an MPI worker.")
         return self
 
     @model_validator(mode="after")
@@ -11905,10 +12140,11 @@ class TorchLlmArgs(BaseLlmArgs):
                                      or self.gms_config.mode != "auto"
                                      or self.gms_config.tag != "weights")
         if gms_config_is_non_default and self.load_format != LoadFormat.GMS:
+            load_format: LoadFormat = self.load_format
             logger.warning(
                 "gms_config is set but load_format is '%s', not 'GMS'. "
                 "The GMS config will be ignored. Set load_format='GMS' to "
-                "enable GPU Memory Service.", self.load_format.name)
+                "enable GPU Memory Service.", load_format.name)
         return self
 
     @model_validator(mode="after")

@@ -26,20 +26,20 @@ attention data parallelism every owner holds all heads, so all owners key their
 pages as shard 0 of 1 and share one key space on the pool, while transfers,
 completion and the store handle stay owner-local.
 
-Loads are synchronous by default, and the runtime has already counted the
-loaded tokens as computed, so a page missing at load time must never reach a
-forward pass. A rank that holds whole pages and its own batch hands the
-affected request back for a restart without the offered prefix
-(`reports_failed_loads`): a single-rank server or an attention-DP owner. Under
-tensor parallelism the ranks hold shards of the same page and cannot restart a
-request alone, so there a missing page fails the executor.
+Loads run synchronously by default. The runtime counts the loaded tokens as
+computed, so the forward pass must never read missing or stale pages. A
+single rank or an attention-DP owner reports a missing page or an expired
+read lease through `reports_failed_loads`. The executor restarts the affected
+request without the offered prefix. Tensor-parallel ranks hold shards of the
+same page, so no rank can restart a request alone.
 
-With `async_load`, the runtime parks a request the pool serves outside the
-batch instead, and `async_load_workers` background threads per rank move its
-pages: each waits for the KV cache manager's allocation fence on its own
-thread, then fetches, and `get_finished` releases the request once its pages
-landed. A missing page is handed back or fails the executor as above. Any
-exception on a load thread is fatal at the next executor call, and stays so.
+With `async_load`, the runtime parks the request outside the batch.
+Each rank runs `async_load_workers` threads that wait for the allocation
+fence and fetch the pages. The executor polls `get_finished` to release
+the request. A load-thread exception remains fatal on every subsequent poll.
+Single ranks and attention-DP owners also raise it at batch start.
+Under tensor parallelism, the connector manager gathers every rank's status
+at the poll before it raises the error.
 
 Saves are asynchronous and gated on a CUDA event, since the pages are complete
 only once the forward pass that wrote them has retired and blocking the
@@ -73,8 +73,8 @@ encoding, as the manager's own host and disk tiers would. A page is then encoded
 from its GPU slot into registered pinned staging before a put and decoded back
 after a get, so the store never touches the KV pools themselves.
 
-Under ``TLLM_MOONCAKE_STORE_EGM=1`` the store runs over NVLink with EGM
-segments that the store host donor provides (see
+On an NVLink pool (client config ``protocol: nvlink``) the store runs over
+NVLink with EGM segments that the store host donor provides (see
 `MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
 EGM and the KV pool by NVLink copy, with no registration and no staging. Each
 load groups its copies by source segment, an asynchronous load of at least
@@ -98,6 +98,7 @@ from tensorrt_llm._utils import mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ....host_completion import HostCompletionKind, host_completion_event, synchronize_stream
 from ...store_host_donor import (
     EGM_PROTOCOL,
     adopt_store_segment,
@@ -137,7 +138,6 @@ from .staging import (
     stage_batch_for_put,
     unstage_batch_after_get,
 )
-from .staging import sync_stream as _sync_stream
 from .validation import (
     validate_attention_dp_config,
     validate_layout,
@@ -165,16 +165,16 @@ _LOCAL_WORKER_READY = threading.Event()
 #: once every thread has stopped.
 SAVE_DRAIN_TIMEOUT = 30.0
 
-# Per-key `batch_get_into_multi_buffers` results Mooncake returns before it
-# submits a transfer for the key, so nothing can still be writing into its
-# destination: OBJECT_NOT_FOUND from the batch query, INVALID_REPLICA when
-# no replica can be read, and the replica lookup's REPLICA_IS_NOT_READY,
-# REPLICA_NOT_FOUND and REPLICA_IS_GONE. Any other failure may come from a
-# transfer that has not drained, so its destination must not be handed back for
-# recompute.
+# These per-key results from `batch_get_into_multi_buffers` guarantee that
+# no transfer can still write the destination. Mooncake reports a missing
+# object, an invalid replica, and the replica lookup's REPLICA_IS_NOT_READY,
+# REPLICA_NOT_FOUND and REPLICA_IS_GONE before it submits a transfer. It
+# reports an expired read lease before submission or after the transfer
+# completes. In the latter case the bytes may be stale, so recompute the page.
 _OBJECT_NOT_FOUND = -704
 _INVALID_REPLICA = -702
 _REPLICA_IS_NOT_READY = -703
+_LEASE_EXPIRED = -707
 _REPLICA_NOT_FOUND = -710
 _REPLICA_IS_GONE = -712
 _QUIESCENT_GET_FAILURES = frozenset(
@@ -182,6 +182,7 @@ _QUIESCENT_GET_FAILURES = frozenset(
         _OBJECT_NOT_FOUND,
         _INVALID_REPLICA,
         _REPLICA_IS_NOT_READY,
+        _LEASE_EXPIRED,
         _REPLICA_NOT_FOUND,
         _REPLICA_IS_GONE,
     }
@@ -301,11 +302,16 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
-def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Event]:
-    """An event marking the work enqueued on `stream` so far; None without a GPU."""
+def _record_event(
+    stream: Optional[torch.cuda.Stream], kind: HostCompletionKind
+) -> Optional[torch.cuda.Event]:
+    """An event marking the work enqueued on `stream` so far; None without a GPU.
+
+    `kind` is the host-completion kind of the host's wait on the event.
+    """
     if not torch.cuda.is_available():
         return None
-    event = torch.cuda.Event()
+    event = host_completion_event(kind)
     event.record(stream if stream is not None else torch.cuda.default_stream())
     return event
 
@@ -398,7 +404,7 @@ def _agreed_store_transport(
         raise ValueError(
             f"Mooncake store ranks disagree on the store protocol "
             f"({', '.join(sorted(set(protocols)))}); "
-            "set TLLM_MOONCAKE_STORE_EGM the same on every rank"
+            "give every rank the same Mooncake config"
         )
     return resolved
 
@@ -684,7 +690,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
 
-    def __init__(self, llm_args: TorchLlmArgs):
+    def __init__(self, llm_args: TorchLlmArgs) -> None:
         super().__init__(llm_args)
 
         validate_llm_args(llm_args)
@@ -720,8 +726,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         pool = pool_config(llm_args)
         self._run_dir = pool.run_dir if pool is not None else None
         # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
-        self._host_tier_chain = pool is not None and pool.host_tier_chain
-        self._exclusive_pool = pool is not None and pool.exclusive_pool
+        self._host_tier_chain = self._config.host_tier_chain
+        self._exclusive_pool = self._config.exclusive_pool
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
         # A stored page is one attention shard's KV. Every attention-DP owner
         # holds all heads, so all owners key shard 0 of 1 on the shared pool;
@@ -731,6 +737,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._attention_rank, self._attention_world_size = 0, 1
         else:
             self._attention_rank, self._attention_world_size = self._rank, self._world_size
+        self._tensor_parallel_peers = self._attention_world_size > 1
         attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
         sparse_algo = getattr(getattr(llm_args, "sparse_attention_config", None), "algorithm", None)
         # VanillaAttention (and sparse variants inheriting it) stores NHD while
@@ -751,14 +758,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # about all of them: every tensor-parallel rank's, or the single shard
         # every attention-DP owner shares.
         self._peer_namespaces: Dict[int, Tuple[KeyNamespace, ...]] = {}
-        # A rank that holds whole pages and its own batch can restart a request
-        # whose page went missing: a single-rank server, or an attention-DP
-        # owner. Tensor-parallel ranks hold shards of the same page and would
-        # have to agree on the restart, which they cannot do here, so a failed
-        # load stays fatal there.
-        holds_whole_pages = enable_attention_dp or self._world_size == 1
+        # Only a rank that holds whole pages can restart a request on its own.
         self._recover_failed_loads = (
-            getattr(type(self), "reports_failed_loads", False) is True and holds_whole_pages
+            getattr(type(self), "reports_failed_loads", False) is True
+            and not self._tensor_parallel_peers
         )
         # Requests whose last synchronous load came up short, taken by the
         # executor right after `start_load_kv`. Executor thread only.
@@ -814,9 +817,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Reported finished with a page missing; see
         # `take_failed_async_load_requests`.
         self._failed_async_load_requests: Set[int] = set()
-        # The first exception on a load thread, or the first load this rank
-        # could not queue. Sticky: every later executor call raises it, until
-        # shutdown; see `_reraise_background_error`.
+        # Keep the first load-thread or queue error until shutdown.
+        # Every poll raises it, as does batch start outside tensor parallelism.
         self._load_error: Optional[BaseException] = None
         # Set by a load that failed with a result that does not rule out an
         # in-flight native write (see `_QUIESCENT_GET_FAILURES`), or that raised
@@ -829,6 +831,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Transfer state, set before the store is opened so that `shutdown`
         # also runs on a worker whose store never opened.
         self._store = None
+        self._store_close_failed = False
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
         )
@@ -1254,6 +1257,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 chain_manager,
                 layout,
                 exclusive=self._exclusive_pool,
+                delete_delay_s=self._config.exclusive_delete_delay_s,
+                # Grouped puts name one group per key and build their config per call.
+                put_config=None if self._group_blocks else self._put_config,
             )
 
         logger.warning(
@@ -1456,7 +1462,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     def _close_store_after_failed_start(self) -> None:
-        """Close the store of a worker whose start failed, which is never shut down."""
+        """Close the store of a worker whose start failed, which is never shut down.
+
+        Mooncake's ``close()`` clears the native client even when it reports a
+        failure, so the handle is dropped either way: a second close, from
+        `shutdown` at finalization, would act on a cleared client.
+        """
         if self._store is None:
             return
         try:
@@ -1464,10 +1475,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         except Exception as exc:  # noqa: BLE001 - the original error is the one to report
             status = f"{type(exc).__name__}: {exc}"
         if status not in (0, None):
-            # Kept, as `shutdown` keeps a store whose close failed: what it
-            # registered may still be in use.
             logger.warning(f"mooncake-store close after a failed start failed: {status}")
-            return
         self._store = None
 
     def _open_egm_direct(self) -> None:
@@ -1717,29 +1725,26 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- load path ----
 
-    def start_load_kv(self, stream: torch.cuda.Stream):
+    def start_load_kv(self, stream: torch.cuda.Stream) -> None:
         """Pull every scheduled page into its GPU slot before the forward pass.
 
-        The runtime has already counted these tokens as computed. When a page
-        is missing and this rank can restart a request alone, the request is
-        recorded for `take_failed_load_requests`, its remaining pages are not
-        fetched, and its saves leave the bound metadata; the other requests
-        load as usual. The bound loads are consumed, so calling this again on
-        the same metadata starts nothing.
+        On a missing page or expired lease, a rank that can restart the
+        request records it for `take_failed_load_requests`. It skips that
+        request's remaining pages and drops its saves. Other requests load
+        as usual. A second call with the same metadata starts no loads.
 
         Args:
             stream: The executor's stream, on which staged scatters are issued.
 
         Raises:
-            RuntimeError: When a page is missing on a tensor-parallel rank, a
-                zero-copy load has no allocation fence to wait on, a staged
-                synchronous load arrives on a rank whose loads all go through
-                the load threads, or a background load failed.
+            RuntimeError: A synchronous load cannot recover, lacks an allocation
+                fence, or needs staging that only the load threads have.
+                Single ranks and attention-DP owners also raise background errors here.
         """
-        # First, and before the empty-metadata return: under attention DP this
-        # runs inside the executor's failure vote, and without it the error
-        # stops the executor loop.
-        self._reraise_background_error()
+        # Attention DP votes on batch-start failures even without loads.
+        # Tensor-parallel peers only share failures at the completion poll.
+        if not self._tensor_parallel_peers:
+            self._reraise_background_error()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None or not metadata.loads:
             return
@@ -1811,6 +1816,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             handle,
             self._batch_size,
             recover=self._recover_failed_loads,
+            wait_kind="result",
             phases=phases,
         )
         if phases is not None:
@@ -1871,18 +1877,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         while the GPU decodes the previous batch out of the other. A half is
         reused only after the decode that read it has finished.
 
-        A page the pool answered missing before any transfer is handed back, as
-        on the raw path, when `recover` is set: its request's pages are neither
-        decoded nor read any further, since the request restarts and recomputes
-        them. Any other failed page is fatal. One that does not rule out a
-        native write still landing in the arena, or a store call that raised,
-        also marks the worker unsettled, so `shutdown` keeps the store and the
-        arena; see `_unsettled_write`.
+        With `recover`, a missing page or expired read lease triggers a restart.
+        The worker skips further reads and decodes for that request.
+        Other read failures are fatal. If a transfer might still write to
+        the arena, `shutdown` keeps the store and the arena.
 
         Args:
             transfers: The pages to load, per request.
             stream: The executor's stream, which waits for the last decode.
-            recover: Whether a missing page is handed back rather than raised.
+            recover: Whether to restart a request on a missing page or expired lease.
 
         Returns:
             The requests that lost a page, how many pages were lost, the first
@@ -2014,13 +2017,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 finally:
                     # Also when a decode raised: the ones enqueued before it
                     # still read this half.
-                    last = _record_event(decode_stream)
+                    last = _record_event(decode_stream, "result")
                     self._load_half_ready[which] = last
         except BaseException:
             # Earlier batches may still be decoding out of the arena; nothing
             # may reuse or free it until they are done.
             if decode_stream is not None:
-                decode_stream.synchronize()
+                synchronize_stream(decode_stream, "result")
             raise
         if last is not None:
             # The pass reads these pages, and a restarted request's pages are
@@ -2047,6 +2050,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         batch_size: int,
         *,
         recover: bool,
+        wait_kind: HostCompletionKind,
         phases: Optional[Dict[str, List[float]]] = None,
     ) -> Tuple[Set[int], int, Optional[str], int, int]:
         """Fetch pages batch by batch, scattering staged ones onto the device.
@@ -2070,12 +2074,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             staging: Host slots the pages pass through, or None for zero copy.
             handle: Raw CUDA stream the staged scatters are issued on.
             batch_size: Pages per store call.
-            recover: Whether a missing page is handed back rather than raised.
-                The pages of a request that already lost one are then skipped,
-                since the request restarts and recomputes all of them. Only a
-                quiescent miss (see `_QUIESCENT_GET_FAILURES`) is handed back:
-                after any other failure the native transfer may still write the
-                destination, and a restart would recompute into those pages.
+            recover: Whether to restart a request on a missing page or expired lease.
+                Skip the remaining pages because the request recomputes them.
+                Only `_QUIESCENT_GET_FAILURES` rule out a concurrent write.
+            wait_kind: The host-completion kind of each staged scatter's wait
+                (`synchronize_stream`): "result" on the executor's synchronous
+                path, whose forward pass reads the pages, and "background" on a
+                load thread.
             phases: Per-phase totals the describe, get, unstage and sync
                 phases add to, or None to time nothing; see `_timed_phase`.
 
@@ -2178,7 +2183,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                             staging, batch_addresses, batch_sizes, handle, only=landed
                         )
                     with _timed_phase(phases, "sync"):
-                        _sync_stream(handle)
+                        synchronize_stream(handle, wait_kind, device=self._device_index)
                 except BaseException:
                     # Copies already submitted may still read the slots and
                     # write the device pages, so neither may be reused or freed.
@@ -2212,7 +2217,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     torch.cuda.set_device(self._device_index)
                 args = (keys[start:stop], addresses[start:stop], sizes[start:stop])
                 results[slot] = self._load_pages(
-                    *args, owners[start:stop], None, 0, batch_size, recover=True
+                    *args,
+                    owners[start:stop],
+                    None,
+                    0,
+                    batch_size,
+                    recover=True,
+                    wait_kind="background",
                 )
             except BaseException as exc:  # noqa: BLE001 - re-raised below once all ranges retired
                 results[slot] = exc
@@ -2246,8 +2257,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             first_failure = first_failure or first
             loaded_bytes += loaded
             store_calls += calls
-        if error is not None:
+        if isinstance(error, Exception):
             raise error
+        if error is not None:
+            # A SystemExit or similar from a copy thread: raised as an error
+            # the load thread reports, so the request fails instead of
+            # resuming with pages a range never wrote.
+            raise RuntimeError(
+                f"an EGM load range stopped with {type(error).__name__}: {error}"
+            ) from error
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
     # ---- asynchronous load path ----
@@ -2261,9 +2279,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         same metadata again queues nothing twice. The wait for the destination
         pages happens on the load thread; see `_drain_loads`.
 
-        Never raises: it runs outside the executor's attention-DP failure vote,
-        so what cannot be queued is kept for the next `start_load_kv` or
-        `get_finished` to raise.
+        Queueing runs outside the attention-DP failure vote.
+        Keep queue errors for `start_load_kv` or `get_finished`.
+        Under tensor parallelism, only `get_finished` raises them.
 
         Args:
             metadata: This iteration's `MooncakeStoreMetadata`.
@@ -2422,9 +2440,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # The pages were reserved in the parking iteration, possibly on the
             # KV cache manager's allocation stream, and a recycled page can
             # wait on a forward pass still in flight. That wait happens here,
-            # off the executor thread.
+            # off the executor thread: a background wait.
             with _timed_phase(phases, "fence"):
-                fence({request_id})
+                fence({request_id}, wait_kind="background")
             started_at = time.monotonic()
             with _timed_phase(phases, "resolve"):
                 keys, addresses, sizes, total_pages = self._resolve([transfers])
@@ -2461,6 +2479,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     handle,
                     self._async_batch_size,
                     recover=True,
+                    wait_kind="background",
                     phases=phases,
                 )
             failed = bool(failed_requests)
@@ -2475,6 +2494,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} load thread {index} loaded "
                     f"{total_pages} pages for parked request {request_id}"
                 )
+                # Exclusive pool, as in `start_load_kv`: the pages are in GPU pages now. A failed load
+                # restarts its request, so only a complete one gives up its pool copies. Read once,
+                # since shutdown drops the chain before it stops this thread.
+                chain = self._chain
+                if chain is not None and chain.exclusive and not transfers.keep_pool_copy:
+                    chain.on_loaded(keys)
         except Exception as exc:
             # The thread boundary: kept for the executor thread to raise.
             failed = True
@@ -2642,7 +2667,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = host_completion_event("background")
         event.record(stream)
 
         with self._save_lock:
@@ -2834,7 +2859,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                _sync_stream(handle)
+                synchronize_stream(handle, "background", device=self._device_index)
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.
@@ -2913,7 +2938,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         arena = self._save_arena
         half = arena.capacity // 2
         handle = _stream_handle(self._save_stream)
-        written = None
+        written: Optional[Tuple[EncodedBatch, int]] = None
         try:
             for index, batch in enumerate(
                 plan_encoded_batches(pending, self._codec.page_bytes, 0, half, self._batch_size)
@@ -2929,20 +2954,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         group.pages,
                         handle,
                     )
-                encoded = _record_event(self._save_stream)
+                encoded = _record_event(self._save_stream, "background")
                 if written is not None:
                     # Overlaps the encode above, which fills the other half.
                     self._put_staged(*written, groups)
                 # The store reads the arena on this thread, so the encode must be done.
                 _wait_event(encoded)
                 written = (batch, host_base)
-            self._put_staged(*written, groups)
+            if written is not None:
+                self._put_staged(*written, groups)
         finally:
             # If `_put_staged` raised on the previous batch, the encode queued
             # for the next batch may still be reading this request's GPU pages;
             # drain it before the caller retires the request.
             if self._save_stream is not None:
-                self._save_stream.synchronize()
+                synchronize_stream(self._save_stream, "background")
 
     def _put_staged(self, batch: EncodedBatch, base: int, groups: Optional[Dict[str, str]]) -> None:
         """Write one encoded batch from the arena; a failed write is only a future miss.
@@ -3031,14 +3057,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Stop the transfer threads, then release what they used. Idempotent.
 
         Returns:
-            False when a thread did not stop in time, or a failed load may
-            still be writing (see `_unsettled_write`), so the KV pools may still
-            be written and the executor must keep them; True once everything is
-            released.
+            True after cleanup. False if a thread has not stopped or a
+            failed load may still write to the KV pools.
 
         Raises:
-            KvCacheConnectorShutdownIncomplete: When the host-tier chain did
-                not stop, so its buffers and the store handle stay in place.
+            KvCacheConnectorShutdownIncomplete: The host-tier chain did not
+                stop or `store.close()` failed. A failed close is terminal.
+                The executor keeps the worker and registered buffers until process exit.
         """
         # The chain is created with the layout, independently of the transfer state below.
         chain = getattr(self, "_chain", None)
@@ -3111,7 +3136,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return False
         self._save_thread = None
         self._load_threads = []
-        if self._store is not None:
+        # Mooncake drops its native client even if close fails. A second
+        # close can report success without releasing the registrations.
+        if self._store is not None and not self._store_close_failed:
             # Before the store closes and the cache manager frees the pools,
             # so the fabric holds no registration over memory handed out again.
             self._unregister_pools()
@@ -3119,16 +3146,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             try:
                 status = self._store.close()
             except Exception as exc:
+                self._store_close_failed = True
                 logger.warning(
                     f"mooncake-store close failed: {type(exc).__name__}: {exc}\n"
                     f"{traceback.format_exc()}"
                 )
             else:
                 if isinstance(status, int) and status != 0:
+                    self._store_close_failed = True
                     logger.warning(
-                        f"mooncake-store close returned nonzero status {status}; "
-                        "leaving registered staging buffers in place rather than "
-                        "freeing memory the fabric may still hold."
+                        f"mooncake-store close returned nonzero status {status}. "
+                        "Keeping registered buffers until process exit."
                     )
                 else:
                     self._store = None
@@ -3161,6 +3189,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None
             _LOCAL_WORKER_READY.clear()
+        if self._store_close_failed:
+            raise KvCacheConnectorShutdownIncomplete(
+                f"mooncake-store rank {self._rank}: store.close() failed. "
+                "Keep registered buffers until process exit."
+            )
         return True
 
     def _close_staging(self) -> None:

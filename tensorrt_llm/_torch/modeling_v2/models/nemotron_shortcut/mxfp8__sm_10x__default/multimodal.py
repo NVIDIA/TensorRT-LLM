@@ -9,3 +9,4 @@ class ShortcutMxfp8ForConditionalGenerationV2(ShortcutMultimodalModel):
     """Generate text conditioned on visual inputs."""
 
     llm_class = ShortcutMxfp8ForCausalLM
+    supports_multimodal_breakable_cuda_graph = True
