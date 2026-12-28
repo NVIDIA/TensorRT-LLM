@@ -115,6 +115,11 @@ l0_rtx_pro_6000:
   # - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[False] # hopper only
   # - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[True]
   - accuracy/test_glm53_flash.py::TestGLM53FlashNVFP4::test_tep[tp_size=4-ep_size=4]
+  - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_gsm8k_and_shared_prefix_retrieval
+  - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance
+  - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_dflash7_gsm8k_and_acceptance
+  # The four-rank collectives (host-mailbox and tp all-reduce): they skip below four GPUs in the one-GPU stage above.
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/comm
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_cutlass_ple_offload
   # DeepSeek-V4.1-Flash on the modeling_v2 sm_120 target (TP4, MoE tp2 x ep2): full GSM8K, decode at 1..128 rows.
   - accuracy/modeling_v2/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2::test_gsm8k TIMEOUT (120)

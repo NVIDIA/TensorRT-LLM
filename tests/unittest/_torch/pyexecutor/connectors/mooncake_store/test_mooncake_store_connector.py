@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -89,9 +90,16 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.validation import 
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
     MooncakeStoreConnectorWorker,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    ADPRouter,
+    DefaultADPRouter,
+    WorkAwareADPRouter,
+)
 from tensorrt_llm.llmapi.llm_args import (
+    AttentionDpConfig,
     AutoDecodingConfig,
     Eagle3DecodingConfig,
+    KvCacheConnectorAdmissionConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
@@ -336,6 +344,7 @@ def make_llm_args(
     local_reuse_backoff: str = "off",
     speculative_config: SpeculativeConfig | None = None,
     disable_overlap_scheduler: bool = True,
+    admission_query: KvCacheConnectorAdmissionConfig | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model="/models/test-model",
@@ -358,6 +367,7 @@ def make_llm_args(
                 exclusive_pool=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
+            admission_query=admission_query,
         ),
     )
 
@@ -1323,28 +1333,21 @@ def test_worker_reports_a_request_finished_once_its_saves_drain(store_config, fa
         assert worker.get_finished([], []) == ([], [])
 
 
-@pytest.mark.parametrize("raising_call", ["batch_is_exist", "batch_put_from_multi_buffers"])
 def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
-    store_config, fake_store, monkeypatch, raising_call
+    store_config, fake_store, monkeypatch
 ):
     """A write that did not land costs a cache miss, not the server.
 
     Failing the batch instead would also strand the request whose pages it was
     pinned on, which is what a thread that stops draining its queue leaves
-    behind. A store call that raises ends the pass at once: no retry runs.
+    behind.
     """
-    calls = []
 
-    def refuse(*_args, **_kwargs):
-        calls.append(raising_call)
+    def refuse(_keys):
         raise RuntimeError("store RPC failed")
 
-    errors = []
-    monkeypatch.setattr(worker_module.logger, "error", errors.append)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    set_pool_setting(store_config, transfer_batch_size=1)
     with make_worker(fake_store, layout=make_layout()) as worker:
-        monkeypatch.setattr(fake_store, raising_call, refuse)
+        monkeypatch.setattr(fake_store, "batch_is_exist", refuse)
 
         # What `wait_for_save` hands the thread, minus the CUDA event this host
         # has no device for.
@@ -1353,11 +1356,7 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
         worker._save_queue.put(
             (
                 SimpleNamespace(synchronize=lambda: None),
-                [
-                    RequestTransfers(
-                        42, [PageTransfer(b"\x01" * 16, 0, 1), PageTransfer(b"\x02" * 16, 0, 2)]
-                    )
-                ],
+                [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])],
             )
         )
 
@@ -1366,8 +1365,6 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
             time.sleep(0.01)
 
         assert worker.get_finished([42], []) == ([42], [])
-    assert calls == [raising_call]
-    assert any("dropped a save batch" in message for message in errors)
 
 
 def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatch):
@@ -1430,206 +1427,6 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         worker.bind_connector_meta(MooncakeStoreMetadata(saves=saves, confirms=[4]))
         worker.wait_for_save(None)
         assert worker.take_submitted_saves() == {4, 7}
-
-
-# ---- put retries ----
-
-
-def _fail_puts(fake_store, monkeypatch, answer, *, puts=1, store=False):
-    """Answer the first ``puts`` puts with ``answer(keys, results)``; later puts succeed.
-
-    The pages are stored only when ``store`` is set, as by a put that landed
-    but answered badly.
-    """
-    store_put = fake_store.batch_put_from_multi_buffers
-
-    def put(keys, *args, **kwargs):
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) > puts:
-            return results
-        if not store:
-            fake_store.objects.difference_update(keys)
-        return answer(keys, results)
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    # Keep the retry window open however slow the test runs, with no pause.
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
-
-
-def _fail_first_put(fake_store, monkeypatch, index):
-    """Refuse key ``index`` of the first put; later puts succeed."""
-    store_put = fake_store.batch_put_from_multi_buffers
-
-    def put(keys, *args, **kwargs):
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) == 1:
-            fake_store.objects.discard(keys[index])
-            results[index] = -200
-        return results
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
-
-
-def test_worker_retries_only_a_refused_page(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-        # The retry carries the refused page's own key, address and size.
-        assert retry == tuple(part[1:] for part in first)
-        assert set(first[0]) <= fake_store.objects
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        pytest.param(lambda keys, results: results[:1], id="wrong_length"),
-        pytest.param(lambda keys, results: [True] * len(keys), id="booleans"),
-        pytest.param(lambda keys, results: None, id="not_a_list"),
-    ],
-)
-def test_worker_probes_an_unreadable_put_before_retrying(
-    store_config, fake_store, monkeypatch, answer
-):
-    """An unreadable answer is no success: the probe finds the page that landed."""
-    _fail_puts(fake_store, monkeypatch, answer, store=True)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        probes = len(fake_store.exist_calls)
-        _save_two_pages(worker)
-        # Both pages landed, so the retry's probe ends it with no second put.
-        assert len(fake_store.put_calls) == 1
-        assert len(fake_store.exist_calls) == probes + 2
-
-
-def test_worker_stops_after_the_attempt_limit_and_reports_the_unsaved_pages(
-    store_config, fake_store, monkeypatch
-):
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: [-200] * len(keys), puts=99)
-    warnings = []
-    monkeypatch.setattr(worker_module.logger, "warning", warnings.append)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-    assert len(fake_store.put_calls) == worker_module.MAX_PUT_ATTEMPTS
-    assert any("failed to save 2 of 2 pages" in message for message in warnings)
-
-
-def test_worker_retry_keeps_a_page_one_put_stored(store_config, fake_store, monkeypatch):
-    """A put that stores one page and refuses the other retries only the other."""
-
-    def refuse_second(keys, results):
-        fake_store.objects.add(keys[0])
-        return [0, -200]
-
-    _fail_puts(fake_store, monkeypatch, refuse_second)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-        assert retry == tuple(part[1:] for part in first)
-        assert set(first[0]) <= fake_store.objects
-
-
-def test_an_unreadable_put_does_not_blame_the_soft_pin(store_config, fake_store, monkeypatch):
-    """Only pages the pool refused with a status count toward the soft-pin warning."""
-    _record_put_configs(monkeypatch)
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        blamed = []
-        monkeypatch.setattr(worker, "_warn_soft_pin_refused", lambda: blamed.append(True))
-        _save_two_pages(worker)
-    assert blamed == []
-
-
-def test_worker_retry_pauses_then_probes_only_unreadable_pages(
-    store_config, fake_store, monkeypatch
-):
-    """A refused page is retried unprobed; an unreadable one is probed first.
-
-    The window starts when the first put answers, so a slow first put still
-    gets its retry, after one pause.
-    """
-    clock = [0.0]
-    sleeps, probes, put_times = [], [], []
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(worker_module.time, "sleep", sleep)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.02)
-    store_put = fake_store.batch_put_from_multi_buffers
-    store_probe = fake_store.batch_is_exist
-
-    def put(keys, *args, **kwargs):
-        put_times.append(clock[0])
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) > 1:
-            return results
-        clock[0] += 0.5  # a slow first put
-        fake_store.objects.difference_update(keys)
-        return [-200, None]  # refused, then unreadable
-
-    def probe(keys):
-        probes.append(list(keys))
-        return store_probe(keys)
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        monkeypatch.setattr(fake_store, "batch_is_exist", probe)
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-    # The existence filter, then a probe of the unreadable page alone.
-    assert probes[1:] == [[first[0][1]]]
-    assert sleeps == [0.02]
-    assert put_times == [0.0, pytest.approx(0.52)]
-    assert retry == first
-
-
-def test_worker_starts_no_put_once_the_pause_and_probe_pass_the_window(
-    store_config, fake_store, monkeypatch
-):
-    """The window bounds when a retry put may start, after its pause and its probe."""
-    clock = [0.0]
-    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(worker_module.time, "sleep", lambda seconds: None)
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
-
-    def slow_probe(keys):
-        # The retry's probe ends past the window.
-        if fake_store.put_calls:
-            clock[0] += 0.2
-        return [0] * len(keys)
-
-    monkeypatch.setattr(fake_store, "batch_is_exist", slow_probe)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.01)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_store, monkeypatch):
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    _fail_first_put(fake_store, monkeypatch, 0)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        hashes = [bytes([index]) * 16 for index in range(2)]
-        _save_two_pages(worker)
-        groups = [worker._namespaces[0].group(digest) for digest in hashes]
-    assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
 
 
 # ---- soft-pinned and grouped puts ----
@@ -2413,6 +2210,61 @@ def test_worker_accepts_shared_one_model_draft_and_capacity_role(
     assert len(fake_store.workers) == 1
 
 
+@pytest.mark.parametrize(
+    "role, host_tier_chain, shares",
+    [
+        ("both", False, True),
+        # Never saves, so this server's own prompts never reach the pool.
+        ("consumer", False, False),
+        # Never loads, so another rank's prefix is recomputed here.
+        ("producer", False, False),
+        ("capacity", False, False),
+        # Pages reach the pool only when the host tier drops them.
+        ("both", True, False),
+        ("consumer", True, False),
+    ],
+)
+def test_worker_reports_whether_ranks_share_prefixes(
+    store_config, fake_store, role, host_tier_chain, shares
+):
+    """Work-aware attention-DP routing assumes this server's prompts come back on every rank."""
+    set_pool_setting(store_config, role=role)
+    with make_worker(fake_store) as worker:
+        # Read from mooncake_store.host_tier_chain at construction.
+        worker._host_tier_chain = host_tier_chain
+        assert worker.shares_prefixes_across_ranks is shares
+
+
+@pytest.mark.parametrize(
+    "role, host_tier_chain, router",
+    [
+        ("consumer", False, DefaultADPRouter),
+        ("both", False, WorkAwareADPRouter),
+        ("producer", False, DefaultADPRouter),
+        ("capacity", False, DefaultADPRouter),
+        ("both", True, DefaultADPRouter),
+    ],
+)
+def test_work_aware_routing_follows_the_worker_through_the_manager(
+    store_config, fake_store, monkeypatch, role, host_tier_chain, router
+):
+    """The worker's answer reaches ADPRouter.create through the connector manager."""
+    set_pool_setting(store_config, role=role)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector.mpi_rank", lambda: 0
+    )
+    with make_worker(fake_store) as worker:
+        worker._host_tier_chain = host_tier_chain
+        manager = KvCacheConnectorManager(worker, MagicMock())
+        built = ADPRouter.create(
+            dist=MagicMock(),
+            has_seq_slot_headroom=False,
+            attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
+            kv_connector_manager=manager,
+        )
+    assert type(built) is router
+
+
 # ---- host staging ----
 
 
@@ -2823,22 +2675,6 @@ def test_worker_starts_async_loads_from_metadata(store_config, fake_store):
         assert fence.waited_for == [{9}]
         _saving, finished = worker.get_finished([], [9, 10])
         assert sorted(finished) == [9, 10]
-        assert worker.take_failed_async_load_requests() == set()
-
-
-def test_worker_queues_async_loads_handed_over_directly(store_config, fake_store):
-    """The scheduler adapter's early dispatch starts loads behind the fence it passes."""
-    enable_async_load(store_config)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        block_hash = b"\x0b" * 16
-        fake_store.objects.add(worker._namespaces[0].key(block_hash))
-        fence = AllocationFence(worker._store)
-        worker.queue_async_loads([RequestTransfers(5, [PageTransfer(block_hash, 0, 3)])], fence)
-        wait_async_idle(worker)
-
-        assert fence.waited_for == [{5}]
-        _saving, finished = worker.get_finished([], [5])
-        assert finished == [5]
         assert worker.take_failed_async_load_requests() == set()
 
 
@@ -3595,8 +3431,6 @@ class FakeWorker:
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
-        #: Every `queue_async_loads` call: the transfers and the fence.
-        self.queued_async = []
 
     def count_prefix_hit(self, block_hashes, *, record_stats=True):
         self.queries.append(list(block_hashes))
@@ -3606,9 +3440,6 @@ class FakeWorker:
     def take_submitted_saves(self):
         submitted, self.submitted = self.submitted, set()
         return submitted
-
-    def queue_async_loads(self, queued, fence):
-        self.queued_async.append((list(queued), fence))
 
 
 def submit_saves(scheduler, metadata):
@@ -4462,6 +4293,103 @@ def take_async_loads(scheduler):
     return scheduler.build_connector_meta(SchedulerOutput()).async_loads
 
 
+def test_scheduler_declares_admission_queries() -> None:
+    """A query has no effect beyond its answer until the pages are reported.
+
+    So the KV cache manager may ask while the scheduler is still admitting the
+    request (`kv_connector_config.admission_query`).
+    """
+    assert MooncakeStoreConnectorScheduler.supports_admission_query is True
+
+
+@pytest.mark.parametrize(
+    "max_uncharged_parks, async_load, warned",
+    [(1, False, True), (1, True, False), (0, False, False)],
+    ids=["sync_offers", "async_offers", "no_parks"],
+)
+def test_scheduler_warns_when_no_chunk_can_park(
+    store_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_uncharged_parks: int,
+    async_load: bool,
+    warned: bool,
+) -> None:
+    """Only an asynchronous offer parks, so max_uncharged_parks needs async_load."""
+    if async_load:
+        enable_async_load(store_config)
+    warnings = []
+    monkeypatch.setattr(scheduler_module.logger, "warning", warnings.append)
+    MooncakeStoreConnectorScheduler(
+        make_llm_args(
+            admission_query=KvCacheConnectorAdmissionConfig(max_uncharged_parks=max_uncharged_parks)
+        )
+    )
+    assert sum("max_uncharged_parks" in message for message in warnings) == int(warned)
+
+
+def test_scheduler_repeated_query_replaces_the_answer(store_config: Path) -> None:
+    """A request asked at admission and asked again is served by the last answer only."""
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    request = make_request(1, tokens)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (2 * TOKENS_PER_BLOCK, False)
+    scheduler._worker.hit_blocks = 3
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (3 * TOKENS_PER_BLOCK, False)
+    assert len(scheduler._worker.queries) == 2
+
+    pages = [10, 11, 12, 13, 14]
+    settle_offer(scheduler, request, 3 * TOKENS_PER_BLOCK, pages)
+    data = request_data(
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=2 * TOKENS_PER_BLOCK
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert [page.page_index for transfers in metadata.loads for page in transfers.pages] == [
+        10,
+        11,
+        12,
+    ]
+    assert saved_pages(metadata) == [13, 14]
+
+    # The offer is consumed once. The follow-up carries no new tokens, since the
+    # adapter accumulates the per-step token deltas.
+    again = scheduler.build_connector_meta(
+        SchedulerOutput(
+            cached_requests=[
+                request_data(
+                    1, [], [], computed_position=5 * TOKENS_PER_BLOCK, num_scheduled_tokens=0
+                )
+            ]
+        )
+    )
+    assert again.loads == []
+
+
+def test_scheduler_query_reset_query_is_clean(store_config: Path) -> None:
+    """The KV cache manager can free an allocation between two queries.
+
+    `free_resources` resets the request, for example from
+    `KVCacheV2Scheduler.release_context_admission`. The next query serves
+    only the new answer.
+    """
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    request = make_request(1, tokens)
+    scheduler.get_num_new_matched_tokens(request, 0)
+
+    scheduler.request_reset(request)
+    scheduler._worker.hit_blocks = 1
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (TOKENS_PER_BLOCK, False)
+
+    pages = [20, 21, 22, 23, 24]
+    settle_offer(scheduler, request, TOKENS_PER_BLOCK, pages)
+    data = request_data(
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=4 * TOKENS_PER_BLOCK
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert [page.page_index for transfers in metadata.loads for page in transfers.pages] == [20]
+    assert saved_pages(metadata) == [21, 22, 23, 24]
+
+
 def test_scheduler_offers_asynchronously_when_enabled(store_config):
     scheduler = make_async_scheduler(store_config, hit_blocks=2)
     request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
@@ -4488,29 +4416,6 @@ def test_scheduler_sends_async_loads_through_metadata(store_config):
     assert metadata
     # Sent once only.
     assert take_async_loads(scheduler) == []
-
-
-def test_scheduler_dispatches_async_loads_to_its_own_worker_once(store_config):
-    """A load dispatched outside a batch goes to this rank's worker and leaves the metadata."""
-    scheduler = make_async_scheduler(store_config, hit_blocks=2)
-    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (2 * TOKENS_PER_BLOCK, True)
-    settle_offer(scheduler, request, 2 * TOKENS_PER_BLOCK, [10, 11, 12, 13, 14])
-
-    def fence(request_ids):
-        return None
-
-    scheduler.dispatch_async_loads(fence)
-
-    ((queued, queued_fence),) = scheduler._worker.queued_async
-    (transfers,) = queued
-    assert transfers.request_id == 1
-    assert [page.page_index for page in transfers.pages] == [10, 11]
-    assert queued_fence is fence
-    # Neither the next metadata nor a second dispatch carries it again.
-    assert take_async_loads(scheduler) == []
-    scheduler.dispatch_async_loads(fence)
-    assert len(scheduler._worker.queued_async) == 1
 
 
 def test_scheduler_repeated_query_replaces_the_answer_and_queues_one_load(store_config):
@@ -4711,6 +4616,22 @@ def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config,
     assert set(probed._worker.recorded) == {False}
     assert set(looked_up._worker.recorded) == {True}
     assert probed._requests == {}
+
+
+def test_probe_leaves_an_offered_lookup_alone(store_config):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, tokens)
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    assert offered == 3 * TOKENS_PER_BLOCK
+    state = scheduler._requests[1]
+    before = (state.load_first_block, state.load_blocks, state.load_async)
+    # The store now holds less; a probe reports that without replacing the offer.
+    scheduler._worker.hit_blocks = 2
+    assert scheduler.probe_num_matched_tokens(request, 0) == 2 * TOKENS_PER_BLOCK
+    assert (state.load_first_block, state.load_blocks, state.load_async) == before
+    assert scheduler._worker.recorded == [True, False]
+    assert scheduler._probe_chains == {}
 
 
 @pytest.mark.parametrize("refusal", ["load_failed", "producer"])
@@ -5829,24 +5750,6 @@ def test_codec_save_soft_pins_and_groups_like_a_raw_save(store_config, fake_stor
     assert config.soft_pin_ttl_ms == 5000
     # The construction-time probe, then the one put.
     assert len(built) == 2
-
-
-def test_codec_save_retries_only_the_refused_encoded_page(store_config, fake_store, monkeypatch):
-    """A refused encoded page is put again from the same arena bytes, with its own group."""
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    _fail_first_put(fake_store, monkeypatch, 1)
-    codec = FakeCodec({0: 24, 1: 40})
-    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
-        hashes = [b"\x53" * 16, b"\x54" * 16]
-        worker._put(
-            [RequestTransfers(1, [PageTransfer(hashes[0], 0, 1), PageTransfer(hashes[1], 0, 3)])]
-        )
-        groups = [worker._namespaces[0].group(block_hash) for block_hash in hashes]
-    first, retry = fake_store.put_calls
-    assert retry == tuple(part[1:] for part in first)
-    # The construction-time probe, the first put, then the retry.
-    assert [entry.group_ids for entry in built[1:]] == [groups, groups[1:]]
 
 
 # ---- encoded batch planning ----

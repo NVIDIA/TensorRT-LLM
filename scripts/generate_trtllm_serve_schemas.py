@@ -322,17 +322,22 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
-    # RemoteCacheConfig.validate_remote_cache().
+    # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
         {"required": ["level"], "properties": {"level": {"type": "object"}}},
     ]
-    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release().
+    for branch in definitions["RemoteDonorConfig"]["properties"]["ranks"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # KvCacheConfig.validate_remote_cache_config(), validate_defer_generation_only_release(),
+    # and validate_v2_host_scheduling_options().
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
             when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            when(_is_set_to("disagg_gen_prealloc_tokens", {"exclusiveMinimum": 0}), kv_v2),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
@@ -363,6 +368,11 @@ def _cross_field_rules(definitions: dict) -> None:
     )
     # AttentionDpConfig.validate_attention_dp_config().
     home_wait = _is_set_to("kv_cache_routing_home_wait_rounds", {"type": "integer"})
+    work_aware_exclusive = (
+        "enable_kv_cache_aware_routing",
+        "kv_cache_routing_conversation_affinity",
+        "enable_kv_balanced_admission",
+    )
     definitions["AttentionDpConfig"].setdefault("allOf", []).extend(
         [
             when(home_wait, _is_set_to("kv_cache_routing_conversation_affinity", {"const": True})),
@@ -373,6 +383,11 @@ def _cross_field_rules(definitions: dict) -> None:
                         "kv_cache_routing_strict_conversation_affinity": {"not": {"const": True}}
                     }
                 },
+            ),
+            # enable_work_aware_routing excludes the other routing modes.
+            when(
+                _is_set_to("enable_work_aware_routing", {"const": True}),
+                {"properties": {name: {"not": {"const": True}} for name in work_aware_exclusive}},
             ),
         ]
     )
