@@ -154,6 +154,58 @@ def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
         return PyExecutor._forward_step(executor, batch, new_tensors, microbatch_id=microbatch_id)
 
 
+@pytest.mark.usefixtures("host_completion_mode")
+def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the actual intermediate-PP producer and SamplerEvent host wait.
+
+    CUDA work is substituted here; GPU ordering/liveness validation remains
+    separate. The factory arguments catch an ordinary-event regression.
+    """
+    from tensorrt_llm._torch.pyexecutor.sampler import SampleState
+
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda: operations.append("record")
+    event.synchronize.side_effect = lambda: operations.append("host-wait")
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    context_request, generation_request = object(), object()
+    batch = types.SimpleNamespace(
+        context_requests_last_chunk=[context_request], generation_requests=[generation_request]
+    )
+    start, end = object(), object()
+    perf = Mock(record_perf_events=Mock(return_value=nullcontext()))
+    executor = types.SimpleNamespace(
+        perf_manager=perf,
+        _forward_step=Mock(
+            side_effect=lambda value, *, microbatch_id=None: operations.append("forward")
+        ),
+        _update_request_states=Mock(side_effect=lambda value: operations.append("update")),
+        sampler=types.SimpleNamespace(SampleState=SampleState),
+        runtime_draft_len=0,
+    )
+
+    state = PyExecutor._forward_step_inter_pp(executor, batch, start, end)
+
+    factory.assert_called_once_with(blocking=True)
+    perf.record_perf_events.assert_called_once_with(start, end)
+    executor._forward_step.assert_called_once_with(batch, microbatch_id=None)
+    executor._update_request_states.assert_called_once_with(batch)
+    event.record.assert_called_once_with()
+    event.synchronize.assert_not_called()
+    assert state.requests == [context_request, generation_request]
+    assert state.runtime_draft_len == 0
+    assert operations == ["forward", ("event", {"blocking": True}), "record", "update"]
+
+    # The PP loop performs this exact wrapper wait before relaying a batch;
+    # do not substitute a GPU stream wait for its host completion contract.
+    state.sampler_event.synchronize()
+    event.synchronize.assert_called_once_with()
+    assert operations[-1] == "host-wait"
+
+
 @pytest.mark.parametrize(
     ("shutdown_method", "releases_model_owned_graphs", "legacy"),
     [
@@ -2917,6 +2969,51 @@ def test_async_encoder_step_lifecycle():
     executor.execution_stream.wait_event.assert_not_called()
     encoder_output.record_stream.assert_called_once_with(executor.execution_stream)
     assert active_request.py_encoder_output_ready_event is None
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_an_encoder_step_returns_a_ready_event_that_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the encoder step's producer on substituted CUDA bindings.
+
+    The TP encoder paths wait on the step's ready event from the host, so the producer creates
+    it through the host-completion factory, which makes it blocking under ``auto``. It records
+    the event on the encoder stream after the encoder's forward and returns that same event.
+    """
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda stream: operations.append(("record", stream))
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    hidden_states, sequence_lengths = object(), object()
+
+    def forward_encoder(
+        requests: list[object], *, resource_manager: object
+    ) -> tuple[object, object]:
+        operations.append("forward")
+        return hidden_states, sequence_lengths
+
+    executor = types.SimpleNamespace(
+        device_id=0,
+        encoder_stream=object(),
+        resource_manager=object(),
+        model_engine=types.SimpleNamespace(forward_encoder=forward_encoder),
+    )
+
+    result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
+
+    factory.assert_called_once_with(blocking=True)
+    assert operations == [
+        "forward",
+        ("event", {"blocking": True}),
+        ("record", executor.encoder_stream),
+    ]
+    assert result.ready_event is event
+    assert result.hidden_states is hidden_states
+    assert result.sequence_lengths is sequence_lengths
 
 
 def test_tp_encoder_step_synchronizes_and_publishes_inline():
@@ -8219,11 +8316,7 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-@pytest.mark.parametrize("stage", [False, True])
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.bindings import executor as native
-
+def _streaming_response_executor() -> PyExecutor:
     executor = _first_token_executor(overlap=True)
     executor.perf_manager = Mock()
     executor.iter_counter = 1
@@ -8231,6 +8324,15 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(st
     executor.kv_cache_transceiver = None
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = Mock()
+    return executor
+
+
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
     request = LlmRequest(
         request_id=42,
         input_tokens=[1, 2, 3],
@@ -8266,6 +8368,77 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(st
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize("gen_only", [False, True], ids=["aggregated-overlap", "gen-only"])
+def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import _import_first_gen_tokens
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
+    executor.disable_overlap_scheduler = False
+    executor._can_release_request = Mock(return_value=True)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._terminate_request.side_effect = executor._do_terminate_request
+    channel = executor._response_channel
+    result_queue = Mock()
+    channel.register([42], result_queue)
+    parent = LlmRequest(
+        request_id=42,
+        client_id=7,
+        llm_request_type=(
+            LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            if gen_only
+            else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        ),
+        input_tokens=[1, 2, 3],
+        max_new_tokens=2,
+        sampling_config=native.SamplingConfig(beam_width=1, num_return_sequences=2),
+        is_streaming=True,
+        exclude_input_from_output=True,
+    )
+    parent.create_child_request(43)
+    (child,) = parent.child_requests
+    executor.active_requests = [parent, child]
+    for request, token in ((parent, 10), (child, 20)):
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        if gen_only:
+            request.context_phase_params = native.ContextPhaseParams(
+                [token], request.py_request_id, None, None, None, None
+            )
+            _import_first_gen_tokens(request, beam_width=1)
+        else:
+            request.add_new_tokens([token])
+        request.py_decoding_iter = 1
+    batch = ScheduledRequests()
+    batch.generation_requests = [parent, child]
+    if gen_only:
+        executor._handle_first_token_response(batch)
+    else:
+        executor._emit_first_token_responses(batch)
+
+    # Finish the parent one step earlier. The child still needs the parent's queue.
+    for request, token in ((parent, 11), (child, 21)):
+        request.add_new_tokens([token])
+        request.py_decoding_iter = 2
+        request.finish_by_reason(native.FinishReason.LENGTH)
+        executor._handle_responses(emit_first_iter=False)
+
+    responses = channel.await_single(42, 0, **_NO_EXECUTOR_ERROR)
+    assert len(responses) == 4
+    assert channel.await_single(43, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [call.args for call in result_queue.put_response.remote.call_args_list] == [
+        (7, response) for response in responses
+    ]
+    assert 42 not in channel.result_wait_queues
+    results = [response.result.get_result() for response in responses]
+    assert [result.is_final for result in results] == [False, False, False, True]
+    for index, tokens in enumerate(([10, 11], [20, 21])):
+        assert [r.output_token_ids for r in results if r.sequence_index == index] == [
+            [[token]] for token in tokens
+        ]
+    assert [args[0] for args, _ in executor._terminate_request.call_args_list] == [parent, child]
 
 
 @pytest.mark.parametrize(

@@ -50,6 +50,8 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.mla import MLA
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _StubSparseParams(SparseParams):
     """Minimal sparse parameters for framework-level tests."""
@@ -95,6 +97,35 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     assert runtime_params.sparse_attn_offsets is None
     assert runtime_params.sparse_attn_indices_block_size == 1
     assert runtime_params is forward_args.sparse_runtime_params
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_copied_methods_do_not_capture_the_v1_class() -> None:
+    """Zero-argument super() requires an instance of the class that defined the method."""
+    import inspect
+
+    from tensorrt_llm._torch.attention.metadata import csa2, minimax_m3
+
+    for source, target in (
+        (csa2.CSA2TrtllmMetadata, csa2.CSA2Metadata),
+        (minimax_m3.MiniMaxM3AttentionMetadata, minimax_m3.MiniMaxM3TritonMetadata),
+        (minimax_m3.MiniMaxM3MsaSparseAttentionMetadata, minimax_m3.MiniMaxM3MsaMetadata),
+    ):
+        for name, member in vars(target).items():
+            if vars(source).get(name) is not member:
+                continue
+            if isinstance(member, property):
+                functions = (member.fget, member.fset, member.fdel)
+            elif isinstance(member, (classmethod, staticmethod)):
+                functions = (member.__func__,)
+            else:
+                functions = (member,)
+            for function in functions:
+                if not callable(function):
+                    continue
+                original = inspect.unwrap(function)
+                if inspect.isfunction(original):
+                    assert "__class__" not in original.__code__.co_freevars, original.__qualname__
 
 
 def test_sparse_attn_hook_registration() -> None:

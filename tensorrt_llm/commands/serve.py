@@ -638,15 +638,14 @@ def _effective_remote_disagg_env(
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """Refuse dense DWDP on a generation server; warn without the context role.
 
-    Dense DWDP (``dwdp_config.enable_dense``) gathers the dense weights of
-    every covered layer in every forward, decode steps included, so it is
-    meant for context servers. The role is the one the server's ranks see in
-    ``TRTLLM_DISAGG_ROLE`` (read by :func:`_serving_role`): ``launch_server``
-    publishes it from ``--server_role``, the disaggregated MPI worker from its
-    server's type, and a gRPC server, which takes no ``--server_role``, keeps
-    the one its environment holds. A server without the context role gets a
-    warning that names the remedy. Runs before the LLM is built, so a refused
-    launch fails before the model loads.
+    Dense DWDP (``dwdp_config.enable_dense``) gathers dense weights for every
+    covered layer in every forward, including decode steps, so it targets
+    context servers. :func:`_serving_role` reads the role from
+    ``TRTLLM_DISAGG_ROLE``. ``launch_server`` and external gRPC servers publish
+    it from ``--server_role``; the disaggregated MPI worker publishes it from
+    the server type; a local gRPC server keeps its environment value. A server
+    without the context role logs a warning naming the remedy. This check runs
+    before the LLM builds, so a refused launch fails before model loading.
 
     Args:
         llm_args: The merged LLM arguments of the server.
@@ -1566,9 +1565,9 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=8,
     help="Number of HTTP or OpenEngine frontend processes serving one "
     "executor; values > 1 share the serving port via "
-    "SO_REUSEPORT (classic IPC executor path only). Without an explicit "
-    "value, --grpc and configurations that support a single frontend only "
-    "use 1 and log why.",
+    "SO_REUSEPORT (classic IPC or external gRPC executor path). Without an "
+    "explicit value, --grpc, TLLM_ENGINE_ENDPOINT, and single-frontend-only "
+    "configurations default to 1.",
     status="beta")
 @stability_option("--num_input_processor_workers",
                   type=click.IntRange(min=1),
@@ -3379,7 +3378,9 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
             _client_factory,
             metadata_config=metadata_server_cfg,
             server_start_timeout_secs=server_start_timeout,
-            request_timeout_secs=request_timeout)
+            request_timeout_secs=request_timeout,
+            allow_local_generation=bool(coord_uds)
+            and envs.TRTLLM_DISAGG_LOCAL_GENERATION)
         logger.info(f"Coordinator serving on {public_host}:{coord_port} "
                     f"(uds={coord_uds}) (fleet on public port {public_port})")
         set_lifecycle_phase("serving")
@@ -3489,6 +3490,12 @@ def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
                                 server_start_timeout_secs=server_start_timeout,
                                 metadata_server_cfg=metadata_server_cfg,
                                 coordinator_url=coordinator_url)
+    if (envs.TRTLLM_DISAGG_LOCAL_GENERATION
+            and not disagg_cfg.disagg_coordinator_url
+            and coordinator_url.startswith("unix:")):
+        from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient
+        if isinstance(server._coordinator, CoordinatorClient):
+            server._coordinator.enable_local_generation()
     logger.info(f"Disagg server built, coordinator={coordinator_url}")
     return server
 

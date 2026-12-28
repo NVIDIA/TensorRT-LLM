@@ -23,23 +23,6 @@ def _host_query(qualname: str):
 
 
 _host_query(f"{_NS}::fp8_block_moe_tpb_workspace_bytes")
-_host_query(f"{_NS}::fast_sample_warmup")
-_host_query(f"{_NS}::sharded_fast_sample_ipc_bytes")
-_host_query(f"{_NS}::register_sharded_fast_sample")
-
-
-@torch.library.register_fake(f"{_NS}::fast_sample_from_logits")
-def _(
-    logits,
-    temperatures,
-    top_ks,
-    top_ps,
-    min_ps,
-    seed=None,
-    offset=None,
-    greedy_threshold=0.0,
-):
-    return logits.new_empty((logits.shape[0],), dtype=torch.int32)
 
 
 @torch.library.register_fake(f"{_NS}::fp8_block_moe_tpb")

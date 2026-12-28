@@ -37,7 +37,19 @@ To implement a custom KV connector, you need to implement both the scheduler and
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Protocol,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -62,8 +74,13 @@ if TYPE_CHECKING:
 
 _SchedulerResult = TypeVar("_SchedulerResult")
 
-#: See `KvCacheConnectorWorker.get_allocation_fence`.
-AllocationFence = Callable[[Iterable[int]], None]
+
+class AllocationFence(Protocol):
+    """See `KvCacheConnectorWorker.get_allocation_fence`."""
+
+    def __call__(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None: ...
 
 
 def _is_dummy_request(request: LlmRequest) -> bool:
@@ -351,7 +368,9 @@ class KvCacheConnectorWorker(ABC):
         """A callable that blocks until the named requests' pages are free of earlier GPU work.
 
         A writer no CUDA stream orders, such as the NIC, must call it with the
-        requests it is about to write into first.
+        requests it is about to write into first. A call from a thread other
+        than the executor's passes ``wait_kind="background"``, so its host wait
+        is a helper's (see ``host_completion``).
 
         Returns:
             The fence, or None when the KV cache manager offers none.

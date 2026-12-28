@@ -98,6 +98,7 @@ from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
+from ..host_completion import host_completion_event, synchronize_stream
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
@@ -205,7 +206,7 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 from .scheduler.waiting_queue import AgingPriorityWaitingQueue
 
@@ -383,6 +384,31 @@ class _ADPForwardIntent(IntEnum):
 
 def _stats_buffer_is_unbounded(max_stats_len: int) -> bool:
     return max_stats_len == _UNBOUNDED_STATS_MAX_LEN
+
+
+def _row_with_mm_encoder_stats(row: str, mm_encoder_stats: dict) -> str:
+    """Add ``multimodalEncoderStats`` to a serialized ``/metrics`` row.
+
+    Rank 0's attention-DP fanout row is ``json.dumps`` of a non-empty dict
+    without this key (ADPIterStatsBuffer._rank_rows), so the field is appended
+    to its text, as IterationStatsRecord.to_json does. The row can carry
+    every request's stats, and the other attention-DP ranks wait while rank 0
+    exports it, so it is not parsed again. A row of any other form is.
+
+    Args:
+        row: One serialized JSON object.
+        mm_encoder_stats: The value of the field.
+
+    Returns:
+        The row with the field added, or replaced if the row already had it.
+    """
+    key = '"multimodalEncoderStats"'
+    body = row[:-1].rstrip()
+    if row.endswith("}") and not body.endswith("{") and key not in row:
+        return f"{body}, {key}: {json.dumps(mm_encoder_stats)}}}"
+    parsed = json.loads(row)
+    parsed["multimodalEncoderStats"] = mm_encoder_stats
+    return json.dumps(parsed)
 
 
 # Environment variable to enable PyTorch profiler tracing.
@@ -1419,7 +1445,8 @@ class PyExecutor:
         # the hang-detector status provider are initialized.
         self.kv_cache_transceiver = kv_cache_transceiver
         # Context-only preemption must not free pages a transfer still reads.
-        set_probe = getattr(self.scheduler, "set_transfer_probe", None)
+        set_probe = getattr(get_llm_scheduler(self.scheduler),
+                            "set_transfer_probe", None)
         transfer_probe = getattr(kv_cache_transceiver, "has_inflight_transfer",
                                  None)
         if set_probe is not None and transfer_probe is not None:
@@ -2407,13 +2434,21 @@ class PyExecutor:
             raise
 
     def _setup_encoder_perf_metrics(self) -> None:
-        """Install optional encoder timing on the module that owns encoder methods."""
+        """Install optional encoder timing on the module that owns encoder methods.
+
+        Rank 0 also picks the multimodal encoder cache it reports.
+        """
         # torch.compile delegates encoder methods with self bound to _orig_mod.
         model = getattr(self.model_engine.model, "_orig_mod",
                         self.model_engine.model)
+        # Reported only while cross-request reuse is on: without it the same
+        # cache object just stages the encoder outputs of live requests.
+        self._mm_encoder_reuse_cache = None
         if (self.enable_iter_perf_stats and self.dist.rank == 0
                 and isinstance(model, MultimodalModelMixin)):
             model._encoder_forward_context = self.perf_manager.record_encoder_forward
+            if model.encoder_cache_active:
+                self._mm_encoder_reuse_cache = model._multimodal_encoder_cache
 
     @property
     def metrics(self) -> dict[str, float | dict[str, float]]:
@@ -3191,7 +3226,8 @@ class PyExecutor:
         """Tell the scheduler which context requests sit in ``batch``, the
         previous batch kept unprocessed this pass (None: nothing is held back),
         so context-only preemption leaves them alone until it is processed."""
-        report = getattr(self.scheduler, "set_unprocessed_context", None)
+        report = getattr(get_llm_scheduler(self.scheduler),
+                         "set_unprocessed_context", None)
         if report is None:
             return
         report(frozenset() if batch is None else frozenset(
@@ -3999,6 +4035,7 @@ class PyExecutor:
             self._release_torch_mem_fraction()
         self._closed = True
         _LIVE_EXECUTORS.discard(self)
+        self._mm_encoder_reuse_cache = None
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine
@@ -5782,15 +5819,33 @@ class PyExecutor:
                                     is_queue_snapshot=True)
 
     def _take_mm_encoder_stats(self) -> Optional[dict]:
-        """Completed rank-0 encoder calls, including side-stream prefetch.
+        """Completed rank-0 encoder calls, including side-stream prefetch,
+        and rank 0's multimodal encoder cache.
 
-        They can finish after the iteration that launched them, so each call
-        is taken once, for the next exported row.
+        The calls can finish after the iteration that launched them, so each
+        call is taken once, for the next exported row. The cache counts are
+        totals since the cache was created, so a consumer that misses a row
+        catches up on the next one.
         """
         encoder_gpu_times_ms = self.perf_manager.take_encoder_gpu_times_ms()
+        cache = self._mm_encoder_reuse_cache
+        if cache is None:
+            return {
+                "gpuTimesMS": encoder_gpu_times_ms
+            } if encoder_gpu_times_ms else None
+        # One read of the cache lock per exported row.
+        cache_stats = cache.stats()
         return {
-            "gpuTimesMS": encoder_gpu_times_ms
-        } if encoder_gpu_times_ms else None
+            "gpuTimesMS": encoder_gpu_times_ms,
+            "cache": {
+                "hits": cache_stats.hits,
+                "misses": cache_stats.misses,
+                "evictions": cache_stats.evictions,
+                "currentBytes": cache_stats.current_bytes,
+                "itemCount": cache_stats.item_count,
+                "maxBytes": cache_stats.max_bytes,
+            },
+        }
 
     def _append_stats_rows(self,
                            rows: Sequence[Union[str, tuple]],
@@ -5802,16 +5857,18 @@ class PyExecutor:
             rows: The rows to append.
             take_encoder_stats: Whether the rows are rank 0's attention-DP
                 fanout in rank order, led by rank 0's own row. Rank 0's
-                encoder calls go on that row only, not on every rank's row.
-                Idle heartbeats and queue snapshots can be replaced or
-                dropped, so they leave the calls for the next such fanout.
+                encoder calls and cache totals go on that row only, not on
+                every rank's row. Idle heartbeats and queue snapshots can be
+                replaced or dropped, so they leave the calls for the next
+                such fanout.
         """
         if take_encoder_stats:
             mm_encoder_stats = self._take_mm_encoder_stats()
             if mm_encoder_stats is not None:
-                rank0_row = json.loads(rows[0])
-                rank0_row["multimodalEncoderStats"] = mm_encoder_stats
-                rows = [json.dumps(rank0_row), *rows[1:]]
+                rows = [
+                    _row_with_mm_encoder_stats(rows[0], mm_encoder_stats),
+                    *rows[1:]
+                ]
         # See _append_queue_snapshot.
         self._queue_snapshot_counters = None
         with self.stats_lock:
@@ -7482,9 +7539,10 @@ class PyExecutor:
         supports_speculation = spec_config is None or (
             spec_config.spec_dec_mode.is_dspark() and cast(
                 DSparkDecodingConfig, spec_config).draft_is_embedded_in_target)
-        if (not isinstance(self.scheduler, KVCacheV2Scheduler)
-                or self.dist.pp_size != 1 or self.dist.cp_size != 1
-                or not supports_speculation or self.max_beam_width != 1
+        if (not isinstance(get_llm_scheduler(self.scheduler),
+                           KVCacheV2Scheduler) or self.dist.pp_size != 1
+                or self.dist.cp_size != 1 or not supports_speculation
+                or self.max_beam_width != 1 or runner is None
                 or not runner.enabled or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
@@ -7538,7 +7596,7 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+        scheduler = cast(KVCacheV2Scheduler, get_llm_scheduler(self.scheduler))
         scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
@@ -8221,14 +8279,9 @@ class PyExecutor:
                 f"{config.max_uncharged_parks} uncharged parks per iteration.")
 
     def _find_kv_cache_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
-        """The KVCacheV2Scheduler itself or under wrappers that keep it as `.scheduler`."""
-        scheduler = getattr(self, "scheduler", None)
-        # Wrappers nest one or two deep; the bound only stops a cycle.
-        for _ in range(8):
-            if scheduler is None or isinstance(scheduler, KVCacheV2Scheduler):
-                return scheduler
-            scheduler = getattr(scheduler, "scheduler", None)
-        return None
+        """Return the underlying KV cache V2 scheduler, if present."""
+        scheduler = get_llm_scheduler(getattr(self, "scheduler", None))
+        return scheduler if isinstance(scheduler, KVCacheV2Scheduler) else None
 
     def _check_uncharged_parks_left_batch(
             self, scheduled_batch: ScheduledRequests) -> None:
@@ -10057,10 +10110,10 @@ class PyExecutor:
             ranks pulled in        8.1 ms  = 0.3 drain + 7.3 sync/agree +  0.5 rebalance
 
         So an uninvolved rank pays ~8 ms, not the 0.04 ms its no-op ``adjust()``
-        suggests, and the dominant term is the pre-existing
-        ``torch.cuda.current_stream().synchronize()`` below rather than anything
-        this agreement adds -- a check that decides *not* to rebalance, which
-        skips that sync, costs 0.1-1.5 ms.
+        suggests, and the dominant term is the pre-existing wait for the
+        current stream below (``synchronize_stream``) rather than anything this
+        agreement adds -- a check that decides *not* to rebalance, which skips
+        that wait, costs 0.1-1.5 ms.
 
         Note the cooldown couples too: ``adjust()`` stamps
         ``_last_adjustment_time`` unconditionally, so a rank dragged into a peer's
@@ -10171,7 +10224,7 @@ class PyExecutor:
         if not self._agreed_need_adjustment():
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         self._consume_previous_batch_for_rebalance()
         self._rebalance_kv_pools_now()
 
@@ -10289,11 +10342,11 @@ class PyExecutor:
             self._pp_rebalance_drain_iters = None
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
-            self.sample_stream.synchronize()
+            synchronize_stream(self.sample_stream, "result")
         self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 
@@ -11078,7 +11131,7 @@ class PyExecutor:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
-        sampler_event = torch.cuda.Event()
+        sampler_event = host_completion_event("result")
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
@@ -11289,7 +11342,8 @@ class PyExecutor:
                     "CSA2 context model without decoder weights requires a valid "
                     "remote-tail split and replay window")
             return
-        context_limit = getattr(self.scheduler, "max_context_length", None)
+        context_limit = getattr(get_llm_scheduler(self.scheduler),
+                                "max_context_length", None)
         if self.max_num_tokens is not None and window > self.max_num_tokens:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay window exceeds max_num_tokens"
@@ -12686,7 +12740,8 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+            scheduler = cast(KVCacheV2Scheduler,
+                             get_llm_scheduler(self.scheduler))
             scheduler.set_gen_paused_ids(preemption.paused_ids,
                                          preemption.resumed_ids)
             if self.dist.rank == 0:
@@ -13450,6 +13505,7 @@ class PyExecutor:
         """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        assert self.scheduler is not None
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)
@@ -13996,7 +14052,7 @@ class PyExecutor:
                     resource_manager=self.resource_manager,
                 ))
 
-        ready_event = torch.cuda.Event()
+        ready_event = host_completion_event("result")
         ready_event.record(self.encoder_stream)
         return EncoderStepResult(
             hidden_states=encoder_hidden_states,
@@ -16100,19 +16156,21 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         group = getattr(request, "py_sequence_group", None)
         # A request terminated only to be paused resumes later: not retired.
-        group_ended_and_retired = (
+        group_retired = (
             group is not None
             and (request.is_finished
                  or request.state == LlmRequestState.DISAGG_TRANS_ERROR)
-            and (group.size == 1 or group.retire(request.py_request_id))
-            and group.error_sent is True)
+            and (group.size == 1 or group.retire(request.py_request_id)))
+        group_ended_and_retired = group_retired and group.error_sent is True
         if group_ended_and_retired:
             self._ended_sequence_groups().pop(id(group), None)
-        if self.gather_all_responses or self.dist.rank == 0:
-            self._response_channel.release(request.py_request_id)
+        # All sequences share the parent's Ray queue, even if the parent finishes first.
+        release_queue = group is None or group.size == 1 or group_retired
+        if release_queue and (self.gather_all_responses or self.dist.rank == 0):
+            key = (request.parent_request_id if getattr(
+                request, "is_child", False) else request.py_request_id)
+            self._response_channel.release(key)
             if group_ended_and_retired:
-                key = (request.parent_request_id if getattr(
-                    request, "is_child", False) else request.py_request_id)
                 if self._staged_responses:
                     # A staged response of the group must still meet the
                     # closed key.

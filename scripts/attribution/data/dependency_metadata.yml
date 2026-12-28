@@ -9,6 +9,8 @@ c-ares/v1.34.9:
   attribution: 789f6e34dda1b65d9cad7d2afbbd37ba
   license: 5c808fdd59a9bb9d47de779cf72f96c9
   source: https://github.com/c-ares/c-ares/tree/v1.34.9
+cccl-13-5/13.3.5.0.6-1:
+  license: a8a2bf0bb11b7bafb559139d9b4b92c2
 cppzmq/v4.10.0:
   license: bd784f7765275865fbdb1bcb522b3c0a
   source: https://github.com/zeromq/cppzmq/tree/v4.10.0
@@ -20,10 +22,23 @@ cpython/3.12.3-1ubuntu0.10:
   license: 372bbae375b8828b3a20ea23c46c7ada
 cpython/3.12.3-1ubuntu0.9:
   license: 372bbae375b8828b3a20ea23c46c7ada
+cpython/3.14.10:
+  license: 9816333ad8826de037bc30180c6ca41e
+  source: https://github.com/python/cpython/tree/v3.14.10
 cublas/13.2.0.9-1:
   license: 2c87cfab9e957b479ea6a78eb0216e3e
+cuda/10.4:
+  license: c37555b0d6781eb548e3a9873c921d8e
+cuda/12.4:
+  license: c37555b0d6781eb548e3a9873c921d8e
+cuda/12.9:
+  license: c37555b0d6781eb548e3a9873c921d8e
 cuda/13.1:
   license: fea620923810592cdac232cf283cf62c
+cuda/13.10:
+  license: c37555b0d6781eb548e3a9873c921d8e
+cuda/13.5:
+  license: c37555b0d6781eb548e3a9873c921d8e
 cutlass/v4.2.1:
   copyright: d947127725edf33c1500800079a57db6
   license: d20f16a5b120b638d901622bcebaaacf
@@ -31,14 +46,42 @@ cutlass/v4.3.0:
   copyright: 501a1dd5925b22dbe66ce8f195440dec
   license: 0d49472f2c1269d573d79e5603778a9f
   source: https://github.com/NVIDIA/cutlass/tree/v4.3.0
+cutlass/v4.8.0:
+  copyright: aa8578535b24304362e63f0e170d8e60
+  license: 0247df736e3c047166393bec1b918d8d
+  source: https://github.com/NVIDIA/cutlass/tree/v4.8.0
 deep_ep/5be51b228a7c82dbdb213ea58e77bffd12b38af8:
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/DeepEP/tree/5be51b228a7c82dbdb213ea58e77bffd12b38af8
+deep_ep/931243dab44d7b3976a67e253427b4db25b42988:
+  license: 452b3ef002dc6ec283fb723f0dd84997
+  source: https://github.com/deepseek-ai/DeepEP/tree/931243dab44d7b3976a67e253427b4db25b42988
 deepgemm/8b1392b978f5a03c828dd1711090d7fb50958b8a:
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/DeepGEMM/tree/8b1392b978f5a03c828dd1711090d7fb50958b8a
+deepgemm/b64107f2b9599ca76445b7f62eedf66bae1d095b:
+  license: 452b3ef002dc6ec283fb723f0dd84997
+  source: https://github.com/deepseek-ai/DeepGEMM/tree/b64107f2b9599ca76445b7f62eedf66bae1d095b
 dlpack/v1.0:
   license: cd9881918c97ec7b4962691660bb733e
+elfutils-libelf/0.190-2.el8:
+  copyright: fd51438d8decf18e4aec0d5fa8ee27ff
+  license: 79a6a458854b47f97dd630f1d488c1bf
+elfutils/0.190-2.el8:
+  copyright: 49f3dcc1d5855e04b00980b70cb92475
+  license: 57795f5983c923039945ea8b98f10962
+fastertransformer/d21dc02bc5f70bc7dc0d18ba5801ae263565e68e:
+  copyright: 9ac8684dba8d14dc001310cf5a6dfe61
+  license: 6ae7ec8c53625a28e72c6efd05db1642
+  source: https://github.com/NVIDIA/FasterTransformer/tree/d21dc02bc5f70bc7dc0d18ba5801ae263565e68e
+flashinfer-quantization/0.7.3:
+  copyright: c58994b409770065d9fe0dd47b7c85a2
+  license: 01021924a2aebc83995d0bc3ab8ba893
+  source: https://github.com/flashinfer-ai/flashinfer/tree/v0.7.3
+flashinfer/0.7.3:
+  copyright: 970827161c4512d5d86e2adc767f90f8
+  license: 01021924a2aebc83995d0bc3ab8ba893
+  source: https://github.com/flashinfer-ai/flashinfer/tree/v0.7.3
 flashmla/15f13e5030374295491c5ce31b02d7e63a7772c6:
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/FlashMLA/tree/15f13e5030374295491c5ce31b02d7e63a7772c6
@@ -57,19 +100,48 @@ json/v3.12.0:
 libnuma/2.0.16-4.el8:
   copyright: a71c7565a6ee7ecc9f3d493edbb22d0a
   license: 6f979dbe9caceaac8680acfa684c834f
+libstdc++/4.5.0:
+  attribution: c0d829590010857d744035d0ada61d31
+  copyright: 8c9f60db2005b934161c94b8b8e0f064
+  license: 7236ba1c24b36bd62cc074735b7490bd
+  source: https://github.com/gcc-mirror/gcc/tree/releases/gcc-4.5.0/libstdc++-v3/include/std
+marlin/ce96857fdd2bf2390aaa2183561fd1a0f5c464c7:
+  copyright: 85852194a84dcc9fa64fa9f46453fe00
+  license: 8e1c96809a7467593130ecc62ae12be9
+  source: https://github.com/vllm-project/vllm/tree/ce96857fdd2bf2390aaa2183561fd1a0f5c464c7/csrc/quantization/gptq_marlin
 mooncake/v0.3.7.post2:
   license: 6ae7ec8c53625a28e72c6efd05db1642
+msa-v1/1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431:
+  attribution: 691653b138816e08a80ce4a017ee9c49
+  license: 3ab5f4057892789caaa2b38005176497
+  source: https://github.com/MiniMax-AI/MSA/tree/1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+msa-vllm/25c144700f727b638067e98066a60507081b63ad:
+  attribution: 1f20ada48ee0f36fac5c6146a59bc3f9
+  license: 3ab5f4057892789caaa2b38005176497
+  source: https://github.com/vllm-project/MSA/tree/25c144700f727b638067e98066a60507081b63ad
 nanobind/a0ed2587f1089ef7657e2ed49ad6756b01c74e9f:
   license: 79df324968e086693ff395c0aa33621f
   source: https://github.com/wjakob/nanobind/tree/a0ed2587f1089ef7657e2ed49ad6756b01c74e9f
 nccl/2.28.9-1+cuda13.0:
   license: 4298d3289e0199f28acd651c007e42fb
+nccl/2.32.6-1+cuda13.5:
+  copyright: 9a8f1a84317755d6c5c6215a438bf413
+  license: 16fff8bf7c657170eead780e546d3712
+  source: https://github.com/NVIDIA/nccl/tree/v2.32.6-1
+nccl_extensions/73a6b820ff90d29a184e355c30dad79a38a14521:
+  attribution: eb40184ab78516f4259c6e55d9b89f3f
+  license: 7eca6b6b9e5d8fa6e73d737215655105
+  source: https://github.com/NVIDIA/nccl-extensions/tree/73a6b820ff90d29a184e355c30dad79a38a14521
 nixl/0.8.0:
   copyright: cb99251e73f1a5b0d1b0b8f439706f6c
   license: bbeeb3b0c2f141b529675daf92632dc6
 nixl/0.9.0:
   copyright: cb99251e73f1a5b0d1b0b8f439706f6c
   license: bbeeb3b0c2f141b529675daf92632dc6
+nixl/1.6.0:
+  copyright: 633c5c8b7c3dd1344e724bb36aeb3d48
+  license: bbeeb3b0c2f141b529675daf92632dc6
+  source: https://github.com/ai-dynamo/nixl/tree/v1.6.0
 numa/2.0.18-1ubuntu0.24.04.1:
   license: 2bab525522185871b02a33e926ccdeae
 nvshmem/3.2.5.1:
@@ -100,11 +172,18 @@ tensorrt/10.14.1:
 torch/2.10.0a0+b4e4ee81d3.nv25.12:
   attribution: 48d075fc0e5fbb2ba08f86611b695294
   license: 169131c8cef5eadb022ea205db4d2740
+torch/2.15.0+cu132:
+  attribution: 48d075fc0e5fbb2ba08f86611b695294
+  license: 0b3479ad7630976e9bb7b57ca219802a
+  source: https://github.com/pytorch/pytorch/tree/v2.15.0
 torch/2.9.1+cu130:
   attribution: 48d075fc0e5fbb2ba08f86611b695294
   license: 77373b86cfc1cd5b85d571fa55dda65f
 ucx/1.20:
   license: adc512c379af7740671ad8283090ee74
+ucx/1.23:
+  license: adc512c379af7740671ad8283090ee74
+  source: https://github.com/openucx/ucx/tree/65e342a82dd2609a28c8c2b8c45ed7fe2cb33fa0
 ucxx/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5:
   license: 759cb066f14805ef4068f633d9071e1d
   source: https://github.com/rapidsai/ucxx/tree/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5
@@ -118,6 +197,10 @@ utf8-range/v1.84.5:
 utf8-range/v33.6:
   license: ede0a330a5d972c5e2c59a93d16f738a
   source: https://github.com/protocolbuffers/protobuf/tree/v33.6/third_party/utf8_range
+vllm-minimax-m3/7566d83bd35cdfd7cd3f9e521a005d2fc1ed1c33:
+  copyright: 6ff2db3ef45fe791316f23c68f49b644
+  license: 8e1c96809a7467593130ecc62ae12be9
+  source: https://github.com/vllm-project/vllm/tree/7566d83bd35cdfd7cd3f9e521a005d2fc1ed1c33/csrc/libtorch_stable
 xgrammar/v0.2.8:
   copyright: 989a9441d689f61fba9f797cc253e51b
   license: 8e1c96809a7467593130ecc62ae12be9
