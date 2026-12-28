@@ -879,7 +879,7 @@ index 00000000..8e3e249f
 +
 +}  // namespace mooncake::detail
 diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
-index 859734e2..77f9dc04 100644
+index 859734e2..3e204e05 100644
 --- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 +++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 @@ -137,6 +137,13 @@ class NvlinkTransport : public Transport {
@@ -896,7 +896,7 @@ index 859734e2..77f9dc04 100644
      const char* getName() const override { return policy_->protocol(); }
  
     private:
-@@ -148,10 +155,30 @@ class NvlinkTransport : public Transport {
+@@ -148,10 +155,33 @@ class NvlinkTransport : public Transport {
          void* shm_addr;
          uint64_t length;
          int device_id{-1};
@@ -913,9 +913,12 @@ index 859734e2..77f9dc04 100644
 +        uint64_t length);
 +    // Maps `entry` of segment `target_id` (reusing a current mapping),
 +    // rebases dest_addr onto it and reports the mapping's base in *mapping.
++    // If the region is mapped for a different registration, it is replaced
++    // only with may_replace; otherwise kMappingDiffers is returned.
++    static constexpr int kMappingDiffers = 1;
 +    int mapRemoteRegion(const TransferMetadata::BufferDesc& entry,
 +                        uint64_t& dest_addr, uint64_t target_id,
-+                        void** mapping = nullptr);
++                        bool may_replace, void** mapping = nullptr);
 +    void closeRemoteMapping(const OpenedShmEntry& entry);
 +
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
@@ -928,7 +931,7 @@ index 859734e2..77f9dc04 100644
      bool use_fabric_mem_;
      std::shared_ptr<GpuIpcTransportPolicy> policy_;
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..1e8631d5 100644
+index 1804f9a4..42de8172 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 @@ -28,6 +28,7 @@
@@ -1092,7 +1095,7 @@ index 1804f9a4..1e8631d5 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -1316,119 +1338,270 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1316,119 +1338,289 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
@@ -1100,6 +1103,9 @@ index 1804f9a4..1e8631d5 100644
 +    const std::vector<const TransferRequest *> &requests,
 +    std::vector<uint64_t> &dest_addrs) {
 +    constexpr int kMaxAttempts = 4;
++    // Targets whose descriptor this submission force-refreshed: their view is
++    // at least as new as any mapping another submission installed before.
++    std::unordered_set<uint64_t> refreshed;
 +    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
 +        // One descriptor per target for the whole batch: every request of a
 +        // target resolves against the same registration view.
@@ -1138,10 +1144,24 @@ index 1804f9a4..1e8631d5 100644
 +                        << "NVLINK_REGION_REFRESHED segment=" << fresh->name;
 +                    consistent = consistent && fresh == view;
 +                    view = fresh;
++                    refreshed.insert(request->target_id);
 +                }
 +                void *mapping = nullptr;
-+                if (mapRemoteRegion(*region, dest_addr, request->target_id,
-+                                    &mapping)) {
++                int rc = mapRemoteRegion(*region, dest_addr, request->target_id,
++                                         refreshed.count(request->target_id),
++                                         &mapping);
++                if (rc == kMappingDiffers) {
++                    // Another submission mapped a different registration of
++                    // this region. The view may be the older one: refresh it
++                    // and resolve the batch again before replacing anything.
++                    view = metadata_->getSegmentDescByID(request->target_id,
++                                                         /*force_update=*/true);
++                    refreshed.insert(request->target_id);
++                    consistent = false;
++                    dest_addrs.push_back(dest_addr);
++                    continue;
++                }
++                if (rc) {
 +                    return Status::Memory("device memory not registered");
 +                }
 +                auto [it, inserted] = used.emplace(
@@ -1214,7 +1234,8 @@ index 1804f9a4..1e8631d5 100644
 +                   << (void *)(dest_addr + length) << " not found!";
 +        return ERR_INVALID_ARGUMENT;
 +    }
-+    return mapRemoteRegion(*region, dest_addr, target_id);
++    return mapRemoteRegion(*region, dest_addr, target_id,
++                           /*may_replace=*/true);
 +}
 +
 +void NvlinkTransport::closeRemoteMapping(const OpenedShmEntry &entry) {
@@ -1239,7 +1260,7 @@ index 1804f9a4..1e8631d5 100644
 +
 +int NvlinkTransport::mapRemoteRegion(const TransferMetadata::BufferDesc &entry,
 +                                     uint64_t &dest_addr, uint64_t target_id,
-+                                     void **mapping) {
++                                     bool may_replace, void **mapping) {
 +    // A mapping opened for an earlier registration at the same address maps
 +    // that registration's memory. When the segment now registers another
 +    // handle or length there, the new registration is mapped in its place.
@@ -1266,6 +1287,7 @@ index 1804f9a4..1e8631d5 100644
 +    RWSpinlock::WriteGuard lock_guard(remap_lock_);
 +    if (auto it = remap_entries_.find(key);
 +        it != remap_entries_.end() && stale_mapping(it->second)) {
++        if (!may_replace) return kMappingDiffers;
 +        LOG(WARNING) << "NVLink segment " << target_id << " re-registered "
 +                     << (void *)entry.addr << " (" << it->second.length
 +                     << " -> " << entry.length
