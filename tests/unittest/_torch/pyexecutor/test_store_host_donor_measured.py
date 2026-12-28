@@ -268,6 +268,15 @@ def test_registry_keeps_other_live_jobs_and_close_leaves_it(tmp_path, logs):
     assert shd.NodeRegistry(path, "earlier-job").units() == {}
 
 
+def test_an_unreadable_registry_is_never_overwritten(tmp_path):
+    # A transient read failure must not let a write erase every other loan.
+    path = tmp_path / "registry.json"
+    path.write_text("{not json")
+    with pytest.raises(ValueError):
+        shd.NodeRegistry(str(path), "job").put("unit", {"weight": 1, "lent": 0})
+    assert path.read_text() == "{not json"
+
+
 def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_path, logs):
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", usage=600 * GIB)
