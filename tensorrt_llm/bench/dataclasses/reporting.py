@@ -572,15 +572,13 @@ class ReportUtility:
                 },
         }
 
-        if self.statistics.total_energy is not None:
+        total_power = self.statistics.total_gpu_power
+        if total_power is not None:
             stats_dict["energy"] = {
-                "total_energy_j":
-                self.statistics.total_energy,
-                "output_tps_per_w":
-                self.statistics.output_tps_per_w,
+                "total_energy_j": self.statistics.total_energy,
+                "output_tps_per_w": self.statistics.output_tps_per_w,
                 "average_gpu_power":
-                self.statistics.total_gpu_power /
-                self.rt_cfg.mapping["world_size"]
+                total_power / self.rt_cfg.mapping["world_size"]
             }
 
         if self.streaming:
