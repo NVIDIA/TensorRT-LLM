@@ -302,6 +302,93 @@ def test_gpu_rejection_does_not_block_a_smaller_prefetch() -> None:
     assert manager.prepare_disagg_gen_init.call_count == 2
 
 
+def test_prefetch_stops_after_failed_preparation_for_this_pass_only() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=2)
+    sched.set_prefetch_batch_size(2)
+    first, second = make_disagg_request(2), make_disagg_request(3)
+    requests = [make_gen_request(0), make_gen_request(1), first, second]
+    manager.prepare_disagg_gen_init.side_effect = [False]
+    assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
+    manager.prepare_disagg_gen_init.assert_called_once_with(first)
+    second.set_prepopulated_prompt_len.assert_not_called()
+    manager.prepare_disagg_gen_init.side_effect = [True, True]
+    assert ids(sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests) == [2, 3]
+
+
+def test_prefetch_bounds_bypass_under_continuous_arrivals() -> None:
+    # Three decodes, a landed receive and a retiring request leave 106 blocks.
+    # The oldest needs 104. Only the younger receives leave four blocks free.
+    free = 106
+
+    def prepare(req: Mock) -> bool:
+        nonlocal free
+        if req.prompt_len > free:
+            return False
+        free -= req.prompt_len
+        manager.kv_cache_map[req.py_request_id] = SimpleNamespace(num_blocks=req.prompt_len)
+        return True
+
+    def release(req: Mock) -> None:
+        nonlocal free
+        free += manager.kv_cache_map.pop(req.py_request_id).num_blocks
+
+    manager = make_kv_cache_manager(tokens_per_block=1, prepare_disagg_gen_init_fn=prepare)
+    manager.free_resources.side_effect = release
+    manager.num_free_gpu_blocks.side_effect = lambda: free
+    sched = make_scheduler(manager, max_batch_size=4)
+    sched.set_prefetch_batch_size(4)
+    running = [make_gen_request(i) for i in range(3)]
+    retiring = _gen(3, GEN_TO_COMPLETE, is_generation_to_complete_state=True)
+    landed = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+    oldest = make_disagg_request(5, prompt_len=104)
+    first, second = make_disagg_request(6), make_disagg_request(7)
+    full = [*running, retiring, _gen(4, landed), oldest]
+    out = sched.schedule_request([*full, first, second], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [6]
+    # One decode retires and the smaller receive fills its place.
+    free += 100
+    full = [*running, retiring, _gen(6, landed), oldest]
+    followers = [second, make_disagg_request(8)]
+    out = sched.schedule_request([*full, *followers], set())
+    assert not out.fitting_disagg_gen_init_requests
+    assert manager.prepare_disagg_gen_init.call_count == 2
+    # The next vacancy belongs to the oldest request, regardless of its retry threshold.
+    free += 100
+    out = sched.schedule_request([*running, retiring, oldest, *followers], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [5]
+
+
+def test_bypass_survives_retries_and_clears_when_requests_leave() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=3)
+    sched.set_prefetch_batch_size(3)
+    running = [make_gen_request(i) for i in range(3)]
+    first, second = make_disagg_request(3), make_disagg_request(4)
+    later = make_disagg_request(6)
+    # Both older requests lose a turn to the same smaller receive.
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 1, 5, 4]
+    out = sched.schedule_request([*running, first, second, make_disagg_request(5)], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [5]
+    # Cancel the first. A new growth rejection must not reset the second's priority.
+    manager.num_free_gpu_blocks.side_effect = [6, 4]
+    manager.prefetch_growth_fits.return_value = False
+    out = sched.schedule_request([*running, second, later], set())
+    assert not out.fitting_disagg_gen_init_requests
+    # A failed prepare clears the GPU floor. The next GPU rejection still cannot allow a bypass.
+    manager.num_free_gpu_blocks.side_effect = [7, 7, 1]
+    manager.prepare_disagg_gen_init.side_effect = [False, True]
+    for _ in range(2):
+        out = sched.schedule_request([*running, second, later], set())
+        assert not out.fitting_disagg_gen_init_requests
+    sched.schedule_request(running, set())
+    manager.prepare_disagg_gen_init.side_effect = [True, True]
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 4]
+    manager.prefetch_growth_fits.return_value = True
+    out = sched.schedule_request([*running, make_disagg_request(4), later], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [6]
+
+
 def test_adp_padding_keeps_the_last_regular_receive_seat() -> None:
     manager = make_kv_cache_manager()
     sched = make_scheduler(manager, max_batch_size=2)

@@ -263,10 +263,11 @@ def test_adp_receive_ahead_admits_only_the_leading_generation_only_run(blocker: 
         assert len(active) + len(items) <= min(batch_size + slots, capacity)
 
 
-def test_kv_balanced_prefetch_plans_only_the_leading_generation_run() -> None:
+@pytest.mark.parametrize("kv_balanced", [False, True])
+def test_prefetch_routes_only_the_leading_generation_run(kv_balanced: bool) -> None:
     executor = _admission_executor(0, 2, 2, True)
     executor.adp_router = DefaultADPRouter(
-        executor.dist, has_seq_slot_headroom=True, kv_balanced_admission=True
+        executor.dist, has_seq_slot_headroom=True, kv_balanced_admission=kv_balanced
     )
     executor.disagg_gen_prefetch_requests = 1
     states = [RankState(rank=i, num_active_requests=2) for i in range(2)]
@@ -280,8 +281,7 @@ def test_kv_balanced_prefetch_plans_only_the_leading_generation_run() -> None:
     )
     admitted, routing = executor._pop_from_waiting_queue(queue, 4, states)
     assert [item.id for item in admitted] == [1]
-    # FIFO admits the same request but returns no placement.
-    assert set(routing.placement) == {1}
+    assert set(routing.placement) == ({1} if kv_balanced else set())
     assert [item.id for item in queue] == [2, 3]
 
 
