@@ -643,7 +643,7 @@ def test_kda_decode_shares_batch_sized_o_dense_across_layers(monkeypatch) -> Non
     layer1, _ = _make_attention_pair(num_heads=NUM_HEADS, use_full_rank_gate=True)
 
     max_batch_size = 4
-    pool_slots = 128
+    pool_slots = 8
     batch_size = 2
     metadata = KimiK3MambaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=64)
 
@@ -674,7 +674,7 @@ def test_kda_decode_shares_batch_sized_o_dense_across_layers(monkeypatch) -> Non
         dtype=torch.float32,
         device="cuda",
     )
-    slots = torch.tensor([100, 17], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([7, 1], dtype=torch.int32, device="cuda")
 
     out0 = layer0.forward_decode(
         hidden, conv_pool, state_pool, slots.long(), metadata, ssm_state_indices=slots
