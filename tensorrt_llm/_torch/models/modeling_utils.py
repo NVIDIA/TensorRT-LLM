@@ -2475,7 +2475,8 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
                     if hasattr(weights, 'mark_consumed'):
                         if loaded_own_params is None:
                             weights.mark_consumed(name)
-                        elif loaded_own_params:
+                        elif loaded_own_params and hasattr(
+                                weights, 'mark_consumed_keys'):
                             weights.mark_consumed_keys(
                                 f'{name}.{n}' for n in loaded_own_params)
 

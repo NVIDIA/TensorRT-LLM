@@ -174,7 +174,7 @@ def _layer_prefers_record_reader(attn: "TrtllmAttention") -> bool:
                 # Even probing native MLA generation requires the gathered FP8 rows.
                 break
         cached = (manager, reads_records)
-        attn._prims_ts_record_reader = cached
+        setattr(attn, "_prims_ts_record_reader", cached)
     return cached[1]
 
 

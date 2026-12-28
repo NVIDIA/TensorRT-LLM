@@ -55,6 +55,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from .argmax_epilogue import (GREEDY_TEMPERATURE_THRESHOLD, LOG2_E,
                               argmax_add_base_fold_fast_row,
@@ -65,7 +66,7 @@ from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from .mxfp8_streamk_gemm import reduce_streamk, streamk_tile
 from .ptx_helpers import _policy_evict_first, _policy_evict_last
 from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
-                    griddepcontrol_wait, is_power_of_2)
+                    griddepcontrol_wait, is_power_of_2, wait_for_tmem_alloc)
 
 
 def _identity_epilogue_op(x):
@@ -1760,12 +1761,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem_ptr_read_threads = 32 * len(
-                (self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator/SFA/SFB tensor
@@ -2015,12 +2011,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem_ptr_read_threads = 32 * len(
-                (self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2508,10 +2499,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         epilog_threads = 32 * (self.indexer_transform_warps
                                                if self.indexer_q_fusion else
                                                len(self.epilog_warp_id))
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=epilog_threads,
-                        )
+                        self._sync_epilogue(epilog_threads)
 
                         #
                         # TMA store C to global memory
@@ -2548,10 +2536,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 # Fence and barrier to make sure shared memory store is visible to TMA store
                                 c_pipeline.producer_commit()
                                 c_pipeline.producer_acquire()
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=epilog_threads,
-                        )
+                        self._sync_epilogue(epilog_threads)
 
                     #
                     # Async arrive accumulator buffer empty
@@ -2626,8 +2611,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 cute.arch.relinquish_tmem_alloc_permit(
                     is_two_cta=use_2cta_instrs)
             epilog_threads = 32 * len(self.epilog_warp_id)
-            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id,
-                              number_of_threads=epilog_threads)
+            self._sync_epilogue(epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 if use_2cta_instrs:
                     cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr,
@@ -2666,10 +2650,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     for subtile_idx in cutlass.range(subtile_cnt):
                         c_buffer = ((num_prev_subtiles + subtile_idx) %
                                     self.num_c_stage)
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=transform_threads,
-                        )
+                        self._sync_epilogue(transform_threads)
                         self._indexer_q_transform_rows(
                             sC,
                             c_buffer,
@@ -2684,15 +2665,22 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             mPositionIds,
                             mCosSinCache,
                         )
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=transform_threads,
-                        )
+                        self._sync_epilogue(transform_threads)
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
 
         if cutlass.const_expr(not self.early_pdl):
             griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sync_epilogue(self, threads: cutlass.Constexpr) -> None:
+        # Only a subset of the CTA participates in each indexer-Q barrier.
+        if cutlass.const_expr(self.indexer_q_fusion):
+            prims.barrier_cta_sync(self.epilog_sync_bar_id,
+                                   thread_count=threads)
+        else:
+            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id,
+                              number_of_threads=threads)
 
     @cute.jit
     def _load_argmax_base_chunk64(

@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
@@ -269,7 +270,7 @@ class MiniMaxH3Attention(nn.Module):
         timestep: Optional[torch.Tensor] = None,
         valid_seq_len: Optional[int] = None,
         vsa_metadata: H3VSAMetadata | None = None,
-        token_tags: Optional[torch.Tensor] = None,
+        token_tags: torch.Tensor | Modality | None = None,
         step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         if self.use_async_ulysses:
@@ -395,7 +396,7 @@ class MiniMaxH3Attention(nn.Module):
         key_padding_mask: Optional[torch.Tensor] = None,
         timestep: Optional[torch.Tensor] = None,
         valid_seq_len: Optional[int] = None,
-        token_tags: Optional[torch.Tensor] = None,
+        token_tags: torch.Tensor | Modality | None = None,
         step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         batch_size, sequence_length = hidden_states.shape[:2]

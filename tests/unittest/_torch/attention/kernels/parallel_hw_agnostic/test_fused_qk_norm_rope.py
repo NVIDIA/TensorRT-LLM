@@ -317,6 +317,41 @@ def test_fused_qk_norm_rope(
     )
 
 
+def test_fused_qk_norm_rope_attention_factor_without_interpolation():
+    # At position zero RoPE is the identity, so only the attention scale changes Q and K.
+    head_dim = 128
+    qkv = torch.ones((1, 3 * head_dim), dtype=torch.bfloat16, device="cuda")
+    weight = qkv.new_ones((head_dim,))
+    expected = qkv.clone()
+    expected[:, : 2 * head_dim] = 1.1
+
+    torch.ops.trtllm.fused_qk_norm_rope(
+        qkv,
+        num_heads_q=1,
+        num_heads_k=1,
+        num_heads_v=1,
+        head_dim=head_dim,
+        rotary_dim=head_dim,
+        eps=1e-5,
+        q_weight=weight,
+        k_weight=weight,
+        base=10000.0,
+        is_neox=True,
+        position_ids=torch.zeros(1, dtype=torch.int32, device=qkv.device),
+        factor=1.0,
+        low=0.0,
+        high=0.0,
+        attention_factor=1.1,
+        is_qk_norm=True,
+        use_gemma=False,
+        use_mrope=False,
+        mrope_section1=0,
+        mrope_section2=0,
+    )
+
+    torch.testing.assert_close(qkv, expected)
+
+
 @torch.inference_mode()
 def torch_ref_gemma_mrope(
     qkv,

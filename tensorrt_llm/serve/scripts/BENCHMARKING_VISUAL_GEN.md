@@ -72,7 +72,7 @@ cannot carry is an error rather than a request the server ignores.
 | `negative_prompt` | ✓ | ✓ | ✓ |
 | `num_frames` · `frame_rate` | ✓ | — | — |
 | `num_images_per_prompt` | — | ✓ | ✓ |
-| `image_reference` | ✓ | — | required, base64 only |
+| `image_reference` | ✓ | — | required (`path` or `base64`) |
 | `video_reference` · `audio_reference` | ✓ | — | — |
 
 #### Resolution order

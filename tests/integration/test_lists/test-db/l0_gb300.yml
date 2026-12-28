@@ -69,6 +69,7 @@ l0_gb300:
   - unittest/_torch/modules/test_mhc.py::test_fused_hc_lagged_matches_eager_composition
   - unittest/_torch/modules/test_mhc.py::test_hi768_sinkhorn_capture_isolation
   - unittest/_torch/modules/test_mhc.py::test_single_pass_boundary_side_stream_sinkhorn_cuda_graph
+  - unittest/_torch/modules/test_mhc.py::test_split_boundary_replicated_coefficients_one_launch
   # MiniMax-M3 resident/offload parity and native cache lifecycle.
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_offload.py
   # CSA2 kernel, indexer, chunked prefill and prefix-cache parity on Grace Blackwell.
@@ -141,6 +142,7 @@ l0_gb300:
   # (gpu2 / gpu4, an MPI pool each) run post-merge on l0_gb300_multi_gpus.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__helix8 -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__tep -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "not gpu2 and not gpu4"
   # Kimi K3.1 family operations and borrowed kernels; multi-rank ones as above.

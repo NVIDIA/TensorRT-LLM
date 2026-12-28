@@ -1561,6 +1561,7 @@ def main(*,
     binding_lib_dir = get_binding_lib("nanobind", "bindings")
     binding_lib_file_name = binding_lib_dir.name
     install_file(binding_lib_dir, pkg_dir)
+    install_file(get_binding_lib("nanobind/postproc", "_postproc"), pkg_dir)
 
     engine_v1_generated_src = (build_dir / "tensorrt_llm" / "nanobind" /
                                "engine_wire" / "generated_py")

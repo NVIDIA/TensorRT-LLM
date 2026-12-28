@@ -309,8 +309,10 @@ Extract a packing rule or launcher when it has a precise tensor contract.
 A weight bundle describes operands; it need not own them. Load-only helpers
 need no op. A kernel the V2 model calls in forward goes through an `OpWrapper`.
 Trace that call: a layout entry, custom-op registration or test does not
-establish model use. Keep private ops with the model or family; use
-`catalog/moe/` for shared contracts.
+establish model use. Keep private ops with the model or family. Use
+`catalog/moe/` for ops that multiple families call directly. Keep ops used
+only by EPLB, such as [`EplbRoute`](../../modeling_v2/eplb/eplb_route.py),
+in `modeling_v2/eplb/` with their callers.
 
 Prefer one kernel per op. A fixed sequence such as FC1 and FC2 can share an
 op if nothing else reads the intermediate. If the shared expert also needs
@@ -515,14 +517,24 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 | Layer | Type | Written by |
 |-------|------|------------|
-| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
-| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
+| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `Relu2Activation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU). `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers. |
+| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`, `relu2_tanh_clamp`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
 | Adapter | `install_activation_params` → `materialize_activation_params` | Installed by `apply_moe_impl_construction_state()` and `ConfigurableMoE.create_weights` into `act_alpha`, `act_beta`, `act_clamp`, `act_clamp_after_silu` (`PER_EXPERT_TENSOR`, `UNIFORM_SCALAR`, or `UNSUPPORTED`) |
 
+- Use `Relu2Activation()` for plain ReLU2. Use `Relu2Activation(tanh_clamp=16.0)` to apply `16 * tanh(x / 16)` before ReLU2.
+  Only `trtllm.cutedsl.grouped_gemm.nvfp4` declares `relu2_tanh_clamp=True`.
+  Other implementations reject tanh-clamped ReLU2 during backend selection.
 - **`SwigluBias` / `supports_gptoss_style`**: admitted per format on `TRTLLM` and `CUTLASS` (`NVFP4` sets `rejects_gptoss_expert_bias` for 1-D bias while admitting bias-free MiniMax-M3).
 - **`USING_OSS_CUTLASS_MOE_GEMM=OFF`**: `MoEEnvironment.oss_cutlass_moe` becomes `False`; `cutlass/eligibility.check_oss_cutlass_build` rejects post-SiLU clamp, SiTu, Relu2, routed-expert LoRA, `MXFP8` / `W4A8_MXFP4_MXFP8` / `W4A16_MXFP4` / `W4A8_AWQ`, dynamic FC2 scaling, and sets `supports_alltoall = False`.
 
 ### Scheduler / EPLB Constraints
+
+The [loader factory](moe_load_balancer.py) uses [mode selection](../core/moe_load_balancer.py)
+to create one load balancer per model on each rank. All modes share the
+[load balancer lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
+[Standard EPLB](../core/eplb/standard/) handles both static and online placement.
+The factory, warmup placement, per-layer dynamic EPLB and adaptive EPLB live in `fused_moe/`.
+The factory module also preserves the existing V1 imports.
 
 Selection checks the deployment and the leaf's declared capabilities, including
 `supports_eplb`, `supports_per_layer_dynamic_eplb` and `supports_adaptive_eplb`.
@@ -589,7 +601,7 @@ server, context tokens on any rank suppress counting for the whole step.
 To support adaptive EPLB, implement `transport.AdaptiveEplbBackend` and
 `decode_time_model` in addition to declaring the capability. A V2 model
 launching its own kernels uses
-[`AdaptiveEplbBackendModule`](../../modeling_v2/catalog/moe/eplb.py).
+[`AdaptiveEplbBackendModule`](../../modeling_v2/eplb/adaptive_eplb.py).
 See [adaptive_eplb/](adaptive_eplb/) for policy, calibration, statistics windows
 and replica installs, and the [Adaptive EP Load Balancer guide](../../../../examples/wide_ep/ep_load_balancer/README.md#adaptive-ep-load-balancer)
 for configuration.
