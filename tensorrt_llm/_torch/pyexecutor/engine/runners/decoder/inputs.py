@@ -3207,12 +3207,16 @@ class DecoderInputPreparer:
         if (
             not self._config.disable_overlap_scheduler
             and next_draft_tokens_device is None
-            and len(extend_requests) > 0
+            and (
+                len(extend_requests) > 0
+                or (enable_spec_decode and len(host.lists.generation_requests) > 0)
+            )
         ):
-            # During warmup, for those generation requests, we don't have previous tensors,
-            # so we need to set the previous_pos_id_offsets and previous_kv_lens_offsets to zeros
-            # to skip the value changes in preprocess_inputs. Otherwise, there will be illegal memory access
-            # when writing key/values to the KV cache.
+            # When no previous speculative device tensors are carried into this
+            # step (warmup, or after retiring previous_batch before a context
+            # step), host position_ids and kv_lens are already exact. Zero both
+            # offset buffers so preprocess_inputs does not reapply stale
+            # speculative offsets from an earlier step.
             self._buffers.previous_pos_id_offsets_cuda.zero_()
             self._buffers.previous_kv_lens_offsets_cuda.zero_()
 

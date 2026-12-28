@@ -606,6 +606,88 @@ def test_zero_fill_row_spans_without_spans_is_noop() -> None:
     assert buffer.tolist() == [0, 1, 2, 3]
 
 
+@pytest.mark.cpu_only
+def test_spec_decode_zero_draft_without_previous_tensors_clears_stale_offsets() -> None:
+    """Retiring previous_batch clears next_draft_tokens_device while enable_spec_decode stays True.
+    When dynamic draft scheduling drops runtime_draft_len to 0, surviving generation rows move to
+    generation_requests (extend_requests empty) and must zero stale speculative offsets."""
+    config = decoder_config(spec_config=MTPDecodingConfig(num_nextn_predict_layers=2))
+    buffers = SimpleNamespace(
+        input_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        draft_tokens_cuda=torch.zeros(16, dtype=torch.int32),
+        position_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        gather_ids_cuda=torch.zeros(16, dtype=torch.int32),
+        previous_pos_id_offsets_cuda=torch.full((16,), 2, dtype=torch.int32),
+        previous_kv_lens_offsets_cuda=torch.full((8,), -1, dtype=torch.int32),
+    )
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=SimpleNamespace(rope_scaling=None)),
+        extra_attrs={},
+    )
+    preparer = input_preparer(config, model=model, buffers=buffers)
+
+    ctx_req = _create_request_with_tokens([5, 6, 7, 8], 2)
+    ctx_req.py_seq_slot = 1
+    gen_req = _create_request_with_tokens([1, 2, 3, 4], 1)
+    gen_req.move_to_next_context_chunk()
+    gen_req.add_new_token(11, 0)
+    gen_req.py_draft_tokens = []
+    gen_req.py_seq_slot = 0
+    gen_req.py_batch_idx = None
+
+    scheduled = ScheduledRequests()
+    scheduled.append_context_request(ctx_req)
+    scheduled.append_generation_request(gen_req)
+
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    attn_metadata = SimpleNamespace(
+        kv_cache_manager=object(),
+        num_seqs=2,
+        num_contexts=1,
+        num_generations=1,
+        num_ctx_tokens=4,
+        num_chunked_ctx_requests=0,
+        kv_lens_cuda=torch.tensor([4, 5], dtype=torch.int32),
+        on_update_kv_lens=Mock(),
+    )
+
+    preparer._pack_context_requests(host, scheduled)
+    preparer._classify_generation_requests(
+        host, scheduled, frozenset(), next_draft_tokens_device=None, enable_spec_decode=True
+    )
+    preparer._pack_generation_requests(host, frozenset(), new_tokens_device=None)
+    preparer._copy_token_ids_to_device(
+        host,
+        scheduled,
+        new_tokens_device=None,
+        new_tokens_lens_device=None,
+        next_draft_tokens_device=None,
+        runtime_draft_len=0,
+        attn_metadata=attn_metadata,
+        enable_spec_decode=True,
+    )
+    preparer._copy_position_ids_to_device(host)
+
+    assert host.lists.extend_requests == []
+    assert host.lists.generation_requests == [gen_req]
+    inputs = {
+        "input_ids": buffers.input_ids_cuda[: host.total_num_tokens],
+        "position_ids": buffers.position_ids_cuda[: host.total_num_tokens].unsqueeze(0),
+        "attn_metadata": attn_metadata,
+    }
+    preparer.preprocess_inputs(inputs, enable_spec_decode=True, runtime_draft_len=0)
+
+    assert buffers.previous_pos_id_offsets_cuda[: host.total_num_tokens].tolist() == [0] * 5
+    assert buffers.previous_kv_lens_offsets_cuda[:2].tolist() == [0, 0]
+    assert inputs["position_ids"][0, 4].item() == 4
+    assert attn_metadata.kv_lens_cuda[1].item() == 5
+
+
 def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() -> None:
     config = decoder_config(attention_backend=VanillaAttention, max_batch_size=1, max_num_tokens=64)
     model = DummyModel(config.dtype)
