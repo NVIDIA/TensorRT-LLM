@@ -2593,6 +2593,7 @@ class KvCacheCreator:
             f"Device memory outside torch allocations before KV sizing: {max(total_used_bytes - model_bytes, 0) / GB:.2f} GiB"
         )
 
+        bounce_reserve = 0
         if profiled:
             if self._profile_sparse_decode:
                 # The profiling executor has already autotuned and captured the decode
