@@ -34,6 +34,7 @@ The Connector API is split into two parts:
 To implement a custom KV connector, you need to implement both the scheduler and worker-side interfaces.
 """
 
+import hashlib
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -186,6 +187,13 @@ def _tokens_key(tokens: List[int]) -> tuple:
     return len(tokens), hash(tuple(tokens))
 
 
+def _salt_key(cache_salt: Optional[str]) -> Optional[str]:
+    """A digest of a cache salt, so a mismatch report never shows the salt itself."""
+    if cache_salt is None:
+        return None
+    return hashlib.sha256(cache_salt.encode()).hexdigest()[:16]
+
+
 def _request_data_key(data: RequestData) -> tuple:
     """One request's part of a batch every tensor-parallel rank must agree on, page slots included."""
     return (
@@ -193,7 +201,7 @@ def _request_data_key(data: RequestData) -> tuple:
         data.computed_position,
         data.num_scheduled_tokens,
         _tokens_key(data.new_tokens),
-        data.cache_salt,
+        _salt_key(data.cache_salt),
         tuple(data.new_block_ids),
         _grouped_pages_key(data.new_block_ids_by_layer_group),
     )
@@ -209,7 +217,7 @@ def _prefix_load_key(load: PrefixLoad) -> tuple:
         load.is_async,
         _grouped_pages_key(load.block_ids_by_layer_group),
         _tokens_key(load.tokens),
-        load.cache_salt,
+        _salt_key(load.cache_salt),
     )
 
 
@@ -224,8 +232,9 @@ def _scheduler_output_key(
     at the same computed position, scheduling the same number of tokens into the
     same page slots per layer group, the same confirmed prefix transfers, and the
     same allocations reported since the last metadata (``allocations``: request id
-    -> committed connector tokens and page slots per layer group, where a parked
-    request's asynchronous load is written). Sorted by request id, because the
+    -> prompt, cache salt, committed connector tokens and page slots per layer
+    group, where a parked request's asynchronous load is written). Sorted by
+    request id, because the
     metadata is keyed by request, not by position.
     """
     if output is None:
@@ -1339,11 +1348,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         leader's answer for another call, which surfaces much later as a load
         this rank never started, or as a load into another request's pages.
         """
-        if self.enable_attention_dp or mpi_world_size() <= 1:
+        if self.enable_attention_dp:
             # V2 request callbacks are owner-local. ADP owners can call
             # them in different orders and counts, so never broadcast here.
-            # A single rank has no follower to pair with.
             return f()
+        if mpi_world_size() <= 1:
+            # No follower to pair with, so no key is built.
+            return mpi_broadcast(f() if self.scheduler is not None else None, root=0)
         self._leader_bcast_seq += 1
         local = (self._leader_bcast_seq, site, key() if callable(key) else key)
         if self.scheduler is not None:
@@ -2121,14 +2132,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             setattr(scheduled_requests, key, allowed_context_requests)
 
     def handle_metadata(self) -> object:
-        if self._scheduler_output is None:
+        output = self._scheduler_output
+        if output is None and (self.enable_attention_dp or mpi_world_size() <= 1):
             return
-
+        # Without attention DP every rank enters the leader broadcast, even
+        # with nothing scheduled, so a rank whose batch is empty while the
+        # leader's is not fails the check instead of leaving the leader alone
+        # in a collective.
         metadata = self._run_on_leader(
-            lambda: self.scheduler.build_connector_meta(self._scheduler_output),
+            lambda: None if output is None else self.scheduler.build_connector_meta(output),
             site="handle_metadata",
-            key=lambda: _scheduler_output_key(self._scheduler_output, self._reported_allocations),
+            key=lambda: _scheduler_output_key(output, self._reported_allocations),
         )
+        if output is None:
+            return
         self._reported_allocations = {}
 
         self._bound_prefix_load_ids.update(
@@ -2183,13 +2200,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     req, cache_block_ids_by_layer_group
                 ),
                 site="request_finished",
-                key=(req.request_id, _grouped_pages_key(cache_block_ids_by_layer_group)),
+                key=lambda: (req.request_id, _grouped_pages_key(cache_block_ids_by_layer_group)),
             )
         else:
             saving_async = self._run_on_leader(
                 lambda: self.scheduler.request_finished(req, cache_block_ids),
                 site="request_finished",
-                key=(req.request_id, tuple(int(page) for page in cache_block_ids)),
+                key=lambda: (req.request_id, tuple(int(page) for page in cache_block_ids)),
             )
 
         # This is similar to take_scheduled_requests_pending_load.
@@ -2380,6 +2397,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # the leader's metadata is checked against them before any rank binds
             # it (see `handle_metadata`).
             self._reported_allocations[req.request_id] = (
+                _tokens_key(req.get_tokens(0)),
+                _salt_key(getattr(req, "cache_salt", None)),
                 int(getattr(req, "py_num_connector_matched_tokens", 0) or 0),
                 _grouped_pages_key(block_ids_by_layer_group or [block_ids]),
             )
