@@ -688,6 +688,7 @@ class TestEchoedAssistantReasoning:
         prompt = self._render(adapter, assistant_msg)
 
         assert prompt.count("I need the weather tool.") == 1
+        assert "<|channel|>analysis<|message|>I need the weather tool.<|end|>" in prompt
 
     def test_null_reasoning_fields_are_accepted(self, adapter):
         """A tool-call turn without reasoning has null reasoning fields."""
