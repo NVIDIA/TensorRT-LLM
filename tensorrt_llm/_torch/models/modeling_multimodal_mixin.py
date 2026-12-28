@@ -18,6 +18,7 @@ import contextlib
 import copy
 import itertools
 import sys
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property, partial, wraps
@@ -79,6 +80,14 @@ from .multimodal_encoder_data_parallel import (
     iter_encoder_rank_inputs,
     release_error_frames,
 )
+
+
+def resolve_mm_encoder_embedding_dtype(model: "MultimodalModelMixin") -> torch.dtype:
+    """Use the configured dtype on workers without encoder embedding metadata."""
+    try:
+        return model.embedding_dtype
+    except (AttributeError, NotImplementedError):
+        return model.model_config.torch_dtype
 
 
 def _assemble_multimodal_encoder_embeddings(
@@ -901,6 +910,13 @@ def _run_encoder_on_replica(
         return model._run_multimodal_encoder(params)
 
 
+def use_mrope(model: "torch.nn.Module | MultimodalModelMixin") -> bool:
+    """Whether the model's rope scaling is multimodal RoPE."""
+    config = getattr(getattr(model, "model_config", None), "pretrained_config", None)
+    scaling = getattr(config, "rope_scaling", None)
+    return isinstance(scaling, Mapping) and scaling.get("type") == "mrope"
+
+
 class MultimodalModelMixin:
     """Template-method mixin for PyTorch multimodal causal LM models.
 
@@ -921,6 +937,21 @@ class MultimodalModelMixin:
       `build_multimodal_encoder_input` selects fields declared by
       `get_multimodal_item_partitions`. Undeclared models retain legacy stacked/packed inference.
     """
+
+    dtype: torch.dtype
+
+    @property
+    def uses_mrope_deltas(self) -> bool:
+        """Fused M-RoPE consumes per-slot deltas; unfused M-RoPE uses explicit positions."""
+        return use_mrope(self) and not getattr(
+            self.model_config.pretrained_config, "disable_fuse_rope", False
+        )
+
+    _mrope_deltas: torch.Tensor | None = None
+
+    def bind_mrope_deltas(self, deltas: torch.Tensor) -> None:
+        """Borrow the engine's int32 delta per sequence slot and trailing zero for padding."""
+        self._mrope_deltas = deltas
 
     supports_vision_gpu_normalize: ClassVar[bool] = False
     """Whether the model accepts processor-described raw vision pixels."""
@@ -1002,17 +1033,15 @@ class MultimodalModelMixin:
     """
 
     def encode_multimodal_inputs(
-        self,
-        multimodal_params: Sequence[MultimodalParams],
+        self, multimodal_params: Sequence[MultimodalParams]
     ) -> torch.Tensor:
-        """Run the declared encoder groups on the items assigned to this replica.
+        """Return one tensor of media embeddings for ``multimodal_params`` in request order.
 
-        Override for model-specific work. Return a single tensor in request and prompt
-        order, excluding special tokens that have no encoder embedding.
+        Embeddings follow prompt order within each request and exclude special-token positions.
         """
         groups = self.mm_encoder_groups
         if not groups:
-            raise NotImplementedError
+            raise NotImplementedError("Raw multimodal inputs require a local encoder group")
         return encode_multimodal_by_groups(groups, multimodal_params, self)
 
     def validate_multimodal_request_data(self, mm_data: dict) -> None:
@@ -1414,13 +1443,22 @@ class MultimodalModelMixin:
 
     @property
     def embedding_dim(self) -> int:
-        """Return the width of each cached multimodal embedding row."""
-        raise NotImplementedError
+        """Width of a multimodal embedding stored in the encoder cache."""
+        return self.text_embedding_layer.embedding_dim
+
+    @property
+    def slices_attached_embeddings(self) -> bool:
+        """Whether input preparation may attach only a forward's rows of an attachment.
+
+        A model whose gather recomputes the row layout of raw requests in the
+        same batch after the executor counted it opts out.
+        """
+        return True
 
     @property
     def embedding_dtype(self) -> torch.dtype:
-        """Return the dtype of each cached multimodal embedding row."""
-        raise NotImplementedError
+        """Dtype of a multimodal embedding stored in the encoder cache."""
+        return self.model_config.torch_dtype
 
     @cached_property
     def _encoder_parallel_layout(self) -> EncoderParallelLayout:
@@ -1590,10 +1628,11 @@ class MultimodalModelMixin:
         * the engine's cache-related gate
         * the KV-cache memory reservation.
 
-        The cache is only active when the model opts in via `supports_encoder_cache` and configures
-        a positive capacity.
+        Reuse requires an opted-in model, a local encoder and a positive capacity.
         """
-        if not self.supports_encoder_cache:
+        if not self.supports_encoder_cache or getattr(
+            self.model_config, "disable_mm_encoder", False
+        ):
             return False
         multimodal_config = self.model_config.multimodal_config
         return multimodal_config is not None and multimodal_config.encoder_cache_max_bytes > 0
@@ -1627,10 +1666,10 @@ class MultimodalModelMixin:
 
         Defaults to `self.llm`, where the multimodal wrappers build it.
         """
-        try:
-            return self.llm
-        except AttributeError:
-            raise NotImplementedError from None
+        llm = getattr(self, "llm", NotImplemented)
+        if llm is NotImplemented:
+            raise NotImplementedError
+        return llm
 
     # Wrappers opt in once ``forward`` applies ``prompt_embeds_overlay`` after
     # multimodal fusion and the ids they pass on handle prompt-embedding rows.
@@ -1994,7 +2033,6 @@ class MultimodalModelMixin:
                 sliced[key] = [value[i] for i in item_indices]
         return sliced
 
-    # A future optional mixin-owned forward can build on the same template method.
     def prepare_multimodal_inputs(
         self,
         *,
@@ -2004,12 +2042,7 @@ class MultimodalModelMixin:
         num_context_requests: int,
         **forward_kwargs: Any,
     ) -> PreparedLlmInputs:
-        """Prepare multimodal inputs for a concrete model forward.
-
-        This method owns the common framework sequence around a model-specific
-        encoder hook: retrieve/cache embeddings, select active chunk rows if
-        needed, run optional model hooks, and fuse rows into text embeds.
-        """
+        """Retrieve or encode media, select the active chunk and fuse its embeddings with text."""
         context_params = list(
             self.select_multimodal_params(
                 multimodal_params or [],
@@ -2153,17 +2186,15 @@ class MultimodalModelMixin:
         )
         try:
             embedding_dim = self.embedding_dim
-            embedding_dtype = self.embedding_dtype
-        except NotImplementedError:
+            embedding_dtype = resolve_mm_encoder_embedding_dtype(self)
+        except (AttributeError, NotImplementedError):
             logger.info(
                 f"{_MM_ENCODER_CACHE_LOG_NAME}: created with max_bytes={max_bytes}, "
                 "embedding row capacity unavailable because the model does not implement "
                 "embedding_dim and embedding_dtype."
             )
         else:
-            bytes_per_embedding_row = (
-                embedding_dim * torch.empty((), dtype=embedding_dtype).element_size()
-            )
+            bytes_per_embedding_row = embedding_dim * embedding_dtype.itemsize
             max_embedding_rows = max_bytes // bytes_per_embedding_row
             logger.info(
                 f"{_MM_ENCODER_CACHE_LOG_NAME}: created with max_bytes={max_bytes}, "

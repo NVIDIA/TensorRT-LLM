@@ -176,14 +176,16 @@ The `py_executor.model_engine_creation_seconds` timing includes the total `model
 
 | Metric | Description |
 |--------|-------------|
-| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Some checkpoint formats can populate model storage directly during this phase. |
-| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. This metric can be absent for formats that populate weights directly during the above checkpoint preparation phase. |
+| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Checkpoint format `MX` can populate model storage directly during this phase. |
+| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. It can be absent with checkpoint format `MX`, which populates the weights during the checkpoint preparation phase. |
 | `checkpoint_finalization_seconds` | Time spent finalizing the checkpoint session after weight population. This includes loader-specific synchronization and cleanup. |
 | `draft_checkpoint_preparation_seconds` | Checkpoint preparation time for draft weights loaded as part of the model loader. |
 | `draft_weight_population_seconds` | Weight population time for draft weights loaded as part of the model loader. |
 | `draft_checkpoint_finalization_seconds` | Checkpoint finalization time for draft weights loaded as part of the model loader. |
 | `post_load_processing_seconds` | Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization, memory cleanup and other work. |
 | `total_model_loading_seconds` | Overall model loading interval, from loading and validating the checkpoint configuration to the end of post-load processing. It includes the named phases above. |
+
+For the prototype checkpoint I/O policy `model_streamer`, the weights are streamed from storage to GPU directly via [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). We use `weight_population_seconds` to cover the total streaming time and set `checkpoint_preparation_seconds` and `checkpoint_finalization_seconds` to 0.
 
 `trtllm-serve` exposes the same rank-0 payload in the `startup_metrics` field of the
 `GET /server_info` response:
@@ -299,9 +301,57 @@ killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cach
 and which can be deleted.
 
 The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
-enabled only for the exceptions described below. The
-configured values are forwarded to dynamically spawned MPI workers.
+TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
+and JIT-share isolation mechanisms described below. The configured values are
+forwarded to dynamically spawned MPI workers.
+
+Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.
+Each worker claims an exclusive `flock`-protected `worker-<N>/{triton,inductor}`
+slot under `<path>` (or `<path>/trtllm_local_cache_<uid>` when `<path>` is a
+sticky directory such as `/tmp`). Slots are reused across launches once earlier
+workers exit, and compiler subprocesses inherit the resolved paths. Explicit
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` settings take precedence; when
+`TRTLLM_CACHE_DIR` is also set, the other unified caches continue to resolve
+under `TRTLLM_CACHE_DIR`. The local root must be owned by the user, not group-
+or world-writable (`0700`, created automatically when absent or under a sticky
+directory), on an executable mount, and under trusted ancestors; otherwise
+TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
+Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
+worker claims its own local slot while preserving explicit overrides.
+When you also set `TRTLLM_CACHE_DIR` without setting `TRITON_CACHE_DIR`, each
+importing process seeds its local slot from `<TRTLLM_CACHE_DIR>/triton`.
+Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
+and ELF binaries) into the slot and promotes them into `<local_root>/.seed/`.
+Later `worker-<N>/triton` slots hard-link provenance-matched files from
+`.seed/` and write only their own group manifests. Seeding enforces a
+cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. Seeding stops admitting new entries once unique Triton bytes across `.seed/`
+and all `worker-*/triton` slots (including prior compilations and staging
+files) reach 1 GiB. This limit gates seed admissions only, not new Triton
+compilations, so size local disk for both seeded and compiled caches. Reserve
+at least 1.5 GiB locally for seeded files and free headroom, plus space for
+each slot's newly compiled caches. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the
+seed time plus worker startup when running `MpiPoolSession(wait_shutdown=True)`
+with a large shared cache. At startup, each importing process records existing
+completion markers (`__grp__*.json` or standalone binaries) and publishes only
+new or marker-replaced entries every 60 s. This suppresses unchanged leftovers
+and child-only edits, while an external marker replacement can still publish a
+reused key. At clean Python exit, it runs one best-effort pass without the 5 s
+limit and waits up to 5 s. Forced kills such as `SIGKILL` or `ray.kill()` skip
+that exit pass and rely on the 60 s passes. Publishing uses atomic renames in
+random key order, stops on target-wide read-only or permission errors, and
+replaces empty shared key directories older than 60 s. Published manifests
+store the configured absolute `<TRTLLM_CACHE_DIR>/triton` path, so keep that
+alias pointing to the same backing store while publishers run. Direct readers
+without `TRTLLM_LOCAL_CACHE_DIR` must resolve that exact path or common
+symlink. Each writer cleans its own `.trtllm.*` temp directory; remove
+abandoned shared temp directories during maintenance after all writers stop.
+Seeded entries, including native `.so` modules and cubins, run as code in each
+process, so only trusted accounts may write to `<TRTLLM_CACHE_DIR>/triton`.
+Seeded files stay in `.seed/` and `worker-<N>/triton` until you delete them. To
+disable shared Triton seeding and publishing, unset `TRTLLM_CACHE_DIR` or set
+`TRITON_CACHE_DIR` explicitly. Unsetting `TRTLLM_CACHE_DIR` disables its other
+cache defaults, and setting `TRITON_CACHE_DIR` disables the local Triton slot.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
@@ -448,10 +498,9 @@ artifacts stay warm across launches. Set
 creating the LLM instance to disable this behavior.
 
 Workspaces outside these slots, such as FlashInfer's default
-`~/.cache/flashinfer`, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
+`~/.cache/flashinfer`, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate `FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1`,
 or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
 workspace.
 
@@ -480,6 +529,27 @@ ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank
 warm-up run, and set `FLASHINFER_NO_DOWNLOAD=1` so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.
+
+#### Reusing compiled objects across slots
+
+Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM, then warm up
+FlashInfer if needed. Reuse requires ccache 4.8 or later on an absolute `PATH`
+entry and a writable cache. Each slot still links its own library.
+
+Setting `CCACHE_DISABLE` or `FLASHINFER_NVCC_LAUNCHER` disables automatic reuse.
+TensorRT-LLM also skips reuse for debug builds, line info, unknown flags or
+nonempty `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `NVCC_CCBIN`.
+
+The object cache is `$TRTLLM_CACHE_DIR/flashinfer_ccache` (default
+`~/.cache/tensorrt_llm/flashinfer_ccache`). Restrict write access to trusted
+users for the cache, its parent directories and any configured remote storage.
+
+For read-only access, use an explicit ccache launcher with `CCACHE_READONLY=1`
+and a writable `CCACHE_TEMPDIR`. Have a trusted writer warm each module with
+the same compiler, flags, namespace and backend.
+
+For a clean build, start a new process with `TRTLLM_FLASHINFER_CCACHE=0`,
+an empty `FLASHINFER_WORKSPACE_BASE` directory, no launcher and no prebuilt module.
 
 ## Tips and Troubleshooting
 

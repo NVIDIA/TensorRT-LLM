@@ -2,28 +2,31 @@
 
 [[package]]
 name = "antlr4-python3-runtime"
-version = "4.7.2"
-description = "ANTLR 4.7.2 runtime for Python 3.6.3"
+version = "4.11.1"
+description = "ANTLR 4.11.1 runtime for Python 3"
 optional = false
 python-versions = "*"
 groups = ["main"]
 files = [
-    {file = "antlr4-python3-runtime-4.7.2.tar.gz", hash = "sha256:168cdcec8fb9152e84a87ca6fd261b3d54c8f6358f42ab3b813b14a7193bb50b"},
+    {file = "antlr4-python3-runtime-4.11.1.tar.gz", hash = "sha256:a53de701312f9bdacc5258a6872cd6c62b90d3a90ae25e494026f76267333b60"},
+    {file = "antlr4_python3_runtime-4.11.1-py3-none-any.whl", hash = "sha256:ff1954eda1ca9072c02bf500387d0c86cb549bef4dbb3b64f39468b547ec5f6b"},
 ]
 
 [[package]]
 name = "latex2sympy2"
-version = "1.9.1"
+version = "2.0.0"
 description = "Convert latex to sympy with ANTLR and support Matrix, Linear Algebra and CAS functions."
 optional = false
-python-versions = "*"
+python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "latex2sympy2-1.9.1-py3-none-any.whl", hash = "sha256:44f24d263d235164a91173167a30d449f4360e3f0a59239ce6b843c50a41c601"},
+    {file = "latex2sympy2-2.0.0-py3-none-any.whl", hash = "sha256:8cd1ef0057e391a6316537867efbde2da9935420da9533a8249c02fd537d00b8"},
+    {file = "latex2sympy2-2.0.0.tar.gz", hash = "sha256:1034a49fdb94ceb234d5f3c2e794a174fc39ffd84ce8d59edf7c273c15553b16"},
 ]
 
 [package.dependencies]
-antlr4-python3-runtime = "4.7.2"
+antlr4-python3-runtime = "4.11.1"
+mpmath = ">=1.3.0"
 sympy = ">=1.4"
 
 [[package]]
@@ -76,4 +79,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "93ebeb7782caa2eafa4d047854d875d0cc5e37972f0181022b906483873226d2"
+content-hash = "b5a230fed6c678b971e5c7273046eae0ffbe635c259ab2cd970e620416a44e9a"

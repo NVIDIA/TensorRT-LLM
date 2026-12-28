@@ -161,18 +161,21 @@ def _worker(force: float, warm: bool, device):
 
 @needs_gpu
 @pytest.mark.parametrize("force", [3.04, 0.5, 7.5])
-@pytest.mark.parametrize("num_contexts,num_gens", [(0, 1), (1, 1)])
+@pytest.mark.parametrize("num_contexts,num_gens", [(0, 1), (1, 3)])
 def test_forcevec_is_the_in_tree_draw(force, num_contexts, num_gens):
     dev = torch.device("cuda")
     ref = _worker(force, False, dev)
     new = _worker(force, True, dev)
     k = 7
-    spec = SimpleNamespace(is_cuda_graph=False)
+    mask = torch.tensor([False, True, False], device=dev) if num_gens == 3 else None
+    spec = SimpleNamespace(is_cuda_graph=False, real_draft_rows=mask)
     for step in range(400):
         base = torch.randint(1, k + 2, (num_contexts + num_gens,), dtype=torch.int32, device=dev)
         a = ref._apply_force_accepted_tokens(base.clone(), num_contexts, k, spec_metadata=spec)
         b = new._apply_force_accepted_tokens(base.clone(), num_contexts, k, spec_metadata=spec)
         assert torch.equal(a, b), step
+        if mask is not None:
+            assert torch.equal(b[num_contexts:][~mask], base[num_contexts:][~mask]), step
         assert torch.equal(ref._force_accept_rng_counter, new._force_accept_rng_counter), step
     # the eager warmup of a graph batch returns the counts untouched on both paths
     warm = SimpleNamespace(is_cuda_graph=True)
@@ -188,9 +191,10 @@ def test_forcevec_in_a_captured_graph():
     dev = torch.device("cuda")
     ref = _worker(3.04, False, dev)
     new = _worker(3.04, True, dev)
-    spec = SimpleNamespace(is_cuda_graph=True)
-    na_ref = torch.ones(1, dtype=torch.int32, device=dev)
-    na_new = torch.ones(1, dtype=torch.int32, device=dev)
+    mask = torch.tensor([False, True, False], device=dev)
+    spec = SimpleNamespace(is_cuda_graph=True, real_draft_rows=mask)
+    na_ref = torch.ones(3, dtype=torch.int32, device=dev)
+    na_new = torch.ones_like(na_ref)
     graphs = []
     for w, na in ((ref, na_ref), (new, na_new)):
         g = torch.cuda.CUDAGraph()
@@ -198,10 +202,12 @@ def test_forcevec_in_a_captured_graph():
             w._apply_force_accepted_tokens(na, 0, 7, spec_metadata=spec)
         graphs.append(g)
     for step in range(300):
+        mask.logical_not_()
         na_ref.fill_(1)
         na_new.fill_(1)
         graphs[0].replay()
         graphs[1].replay()
         torch.cuda.synchronize()
         assert torch.equal(na_ref, na_new), step
+        assert torch.equal(na_new > 1, mask), step
         assert torch.equal(ref._force_accept_rng_counter, new._force_accept_rng_counter), step

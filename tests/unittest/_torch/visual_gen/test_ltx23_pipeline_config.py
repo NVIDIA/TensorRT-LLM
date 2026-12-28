@@ -62,9 +62,21 @@ def test_ltx23_pipeline_config_user_overrides(ltx23_checkpoint: str) -> None:
     )
 
 
-def test_ltx23_pipeline_config_rejects_unknown_keys(ltx23_checkpoint: str) -> None:
-    args = VisualGenArgs(model=ltx23_checkpoint, pipeline_config={"unknown_option": True})
-    with pytest.raises(ValueError, match="Unknown pipeline_config keys for LTX23Pipeline"):
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("unknown_option", True),
+        # Registered by MiniMax-H3 only.
+        ("ulysses_peer_write", False),
+    ],
+)
+def test_ltx23_pipeline_config_rejects_unknown_keys(
+    ltx23_checkpoint: str, key: str, value: object
+) -> None:
+    args = VisualGenArgs(model=ltx23_checkpoint, pipeline_config={key: value})
+    with pytest.raises(
+        ValueError, match=rf"Unknown pipeline_config keys for LTX23Pipeline .*\['{key}'\]"
+    ):
         PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
 
 

@@ -74,6 +74,54 @@ def _load_transfer_controls(extra_params: dict[str, Any]) -> None:
         extra_params[key] = hint
 
 
+def _action_extra_params(path: str) -> dict[str, Any]:
+    """Read an ``--action_json`` file into ``extra_params`` entries.
+
+    The file holds one of:
+
+    - the trajectory (or state) itself;
+    - an object ``{"action": [T, D], "domain_names": [T]}`` that also names the
+      embodiment of each action row;
+    - the action file this script writes (``--action_output_path``): the rows
+      under ``data``, the embodiment under ``domain_name`` / ``domain_id``.
+
+    Per-row names go out as a ``domain_name`` list, which the pipeline resolves
+    against the checkpoint's embodiment table; a ``domain_name`` and a ``domain_id``
+    the file gives are both kept, for the pipeline to check against each other. Other
+    keys of the object are ignored.
+    """
+    with open(path, encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict):
+        return {"action": payload}
+    rows_key = next((key for key in ("action", "data") if key in payload), None)
+    if rows_key is None:
+        raise ValueError(
+            f"--action_json {path!r} holds an object without an 'action' or 'data' key "
+            f"(keys: {sorted(payload)})."
+        )
+    extra_params = {"action": payload[rows_key]}
+    names = payload.get("domain_names") or payload.get("domain_name")
+    if names:
+        extra_params["domain_name"] = names
+    if payload.get("domain_id") is not None:
+        extra_params["domain_id"] = payload["domain_id"]
+    return extra_params
+
+
+def _apply_action_json(extra_params: dict[str, Any], path: str) -> None:
+    """Put an ``--action_json`` file's entries into ``extra_params``.
+
+    An embodiment the file names replaces the command line's ``domain_name`` and
+    ``domain_id`` together, so the request never mixes the two sources.
+    """
+    from_file = _action_extra_params(path)
+    if "domain_name" in from_file or "domain_id" in from_file:
+        extra_params.pop("domain_name", None)
+        extra_params.pop("domain_id", None)
+    extra_params.update(from_file)
+
+
 def _json_object(text: str) -> dict[str, Any]:
     """Argparse type for a JSON *object*.
 
@@ -209,6 +257,20 @@ def resolve_prompt_and_options(
     return resolved_prompt, resolved_image, resolved_enable_audio, resolved_output_type
 
 
+def _names_embodiment(args: argparse.Namespace) -> bool:
+    """Whether the command line or the ``--action_json`` file selects an embodiment."""
+    if (
+        args.raw_action_dim is not None
+        or args.domain_name is not None
+        or args.domain_id is not None
+    ):
+        return True
+    if args.action_json is None:
+        return False
+    from_file = _action_extra_params(args.action_json)
+    return "domain_name" in from_file or "domain_id" in from_file
+
+
 def _validate_action_args(
     args: argparse.Namespace, resolved_image_path: Optional[str] = None
 ) -> None:
@@ -243,13 +305,19 @@ def _validate_action_args(
                 f"{mode} requires --image_path, a prompt-file vision_path, or --video_path "
                 "for the first frame."
             )
-        if args.raw_action_dim is None and args.domain_name is None and args.domain_id is None:
-            raise SystemExit(f"{mode} requires --raw_action_dim, --domain_name, or --domain_id.")
+        if not _names_embodiment(args):
+            raise SystemExit(
+                f"{mode} requires --raw_action_dim, --domain_name, --domain_id, or an "
+                "--action_json that names the embodiment."
+            )
     elif mode == "inverse_dynamics":
         if args.video_path is None:
             raise SystemExit(f"{mode} requires --video_path (an .mp4 or .avi file).")
-        if args.raw_action_dim is None and args.domain_name is None and args.domain_id is None:
-            raise SystemExit(f"{mode} requires --raw_action_dim, --domain_name, or --domain_id.")
+        if not _names_embodiment(args):
+            raise SystemExit(
+                f"{mode} requires --raw_action_dim, --domain_name, --domain_id, or an "
+                "--action_json that names the embodiment."
+            )
 
 
 def _resolved_output_path(path: str, action_requested: bool) -> str:
@@ -269,14 +337,15 @@ def _default_action_output_path(output_path: str) -> str:
 def _save_action_output(
     output,
     path: str,
-    args: argparse.Namespace,
+    extra_params: dict[str, Any],
     *,
     action_mode: str,
 ) -> None:
     """Write the trajectory plus the request that produced it.
 
     The mode and embodiment are request-side facts, so they are not echoed
-    back through the output schema. A policy manifest may supply ``action_mode``.
+    back through the output schema: the embodiment is read from the request's
+    ``extra_params``. A policy manifest may supply ``action_mode``.
     """
     if output.action is None:
         return
@@ -291,8 +360,8 @@ def _save_action_output(
 
     payload = {
         "action_mode": action_mode,
-        "domain_name": args.domain_name,
-        "domain_id": args.domain_id,
+        "domain_name": extra_params.get("domain_name"),
+        "domain_id": extra_params.get("domain_id"),
         "raw_action_dim": action.shape[-1],
         "shape": shape,
         "dtype": str(action.dtype).replace("torch.", ""),
@@ -312,7 +381,7 @@ def main():
         default="nvidia/Cosmos3-Nano",
         help="Model path or HuggingFace Hub ID "
         "(nvidia/Cosmos3-Nano, nvidia/Cosmos3-Super, nvidia/Cosmos3-Edge, "
-        "nvidia/Cosmos3-Edge-Policy-DROID)",
+        "nvidia/Cosmos3-Edge-Policy-DROID, nvidia/Cosmos3-Nano-Sim-Bimanual)",
     )
     parser.add_argument(
         "--visual_gen_args",
@@ -362,12 +431,20 @@ def main():
     parser.add_argument(
         "--disable_duration_template",
         action="store_true",
-        help="Disable duration metadata template (enabled by default, matching cosmos-framework CLI)",
+        help=(
+            "Do not append the duration sentence to the prompt. When omitted, the "
+            "checkpoint's default applies: appended for Nano, Super and Edge (matching "
+            "the cosmos-framework CLI), not appended for Nano Sim and for transfer."
+        ),
     )
     parser.add_argument(
         "--disable_resolution_template",
         action="store_true",
-        help="Disable resolution metadata template (enabled by default, matching cosmos-framework CLI)",
+        help=(
+            "Do not append the resolution sentence to the prompt. When omitted, the "
+            "checkpoint's default applies: appended for Nano, Super and Edge (matching "
+            "the cosmos-framework CLI), not appended for Nano Sim and for transfer."
+        ),
     )
     parser.add_argument(
         "--use_system_prompt",
@@ -417,7 +494,10 @@ def main():
         default=None,
         help=(
             "JSON file with an action trajectory [T, D] for forward_dynamics, "
-            "or current model-space state [D]/[1, D] for a state-conditioned policy"
+            "or current model-space state [D]/[1, D] for a state-conditioned policy. "
+            'For Cosmos3-Nano-Sim-Bimanual it may be an object {"action": [T, D], '
+            '"domain_names": [T]}; the name per action row replaces --domain_name. '
+            "An action file this script wrote is read back too"
         ),
     )
     parser.add_argument(
@@ -435,6 +515,12 @@ def main():
         default=None,
         choices=[256, 480, 704, 720],
         help=("Resolution bucket for action image sizing. Defaults to the domain preset or 480."),
+    )
+    parser.add_argument(
+        "--frame_rate",
+        type=float,
+        default=None,
+        help="Output frame rate. Defaults to the mode or domain preset.",
     )
     parser.add_argument(
         "--action_fps",
@@ -541,11 +627,12 @@ def main():
         params.extra_params["action_resolution"] = args.action_resolution
     if args.action_fps is not None:
         params.extra_params["action_fps"] = args.action_fps
+    if args.frame_rate is not None:
+        params.frame_rate = args.frame_rate
     if args.view_point is not None:
         params.extra_params["view_point"] = args.view_point
     if args.action_json is not None:
-        with open(args.action_json, encoding="utf-8") as f:
-            params.extra_params["action"] = json.load(f)
+        _apply_action_json(params.extra_params, args.action_json)
     if args.video_path is not None:
         params.video_reference = [MediaRef(content=args.video_path, format="path")]
     if args.extra_params:
@@ -574,7 +661,7 @@ def main():
         # generic --action_mode discriminator.
         action_mode = args.action_mode or "policy"
         action_path = args.action_output_path or _default_action_output_path(output_path)
-        _save_action_output(output, action_path, args, action_mode=action_mode)
+        _save_action_output(output, action_path, params.extra_params, action_mode=action_mode)
         print(f"Saved action: {action_path}")
         print(f"Action shape: {tuple(output.action.shape)}")
     elif args.action_mode is not None:

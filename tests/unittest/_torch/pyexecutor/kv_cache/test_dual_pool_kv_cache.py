@@ -38,7 +38,12 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.model_loader import validate_encoder_decoder_kv_cache_config
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    CapacitySchedulerPolicy,
+    KvCacheConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -126,7 +131,7 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
@@ -1034,7 +1039,7 @@ class TestKVCacheV2SchedulerCrossParam:
     """KVCacheV2Scheduler should accept and store cross_kv_cache_manager."""
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
-        mgr = Mock(spec=KVCacheManagerV2)
+        mgr = Mock(spec=KVCacheManagerV2, dkv=None)
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False
@@ -1083,7 +1088,7 @@ class TestKVCacheV2SchedulerCrossParam:
         ("cache_transceiver_config", "enable_recompute_pause"),
         [
             (None, True),
-            (SimpleNamespace(backend="NIXL"), False),
+            (CacheTransceiverConfig(backend="NIXL"), False),
         ],
     )
     def test_factory_forwards_v2_scheduler_gates(

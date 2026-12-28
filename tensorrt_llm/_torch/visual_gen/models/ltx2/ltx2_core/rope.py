@@ -50,13 +50,13 @@ def _apply_split_rotary_emb(
     cos_freqs: torch.Tensor,
     sin_freqs: torch.Tensor,
 ) -> torch.Tensor:
-    needs_reshape = False
+    output_shape = None
     if input_tensor.ndim != 4 and cos_freqs.ndim == 4:
         # cos/sin are token-major [B, T, H, D]; reshape input to match.
         _, t, h, _ = cos_freqs.shape
         b = input_tensor.shape[0]
         input_tensor = input_tensor.reshape(b, t, h, -1)
-        needs_reshape = True
+        output_shape = (b, t, -1)
 
     # cos/sin are stored block-duplicated to head_dim (see _split_freqs_cis)
     # so the fused kernel can read directly. The SPLIT formula uses only the
@@ -78,8 +78,8 @@ def _apply_split_rotary_emb(
     second_half_output.addcmul_(sin_freqs.unsqueeze(-2), first_half_input)
 
     output = rearrange(output, "... d r -> ... (d r)")
-    if needs_reshape:
-        output = output.reshape(b, t, -1)
+    if output_shape is not None:
+        output = output.reshape(output_shape)
 
     return output
 

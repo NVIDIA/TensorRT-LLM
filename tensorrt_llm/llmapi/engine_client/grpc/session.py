@@ -21,6 +21,12 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.llmapi.engine_client._error_policy import (
+    PUBLIC_DECODE_ERROR_MESSAGE,
+    PUBLIC_STARTUP_TIMEOUT_MESSAGE,
+    format_engine_disconnected_message,
+    format_startup_rpc_error_message,
+)
 
 from .capabilities import CapabilityCache
 from .errors import (
@@ -28,18 +34,54 @@ from .errors import (
     EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
+    EngineValidationError,
+    error_code_to_public_message,
     error_info_to_exception,
-    redact_addresses,
 )
-from .frame_decoder import DecodedRow, FrameDecoder
+from .frame_decoder import _VALID_FINISHES, DecodedRow, FrameDecoder
 
 __all__ = [
     "RequestStream",
     "SessionClient",
     "SessionState",
+    "classify_disconnect_error",
+    "retry_scope_for_phase",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def classify_disconnect_error(exc: BaseException | None) -> tuple[int, str]:
+    """Classify a broken gRPC session stream into ``(ErrorCode, endpoint_free_public_msg)``.
+
+    Args:
+        exc: Exception that terminated the gRPC session stream, or ``None`` for EOF/clean close.
+
+    Returns:
+        Tuple of ``(trtllm.engine.v1.ErrorCode, public_message)`` without endpoint details.
+    """
+    if isinstance(exc, grpc.aio.AioRpcError):
+        rpc_code = exc.code()
+        rpc_detail = exc.details() or rpc_code.name
+        rpc_detail_lower = rpc_detail.lower()
+        if rpc_code == grpc.StatusCode.UNAVAILABLE and (
+            "slow" in rpc_detail_lower
+            or "consumer" in rpc_detail_lower
+            or "stall" in rpc_detail_lower
+        ):
+            return (
+                pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+                error_code_to_public_message(pb.common_pb2.ERROR_CODE_SLOW_CONSUMER),
+            )
+        return (
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            format_engine_disconnected_message(rpc_code.name),
+        )
+    return (
+        pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+        format_engine_disconnected_message(),
+    )
+
 
 _END_SENTINEL = object()
 _GRPC_AIO_EOF = getattr(grpc.aio, "EOF", None)
@@ -50,18 +92,6 @@ _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
 _DEFAULT_CHANNEL_MAX_SEND_BYTES = 64 << 20
 _DEFAULT_MAX_QUEUED_ROWS = 16384
-_KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
-    {
-        int(pb.common_pb2.FINISH_REASON_NOT_FINISHED),
-        int(pb.common_pb2.FINISH_REASON_END_ID),
-        int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE),
-        int(pb.common_pb2.FINISH_REASON_LENGTH),
-        int(pb.common_pb2.FINISH_REASON_TIMED_OUT),
-        int(pb.common_pb2.FINISH_REASON_CANCELLED),
-        int(pb.common_pb2.FINISH_REASON_ERROR),
-        int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
-    }
-)
 
 
 class _RejectedRequestProto(Protocol):
@@ -78,7 +108,15 @@ class _SubmitAckProto(Protocol):
     rejected: Sequence[_RejectedRequestProto]
 
 
-def _retry_scope_for_phase(phase: int) -> int:
+def retry_scope_for_phase(phase: int) -> int:
+    """Return the protocol ``RetryScope`` for a disconnect or failure during ``phase``.
+
+    Args:
+        phase: ``trtllm.engine.v1.RequestPhase`` integer.
+
+    Returns:
+        ``trtllm.engine.v1.RetryScope`` integer matching ``contracts/engine/v1/common.proto``.
+    """
     if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
         return pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
     if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
@@ -110,8 +148,10 @@ class SessionState:
     session_id: int
     version_major: int
     version_minor: int
-    limits: ProtoMessage
+    limits: pb.session_pb2.SessionLimits
     host_clock_ns: int
+    handshake_send_ns: int = 0
+    handshake_recv_ns: int = 0
     draining: bool = False
     engine_dead: bool = False
     closed: bool = False
@@ -134,7 +174,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -154,7 +196,15 @@ class RequestStream:
             return
         if self._accepted_future is None or self._accepted_future.cancelled():
             self._accepted_future = asyncio.get_running_loop().create_future()
-        await asyncio.shield(self._accepted_future)
+        try:
+            await asyncio.shield(self._accepted_future)
+        except asyncio.CancelledError:
+            # The last waiter may leave before a rejection. Observe any later exception
+            # without cancelling the shared future or changing what other waiters receive.
+            self._accepted_future.add_done_callback(
+                lambda future: None if future.cancelled() else future.exception()
+            )
+            raise
 
     def _mark_accepted(self) -> None:
         if not self.accepted:
@@ -166,6 +216,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -225,10 +276,10 @@ class RequestStream:
 class SessionClient:
     """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance.
 
-    When ``frame_sink`` is provided, validated ``wire_codec.FrameRow`` lists for in-flight handles
-    are forwarded directly to ``frame_sink(frame_seq, rows)`` instead of passing through
-    ``FrameDecoder`` and per-request ``RequestStream`` queues; SubmitAck, iteration stats,
-    in-flight lifecycle bookkeeping, and flow-control progress reporting remain active.
+    When provided, ``frame_sink(frame_seq, rows)`` receives validated ``wire_codec.FrameRow`` lists
+    for in-flight handles and engine-fatal rows for retired handles. Rows bypass ``FrameDecoder``
+    and per-request ``RequestStream`` queues. SubmitAck, iteration stats, in-flight lifecycle
+    bookkeeping, and flow-control progress reporting remain active.
     """
 
     def __init__(
@@ -280,7 +331,7 @@ class SessionClient:
         self._pending_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
         self._next_batch_seq = 1
 
-        self._pending_submits: collections.deque[tuple[ProtoMessage, RequestStream]] = (
+        self._pending_submits: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
             collections.deque()
         )
         self._pending_cancels: collections.deque[tuple[int, int]] = collections.deque()
@@ -312,7 +363,7 @@ class SessionClient:
         return self._state.session_id if self._state is not None else 0
 
     @property
-    def limits(self) -> ProtoMessage | None:
+    def limits(self) -> pb.session_pb2.SessionLimits | None:
         return self._state.limits if self._state is not None else None
 
     @property
@@ -466,23 +517,34 @@ class SessionClient:
             )
         )
         handshake_ok = False
+        handshake_send_ns = 0
+        handshake_recv_ns = 0
         try:
             try:
+                handshake_send_ns = time.monotonic_ns()
                 await asyncio.wait_for(call.write(open_msg), timeout=timeout)
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
+                handshake_recv_ns = time.monotonic_ns()
             except asyncio.TimeoutError as exc:
+                logger.warning(
+                    "SessionOpen handshake timed out after %.1fs for %s",
+                    timeout,
+                    self._endpoint,
+                )
                 raise EngineStartupError(
-                    redact_addresses(
-                        f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}",
-                        self._endpoint,
-                    ),
+                    PUBLIC_STARTUP_TIMEOUT_MESSAGE,
                     fatal=False,
                 ) from exc
             except grpc.aio.AioRpcError as exc:
                 rpc_code = exc.code()
-                detail = redact_addresses(str(exc.details() or rpc_code.name), self._endpoint)
+                logger.warning(
+                    "SessionOpen failed for %s (%s): %s",
+                    self._endpoint,
+                    rpc_code.name,
+                    exc.details() or rpc_code.name,
+                )
                 raise EngineStartupError(
-                    f"SessionOpen failed ({rpc_code.name}): {detail}",
+                    format_startup_rpc_error_message(rpc_code.name),
                     fatal=(rpc_code == grpc.StatusCode.FAILED_PRECONDITION),
                 ) from exc
 
@@ -497,7 +559,7 @@ class SessionClient:
                     f"Expected SessionAccepted as first ServerMessage, got {first_kind!r}"
                 )
 
-            acc = first_payload
+            acc = cast("pb.session_pb2.SessionAccepted", first_payload)
             if acc.version.major != pb.PROTOCOL_MAJOR:
                 raise EngineStartupError(
                     f"Protocol major version mismatch: client={pb.PROTOCOL_MAJOR}, "
@@ -511,6 +573,8 @@ class SessionClient:
                 version_minor=int(acc.version.minor),
                 limits=acc.limits,
                 host_clock_ns=int(acc.host_clock_ns),
+                handshake_send_ns=handshake_send_ns,
+                handshake_recv_ns=handshake_recv_ns,
             )
             self._connected = True
             self._writer_task = asyncio.create_task(
@@ -682,27 +746,27 @@ class SessionClient:
             self._fail_all_inflight(pb.common_pb2.ERROR_CODE_ENGINE_DEAD, "Session stream closed")
             self._decoder.clear_all()
 
-    def submit(self, request: ProtoMessage, *, validate: bool = True) -> RequestStream:
+    def submit(self, request: pb.request_pb2.Request, *, validate: bool = True) -> RequestStream:
         """Enqueue a Request for same-event-loop-turn SubmitBatch submission."""
         phase = int(request.phase)
         if not self._connected or self._closing or self._state is None:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Session is not connected",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
         if self._state.engine_dead:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Engine reported ENGINE_DEAD",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
                 engine_fatal=True,
             )
         if self._state.draining:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_DRAINING,
                 "Engine is draining and not accepting new requests",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
 
         req_copy = pb.request_pb2.Request()
@@ -716,8 +780,9 @@ class SessionClient:
         else:
             h = int(req_copy.handle)
             if h < 0 or h > _UINT64_MAX:
-                raise ValueError(
-                    f"Request handle {h} is outside valid uint64 range [0, {_UINT64_MAX}]"
+                raise EngineValidationError(
+                    f"Request handle {h} is outside valid uint64 range [0, {_UINT64_MAX}]",
+                    field="handle",
                 )
             if h in self._inflight or self._is_handle_used(h):
                 raise EngineRequestError(
@@ -739,13 +804,13 @@ class SessionClient:
             )
             single_sb_size = probe_sb.ByteSize()
             if max_submit_bytes > 0 and single_sb_size > max_submit_bytes:
-                raise ValueError(
+                raise EngineValidationError(
                     f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
                     f"max_submit_bytes={max_submit_bytes}"
                 )
             single_msg_size = pb.session_pb2.ClientMessage(submit_batch=probe_sb).ByteSize()
             if single_msg_size > max_msg_bytes:
-                raise ValueError(
+                raise EngineValidationError(
                     f"Single request ClientMessage size {single_msg_size} exceeds channel limit "
                     f"channel_max_send_bytes={max_msg_bytes}"
                 )
@@ -878,7 +943,9 @@ class SessionClient:
             return set()
         locally_cancelled: set[int] = set()
         sink_cancel_rows: list[wire_codec.FrameRow] = []
-        remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
+        remaining: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
+            collections.deque()
+        )
         while self._pending_submits:
             req, stream = self._pending_submits.popleft()
             h = int(req.handle)
@@ -889,46 +956,43 @@ class SessionClient:
                 stream.cancelled_by_client = True
                 self._inflight.pop(h, None)
                 self._decoder.clear_handle(h)
+                num_seq = max(1, int(req.sampling.num_sequences))
                 if self._frame_sink is not None:
                     stream._mark_accepted()
                     stream.done = True
-                    sink_cancel_rows.append(
-                        wire_codec.FrameRow(
+                for seq in range(num_seq):
+                    flags = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_SEQ_FINAL
+                    if seq == num_seq - 1:
+                        flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                    if self._frame_sink is not None:
+                        sink_cancel_rows.append(
+                            wire_codec.FrameRow(
+                                handle=h,
+                                seq=seq,
+                                tokens=[],
+                                finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                                row_flags=flags,
+                            )
+                        )
+                        continue
+                    stream._push_row(
+                        DecodedRow(
+                            frame_seq=self._local_consumed_frame_seq,
+                            iter_first=0,
+                            iter_last=0,
                             handle=h,
-                            seq=0,
+                            seq=seq,
                             tokens=[],
+                            replace_from=wire_codec.NO_REPLACE_FROM,
+                            all_token_ids=[],
                             finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_FIRST_ROW
-                                | wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                            ),
+                            row_flags=flags,
                             stop_index=wire_codec.NO_STOP_INDEX,
+                            cum_logprob=None,
+                            decoding_iter=0,
+                            cached_tokens=0,
                         )
                     )
-                    continue
-                stream._push_row(
-                    DecodedRow(
-                        frame_seq=self._local_consumed_frame_seq,
-                        iter_first=0,
-                        iter_last=0,
-                        handle=h,
-                        seq=0,
-                        tokens=[],
-                        replace_from=0,
-                        all_token_ids=[],
-                        finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                        row_flags=(
-                            wire_codec.ROW_FLAG_FIRST_ROW
-                            | wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                        ),
-                        stop_index=wire_codec.NO_STOP_INDEX,
-                        cum_logprob=None,
-                        decoding_iter=0,
-                        cached_tokens=0,
-                    )
-                )
             else:
                 remaining.append((req, stream))
         self._pending_submits = remaining
@@ -1007,7 +1071,7 @@ class SessionClient:
                     if not self._pending_submits:
                         break
 
-                    batch_reqs: list[ProtoMessage] = []
+                    batch_reqs: list[pb.request_pb2.Request] = []
                     batch_handles: list[int] = []
                     cur_bytes = 16
                     while self._pending_submits and len(batch_reqs) < max_batch:
@@ -1107,6 +1171,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True
@@ -1189,7 +1256,10 @@ class SessionClient:
         if kind == "frame":
             if not isinstance(payload, (ProtoMessage, wire_codec.DecodedFrame)):
                 raise EngineProtocolError(f"Unexpected frame payload type: {type(payload)!r}")
-            self._apply_frame(payload, wire_bytes=wire_bytes)
+            self._apply_frame(
+                cast("pb.output_pb2.Frame | wire_codec.DecodedFrame", payload),
+                wire_bytes=wire_bytes,
+            )
             return
         if kind == "accepted":
             raise EngineProtocolError("Duplicate SessionAccepted received on open stream")
@@ -1200,7 +1270,7 @@ class SessionClient:
         if kind == "submit_ack":
             self._apply_submit_ack(payload)
         elif kind == "notice":
-            self._apply_notice(payload)
+            self._apply_notice(cast("pb.session_pb2.SessionNotice", payload))
         elif kind == "iteration_stats":
             self._apply_iteration_stats(payload)
 
@@ -1288,15 +1358,17 @@ class SessionClient:
         if not (raw_row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
             self.cancel(h, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
         detail = str(exc) or repr(exc)
-        msg = redact_addresses(
-            f"Failed to decode output row for handle={h}: {detail}", self._endpoint
+        logger.warning(
+            "Isolating per-row decode failure from %s for handle=%d: %s",
+            self._endpoint,
+            h,
+            detail,
         )
-        logger.warning("Isolating per-row decode failure for handle=%d: %s", h, msg)
         stream._fail(
             EngineRequestError(
                 pb.common_pb2.ERROR_CODE_INTERNAL,
-                msg,
-                retry_scope=_retry_scope_for_phase(stream.phase),
+                PUBLIC_DECODE_ERROR_MESSAGE,
+                retry_scope=retry_scope_for_phase(stream.phase),
             )
         )
 
@@ -1311,7 +1383,9 @@ class SessionClient:
         h = int(handle)
         was_unsent = False
         if self._pending_submits:
-            remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
+            remaining: collections.deque[tuple[pb.request_pb2.Request, RequestStream]] = (
+                collections.deque()
+            )
             while self._pending_submits:
                 req, pending_stream = self._pending_submits.popleft()
                 if int(req.handle) == h:
@@ -1353,9 +1427,15 @@ class SessionClient:
         for raw_row in raw_rows:
             handle = int(raw_row.handle)
             stream = self._inflight.get(handle)
-            if stream is None:
-                continue
-            if handle in completed_handles:
+            if stream is None or handle in completed_handles:
+                # The sink must see engine-wide failures even after the request has retired.
+                extra = raw_row.extra
+                if (
+                    isinstance(extra, pb.output_pb2.RowExtra)
+                    and extra.HasField("error")
+                    and extra.error.engine_fatal
+                ):
+                    kept_rows.append(raw_row)
                 continue
             raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
             if not stream.accepted:
@@ -1363,7 +1443,7 @@ class SessionClient:
             finish_code = int(raw_row.finish)
             is_err = (
                 finish_code == pb.common_pb2.FINISH_REASON_ERROR
-                or finish_code not in _KNOWN_FINISH_REASONS
+                or finish_code not in _VALID_FINISHES
             )
             if is_err or raw_request_done:
                 completed_handles[handle] = (stream, is_err and not raw_request_done)
@@ -1380,7 +1460,7 @@ class SessionClient:
 
     def _apply_frame(
         self,
-        frame: ProtoMessage | wire_codec.DecodedFrame,
+        frame: pb.output_pb2.Frame | wire_codec.DecodedFrame,
         *,
         wire_bytes: int | None = None,
     ) -> None:
@@ -1453,7 +1533,7 @@ class SessionClient:
                     else EngineRequestError(
                         pb.common_pb2.ERROR_CODE_INTERNAL,
                         "Engine returned FINISH_REASON_ERROR without ErrorInfo",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     )
                 )
                 stream._fail(exc)
@@ -1472,7 +1552,7 @@ class SessionClient:
                     EngineRequestError(
                         pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                         f"Request output buffer exceeded limit of {stream.max_queued_rows} queued rows",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     ),
                     clear_buffer=True,
                 )
@@ -1499,7 +1579,7 @@ class SessionClient:
             if self._needs_standalone_progress() and self._flush_event is not None:
                 self._flush_event.set()
 
-    def _apply_notice(self, notice: ProtoMessage) -> None:
+    def _apply_notice(self, notice: pb.session_pb2.SessionNotice) -> None:
         kind = int(notice.kind)
         if kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING:
             if self._state is not None:
@@ -1546,25 +1626,18 @@ class SessionClient:
                 pass
             self._call = None
 
-        err_code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
-        detail = "Session stream terminated unexpectedly"
         if isinstance(exc, grpc.aio.AioRpcError):
             rpc_code = exc.code()
-            rpc_detail = exc.details() or rpc_code.name
-            rpc_detail_lower = rpc_detail.lower()
-            if rpc_code == grpc.StatusCode.UNAVAILABLE and (
-                "slow" in rpc_detail_lower
-                or "consumer" in rpc_detail_lower
-                or "stall" in rpc_detail_lower
-            ):
-                err_code = pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
-                detail = "Session closed by engine as slow consumer"
-            else:
-                detail = f"Session stream disconnected ({rpc_code.name})"
+            logger.warning(
+                "Session stream to %s broken (%s): %s",
+                self._endpoint,
+                rpc_code.name,
+                exc.details() or rpc_code.name,
+            )
         elif exc is not None:
-            logger.warning("Session stream broken with exception: %r", exc)
-            detail = "Session stream terminated due to transport error"
+            logger.warning("Session stream to %s broken with exception: %r", self._endpoint, exc)
 
+        err_code, detail = classify_disconnect_error(exc)
         self._fail_all_inflight(err_code, detail, engine_fatal=False)
         if self._flush_event is not None:
             self._flush_event.set()
@@ -1577,7 +1650,6 @@ class SessionClient:
                 logger.warning("on_disconnect callback failed: %r", cb_exc)
 
     def _fail_all_inflight(self, code: int, message: str, *, engine_fatal: bool = False) -> None:
-        safe_message = redact_addresses(message, self._endpoint)
         while self._pending_submits:
             _req, stream = self._pending_submits.popleft()
             self._inflight.setdefault(stream.handle, stream)
@@ -1591,8 +1663,8 @@ class SessionClient:
             stream._fail(
                 EngineRequestError(
                     code=code,
-                    message=safe_message,
-                    retry_scope=_retry_scope_for_phase(stream.phase),
+                    message=message,
+                    retry_scope=retry_scope_for_phase(stream.phase),
                     engine_fatal=engine_fatal,
                 )
             )

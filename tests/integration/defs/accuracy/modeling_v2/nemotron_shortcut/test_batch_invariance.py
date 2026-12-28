@@ -8,12 +8,12 @@ import pytest
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import shared_precision_params, shortcut_text_engine
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
-def test_deterministic_batch_invariance(model_root, precision, record_property):
+@pytest.mark.parametrize("precision_tp", shared_precision_params("bf16", "mxfp8", "nvfp4"))
+def test_deterministic_batch_invariance(model_root, precision_tp, record_property):
+    precision, tp = precision_tp
     # Sixteen seeded random prompts, enough to fill the decode batch.
     prompts = []
     for index in range(16):
@@ -21,6 +21,7 @@ def test_deterministic_batch_invariance(model_root, precision, record_property):
         prompts.append([rng.randrange(1024, 32000) for _ in range(1024)])
     with shortcut_text_engine(
         model_root / precision,
+        tp=tp,
         env_overrides={"FORCE_DETERMINISTIC": "1"},
         max_batch_size=16,
         max_seq_len=4224,

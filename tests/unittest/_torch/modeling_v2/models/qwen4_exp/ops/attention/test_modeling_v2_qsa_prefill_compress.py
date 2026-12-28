@@ -27,11 +27,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_prefill_compress import (  # noqa: E501
     qsa_prefill_compress as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_prefill_compress requires a CUDA device"
@@ -188,7 +190,74 @@ def _top_anchor_page(args) -> int:
     return int(pages.max())
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_spec(segments, slots: int, width: int, pages: int, rounding_flips: int) -> dict:
+    """Qwen4's call: index keys of 128 over 32-token pages, 4-token groups, rms eps 1e-6, no
+    mRoPE, over a plain index pool. `rounding_flips` scales the entry's cells' measured one-step
+    flips (about 2 per 100,000 anchor elements) to the cell's anchors, with headroom."""
+    return dict(
+        head_dim=128,
+        tokens_per_block=32,
+        slots=slots,
+        width=width,
+        compress_ratio=4,
+        eps=1e-6,
+        mrope_section=None,
+        logical_dtype=torch.int64,
+        request_dtype=torch.int32,
+        layout="plain",
+        segments=segments,
+        pages=pages,
+        rounding_flips=rounding_flips,
+    )
+
+
+#: 16 decode rows spread over positions 3..262143, every other one an anchor (`4k + 3`), the
+#: last request an anchor at 262143.
+_QWEN4_DECODE_16 = tuple(
+    (4 * (r * 65535 // 15) + (3 if r % 2 == 0 or r == 15 else r % 3), 1) for r in range(16)
+)
+
+#: The shapes both Qwen4 ModelCores call this entry with. The tables: 32772 pages a slot at
+#: max_seq_len 1048576, 25448 where a tp1 rank's KV pool caps it, 8196 at max_seq_len 262144.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp2/tep2 decode: 16 requests x 1 row to position 262143, [16, 32772] table",
+        spec=_qwen4_spec(_QWEN4_DECODE_16, 16, 32772, 65600, rounding_flips=2),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify: 16 requests x 4 rows, [16, 25448] table",
+        spec=_qwen4_spec(
+            tuple((29 + 1999 * r, 4) for r in range(16)), 16, 25448, 8300, rounding_flips=2
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 160 requests x 4 = 640 rows, "
+        "[160, 8196] table",
+        spec=_qwen4_spec(
+            tuple((29 + 199 * r, 4) for r in range(160)), 160, 8196, 79360, rounding_flips=3
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/tp2/tep2 prefill chunk: 8192 rows from position 0, [16, 32772] table",
+        spec=_qwen4_spec(((0, 8192),), 16, 32772, 300, rounding_flips=12),
+    ),
+    Cell(
+        why="Qwen4 tp1 prefill step: 32768 rows of one prompt from position 0, [16, 32772] table",
+        spec=_qwen4_spec(((0, 32768),), 16, 32772, 1100, rounding_flips=40),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

@@ -446,13 +446,16 @@ def test_rank_crash_kill_non_finite_grace_uses_default(monkeypatch, raw):
 
 def test_rank_crash_kill_never_raises(monkeypatch):
     """It runs in a `finally`: raising would mask the loop's original error."""
+    calls = []
 
     def boom():
+        calls.append(True)
         raise RuntimeError("abort machinery broken")
 
     monkeypatch.setattr(hang_detector_module, "propagate_hard_kill", boom)
     monkeypatch.setenv(RANK_CRASH_KILL_GRACE_ENV, "0")
     assert hard_kill_on_rank_crash(world_size=2) is False
+    assert calls == [True]
 
 
 # --------------------------------------------------------------------------
@@ -1319,3 +1322,43 @@ def test_real_mpi_job_survives_when_the_error_was_delivered():
     assert proc.returncode == 0, f"job died despite a delivered error; out={out[-800:]}"
     assert "RANK0_SURVIVED" in out, f"rank 0 was killed anyway; out={out[-800:]}"
     assert "RANK1_SURVIVED" in out, f"peer was killed anyway; out={out[-800:]}"
+
+
+@pytest.mark.parametrize(
+    "raises, cleanup_raises",
+    [(False, False), (True, False), (False, True)],
+    ids=["normal_exit", "crash_exit", "cleanup_crash"],
+)
+def test_event_loop_wrapper_flushes_batch_wait_stats(monkeypatch, raises, cleanup_raises):
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    events = []
+    _stub_kill_paths(pe, monkeypatch, events)
+    ex = _bare_executor(pe, monkeypatch, world_size=1, is_shutdown=not raises)
+
+    def cleanup():
+        events.append("cleanup")
+        if cleanup_raises:
+            raise RuntimeError("cleanup boom")
+
+    ex._executor_loop_cleanup = cleanup
+    ex.enable_batch_waiting = True
+    ex.global_rank = 0
+    ex._init_batch_wait_stats()
+    ex._batch_wait_stats["held_iters"] = 4
+    ex._batch_wait_stats["max_hold"] = 2
+
+    def loop():
+        if raises:
+            raise RuntimeError("boom")
+
+    ex.event_loop = loop
+    logged = []
+    monkeypatch.setattr(pe.logger, "info", lambda msg, *a, **kw: logged.append(msg))
+    if raises or cleanup_raises:
+        with pytest.raises(RuntimeError, match="boom"):
+            ex._event_loop_wrapper()
+    else:
+        ex._event_loop_wrapper()
+
+    assert any("Batch waiting:" in msg and "held_iters=4" in msg for msg in logged)

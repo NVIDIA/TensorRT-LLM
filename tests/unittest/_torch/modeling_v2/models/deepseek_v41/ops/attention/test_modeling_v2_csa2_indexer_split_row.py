@@ -64,10 +64,17 @@ def _select_inputs(rows, width, gen):
 @pytest.mark.parametrize(
     "cell", csa2_block_select.CELLS, ids=[c.why[:40] for c in csa2_block_select.CELLS]
 )
-def test_block_select_cells(cell, certifying):  # noqa: F811
-    certifying(csa2_block_select)
+def test_block_select_cells(cell, certifying, monkeypatch):  # noqa: F811
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select, sm103_support
+
     s, gen = cell.spec, gen_for(cell)
     rows, width, pk = s["rows"], s["width"], s["publish"]
+    if not block_select.block_select_supported(width, TOPK, pk):
+        monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
+        monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
+        if not block_select.sm103_block_select_available(torch.device(DEV)):
+            pytest.skip("This cell requires a build with native SM103 BlockSelect")
+    certifying(csa2_block_select)
     logits, bm, valid, visible = _select_inputs(rows, width, gen)
     pub = None
     if pk:

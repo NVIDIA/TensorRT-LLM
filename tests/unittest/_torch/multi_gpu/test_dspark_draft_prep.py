@@ -112,6 +112,7 @@ def _check(rank: int, tp_size: int, strategy: str) -> None:
         main_x = model.project_captured_rows(captured, rows)
         width = 6 if all_rows else 5
         kv = mxfp8_lowm_linear(main_x[:, :width].reshape(2 * width, -1), *model._backfill_wkv_fp8)
+        assert isinstance(kv, torch.Tensor)
         return main_x, kv.view(2, width, -1)
 
     def matches_inline(forked, all_rows=False):

@@ -19,8 +19,8 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
-from types import SimpleNamespace
+from collections.abc import Callable, Iterable, Iterator
+from types import MethodType, SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
 import numpy as np
@@ -32,6 +32,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -132,6 +133,10 @@ class _TrackingLock:
 class _ReceiverProbe:
     """Minimal receiver that publishes one destination to two writers."""
 
+    _agent: SimpleNamespace
+    _registrar: Mock
+    _get_session: Callable[[int], RxSession]
+
     def __init__(self) -> None:
         self._enforce_physical_ownership = True
         self._session: RxSession | None = None
@@ -175,6 +180,7 @@ def _make_rx_session(receiver: object, rid: int) -> RxSession:
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
 
@@ -563,6 +569,7 @@ def test_gen_first_no_retry_adp_count_seal_waits_for_one_writer_group(
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(_sole_piece())
     assert task is not None
@@ -695,6 +702,7 @@ def test_partial_publication_waits_for_queued_writer_success(
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     with pytest.raises(RuntimeError, match="writer 1 publication failed"):
@@ -861,6 +869,7 @@ def test_cancel_after_publication_cannot_overtake_request_data(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     publication_lock = _TrackingLock(race_outcomes)
     session._publication_lock = publication_lock
@@ -1612,7 +1621,8 @@ def test_concurrent_shutdown_is_serialized() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
-    transceiver._shutdown_lock = _TrackingLock(lock_events)
+    shutdown_lock = _TrackingLock(lock_events)
+    transceiver._shutdown_lock = shutdown_lock
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._recv_sessions = {}
@@ -1625,7 +1635,7 @@ def test_concurrent_shutdown_is_serialized() -> None:
     assert entered.wait(timeout=10)
 
     def second_shutdown() -> None:
-        transceiver._shutdown_lock.tracked_thread_id = threading.get_ident()
+        shutdown_lock.tracked_thread_id = threading.get_ident()
         transceiver.shutdown()
 
     second = _start_checked_thread(second_shutdown, thread_results)
@@ -1720,7 +1730,7 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         dst=SimpleNamespace(memory=SimpleNamespace(ptrs=np.array([0x3000, 0x4000]))),
     )
     sender._registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1),
+        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1, dkv_size=1),
         get_peer_rank_info=Mock(return_value=peer_info),
         get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[peer_rank])),
         self_extractor=extractor,
@@ -2034,7 +2044,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     dealer = Mock()
     sender._get_or_connect_thread_dealer = Mock(return_value=dealer)
     params = DisaggregatedParams(disagg_request_id=rid)
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     if aux:
         session.aux_task = task
@@ -2091,7 +2101,7 @@ def test_routed_cancel_preserves_fence_during_ack_registration(retired) -> None:
     params = DisaggregatedParams(
         disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
     )
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
 
     assert session.has_failed()
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
@@ -2109,6 +2119,7 @@ def test_bounce_adp_success_closes_after_the_selected_group_finishes():
             disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     _publish_report_tokens(session, ranks=(0, 1))
@@ -2189,7 +2200,9 @@ def test_unclaimed_routed_cancel_reclaims_extra_state_but_keeps_the_fence(monkey
     sender.sweep_stale_req_infos()
     assert not sender._routed_cancels
     assert set(sender._pre_cancelled_rids) == set(range(5))
-    session = transfer_mod.TxSession(4, DisaggregatedParams(disagg_request_id=4), sender)
+    session = transfer_mod.TxSession(
+        4, DisaggregatedParams(disagg_request_id=4), sender, prompt_embeds_digest=None
+    )
     assert session.has_failed()
 
 
@@ -2218,7 +2231,7 @@ def _make_bounce_ctx(
     params = DisaggregatedParams(disagg_request_id=rid)
     if aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
-    return sender, transfer_mod.TxSession(rid, params, sender)
+    return sender, transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
 
 
 def _capture_bounce_results(sender: transfer_mod.Sender, monkeypatch) -> Mock:
@@ -2258,6 +2271,7 @@ def _bounce_aux_write_meta(aux_task, rid):
         agent_generation=0,
         expected_transfers=1,
         meta_type=transfer_mod.WriteMetaType.AUX,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
 
 
@@ -2291,6 +2305,7 @@ def _make_one_writer_bounce_rx(rid: int, *, aux: bool) -> tuple[_ReceiverProbe, 
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, schedule_style=schedule_style),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     _publish_report_tokens(session, ranks=(0,))
@@ -2360,7 +2375,9 @@ def test_routed_bounce_cancel_during_a_write_reports_after_that_write(monkeypatc
 def test_context_first_bounce_request_after_retirement_reports_no_submission():
     rid = 133
     sender = _make_bounce_ctx_sender()
-    ctx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    ctx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     assert ctx.cancel_local()
     sender.clear_session(rid)
     receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
@@ -2395,7 +2412,9 @@ def test_healthy_adp_candidate_fence_expires_on_the_unselected_rank(monkeypatch)
     evidence = [sender._send_task_queues[0].get_nowait() for _ in rids]
     assert {_kv_result_code(message) for _, message in evidence} == {AgentResult.NOT_SUBMITTED}
     # The fence still refuses a late session while the evidence is fresh.
-    late = transfer_mod.TxSession(200, DisaggregatedParams(disagg_request_id=200), sender)
+    late = transfer_mod.TxSession(
+        200, DisaggregatedParams(disagg_request_id=200), sender, prompt_embeds_digest=None
+    )
     assert late.has_failed()
     sender.clear_session(200)
 
@@ -2476,7 +2495,9 @@ def test_aux_worker_reports_failure_when_routed_cancel_wins_admission(monkeypatc
     sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
 
     dealer.send.assert_called_once_with(
-        transfer_mod._make_aux_result_msg(0, rid, AgentResult.FAILED)
+        transfer_mod._make_aux_result_msg(
+            0, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
     )
     queued = [
         item[1] for item in list(sender._send_task_queues[0].queue) if isinstance(item, tuple)
@@ -2600,7 +2621,9 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
 def test_retired_sender_retains_compact_peer_publication_evidence(ranks, evidence):
     rid = 117
     sender = _make_owned_sender()
-    session = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    session = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     sender._peer_requests[rid] = dict.fromkeys(ranks)
     assert session.close()
     retired = sender._retired_rids[rid]
@@ -2620,7 +2643,9 @@ def test_mixed_bounce_rank_receives_proof_for_fenced_first_publication(
 ):
     rid = 114
     sender = _make_legacy_sender()
-    ctx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    ctx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     sender._peer_requests[rid] = {0: SimpleNamespace(instance_rank=0)}
     sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"114", b"gen", b"0"])
     if sender_retired:
@@ -2684,7 +2709,7 @@ def test_shutdown_waits_for_routed_legacy_write_without_agent_recovery(monkeypat
     sender = _make_owned_sender()
     sender._enforce_physical_ownership = False
     params = DisaggregatedParams(disagg_request_id=113)
-    session = transfer_mod.TxSession(113, params, sender)
+    session = transfer_mod.TxSession(113, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     session.kv_tasks.append(task)
     task._native_inflight = 1
@@ -2738,7 +2763,9 @@ def test_sender_failed_result_routes_messages_directly_in_order(monkeypatch) -> 
     make_kv_result.assert_called_once_with(
         5, rid, 0, True, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
-    make_aux_result.assert_called_once_with(5, rid, AgentResult.FAILED)
+    make_aux_result.assert_called_once_with(
+        5, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
     sender._get_or_connect_dealer.assert_called_once_with("receiver")
     assert [send.args[0] for send in dealer.send.call_args_list] == [kv_message, aux_message]
 
@@ -2779,7 +2806,9 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver._validate_bridge_req = Mock(return_value=True)
     sweep_stale_req_infos = Mock()
     transceiver._transfer_worker = SimpleNamespace(
-        create_tx_session=lambda _request: transfer_mod.TxSession(rid, params, sender),
+        create_tx_session=lambda _request: transfer_mod.TxSession(
+            rid, params, sender, prompt_embeds_digest=None
+        ),
         sweep_stale_req_infos=sweep_stale_req_infos,
     )
     transceiver._create_cache_extent = Mock()
@@ -2788,6 +2817,7 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver.respond_and_send_async(request)
 
     session = transceiver._send_sessions[rid]
+    assert isinstance(session, transfer_mod.TxSession)
     assert session.status == SessionStatus.CANCELLED
     outcome = session._logical_outcomes.terminal
     assert outcome.status is SessionStatus.CANCELLED
@@ -2968,8 +2998,24 @@ def test_terminal_sender_settles_known_unsubmitted_aux_peer_once(owned: bool) ->
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("session_still_registered", [True, False])
+@pytest.mark.parametrize(
+    ("need_aux", "aux_unclaimed", "context_first", "include_aux"),
+    [
+        (True, True, False, True),
+        # An in-flight auxiliary write reports for this peer itself.
+        (True, False, False, False),
+        # A context_first sender owes a generation_first receiver this failure,
+        # and a context_first receiver none.
+        (False, False, False, True),
+        (False, False, True, False),
+    ],
+)
 def test_late_request_data_to_terminal_sender_settles_aux(
     session_still_registered: bool,
+    need_aux: bool,
+    aux_unclaimed: bool,
+    context_first: bool,
+    include_aux: bool,
 ) -> None:
     rid = 105
     info = transfer_mod.RecvReqInfo(
@@ -2978,6 +3024,7 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         instance_rank=2,
         block_ids_per_layer_groups=[],
         unique_rid=rid,
+        context_first=context_first,
     )
     sender = _make_owned_sender()
     sender._save_peer_req_info = Mock()
@@ -2987,8 +3034,12 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         _closed=False,
         kv_tasks=[],
         has_failed=Mock(return_value=True),
-        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info]),
+        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info] if aux_unclaimed else []),
+        _need_aux=need_aux,
+        _reported_aux_peer_ranks=set(),
     )
+    for name in ("_claim_mismatched_aux_locked", "_claim_aux_terminal_result_locked"):
+        setattr(session, name, MethodType(getattr(transfer_mod.TxSession, name), session))
     sender._get_session = Mock(side_effect=[session, session if session_still_registered else None])
 
     sender._respond_with_kv(
@@ -3001,7 +3052,11 @@ def test_late_request_data_to_terminal_sender_settles_aux(
     else:
         sender._save_peer_req_info.assert_not_called()
     session._claim_unsubmitted_aux_failures_locked.assert_called_once_with((info,))
-    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=True)
+    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=include_aux)
+    claimed = not need_aux and not context_first
+    assert session._reported_aux_peer_ranks == ({info.instance_rank} if claimed else set())
+    # A publication whose report an in-flight write owns stays unclaimed.
+    assert session._claim_mismatched_aux_locked(info, None) is None
 
 
 def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
@@ -3129,6 +3184,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
             ),
             receiver=receiver,
             aux_buffer=aux,
+            prompt_embeds_digest=None,
         )
     else:
         session = _make_rx_session(receiver, gen_rid)
@@ -3158,7 +3214,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
                 else DisaggScheduleStyle.CONTEXT_FIRST
             ),
         )
-        tx = transfer_mod.TxSession(ctx_rid, params, sender)
+        tx = transfer_mod.TxSession(ctx_rid, params, sender, prompt_embeds_digest=None)
         tx._terminal_status = SessionStatus.CANCELLED
         sender._sessions[ctx_rid] = tx
     del sender._send_failed_result_to_receiver  # use the real reply path
@@ -3231,7 +3287,9 @@ def test_recovery_cancel_before_writer_result_retains_gen_pages(monkeypatch) -> 
     sender._get_or_connect_dealer = Mock(
         return_value=Mock(send=Mock(side_effect=receiver._handle_cancel_session))
     )
-    tx = transfer_mod.TxSession(rid, DisaggregatedParams(disagg_request_id=rid), sender)
+    tx = transfer_mod.TxSession(
+        rid, DisaggregatedParams(disagg_request_id=rid), sender, prompt_embeds_digest=None
+    )
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=rid))
     task._native_inflight = 1  # The native WRITE has not retired or reported its result.
     tx.kv_tasks = [task]
@@ -3270,7 +3328,7 @@ def test_legacy_send_cancellation_waits_for_active_write() -> None:
     sender = _make_sender_with_cleared_session(rid)
     sender.setup_session = Mock()
     sender.shutdown = Mock()
-    session = transfer_mod.TxSession(rid, params, sender)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     task.status = transfer_mod.TaskStatus.TRANSFERRING
     session.kv_tasks = [task]
@@ -3317,6 +3375,7 @@ def _two_writer_receive_failed_by_one(
         receiver=receiver,
         aux_buffer=aux_buffer,
         timeout_s=timeout_s,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:
@@ -3409,7 +3468,7 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
         )
 
     for rank, (receiver, _, gen, _) in enumerate(ranks):
-        receiver.send_cancel_to_senders = Mock()
+        receiver.send_cancel_to_senders = Mock(return_value=set())
         gen._agent_recovery = gen._gen_need_sync = True
         gen._gen_allgather = lambda value, rank=rank: allgather(rank, value)
 
@@ -3463,7 +3522,10 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
             ),
         )
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            3, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     receiver._handle_cancel_session([MessageType.CANCEL_SESSION, b"120", b"FAILED"])
     executor._handle_canceled_requests()
@@ -3474,7 +3536,10 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
         aux.alloc_slot()
 
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.FAILED)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            4, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     executor._handle_canceled_requests()
     executor.disagg.reap_gen_receives(0)
@@ -3543,7 +3608,10 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
                 ),
             )
         receiver._process_aux_agent_result(
-            b"ctx", transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)
+            b"ctx",
+            transfer_mod._make_aux_result_msg(
+                3, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            ),
         )
         if failure_marker_first:
             receiver._handle_cancel_session(
@@ -3561,7 +3629,10 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
         aux.alloc_slot()
 
     receiver._process_aux_agent_result(
-        b"ctx", transfer_mod._make_aux_result_msg(4, rid, AgentResult.FAILED)
+        b"ctx",
+        transfer_mod._make_aux_result_msg(
+            4, rid, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
     )
     executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
@@ -4133,6 +4204,7 @@ def test_aux_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> N
         dst_ptrs=np.array([0x2000], dtype=np.int64),
         sizes=np.array([0x100], dtype=np.int64),
         meta_type=transfer_mod.WriteMetaType.AUX,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     monkeypatch.setattr(
         transfer_mod.Sender,
@@ -4152,6 +4224,7 @@ def test_aux_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> N
             b"5",
             b"98",
             AgentResult.FAILED.value.encode("ascii"),
+            _KV_RESULT_REPORT_TOKEN,
         ]
     )
 
@@ -4247,6 +4320,8 @@ def test_owned_kv_build_failure_settles_every_published_peer(monkeypatch) -> Non
             block_ids_per_layer_groups=[],
             unique_rid=rid,
             slice_id=rank,
+            # An unset sender style schedules as context_first, so its peers must too.
+            context_first=True,
         )
         for rank in (1, 2)
     }
@@ -4391,7 +4466,7 @@ def test_ambiguous_sender_result_retains_source_and_reports_in_doubt(
         assert [call.args[0] for call in emit_event.call_args_list] == expected_events
     else:
         sender._deliver_aux_to_agent(write_meta)
-        assert dealer.send.call_args.args[0][-1] == AgentResult.IN_DOUBT.value.encode("ascii")
+        assert dealer.send.call_args.args[0][3] == AgentResult.IN_DOUBT.value.encode("ascii")
         session.set_exception.assert_called_once_with(
             f"aux transfer agent request failed: {detail}"
         )
@@ -4408,6 +4483,44 @@ def test_ambiguous_sender_result_retains_source_and_reports_in_doubt(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("status", [AgentResult.SUCCESS.value.encode("ascii"), b"\xff"])
+def test_receiver_retains_destination_on_malformed_aux_result(status: bytes) -> None:
+    """A malformed authenticated aux result fails the transfer but keeps the slot owned."""
+    rid = 104
+    receiver = _make_owned_receiver()
+    session = RxSession(
+        request_id=rid,
+        params=DisaggregatedParams(
+            disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=receiver,
+        prompt_embeds_digest=None,
+    )
+    task = session.prepare_receive(_sole_piece())
+    task.expected_transfers = 1
+    assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={0})
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        0, 0, True, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
+    message = transfer_mod._make_aux_result_msg(
+        0, rid, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
+    message[3] = status
+    message += [b"", b""] if status != b"\xff" else []
+    Receiver._process_aux_agent_result(
+        SimpleNamespace(_get_session=lambda _rid: session), b"", message
+    )
+
+    assert session._aux_status == transfer_mod.TaskStatus.ERROR
+    assert not session.resources_drained()
+    assert session.close() is False
+    # This test intentionally models evidence that never settles.
+    session._closed = True
+    receiver._sessions.clear()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("auxiliary", [False, True])
 def test_receiver_in_doubt_retains_destination_and_closes_admission(
     auxiliary: bool,
@@ -4418,7 +4531,7 @@ def test_receiver_in_doubt_retains_destination_and_closes_admission(
         disagg_request_id=rid,
         schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
     )
-    session = RxSession(request_id=rid, params=params, receiver=receiver)
+    session = RxSession(request_id=rid, params=params, receiver=receiver, prompt_embeds_digest=None)
     task = session.prepare_receive(_sole_piece())
     assert task is not None
     task.expected_transfers = 1
@@ -4450,6 +4563,7 @@ def test_receiver_in_doubt_retains_destination_and_closes_admission(
             request_id=rid + 1,
             params=DisaggregatedParams(disagg_request_id=rid + 1),
             receiver=receiver,
+            prompt_embeds_digest=None,
         )
 
     # This test intentionally models evidence that never settles.
@@ -4474,6 +4588,7 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
             ),
             receiver=receiver,
             aux_buffer=aux_buffer,
+            prompt_embeds_digest=None,
         )
 
     aux_buffer.free_slot.assert_called_once_with(7)
@@ -4481,11 +4596,12 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
 
 
 @pytest.mark.cpu_only
-def test_sender_ignores_remote_agent_registration_after_shutdown_request(
+def test_sender_replies_with_retryable_registration_error_after_shutdown_request(
     monkeypatch,
 ) -> None:
     sender = _make_owned_sender()
     sender._shutdown_requested = True
+    sender._messenger = Mock()
     sender._device_id, sender._registrar, sender._agent = 0, Mock(), Mock()
     set_device, cuda_set_device, cuassert, decode = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", set_device)
@@ -4493,8 +4609,11 @@ def test_sender_ignores_remote_agent_registration_after_shutdown_request(
     monkeypatch.setattr(transfer_mod, "CUASSERT", cuassert)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", decode)
 
-    sender._register_peer_rank(b"", [b"", b"rank"])
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
     set_device.assert_not_called()
     cuda_set_device.assert_not_called()
     cuassert.assert_not_called()
@@ -4832,6 +4951,7 @@ def test_gen_first_aux_owner_uses_anonymous_no_retry_writer_count() -> None:
             schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         ),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(_sole_piece())
     assert task is not None
@@ -5325,7 +5445,8 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     sender._recover_agent = Mock()
     race = queue.Queue()
     receiver = object.__new__(Receiver)
-    receiver._sessions_lock = _TrackingLock(race)
+    sessions_lock = _TrackingLock(race)
+    receiver._sessions_lock = sessions_lock
     receiver._sessions = {0: object()}
     receiver._pre_cancelled_rids = {}
     receiver._shutdown = False
@@ -5338,7 +5459,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     admissions = queue.Queue()
 
     def admit_second_peer():
-        receiver._sessions_lock.tracked_thread_id = threading.get_ident()
+        sessions_lock.tracked_thread_id = threading.get_ident()
         try:
             receiver.setup_session(late_receive)
         except transfer_mod.ReceiveAdmissionFenced:
@@ -5354,8 +5475,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
         fence()
         admissions.put(thread)
 
-    sender._fence_unless_receiving = lambda fence: receiver.run_without_live_sessions(
-        lambda: admit_then_fence(fence)
+    setattr(
+        sender,
+        "_fence_unless_receiving",
+        lambda fence: receiver.run_without_live_sessions(lambda: admit_then_fence(fence)),
     )
     sender._agent = Mock()
     sender._agent.load_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
@@ -5383,7 +5506,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
 
 
 @pytest.mark.cpu_only
-def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monkeypatch):
+@pytest.mark.parametrize(
+    "recovery_at", ["send", "poll", "cancel", "idle", "last_reply", "deadline"]
+)
+def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> None:
     sender = SimpleNamespace(_agent_generation=0)
     rank_info = SimpleNamespace(transfer_engine_info=b"agent-0")
     rank_info.to_bytes = lambda: rank_info.transfer_engine_info
@@ -5392,6 +5518,7 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     receiver._registrar = Mock(self_rank_info=rank_info)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
     sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
@@ -5403,28 +5530,121 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
             receiver._sender_ep_instance_map.clear()
             sender._agent_generation += 1
 
-    def dealer(endpoint):
+    def make_messenger(*, mode, endpoint=None):
+        if endpoint == "ctx-info":
+            messenger = Mock()
+            messenger.receive.return_value = [b"rank-info"]
+            return messenger
+
         def send(message):
             registrations[endpoint].append(message[1])
-            if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
+            if recovery_at == "send" and registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
-        return SimpleNamespace(send=send)
+        return SimpleNamespace(
+            endpoint=endpoint,
+            send=send,
+            receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            stop=lambda: None,
+        )
 
-    receiver._get_or_connect_dealer = dealer
-    messenger = Mock()
-    messenger.receive.return_value = [b"rank-info"]
-    monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
+    monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
+
+    def receive_replies(
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: Callable[[], bool]
+    ) -> Iterator[tuple[str, list[bytes]] | None]:
+        if sender._agent_generation == 0:
+            yield "ctx0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+            if recovery_at in ("poll", "cancel", "idle"):
+                yield None
+                yield None
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ERROR]
+            else:
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ACK]
+                recover()
+                if recovery_at == "deadline":
+                    monkeypatch.setattr(transfer_mod, "time", Mock(monotonic=lambda: deadline))
+            return
+        for dealer in dealers:
+            yield dealer.endpoint, dealer.receive()
+
+    monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
-    monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
-    monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
-    assert receiver._get_sender_info(params) is sender_info
+    if recovery_at in ("poll", "cancel", "idle"):
+        registration = receiver.begin_rank_info(params)
+        assert registration is not None
+        assert not registration.poll()
+        assert registration.error is not None
+        if recovery_at != "poll":
+            registration.release()
+        recover()
+        if recovery_at == "idle":
+            receiver.drain_rank_info_replies()
+            receiver.drain_rank_info_replies()
+            assert not receiver._registrations
+            assert not receiver._sender_ep_instance_map
+            assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+            assert receiver._get_sender_info(params) is sender_info
+        else:
+            if recovery_at == "cancel":
+                registration = receiver.begin_rank_info(params)
+                assert registration is not None
+            try:
+                # CTX still owes one old reply. The replacement must not overtake it.
+                assert not registration.poll()
+                assert registration.error is None
+                assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+                assert not receiver._sender_ep_instance_map
+                assert registration.poll()
+                assert registration.error is None
+            finally:
+                registration.release()
+    elif recovery_at == "deadline":
+        with pytest.raises(transfer_mod.PeerRegistrationError, match="timed out"):
+            receiver._get_sender_info(params)
+        assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+        assert not receiver._sender_ep_instance_map
+        return
+    else:
+        assert receiver._get_sender_info(params) is sender_info
     # Both context ranks hold the recovered descriptor before any write is requested.
     assert registrations == {"ctx0": [b"agent-0", b"agent-1"], "ctx1": [b"agent-0", b"agent-1"]}
-    assert not receiver._should_register_peer(params)
+    assert receiver._sender_ep_instance_map["ctx-info"] is sender_info
+    assert not receiver._incompatible_peers
+
+
+@pytest.mark.cpu_only
+def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
+    sender = _make_owned_sender()
+    sender._device_id = 0
+    sender._registrar = Mock()
+    sender._messenger = Mock()
+    sender._agent = Mock(bounce_enabled=True)
+    sender._fabric = Mock()
+    sender._agent.peer_supports_bounce.return_value = True
+    sender._loaded_remote_agents.add("gen2")
+    sender._remote_agent_descriptors = {"gen2": b"descriptor"}
+    peer = SimpleNamespace(
+        instance_name="gen",
+        instance_rank=2,
+        transfer_engine_info=b"descriptor",
+        fabric_export=b"fabric-export",
+    )
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=peer))
+
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
+
+    sender._fabric.add_peer.assert_called_once_with("gen2", b"fabric-export")
+    sender._agent.load_remote_agent.assert_not_called()
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]
+    )
 
 
 @pytest.mark.cpu_only
@@ -5527,6 +5747,7 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
     with pytest.raises(RuntimeError, match="send interrupted") as raised:
         session.receive(_sole_piece())
@@ -5545,3 +5766,28 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("log_probs", [None, b"packed-logprobs"])
+def test_aux_success_carries_first_token_logprobs(monkeypatch, log_probs) -> None:
+    # The writer's auxiliary SUCCESS carries the logprobs pack_aux captured, if any.
+    rid = 502
+    sender, ctx = _make_bounce_ctx(rid, aux=True)
+    sender._agent = SimpleNamespace(name="ctx", bounce_enabled=True)
+    ctx._first_gen_log_probs = log_probs
+    aux_task = ctx.send_aux()
+    dealer = _capture_bounce_results(sender, monkeypatch)
+    sender._submit_transfer = lambda *_a, **_k: (True, None)
+
+    sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
+
+    dealer.send.assert_called_once_with(
+        transfer_mod._make_aux_result_msg(
+            0,
+            rid,
+            AgentResult.SUCCESS,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            first_gen_log_probs=log_probs,
+        )
+    )

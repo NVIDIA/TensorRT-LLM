@@ -26,7 +26,6 @@ from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.kernels.spec_step_copies.op import slot_scatter_supported
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
-from tensorrt_llm._torch.speculative import spec_sampler_base as sampler_ops
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 from tensorrt_llm._torch.speculative.spec_store_scatter import spec_store_scatter
 from tensorrt_llm._torch.utils import make_weak_ref
@@ -129,8 +128,7 @@ def _expected_host(scheduled, outputs):
     return {name: getattr(store, name).cpu() for name in ("new_tokens", "new_tokens_lens")}, store
 
 
-def _sampler(monkeypatch):
-    monkeypatch.setattr(sampler_ops, "get_draft_token_length", lambda request: 3)
+def _sampler():
     args = TorchSampler.Args(
         max_seq_len=128,
         max_draft_len=WIDTH - 1,
@@ -156,8 +154,8 @@ def _assert_step(state, scheduled, outputs):
     assert torch.equal(state.host.next_draft_tokens[slots], store.next_draft_tokens.cpu()[slots])
 
 
-def test_sample_async_snapshots_the_store_on_the_side_stream(monkeypatch):
-    sampler = _sampler(monkeypatch)
+def test_sample_async_snapshots_the_store_on_the_side_stream():
+    sampler = _sampler()
     for seed, slots in enumerate(((6, 2), (6, 2), (6,), (6, 7), (7, 6))):
         scheduled, outputs = _step(seed, slots)
         state = sampler.sample_async(scheduled, outputs, [])
@@ -167,8 +165,8 @@ def test_sample_async_snapshots_the_store_on_the_side_stream(monkeypatch):
 
 
 @requires_slot_scatter
-def test_side_stream_scatter_from_graph_output_views(monkeypatch):
-    sampler = _sampler(monkeypatch)
+def test_side_stream_scatter_from_graph_output_views():
+    sampler = _sampler()
     sampler.stores_on_side_stream = True
     scheduled, eager = _step(5)
     with ExitStack() as allocations:

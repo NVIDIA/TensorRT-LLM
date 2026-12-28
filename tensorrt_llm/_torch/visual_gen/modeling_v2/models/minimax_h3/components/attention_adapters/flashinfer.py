@@ -12,13 +12,24 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
+
+
+class H3FlashInferCache:
+    """Shared FlashInfer prefill plan and workspace cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.state: dict[str, dict[tuple[object, ...], object]] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached FlashInfer plans and workspace buffers."""
+        self.state.clear()
 
 
 class H3FlashInferAttention(H3AdapterBase):
     """FlashInfer prefill adapter backed by ``flashinfer_prefill``."""
 
     accepted_inputs = frozenset({"key_padding_mask"})
-    needs_metadata_state = True
     padded_config_description = "unquantized FLASHINFER"
 
     @staticmethod
@@ -49,19 +60,27 @@ class H3FlashInferAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3FlashInferAttention:
         """Construct ``H3FlashInferAttention`` from a model config."""
         del layer_idx, module_name
-        return cls(config, num_heads=num_heads, head_dim=head_dim)
+        return cls(config, num_heads=num_heads, head_dim=head_dim, runtime=runtime)
 
-    def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
-        """Initialize FlashInfer prefill attention and its shared plan cache."""
+    def __init__(
+        self,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        runtime: H3AttentionRuntime | None = None,
+    ) -> None:
+        """Initialize FlashInfer prefill attention and its shared FlashInfer state."""
         from .....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
-        if config.attention_metadata_state is None:
-            raise ValueError("FLASHINFER requires shared attention metadata state.")
         self.recipe = config.attention.quant_attention_config
+        self.runtime = runtime if runtime is not None else H3AttentionRuntime()
+        self.cache = self.runtime.get_resource(H3FlashInferCache)
         self.accepted_inputs = (
             frozenset({"key_padding_mask"})
             if self.key_padding(config.attention) is not KeyPadding.NONE
@@ -70,7 +89,7 @@ class H3FlashInferAttention(H3AdapterBase):
         self.runner = FlashInferPrefillRunner(
             num_heads=num_heads,
             head_dim=head_dim,
-            plan_cache=config.attention_metadata_state,
+            plan_cache=self.cache.state,
         )
 
     def forward(

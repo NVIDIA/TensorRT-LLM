@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import gdp_mixer
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
@@ -150,7 +151,10 @@ def test_gdp_verify_promotes_each_requests_accepted_prefix():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires token-sparse index kernels")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} token-sparse index kernels",
+)
 @pytest.mark.parametrize("case", ["over_topk", "short", "short_mixed"])
 def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
     batch, width, page_size, topk, dim = 2, 3, 32, 2048, 128
@@ -254,3 +258,82 @@ def test_verify_sparse_queries_see_only_their_own_causal_prefix(case):
             torch.testing.assert_close(k[valid][ordered], base + expected % page_size)
             torch.testing.assert_close(v[valid][ordered], base + page_size + expected % page_size)
         start += count
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
+)
+def test_mtp_draft_layer_norms_ignore_cobatched_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        ShortcutDecoder,
+        bind_projection,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mtp import DraftLayer
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    width = 4096
+    cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        vocab_size=256,
+        hidden_size=width,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=["shortcut_moe_attn"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    core = ShortcutDecoder(ModelConfig(pretrained_config=cfg, mapping=Mapping(world_size=1)))
+    assert core.batch_invariant
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    eh_weight = (torch.randn(width, 2 * width, device="cuda", generator=gen) * 0.02).bfloat16()
+    core.mtp = {
+        "enorm": torch.randn(width, device="cuda", generator=gen).bfloat16(),
+        "hnorm": torch.randn(width, device="cuda", generator=gen).bfloat16(),
+        "eh": bind_projection(eh_weight.T),
+        "norm_in": torch.randn(width, device="cuda", generator=gen).bfloat16(),
+        "pre_moe_norm": torch.randn(width, device="cuda", generator=gen).bfloat16(),
+        "final_norm": torch.randn(width, device="cuda", generator=gen).bfloat16(),
+    }
+    # Pass each normalized tensor through deterministically so every DraftLayer norm affects output.
+    monkeypatch.setattr(
+        core, "attention", lambda _local, _w, normed, *_args, **_kwargs: normed * 0.5
+    )
+    monkeypatch.setattr(core, "moe", lambda _w, moe_in, *_args, **_kwargs: moe_in * 0.5)
+
+    draft = DraftLayer(core, logits_processor=None)
+    embed_tokens = torch.randn(256, width, device="cuda", generator=gen).bfloat16()
+    rows = 135
+    input_ids = torch.randint(0, 256, (rows,), device="cuda", generator=gen, dtype=torch.int32)
+    hidden = torch.randn(rows, width, device="cuda", generator=gen).bfloat16()
+
+    batched = draft.forward(embed_tokens, input_ids, hidden, None, 0, None, None, None, False)
+    for row in (0, 1, 15, 127, 128, 134):
+        single = draft.forward(
+            embed_tokens,
+            input_ids[row : row + 1],
+            hidden[row : row + 1],
+            None,
+            0,
+            None,
+            None,
+            None,
+            False,
+        )
+        assert torch.equal(batched[row : row + 1], single)

@@ -131,11 +131,11 @@ class QuantMode(IntFlag):
 
     # All the bits set? You can restrict the test to the bits indicated by "mask".
     def _all(self, bits, mask=VALID_FLAGS):
-        return (self & mask) == bits
+        return (self._value_ & int(mask)) == int(bits)
 
     # Is one of the bits of the mask set?
     def _any(self, bits):
-        return (self & bits) != 0
+        return (self._value_ & int(bits)) != 0
 
     def is_int8_weight_only(self):
         return self._all(self.INT8_WEIGHTS, self.WEIGHTS_AND_ACTIVATIONS)
@@ -157,12 +157,11 @@ class QuantMode(IntFlag):
         return self.is_int4_weight_only() and self._any(self.PER_GROUP)
 
     def has_act_and_weight_quant(self):
-        return self._all(self.INT8_WEIGHTS | self.ACTIVATIONS,
+        return self._all(_INT8_ACT_AND_WEIGHT_MASK,
                          self.WEIGHTS_AND_ACTIVATIONS)
 
     def has_act_or_weight_quant(self):
-        return self._any(self.INT4_WEIGHTS | self.INT8_WEIGHTS
-                         | self.ACTIVATIONS)
+        return (self._value_ & _ACT_OR_WEIGHT_QUANT_MASK) != 0
 
     def has_per_token_dynamic_scaling(self):
         return self._any(self.PER_TOKEN)
@@ -190,8 +189,7 @@ class QuantMode(IntFlag):
         return self._any(self.NVFP4_KV_CACHE)
 
     def has_kv_cache_quant(self):
-        return (self.has_int8_kv_cache() or self.has_fp8_kv_cache()
-                or self.has_fp4_kv_cache())
+        return (self._value_ & _KV_CACHE_QUANT_MASK) != 0
 
     def has_fp8_qdq(self):
         return self._any(self.FP8_QDQ)
@@ -221,31 +219,14 @@ class QuantMode(IntFlag):
         return self._any(self.NVFP4_PLUS)
 
     def has_mxfp4(self):
-        return self._any(self.W4A8_MXFP4_FP8 | self.W4A8_MXFP4_MXFP8
-                         | self.W4A16_MXFP4)
+        return (self._value_ & _MXFP4_MASK) != 0
 
     def has_weight_quant(self):
-        return self._any(self.INT4_WEIGHTS | self.INT8_WEIGHTS)
+        return (self._value_ & _WEIGHT_QUANT_MASK) != 0
 
     def has_any_quant(self, exclude_kv_cache: bool = False):
-        has_quant = self._any(self.INT4_WEIGHTS
-                              | self.INT8_WEIGHTS
-                              | self.ACTIVATIONS
-                              | self.FP8_QDQ | self.FP8_ROWWISE
-                              | self.W4A8_QSERVE
-                              | self.FP8_1x128_128x128
-                              | self.NVFP4
-                              | self.W4A8_NVFP4_FP8
-                              | self.W4A8_MXFP4_FP8
-                              | self.W4A16_MXFP4
-                              | self.W4A8_MXFP4_MXFP8
-                              | self.MXFP8
-                              | self.NVFP4_PLUS)
-        if exclude_kv_cache:
-            return has_quant
-
-        return has_quant | self._any(self.INT8_KV_CACHE | self.FP8_KV_CACHE
-                                     | self.NVFP4_KV_CACHE)
+        mask = _ANY_QUANT_NO_KV_MASK if exclude_kv_cache else _ANY_QUANT_MASK
+        return (self._value_ & mask) != 0
 
     def set_int8_kv_cache(self):
         return self | self.INT8_KV_CACHE
@@ -519,6 +500,24 @@ class QuantMode(IntFlag):
             'weight_only_precision':
             'int8' if self.is_int8_weight_only() else 'int4',
         }
+
+
+_INT8_ACT_AND_WEIGHT_MASK = int(QuantMode.INT8_WEIGHTS | QuantMode.ACTIVATIONS)
+_ACT_OR_WEIGHT_QUANT_MASK = int(QuantMode.WEIGHTS_AND_ACTIVATIONS)
+_KV_CACHE_QUANT_MASK = int(QuantMode.INT8_KV_CACHE | QuantMode.FP8_KV_CACHE
+                           | QuantMode.NVFP4_KV_CACHE)
+_MXFP4_MASK = int(QuantMode.W4A8_MXFP4_FP8 | QuantMode.W4A8_MXFP4_MXFP8
+                  | QuantMode.W4A16_MXFP4)
+_WEIGHT_QUANT_MASK = int(QuantMode.INT4_WEIGHTS | QuantMode.INT8_WEIGHTS)
+_ANY_QUANT_NO_KV_MASK = int(QuantMode.INT4_WEIGHTS | QuantMode.INT8_WEIGHTS
+                            | QuantMode.ACTIVATIONS | QuantMode.FP8_QDQ
+                            | QuantMode.FP8_ROWWISE | QuantMode.W4A8_QSERVE
+                            | QuantMode.FP8_1x128_128x128 | QuantMode.NVFP4
+                            | QuantMode.W4A8_NVFP4_FP8
+                            | QuantMode.W4A8_MXFP4_FP8 | QuantMode.W4A16_MXFP4
+                            | QuantMode.W4A8_MXFP4_MXFP8 | QuantMode.MXFP8
+                            | QuantMode.NVFP4_PLUS)
+_ANY_QUANT_MASK = _ANY_QUANT_NO_KV_MASK | _KV_CACHE_QUANT_MASK
 
 
 class GroupwiseQuantAlgo:

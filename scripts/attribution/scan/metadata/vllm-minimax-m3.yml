@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: vllm-minimax-m3
+description: Lines of the fused MiniMax-M3 pre-processing kernel of vLLM, copied into a header of a Modeling V2 model
+# The version is the vLLM commit that added these lines.
+version: 7566d83bd35cdfd7cd3f9e521a005d2fc1ed1c33
+# tensorrt-llm.yml maps the Modeling V2 source directories. A match on the file name has priority.
+basename_matches:
+- idxkNvfp4Quant.cuh

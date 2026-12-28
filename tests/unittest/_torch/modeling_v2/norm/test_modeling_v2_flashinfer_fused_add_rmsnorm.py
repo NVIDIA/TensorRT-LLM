@@ -49,6 +49,16 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(shape=(1, 2880), dtype=torch.bfloat16, eps=1e-5),
         ),
     ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_107__dep": (
+        Cell(
+            why="sm_107 dep decode batch 1 (4 verification rows), hidden 6144",
+            spec=dict(shape=(4, 6144), dtype=torch.bfloat16, eps=1e-5),
+        ),
+        Cell(
+            why="sm_107 dep decode max batch (128 rows), hidden 6144",
+            spec=dict(shape=(128, 6144), dtype=torch.bfloat16, eps=1e-5),
+        ),
+    ),
 }
 
 CELLS = certified_cells(op, TARGET_CELLS)

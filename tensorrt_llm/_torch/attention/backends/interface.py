@@ -7,11 +7,12 @@ import weakref
 from collections import namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Generic, List, Literal,
-                    NamedTuple, Optional, Protocol, Sequence, Tuple, Type,
-                    TypeVar, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, List,
+                    Literal, NamedTuple, Optional, Protocol, Sequence, Tuple,
+                    Type, TypeVar, Union)
 
 import torch
+from transformers import configuration_utils
 from typing_extensions import Self
 
 if TYPE_CHECKING:
@@ -43,13 +44,14 @@ from .cpp_schema import cpp_field
 from .sparse.params import (SparseBackendForwardArgs, SparseMetadataParams,
                             SparseRuntimeParams)
 
-try:
-    # Transformers v5
-    from transformers.configuration_utils import ALLOWED_ATTENTION_LAYER_TYPES
-except ImportError:
-    # Transformers v4
-    from transformers.configuration_utils import \
-        ALLOWED_LAYER_TYPES as ALLOWED_ATTENTION_LAYER_TYPES
+if hasattr(configuration_utils, "ALLOWED_ATTENTION_LAYER_TYPES"):
+    ALLOWED_ATTENTION_LAYER_TYPES = configuration_utils.ALLOWED_ATTENTION_LAYER_TYPES
+elif hasattr(configuration_utils, "ALLOWED_LAYER_TYPES"):
+    ALLOWED_ATTENTION_LAYER_TYPES = configuration_utils.ALLOWED_LAYER_TYPES
+else:
+    raise ImportError(
+        "Expected ALLOWED_ATTENTION_LAYER_TYPES or ALLOWED_LAYER_TYPES "
+        "in transformers.configuration_utils")
 
 
 @dataclass
@@ -410,9 +412,9 @@ class AttentionMetadata:
 
     def _has_mixed_precision_staging(self) -> bool:
         """Whether this backend runs attention on a staging copy of the mixed-precision layers."""
-        # isinstance guards against mocks and against V1 managers, which have
-        # no mixed-precision layers.
         manager = self.kv_cache_manager
+        if manager is None or isinstance(manager, KVCacheManager):
+            return False
         high_layers = getattr(manager, "mixed_precision_high_layers", None)
         # The cold-page window keeps the history at the high precision and reads
         # the high rows through the page tables instead of a staging copy.
@@ -1019,8 +1021,9 @@ class RopeParams:
 
         RopeConstParams = namedtuple("RopeConstParams", ["inv_freq", "cos_sin"])
         extra_attrs = get_model_extra_attrs()
-        if extra_attrs is not None:
-            cache = extra_attrs.setdefault("rope_const_params", {})
+        cache = (extra_attrs.setdefault("rope_const_params", {})
+                 if extra_attrs is not None else None)
+        if cache is not None:
             rope_const_params = cache.get((self, interleave), None)
             if rope_const_params is not None and rope_const_params.cos_sin(
             ) is not None:
@@ -1086,7 +1089,7 @@ class RopeParams:
             dtype=torch.float32,
             device='cuda',
         )
-        if extra_attrs is not None:
+        if cache is not None:
             cache[(self, interleave)] = RopeConstParams(
                 weakref.ref(rope_inv_freq)
                 if rope_inv_freq is not None else None,
@@ -1172,8 +1175,9 @@ class AttentionForwardArgs:
     mrope_rotary_cos_sin: Optional[torch.Tensor] = None
     mrope_position_deltas: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
     softmax_stats_tensor: Optional[torch.Tensor] = None
-    # Output tag: a provider may write compact base-2 LSE into the first half
-    # of the caller's pair-capacity buffer. Other providers retain max/sum.
+    # Prepared decode requests compact base-2 LSE with a [tokens, heads] buffer.
+    # Providers can also set this tag when writing LSE into the first half of
+    # a [tokens, heads, 2] max/sum buffer.
     softmax_stats_is_lse: bool = False
     attention_sinks: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
     cu_q_seqlens: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
@@ -1182,8 +1186,9 @@ class AttentionForwardArgs:
         dtype=torch.uint32)
     # Locality domain this call runs against; -1 means the whole batch.
     locality_domain_id: int = -1
-    mla_bmm1_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
-    mla_bmm2_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
+    # Device scales for QK [scale, scale * log2(e)] and PV [scale].
+    bmm1_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
+    bmm2_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
     quant_q_buffer: Optional[torch.Tensor] = None
     cross_kv: Optional[torch.Tensor] = None
     relative_attention_bias: Optional[torch.Tensor] = None
@@ -1266,6 +1271,8 @@ class AttentionForwardArgs:
         stats = self.softmax_stats_tensor
         if stats is None or not self.softmax_stats_is_lse:
             return stats
+        if stats.dim() == 2:
+            return stats.unsqueeze(-1)
         return stats.view(-1)[:stats.numel() // 2].view(*stats.shape[:-1], 1)
 
     @property
@@ -1298,16 +1305,27 @@ def merge_attention_forward_args(
         forward_args: Optional[AttentionForwardArgs],
         kwargs: Dict[str, Any]) -> AttentionForwardArgs:
     """Merge legacy attention kwargs into explicit forward arguments."""
+    if not kwargs:
+        if forward_args is not None:
+            return forward_args
+        return AttentionForwardArgs()
+    if "mla_bmm1_scale" in kwargs or "mla_bmm2_scale" in kwargs:
+        kwargs = kwargs.copy()
+        for name in ("bmm1_scale", "bmm2_scale"):
+            legacy_name = f"mla_{name}"
+            if legacy_name in kwargs:
+                if name in kwargs:
+                    raise ValueError(
+                        f"Pass only one of {name} and {legacy_name}")
+                kwargs[name] = kwargs.pop(legacy_name)
     unknown_kwargs = sorted(set(kwargs) - _ATTENTION_FORWARD_ARGS_FIELDS)
     if unknown_kwargs:
         raise ValueError(
             f"Unknown attention forward arguments: {unknown_kwargs}")
     if forward_args is not None:
-        if kwargs:
-            raise ValueError(
-                "Pass attention forward options either through forward_args "
-                f"or as legacy kwargs, not both: {sorted(kwargs)}")
-        return forward_args
+        raise ValueError(
+            "Pass attention forward options either through forward_args "
+            f"or as legacy kwargs, not both: {sorted(kwargs)}")
     return AttentionForwardArgs(**kwargs)
 
 
@@ -1315,7 +1333,7 @@ class AttentionBackend(Generic[TMetadata]):
     """
     Base class for attention backends.
     """
-    Metadata: Type[TMetadata] = AttentionMetadata
+    Metadata: ClassVar[Type[AttentionMetadata]] = AttentionMetadata
 
     def __init__(
         self,
@@ -1388,6 +1406,11 @@ class AttentionBackend(Generic[TMetadata]):
 
     @classmethod
     def support_fused_rope(cls) -> bool:
+        return False
+
+    def supports_mla_rope_mixing(self) -> bool:
+        """Whether this layer's MLA RoPE kernels mix the RoPE part of Q and K under
+        ``TRTLLM_MLA_ROPE_HADAMARD=1`` (``attention/mla_rope_hadamard.py``)."""
         return False
 
     @classmethod

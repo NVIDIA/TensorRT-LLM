@@ -27,6 +27,7 @@
 
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <chrono>
@@ -42,15 +43,14 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
-//! `timeoutMs` from now on the steady clock, clamped to the clock's range: a timeout meant as "never" (e.g.
-//! transfer_timeout_s 1e10) must not wrap the deadline into the past.
-[[nodiscard]] inline std::chrono::steady_clock::time_point remoteDeadlineAfter(int64_t timeoutMs) noexcept
+//! Clamp the deadline to the steady clock range so a large timeout cannot wrap into the past.
+[[nodiscard]] inline std::chrono::steady_clock::time_point remoteDeadlineAfter(
+    int64_t timeoutMs, std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now()) noexcept
 {
-    auto const now = std::chrono::steady_clock::now();
     auto const maxMs
-        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now)
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - start)
               .count();
-    return now + std::chrono::milliseconds(std::clamp<int64_t>(timeoutMs, 0, maxMs));
+    return start + std::chrono::milliseconds(std::clamp<int64_t>(timeoutMs, 0, maxMs));
 }
 
 //! A donor of one rendezvous directory, as RemoteMemClient read it from the donor's files.
@@ -109,6 +109,21 @@ public:
     [[nodiscard]] virtual std::optional<RemoteTransferOutcome> wait(int64_t timeoutMs) = 0;
 };
 
+//! Exception-safe quiescence query: any exception from attempt.quiesced() is caught and treated as unquiesced
+//! (fail-closed), so callers in noexcept reapers, destructors, and worker catch paths never terminate or free live
+//! staging.
+[[nodiscard]] inline bool queryQuiescedSafe(RemoteTransferAttempt& attempt) noexcept
+{
+    try
+    {
+        return attempt.quiesced();
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 //! Moves pages between local memory and donated chunks; one per RemoteMemClient, which serializes its calls.
 class RemoteTransferBackend
 {
@@ -146,6 +161,9 @@ public:
 
     //! Wait until every stream-ordered transfer enqueued so far has finished; a failure is logged (teardown).
     virtual void drain() noexcept {}
+
+    //! Pre-initialize any backend DSO's thread-local Logger on the calling helper thread without invoking CUDA APIs.
+    virtual void prepareHelperThread(common::Logger::ThreadInitConfig const& /*loggerConfig*/) {}
 };
 
 //! The backend `config` selects; `name` names its agent (unique among the process's clients).

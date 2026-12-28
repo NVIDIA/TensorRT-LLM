@@ -18,6 +18,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import (  # noqa: E501
     ROW,
     plane_table,
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_rollback_planes requires a CUDA device"
@@ -85,16 +87,35 @@ def _layouts(cell):
     return (cell.spec["layout"],) if "layout" in cell.spec else ("contiguous", "shared_page")
 
 
-def _cases(op):
-    return [(c, layout) for c in op.CELLS for layout in _layouts(c)]
+def _cases(cells):
+    return [(c, layout) for c in cells for layout in _layouts(c)]
 
 
 def _ids(cases):
     return [f"{c.why[:44]}-{layout}" for c, layout in cases]
 
 
-GATHER_CASES = _cases(qsa_rollback_gather)
-RESTORE_CASES = _cases(qsa_rollback_restore)
+#: The shapes both Qwen4 ModelCores call the two entries with: the 10 trunk full-attention
+#: layers' index planes at MTP3's verify steps, over separate planes and over the packed
+#: side-plane page.
+_QWEN4_CELLS = (
+    Cell(why="Qwen4 10 planes, 4 verify rows (MTP3, one request)", spec=dict(planes=10, rows=4)),
+    Cell(why="Qwen4 10 planes, 64 verify rows (MTP3, 16 requests)", spec=dict(planes=10, rows=64)),
+)
+
+#: The shapes each Qwen4 ModelCore calls each entry with beyond its own cells, by ModelCore
+#: directory.
+QSA_ROLLBACK_GATHER_TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+QSA_ROLLBACK_RESTORE_TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+GATHER_CASES = _cases(certified_cells(qsa_rollback_gather, QSA_ROLLBACK_GATHER_TARGET_CELLS))
+RESTORE_CASES = _cases(certified_cells(qsa_rollback_restore, QSA_ROLLBACK_RESTORE_TARGET_CELLS))
 
 
 def _verify_slots(spec, seed):

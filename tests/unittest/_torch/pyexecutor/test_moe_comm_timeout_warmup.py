@@ -8,6 +8,7 @@ slow, and CUDA graphs record their launch arguments, so capture must use the ser
 
 import contextlib
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,6 +79,7 @@ class _CaptureGraphsStub(DecoderCudaGraphs):
         self._agreement = WarmupAgreement(None, Mapping())
         self.passes: list[tuple[bool, bool]] = []
         self._guard = guard
+        self._moe_load_balancer = None  # no load balancer: no work between the warmup passes
 
     def run_cuda_graph_warmup(self, resource_manager: object) -> None:
         self.passes.append((self.cuda_graph_runner.is_warmup_only, self._guard.in_warmup))
@@ -110,6 +112,19 @@ def test_warmup_scope_switches_the_timeouts_both_ways(guard: MoECommTimeoutGuard
         DEFAULT_WARMUP_TIMEOUT_SEC,
         None,
     ]
+
+
+def test_a_load_balancer_prepares_between_the_warmup_pass_and_the_capture(
+    guard: MoECommTimeoutGuard,
+) -> None:
+    """A load balancer's ``before_capture`` (adaptive EPLB's calibration) runs once, after the
+    warmup-only pass launched every shape and before the pass that captures."""
+    graphs = _CaptureGraphsStub(guard)
+    graphs._moe_load_balancer = SimpleNamespace(
+        before_capture=lambda: graphs.passes.append("before_capture")
+    )
+    graphs.warmup_and_capture(resource_manager=None)
+    assert graphs.passes == [(True, False), "before_capture", (False, False)]
 
 
 def test_only_the_capturing_pass_uses_the_serving_timeouts(guard: MoECommTimeoutGuard) -> None:
