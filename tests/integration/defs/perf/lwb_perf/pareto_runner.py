@@ -214,7 +214,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         kv_cache_dtype="fp8",
         modeling_v2="auto",
         max_batch_size=288,
-        default_kv_max_tokens=5_000_000,
+        default_kv_max_tokens=4_000_000,
+        extra_kv_cfg=(("avg_seq_len", 4096),),
         sparse_attention_kind="csa2",
         supports_module_probe=True,
     ),
@@ -674,6 +675,7 @@ def run_pareto_sweep(
 
     llm_args_kwargs: dict[str, Any] = {
         "model": str(resolved_path),
+        "trust_remote_code": True,
         "tensor_parallel_size": eff_tp,
         "moe_expert_parallel_size": eff_ep,
         "max_batch_size": spec.max_batch_size,
