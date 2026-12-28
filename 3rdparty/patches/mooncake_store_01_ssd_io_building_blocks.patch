@@ -879,7 +879,7 @@ index 00000000..8e3e249f
 +
 +}  // namespace mooncake::detail
 diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
-index 859734e2..e5af553e 100644
+index 859734e2..962ac7f6 100644
 --- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 +++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 @@ -137,6 +137,13 @@ class NvlinkTransport : public Transport {
@@ -887,8 +887,8 @@ index 859734e2..e5af553e 100644
                                      uint64_t target_id);
  
 +    // Resolves the destination of every request before any slice is created,
-+    // so a failed relocation leaves nothing pending, and against one view of
-+    // the remote registrations: if a descriptor refresh or a mapping
++    // so a failed relocation leaves nothing pending, and against one
++    // descriptor per target: if a descriptor refresh or a mapping
 +    // replacement happens meanwhile, the whole batch is resolved again.
 +    Status relocateRequests(const std::vector<const TransferRequest*>& requests,
 +                            std::vector<uint64_t>& dest_addrs);
@@ -896,45 +896,50 @@ index 859734e2..e5af553e 100644
      const char* getName() const override { return policy_->protocol(); }
  
     private:
-@@ -148,10 +155,18 @@ class NvlinkTransport : public Transport {
+@@ -148,10 +155,31 @@ class NvlinkTransport : public Transport {
          void* shm_addr;
          uint64_t length;
          int device_id{-1};
 +        // The exported handle the mapping was opened from.
 +        std::string shm_name;
++        // Fabric mappings: the imported allocation handle, released (after
++        // unmapping) when the mapping is closed.
++        CUmemGenericAllocationHandle fabric_handle{};
++        bool owns_fabric_handle{false};
      };
  
++    static const TransferMetadata::BufferDesc* findRemoteRegion(
++        const std::shared_ptr<SegmentDesc>& desc, uint64_t addr,
++        uint64_t length);
++    // Maps `entry` of segment `target_id` (reusing a current mapping) and
++    // rebases dest_addr onto it.
++    int mapRemoteRegion(const TransferMetadata::BufferDesc& entry,
++                        uint64_t& dest_addr, uint64_t target_id);
++    void closeRemoteMapping(const OpenedShmEntry& entry);
++
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
          remap_entries_;
 +    // Mappings replaced by a re-registration at the same address. A transfer
 +    // issued before the replacement may still use one, so they are closed only
 +    // when the transport is destroyed. Guarded by remap_lock_.
 +    std::vector<OpenedShmEntry> retired_remap_entries_;
-+    // Bumped whenever a remote descriptor is refreshed or a mapping replaced.
++    // Bumped whenever a mapping is replaced by a re-registration.
 +    std::atomic<uint64_t> remap_generation_{0};
      RWSpinlock remap_lock_;
      bool use_fabric_mem_;
      std::shared_ptr<GpuIpcTransportPolicy> policy_;
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..5baf89f2 100644
+index 1804f9a4..ed62e7d3 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-@@ -681,22 +681,24 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
+@@ -681,22 +681,12 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
  // }
  
  NvlinkTransport::~NvlinkTransport() {
 -    if (use_fabric_mem_) {
 -        for (auto &entry : remap_entries_) {
 -            freePinnedLocalMemory(entry.second.shm_addr);
-+    for (auto &entry : remap_entries_) {
-+        retired_remap_entries_.push_back(entry.second);
-+    }
-+    remap_entries_.clear();
-+    for (auto &entry : retired_remap_entries_) {
-+        if (use_fabric_mem_) {
-+            freePinnedLocalMemory(entry.shm_addr);
-+            continue;
-         }
+-        }
 -    } else {
 -        for (auto &entry : remap_entries_) {
 -            cudaError_t close_err = policy_->closeIpcMemHandle(
@@ -944,20 +949,17 @@ index 1804f9a4..5baf89f2 100644
 -                           << ": cudaIpcCloseMemHandle failed: "
 -                           << cudaGetErrorString(close_err);
 -            }
-+        cudaError_t close_err =
-+            policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
-+        if (close_err != cudaSuccess) {
-+            LOG(ERROR) << policy_->displayName()
-+                       << ": cudaIpcCloseMemHandle failed: "
-+                       << cudaGetErrorString(close_err);
-         }
+-        }
++    for (auto &entry : remap_entries_) {
++        retired_remap_entries_.push_back(entry.second);
      }
--    remap_entries_.clear();
+     remap_entries_.clear();
++    for (auto &entry : retired_remap_entries_) closeRemoteMapping(entry);
 +    retired_remap_entries_.clear();
  #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
      std::lock_guard<std::mutex> lock(register_mutex_);
      for (auto it = host_numa_registration_handles_.begin();
-@@ -768,9 +770,6 @@ Status NvlinkTransport::submitTransfer(
+@@ -768,9 +758,6 @@ Status NvlinkTransport::submitTransfer(
              std::to_string(batch_id));
      }
  
@@ -967,7 +969,7 @@ index 1804f9a4..5baf89f2 100644
      // Synchronize with the caller's GPU work (e.g., PyTorch gather operations)
      // that produced the source data. We use cudaEventSynchronize (CPU-blocking)
      // instead of cudaStreamWaitEvent to avoid expensive cross-device event
-@@ -792,20 +791,26 @@ Status NvlinkTransport::submitTransfer(
+@@ -792,20 +779,26 @@ Status NvlinkTransport::submitTransfer(
                                 std::string(cudaGetErrorString(sync_err)));
      }
  
@@ -1002,7 +1004,7 @@ index 1804f9a4..5baf89f2 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -926,22 +931,26 @@ Status NvlinkTransport::submitTransferTask(
+@@ -926,22 +919,26 @@ Status NvlinkTransport::submitTransferTask(
                                 std::string(cudaGetErrorString(sync_err)));
      }
  
@@ -1038,7 +1040,7 @@ index 1804f9a4..5baf89f2 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -1316,119 +1325,185 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1316,119 +1313,244 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
@@ -1049,18 +1051,49 @@ index 1804f9a4..5baf89f2 100644
 +    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
 +        const uint64_t generation =
 +            remap_generation_.load(std::memory_order_acquire);
++        // One descriptor per target for the whole batch: every request of a
++        // target resolves against the same registration view.
++        std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>> views;
++        bool view_refreshed = false;
 +        dest_addrs.clear();
 +        dest_addrs.reserve(requests.size());
 +        for (const auto *request : requests) {
 +            uint64_t dest_addr = request->target_offset;
-+            if (request->target_id != LOCAL_SEGMENT_ID &&
-+                relocateSharedMemoryAddress(dest_addr, request->length,
-+                                            request->target_id)) {
-+                return Status::Memory("device memory not registered");
++            if (request->target_id != LOCAL_SEGMENT_ID) {
++                auto &view = views[request->target_id];
++                if (!view)
++                    view = metadata_->getSegmentDescByID(request->target_id);
++                auto region =
++                    findRemoteRegion(view, dest_addr, request->length);
++                if (!region) {
++                    // A late owner can publish its DRAM segment before
++                    // registering its SSD staging buffer. Refresh the
++                    // descriptor before rejecting a range; the batch is then
++                    // resolved again so no request keeps the older view.
++                    auto fresh = metadata_->getSegmentDescByID(
++                        request->target_id, /*force_update=*/true);
++                    region =
++                        findRemoteRegion(fresh, dest_addr, request->length);
++                    if (!region) {
++                        LOG(ERROR)
++                            << "Requested address " << (void *)dest_addr
++                            << " to " << (void *)(dest_addr + request->length)
++                            << " not found!";
++                        return Status::Memory("device memory not registered");
++                    }
++                    LOG(INFO)
++                        << "NVLINK_REGION_REFRESHED segment=" << fresh->name;
++                    view_refreshed = view_refreshed || fresh != view;
++                    view = fresh;
++                }
++                if (mapRemoteRegion(*region, dest_addr, request->target_id)) {
++                    return Status::Memory("device memory not registered");
++                }
 +            }
 +            dest_addrs.push_back(dest_addr);
 +        }
-+        if (remap_generation_.load(std::memory_order_acquire) == generation) {
++        if (!view_refreshed &&
++            remap_generation_.load(std::memory_order_acquire) == generation) {
 +            return Status::OK();
 +        }
 +    }
@@ -1070,23 +1103,21 @@ index 1804f9a4..5baf89f2 100644
 +    return Status::Memory("NVLink registrations changed during submission");
 +}
 +
++const TransferMetadata::BufferDesc *NvlinkTransport::findRemoteRegion(
++    const std::shared_ptr<SegmentDesc> &desc, uint64_t addr, uint64_t length) {
++    if (!desc) return nullptr;
++    auto it = std::find_if(
++        desc->buffers.begin(), desc->buffers.end(), [&](const auto &entry) {
++            if (entry.shm_name.empty() || addr < entry.addr) return false;
++            const uint64_t offset = addr - entry.addr;
++            return offset <= entry.length && length <= entry.length - offset;
++        });
++    return it == desc->buffers.end() ? nullptr : &*it;
++}
++
  int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                   uint64_t length,
                                                   uint64_t target_id) {
-+    auto find_region =
-+        [&](const auto &desc) -> const TransferMetadata::BufferDesc * {
-+        if (!desc) return nullptr;
-+        auto it = std::find_if(
-+            desc->buffers.begin(), desc->buffers.end(), [&](const auto &entry) {
-+                if (entry.shm_name.empty() || dest_addr < entry.addr)
-+                    return false;
-+                const uint64_t offset = dest_addr - entry.addr;
-+                return offset <= entry.length &&
-+                       length <= entry.length - offset;
-+            });
-+        return it == desc->buffers.end() ? nullptr : &*it;
-+    };
-+
      auto desc = metadata_->getSegmentDescByID(target_id);
 -    int index = 0;
 -    for (auto &entry : desc->buffers) {
@@ -1100,13 +1131,10 @@ index 1804f9a4..5baf89f2 100644
 -                remap_lock_.unlockShared();
 -                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 -                return 0;
-+    auto region = find_region(desc);
++    auto region = findRemoteRegion(desc, dest_addr, length);
 +    if (!region && target_id != LOCAL_SEGMENT_ID) {
-+        // A late owner can publish its DRAM segment before registering its
-+        // SSD staging buffer. Refresh the descriptor before rejecting a range.
 +        desc = metadata_->getSegmentDescByID(target_id, /*force_update=*/true);
-+        remap_generation_.fetch_add(1, std::memory_order_acq_rel);
-+        region = find_region(desc);
++        region = findRemoteRegion(desc, dest_addr, length);
 +        if (region) {
 +            LOG(INFO) << "NVLINK_REGION_REFRESHED segment=" << desc->name;
 +        }
@@ -1116,7 +1144,31 @@ index 1804f9a4..5baf89f2 100644
 +                   << (void *)(dest_addr + length) << " not found!";
 +        return ERR_INVALID_ARGUMENT;
 +    }
-+    const auto &entry = *region;
++    return mapRemoteRegion(*region, dest_addr, target_id);
++}
++
++void NvlinkTransport::closeRemoteMapping(const OpenedShmEntry &entry) {
++    if (entry.owns_fabric_handle) {
++        cuMemUnmap((CUdeviceptr)entry.shm_addr, entry.length);
++        cuMemAddressFree((CUdeviceptr)entry.shm_addr, entry.length);
++        cuMemRelease(entry.fabric_handle);
++        return;
++    }
++    if (use_fabric_mem_) {
++        freePinnedLocalMemory(entry.shm_addr);
++        return;
++    }
++    cudaError_t close_err =
++        policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
++    if (close_err != cudaSuccess) {
++        LOG(ERROR) << policy_->displayName()
++                   << ": cudaIpcCloseMemHandle failed: "
++                   << cudaGetErrorString(close_err);
++    }
++}
++
++int NvlinkTransport::mapRemoteRegion(const TransferMetadata::BufferDesc &entry,
++                                     uint64_t &dest_addr, uint64_t target_id) {
 +    // A mapping opened for an earlier registration at the same address maps
 +    // that registration's memory. When the segment now registers another
 +    // handle or length there, the new registration is mapped in its place.
@@ -1129,8 +1181,9 @@ index 1804f9a4..5baf89f2 100644
 +        return opened.length != entry.length ||
 +               opened.shm_name != entry.shm_name;
 +    };
++    const auto key = std::make_pair(target_id, entry.addr);
 +    remap_lock_.lockShared();
-+    if (auto it = remap_entries_.find(std::make_pair(target_id, entry.addr));
++    if (auto it = remap_entries_.find(key);
 +        it != remap_entries_.end() && !stale_mapping(it->second)) {
 +        void *shm_addr = it->second.shm_addr;
 +        remap_lock_.unlockShared();
@@ -1139,7 +1192,7 @@ index 1804f9a4..5baf89f2 100644
 +    }
 +    remap_lock_.unlockShared();
 +    RWSpinlock::WriteGuard lock_guard(remap_lock_);
-+    if (auto it = remap_entries_.find(std::make_pair(target_id, entry.addr));
++    if (auto it = remap_entries_.find(key);
 +        it != remap_entries_.end() && stale_mapping(it->second)) {
 +        LOG(WARNING) << "NVLink segment " << target_id << " re-registered "
 +                     << (void *)entry.addr << " (" << it->second.length
@@ -1149,7 +1202,7 @@ index 1804f9a4..5baf89f2 100644
 +        remap_entries_.erase(it);
 +        remap_generation_.fetch_add(1, std::memory_order_acq_rel);
 +    }
-+    if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
++    if (!remap_entries_.count(key)) {
 +        std::vector<unsigned char> output_buffer;
 +        deserializeBinaryData(entry.shm_name, output_buffer);
 +        if (output_buffer.size() == sizeof(cudaIpcMemHandle_t) &&
@@ -1228,7 +1281,7 @@ index 1804f9a4..5baf89f2 100644
 -                            << "NvlinkTransport: cuMemMap failed: " << result;
 -                        return -1;
 -                    }
-+            remap_entries_[std::make_pair(target_id, entry.addr)] = shm_entry;
++            remap_entries_[key] = shm_entry;
 +        } else if (output_buffer.size() == sizeof(CUmemFabricHandle) &&
 +                   use_fabric_mem_) {
 +            CUmemFabricHandle export_handle;
@@ -1248,12 +1301,15 @@ index 1804f9a4..5baf89f2 100644
 +            if (result != CUDA_SUCCESS) {
 +                LOG(ERROR) << "NvlinkTransport: cuMemAddressReserve failed: "
 +                           << result;
++                cuMemRelease(handle);
 +                return -1;
 +            }
 +            result =
 +                cuMemMap((CUdeviceptr)shm_addr, entry.length, 0, handle, 0);
 +            if (result != CUDA_SUCCESS) {
 +                LOG(ERROR) << "NvlinkTransport: cuMemMap failed: " << result;
++                cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
++                cuMemRelease(handle);
 +                return -1;
 +            }
  
@@ -1303,13 +1359,19 @@ index 1804f9a4..5baf89f2 100644
 +            if (result != CUDA_SUCCESS) {
 +                LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
 +                           << result;
++                cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
++                cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
++                cuMemRelease(handle);
 +                return -1;
 +            }
 +            OpenedShmEntry shm_entry;
 +            shm_entry.shm_addr = shm_addr;
 +            shm_entry.length = entry.length;
 +            shm_entry.shm_name = entry.shm_name;
-+            remap_entries_[std::make_pair(target_id, entry.addr)] = shm_entry;
++            // The imported handle is released when the mapping is closed.
++            shm_entry.fabric_handle = handle;
++            shm_entry.owns_fabric_handle = true;
++            remap_entries_[key] = shm_entry;
 +        } else {
 +            LOG(ERROR) << "Mismatched NVLink data transfer method";
 +            return -1;
@@ -1319,9 +1381,8 @@ index 1804f9a4..5baf89f2 100644
 -    LOG(ERROR) << "Requested address " << (void *)dest_addr << " to "
 -               << (void *)(dest_addr + length) << " not found!";
 -    return ERR_INVALID_ARGUMENT;
-+    auto shm_addr =
-+        remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
-+    dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
++    dest_addr =
++        dest_addr - entry.addr + ((uint64_t)remap_entries_[key].shm_addr);
 +    return 0;
  }
  
@@ -1340,7 +1401,7 @@ index 2a3292e4..c47bc6a3 100644
      set_tests_properties(nvlink_host_numa_registration_test
                           PROPERTIES LABELS "nvlink_vmm_unit")
 diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-index 8ff0c4e5..e19364a7 100644
+index 8ff0c4e5..f313d5dc 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 @@ -39,6 +39,7 @@ class NvlinkTransportTestPeer {
@@ -1351,7 +1412,7 @@ index 8ff0c4e5..e19364a7 100644
  
      static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
          void* base, size_t length, const DriverApi& api, bool mapped = false) {
-@@ -959,6 +960,45 @@ TEST(NvlinkHostNumaRegistrationTest,
+@@ -959,6 +960,47 @@ TEST(NvlinkHostNumaRegistrationTest,
      EXPECT_TRUE(ob->Release().ok());
  }
  
@@ -1385,7 +1446,9 @@ index 8ff0c4e5..e19364a7 100644
 +    entries[1].target_offset = 0x1000;
 +
 +    BatchID batch = transport.allocateBatchID(entries.size());
-+    EXPECT_FALSE(transport.submitTransfer(batch, entries).ok());
++    // The relocation failure, not an earlier CUDA synchronization error.
++    Status status = transport.submitTransfer(batch, entries);
++    EXPECT_TRUE(status.IsMemory()) << status.ToString();
 +    auto& batch_desc =
 +        *reinterpret_cast<NvlinkTransportTestPeer::BatchDesc*>(batch);
 +    // The first request was resolvable, but no task or slice of the batch
