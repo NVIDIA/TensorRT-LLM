@@ -329,14 +329,24 @@ def is_disagg_enabled(
             and cache_transceiver_config.backend is not None)
 
 
+def _validate_recurrent_transfer(manager_cls: type | None, backend: str | None,
+                                 runtime: str | None) -> None:
+    """Apply any additional transfer restrictions declared by the recurrent manager."""
+    validate = getattr(manager_cls, "validate_recurrent_transfer", None)
+    if validate is not None:
+        validate(backend, runtime)
+
+
 def _require_python_nixl(model: str,
-                         config: Optional[CacheTransceiverConfig]) -> None:
+                         config: Optional[CacheTransceiverConfig],
+                         recurrent_manager_cls: type | None = None) -> None:
     backend, runtime = _resolve_disagg_transceiver_route(config)
     if (backend, runtime) != ("NIXL", "PYTHON"):
         raise ValueError(
             f"{model} disaggregated serving requires cache_transceiver_config "
             "backend='NIXL' with transceiver_runtime='PYTHON' "
             f"(got backend={backend!r}, transceiver_runtime={runtime!r}).")
+    _validate_recurrent_transfer(recurrent_manager_cls, backend, runtime)
 
 
 def is_agg_helix(
@@ -356,6 +366,17 @@ def _validate_v2_mamba_block_reuse_without_rebalance(
             "V2 Mamba block reuse is not compatible with "
             "enable_kv_pool_rebalance because the rebalancer does not "
             "yet model retained recurrent-state snapshots.")
+
+
+def _require_kda_2fp4_support(
+        manager_cls: type | None) -> Callable[..., dict[str, bool]]:
+    """Return the manager's replay option resolver or reject unsupported 2FP4 replay."""
+    get_options = getattr(manager_cls, "kda_2fp4_replay_options", None)
+    if get_options is None or not getattr(manager_cls,
+                                          "supports_kda_2fp4_replay", False):
+        raise ValueError("KDA 2FP4 replay requires a Kimi KDA model "
+                         "(Kimi K3 or GLM-5.3-Flash).")
+    return get_options
 
 
 def get_kv_cache_manager_cls(
@@ -425,9 +446,7 @@ def get_kv_cache_manager_cls(
             "get_recurrent_kv_cache_manager_cls, beside "
             "get_recurrent_state_spec.")
     if kv_cache_config.mamba_state_config.kda_2fp4_replay:
-        if not (is_kimi_linear(config) or config_utils.is_glm5_next(config)):
-            raise ValueError("KDA 2FP4 replay requires a Kimi KDA model "
-                             "(Kimi K3 or GLM-5.3-Flash).")
+        _require_kda_2fp4_support(family_cls)
     sparse_attn_config = model_config.sparse_attention_config
     # An algorithm that keeps the dense KV cache, such as Skip Softmax, takes
     # the dense manager selection, including the V2 requirement for variable
@@ -443,10 +462,13 @@ def get_kv_cache_manager_cls(
             raise ValueError("FP4 MLA requires use_kv_cache_manager_v2=True.")
         if model_config.attn_backend != "TRTLLM":
             raise ValueError("FP4 MLA requires the TRTLLM attention backend.")
+        has_recurrent_layers = (family_cls is not None
+                                and model_config.get_num_mamba_layers() > 0)
         if is_disagg:
             # Only the Python NIXL transceiver moves the V2 FP4 MLA roles.
-            _require_python_nixl("FP4 MLA", cache_transceiver_config)
-        if family_cls is not None and model_config.get_num_mamba_layers() > 0:
+            _require_python_nixl("FP4 MLA", cache_transceiver_config,
+                                 family_cls if has_recurrent_layers else None)
+        if has_recurrent_layers:
             # A family manager that runs the FP4 MLA layout hooks keeps the
             # layout with the recurrent-state lifecycle and its replay caches,
             # and its disaggregation declarations cover both the MLA and the
@@ -520,7 +542,7 @@ def get_kv_cache_manager_cls(
             if is_disagg:
                 # Only the Python NIXL transceiver moves the V2 state.
                 _require_python_nixl(f"{model_name} with KV cache manager V2",
-                                     cache_transceiver_config)
+                                     cache_transceiver_config, family_cls)
             if not use_v2:
                 raise ValueError(
                     f"{model_name} requires KV cache manager V2. Leave "
@@ -565,22 +587,7 @@ def get_kv_cache_manager_cls(
         if is_disagg:
             backend, runtime = _resolve_disagg_transceiver_route(
                 cache_transceiver_config)
-            if is_kimi_linear(config) and (runtime != "PYTHON"
-                                           or backend != "NIXL"):
-                # Only the Python NIXL transceiver can move KDA recurrent
-                # state; the C++ transceiver would silently serve wrong
-                # results. Model loading resolves ``auto`` to PYTHON via
-                # KimiLinearForCausalLM.get_preferred_transceiver_runtime
-                # (NIXL-gated); this rejects explicit non-Python routes and
-                # paths that skip model defaults.
-                raise ValueError(
-                    "Kimi K3 disaggregated serving requires the Python "
-                    "transceiver: set cache_transceiver_config "
-                    "backend='NIXL' with transceiver_runtime='PYTHON' (or "
-                    "leave transceiver_runtime='auto' with the NIXL "
-                    "backend). The C++ transceiver cannot transfer KDA "
-                    f"recurrent state (got backend={backend!r}, "
-                    f"transceiver_runtime={runtime!r}).")
+            _validate_recurrent_transfer(family_cls, backend, runtime)
             if use_v2:
                 if runtime != "PYTHON" or backend != "NIXL":
                     raise ValueError(
@@ -5653,38 +5660,12 @@ def _create_kv_cache_manager(
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
         model = model_engine.model if model_engine is not None else None
+        get_replay_options = None
         if kv_cache_config.mamba_state_config.kda_2fp4_replay:
             if not issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
                 raise ValueError(
                     "KDA 2FP4 replay requires KV cache manager V2.")
-            from ..modules.kimi_kda.kda_2fp4 import validate_speculative_config
-            validate_speculative_config(spec_config)
-            if get_sm_version() not in (100, 103):
-                raise ValueError(
-                    "Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
-            if spec_config is not None and model_engine is not None:
-                # DSpark verification builds its in-block decay as a product of
-                # two exponentials, which overflows past a decay of about 88.
-                from ..modules.kimi_kda.kimi_kda_mixer import \
-                    KimiKDALinearAttention
-                bounds = {
-                    module.gate_lower_bound
-                    for module in model_engine.model.modules()
-                    if isinstance(module, KimiKDALinearAttention)
-                }
-                if bounds - {-5.0}:
-                    raise ValueError(
-                        "KDA 2FP4 DSpark verification requires the -5 KDA "
-                        f"gate lower bound, got {sorted(map(str, bounds))}.")
-            if getattr(quant_config, "mamba_ssm_stochastic_rounding", False):
-                raise ValueError(
-                    "KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding."
-                )
-            # The packed checkpoints and their history replace the KDA draft
-            # records and the MTP replay caches.
-            manager_extra_kwargs.update(kda_2fp4_replay=True,
-                                        kda_draft_records=False,
-                                        kda_mtp_replay=False)
+            get_replay_options = _require_kda_2fp4_support(kv_cache_manager_cls)
         # V2 family managers take a resolved MambaStateLayout and derive their
         # own attention geometry and options in __init__ from model_config,
         # model and sparse_attention_config; V1 hybrid managers resolve them in
@@ -5715,15 +5696,10 @@ def _create_kv_cache_manager(
                 is_disagg=is_disagg,
                 num_appended_attention_layers=num_appended_attention_layers,
             )
-            if (kv_cache_config.mamba_state_config.kda_2fp4_replay
-                    and state_layout.mamba_pp_layers):
-                if state_layout.ssm_state_shape[1:] != (128, 128):
-                    raise ValueError("KDA 2FP4 replay requires K=V=128.")
-                if state_layout.conv_state_dtype != torch.bfloat16:
-                    raise ValueError(
-                        "KDA 2FP4 replay requires BF16 activations.")
-                if state_layout.conv_state_shape[-1] != 3:
-                    raise ValueError("KDA 2FP4 replay requires Conv4.")
+            if get_replay_options is not None:
+                manager_extra_kwargs.update(
+                    get_replay_options(_model_config, model, spec_config,
+                                       state_layout))
             kv_cache_manager = construct_manager(
                 state_layout=state_layout,
                 kv_cache_config=kv_cache_config,

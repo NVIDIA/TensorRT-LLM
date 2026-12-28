@@ -49,7 +49,13 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, recurrent_state_dtypes, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    recurrent_state_dtypes,
+    register_shared_mtp_kv_cache,
+    routes,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -337,6 +343,7 @@ def _split_refused(model_config: ModelConfig, spec_config: Any) -> list[str]:
 
 
 recurrent_state_dtypes("glm5_next", "glm5_next_text")(get_glm5_next_state_dtype)
+register_shared_mtp_kv_cache("glm5_next", "glm5_next_text")
 
 
 @routes("Glm5NextForConditionalGeneration")
