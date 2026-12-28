@@ -11254,21 +11254,27 @@ def test_prompt_embeds_transport_shm_blob_and_rollback(
 
     # 1. Forced SHM delivery: encodes as SHM, decodes and unlinks cleanly.
     created_shm: list[pathlib.Path] = []
+    created_locs: list[pb.common_pb2.ShmLocation] = []
     orig_write = wc.write_shm_bytes
 
-    def _recording_write(data: bytes) -> object:
+    def _recording_write(data: bytes) -> pb.common_pb2.ShmLocation:
         loc = orig_write(data)
+        created_locs.append(loc)
         created_shm.append(wc._shm_path_for_name(loc.name))
         return loc
 
     monkeypatch.setattr(wc, "write_shm_bytes", _recording_write)
-    cmsg = encode_generation_requests([req], max_inline_bytes=0)
-    assert cmsg.submit_batch.requests[0].prompt_embeds.embeds.WhichOneof("location") == "shm"
-    assert len(created_shm) == 1 and created_shm[0].exists()
-    (dreq,) = decode_submit_batch(cmsg.submit_batch, unlink_shm=True)
-    assert not created_shm[0].exists()
-    assert dreq.prompt_embeds is not None
-    assert torch.equal(dreq.prompt_embeds.embeds, embeds.embeds)
+    try:
+        cmsg = encode_generation_requests([req], max_inline_bytes=0)
+        assert cmsg.submit_batch.requests[0].prompt_embeds.embeds.WhichOneof("location") == "shm"
+        assert len(created_shm) == 1 and created_shm[0].exists()
+        (dreq,) = decode_submit_batch(cmsg.submit_batch, unlink_shm=True)
+        assert not created_shm[0].exists()
+        assert dreq.prompt_embeds is not None
+        assert torch.equal(dreq.prompt_embeds.embeds, embeds.embeds)
+    finally:
+        for loc in created_locs:
+            wc.unlink_shm(loc)
 
     # 2. Blob-store delivery round-trip.
     blob_store = LocalBlobStore()
@@ -11286,17 +11292,23 @@ def test_prompt_embeds_transport_shm_blob_and_rollback(
 
     # 3. Batch mid-failure rolls back SHM written for an earlier prompt_embeds request.
     created_shm.clear()
+    created_locs.clear()
     bad_req = GenerationRequest(
         [1, 2],
         SamplingParams(max_tokens=4),
         prompt_adapter_request=types.SimpleNamespace(id=1),
     ).set_id(711)
-    with pytest.raises(Exception):
-        encode_generation_requests([req, bad_req], max_inline_bytes=0)
-    assert len(created_shm) == 1 and not created_shm[0].exists()
+    try:
+        with pytest.raises(Exception):
+            encode_generation_requests([req, bad_req], max_inline_bytes=0)
+        assert len(created_shm) == 1 and not created_shm[0].exists()
+    finally:
+        for loc in created_locs:
+            wc.unlink_shm(loc)
 
     # 4. Send exception in proxy_send_request rolls back SHM written for prompt_embeds.
     created_shm.clear()
+    created_locs.clear()
     reset_proxy_wire_state()
 
     class _FailingQueue:
@@ -11309,21 +11321,30 @@ def test_prompt_embeds_transport_shm_blob_and_rollback(
     big_req = GenerationRequest(
         big_ids, SamplingParams(max_tokens=4), prompt_embeds=big_embeds
     ).set_id(712)
-    with pytest.raises(RuntimeError, match="send boom"):
-        proxy_send_request(_FailingQueue(), big_req, mode="strict")
-    assert len(created_shm) == 1 and not created_shm[0].exists()
+    try:
+        with pytest.raises(RuntimeError, match="send boom"):
+            proxy_send_request(_FailingQueue(), big_req, mode="strict")
+        assert len(created_shm) == 1 and not created_shm[0].exists()
+    finally:
+        for loc in created_locs:
+            wc.unlink_shm(loc)
 
     # 5. Receiver-side early metadata validation failure still unlinks unread SHM.
     created_shm.clear()
-    cmsg_bad = encode_generation_requests([req], max_inline_bytes=0)
-    req_proto = cmsg_bad.submit_batch.requests[0]
-    assert len(shm_locations_in(req_proto)) == 1
-    assert len(created_shm) == 1 and created_shm[0].exists()
-    # Corrupt hidden_size so metadata check fails before decode_tensor_ref() is ever called.
-    req_proto.prompt_embeds.identity.hidden_size = 999
-    err = worker_bridge._decode_and_reconstruct_or_error(req_proto, worker=None)
-    assert isinstance(err, ErrorResponse)
-    assert not created_shm[0].exists()
+    created_locs.clear()
+    try:
+        cmsg_bad = encode_generation_requests([req], max_inline_bytes=0)
+        req_proto = cmsg_bad.submit_batch.requests[0]
+        assert len(shm_locations_in(req_proto)) == 1
+        assert len(created_shm) == 1 and created_shm[0].exists()
+        # Corrupt hidden_size so metadata check fails before decode_tensor_ref() is ever called.
+        req_proto.prompt_embeds.identity.hidden_size = 999
+        err = worker_bridge._decode_and_reconstruct_or_error(req_proto, worker=None)
+        assert isinstance(err, ErrorResponse)
+        assert not created_shm[0].exists()
+    finally:
+        for loc in created_locs:
+            wc.unlink_shm(loc)
 
 
 def test_prompt_embeds_validation_and_malformed_rejections() -> None:
@@ -11540,16 +11561,21 @@ def test_prompt_embeds_validation_and_malformed_rejections() -> None:
             max_inline_bytes=0,
         )
         proto_shm = cmsg_shm.submit_batch.requests[0]
-        assert proto_shm.prompt_embeds.embeds.WhichOneof("location") == "shm"
-        shm_path = wc._shm_path_for_name(proto_shm.prompt_embeds.embeds.shm.name)
-        assert shm_path.exists()
-        proto_shm.prompt_embeds.identity.digest = (
-            bytes([proto_shm.prompt_embeds.identity.digest[0] ^ 1])
-            + proto_shm.prompt_embeds.identity.digest[1:]
-        )
-        with pytest.raises(ValueError, match="digest"):
-            decode_request_proto(proto_shm, unlink_shm=True)
-        assert not shm_path.exists()
+        shm_loc = proto_shm.prompt_embeds.embeds.shm
+        try:
+            assert proto_shm.prompt_embeds.embeds.WhichOneof("location") == "shm"
+            shm_path = wc._shm_path_for_name(shm_loc.name)
+            assert shm_path.exists()
+            proto_shm.prompt_embeds.identity.digest = (
+                bytes([proto_shm.prompt_embeds.identity.digest[0] ^ 1])
+                + proto_shm.prompt_embeds.identity.digest[1:]
+            )
+            with pytest.raises(ValueError, match="digest"):
+                decode_request_proto(proto_shm, unlink_shm=True)
+            assert not shm_path.exists()
+        finally:
+            if proto_shm.prompt_embeds.embeds.WhichOneof("location") == "shm":
+                wc.unlink_shm(shm_loc)
 
     # Early failure in decode_request_disagg() (tampered handoff identity) also unlinks Request SHM.
     from tensorrt_llm.executor.zmq_wire.prompt_embeds_codec import encode_prompt_embeds_identity
@@ -11560,17 +11586,22 @@ def test_prompt_embeds_validation_and_malformed_rejections() -> None:
         max_inline_bytes=0,
     )
     proto_h = cmsg_h.submit_batch.requests[0]
-    shm_path_h = wc._shm_path_for_name(proto_h.prompt_embeds.embeds.shm.name)
-    assert shm_path_h.exists()
-    bad_id = encode_prompt_embeds_identity(pe_h)
-    bad_id.digest = bytes([bad_id.digest[0] ^ 1]) + bad_id.digest[1:]
-    proto_h.phase = pb.common_pb2.PHASE_GENERATION_ONLY
-    proto_h.disagg.handoff.handoff_bytes = pb.disagg_pb2.KvHandoff(
-        first_gen_tokens=[1], opaque_state=b"op-728", prompt_embeds=bad_id
-    ).SerializeToString()
-    with pytest.raises(ValueError, match="digest"):
-        decode_request_proto(proto_h, unlink_shm=True)
-    assert not shm_path_h.exists()
+    shm_loc_h = proto_h.prompt_embeds.embeds.shm
+    try:
+        shm_path_h = wc._shm_path_for_name(shm_loc_h.name)
+        assert shm_path_h.exists()
+        bad_id = encode_prompt_embeds_identity(pe_h)
+        bad_id.digest = bytes([bad_id.digest[0] ^ 1]) + bad_id.digest[1:]
+        proto_h.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+        proto_h.disagg.handoff.handoff_bytes = pb.disagg_pb2.KvHandoff(
+            first_gen_tokens=[1], opaque_state=b"op-728", prompt_embeds=bad_id
+        ).SerializeToString()
+        with pytest.raises(ValueError, match="digest"):
+            decode_request_proto(proto_h, unlink_shm=True)
+        assert not shm_path_h.exists()
+    finally:
+        if proto_h.prompt_embeds.embeds.WhichOneof("location") == "shm":
+            wc.unlink_shm(shm_loc_h)
 
     # Early failure on missing Request.handle also unlinks Request SHM.
     toks_nh, pe_nh = build_prompt_embeds(None, torch.arange(16, dtype=torch.float32).reshape(2, 8))
@@ -11579,12 +11610,17 @@ def test_prompt_embeds_validation_and_malformed_rejections() -> None:
         max_inline_bytes=0,
     )
     proto_nh = cmsg_nh.submit_batch.requests[0]
-    shm_path_nh = wc._shm_path_for_name(proto_nh.prompt_embeds.embeds.shm.name)
-    assert shm_path_nh.exists()
-    proto_nh.ClearField("handle")
-    with pytest.raises(ValueError, match="missing required handle"):
-        decode_request_proto(proto_nh, unlink_shm=True)
-    assert not shm_path_nh.exists()
+    shm_loc_nh = proto_nh.prompt_embeds.embeds.shm
+    try:
+        shm_path_nh = wc._shm_path_for_name(shm_loc_nh.name)
+        assert shm_path_nh.exists()
+        proto_nh.ClearField("handle")
+        with pytest.raises(ValueError, match="missing required handle"):
+            decode_request_proto(proto_nh, unlink_shm=True)
+        assert not shm_path_nh.exists()
+    finally:
+        if proto_nh.prompt_embeds.embeds.WhichOneof("location") == "shm":
+            wc.unlink_shm(shm_loc_nh)
 
     # Mixed VLM + prompt_embeds + external tensor handle rollback cleans up SHM and restores
     # popped REBUILD_LOCAL tokens on both batch encode failure and post-encode send rollback.
@@ -11651,3 +11687,9 @@ def test_prompt_embeds_validation_and_malformed_rejections() -> None:
         )
     finally:
         wc.write_shm_bytes = orig_write
+        _LocalTensorStore.pop(local_vlm_token)
+        for shm_path in mix_created:
+            try:
+                shm_path.unlink(missing_ok=True)
+            except OSError:
+                pass

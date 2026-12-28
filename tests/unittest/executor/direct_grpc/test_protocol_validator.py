@@ -371,6 +371,39 @@ def test_v1_4_whisper_suppress_token_ids_gating_and_bounds(svc_mod: ModuleType) 
     assert by_h_long[17].field == "stop.suppress_token_ids"
 
 
+def test_v1_5_prompt_embeds_rejected_on_direct_rank0(svc_mod: ModuleType) -> None:
+    """ProtocolValidator rejects Request.prompt_embeds at minor 4 (version gate) and minor 5 (unsupported)."""
+    caps = build_default_capabilities(vocab_size=128)
+    validator = svc_mod.ProtocolValidator(caps.SerializeToString())
+
+    req_pe = _basic_request(handle=20)
+    req_pe.prompt_embeds.SetInParent()
+    req_ok = _basic_request(handle=21)
+    batch = pb.session_pb2.SubmitBatch(requests=[req_pe, req_ok])
+
+    acc4, ack4_bytes = validator.validate_submit_batch_detailed(
+        batch.SerializeToString(), batch_seq=1, effective_minor=4
+    )
+    ack4 = pb.common_pb2.SubmitAck.FromString(ack4_bytes)
+    assert acc4 == [1]
+    by_h4 = {r.handle: r.error for r in ack4.rejected}
+    assert set(by_h4) == {20}
+    assert by_h4[20].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h4[20].field == "prompt_embeds"
+    assert "minor >= 5" in by_h4[20].message
+
+    acc5, ack5_bytes = validator.validate_submit_batch_detailed(
+        batch.SerializeToString(), batch_seq=2, effective_minor=5
+    )
+    ack5 = pb.common_pb2.SubmitAck.FromString(ack5_bytes)
+    assert acc5 == [1]
+    by_h5 = {r.handle: r.error for r in ack5.rejected}
+    assert set(by_h5) == {20}
+    assert by_h5[20].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h5[20].field == "prompt_embeds"
+    assert "not supported on direct rank-0 serving" in by_h5[20].message
+
+
 _AUDITED_REQUEST_PROTO_FIELDS: dict[str, tuple[tuple[int, str], ...]] = {
     "Request": (
         (1, "handle"),

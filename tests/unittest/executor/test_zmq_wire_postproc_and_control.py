@@ -4114,9 +4114,63 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
         close_elapsed = time.monotonic() - close_t0
         old_server.close()
     assert control_module._METHOD_RELEASE_STATS_REPLAY in legacy_unsupported_methods
-    assert close_elapsed < 0.2, (
-        f"Expected immediate close on matching ERROR_CODE_UNSUPPORTED reply, took {close_elapsed:.3f}s"
+    assert close_elapsed < 5.0, (
+        f"Real-socket close exceeded protective timeout, took {close_elapsed:.3f}s"
     )
+
+    # Deterministic check: matching ERROR_CODE_UNSUPPORTED reply exits _release_stats_replay_on_close
+    # on the first POLLIN/recv without polling again or waiting out the 250ms deadline.
+    fake_clock = [500.0]
+    sent_frames: list[bytes] = []
+    pollin_calls: list[int] = []
+    recv_calls = 0
+
+    class _ImmediateUnsupportedSocket:
+        def poll(self, timeout_ms: int, flags: int) -> int:
+            if flags == zmq.POLLOUT:
+                return zmq.POLLOUT
+            pollin_calls.append(timeout_ms)
+            if len(pollin_calls) > 1:
+                fake_clock[0] += 1.0
+                return 0
+            return zmq.POLLIN
+
+        def send(self, data: bytes, flags: int = 0) -> None:
+            del flags
+            sent_frames.append(data)
+
+        def recv_multipart(self, flags: int = 0) -> list[bytes]:
+            nonlocal recv_calls
+            del flags
+            recv_calls += 1
+            req_method, req_call_id, _ = control_module._unpack_control(sent_frames[-1], key)
+            assert req_method == control_module._METHOD_RELEASE_STATS_REPLAY
+            body = control_module._error(
+                common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"Unknown ControlService method {req_method}",
+                field="control",
+            )
+            return [
+                control_module.pack_raw_frame(
+                    control_module.ChannelTag.CONTROL_MESSAGE,
+                    req_method,
+                    control_module._CALL_ID.pack(req_call_id) + body,
+                    key,
+                )
+            ]
+
+    det_client = ZmqControlClient.__new__(ZmqControlClient)
+    det_client._hmac_key = key
+    det_client._call_id = 41
+    det_client._has_stats_replay = True
+    with monkeypatch.context() as mp:
+        mp.setattr(control_module.time, "monotonic", lambda: fake_clock[0])
+        det_client._release_stats_replay_on_close(_ImmediateUnsupportedSocket())  # type: ignore[arg-type]
+    assert det_client._has_stats_replay is False
+    assert len(sent_frames) == 1
+    assert pollin_calls == [250]
+    assert recv_calls == 1
+    assert fake_clock[0] == 500.0
 
     # (d) Multi-page RPCs with FULL pages share ONE shrinking rpc_deadline and stop when budget ends.
     import tensorrt_llm.llmapi.engine_client.proxy as proxy_module
