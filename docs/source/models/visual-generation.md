@@ -56,11 +56,13 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
 | `MiniMaxAI/MiniMax-H3`\* | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
 | `zai-org/GLM-Image` | Text-to-Image |
+| `runwayml/praxis-1-droid` | Robot Action Policy (single-arm DROID) |
+| `runwayml/praxis-1-yam` | Robot Action Policy (bimanual YAM) |
 
 \* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
 
 
-Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
+Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata; Praxis-1 checkpoints are detected via the `type` or `model_type` field of their root `config.json`. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
 
 ### Feature Matrix
 
@@ -84,6 +86,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Cosmos3**\*\*\*\* | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
+| **Praxis-1** | No | No | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
 \* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with `parallel_config.tp_layout: token_sharded`; see [Multi-GPU Parallelism](#multi-gpu-parallelism).
 
@@ -215,6 +218,48 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
+### Action Policies
+
+A pipeline that turns camera frames and robot state into robot actions returns an `ActionPolicySpec` from `BasePipeline.action_policy_spec` and adds the observation parameters it implies (`action_observation_param_specs`) to its `extra_param_specs`. `VisualGen.action_policy_spec` reports the declaration: the camera views, the state and action layouts, and whether the policy predicts video.
+
+One policy call is one generation, and the prompt is the language instruction. The observation travels in `extra_params`: `images` maps each camera name to a frame stack `[T, H, W, 3]` (uint8, or floating point in `[0, 1]`), oldest frame first, and `state` holds robot state rows `[T, state_dim]`. `return_video` also asks for the predicted video. The output holds the action rows in `VisualGenOutput.action` (`[1, rows, action_dim]`, float32), the predicted video in `video` when it was asked for, and model-specific results, such as robot commands, in `VisualGenOutput.extras`.
+
+```python
+spec = visual_gen.action_policy_spec  # camera_keys, state_dim, action_dim, ...
+params = VisualGenParams(
+    seed=0,
+    num_inference_steps=4,
+    extra_params={
+        "images": {"exterior": frames, "wrist": wrist_frames},  # uint8 [T, H, W, 3] each
+        "state": state_rows,  # [T, state_dim]
+    },
+)
+output = visual_gen.generate(inputs="Put the red block in the bowl.", params=params)
+output.action  # [1, rows, action_dim]
+output.extras  # model-specific results, such as robot commands
+```
+
+Each call is independent: episodes that keep context from one call to the next are not part of this API.
+
+`trtllm-serve` serves a call through `POST /v1/videos/sync`, or `POST /v1/videos` to run it as a job. The request is JSON with the observation in `extra_params`: frame stacks and state rows are nested lists of numbers, with frames as integers in `[0, 255]` or floating point values in `[0, 1]`. No video container carries action rows, so the response is a tensor payload, safetensors unless the request asks for `pt`. It holds `action` (`[rows, action_dim]`) and, when the request sets `return_video`, `video`. Model-specific `extras` stay in Python.
+
+```python
+import requests
+from safetensors.numpy import load
+
+body = {
+    "prompt": "Put the red block in the bowl.",
+    "seed": 0,
+    "extra_params": {
+        "images": {"exterior": frames.tolist(), "wrist": wrist_frames.tolist()},
+        "state": state_rows.tolist(),
+    },
+}
+response = requests.post("http://localhost:8000/v1/videos/sync", json=body)
+response.raise_for_status()
+load(response.content)["action"]  # [rows, action_dim]
+```
+
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
@@ -242,6 +287,47 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   and requests are not dynamically batched.
 - Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
   token per 16x16 pixels, after reference resizing).
+
+## Praxis-1 Notes
+
+Runway Praxis-1 is a 27.2B-parameter sparse mixture-of-experts video-action policy for robots. From
+camera frames, robot state and a language instruction, one call denoises future video jointly with a
+chunk of actions and returns the chunk as robot commands. The DROID checkpoints drive one arm and the
+YAM checkpoints two; the checkpoint sets the cameras and the layouts of the state and action rows.
+
+- A call is one generation with the observation in `extra_params` (see
+  [Action Policies](#action-policies)). It is the first call of an episode of its own: it reads the
+  current frame of each camera, draws its noise from the call's seed, and returns a first chunk,
+  which is shorter than the 24-row chunks of later calls.
+- `trtllm-serve <checkpoint> --visual_gen_args examples/visual_gen/configs/praxis-1-bf16-1gpu.yaml`
+  serves one call per request through `POST /v1/videos/sync` or `POST /v1/videos` (see
+  [Action Policies](#action-policies)). The response is a safetensors payload holding `action`
+  (`[21, action_dim]`) and, when the request sets `return_video`, the predicted `video`. Episodes
+  that carry context from one request to the next are not served yet.
+- `pipeline_config` keys: `text_encoder_path` and `vae_path` locate the Qwen3.5-2B text encoder and
+  the Wan2.2 VAE, which are separate repositories (a local directory, or a Hugging Face ID that is
+  downloaded at load time). `VisualGen.pipeline_config(model)` returns the defaults.
+- The pipeline declares its request parameters in `extra_param_specs`, and its cameras and the
+  layouts of its state and action rows in `action_policy_spec`. Read them from
+  `VisualGen.extra_param_specs` and `VisualGen.action_policy_spec`. `VisualGen.default_params` holds
+  the sampler defaults of the checkpoint. The DROID cameras are `exterior` and `wrist`, as in the
+  [Action Policies](#action-policies) example; the YAM cameras are `exterior`, `wrist_left` and
+  `wrist_right`. `descriptor` and `robot_state.q` are DROID inputs only.
+- The checkpoint fixes the size of a camera tile. DROID crops each view to its 16:9 tile. YAM fits
+  each view to a 256x416 tile, so it needs 16:10 views, such as 1920x1200, 960x600 or the examples'
+  260x416; a 16:9 view such as 1920x1080 fits to 224x416 and is refused.
+- Praxis-1 takes no `negative_prompt`: its unguided pass uses the checkpoint's blank caption.
+- Praxis-1 runs in BF16 on one GPU with SM100 or SM120. Loading refuses quantization, any
+  parallel layout, CPU offloading, CUDA graphs, step caching, runtime LoRA, request batching and an
+  `attention_config` other than the default: the attention and MoE layers choose their kernels for
+  the GPU. The DiT runs without `torch.compile`; the warmup tunes the MoE kernels when
+  `torch_compile_config.enable_autotune` is set (the default).
+- The Praxis-1 checkpoints are released under the Apache License 2.0. The Qwen3.5-2B text encoder and
+  the Wan2.2 VAE are distributed separately under their own licenses.
+- The [Praxis-1 example](../../../examples/visual_gen/README.md#praxis-1-robot-action-policy) runs
+  one call offline. The
+  [Praxis-1 developer guide](../../../tensorrt_llm/_torch/visual_gen/modeling_v2/models/praxis/README.md)
+  covers routing, kernels, the policy layer and tests.
 
 ## Optimizations
 

@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
 
 from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.action_policy import ActionPolicySpec
 from tensorrt_llm._torch.visual_gen.executor import (
+    OUTPUT_LOST,
     DiffusionRemoteClient,
     _detect_external_launch,
     run_diffusion_worker,
@@ -41,6 +43,7 @@ __all__ = [
     "VisualGenParams",
     "ExtraParamSchema",
     "RefSlotSpec",
+    "ActionPolicySpec",
     "VisualGenResult",
 ]
 from tensorrt_llm.llmapi.utils import set_api_status
@@ -173,7 +176,9 @@ class VisualGenResult:
         # uniform with the synchronous parameter validation at
         # ``generate_async`` entry — ``MemoryError`` for capacity, and
         # ``RuntimeError`` for anything unclassified. For batches, return the
-        # list as-is so callers iterate per-item ``error``.
+        # list as-is so callers iterate per-item ``error``. A ``RuntimeError``
+        # whose request the workers ran but whose output did not reach this
+        # process has ``output_lost`` set.
         if self._batch_size is None and isinstance(self._resolved, VisualGenOutput):
             if self._resolved.error is not None:
                 message = f"Generation failed: {self._resolved.error}"
@@ -182,7 +187,9 @@ class VisualGenResult:
                     raise ValueError(message)
                 if error_type == "capacity":
                     raise MemoryError(message)
-                raise RuntimeError(message)
+                error = RuntimeError(message)
+                setattr(error, "output_lost", error_type == OUTPUT_LOST)
+                raise error
         return self._resolved
 
 
@@ -305,6 +312,18 @@ class VisualGen:
         pipeline takes no reference inputs.
         """
         return self.executor.ref_slot_specs
+
+    @property
+    def action_policy_spec(self) -> Optional["ActionPolicySpec"]:
+        """What the loaded pipeline observes and returns as an action policy.
+
+        ``None`` unless the pipeline is an action policy. Names the camera views
+        an observation carries, the layouts of state and action rows, and whether
+        the policy predicts video. One call is one generation: the observation
+        travels in ``extra_params`` (see ``extra_param_specs``), and the action
+        chunk comes back in ``VisualGenOutput.action``.
+        """
+        return self.executor.action_policy_spec
 
     @property
     def default_params(self) -> "VisualGenParams":

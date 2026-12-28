@@ -81,3 +81,20 @@ the default output canvas is 768×1344 regardless of reference dimensions.
 - **Ulysses attention**: MiniMax-H3 with Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes are rejected at load.
 - **TRTLLM sparse routes**: A per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe (`algorithm: sage_attention`) to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
 - **FastH3**: Supports text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
+
+### Praxis-1 robot action policy
+
+Praxis-1 turns camera frames, robot state and an instruction into a chunk of robot actions.
+[`models/praxis.py`](models/praxis.py) runs one call on a synthetic observation and saves its
+action chunk with its predicted video. `--text_encoder_path` and `--vae_path`
+point it at local copies of the Qwen3.5-2B text encoder and the Wan2.2 VAE.
+
+```bash
+python models/praxis.py --model <checkpoint> --visual_gen_args configs/praxis-1-bf16-1gpu.yaml
+```
+
+`trtllm-serve <checkpoint> --visual_gen_args configs/praxis-1-bf16-1gpu.yaml` serves one call
+per request; see [serve/](serve/README.md#praxis-1-robot-action-policy) for a request.
+
+See the [Praxis-1 notes](../../docs/source/models/visual-generation.md#praxis-1-notes) for
+the observation, `pipeline_config` keys and supported GPUs.

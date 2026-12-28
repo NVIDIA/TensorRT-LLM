@@ -513,6 +513,7 @@ def test_ce_batch_capability_reaches_the_coordinator():
             supports_image_edit=False,
             supports_dynamic_batching=True,
             ref_slot_specs={},
+            action_policy_spec=None,
         )
         client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
         client.lock = asyncio.Lock()

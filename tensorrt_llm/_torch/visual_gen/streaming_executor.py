@@ -611,7 +611,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                                 response.output.get("supports_sessions", False)
                             )
 
-                    self._materialize_response(response)
+                    response = self._received(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(

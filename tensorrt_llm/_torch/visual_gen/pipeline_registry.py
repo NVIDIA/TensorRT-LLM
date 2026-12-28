@@ -37,6 +37,10 @@ the pipeline class plus per-family metadata:
                   class from the config and the resolved checkpoint
                   directory before construction. It replaces
                   ``resolve_variant`` of the registered class.
+  * ``config_types`` — ``type`` or ``model_type`` values of a root
+                       ``config.json`` that identify this family's checkpoints
+                       when they have no Diffusers manifest (for example
+                       Praxis-1 checkpoints).
 
 The dataclass and the registry itself are deliberately private — users go
 through ``VisualGenArgs(model=...)``, ``VisualGen.supported_models()``,
@@ -99,6 +103,7 @@ class _PipelineEntry:
     doc: str = ""
     supports_nvfp4_vae: bool = False
     router: Optional[_PipelineResolver] = None
+    config_types: List[str] = field(default_factory=list)
 
 
 # Keyed by Diffusers ``_class_name`` (from either manifest format). ~3-5 entries
@@ -116,6 +121,7 @@ def register_pipeline(
     doc: str = "",
     supports_nvfp4_vae: bool = False,
     router: Optional[_PipelineResolver] = None,
+    config_types: Optional[List[str]] = None,
 ) -> Callable[[Type["BasePipeline"]], Type["BasePipeline"]]:
     """Register a pipeline class with optional per-family metadata.
 
@@ -151,11 +157,37 @@ def register_pipeline(
             doc=doc,
             supports_nvfp4_vae=supports_nvfp4_vae,
             router=router,
+            config_types=list(config_types or []),
         )
         logger.debug(f"Registered pipeline: {name} -> {cls.__name__}")
         return cls
 
     return decorator
+
+
+def load_registered_root_config(checkpoint_dir: str) -> Optional[tuple[str, dict]]:
+    """``(pipeline name, config)`` when a family registered the root ``config.json``'s type.
+
+    Checkpoints without a Diffusers manifest, such as Praxis-1 checkpoints, name
+    their model in the ``type`` or ``model_type`` field of a root ``config.json``.
+    Only string values name a type.
+    """
+    config_path = os.path.join(checkpoint_dir, "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    try:
+        with open(config_path) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    values = (config.get("type"), config.get("model_type"))
+    declared = {value for value in values if isinstance(value, str)}
+    for name, entry in PIPELINE_REGISTRY.items():
+        if declared & set(entry.config_types):
+            return name, config
+    return None
 
 
 class AutoPipeline:
@@ -239,7 +271,8 @@ class AutoPipeline:
 
         Resolution order:
         1. ``model_index.json`` or ``modular_model_index.json``
-        2. Safetensors metadata (LTX-2 native single-file format)
+        2. A root ``config.json`` whose type a family registered (``config_types``)
+        3. Safetensors metadata (LTX-2 native single-file format)
         """
         index_paths = [
             os.path.join(checkpoint_dir, "model_index.json"),
@@ -279,8 +312,13 @@ class AutoPipeline:
             if "HunyuanVideo15" in class_name:
                 return "HunyuanVideo15Pipeline"
 
+        # 2. Root config.json of a registered non-Diffusers package
+        root = load_registered_root_config(checkpoint_dir)
+        if root is not None:
+            return root[0]
+
         #########################################################
-        # 2. Single-safetensors with embedded metadata (LTX-2 specific)
+        # 3. Single-safetensors with embedded metadata (LTX-2 specific)
         detected = AutoPipeline._detect_from_single_safetensors(checkpoint_dir)
         if detected is not None:
             return detected

@@ -83,6 +83,7 @@ Current supported & tested models:
 4. LTX-2 for video generation with audio (t2v, ti2v)
 5. Qwen-Image for image generation (t2i)
 6. [Cosmos3](#cosmos3-t2v--i2v--v2v--transfer--action--t2av--t2i) for video (t2v, i2v/ti2v, v2v), Transfer, Action, synchronized audio-video (t2av), and image (t2i) generation
+7. [Praxis-1](#praxis-1-robot-action-policy) robot action policy: one policy call per request
 
 ### 1. Synchronous Image Generation (`sync_image_gen.py`)
 
@@ -559,6 +560,42 @@ With the default `"response_format": "url"` the response carries a
   [negative prompt](../models/cosmos3/cosmos3_negative_prompt.json) as
   `negative_prompt` — JSON-shaped prompts are re-parsed, so formatting does not
   matter.
+
+## Praxis-1 robot action policy
+
+Praxis-1 turns camera frames, robot state and an instruction into a chunk of robot actions.
+`text_encoder_path` and `vae_path` in the config's `pipeline_config` locate its text encoder and VAE.
+
+```bash
+trtllm-serve <checkpoint> --visual_gen_args ../configs/praxis-1-bf16-1gpu.yaml
+```
+
+A request is one policy call, the first call of an episode of its own: it reads the current frame
+of each camera. The observation travels in `extra_params` as nested lists. Because no video container
+carries action rows, the response is a safetensors payload holding `action` (`[21, action_dim]`)
+and, when the request sets `return_video`, the predicted `video`.
+
+```python
+import numpy as np
+import requests
+from safetensors.numpy import load
+
+frame = np.zeros((1, 260, 416, 3), np.uint8)  # the current frame of a camera
+body = {
+    "prompt": "Pick up the pen and place it in the bag.",
+    "seed": 0,
+    "extra_params": {
+        "images": {"exterior": frame.tolist(), "wrist": frame.tolist()},  # DROID cameras
+        "state": [[0.4, 0.2, 0.35, 1.0, 0.0, 0.0, 0.0, 0.0]],  # [x, y, z, qw, qx, qy, qz, grip]
+    },
+}
+response = requests.post("http://localhost:8000/v1/videos/sync", json=body)
+response.raise_for_status()
+print(load(response.content)["action"].shape)  # (21, 13)
+```
+
+`VisualGen.action_policy_spec` names the cameras and the state and action layouts of a checkpoint;
+see the [Praxis-1 notes](../../../docs/source/models/visual-generation.md#praxis-1-notes).
 
 ---
 
