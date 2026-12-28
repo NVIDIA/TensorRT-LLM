@@ -441,7 +441,7 @@ def adaln_norm_mod_cute(
     """Blackwell SM100+ CuTe-DSL RMSNorm+AdaLN."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, w, mod)):
         raise ValueError("MiniMax-H3 CuTe-DSL norm_mod does not support autograd")
-    return torch.ops.trtllm.minimax_h3_v2_adaln_norm_mod_cute(
+    return torch.ops.trtllm.minimax_h3_v2_adaln_norm_mod_cute_u8(
         x, w, mod, idx, eps, scale_col, shift_col
     )
 
@@ -505,6 +505,6 @@ def adaln_gate_res_norm_mod_ext_cute(
     """Blackwell SM100+ CuTe-DSL cross-block gate_res_norm_mod_ext."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, a, gate, w, mod)):
         raise ValueError("MiniMax-H3 CuTe-DSL gate_res_norm_mod_ext does not support autograd")
-    return torch.ops.trtllm.minimax_h3_v2_adaln_gate_res_norm_mod_ext_cute(
+    return torch.ops.trtllm.minimax_h3_v2_adaln_gate_res_norm_mod_ext_cute_u8(
         x, a, gate, w, mod, idx, eps, scale_col, shift_col
     )
