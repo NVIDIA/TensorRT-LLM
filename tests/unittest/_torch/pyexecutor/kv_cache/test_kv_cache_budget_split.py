@@ -3327,7 +3327,7 @@ def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
 
     creator = _floor_creator()
     manager = object.__new__(KVCacheManagerV2)
-    manager.requested_gpu_quota = 4 * GB + 1
+    manager.gpu_pool_byte_limit = 4 * GB + 1
     manager.impl = SimpleNamespace(get_quota=lambda level: actual)
     monkeypatch.setattr(kvcm, "_gpu_alloc_granularity", lambda quota: 2 << 20)
     monkeypatch.setattr(util_mod, "_any_rank_failed", lambda failed, mapping: failed or peer_failed)
@@ -3339,3 +3339,28 @@ def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
     # Without the floor nothing is checked.
     creator._is_context_server = lambda: False
     creator._check_kv_floor_quota(manager, None)
+
+
+@pytest.mark.parametrize(
+    ("shares", "peer_failed", "refused"),
+    [((3 * GB, GB), False, False), ((4 * GB, 0), False, True), ((3 * GB, GB), True, True)],
+)
+def test_context_server_floor_refuses_a_zero_byte_cross_share(
+    monkeypatch, shares, peer_failed, refused
+):
+    """Zero sets no byte limit: a cross pool rounded down to zero bytes would
+    size itself from max_tokens alone, outside the floor's budget."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    from tensorrt_llm._errors import ResourceError
+
+    creator = _floor_creator()
+    creator._kv_cache_config = KvCacheConfig(
+        context_server_free_gpu_memory_bytes=40 * GB, max_gpu_total_bytes=4 * GB
+    )
+    monkeypatch.setattr(util_mod, "_any_rank_failed", lambda failed, mapping: failed or peer_failed)
+    configs = [KvCacheConfig(max_gpu_total_bytes=share) for share in shares]
+    if refused:
+        with pytest.raises(ResourceError, match="zero-byte pool"):
+            creator._check_kv_floor_shares(*configs)
+    else:
+        creator._check_kv_floor_shares(*configs)

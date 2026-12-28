@@ -340,6 +340,28 @@ def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own
     assert other._probes.registry_path == str(tmp_path / f"measured-registry-{os.getuid()}.json")
 
 
+def test_an_egm_lend_waits_for_a_writable_registry(tmp_path, logs, monkeypatch):
+    # A late EGM segment can turn out uncharged, which the job's other
+    # servers learn only through the registry: no lend while it takes no writes.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    donor.egm = True
+    lends = []
+    monkeypatch.setattr(donor, "_auto_lend_locked", lambda amount: lends.append(amount))
+
+    def full(*args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(shd.NodeRegistry, "put", full)
+    record = donor._auto_pass()
+    assert record["reason"] == "registry_unwritable" and record["amount"] == 0
+    assert lends == []
+    monkeypatch.undo()
+    donor.egm = False
+    donor.close()
+
+
 def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
     # A donor refreshes its entry only once its late delay and its wait for
     # traffic are over; another job keeps the entry that much longer.

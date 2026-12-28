@@ -4064,7 +4064,7 @@ class KvCacheCreator:
                     "The KV cache budget that "
                     "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
                     f"splits into a zero-byte pool (shares {shares}).")
-        except (ResourceError, ValueError) as error:
+        except (ResourceError, ValueError, ArithmeticError) as error:
             # Every rank reads the same settings, but a budget-dependent
             # branch can reach a settings check on some ranks only.
             split_error = error
@@ -4076,13 +4076,28 @@ class KvCacheCreator:
                 "rank's error.")
         return split
 
+    def _check_kv_floor_shares(self, *configs: KvCacheConfig) -> None:
+        """Fail every rank when the floor's byte budget splits into a zero-byte
+        pool: zero sets no byte limit, so that pool would size itself from
+        max_tokens alone, or a rank would fail alone. Call with the floor active."""
+        budget = self._kv_cache_config.max_gpu_total_bytes or 0
+        shares = [config.max_gpu_total_bytes for config in configs]
+        zero = budget > 0 and any((share or 0) <= 0 for share in shares)
+        if _any_rank_failed(zero, self._mapping):
+            raise ResourceError(
+                "The KV cache budget that "
+                "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
+                "splits into a zero-byte pool on at least one rank "
+                f"(this rank's shares: {shares}).")
+
     def _check_kv_floor_quota(self, *managers: Optional[object]) -> None:
         """Fail every rank when the native allocator raised a KV pool above
-        the budget the free-memory floor left.
+        the byte budget the free-memory floor left it.
 
         The allocator raises a GPU quota below its minimum (one allocation
         unit per pool) to that minimum, which would take memory the floor
-        keeps free. Rounding up to the allocation granularity is allowed.
+        keeps free. Rounding up to the allocation granularity is allowed; a
+        smaller token-derived quota is not compared, only the byte limit.
         """
         if not self._kv_floor_active():
             return
@@ -4090,7 +4105,7 @@ class KvCacheCreator:
                                                    _gpu_alloc_granularity)
         overrun = None
         for manager in managers:
-            requested = getattr(manager, "requested_gpu_quota", None)
+            requested = getattr(manager, "gpu_pool_byte_limit", None)
             if not isinstance(manager, KVCacheManagerV2) or requested is None:
                 continue
             actual = int(manager.impl.get_quota(GPU_LEVEL))
@@ -5167,6 +5182,9 @@ class KvCacheCreator:
         if self._is_encoder_decoder():
             self_kv_cache_config, cross_kv_cache_config = self._split_kv_cache_budget_for_cross(
             )
+            if self._kv_floor_active() and not estimating_kv_cache:
+                self._check_kv_floor_shares(self_kv_cache_config,
+                                            cross_kv_cache_config)
 
         has_separate_one_model_draft = self._should_create_separate_draft_kv_cache(
         )
@@ -5404,6 +5422,9 @@ class KvCacheCreator:
             return False
         if self._llm_args.kv_cache_compression_config is not None:
             return False
+        if self._kv_floor_active():
+            # The floor's pool-minimum check runs on the managers build_managers makes.
+            return False
         if getattr(self._speculative_config, "enable_confidence_scheduling",
                    False):
             return False
@@ -5466,8 +5487,6 @@ class KvCacheCreator:
             return False
         self._max_seq_len = kv_cache_manager.max_seq_len
         kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
-        # Fails startup on every rank together.
-        self._check_kv_floor_quota(kv_cache_manager)
         return True
 
     def teardown_managers(self, resources: Dict) -> None:

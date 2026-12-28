@@ -3247,6 +3247,15 @@ class StoreHostDonor:
                     min_segment=m.min_segment,
                 )
                 record.update(terms, budget=budget, buffer=buffer)
+                if amount > 0 and self.egm:
+                    # An EGM segment can turn out uncharged, which the job's
+                    # other servers learn only through the registry: lend only
+                    # while it takes writes.
+                    try:
+                        self._auto_put()
+                    except (OSError, RuntimeError, ValueError) as error:
+                        amount, reason = 0, "registry_unwritable"
+                        logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
                 if amount > 0:
                     amount, segments = self._auto_lend_locked(amount)
                     record["segments"] = segments

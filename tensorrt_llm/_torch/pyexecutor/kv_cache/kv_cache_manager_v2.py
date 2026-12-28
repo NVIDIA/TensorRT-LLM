@@ -3970,9 +3970,11 @@ class KVCacheManagerV2(BaseResourceManager):
         # across PP ranks, including fixed per-rank costs.
         local_quota = quota
         quota = self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
-        # The native allocator can raise a pool above this to its minimum
-        # quota; callers that bound GPU memory compare the two.
-        self.requested_gpu_quota = int(quota)
+        # The pools' physical byte limit (the byte budget less the buffers
+        # beside the pools), or None without one. The native allocator can
+        # raise a pool above it to its minimum quota; callers that bound GPU
+        # memory compare the two.
+        self.gpu_pool_byte_limit = int(gpu_byte_limit) if gpu_byte_limit < sys.maxsize else None
 
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
@@ -6441,7 +6443,8 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             return False
 
-        self.requested_gpu_quota = int(gpu_quota)
+        # Byte-bounded callers rebuild instead of expanding.
+        self.gpu_pool_byte_limit = None
         final_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         logger.info(
             f"KV cache manager v2 device quota set to {final_gpu_quota / (1 << 30)}GiB "
