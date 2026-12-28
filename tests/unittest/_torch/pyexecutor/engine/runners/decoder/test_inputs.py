@@ -50,6 +50,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     DraftChunkRows,
     HostInputs,
     HostLists,
+    _coalesce_device_mrope_spans,
     _get_context_prompt_lookahead_token,
     _zero_fill_row_spans,
 )
@@ -1321,6 +1322,56 @@ def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
 
 
 class DecoderInputPreparerTestCase(unittest.TestCase):
+    def test_mrope_adjacent_device_spans_preserve_positions_and_metadata(self) -> None:
+        config = decoder_config(max_batch_size=4, max_num_tokens=32, use_mrope=True)
+        preparer = input_preparer(
+            config,
+            model=DummyModel(torch.half, rope_scaling={"type": "mrope"}),
+            buffers=DecoderInputBuffers.for_config(config, False),
+        )
+        first = torch.arange(18, dtype=torch.int32, device="cuda").view(3, 1, 6)[:, :, ::2]
+        second = (
+            torch.tensor([50, 51, 52, 999], dtype=torch.int32, device="cuda")
+            .view(1, 1, 4)
+            .expand(3, 1, 4)
+        )
+        cpu = torch.full((3, 1, 1), 70, dtype=torch.int32, device="cpu")
+        tail = torch.full((3, 1, 2), 80, dtype=torch.int64, device="cuda")
+        last = torch.full((3, 1, 1), 82, dtype=torch.int32, device="cuda")
+        spans = [(0, 3, first), (3, 6, second), (7, 8, cpu), (8, 10, tail), (10, 11, last)]
+        merged = list(_coalesce_device_mrope_spans(spans))
+        self.assertEqual([(s, e) for s, e, _ in merged], [(0, 6), (7, 8), (8, 10), (10, 11)])
+        self.assertIs(merged[1][2], cpu)
+        self.assertIs(merged[2][2], tail)
+        host = HostInputs(
+            use_mrope=True,
+            mrope_dummy_seq_slot=config.num_seq_slots,
+            extra_inputs=preparer._new_extra_inputs(),
+            context_prompt_lookahead=None,
+        )
+        host.lists.position_ids.extend(range(11))
+        host.lists.mrope_position_ids.extend(spans)
+        host.total_num_tokens = 11
+        positions = preparer._buffers.mrope_position_ids_cuda
+        assert positions is not None
+        positions.fill_(123)
+        preparer._copy_position_ids_to_device(host)
+        expected = (
+            torch.arange(11, dtype=torch.int32, device="cuda")
+            .view(1, 1, 11)
+            .expand(3, 1, 11)
+            .clone()
+        )
+        for start, end, source in spans:
+            expected[:, :, start:end].copy_(source[:, :, : end - start])
+        torch.testing.assert_close(positions[:, :, :11], expected, atol=0, rtol=0)
+        self.assertTrue(torch.all(positions[:, :, 11:] == 123).item())
+        self.assertEqual(
+            [(s, e) for s, e, _ in host.lists.mrope_position_ids], [(s, e) for s, e, _ in spans]
+        )
+        for got, original in zip(host.lists.mrope_position_ids, spans):
+            self.assertIs(got[2], original[2])
+
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
             for maybe_graph in (False, True):
