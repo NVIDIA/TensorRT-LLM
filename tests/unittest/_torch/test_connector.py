@@ -274,11 +274,6 @@ def _order_test_request(request_id):
     req.is_generation_only_request = False
     req.is_dummy_request = False
     req.py_num_connector_matched_tokens = 0
-    req.cache_salt = None
-    req.get_tokens.return_value = [1, 2, 3]
-    req.prompt_len = 3
-    req.multimodal_hashes = None
-    req.lora_task_id = None
     return req
 
 
@@ -302,8 +297,8 @@ def test_a_per_request_call_out_of_step_with_the_leader_fails_at_once(
         with pytest.raises(RuntimeError) as error:
             manager.query_num_new_matched_tokens(req, 0)
         message = str(error.value)
-        assert "rank 0 broadcast call #1 query for (1, 0, " in message
-        assert "rank 1 made call #1 query for (2, 0, " in message
+        assert "rank 0 broadcast call #1 query for (1, 0)" in message
+        assert "rank 1 made call #1 query for (2, 0)" in message
         assert manager.new_async_requests.loading_ids == set()
 
     run_across_mpi(mpi_pool_executor, test, 2)
@@ -329,14 +324,14 @@ def test_a_skipped_leader_call_is_reported_by_call_site(mpi_pool_executor):
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize(
     "diverge",
-    [None, "allocation", "committed", "salt", "image", "new_block_ids"])
+    [None, "allocation", "committed", "new_block_ids", "empty_batch"])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
     """The leader's metadata writes every rank's load into the page slots the
     leader allocated. A follower whose own slots differ (here request 1 got
-    slot 1 instead of 0), that committed another connector token count, or
-    whose request carries another cache salt or image, fails before it binds,
-    so no load or save is started into another request's pages.
+    slot 1 instead of 0), that committed another connector token count for
+    them, or that scheduled nothing, fails before it binds, so no load or save
+    is started into another request's pages.
     """
 
     def test():
@@ -353,10 +348,13 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         req = _order_test_request(1)
         req.py_num_connector_matched_tokens = (
             128 if follower and diverge == "committed" else 64)
-        req.cache_salt = "tenant-b" if follower and diverge == "salt" else "tenant-a"
-        req.multimodal_hashes = [
-            [7] * 8
-        ] if follower and diverge == "image" else [[6] * 8]
+        if follower and diverge == "empty_batch":
+            # Nothing scheduled here while the leader binds a batch: the
+            # follower still enters the broadcast and fails.
+            with pytest.raises(RuntimeError, match="handle_metadata"):
+                manager.handle_metadata()
+            worker.bind_connector_meta.assert_not_called()
+            return
         manager.update_state_after_alloc(req, [], [[slot]])
         block = 9 if follower and diverge == "new_block_ids" else 8
         manager.set_scheduler_output(
@@ -400,27 +398,6 @@ def test_request_finished_checks_the_save_source_pages(mpi_pool_executor):
                            match="request_finished for \\(1, \\(3,\\)\\)"):
             manager.request_finished(req, pages)
         assert 1 not in manager.new_async_requests.saving
-
-    run_across_mpi(mpi_pool_executor, test, 2)
-
-
-@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-def test_a_query_for_another_prompt_fails_at_once(mpi_pool_executor):
-    """Same request id and position, another cache salt on the follower: it
-    must not take the leader's answer, which names another prefix."""
-
-    def test():
-        scheduler = _order_test_scheduler() if mpi_rank() == 0 else None
-        manager = KvCacheConnectorManager(MagicMock(), scheduler=scheduler)
-        req = _order_test_request(1)
-        req.cache_salt = "tenant-b" if mpi_rank() == 1 else "tenant-a"
-        if mpi_rank() == 0:
-            assert manager.query_num_new_matched_tokens(req, 0) == (128, True)
-            return
-        with pytest.raises(RuntimeError,
-                           match="out of step with the TP leader"):
-            manager.query_num_new_matched_tokens(req, 0)
-        assert manager.new_async_requests.loading_ids == set()
 
     run_across_mpi(mpi_pool_executor, test, 2)
 
