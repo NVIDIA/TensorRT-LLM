@@ -6163,6 +6163,7 @@ def _run_mla_decode_body(
             )
             while not _try_wait_cluster(pv_full_mbar.subview(last_pv_slot), last_pv_phase):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             if cutlass.const_expr(store_split and packed_query_heads > 0):
                 if packed_single_task:
                     _store_final_o_from_tmem(

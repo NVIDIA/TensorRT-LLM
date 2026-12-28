@@ -5057,6 +5057,7 @@ def _run_mla_decode_body(
             )
             while not _try_wait_cluster(pv_full_mbar.subview(last_pv_slot), last_pv_phase):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             _store_final_o_from_tmem(
                 mC_mnl,
                 mAccum_mnl,
