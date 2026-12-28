@@ -444,6 +444,63 @@ def test_qwen_top_k_boundary():
 
 
 @skip_not_sm100
+def test_qwen_packed_filter_direct_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The packed H4 Qwen filter ranks keys across the K512 boundary."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        api as prefill_api,
+    )
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        fp8_qwen_packed_filter,
+    )
+
+    # Observe the real filter constructor even if a previous test warmed the compile cache.
+    monkeypatch.setattr(prefill_api, "compile_filter", prefill_api.compile_filter.__wrapped__)
+    packed_filter = Mock(wraps=fp8_qwen_packed_filter.FP8PrefillMQALogitsKernel)
+    monkeypatch.setattr(fp8_qwen_packed_filter, "FP8PrefillMQALogitsKernel", packed_filter)
+
+    _, top_k, ratio = CONFIGS["qwen"]
+    num_q, kv_prefix = 8, 2044
+    logits_dtype = torch.float16
+    inputs = _make_inputs("qwen", num_q, kv_prefix, seed=16)
+    # Avoid ties at zero after ReLU: the 513-key row must drop one interior key.
+    inputs.q = _fp8(inputs.q.float().abs())
+    keys = inputs.k.float().abs()
+    keys[top_k // 2].zero_()
+    inputs.k = _fp8(keys)
+    starts = torch.zeros((num_q,), dtype=torch.int32, device="cuda")
+    ends = _causal_ends(num_q, kv_prefix, ratio).int()
+    assert set(ends.tolist()) == {top_k - 1, top_k, top_k + 1}
+
+    op = ThrowawayTopK(
+        inputs.q,
+        inputs.k,
+        inputs.weights,
+        starts,
+        ends,
+        k_scale=inputs.k_scale,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+        model_config=QWEN_MODEL_CONFIG,
+        math_mode="relu_fast",
+        compression_ratio=ratio,
+    )
+    assert op._backend.packed and op._backend.candidates.dtype == torch.int32
+    packed_filter.assert_called_once()
+    _assert_valid_topk(
+        op.run(),
+        inputs,
+        ends,
+        top_k,
+        "direct Qwen H4 FP8 packed filter",
+        logits_dtype=logits_dtype,
+        starts=starts,
+    )
+
+
+@skip_not_sm100
 @pytest.mark.parametrize("qkv", ["fp8", "mxfp4"])
 @pytest.mark.parametrize("num_q,kv_prefix", [(1, 0), (1, 5000), (3, 100), (7, 9000)])
 def test_tiny_query_counts(qkv, num_q, kv_prefix):

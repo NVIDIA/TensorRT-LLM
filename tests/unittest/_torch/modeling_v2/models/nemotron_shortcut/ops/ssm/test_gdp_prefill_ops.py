@@ -580,7 +580,8 @@ def test_gdp_ordered_prefill_cells(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_chunked_prefill.CELLS, ids=lambda c: c.why)
@@ -848,7 +849,8 @@ def test_gdp_replay_bookkeeping_kernels():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_replay_decode_op.CELLS, ids=lambda c: c.why)
@@ -1034,7 +1036,8 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_replay_decode_partial_accept_and_flush():
@@ -1161,8 +1164,9 @@ def test_gdp_replay_decode_partial_accept_and_flush():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="Requires sm_100 or sm_103 GPU",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="Requires sm_100, sm_103, or sm_107 GPU",
 )
 def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     """Verify T=3 <-> T=1 switching, flush boundaries, T=1 warmup, and CUDA Graph capture."""
@@ -1604,3 +1608,28 @@ def test_gdp_replay_launcher_releases_caller_seed_storage():
     assert torch.isfinite(state_b1).all()
     assert torch.equal(state_b1, state_b2)
     assert not torch.equal(state_b1, state_c)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sm107_chunked_prefill_declines_stream_capture_without_pool_mutation(monkeypatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm import (
+        gdp_chunked as gc,
+    )
+
+    dev = torch.device("cuda")
+    q = torch.zeros((4, 4, 128), dtype=torch.bfloat16, device=dev)
+    k = torch.zeros((4, 2, 4, 128), dtype=torch.bfloat16, device=dev)
+    v = torch.zeros((4, 2, 4, 64), dtype=torch.bfloat16, device=dev)
+    ld = -torch.ones((4, 4), dtype=torch.float32, device=dev)
+    beta = torch.full((4, 2, 4), 0.5, dtype=torch.bfloat16, device=dev)
+    pool = torch.ones((2, 4, 64, 128), dtype=torch.float32, device=dev)
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    resumed = torch.tensor([False], dtype=torch.bool, device=dev)
+    cu = torch.tensor([0, 4], dtype=torch.int32, device=dev)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 7))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert not gc.supports_chunked_prefill(q, k, v, ld, beta, pool, 4)
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        gc.chunked_prefill(q, k, v, ld, beta, pool, slots, resumed, cu)
+    assert float(pool.min().item()) == 1.0

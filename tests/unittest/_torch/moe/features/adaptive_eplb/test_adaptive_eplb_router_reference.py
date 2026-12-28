@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Host reference of the adaptive balancer's dispatch-router route (:mod:`adaptive_route_host`)."""
+"""Host reference of the adaptive balancer's dispatch-router route (:mod:`adaptive_route_host`).
+
+This module contains no tests. The ``test_`` prefix lets CBTS find direct importers.
+"""
 
 from __future__ import annotations
 

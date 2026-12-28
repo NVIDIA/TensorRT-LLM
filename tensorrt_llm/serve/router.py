@@ -1056,6 +1056,14 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         # token weight by disaggregated request ID until /finish arrives.
         self._coord_request_tokens: dict[int, int] = {}
 
+    @property
+    def unweighted_singleton(self) -> Optional[str]:
+        """Only plain load balancing has no other placement policy to run."""
+        if (type(self) is LoadBalancingRouter and not self._use_tokens
+                and len(self.servers) == 1):
+            return self.servers[0]
+        return None
+
     def _on_servers_updated(self, old_servers, new_servers):
         new_state = {}
         for server in new_servers:
@@ -3320,6 +3328,10 @@ class ReservationNotFoundError(ValueError):
 KeyedRouter = LoadBalancingRouter | KvCacheAwareRouter | ConversationRouter
 
 
+class UnreservedGenerationServer(str):
+    """Address for one dispatch that holds no lease, including its HTTP retries."""
+
+
 class CoordinatorDelegatingRouter(Router):
     """Worker-side Router that delegates placement to the disagg coordinator.
 
@@ -3396,6 +3408,7 @@ class CoordinatorDelegatingRouter(Router):
         self._finish_batch_lat = PeriodicLatencyLogger(
             f"client.finish_batch[{role}]")
         self._batch_finish_supported = True
+        self._local_generation: Optional[tuple[str, Callable[[], bool]]] = None
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -3481,6 +3494,26 @@ class CoordinatorDelegatingRouter(Router):
                 f"delegated {self._role} routing requires a disagg request id "
                 "(disagg_request_id/ctx_request_id) on the request")
         return rid
+
+    def set_local_generation(self, server: Optional[str],
+                             owner_alive: Callable[[], bool]) -> None:
+        """A missing server withdraws the grant even if the pool is unchanged."""
+        self._local_generation = (server, owner_alive) if server else None
+
+    def local_generation_server(
+            self, exclude_server: Optional[str]
+    ) -> Optional[UnreservedGenerationServer]:
+        """Only address-only dispatch may bypass a coordinator reservation."""
+        if (self._local_generation is None or self._role != "generation"
+                or self._predict_output_length or self.pooled
+                or not isinstance(self._local, LoadBalancingRouter)):
+            return None
+        server, owner_alive = self._local_generation
+        if (server == exclude_server
+                or server != self._local.unweighted_singleton
+                or not owner_alive()):
+            return None
+        return UnreservedGenerationServer(server)
 
     async def get_next_server(self,
                               request: OpenAIRequest,

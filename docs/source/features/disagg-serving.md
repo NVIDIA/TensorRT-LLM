@@ -353,7 +353,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 The two roles split as follows:
 
 - **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
-- **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
+- **Fleet workers** — Each worker runs a disaggregated server and shares the public port through `SO_REUSEPORT`. The kernel distributes connections across workers. Each worker computes routing keys locally and delegates shared placement decisions to the coordinator over HTTP. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
 
@@ -369,7 +369,16 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` remains local to each worker and does not make a coordinator round-trip.
+The coordinator handles `load_balancing`, `kv_cache_aware`, and `conversation` placement across workers. Each worker handles `round_robin` locally.
+
+By default, every `load_balancing` placement goes through the coordinator.
+To skip generation reservations for context-first requests, set `TRTLLM_DISAGG_LOCAL_GENERATION=1` on the implicit fleet launcher.
+This requires the launcher's private Unix socket and one static, unweighted generation server.
+Discovery, seat limits, output length prediction, and requests that exclude the server keep delegated placement.
+TCP fleets, external coordinators, direct router calls, and generation-first requests also keep delegated placement.
+
+Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do not appear in coordinator reservation counts.
+A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
 #### Generation admission by predicted output length

@@ -19,7 +19,7 @@ Most are NVVM dialect ops or LLVM NVVM intrinsics. This is the only module with 
 
 from __future__ import annotations
 
-from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm, vector
 from cutlass.cutlass_dsl import T as IRT
@@ -80,8 +80,22 @@ def _pack(convert, element, lo, hi, rbits, loc, ip):
 
 @dsl_user_op
 def pack_f16x2_rs(lo: Float32, hi: Float32, rbits: Uint32, *, loc=None, ip=None) -> Uint32:
-    """cvt.rs.f16x2.f32 (stochastic rounding, sm_100a / sm_103a): lo rounded with rbits[12:0], hi with rbits[28:16]."""
-    return _pack(nvvm.convert_f32x2_to_f16x2, Float16, lo, hi, rbits, loc, ip)
+    """Stochastic round f32x2 to f16x2 (sm_100a / sm_103a / sm_107a) using rbits."""
+    r = llvm.inline_asm(
+        IRT.i32(),
+        [
+            Float32(hi).ir_value(loc=loc, ip=ip),
+            Float32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(rbits).ir_value(loc=loc, ip=ip),
+        ],
+        "cvt.rs.f16x2.f32 $0, $1, $2, $3;",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(r)
 
 
 @dsl_user_op
@@ -92,9 +106,22 @@ def pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def pack_bf16x2_rs(lo: Float32, hi: Float32, rbits: Uint32, *, loc=None, ip=None) -> Uint32:
-    """cvt.rs.bf16x2.f32 (stochastic rounding, sm_100a / sm_103a): lo rounded with rbits[15:0], hi with rbits[31:16]
-    (16 dropped mantissa bits per value)."""
-    return _pack(nvvm.convert_f32x2_to_bf16x2, BFloat16, lo, hi, rbits, loc, ip)
+    """Stochastic round f32x2 to bf16x2 (sm_100a / sm_103a / sm_107a) using rbits."""
+    r = llvm.inline_asm(
+        IRT.i32(),
+        [
+            Float32(hi).ir_value(loc=loc, ip=ip),
+            Float32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(rbits).ir_value(loc=loc, ip=ip),
+        ],
+        "cvt.rs.bf16x2.f32 $0, $1, $2, $3;",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(r)
 
 
 @dsl_user_op

@@ -43,7 +43,7 @@ def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
 class GdpReplayDecode(OpWrapper):
     """Fused conv + gate + replay recurrence + gated RMSNorm decode op."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="MTP speculative replay decode with active and inactive (-1) slots",

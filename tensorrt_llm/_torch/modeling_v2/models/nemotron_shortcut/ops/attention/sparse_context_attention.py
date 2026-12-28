@@ -72,7 +72,7 @@ class SparseContextAttention(OpWrapper):
     ``kv_scale_quant_orig[1]`` and ``kv_scale_quant_orig[2]``, and writes BF16 ``output``.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

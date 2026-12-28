@@ -3219,6 +3219,24 @@ def test_post_collapse_norm(quant):
     assert torch.equal(sf[index], ref_sf.view(torch.uint8).reshape(-1)[index])
 
 
+@pytest.mark.cpu_only
+def test_plain_mxfp8_vector_selection(monkeypatch) -> None:
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 152)
+    monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: True)
+    for rows in (608, 624, 768, 769, 912, 928):
+        expected = 2 if rows in (624, 768, 912) else 4
+        assert mhc_lowm._vectors(rows, 5120, allow_rms_reorder=True) == expected
+        assert mhc_lowm._vectors(rows, 5120) == 4
+    assert mhc_lowm._vectors(768, 4096, allow_rms_reorder=True) == 4
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 148)
+    assert mhc_lowm._vectors(768, 5120, allow_rms_reorder=True) == 4
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 152)
+    monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+    assert mhc_lowm._vectors(768, 5120, allow_rms_reorder=True) == 4
+
+
 @skip_pre_blackwell
 def test_post_collapse_norm_lossless_fold_bitwise() -> None:
     """Lossless ``MoeSharedAdd`` and BF16 ``MoeCombinePlane`` folds match ``finalize()`` bitwise
@@ -4146,13 +4164,22 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
-@pytest.mark.parametrize("num_tokens", [960])
+@pytest.mark.parametrize("num_tokens", [768, 960])
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
     """Above 64 rows the split boundary's coefficient half is one CuTe DSL launch with the stream
     boundary's coefficients, up to the FP32 summation order on tcgen05 (from 512 rows on
     SM100/SM103); the whole split boundary matches the fused one (residual bit-exact, layer_input
     within one BF16 ulp, its MXFP8 copy the native quantizer's), and its collapse-only form matches
-    the stream boundary."""
+    the stream boundary.
+
+    Check the vector width at 768 and 960 rows. At 768 rows, replicated and folded inputs
+    must match the default four-vector result bit for bit.
+    """
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    if num_tokens == 768 and not (mhc_lowm._sm103_mhc_supported() and mhc_lowm._sm_count() == 152):
+        pytest.skip("the two-vector case requires SM103 mHC support and 152 SMs")
+
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     kernel = hyper_connection._boundary_kernel(torch.device("cuda"), V41_REAL_HIDDEN_SIZE)
     if not module.coefficient_kernel_ready(num_tokens):
@@ -4165,9 +4192,31 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
     args = (x_prev, residual_prev, post_prev, comb_prev, pre_prev, norm_w, 1e-6)
 
     fused = module.fused_hc_lagged(*args)
-    split = module.split_hc_lagged(*args, mxfp8=True)
+    with monkeypatch.context() as mp:
+        compile_norm = Mock(wraps=mhc_lowm._compiled_post_collapse_norm)
+        mp.setattr(mhc_lowm, "_compiled_post_collapse_norm", compile_norm)
+        split = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
+        assert compile_norm.call_args.kwargs["vectors"] == (2 if num_tokens == 768 else 4)
+        mp.setattr(module, "replicated", True)
+        replica = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
+        assert compile_norm.call_args.kwargs["vectors"] == 4
+        assert torch.equal(split[0], replica[0])
+        _assert_bf16_within_one_ulp(split[4], replica[4], "replicated layer_input")
+        if num_tokens == 768:
+            mp.setattr(module, "replicated", False)
+            add = mhc_lowm.MoeSharedAdd(x_prev, torch.zeros_like(x_prev))
+            folded = module.split_hc_lagged(add, *args[1:], mxfp8=True, allow_rms_reorder=True)
+            assert compile_norm.call_args.kwargs["vectors"] == 4
+            plain = module.split_hc_lagged(add.finalize(), *args[1:], mxfp8=True)
+            for result in (folded, replica):
+                for lhs, rhs in zip(
+                    (result[0], result[4], *result[6]), (plain[0], plain[4], *plain[6])
+                ):
+                    assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
     # Reading the residual after the dependency wait (an FFN entry behind mega_mhc) changes no bit.
-    late = module.split_hc_lagged(*args, mxfp8=True, residual_after_wait=True)
+    late = module.split_hc_lagged(
+        *args, mxfp8=True, residual_after_wait=True, allow_rms_reorder=True
+    )
     for got, want in zip(late[:5], split[:5]):
         assert torch.equal(got, want)
     assert torch.equal(split[0], fused[0])

@@ -56,7 +56,7 @@ def gdp_prefill_reference(
 class GdpOrderedPrefill(OpWrapper):
     """Ordered Householder recurrent GDP prefill with per-slot FP32 state updates."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="mixed fresh and resumed sequences",

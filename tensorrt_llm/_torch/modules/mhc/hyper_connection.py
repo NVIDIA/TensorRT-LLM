@@ -1052,6 +1052,7 @@ class mHC(nn.Module):
         coefficients_release_after_wait: bool = False,
         l2_prefetch: tuple = (),
         skip_bf16: bool = False,
+        allow_rms_reorder: bool = False,
     ) -> tuple:
         """Lagged boundary as a critical half and a coefficient half (decode-sized M).
 
@@ -1072,6 +1073,9 @@ class mHC(nn.Module):
         With ``allreduce`` (a :class:`~.mhc_lowm.LamportAllReduce`), ``x_prev`` is this rank's
         tensor-parallel partial sum and the critical half all-reduces it in the same launch; it
         also reads the ``l2_prefetch`` tensors into L2 (see ``mhc_allreduce_post_collapse_norm``).
+        With ``allow_rms_reorder``, plain MXFP8 inputs can use a different FP32 reduction tree.
+        Replicated TP streams keep the default order so that plain and folded inputs give
+        bitwise identical results.
 
         Returns ``(residual, pre, post, comb, layer_input, coeff_event)``; ``residual`` is
         ``residual_prev`` itself when ``x_prev`` is None. ``mxfp8`` appends ``layer_input``'s
@@ -1141,6 +1145,7 @@ class mHC(nn.Module):
                 l2_prefetch=l2_prefetch,
                 skip_bf16=skip_bf16,
                 streamk_layout=streamk_layout,
+                allow_rms_reorder=allow_rms_reorder and not self.replicated,
             )
         if nvfp4_scale is not None:
             (fp4, scales), quantized = quantized[0], ()
