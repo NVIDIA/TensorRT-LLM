@@ -1379,18 +1379,30 @@ class RADIOVisionModel(PreTrainedModel):
             "kv_scales",
             "inv_kv_scales",
         })
+
+        def _has_renamed_key(prefix: str, param_name: str) -> bool:
+            candidates = (("weight_scale", "weight_scale_inv")
+                          if param_name == "weight_scale" else (param_name, ))
+            return any(f"{prefix}.{cand}" in renamed_weights
+                       for cand in candidates)
+
         missing_block_keys = []
         for m in deferred_block_keys:
             rel_key = modeling_utils.strip_torch_compile_wrapper(
                 m[len('model.'):])
-            if rel_key.rsplit('.', 1)[-1] in optional_block_params:
+            param_name = rel_key.rsplit('.', 1)[-1]
+            if param_name in optional_block_params:
                 continue
             parts = rel_key.rsplit('.', 2)
             if (len(parts) == 3
                     and parts[1] in modeling_utils.FUSED_MODULE_COMPONENTS):
                 components = modeling_utils.FUSED_MODULE_COMPONENTS[parts[1]]
-                if not all(f"{parts[0]}.{comp}.{parts[2]}" in renamed_weights
-                           for comp in components):
+                if not all(
+                        _has_renamed_key(f"{parts[0]}.{comp}", parts[2])
+                        for comp in components):
+                    missing_block_keys.append(m)
+            elif '.' in rel_key:
+                if not _has_renamed_key(rel_key.rsplit('.', 1)[0], param_name):
                     missing_block_keys.append(m)
             elif rel_key not in renamed_weights:
                 missing_block_keys.append(m)

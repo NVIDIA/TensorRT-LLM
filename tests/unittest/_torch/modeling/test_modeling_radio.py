@@ -485,6 +485,7 @@ def _make_stub_radio_loader(
     fused_qkv: bool = False,
     wrap_orig_mod: bool = False,
     include_fp8_scales: bool = False,
+    include_fused_weight_scale: bool = False,
 ):
     from types import SimpleNamespace
 
@@ -495,6 +496,8 @@ def _make_stub_radio_loader(
                 self.qkv_proj = torch.nn.Linear(2, 6, bias=False)
                 with torch.no_grad():
                     self.qkv_proj.weight.fill_(1.0)
+                if include_fused_weight_scale:
+                    self.qkv_proj.weight_scale = torch.nn.Parameter(torch.tensor(1.0))
             else:
                 self.q_proj = torch.nn.Linear(2, 2, bias=False)
                 self.k_proj = torch.nn.Linear(2, 2, bias=False)
@@ -714,4 +717,61 @@ def test_radio_load_weights_allows_omitted_fp8_derived_and_optional_scales():
             ValueError, match=r"model\.blocks\.0\.attn\.o_proj\.weight_scale"
         ):
             loader.load_weights(base_weights)
+        impl.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_radio_load_weights_accepts_weight_scale_inv_alias():
+    loader = _make_stub_radio_loader(
+        fused_qkv=True, include_fp8_scales=True, include_fused_weight_scale=True
+    )
+    qkv = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+    base_weights = {
+        "radio_model.model.blocks.0.norm1.weight": torch.ones(2),
+        "radio_model.model.blocks.0.norm1.bias": torch.zeros(2),
+        "radio_model.model.blocks.0.attn.qkv.weight": qkv,
+        "radio_model.model.blocks.0.attn.proj.weight": torch.full((2, 2), 9.0),
+    }
+
+    # Alias-only weight_scale_inv satisfies both standalone and fused weight_scale.
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        loader.load_weights(
+            {
+                **base_weights,
+                "radio_model.model.blocks.0.attn.proj.weight_scale_inv": torch.tensor(1.0),
+                "radio_model.model.blocks.0.attn.q_proj.weight_scale_inv": torch.tensor(1.0),
+                "radio_model.model.blocks.0.attn.k_proj.weight_scale_inv": torch.tensor(1.0),
+                "radio_model.model.blocks.0.attn.v_proj.weight_scale_inv": torch.tensor(1.0),
+            }
+        )
+        impl.assert_called_once()
+
+    # Partial fused weight_scale_inv (missing v_proj scale) must still fail loudly.
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(
+            ValueError, match=r"model\.blocks\.0\.attn\.qkv_proj\.weight_scale"
+        ):
+            loader.load_weights(
+                {
+                    **base_weights,
+                    "radio_model.model.blocks.0.attn.proj.weight_scale_inv": torch.tensor(1.0),
+                    "radio_model.model.blocks.0.attn.q_proj.weight_scale_inv": torch.tensor(1.0),
+                    "radio_model.model.blocks.0.attn.k_proj.weight_scale_inv": torch.tensor(1.0),
+                }
+            )
+        impl.assert_not_called()
+
+    # Omitting both weight_scale and weight_scale_inv on standalone o_proj must fail.
+    with mock.patch.object(modeling_radio.modeling_utils, "_load_weights_impl") as impl:
+        with pytest.raises(
+            ValueError, match=r"model\.blocks\.0\.attn\.o_proj\.weight_scale"
+        ):
+            loader.load_weights(
+                {
+                    **base_weights,
+                    "radio_model.model.blocks.0.attn.q_proj.weight_scale_inv": torch.tensor(1.0),
+                    "radio_model.model.blocks.0.attn.k_proj.weight_scale_inv": torch.tensor(1.0),
+                    "radio_model.model.blocks.0.attn.v_proj.weight_scale_inv": torch.tensor(1.0),
+                }
+            )
         impl.assert_not_called()
