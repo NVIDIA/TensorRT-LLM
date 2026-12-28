@@ -571,7 +571,7 @@ index add47977..f03ea39c 100644
      return true;
  }
 diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
-index e3b5960e..0ce073f3 100644
+index e3b5960e..fe56a0f3 100644
 --- a/mooncake-store/src/master_service.cpp
 +++ b/mooncake-store/src/master_service.cpp
 @@ -2,6 +2,7 @@
@@ -709,7 +709,7 @@ index e3b5960e..0ce073f3 100644
  
      for (size_t i = 0; i < tasks.size(); ++i) {
          const auto& task = tasks[i];
-@@ -8208,6 +8278,56 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8208,6 +8278,66 @@ auto MasterService::NotifyOffloadSuccess(
              MetadataAccessorRW accessor(this, request_object_id);
              if (accessor.Exists()) {
                  auto& offloading_task = accessor.GetState().offloading_task;
@@ -743,7 +743,17 @@ index e3b5960e..0ce073f3 100644
 +                                           offloading_task->mirror_clients.end(),
 +                                           *owner) !=
 +                                     offloading_task->mirror_clients.end();
-+                    if (owner && *owner != client_id && !owner_waited_on &&
++                    if (owner && *owner != client_id && owner_waited_on) {
++                        // The owner already persists the page (an earlier
++                        // requeue): this destination drops out, and the task
++                        // and its source pin stay for the owner.
++                        auto& mirrors = offloading_task->mirror_clients;
++                        mirrors.erase(std::remove(mirrors.begin(),
++                                                  mirrors.end(), client_id),
++                                      mirrors.end());
++                        continue;
++                    }
++                    if (owner && *owner != client_id &&
 +                        local_ssd_manager_.IsCold(*owner) &&
 +                        local_ssd_manager_.IsServing(*owner) &&
 +                        local_ssd_manager_.EnqueueOffload(
@@ -766,7 +776,7 @@ index e3b5960e..0ce073f3 100644
                  if (offloading_task) {
                      auto source = accessor.Get().GetReplicaByID(
                          offloading_task->source_id);
-@@ -8359,6 +8479,199 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8359,6 +8489,199 @@ auto MasterService::NotifyOffloadSuccess(
      return {};
  }
  
@@ -966,7 +976,7 @@ index e3b5960e..0ce073f3 100644
  tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
      const ObjectIdentity& object_id, Replica& replica,
      std::vector<UUID>* mirror_clients) {
-@@ -8414,12 +8727,320 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8414,12 +8737,320 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
          }
          const int64_t size =
              source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
@@ -1293,7 +1303,7 @@ index e3b5960e..0ce073f3 100644
          if (err == ErrorCode::SEGMENT_NOT_FOUND) {
              return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
          }
-@@ -8431,9 +9052,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8431,9 +9062,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
              return tl::make_unexpected(err);
          }
          if (mirror_clients != nullptr) {
@@ -1305,7 +1315,7 @@ index e3b5960e..0ce073f3 100644
          any_enqueued = true;
      }
      // Every segment name was nullopt (or EnqueueOffload found no usable
-@@ -8816,7 +9437,22 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
+@@ -8816,7 +9447,22 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
      // pressure. The check is best-effort (state can change between this
      // sample and the actual allocation in PromotionAllocStart).
      const double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
@@ -1329,7 +1339,7 @@ index e3b5960e..0ce073f3 100644
          MasterMetricManager::instance().inc_promotion_rejected_watermark();
          if (record_candidate && !force) {
              MetadataAccessorRW accessor(this, object_id);
-@@ -9149,6 +9785,13 @@ auto MasterService::PromotionAllocStart(
+@@ -9149,6 +9795,13 @@ auto MasterService::PromotionAllocStart(
      auto allocation_result = allocation_strategy_->Allocate(
          allocator_snapshot, size, config.replica_num, preferred_segments);
      if (!allocation_result) {
@@ -1343,7 +1353,7 @@ index e3b5960e..0ce073f3 100644
          return tl::make_unexpected(allocation_result.error());
      }
      staged_replicas = std::move(allocation_result.value());
-@@ -9789,6 +10432,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
+@@ -9789,6 +10442,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
          eviction::Scope::All(),
          eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound});
