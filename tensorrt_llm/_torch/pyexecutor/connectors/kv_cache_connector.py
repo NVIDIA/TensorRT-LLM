@@ -1343,9 +1343,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             raise RuntimeError(
                 f"KV connector rank {mpi_rank()} is out of step with the TP leader: "
                 f"rank 0 broadcast call #{leader[0]} {leader[1] or '?'} for {leader[2]!r}, "
-                f"rank {mpi_rank()} made call #{local[0]} {local[1] or '?'} for {local[2]!r}. "
-                "The ranks no longer pair their connector calls, so this rank would act "
-                "on the leader's answer for another call."
+                f"rank {mpi_rank()} made call #{local[0]} {local[1] or '?'} for {local[2]!r}; "
+                "it would act on the leader's answer for another call."
             )
         return res
 
@@ -2144,14 +2143,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         metadata = self._run_on_leader(
             lambda: None if output is None else self.scheduler.build_connector_meta(output),
             site="handle_metadata",
-            key=lambda: (
-                None
-                if output is None
-                else (
-                    _scheduler_output_key(output, self._reported_allocations),
-                    self._scheduled_order,
-                )
-            ),
+            key=lambda: output
+            and (_scheduler_output_key(output, self._reported_allocations), self._scheduled_order),
         )
         if output is None:
             return

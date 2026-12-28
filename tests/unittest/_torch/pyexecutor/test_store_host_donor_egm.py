@@ -278,7 +278,9 @@ def test_ssd_tier_is_reserved_per_owner_in_proportion_to_its_segment(ssd_root, l
     driver = Driver(node, {0: 10**15, 1: 10**15})
     donor = make_donor([], node, driver, ssd_tier=ssd_root)
     # The 4 GiB staging buffer is checked with the segment: 100 + 4 GiB plus
-    # the 1 GiB headroom fits the socket, 101 + 4 GiB does not.
+    # the 1 GiB headroom fits the socket, 101 + 4 GiB does not, and the late
+    # sizing asks for the largest segment the room check accepts.
+    assert donor._egm_room(0, auto=False) == 100 * GIB
     with pytest.raises(shd._NoRoom):
         donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 101 * GIB))
     donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 100 * GIB))
@@ -307,14 +309,6 @@ def test_owner_without_ssd_room_fails_startup_and_skips_a_late_lend(ssd_root, lo
     assert [m["action"] for m in missing] == ["fail", "skip"] and missing[0]["available"] == 4 * GIB
 
 
-def test_ssd_tier_sizes_a_late_segment_around_its_staging(ssd_root):
-    # 105 GiB free, 1 GiB headroom and 4 GiB staging: a 100 GiB segment is the
-    # largest the room check accepts, so the late sizing asks for it.
-    node = Node(numa_free=105 * GIB)
-    donor = make_donor([], node, Driver(node, {0: 10**15, 1: 10**15}), ssd_tier=ssd_root)
-    assert donor._egm_room(0, auto=False) == 100 * GIB
-
-
 def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp_path):
     # Socket 0 takes 10 GiB, the rest spills to socket 1: the second owner's own
     # 4 GiB staging comes out of the plan, so the job grows by the plan only.
@@ -329,7 +323,7 @@ def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp
         measured=shd.MeasuredAuto(),
         probes=probes,
     )
-    donor._egm_room = lambda numa, auto: 10 * GIB if numa == 0 else 10**15
+    donor._egm_room = lambda numa, auto: driver.usable[0] if numa == 0 else 10**15
     summary = donor._lend_egm_locked("late_auto0", 0, 20 * GIB, on_lent=lambda nbytes: None)
     assert [seg["bytes"] for seg in summary["segments"]] == [10 * GIB, 6 * GIB]
 
@@ -352,9 +346,7 @@ def test_ssd_tier_needs_a_wheel_that_takes_the_reservation():
     shd.egm_wheel_check(Store)
     with pytest.raises(RuntimeError, match="ssd_egm_capacity_bytes"):
         shd.egm_wheel_check(Store, ssd_tier=True)
-
-
-def test_ssd_tier_needs_egm():
+    # An SSD tier needs EGM.
     with pytest.raises(ValueError, match="SSD tier"):
         make_donor([], Node(), egm=False, ssd_tier=shd.SsdTier("/ssd", GIB, GIB))
 

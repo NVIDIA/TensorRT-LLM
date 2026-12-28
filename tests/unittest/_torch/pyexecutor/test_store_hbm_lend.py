@@ -562,7 +562,7 @@ def test_the_donor_lends_and_retires_the_gpu_memory(monkeypatch, egm):
         )
 
     monkeypatch.setattr(shd, "StoreHbmLend", lend)
-    monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type: None)
+    monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type, ssd_tier=False: None)
     monkeypatch.setattr(shd, "latch_egm_environment", lambda: {})
     selected = []
     monkeypatch.setattr(
@@ -609,7 +609,7 @@ def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
         )
 
     monkeypatch.setattr(shd, "StoreHbmLend", lend)
-    monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type: None)
+    monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type, ssd_tier=False: None)
     monkeypatch.setattr(shd, "latch_egm_environment", lambda: {})
     monkeypatch.setattr(gpudirect, "select_registration_path", lambda *a, **kw: None)
     # The binding cannot mount caller memory: startup accepts it only with a bridge.
