@@ -14,13 +14,17 @@
 # limitations under the License.
 """Unit tests for named tool_choice validation on /v1/chat/completions."""
 
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
+from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension
 from tensorrt_llm.serve.openai_protocol.chat import ChatCompletionRequest
 from tensorrt_llm.serve.openai_server import _parser_extracts_forced_tool_calls
+from tensorrt_llm.serve.render.resources import RenderResources
 
 pytestmark = pytest.mark.cpu_only
 
@@ -89,19 +93,24 @@ def test_unknown_named_tool_choice_returns_openai_error_response(
         assert server.generator.generate_calls == []
 
 
-def test_named_tool_choice_cannot_target_system_dynamic_tool_only(tmp_path) -> None:
+def test_named_tool_choice_cannot_target_system_dynamic_tool_only(tmp_path, monkeypatch) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(tool_parser="kimi_k3"))
+        monkeypatch.setattr(server, "model_config", SimpleNamespace(model_type="kimi_k3"))
+        extension = RenderResources.from_server(server).extension
+        assert isinstance(extension, KimiK3ServingExtension)
+        messages = [
+            {"role": "system", "content": "", "tools": [_tool("dyn_fn")]},
+            {"role": "user", "content": "hi"},
+        ]
+        assert [t["function"]["name"] for t in extension.dynamic_tools(messages)] == ["dyn_fn"]
         client = env.client(server.app)
 
         resp = client.post(
             "/v1/chat/completions",
             json={
                 "model": "fake-model",
-                "messages": [
-                    {"role": "system", "content": "sys", "tools": [_tool("dyn_fn")]},
-                    {"role": "user", "content": "hi"},
-                ],
+                "messages": messages,
                 "tools": [_tool("foo")],
                 "tool_choice": _named_choice("dyn_fn"),
             },
@@ -111,6 +120,7 @@ def test_named_tool_choice_cannot_target_system_dynamic_tool_only(tmp_path) -> N
         assert body["object"] == "error"
         assert "dyn_fn" in body["message"]
         assert "not present in `tools`" in body["message"]
+        assert "['foo']" in body["message"]
         assert isinstance(server.generator, FakeLLM)
         assert server.generator.generate_calls == []
 
