@@ -3243,6 +3243,10 @@ class StoreHostDonor:
             if node and (missing or node["active_gpus"] <= 0):
                 reason = "unknown_" + "_".join(missing or ["active_gpus"])
             elif node:
+                if self._usage_scope(node) != self._auto_sample_scope:
+                    # The samples measure another scope than this reading.
+                    slope = None
+                    record["slope_gib_per_min"] = None
                 active = node["active_gpus"]
                 per_gpu = node["memtotal"] / node["node_gpus"]
                 if node["cgroup_limit"] is not None:
@@ -3261,8 +3265,7 @@ class StoreHostDonor:
                     weight=self._auto_weight(),
                     active_gpus=active,
                     max_lent_per_node=m.max_lent_per_node,
-                    # The samples must measure what this pass reads.
-                    slope=slope if self._usage_scope(node) == self._auto_sample_scope else None,
+                    slope=slope,
                     seconds_left=seconds_left,
                     require_slope=m.first_lend_needs_slope or not first,
                     granularity=len(self.shares) * m.granularity,
@@ -3556,11 +3559,11 @@ def egm_lending_stopped() -> bool:
             with donor._node_serialized():
                 if donor._uncharged_seen():
                     donor.stop_lending("egm_uncharged")
-        except (OSError, RuntimeError, ValueError) as error:
-            # Every rank must reach the budget exchange: an unreadable registry
-            # stops this rank's lending instead of raising here.
+        except Exception as error:  # noqa: BLE001 - every rank must reach the budget exchange
+            # An unreadable registry stops this rank's lending; the stop is its
+            # own, never published to the job's other donors.
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={donor.rank}: {error}")
-            donor.stop_lending("egm_unmeasured")
+            donor.stop_lending("egm_registry_unreadable")
     return donor.egm_stop is not None
 
 
