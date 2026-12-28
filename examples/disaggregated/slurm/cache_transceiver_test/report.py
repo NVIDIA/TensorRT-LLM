@@ -37,6 +37,7 @@ import math
 import os
 import re
 import shlex
+import socket
 import statistics
 import sys
 from typing import Optional
@@ -207,23 +208,76 @@ def _is_ipv4_literal(value: Optional[str]) -> bool:
         return False
 
 
+def _parse_local_unicast_ipv4(value: Optional[str]) -> Optional[ipaddress.IPv4Address]:
+    if not isinstance(value, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if not isinstance(ip, ipaddress.IPv4Address):
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    return ip
+
+
+def _local_unicast_ipv4s() -> set:
+    """Return assigned local routable unicast IPv4 addresses on this host."""
+    import psutil
+
+    try:
+        if_addrs = psutil.net_if_addrs()
+    except OSError:
+        return set()
+    local_addrs = set()
+    for nic_addrs in if_addrs.values():
+        for nic_addr in nic_addrs:
+            if nic_addr.family != socket.AF_INET:
+                continue
+            ip = _parse_local_unicast_ipv4(nic_addr.address)
+            if ip is not None:
+                local_addrs.add(ip)
+    return local_addrs
+
+
 def resolve_ctx_addr(fallback_host: str) -> str:
     """Return a verified local unicast IPv4 address for ctx rendezvous, else fallback_host.
 
-    An explicit IPv4 literal in fallback_host is preserved as-is.
+    An explicit IPv4 literal in fallback_host is preserved as-is. Otherwise,
+    resolve fallback_host on ctx first so multi-NIC clusters keep the fabric
+    selected by the Slurm node name, and fall back to get_local_ip() only when
+    none of those IPv4 addresses is assigned to this host. Uses psutil directly
+    so both current and older preinstalled TensorRT-LLM wheels (e.g. v1.4.0rc7)
+    share one local-interface verification path without importing private
+    distributed-init internals.
     """
     if _is_ipv4_literal(fallback_host):
         return fallback_host
+    local_addrs = _local_unicast_ipv4s()
+
+    host_candidates = []
+    try:
+        infos = socket.getaddrinfo(fallback_host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        infos = []
+    for info in infos:
+        cand = info[4][0]
+        if _is_ipv4_literal(cand) and cand not in host_candidates:
+            host_candidates.append(cand)
+            parsed = _parse_local_unicast_ipv4(cand)
+            if parsed is not None and parsed in local_addrs:
+                return str(parsed)
+
     from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
-    from tensorrt_llm._torch.distributed.initialization import _resolve_verified_local_unicast_addr
 
     ip = get_local_ip()
-    if _is_ipv4_literal(ip):
-        verified = _resolve_verified_local_unicast_addr(ip)
-        if _is_ipv4_literal(verified):
-            return verified
+    parsed_ip = _parse_local_unicast_ipv4(ip)
+    if parsed_ip is not None and parsed_ip in local_addrs:
+        return str(parsed_ip)
     print(
-        f"WARNING: local IP {ip!r} failed local unicast check; falling back to {fallback_host!r}",
+        f"WARNING: host lookup {host_candidates!r} and local IP {ip!r} failed "
+        f"local unicast check; falling back to {fallback_host!r}",
         file=sys.stderr,
     )
     return fallback_host

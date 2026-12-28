@@ -20,6 +20,7 @@ CPU-only — no GPU, MPI, or tensorrt_llm dependency.
 import csv
 import json
 import os
+import socket
 import subprocess
 import sys
 import types
@@ -619,15 +620,36 @@ def _patch_ctx_addr_resolvers(
     monkeypatch: pytest.MonkeyPatch,
     *,
     get_local_ip_fn: Callable[[], str],
-    verify_fn: Callable[[str], Optional[str]],
+    local_ipv4s: Optional[list[str]] = None,
+    net_if_addrs_fn: Optional[Callable[[], dict[str, list[Any]]]] = None,
+    verify_fn: Optional[Callable[[str], Optional[str]]] = None,
+    getaddrinfo_fn: Optional[Callable[..., list[Any]]] = None,
 ) -> None:
-    """Stub the two TensorRT-LLM helper modules imported lazily by resolve_ctx_addr."""
+    """Stub psutil, TensorRT-LLM address helpers, and socket.getaddrinfo for resolve_ctx_addr."""
+    psutil_mod = types.ModuleType("psutil")
+    if net_if_addrs_fn is not None:
+        psutil_mod.net_if_addrs = net_if_addrs_fn
+    else:
+        addrs = [
+            types.SimpleNamespace(family=socket.AF_INET, address=addr)
+            for addr in (local_ipv4s or [])
+        ]
+        psutil_mod.net_if_addrs = lambda: {"eth0": addrs}
+    monkeypatch.setitem(sys.modules, "psutil", psutil_mod)
     utils_mod = types.ModuleType("tensorrt_llm._torch.disaggregation.native.utils")
     utils_mod.get_local_ip = get_local_ip_fn
     init_mod = types.ModuleType("tensorrt_llm._torch.distributed.initialization")
-    init_mod._resolve_verified_local_unicast_addr = verify_fn
+    if verify_fn is not None:
+        init_mod._resolve_verified_local_unicast_addr = verify_fn
     monkeypatch.setitem(sys.modules, utils_mod.__name__, utils_mod)
     monkeypatch.setitem(sys.modules, init_mod.__name__, init_mod)
+    if getaddrinfo_fn is None:
+
+        def _no_dns(*_args: object, **_kwargs: object) -> list[Any]:
+            raise OSError("stubbed getaddrinfo")
+
+        getaddrinfo_fn = _no_dns
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo_fn)
 
 
 class TestResolveCtxAddr:
@@ -637,6 +659,7 @@ class TestResolveCtxAddr:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: "10.20.30.40",
+            local_ipv4s=["10.20.30.40"],
             verify_fn=lambda ip: ip if ip == "10.20.30.40" else None,
         )
         out_path = tmp_path / "ctx_addr.txt"
@@ -654,6 +677,55 @@ class TestResolveCtxAddr:
         )
         report.main()
         assert out_path.read_text() == "10.20.30.40\n"
+
+    def test_prefers_verified_local_ip_from_fallback_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail(
+                "get_local_ip must not run when fallback_host resolves to a local IP"
+            ),
+            local_ipv4s=["192.0.2.7"],
+            verify_fn=lambda ip: ip if ip == "192.0.2.7" else None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.1.1", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.7", 0)),
+            ],
+        )
+        assert report.resolve_ctx_addr("ctx-peer-nic") == "192.0.2.7"
+
+    def test_main_writes_verified_ip_on_rc7_module_surface(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: pytest.fail(
+                "get_local_ip must not run when fallback_host resolves to a local IP"
+            ),
+            local_ipv4s=["192.0.2.7"],
+            verify_fn=None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.7", 0)),
+            ],
+        )
+        out_path = tmp_path / "ctx_addr.txt"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "report.py",
+                str(tmp_path / "config.json"),
+                "--resolve-ctx-addr",
+                "ctx01",
+                "--out",
+                str(out_path),
+            ],
+        )
+        report.main()
+        assert out_path.read_text() == "192.0.2.7\n"
 
     def test_main_requires_out_for_resolve_ctx_addr(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
@@ -676,8 +748,12 @@ class TestResolveCtxAddr:
     def test_falls_back_when_unverified(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_ctx_addr_resolvers(
             monkeypatch,
-            get_local_ip_fn=lambda: "255.255.255.255",
+            get_local_ip_fn=lambda: "203.0.113.77",
+            local_ipv4s=["10.20.30.40"],
             verify_fn=lambda ip: None,
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+            ],
         )
         assert report.resolve_ctx_addr("compute-node-01") == "compute-node-01"
 
@@ -685,7 +761,11 @@ class TestResolveCtxAddr:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: pytest.fail("discovery must not run for an IPv4 literal"),
+            net_if_addrs_fn=lambda: pytest.fail("interface scan must not run for an IPv4 literal"),
             verify_fn=lambda ip: pytest.fail("verifier must not run for an IPv4 literal"),
+            getaddrinfo_fn=lambda *_args, **_kwargs: pytest.fail(
+                "getaddrinfo must not run for an IPv4 literal"
+            ),
         )
         assert report.resolve_ctx_addr("192.0.2.9") == "192.0.2.9"
 
@@ -696,6 +776,7 @@ class TestResolveCtxAddr:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=_boom,
+            local_ipv4s=["10.20.30.40"],
             verify_fn=lambda ip: ip,
         )
         with pytest.raises(RuntimeError, match="boom"):
