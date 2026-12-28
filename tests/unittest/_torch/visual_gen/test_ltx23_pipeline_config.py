@@ -351,7 +351,7 @@ def test_ltx23_example_recipe_config(
     if recipe.endswith("2gpu.yaml"):
         assert args.parallel_config.cfg_size == 1
         assert args.parallel_config.ulysses_size == 2
-        assert args.parallel_config.parallel_vae_size == 1
+        assert args.parallel_config.parallel_vae_size == 2
         assert args.attention_config.backend == "VANILLA"
     two_stage = "two-stage" in recipe
     if quant_algo is not None and not two_stage:
