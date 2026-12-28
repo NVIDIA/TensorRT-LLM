@@ -532,7 +532,8 @@ def parse_gsm8k_output(output_text: str) -> float:
 
 def enforce_aiperf_error_rate(artifact_dir,
                               max_error_rate,
-                              expected_records=None):
+                              expected_records=None,
+                              require_cancellations=False):
     """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
 
     aiperf exits 0 and counts HTTP 500s as completed requests, so without this
@@ -554,7 +555,8 @@ def enforce_aiperf_error_rate(artifact_dir,
     The export must be substantive for the gate to pass: an empty or
     unparsable export, an all-cancelled record set, or a record count far
     below expected_records fails loudly instead of degrading into a silent
-    pass (a broken export is itself evidence of a broken run).
+    pass (a broken export is itself evidence of a broken run). When
+    require_cancellations is True, at least one cancelled record must appear.
     """
     export_path = os.path.join(artifact_dir, "profile_export.jsonl")
     # Explicit raise (not assert): asserts are stripped under python -O, which
@@ -633,6 +635,10 @@ def enforce_aiperf_error_rate(artifact_dir,
             f"all {total} records in {export_path} were classified as "
             "cancelled — implausible at the configured cancellation rate and "
             "indicates a broken run or cancellation-classification drift.")
+    if require_cancellations and cancelled == 0:
+        raise AssertionError(
+            f"{export_path} recorded 0 cancelled requests out of {total} "
+            "even though request cancellation was configured.")
     errors = sum(count for count, _ in error_counts.values())
     error_rate = errors / considered
     print(

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import aiohttp
+import jsonschema
 import numpy as np
 import pytest
 import requests
@@ -2674,9 +2675,12 @@ def run_disaggregated_aiperf(config_file,
             # default request mode instead of silently disabling.
             expected_records = (request_count if request_count is not None else
                                 max(10, concurrency * 2))
-            enforce_aiperf_error_rate(artifact_dir,
-                                      max_error_rate,
-                                      expected_records=expected_records)
+            enforce_aiperf_error_rate(
+                artifact_dir,
+                max_error_rate,
+                expected_records=expected_records,
+                require_cancellations=bool(cancellation_rate is not None
+                                           and cancellation_rate > 0))
 
         if accuracy_test:
             accuracy_test_result, accuracy_value = run_accuracy_test(
@@ -3714,13 +3718,14 @@ async def _send_mixed_request(session,
 
     should_cancel = profile.cancel
     cancel_after = random.uniform(0.01, 0.1) if should_cancel else None
+    disconnected_early = False
 
     result = {
         "profile": profile.name,
         "success": False,
         "json_valid": None,
         "latency_ms": 0.0,
-        "cancelled": should_cancel,
+        "cancelled": False,
         "timed_out": False,
         "server_rejected": False,
         "rejection_detail": None,  # diagnostic: HTTP status or exception class
@@ -3735,41 +3740,99 @@ async def _send_mixed_request(session,
             assembled = []
             finish_reason = None
             done_received = False
-            async for raw_line in resp.content:
+            stream_error = False
+            saw_choice = False
+
+            def _process_line(raw_line: bytes) -> bool:
+                nonlocal finish_reason, done_received, stream_error, saw_choice
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
-                    continue
+                    return False
                 chunk = line[len("data:"):].strip()
                 if chunk == "[DONE]":
                     done_received = True
-                    break
-                if cancel_after is not None and time.monotonic(
-                ) - start > cancel_after:
-                    break  # force disconnect during generation
+                    return True
                 try:
                     data = json.loads(chunk)
-                    choice = data.get("choices", [{}])[0]
-                    fr = choice.get("finish_reason")
-                    if fr is not None:
-                        finish_reason = fr
-                    assembled.append(choice.get("text", ""))
-                except (json.JSONDecodeError, IndexError, KeyError):
-                    pass
+                except json.JSONDecodeError:
+                    return False
+                if isinstance(data, dict) and data.get("error") is not None:
+                    stream_error = True
+                    return True
+                choices = (data.get("choices")
+                           if isinstance(data, dict) else None)
+                if not choices:
+                    return False
+                saw_choice = True
+                choice = choices[0]
+                fr = choice.get("finish_reason")
+                if fr is not None:
+                    finish_reason = fr
+                assembled.append(choice.get("text", ""))
+                return False
 
-            # done_received: server sent explicit SSE terminator
-            # finish_reason check: server ended with a final chunk carrying
-            # finish_reason (trtllm-serve does not send data: [DONE])
-            completed = done_received or finish_reason in ("stop", "length")
+            if resp.status == 200:
+                max_line_size = resp.content.get_read_buffer_limits()[1]
+                pending = b""
+                async for raw_line in resp.content:
+                    if pending:
+                        raw_line = pending + raw_line
+                        pending = b""
+                        if len(raw_line) > max_line_size:
+                            raise aiohttp.http_exceptions.LineTooLong(
+                                raw_line[:100] + b"...", max_line_size)
+                    if _process_line(raw_line):
+                        break
+                    if (saw_choice and cancel_after is not None
+                            and finish_reason is None
+                            and not resp.content.is_eof()
+                            and time.monotonic() - start > cancel_after):
+                        buffered = resp.content.read_nowait()
+                        if buffered:
+                            *complete_lines, pending = buffered.split(b"\n")
+                            for buffered_line in complete_lines:
+                                if len(buffered_line) + 1 > max_line_size:
+                                    raise aiohttp.http_exceptions.LineTooLong(
+                                        buffered_line[:100] + b"...",
+                                        max_line_size)
+                                if _process_line(buffered_line):
+                                    break
+                            if done_received or stream_error:
+                                break
+                            if len(pending) > max_line_size:
+                                raise aiohttp.http_exceptions.LineTooLong(
+                                    pending[:100] + b"...", max_line_size)
+                            if finish_reason is not None or resp.content.is_eof(
+                            ):
+                                continue
+                        resp.close()
+                        disconnected_early = True
+                        result["cancelled"] = True
+                        break  # force disconnect during unfinished generation
+                if (not disconnected_early and not done_received
+                        and not stream_error and pending):
+                    _process_line(pending)
+
+            # done_received: server sent explicit SSE terminator; only counts as
+            # completed when no unsuccessful finish_reason (e.g. cancelled,
+            # timeout) was emitted.
+            # finish_reason check: server ended with a final chunk carrying a
+            # successful finish_reason (trtllm-serve may omit data: [DONE]).
+            successful_finish = (finish_reason in ("stop", "length")
+                                 or (done_received and finish_reason is None))
+            completed = (resp.status == 200 and not stream_error
+                         and successful_finish)
             text = "".join(assembled)
-            if not should_cancel and completed:
+            if disconnected_early:
+                pass
+            elif not should_cancel and completed:
                 if profile.structured_output_schema is not None:
                     try:
                         parsed = json.loads(text)
-                        required = profile.structured_output_schema.get(
-                            "required", [])
-                        result["json_valid"] = all(k in parsed
-                                                   for k in required)
-                    except json.JSONDecodeError:
+                        jsonschema.validate(parsed,
+                                            profile.structured_output_schema)
+                        result["json_valid"] = True
+                    except (json.JSONDecodeError, jsonschema.ValidationError):
                         result["json_valid"] = False
                     result["success"] = result["json_valid"]
                 elif profile.expected_substring is not None:
@@ -3785,19 +3848,19 @@ async def _send_mixed_request(session,
                 else:
                     # Loose: stream completed (context/length-stress profiles).
                     result["success"] = True
-            elif not should_cancel and not completed:
+            elif not completed:
                 # Server closed the stream without a valid completion
                 # (e.g. kv_transfer_timeout cancellation, error response).
                 result["server_rejected"] = True
                 result[
                     "rejection_detail"] = f"http_{resp.status}_incomplete_stream"
     except asyncio.TimeoutError:
-        if not should_cancel:
+        if not disconnected_early:
             # 120s aiohttp client timeout: server never responded in time.
             result["timed_out"] = True
         # else: cancel-break may race the deadline; ignore the timeout.
     except (aiohttp.ClientError, OSError) as e:
-        if not should_cancel:
+        if not disconnected_early:
             # Transport error on a non-cancel request (e.g. abrupt RST from
             # server-side cancellation). HTTP error statuses do not reach here
             # (the response is streamed, not raise_for_status'd) — those flow
@@ -4152,6 +4215,15 @@ def run_disaggregated_mixed_stress(example_dir: str,
         if summary["aborted_early"]:
             raise RuntimeError(f"[mixed-stress] aborted early: "
                                f"{'; '.join(summary['aborted_early'])}")
+
+        zero_cancel_profiles = [
+            p.name for p in profiles if p.cancel and p.weight > 0
+            and summary["per_profile"].get(p.name, {}).get("cancelled", 0) == 0
+        ]
+        if zero_cancel_profiles:
+            raise AssertionError(
+                "Mixed stress: cancel profile(s) recorded zero observed "
+                f"disconnects: {zero_cancel_profiles}.")
 
         if dead_profiles:
             raise AssertionError(
