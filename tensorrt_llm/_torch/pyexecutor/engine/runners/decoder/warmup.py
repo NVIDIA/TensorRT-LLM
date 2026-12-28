@@ -41,7 +41,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.trace_log_utils import log_mem_snapshot
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
-from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import get_draft_kv_for_metadata
 from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.executor.logprobs import reduce_prompt_logprobs
@@ -1154,7 +1154,7 @@ class DecoderWarmup:
             with torch.inference_mode():
                 metadata = self._metadata.setup_attention(
                     kv_cache_manager,
-                    get_draft_kv_cache_manager(self._config.spec_config, resource_manager),
+                    get_draft_kv_for_metadata(self._config.spec_config, resource_manager),
                 )
                 warmup_prims_ts_sparse_mla(self.model, metadata)
             torch.cuda.synchronize()
@@ -1187,7 +1187,7 @@ class DecoderWarmup:
         if kv_cache_manager is None:
             return
         self._metadata.setup_attention(
-            kv_cache_manager, get_draft_kv_cache_manager(self._config.spec_config, resource_manager)
+            kv_cache_manager, get_draft_kv_for_metadata(self._config.spec_config, resource_manager)
         )
 
     def _warmup_cute_dsl_radix_topk(self) -> None:
@@ -2008,15 +2008,10 @@ class DecoderWarmup:
     def _prewarm_csa2_sparse_indexer(
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
-        """Compile the DeepGEMM sparse MQA-logits kernels of the CSA2 candidate
-        consumers before the first collective-bearing forward.
+        """Prepare the CSA2 scorer and selectors before collective-bearing forwards.
 
-        Like `_warmup_dg_paged_mqa_logits_metadata` for DSA, this moves
-        deep_gemm's JIT (nvcc/ptxas, several seconds per kernel) out of the
-        warm-up forwards, where it would count against the MoE all-to-all
-        completion deadline. The kernels are specialized on the candidate
-        geometry only, so one compile per kernel covers every layer and batch.
-        Best-effort: a failure here only defers the compile to the first use.
+        DeepGEMM can compile on first use. The optional fused prefill runner
+        stays disabled for this cache if any TP rank cannot prepare it.
         """
         from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
             CSA2CacheManager,
@@ -2027,10 +2022,18 @@ class DecoderWarmup:
 
         from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
             CSA2Indexer,
+            full_prefill_enabled,
+            prewarm_full_prefill_topk,
             prewarm_prefill_topk,
             prewarm_sparse_candidate_kernels,
         )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+            FULL_PREFILL_MIN_ROWS,
+        )
         from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode, CSA2Params
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.throwaway_topk import (
+            THROWAWAY_TOPK_ENV,
+        )
 
         config = self.model.model_config.pretrained_config
         layout = kv_cache_manager.layout
@@ -2071,9 +2074,33 @@ class DecoderWarmup:
                 widths = []
             if widths:
                 logger.info(f"CSA2 prefill Top-K prewarm compiled widths {widths}")
+            # The fixed workspace reserve already includes the serving runner.
+            serving = self._warmup_timer.purpose != "memory_profiling"
+            enabled = serving and full_prefill_enabled(self.model.model_config)
+            eligible = enabled and self._config.max_num_tokens >= FULL_PREFILL_MIN_ROWS
+            runner = kv_cache_manager.throwaway_topk if eligible else None
+            if eligible and runner is None:
+                runner = prewarm_full_prefill_topk(
+                    kv_cache_manager, self.model.model_config, self.mapping
+                )
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
-            self.dist.tp_allgather(1)
+            # All TP ranks must plan the same groups, even when one workspace did not fit.
+            if not all(self.dist.tp_allgather(runner is not None)):
+                if runner is not None:
+                    logger.info(
+                        "A TP peer could not prepare CSA2 fused prefill. Using packed Top-K."
+                    )
+                runner = None
+        kv_cache_manager.throwaway_topk = runner
+        if runner is not None:
+            logger.info(f"CSA2 fused prefill Top-K ready for {runner.num_keys} compressed keys.")
+        elif enabled and os.environ.get(THROWAWAY_TOPK_ENV) == "1":
+            logger.warning_once(
+                "CSA2 fused prefill requires SM103, MXFP4, 32 heads, ratio 2, Top-K 512, "
+                "a large enough local prefix and workspace on all TP ranks.",
+                key="csa2_prefill_unavailable",
+            )
         if compiled:
             logger.info("CSA2 sparse indexer prewarm complete")
 

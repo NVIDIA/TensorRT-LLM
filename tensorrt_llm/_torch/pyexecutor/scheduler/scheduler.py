@@ -10,13 +10,12 @@ from collections import namedtuple
 from collections.abc import Hashable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
-from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
 from ...tensor_lru_cache import CacheAcquireResult, TensorLRUCache
@@ -32,6 +31,11 @@ from ..llm_request import (
     make_mm_encoder_transient_cache_key,
     release_consumed_mm_items,
 )
+
+if TYPE_CHECKING:
+    from ...disaggregation.orchestration.admission import DisaggTransferAdmissionController
+    from ...disaggregation.orchestration.transfer_manager import AsyncTransferManager
+
 
 RequestList = list[LlmRequest]
 PrefixReuseSummary: TypeAlias = tb_internal.batch_manager.PrefixReuseSummary
@@ -486,6 +490,12 @@ class RequestScheduler(ABC):
         decoder-tail hold passes, and requests whose final window was held."""
         return (0, 0, 0, 0)
 
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold Phase 2 context admission for the current scheduling pass."""
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context token budget for the current scheduling pass."""
+
 
 @dataclass
 class SerializableSchedulerOutput:
@@ -640,6 +650,9 @@ class BindCapacityScheduler(CapacityScheduler):
 
 
 class MicroBatchScheduler(ABC):
+    no_schedule_until_state: LlmRequestState
+    no_schedule_after_state: LlmRequestState
+
     @abstractmethod
     def schedule(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -659,7 +672,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self,
         max_batch_size: int,
         max_num_tokens: int = None,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
     ) -> None:
@@ -843,24 +856,26 @@ class MultimodalScheduler(RequestScheduler):
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
         return self.scheduler.scheduling_state_range
 
-    def set_disagg_transfer_admission_controller(self, controller) -> None:
-        self.scheduler.set_disagg_transfer_admission_controller(controller)
-
-    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        return self.scheduler.take_lost_kv_requests()
+    # LLM scheduler hooks must reach the inner scheduler even when called on
+    # the wrapper. Encoder scheduling and its limits belong to this wrapper.
+    def release_context_admission(self, request: LlmRequest) -> None:
+        self.scheduler.release_context_admission(request)
 
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self.scheduler.set_transfer_held_requests(requests)
 
-    def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
-        """Forward the local retirement probe to the wrapped scheduler.
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        return self.scheduler.take_lost_kv_requests()
 
-        Args:
-            probe: Whether cancelled receives still retain local resources.
-        """
+    def set_disagg_transfer_admission_controller(
+        self, controller: "DisaggTransferAdmissionController"
+    ) -> None:
+        self.scheduler.set_disagg_transfer_admission_controller(controller)
+
+    def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
         self.scheduler.set_retiring_gen_receives_probe(probe)
 
-    def set_async_transfer_manager(self, mgr) -> None:
+    def set_async_transfer_manager(self, mgr: "AsyncTransferManager") -> None:
         self.scheduler.set_async_transfer_manager(mgr)
 
     @property
@@ -873,6 +888,12 @@ class MultimodalScheduler(RequestScheduler):
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        self.scheduler.set_adp_prefill_hold(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        self.scheduler.set_adp_prefill_cap(max_tokens)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
@@ -1450,6 +1471,17 @@ class MultimodalEagerEncoderScheduler(MultimodalScheduler):
     """
 
     prepares_future_items = True
+
+
+def get_llm_scheduler(scheduler: RequestScheduler) -> RequestScheduler:
+    """Unwrap the LLM scheduler for concrete type checks and V2-only members.
+
+    Call RequestScheduler hooks on the configured scheduler. A multimodal
+    wrapper forwards those hooks and keeps its own encoder scheduling limits.
+    """
+    while isinstance(scheduler, MultimodalScheduler):
+        scheduler = scheduler.scheduler
+    return scheduler
 
 
 class ChunkingPolicy(Enum):
@@ -2973,7 +3005,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         kv_cache_manager: object | None,
         peft_cache_manager: object | None,
         scheduler_policy: CapacitySchedulerPolicy,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         cross_kv_cache_manager: object | None = None,
         two_step_lookahead: bool = False,
         scheduler_capacity: Optional[int] = None,

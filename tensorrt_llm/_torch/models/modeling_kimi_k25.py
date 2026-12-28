@@ -871,7 +871,7 @@ class KimiK25VisionModel(nn.Module):
         # Read HF-prefixed names with unprefixed fallback
         hidden_dim = vision_cfg.get("vt_hidden_size", vision_cfg.get("hidden_size", 1152))
         num_layers = vision_cfg.get("vt_num_hidden_layers", vision_cfg.get("num_hidden_layers", 27))
-        self.model_config.pretrained_config.head_dim = hidden_dim // num_heads
+        setattr(self.model_config.pretrained_config, "head_dim", hidden_dim // num_heads)
         self.model_config._frozen = True
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4304))
         layer_norm_eps = vision_cfg.get("layer_norm_eps", 1e-5)

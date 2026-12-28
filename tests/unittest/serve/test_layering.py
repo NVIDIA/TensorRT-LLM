@@ -149,6 +149,18 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="the Anthropic package does not import a server",
+        importers=("tensorrt_llm.serve.api.anthropic",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+        ),
+        fix=(
+            "serve/api/anthropic/ serves both servers; take the chat backend and other "
+            "dependencies through constructors and never import a server module."
+        ),
+    ),
+    Contract(
         name="serve/api/ and serve/_base/ do not import the composition root",
         importers=("tensorrt_llm.serve.api", "tensorrt_llm.serve._base"),
         forbidden=("tensorrt_llm.serve.openai_server", "tensorrt_llm.serve.app"),
@@ -231,6 +243,40 @@ CONTRACTS = (
             "Keep tensorrt_llm.llmapi.engine_client.grpc_proxy free of serving, CLI, local "
             "runtime, and engine-server imports; reuse tensorrt_llm.llmapi.engine_client.grpc "
             "and tensorrt_llm.executor contracts instead."
+        ),
+    ),
+    Contract(
+        name="serve/exception_handling/ imports no server, VisualGen or Responses module",
+        importers=("tensorrt_llm.serve.exception_handling",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.api.visual_gen",
+            "tensorrt_llm.serve._visual_gen_errors",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix=(
+            "The error registry is shared by both apps and every role: the composition root "
+            "injects what it needs, and VisualGen code registers the VisualGen renderer on "
+            "app.state.error_renderers from its own route registration, which only the "
+            "VisualGen role runs."
+        ),
+    ),
+    Contract(
+        name="serve/exception_handling/ and serve/_base/errors.py import no VisualGen module",
+        importers=("tensorrt_llm.serve.exception_handling", "tensorrt_llm.serve._base.errors"),
+        forbidden=(
+            "tensorrt_llm.serve.api.visual_gen",
+            "tensorrt_llm.serve._visual_gen_errors",
+            "tensorrt_llm.serve.openai_video_routes",
+        ),
+        include_type_checking=True,
+        fix=(
+            "The error registry and serve/_base/errors.py serve every role, and only the "
+            "VisualGen role may load VisualGen code, not even for type checking: VisualGen "
+            "code registers its renderer from its own route registration."
         ),
     ),
 )
