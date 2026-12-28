@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
 
@@ -51,6 +54,102 @@ ModelConfig = tensorrt_llm.bindings.ModelConfig
 # CuTe DSL Top-K compile key, so warmup must use the runtime dtype.
 _INDEXER_LOGITS_DTYPE = torch.float32
 _MAX_RADIX_BLOCKS_PER_ROW = 10
+
+try:
+    _LIBC_MEMCMP = ctypes.CDLL(None).memcmp
+    _LIBC_MEMCMP.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    _LIBC_MEMCMP.restype = ctypes.c_int
+except (OSError, AttributeError):
+    _LIBC_MEMCMP = None
+
+try:
+    import cuda.bindings.driver as _cuda_driver
+except ImportError:
+    try:
+        import cuda.cuda as _cuda_driver
+    except ImportError:
+        _cuda_driver = None
+
+
+def _cu_memcpy_2d_h2d_async(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    stream_handle: Optional[int] = None,
+) -> bool:
+    """Queue one asynchronous 2D host-to-device copy with ``cuMemcpy2DAsync``.
+
+    Returns True when the driver accepts the transfer. Returns False when the
+    driver binding or ``libcuda`` library is unavailable.
+    """
+    drv = _cuda_driver
+    if drv is None or not hasattr(drv, "cuMemcpy2DAsync"):
+        return False
+    elem_bytes = src.element_size()
+    height = int(src.shape[0])
+    width_bytes = int(src.shape[1]) * elem_bytes
+    desc = drv.CUDA_MEMCPY2D()
+    desc.srcMemoryType = drv.CUmemorytype.CU_MEMORYTYPE_HOST
+    desc.srcHost = int(src.data_ptr())
+    desc.srcPitch = int(src.stride(0)) * elem_bytes
+    desc.srcXInBytes = 0
+    desc.srcY = 0
+    desc.dstMemoryType = drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    desc.dstDevice = int(dst.data_ptr())
+    desc.dstPitch = int(dst.stride(0)) * elem_bytes
+    desc.dstXInBytes = 0
+    desc.dstY = 0
+    desc.WidthInBytes = width_bytes
+    desc.Height = height
+    ctx = torch.cuda.device(dst.device) if dst.is_cuda else contextlib.nullcontext()
+    with ctx:
+        if stream_handle is None:
+            stream_handle = int(torch.cuda.current_stream(dst.device).cuda_stream)
+        h_stream = drv.CUstream(stream_handle) if hasattr(drv, "CUstream") else stream_handle
+        try:
+            result = drv.cuMemcpy2DAsync(desc, h_stream)
+        except (RuntimeError, OSError):
+            return False
+    err = result[0] if isinstance(result, tuple) else result
+    if err != drv.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuMemcpy2DAsync of ({height}, {width_bytes} B) failed with {err}")
+    return True
+
+
+def _async_h2d_copy(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    use_driver_2d: Optional[bool] = None,
+) -> None:
+    """Copy a contiguous host tensor to a destination tensor without pageable staging.
+
+    Uses one contiguous async copy when ``dst`` is contiguous (1D, single row,
+    or full width). Uses ``cuMemcpy2DAsync`` for strided 2D CUDA destinations,
+    and falls back to per-row contiguous 1D copies when the driver binding is
+    unavailable.
+    """
+    if dst.numel() == 0:
+        return
+    if dst.is_contiguous() and src.is_contiguous():
+        dst.copy_(src, non_blocking=True)
+        return
+    if (
+        dst.ndim == 2
+        and src.ndim == 2
+        and dst.shape == src.shape
+        and dst.dtype == src.dtype
+        and src.is_contiguous()
+        and dst.stride(1) == 1
+        and dst.stride(0) >= dst.shape[1]
+    ):
+        try_driver = dst.is_cuda if use_driver_2d is None else use_driver_2d
+        if try_driver and _cu_memcpy_2d_h2d_async(dst, src):
+            return
+        for row in range(int(dst.shape[0])):
+            dst[row].copy_(src[row], non_blocking=True)
+        return
+    dst.copy_(src, non_blocking=True)
+
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
@@ -455,7 +554,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             manager: "SparseOffloadCacheMixin" = self.kv_cache_manager
             manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
-        self._invalidate_pool_view_cache()
+        DSAtrtllmAttentionMetadata._call_invalidate_pool_view_cache_preserving_shadow(self)
 
         # Get kv lengths
         assert self.kv_cache_params.use_cache is True, "DSA requires use_cache to be True"
@@ -556,7 +655,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             # recompute_context_kv_gather_mappings() rebinds the aliases below.
             self.record_draft_swap("slot_mapping_fp8_fullkv")
             self.record_draft_swap("slot_mapping_scale_fullkv")
-            self._invalidate_pool_view_cache()
+            DSAtrtllmAttentionMetadata._call_invalidate_pool_view_cache_preserving_shadow(self)
 
             # Recording a capture executes no kernels, so the draft mappings only
             # need refreshing when the transfers actually run: eager forwards
@@ -597,7 +696,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             return
 
         # restore_draft_swaps() has already rebound the swapped fields.
-        self._invalidate_pool_view_cache()
+        DSAtrtllmAttentionMetadata._call_invalidate_pool_view_cache_preserving_shadow(self)
         if "slot_mapping_fp8_fullkv" not in saved_state:
             # Without cached-KV context MLA the aliases track the target mappings.
             self.slot_mapping_fp8_fullkv = self.slot_mapping_fp8
@@ -774,7 +873,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # caches so they are recomputed (and captured) on every _forward_step". Invalidate the
         # pool_view cache here so it is recomputed on the next
         # transform_local_topk_and_prepare_pool_view() call.
-        self._invalidate_pool_view_cache()
+        DSAtrtllmAttentionMetadata._call_invalidate_pool_view_cache_preserving_shadow(self)
 
         # Default fused path: collapse the eager DSA decode-metadata chain
         # (req_idx_per_token + slot mappings + the two gen indptr cumsums) into
@@ -1272,6 +1371,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
+        # Dedicated pinned staging buffer for CUDA-graph capture of
+        # prepare_for_indexer_k_cache() (never aliased by the rotating eager ring).
+        self.host_block_table = torch.full_like(
+            self.block_table,
+            -1,
+            device="cpu",
+            pin_memory=prefer_pinned(),
+        )
         if is_dsa_cache_manager(self.draft_kv_cache_manager):
             self.draft_block_table = self.get_empty(
                 self.cuda_graph_buffers,
@@ -1508,6 +1615,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
         cache_manager: "_IndexerPages" = self.kv_cache_manager
+        self._invalidate_global_ix_bt_shadow(
+            cache_manager,
+            getattr(self, "cuda_graph_buffers", None),
+            getattr(self, "block_table", None),
+            getattr(self, "indexer_k_cache_block_offsets", None),
+        )
         # Raw block IDs can exceed the primary pool after host-cache offload;
         # the manager resolves their current physical slots.
         pool_indices = cache_manager.get_pool_block_indices(
@@ -1522,7 +1635,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             cache_manager.indexer_k_cache_page_scale,
             out=self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks],
         )
-        offsets_dst = self.indexer_k_cache_block_offsets[: self.num_seqs]
+        dev_ix = self.indexer_k_cache_block_offsets
+        offsets_dst = dev_ix[: self.num_seqs]
         offsets_src = self.host_indexer_k_cache_block_offsets[: self.num_seqs]
         if getattr(self, "_snapshot_draft_host_copies", False):
             device_copy.copy(
@@ -1531,11 +1645,34 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 offsets_src,
                 snapshot=device_copy.snapshot_host,
             )
+        elif (
+            dev_ix.is_cuda
+            and self.num_seqs > 0
+            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            and not self.host_indexer_k_cache_block_offsets.is_pinned()
+            and self.block_table is not None
+            and self.block_table.ndim == 2
+            and dev_ix.ndim == 2
+        ):
+            n_elems = int(self.num_seqs) * int(dev_ix.shape[1])
+            ring = self._get_pinned_staging_ring(
+                self.block_table,
+                dev_ix,
+                1,
+                max(n_elems, int(dev_ix.numel())),
+            )
+            r_idx, _buf_bt, buf_ix, ev = self._acquire_staging_slot(ring)
+            stage_ix = buf_ix[:n_elems].view(self.num_seqs, dev_ix.shape[1])
+            stage_ix.copy_(offsets_src)
+            _async_h2d_copy(offsets_dst, stage_ix)
+            if ev is not None:
+                ev.record(torch.cuda.current_stream(dev_ix.device))
+                ring["ring_used"][r_idx] = True
         else:
             offsets_dst.copy_(offsets_src, non_blocking=True)
         # Sanitize graph-padding entries that may be stale after cache
         # eviction or host-cache onboarding.
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
+        dev_ix.clamp_(min=0)
         return pool_indices
 
     def set_skip_topk(self, skip: bool) -> None:
@@ -1546,6 +1683,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     def set_mtp_num_accepted(self, num_accepted: Optional[torch.Tensor]) -> None:
         self.mtp_num_accepted = num_accepted
+
+    @staticmethod
+    def _call_invalidate_pool_view_cache_preserving_shadow(
+        metadata: "DSAtrtllmAttentionMetadata",
+    ) -> None:
+        prev_preserve = getattr(metadata, "_preserve_ix_bt_shadow", False)
+        metadata._preserve_ix_bt_shadow = True
+        try:
+            metadata._invalidate_pool_view_cache()
+        finally:
+            metadata._preserve_ix_bt_shadow = prev_preserve
 
     def _invalidate_pool_view_cache(self):
         """Invalidate the cached pool view and related step-invariant values.
@@ -1562,6 +1710,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._group_remap_batched.clear()
         self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
+        if not getattr(self, "_preserve_ix_bt_shadow", False):
+            self._invalidate_global_ix_bt_shadow(
+                getattr(self, "kv_cache_manager", None),
+                getattr(self, "cuda_graph_buffers", None),
+                getattr(self, "block_table", None),
+                getattr(self, "indexer_k_cache_block_offsets", None),
+            )
 
     def _ensure_pool_view_cached(self, local_layer_idx: int | None = None):
         """Compute and cache values used by
@@ -2001,11 +2156,582 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             )
         self.block_table_expanded.clamp_(min=0)
 
+    # Process-global shadow keyed by
+    # (id(cache_manager), id(cuda_graph_buffers), dev_bt.data_ptr(), dev_ix.data_ptr())
+    # so CUDA-graph buckets sharing the same pool-backed buffers track GPU state together.
+    _GLOBAL_IX_BT_SHADOWS: ClassVar[dict] = {}
+    _MAX_GLOBAL_SHADOWS: ClassVar[int] = 64
+    # Process-global event-guarded 1D contiguous pinned staging rings keyed by
+    # (device_index, bt_dtype, ix_dtype) so eager steps reuse pinned slabs without
+    # per-step cudaHostAlloc or non-contiguous host copy fallbacks.
+    _PINNED_STAGING_RINGS: ClassVar[dict] = {}
+    _RING_SLOTS: ClassVar[int] = 8
+    _use_incremental_ix_bt_shadow: ClassVar[bool] = True
+
+    @classmethod
+    def _detach_shadow_finalizers(cls, shadow: Optional[dict]) -> None:
+        if not isinstance(shadow, dict):
+            return
+        finalizers = shadow.pop("finalizers", None)
+        if not finalizers:
+            return
+        for fin in finalizers:
+            fin.detach()
+
+    @classmethod
+    def _pop_global_ix_bt_shadow(cls, key: tuple[int, int, int, int]) -> Optional[dict]:
+        shadow = cls._GLOBAL_IX_BT_SHADOWS.pop(key, None)
+        if shadow is not None:
+            cls._detach_shadow_finalizers(shadow)
+        return shadow
+
+    @classmethod
+    def _invalidate_global_ix_bt_shadow(
+        cls,
+        cache_manager: object,
+        cuda_graph_buffers: object,
+        dev_bt: Optional[torch.Tensor],
+        dev_ix: Optional[torch.Tensor],
+    ) -> None:
+        if cache_manager is None or cuda_graph_buffers is None or dev_bt is None or dev_ix is None:
+            return
+        key = (
+            id(cache_manager),
+            id(cuda_graph_buffers),
+            int(dev_bt.data_ptr()),
+            int(dev_ix.data_ptr()),
+        )
+        cls._pop_global_ix_bt_shadow(key)
+
+    @classmethod
+    def _get_pinned_staging_ring(
+        cls,
+        dev_bt: torch.Tensor,
+        dev_ix: torch.Tensor,
+        min_bt_elems: int,
+        min_ix_elems: int,
+    ) -> dict:
+        """Return an event-guarded ring of 1D contiguous pinned staging buffers."""
+        dev_idx = dev_bt.device.index if dev_bt.is_cuda and dev_bt.device.index is not None else -1
+        rkey = (dev_idx, dev_bt.dtype, dev_ix.dtype)
+        ring = cls._PINNED_STAGING_RINGS.get(rkey)
+        default_bt = 64 * int(dev_bt.shape[1]) if dev_bt.ndim >= 2 else 64
+        default_ix = 64 * int(dev_ix.shape[1]) if dev_ix.ndim >= 2 else 64
+        req_bt_elems = max(1, int(min_bt_elems), int(dev_bt.numel()))
+        req_ix_elems = max(1, int(min_ix_elems), int(dev_ix.numel()))
+        if (
+            ring is None
+            or ring["cap_bt_elems"] < req_bt_elems
+            or ring["cap_ix_elems"] < req_ix_elems
+        ):
+            if ring is not None and dev_bt.is_cuda:
+                for slot_idx in range(cls._RING_SLOTS):
+                    if ring["ring_used"][slot_idx] and ring["ring_ev"][slot_idx] is not None:
+                        ring["ring_ev"][slot_idx].synchronize()
+            cap_bt = max(
+                req_bt_elems,
+                default_bt,
+                ring["cap_bt_elems"] if ring is not None else 0,
+            )
+            cap_ix = max(
+                req_ix_elems,
+                default_ix,
+                ring["cap_ix_elems"] if ring is not None else 0,
+            )
+            pin = bool(dev_bt.is_cuda and prefer_pinned())
+            ring = {
+                "cap_bt_elems": cap_bt,
+                "cap_ix_elems": cap_ix,
+                "ring_bt": [
+                    torch.empty((cap_bt,), dtype=dev_bt.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(cls._RING_SLOTS)
+                ],
+                "ring_ix": [
+                    torch.empty((cap_ix,), dtype=dev_ix.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(cls._RING_SLOTS)
+                ],
+                "ring_ev": [
+                    torch.cuda.Event() if dev_bt.is_cuda else None for _ in range(cls._RING_SLOTS)
+                ],
+                "ring_used": [False] * cls._RING_SLOTS,
+                "ring_idx": 0,
+            }
+            cls._PINNED_STAGING_RINGS[rkey] = ring
+        return ring
+
+    @classmethod
+    def _acquire_staging_slot(
+        cls, ring: dict
+    ) -> tuple[int, torch.Tensor, torch.Tensor, Optional[torch.cuda.Event]]:
+        """Acquire the next ring slot after its previous async H2D copy finishes."""
+        r_idx = ring["ring_idx"]
+        ring["ring_idx"] = (r_idx + 1) % cls._RING_SLOTS
+        ev = ring["ring_ev"][r_idx]
+        if ring["ring_used"][r_idx] and ev is not None:
+            if not ev.query():
+                ev.synchronize()
+            ring["ring_used"][r_idx] = False
+        return r_idx, ring["ring_bt"][r_idx], ring["ring_ix"][r_idx], ev
+
+    @classmethod
+    def _get_or_create_ix_bt_shadow(
+        cls,
+        cache_manager: object,
+        cuda_graph_buffers: object,
+        dev_bt: torch.Tensor,
+        dev_ix: torch.Tensor,
+        cap: int,
+        *,
+        num_blocks_total: int,
+        page_scale: int,
+    ) -> dict:
+        """Return or initialize the host shadow tracking ``block_table`` and indexer offsets."""
+        key = (
+            id(cache_manager),
+            id(cuda_graph_buffers),
+            int(dev_bt.data_ptr()),
+            int(dev_ix.data_ptr()),
+        )
+        cols = int(dev_bt.shape[1])
+        ix_cols = int(dev_ix.shape[1])
+        cur_dev_rows = int(dev_bt.shape[0])
+        bt_storage = dev_bt.untyped_storage()
+        ix_storage = dev_ix.untyped_storage()
+        bt_storage_ptr = int(bt_storage.data_ptr())
+        ix_storage_ptr = int(ix_storage.data_ptr())
+        bt_storage_nbytes = int(bt_storage.nbytes())
+        ix_storage_nbytes = int(ix_storage.nbytes())
+        shadow = cls._GLOBAL_IX_BT_SHADOWS.get(key)
+        stale = (
+            shadow is None
+            or shadow["cols"] != cols
+            or shadow["ix_cols"] != ix_cols
+            or shadow["bt_dtype"] != dev_bt.dtype
+            or shadow["ix_dtype"] != dev_ix.dtype
+            or shadow["bt_device"] != dev_bt.device
+            or shadow["ix_device"] != dev_ix.device
+            or shadow["bt_storage_ptr"] != bt_storage_ptr
+            or shadow["ix_storage_ptr"] != ix_storage_ptr
+            or shadow["bt_storage_nbytes"] != bt_storage_nbytes
+            or shadow["ix_storage_nbytes"] != ix_storage_nbytes
+            or shadow["num_blocks_total"] != num_blocks_total
+            or shadow["page_scale"] != page_scale
+            or shadow["mgr_ref"]() is not cache_manager
+            or shadow["pool_ref"]() is not cuda_graph_buffers
+        )
+        if stale:
+            if shadow is not None:
+                cls._pop_global_ix_bt_shadow(key)
+            if len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
+                dead_keys = [
+                    k
+                    for k, v in cls._GLOBAL_IX_BT_SHADOWS.items()
+                    if v["mgr_ref"]() is None or v["pool_ref"]() is None
+                ]
+                for dk in dead_keys:
+                    cls._pop_global_ix_bt_shadow(dk)
+                while len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
+                    cls._pop_global_ix_bt_shadow(next(iter(cls._GLOBAL_IX_BT_SHADOWS)))
+            alloc_cap = max(cap, cur_dev_rows, 64)
+            bt_t = torch.full((alloc_cap, cols), -1, dtype=dev_bt.dtype, device="cpu")
+            ix_t = torch.zeros((alloc_cap, ix_cols), dtype=dev_ix.dtype, device="cpu")
+            shadow = {
+                "cap": alloc_cap,
+                "cols": cols,
+                "ix_cols": ix_cols,
+                "bt_dtype": dev_bt.dtype,
+                "ix_dtype": dev_ix.dtype,
+                "bt_device": dev_bt.device,
+                "ix_device": dev_ix.device,
+                "bt_storage_ptr": bt_storage_ptr,
+                "ix_storage_ptr": ix_storage_ptr,
+                "bt_storage_nbytes": bt_storage_nbytes,
+                "ix_storage_nbytes": ix_storage_nbytes,
+                "num_blocks_total": num_blocks_total,
+                "page_scale": page_scale,
+                "init_rows": cur_dev_rows,
+                "last_host_ix_ptr": None,
+                "mgr_ref": weakref.ref(cache_manager),
+                "pool_ref": weakref.ref(cuda_graph_buffers),
+                "bt_t": bt_t,
+                "bt_np": bt_t.numpy(),
+                "ix_t": ix_t,
+                "ix_np": ix_t.numpy(),
+                "rows_state": [None] * alloc_cap,
+                "finalizers": (),
+            }
+            cls._GLOBAL_IX_BT_SHADOWS[key] = shadow
+            dev_ix.zero_()
+            dev_bt.fill_(-1)
+            fin_mgr = weakref.finalize(cache_manager, cls._pop_global_ix_bt_shadow, key)
+            fin_pool = weakref.finalize(cuda_graph_buffers, cls._pop_global_ix_bt_shadow, key)
+            shadow["finalizers"] = (fin_mgr, fin_pool)
+        else:
+            if shadow["cap"] < cap:
+                new_cap = max(cap, cur_dev_rows, shadow["cap"] * 2)
+                new_bt_t = torch.full((new_cap, cols), -1, dtype=dev_bt.dtype, device="cpu")
+                new_ix_t = torch.zeros((new_cap, ix_cols), dtype=dev_ix.dtype, device="cpu")
+                old_cap = shadow["cap"]
+                new_bt_t[:old_cap].copy_(shadow["bt_t"])
+                new_ix_t[:old_cap].copy_(shadow["ix_t"])
+                shadow["bt_t"] = new_bt_t
+                shadow["bt_np"] = new_bt_t.numpy()
+                shadow["ix_t"] = new_ix_t
+                shadow["ix_np"] = new_ix_t.numpy()
+                shadow["rows_state"].extend([None] * (new_cap - old_cap))
+                shadow["cap"] = new_cap
+            if cur_dev_rows > shadow["init_rows"]:
+                prev_rows = shadow["init_rows"]
+                dev_ix[prev_rows:cur_dev_rows].zero_()
+                dev_bt[prev_rows:cur_dev_rows].fill_(-1)
+                shadow["init_rows"] = cur_dev_rows
+        return shadow
+
+    def _try_incremental_prepare_indexer_k_cache(
+        self,
+        num_blocks_per_seq: torch.Tensor,
+        max_blocks_used: int,
+    ) -> bool:
+        """Incrementally update ``block_table`` and ``indexer_k_cache_block_offsets``.
+
+        Compares the current per-request block rows in ``kv_cache_manager`` against
+        a host shadow and uploads only changed spans through contiguous slices of
+        a 1D pinned staging ring. Returns False when preconditions are not met so
+        the caller runs the full refresh path.
+        """
+        if not getattr(self, "_use_incremental_ix_bt_shadow", True):
+            return False
+        if getattr(self, "_snapshot_draft_host_copies", False):
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        cuda_graph_buffers = getattr(self, "cuda_graph_buffers", None)
+        if cuda_graph_buffers is None:
+            return False
+        cache_manager = self.kv_cache_manager
+        if (
+            cache_manager is None
+            or self.enable_helix
+            or self.beam_width != 1
+            or self.num_seqs <= 0
+            or self.request_ids is None
+            or len(self.request_ids) != self.num_seqs
+        ):
+            return False
+        host_off = getattr(cache_manager, "indexer_k_cache_block_offsets", None)
+        index_mapper = getattr(cache_manager, "index_mapper", None)
+        num_blocks_total = getattr(cache_manager, "blocks_in_primary_pool", None)
+        page_scale = getattr(cache_manager, "indexer_k_cache_page_scale", None)
+        if (
+            host_off is None
+            or index_mapper is None
+            or num_blocks_total is None
+            or page_scale is None
+            or hasattr(cache_manager, "_attention_pool_id")
+            or getattr(cache_manager, "_use_per_layer_page_tables", False)
+            or not isinstance(host_off, torch.Tensor)
+            or host_off.ndim != 4
+            or host_off.device.type != "cpu"
+        ):
+            return False
+        dev_ix = self.indexer_k_cache_block_offsets
+        dev_bt = self.block_table
+        self_host_ix = self.host_indexer_k_cache_block_offsets
+        if (
+            dev_ix is None
+            or dev_bt is None
+            or self_host_ix is None
+            or dev_ix.ndim != 2
+            or dev_bt.ndim != 2
+            or dev_ix.shape != dev_bt.shape
+            or self_host_ix.shape != dev_ix.shape
+            or dev_ix.dtype != torch.int32
+            or dev_bt.dtype != torch.int32
+            or self_host_ix.dtype != torch.int32
+            or not dev_ix.is_contiguous()
+            or not dev_bt.is_contiguous()
+            or dev_bt.shape[0] < self.num_seqs
+        ):
+            return False
+        src_np = host_off.numpy()
+        if src_np.dtype != np.int32:
+            return False
+        max_cols = int(src_np.shape[3])
+        if max_cols <= 0 or max_cols > int(dev_bt.shape[1]) or max_blocks_used > max_cols:
+            return False
+        copy_idx = index_mapper.get_copy_index(list(self.request_ids), self.num_contexts, 1)
+        if copy_idx is None or len(copy_idx) != self.num_seqs:
+            return False
+        src_max_row = int(src_np.shape[1])
+        for row_i in copy_idx:
+            if row_i < 0 or row_i >= src_max_row:
+                return False
+
+        num_seqs = self.num_seqs
+        num_blocks_i = int(num_blocks_total)
+        scale_i = int(page_scale)
+        nb_list = num_blocks_per_seq[:num_seqs].tolist()
+        extra_tokens = int(getattr(self.kv_cache_params, "num_extra_kv_tokens", 0) or 0)
+        tokens_per_block = max(1, int(cache_manager.tokens_per_block))
+        extra_blocks = (extra_tokens + tokens_per_block - 1) // tokens_per_block
+
+        min_cap = max(
+            int(getattr(self, "max_num_sequences", num_seqs)),
+            num_seqs,
+            int(dev_bt.shape[0]),
+        )
+        shadow = self._get_or_create_ix_bt_shadow(
+            cache_manager,
+            cuda_graph_buffers,
+            dev_bt,
+            dev_ix,
+            min_cap,
+            num_blocks_total=num_blocks_i,
+            page_scale=scale_i,
+        )
+        min_elems = min_cap * int(dev_bt.shape[1])
+        ring: Optional[dict] = None
+        r_idx = 0
+        buf_bt: Optional[torch.Tensor] = None
+        buf_ix: Optional[torch.Tensor] = None
+        ev: Optional[torch.cuda.Event] = None
+        bt_cursor = 0
+        ix_cursor = 0
+        did_async_copy = False
+
+        def _ensure_staging_slot() -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal ring, r_idx, buf_bt, buf_ix, ev
+            if buf_bt is None or buf_ix is None:
+                ring = self._get_pinned_staging_ring(dev_bt, dev_ix, min_elems, min_elems)
+                r_idx, buf_bt, buf_ix, ev = self._acquire_staging_slot(ring)
+            return buf_bt, buf_ix
+
+        def _alloc_ix_1d(count: int) -> torch.Tensor:
+            nonlocal ix_cursor
+            _, cur_ix = _ensure_staging_slot()
+            view = cur_ix[ix_cursor : ix_cursor + count]
+            ix_cursor += count
+            return view
+
+        def _alloc_ix_2d(rows: int, width: int) -> torch.Tensor:
+            nonlocal ix_cursor
+            _, cur_ix = _ensure_staging_slot()
+            count = rows * width
+            view = cur_ix[ix_cursor : ix_cursor + count].view(rows, width)
+            ix_cursor += count
+            return view
+
+        def _alloc_bt_1d(count: int) -> torch.Tensor:
+            nonlocal bt_cursor
+            cur_bt, _ = _ensure_staging_slot()
+            view = cur_bt[bt_cursor : bt_cursor + count]
+            bt_cursor += count
+            return view
+
+        def _alloc_bt_2d(rows: int, width: int) -> torch.Tensor:
+            nonlocal bt_cursor
+            cur_bt, _ = _ensure_staging_slot()
+            count = rows * width
+            view = cur_bt[bt_cursor : bt_cursor + count].view(rows, width)
+            bt_cursor += count
+            return view
+
+        def _stage_h2d(dst_slice: torch.Tensor, host_slice: torch.Tensor) -> None:
+            nonlocal did_async_copy
+            _async_h2d_copy(dst_slice, host_slice)
+            did_async_copy = True
+
+        sh_bt_np = shadow["bt_np"]
+        sh_ix_np = shadow["ix_np"]
+        rows_state = shadow["rows_state"]
+        host_ix_np = self_host_ix.numpy()
+        cur_host_ix_ptr = int(self_host_ix.data_ptr())
+        same_host_ix = shadow["last_host_ix_ptr"] == cur_host_ix_ptr
+        memcmp_fn = _LIBC_MEMCMP
+
+        # Classify each active row against the host shadow.
+        actions = []
+        n_full_miss = 0
+        src_base_ptr = int(src_np.ctypes.data)
+        src_row_stride_bytes = int(src_np.strides[1])
+        sh_bt_base_ptr = int(sh_bt_np.ctypes.data)
+        sh_bt_row_stride_bytes = int(sh_bt_np.strides[0])
+        can_memcmp = memcmp_fn is not None and src_np.strides[3] == 4 and sh_bt_np.strides[1] == 4
+
+        for s in range(num_seqs):
+            row_i = copy_idx[s]
+            n_bt = min(int(nb_list[s]), max_cols)
+            src_row = src_np[0, row_i, 0]
+            n_ix = min(n_bt + extra_blocks, max_cols)
+            while n_ix < max_cols and int(src_row[n_ix]) != 0:
+                n_ix += 1
+            prev = rows_state[s]
+            if prev is not None:
+                p_row_i, p_bt, p_ix = prev
+                if p_row_i == row_i and n_bt >= p_bt and n_ix >= p_ix:
+                    if p_bt == 0:
+                        prefix_same = True
+                    elif can_memcmp:
+                        prefix_same = (
+                            memcmp_fn(
+                                src_base_ptr + row_i * src_row_stride_bytes,
+                                sh_bt_base_ptr + s * sh_bt_row_stride_bytes,
+                                p_bt * 4,
+                            )
+                            == 0
+                        )
+                    else:
+                        prefix_same = bool(np.array_equal(src_row[:p_bt], sh_bt_np[s, :p_bt]))
+                    if prefix_same and p_ix > p_bt:
+                        prefix_same = bool(
+                            np.array_equal(
+                                np.maximum(src_row[p_bt:p_ix], 0) * scale_i,
+                                sh_ix_np[s, p_bt:p_ix],
+                            )
+                        )
+                    if prefix_same:
+                        # Check for out-of-pool block IDs in the newly appended tail.
+                        tail_hi = n_ix if n_ix > n_bt else n_bt
+                        tail_lo = p_bt if p_bt < p_ix else p_ix
+                        has_oob = False
+                        for col in range(tail_lo, tail_hi):
+                            if int(src_row[col]) >= num_blocks_i:
+                                has_oob = True
+                                break
+                        if has_oob:
+                            return False
+                        actions.append((0, row_i, n_bt, n_ix, p_bt, p_ix))
+                        continue
+            # Full-row miss: check entire active prefix for out-of-pool block IDs.
+            row_len = n_ix if n_ix > n_bt else n_bt
+            if row_len > 0 and int(src_row[:row_len].max()) >= num_blocks_i:
+                return False
+            actions.append((1, row_i, n_bt, n_ix, prev[1] if prev else 0, prev[2] if prev else 0))
+            n_full_miss += 1
+
+        # Apply updates to the shadow and upload changed slices.
+        if n_full_miss >= 4:
+            # Bulk update when many rows changed (batch reorder or new prefill batch).
+            bt_w = max_blocks_used if max_blocks_used > 0 else 1
+            max_prev_bt = max((a[4] for a in actions), default=0)
+            if max_prev_bt > bt_w:
+                bt_w = min(max_prev_bt, max_cols)
+            row_indices = [a[1] for a in actions]
+            raw_rows = src_np[0, row_indices, 0, :max_cols]
+            sh_ix_np[:num_seqs, :max_cols] = np.maximum(raw_rows, 0) * scale_i
+            host_ix_np[:num_seqs, :max_cols] = sh_ix_np[:num_seqs, :max_cols]
+            stage_ix = _alloc_ix_2d(num_seqs, max_cols)
+            stage_ix.numpy()[:] = sh_ix_np[:num_seqs, :max_cols]
+            _stage_h2d(dev_ix[:num_seqs, :max_cols], stage_ix)
+
+            sh_bt_slice = sh_bt_np[:num_seqs, :bt_w]
+            sh_bt_slice[:] = raw_rows[:, :bt_w]
+            for s, (_kind, row_i, n_bt, n_ix, _p_bt, _p_ix) in enumerate(actions):
+                if n_bt < bt_w:
+                    sh_bt_slice[s, n_bt:bt_w] = -1
+                rows_state[s] = (row_i, n_bt, n_ix)
+            stage_bt = _alloc_bt_2d(num_seqs, bt_w)
+            stage_bt.numpy()[:] = sh_bt_slice
+            _stage_h2d(dev_bt[:num_seqs, :bt_w], stage_bt)
+        else:
+            for s, (kind, row_i, n_bt, n_ix, p_bt, p_ix) in enumerate(actions):
+                src_row = src_np[0, row_i, 0]
+                if kind == 1:
+                    # Full row replacement.
+                    row_len = max(n_ix, p_ix, n_bt, p_bt)
+                    if row_len > 0:
+                        scaled_vals = np.maximum(src_row[:row_len], 0) * scale_i
+                        sh_ix_np[s, :row_len] = scaled_vals
+                        if n_ix < row_len:
+                            sh_ix_np[s, n_ix:row_len] = 0
+                        if same_host_ix:
+                            host_ix_np[s, :row_len] = sh_ix_np[s, :row_len]
+                        stage_ix = _alloc_ix_1d(row_len)
+                        stage_ix.numpy()[:] = sh_ix_np[s, :row_len]
+                        _stage_h2d(dev_ix[s, :row_len], stage_ix)
+
+                        bt_w = n_bt if n_bt > p_bt else p_bt
+                        if bt_w > 0:
+                            if n_bt > 0:
+                                sh_bt_np[s, :n_bt] = src_row[:n_bt]
+                            if n_bt < bt_w:
+                                sh_bt_np[s, n_bt:bt_w] = -1
+                            stage_bt = _alloc_bt_1d(bt_w)
+                            stage_bt.numpy()[:] = sh_bt_np[s, :bt_w]
+                            _stage_h2d(dev_bt[s, :bt_w], stage_bt)
+                else:
+                    # Same prefix: copy only newly appended tail elements.
+                    if n_ix > p_ix:
+                        cnt = n_ix - p_ix
+                        if cnt == 1:
+                            val = int(src_row[p_ix])
+                            sval = (val if val > 0 else 0) * scale_i
+                            sh_ix_np[s, p_ix] = sval
+                            host_ix_np[s, p_ix] = sval
+                            stage_ix = _alloc_ix_1d(1)
+                            stage_ix[0] = sval
+                        else:
+                            vals = np.maximum(src_row[p_ix:n_ix], 0) * scale_i
+                            sh_ix_np[s, p_ix:n_ix] = vals
+                            host_ix_np[s, p_ix:n_ix] = vals
+                            stage_ix = _alloc_ix_1d(cnt)
+                            stage_ix.numpy()[:] = vals
+                        _stage_h2d(dev_ix[s, p_ix:n_ix], stage_ix)
+                    if n_bt > p_bt:
+                        cnt = n_bt - p_bt
+                        if cnt == 1:
+                            val = int(src_row[p_bt])
+                            sh_bt_np[s, p_bt] = val
+                            stage_bt = _alloc_bt_1d(1)
+                            stage_bt[0] = val
+                        else:
+                            vals = src_row[p_bt:n_bt]
+                            sh_bt_np[s, p_bt:n_bt] = vals
+                            stage_bt = _alloc_bt_1d(cnt)
+                            stage_bt.numpy()[:] = vals
+                        _stage_h2d(dev_bt[s, p_bt:n_bt], stage_bt)
+                if not same_host_ix:
+                    host_ix_np[s, :max_cols] = sh_ix_np[s, :max_cols]
+                rows_state[s] = (row_i, n_bt, n_ix)
+
+        # Clean trailing rows when the batch shrank since the previous step.
+        clr_max_bt = 0
+        clr_max_ix = 0
+        clr_hi_row = num_seqs
+        max_state_rows = min(len(rows_state), int(dev_bt.shape[0]))
+        for s in range(num_seqs, max_state_rows):
+            prev = rows_state[s]
+            if prev is not None:
+                _, p_bt, p_ix = prev
+                if p_bt > clr_max_bt:
+                    clr_max_bt = p_bt
+                if p_ix > clr_max_ix:
+                    clr_max_ix = p_ix
+                clr_hi_row = s + 1
+                rows_state[s] = None
+        if clr_hi_row > num_seqs:
+            n_clr = clr_hi_row - num_seqs
+            if clr_max_ix > 0:
+                sh_ix_np[num_seqs:clr_hi_row, :clr_max_ix] = 0
+                host_ix_np[num_seqs:clr_hi_row, :clr_max_ix] = 0
+                stage_ix = _alloc_ix_2d(n_clr, clr_max_ix)
+                stage_ix.zero_()
+                _stage_h2d(dev_ix[num_seqs:clr_hi_row, :clr_max_ix], stage_ix)
+            if clr_max_bt > 0:
+                sh_bt_np[num_seqs:clr_hi_row, :clr_max_bt] = -1
+                stage_bt = _alloc_bt_2d(n_clr, clr_max_bt)
+                stage_bt.fill_(-1)
+                _stage_h2d(dev_bt[num_seqs:clr_hi_row, :clr_max_bt], stage_bt)
+
+        shadow["last_host_ix_ptr"] = cur_host_ix_ptr
+        if did_async_copy and ring is not None and ev is not None:
+            ev.record(torch.cuda.current_stream(dev_bt.device))
+            ring["ring_used"][r_idx] = True
+        return True
+
     def prepare_for_indexer_k_cache(self):
         if self.kv_cache_manager is None:
             return
-        # Keep physical slots for the primary-pool TopK conversion below.
-        pool_indices = self._update_indexer_k_cache_block_offsets()
 
         # Build block_table for topk_indices conversion (actual block allocation)
         cached_token_lens = torch.tensor(
@@ -2021,24 +2747,67 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             kv_lens = cached_token_lens + self.seq_lens_kv
         tokens_per_block = self.kv_cache_manager.tokens_per_block
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
-        max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
-        # pool_indices already has correct values; set padding to -1.
-        # Stage through a fresh pinned buffer: an async H2D from pageable
-        # memory would block the host behind the busy execution stream.
-        host_block_table = torch.empty(
-            (pool_indices.shape[0], max_blocks_used),
-            dtype=pool_indices.dtype,
-            pin_memory=prefer_pinned(),
+        max_blocks_used = int(num_blocks_per_seq.max().item()) if self.num_seqs > 0 else 1
+
+        if self._try_incremental_prepare_indexer_k_cache(num_blocks_per_seq, max_blocks_used):
+            return
+
+        # Keep physical slots for the primary-pool TopK conversion below.
+        pool_indices = self._update_indexer_k_cache_block_offsets()
+        if self.num_seqs <= 0 or max_blocks_used <= 0:
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            # Stage full-width contiguous rows into the dedicated pinned capture buffer
+            # so CUDA-graph capture never aliases the rotating eager ring.
+            host_bt_full = getattr(self, "host_block_table", None)
+            max_cols = int(self.block_table.shape[1])
+            if (
+                host_bt_full is None
+                or host_bt_full.device.type != "cpu"
+                or host_bt_full.dtype != self.block_table.dtype
+                or not host_bt_full.is_contiguous()
+                or host_bt_full.shape[0] < self.num_seqs
+                or host_bt_full.shape[1] != max_cols
+                or max_blocks_used > max_cols
+                or (self.block_table.is_cuda and prefer_pinned() and not host_bt_full.is_pinned())
+            ):
+                raise RuntimeError(
+                    "prepare_for_indexer_k_cache() during CUDA-graph capture requires a "
+                    "pre-allocated contiguous pinned self.host_block_table matching "
+                    f"({self.num_seqs}, {max_cols})"
+                )
+            host_bt_rows = host_bt_full[: self.num_seqs]
+            host_bt = host_bt_rows[:, :max_blocks_used]
+            host_bt.copy_(pool_indices[: self.num_seqs, :max_blocks_used])
+            pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
+            host_bt.masked_fill_(
+                pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
+            )
+            if max_blocks_used < max_cols:
+                host_bt_rows[:, max_blocks_used:].fill_(-1)
+            self.block_table[: self.num_seqs].copy_(host_bt_rows, non_blocking=True)
+            return
+
+        # pool_indices already has correct values; set padding to -1 in a
+        # contiguous 1D-backed view from the pinned staging ring.
+        n_elems = int(self.num_seqs) * max_blocks_used
+        ring = self._get_pinned_staging_ring(
+            self.block_table,
+            self.indexer_k_cache_block_offsets,
+            max(n_elems, int(self.block_table.numel())),
+            1,
         )
-        host_block_table.copy_(pool_indices[:, :max_blocks_used])
+        r_idx, buf_bt, _, ev = self._acquire_staging_slot(ring)
+        host_bt = buf_bt[:n_elems].view(self.num_seqs, max_blocks_used)
+        host_bt.copy_(pool_indices[: self.num_seqs, :max_blocks_used])
         pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
-        host_block_table.masked_fill_(
+        host_bt.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
-        # Copy to GPU
-        self.block_table[: self.num_seqs, :max_blocks_used].copy_(
-            host_block_table, non_blocking=True
-        )
+        _async_h2d_copy(self.block_table[: self.num_seqs, :max_blocks_used], host_bt)
+        if ev is not None:
+            ev.record(torch.cuda.current_stream(self.block_table.device))
+            ring["ring_used"][r_idx] = True
 
     def prepare_for_skip_indexer(self, kv_lens: torch.Tensor):
         num_extra_kv_tokens = self.kv_cache_params.num_extra_kv_tokens
