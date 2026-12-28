@@ -40,16 +40,18 @@ jobs:
       - name: Test stale pull request cleanup workflow
         run: node .github/scripts/cleanup_stale_prs.test.js
 
-      - name: Test L0_Test.groovy fat-builder PIP_INDEX_URL forwarding
+      - name: Test L0_Test.groovy command generation
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ ! -f tests/unittest/scripts/test_l0_fat_build_pip_index.groovy ]; then
-            echo "Skipping Groovy fat-builder test: tests/unittest/scripts/test_l0_fat_build_pip_index.groovy not present at checked-out ref"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && ! compgen -G 'tests/unittest/scripts/test_l0_*.groovy' >/dev/null; then
+            echo "No L0 Groovy tests at the checked-out ref"
             exit 0
           fi
           gradle_home="${GRADLE_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v gradle)")")")}"
-          java -cp "${gradle_home}/lib/*" groovy.ui.GroovyMain tests/unittest/scripts/test_l0_fat_build_pip_index.groovy jenkins/L0_Test.groovy
+          for script in tests/unittest/scripts/test_l0_*.groovy; do
+            java -cp "${gradle_home}/lib/*" groovy.ui.GroovyMain "$script" jenkins/L0_Test.groovy
+          done
 
       - uses: actions/setup-python@v6
         with:

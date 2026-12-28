@@ -316,8 +316,9 @@ KV data itself moves over NIXL/UCX and is outside this protection. The control
 channel of the KV-cache bounce buffer (when
 `cache_transceiver_config.kv_cache_bounce_size_mb` is above 0) and the C++
 transceiver (`cache_transceiver_config.transceiver_runtime: CPP`) do not use
-these CURVE credentials. A worker warns when authentication and the bounce buffer
-are both enabled; securing that internal C++ channel is follow-up work.
+these CURVE credentials. The bounce channel uses separate authorization tokens.
+A worker warns when both features are enabled because the bounce channel
+sends its control messages without encryption.
 
 Upgrade communicating context and generation workers together, whether native
 authentication is enabled or disabled. RankInfo protocol version 7 uses typed

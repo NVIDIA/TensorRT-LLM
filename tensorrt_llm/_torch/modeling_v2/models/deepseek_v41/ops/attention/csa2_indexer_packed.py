@@ -10,7 +10,7 @@ radix below) and the picks finalized ascending (`finalize_selection_`). The cand
 candidates from the same packed logits (`candidate_block_max_` -> radix block Top-K -> `expand_candidates_`).
 
 `csa2_indexer_plan` is the host plan of a step (stock's `CSA2TrtllmMetadata._prepare_indexer_plans` for context
-rows): request pieces of at most `budget // columns(width)` rows, merged while a group stays within `chunk` rows
+rows): request pieces sized for the padded logits allocation, merged while a group stays within `chunk` rows
 and the logits budget, all descriptors in one upload.
 """
 
@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.attention.backends.sparse.params import mqa_logits_tile_rows
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import maybe_pin_memory
 
@@ -49,13 +50,17 @@ def csa2_indexer_plan(
     `span - (last - first) .. span - 1`). Returns `(groups, descriptors)`: `groups` a list of `(first row, one past
     the last, width, keys, first piece, one past the last piece)`, `descriptors` int32 `[pieces, 5]` on `device`,
     a piece being `(request row, key width, key offset, first query row, row in group)`."""
+
+    def tile_rows(width: int) -> int:
+        return mqa_logits_tile_rows(_columns(width), budget, 16)  # 128 / minimum 8 FP4 heads
+
     raw: List[list] = []
     for t0, t1, r, span in segs:
         if t1 <= t0:
             continue
         prefix = span - (t1 - t0)
         widest = min(max_positions, span // ratio)
-        step = max(1, min(chunk, budget // max(1, _columns(widest))))
+        step = min(chunk, tile_rows(widest))
         for start in range(t0, t1, step):
             stop = min(start + step, t1)
             width = min(max_positions, (prefix + stop - t0) // ratio)
@@ -63,10 +68,7 @@ def csa2_indexer_plan(
             if raw and width > 0 and raw[-1][-1][2] > 0:
                 group = raw[-1]
                 merged = max(width, *(p[2] for p in group))
-                if (
-                    stop - group[0][0] <= chunk
-                    and (stop - group[0][0]) * _columns(merged) <= budget
-                ):
+                if stop - group[0][0] <= min(chunk, tile_rows(merged)):
                     group.append(piece)
                     continue
             raw.append([piece])
@@ -136,7 +138,7 @@ def _run_group(
         gather_prefix_keys_,
         mask_packed_logits_,
     )
-    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _mqa_logits_pool
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _run_mqa_logits
     from tensorrt_llm.deep_gemm import fp8_fp4_mqa_logits, get_mqa_logits_metadata
 
     first, last, width, keys, p0, p1 = group
@@ -159,8 +161,10 @@ def _run_group(
             if scheds is not None:
                 scheds[first] = sched
     max_seqlen_k = -(-width // 8) * 8
-    with _mqa_logits_pool(dev, max_seqlen_k):
-        logits = fp8_fp4_mqa_logits(
+    logits = _run_mqa_logits(
+        dev,
+        max_seqlen_k,
+        lambda: fp8_fp4_mqa_logits(
             (data[first:last], scale[first:last]),
             (kdata, kscale),
             ww[first:last],
@@ -169,7 +173,8 @@ def _run_group(
             clean_logits=False,
             max_seqlen_k=max_seqlen_k,
             schedule_meta=sched,
-        )
+        ),
+    )
     mask_packed_logits_(logits, valid, row_starts, row_lengths)
     cols = logits.shape[1]
     if cands is not None:

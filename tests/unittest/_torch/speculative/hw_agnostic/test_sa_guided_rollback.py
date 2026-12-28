@@ -41,6 +41,7 @@ from tensorrt_llm.llmapi import SADecodingConfig
 from tensorrt_llm.llmapi.llm_args import GuidedDecodingConfig
 
 pytestmark = [
+    pytest.mark.usefixtures("isolate_guided_decoder"),
     pytest.mark.skipif(
         not torch.cuda.is_available(),
         reason="the guided decoder runs host callbacks on a CUDA stream",

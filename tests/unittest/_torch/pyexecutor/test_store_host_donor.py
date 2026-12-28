@@ -1986,7 +1986,19 @@ def _shutdown_double(pe, order, donor):
     def event():
         return SimpleNamespace(set=lambda: None, wait=lambda: None)
 
-    executor = SimpleNamespace(
+    class _ExecutorDouble:
+        def __init__(self, **attrs: object) -> None:
+            self.__dict__.update(attrs)
+
+        def _retire_store_host_donor(self) -> None:
+            pe.PyExecutor._retire_store_host_donor(self)
+
+        # No model engine owns graphs here, so skip the MoE workspace release
+        # (it needs the compiled custom ops).
+        def _release_execution_resources(self, **_kwargs: object) -> bool:
+            return pe.PyExecutor._release_execution_resources(self)
+
+    return _ExecutorDouble(
         _openengine_node_server=None,
         executor_request_queue=SimpleNamespace(enqueue_shutdown_request=lambda: None),
         shutdown_event=event(),
@@ -2011,13 +2023,6 @@ def _shutdown_double(pe, order, donor):
         _shutdown_resource_managers=lambda managers: None,
         _torch_mem_fraction=pe.PyExecutor._torch_mem_fraction,
     )
-    executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
-    # No model engine owns graphs here, so skip the MoE workspace release
-    # (it needs the compiled custom ops).
-    executor._release_execution_resources = lambda **_kwargs: (
-        pe.PyExecutor._release_execution_resources(executor)
-    )
-    return executor
 
 
 def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):

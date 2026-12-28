@@ -203,6 +203,15 @@ def build_prompt_embeds(
     num_rows, hidden_size = prompt_embeds.shape
     if num_rows == 0 or hidden_size == 0:
         raise ValueError("prompt_embeds must have at least one row and column")
+    # The snapshot below materialises the view; one larger than its backing
+    # storage (expand, stride 0) would allocate more than the caller holds.
+    if num_rows * hidden_size * prompt_embeds.element_size() > (
+        prompt_embeds.untyped_storage().nbytes()
+    ):
+        raise ValueError(
+            "prompt_embeds is a view larger than its backing storage, for example "
+            "an expand() result; pass prompt_embeds.contiguous()"
+        )
 
     if prompt_token_ids is None:
         if prompt_embeds_mask is not None:

@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -204,8 +205,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # subclass selects one (see _configure_attention_cache_layout); the
     # manager forwards attention-layout operations to it.
     _attention_cache_layout_policy = None
-    # Set per instance once a helix ledger snapshot move has been logged.
-    _helix_snapshot_realignment_logged = False
+    _snapshot_realignment_logged = False
     # Construction and cache configuration
 
     @override
@@ -716,6 +716,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             extra_state_bytes_per_rank=cls._extra_state_bytes_per_rank(
                 model_config, mapping, **kwargs
             ),
+            states_bytes_per_layer=lambda params: cls._states_bytes_per_layer(
+                params, mapping, kv_cache_config=kv_cache_config
+            ),
             include_explicit_snapshots=True,
             cap_partial_attention_snapshots=True,
             attention_slope_override=attention_slope_override,
@@ -730,7 +733,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             kv_cache_config=kv_cache_config,
             **kwargs,
         )
-        return slope, intercept + attention_intercept + fixed_region_bytes
+        reserved_bytes = cls._estimate_reserved_device_bytes(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            **kwargs,
+        )
+        return slope, intercept + attention_intercept + fixed_region_bytes + reserved_bytes
 
     @classmethod
     def _estimate_attention_cache_cost(
@@ -769,6 +779,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return 0
 
     @classmethod
+    def _states_bytes_per_layer(
+        cls,
+        params: RecurrentStateSpec | MambaKVCacheParams,
+        mapping: Mapping,
+        *,
+        kv_cache_config: KvCacheConfig,
+    ) -> int | None:
+        """Override one recurrent layer's base storage size, or use the model declaration."""
+        return None
+
+    @classmethod
     def _estimate_fixed_region_bytes(
         cls,
         model_config,
@@ -784,6 +805,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         bytes those regions will take; the cost estimate adds them to its fixed
         cost as they are, like the quota does.
         """
+        return 0
+
+    @classmethod
+    def _estimate_reserved_device_bytes(
+        cls,
+        model_config,
+        mapping: Mapping,
+        *,
+        max_batch_size: int,
+        kv_cache_config: KvCacheConfig,
+        **kwargs,
+    ) -> int:
+        """Estimated ``_get_reserved_device_bytes()`` of a manager not yet built."""
         return 0
 
     def _recurrent_role_geometry(self) -> tuple[tuple[int, ...], int]:
@@ -1315,7 +1349,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._last_dummy_flags = None
 
         state_index_capacity = self.max_batch_size + self._num_reserved_dummy_slots
-        self._state_indices_buffer = DeviceCopyBuffer(
+        self._state_indices_buffer: DeviceCopyBuffer = DeviceCopyBuffer(
             torch.zeros([state_index_capacity], dtype=torch.int32, device="cuda"),
             site=CopySite.RECURRENT_STATE_INDICES,
             pin_memory=prefer_pinned(),
@@ -1324,7 +1358,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             [state_index_capacity], dtype=torch.int32, pin_memory=prefer_pinned()
         )
 
-        self._dummy_request_mask_buffer = DeviceCopyBuffer(
+        self._dummy_request_mask_buffer: DeviceCopyBuffer | None = DeviceCopyBuffer(
             torch.zeros(state_index_capacity, dtype=torch.bool, device="cuda"),
             site=CopySite.RECURRENT_DUMMY_MASK,
             pin_memory=prefer_pinned(),
@@ -1648,15 +1682,30 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             f"State-index batch size {n} exceeds max_batch_size {self._host_state_indices.shape[0]}"
         )
         request_ids = [req.py_request_id for req in requests]
-        slots = []
-        for rid in request_ids:
-            kv_cache = self.kv_cache_map.get(rid)
-            if kv_cache is None:
-                raise RuntimeError(f"Missing V2 KV cache for request {rid}")
-            slot = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
-            if slot < 0:
-                raise RuntimeError(f"Invalid SSM state block index {slot} for request {rid}")
-            slots.append(slot)
+        scratch_view = None
+        if n > 0:
+            caches = []
+            for rid in request_ids:
+                kv_cache = self.kv_cache_map.get(rid)
+                if kv_cache is None:
+                    raise RuntimeError(f"Missing V2 KV cache for request {rid}")
+                caches.append(kv_cache)
+            scratch = getattr(self, "_ssm_indices_scratch", None)
+            if scratch is None or scratch.shape[0] < n:
+                capacity = max(n, self._host_state_indices.shape[0])
+                scratch = torch.empty(capacity, dtype=torch.int32)
+                self._ssm_indices_scratch = scratch
+            scratch_view = scratch[:n].numpy()
+            self._read_ssm_block_base_indices(caches, scratch_view)
+            if bool((scratch_view < 0).any()):
+                for rid, slot in zip(request_ids, scratch_view.tolist()):
+                    if slot < 0:
+                        raise RuntimeError(
+                            f"Invalid SSM state block index {slot} for request {rid}"
+                        )
+            slots = scratch_view.tolist()
+        else:
+            slots = []
 
         is_dummy = [req.is_dummy for req in requests]
         key = (request_ids, slots, is_dummy)
@@ -1674,7 +1723,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
         self._steady_state_index_key = None
         host = self._host_state_indices.numpy()
-        host[:n] = slots
+        if scratch_view is not None:
+            host[:n] = scratch_view
         host[n:] = 0
         if self._upload_state_indices_and_dummy_mask(is_dummy):
             self._last_dummy_flags = is_dummy
@@ -1685,6 +1735,24 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._request_id_to_is_dummy.update(zip(request_ids, is_dummy))
         self._on_state_slots_relocated(old_slots, slots[num_contexts:])
         self._steady_state_index_key = key
+
+    def _read_ssm_block_base_indices(self, caches: Sequence[_KVCache], out_view) -> None:
+        impl = getattr(self, "impl", None)
+        get_many = (
+            getattr(impl, "get_ssm_block_base_indices", None)
+            if isinstance(impl, KVCacheManagerPy)
+            else None
+        )
+        if get_many is not None:
+            # Native core: one nanobind call fills the host buffer in place
+            # (no per-request GIL hand-off, no per-element tensor __setitem__).
+            try:
+                get_many(caches, self.ssm_layer_group_id, out_view)
+                return
+            except TypeError:
+                pass
+        for i, kv_cache in enumerate(caches):
+            out_view[i] = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
 
     def _on_state_slots_relocated(self, old_slots: list[int], new_slots: list[int]) -> None:
         """Allow model-owned scratch state to follow the updated slot mapping."""
@@ -1992,8 +2060,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return self._add_waiter_snapshot_point(owner, num_tokens)
 
     def _snapshot_alignment_block(self) -> Optional[int]:
-        """Helix ledger-block granularity that snapshot points are moved down to, if any."""
-        return self._ledger_tokens_per_block if self._has_cp_helix else None
+        """Return the logical block size for a sharded cache."""
+        return self._ledger_tokens_per_block if self._has_cp_helix or self.dkv is not None else None
 
     def _align_snapshot_points_to_attention_layout(self, request: LlmRequest) -> None:
         """Let the attention cache layout policy move the request's snapshot points."""
@@ -2004,16 +2072,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _align_snapshot_points(self, request: LlmRequest) -> None:
         """Move recurrent-state snapshots down onto the blocks a reused prefix ends on.
 
-        Under helix context parallelism, a reused prefix ends on a whole ledger
-        block (tokens_per_block * cp_size global tokens), since partial-block
-        reuse is off. A snapshot inside a block would restore the recurrent
-        state of a later token than the reused prefix ends at; one below the
-        first block can never be reused. A ledger block is a whole number of
-        cache blocks, so it also meets a layout policy that aligns to cache
-        blocks. Without helix, the attention cache layout policy, if any, moves
-        the points (``align_snapshot_points``).
+        Helix and DKV share one logical block across ranks. A snapshot
+        inside the block could restore state beyond the reusable prefix.
+        Unsharded layouts can keep an exact endpoint inside a block.
         """
-        if not self._has_cp_helix:
+        if not self._has_cp_helix and self.dkv is None:
             self._align_snapshot_points_to_attention_layout(request)
             return
         block = self._ledger_tokens_per_block
@@ -2024,10 +2087,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             floored = point - point % block
             if floored and (not aligned or floored != aligned[-1]):
                 aligned.append(floored)
-        if not self._helix_snapshot_realignment_logged and aligned != points:
-            self._helix_snapshot_realignment_logged = True
+        if not self._snapshot_realignment_logged and aligned != points:
+            self._snapshot_realignment_logged = True
             logger.info(
-                f"Moving Mamba snapshot points down to {block}-token helix "
+                f"Moving Mamba snapshot points down to {block}-token "
                 f"ledger blocks and dropping points below the first block "
                 f"(logged once; request {request.py_request_id}: "
                 f"{points} -> {aligned})."
@@ -2087,7 +2150,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         # Align down: tokens past a block boundary come from a partial-match
         # child rather than a confirmed shared prefix, and an unaligned commit
         # takes the partial-block snapshot path.
-        point = (divergence // self.tokens_per_block) * self.tokens_per_block
+        point = divergence - divergence % self._ledger_tokens_per_block
         if point == 0:
             self._skip_branch_snapshot("aligned_to_zero")
             return

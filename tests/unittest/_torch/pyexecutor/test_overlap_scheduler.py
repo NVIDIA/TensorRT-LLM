@@ -25,6 +25,9 @@ from tensorrt_llm.llmapi import CudaGraphConfig
 from tensorrt_llm.llmapi import KvCacheConfig as TRT_KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import SchedulerConfig
 
+# The LLM sizes its KV cache from the GPU's free memory, which other xdist workers would share.
+pytestmark = pytest.mark.no_xdist
+
 
 # A test case of mmlu_llama from lm_eval
 @pytest.fixture(scope="module")

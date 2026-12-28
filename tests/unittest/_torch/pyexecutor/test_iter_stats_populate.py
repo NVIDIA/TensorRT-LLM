@@ -181,6 +181,7 @@ class _StubQueueItem:
             request_type = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
         from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 
+        self.num_input_tokens = None
         self.request = types.SimpleNamespace(
             input_token_ids=input_token_ids,
             num_input_tokens=len(input_token_ids),
@@ -593,10 +594,14 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
             ),
         )
 
+    skipped = normal(1_000_004, 1, RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    skipped.num_input_tokens = 500
+    skipped.gen_skip_prompt = True
     envelope = [
         RequestQueueItem(CONTROL_REQUEST_ID),
         normal(1_000_001, 200),
         normal(1_000_002, 300, RequestType.REQUEST_TYPE_GENERATION_ONLY),
+        skipped,
         normal(1_000_003, 400),
         RequestQueueItem(1_000_003, is_canceled_request=True),
         RequestQueueItem(CONTROL_REQUEST_ID),
@@ -621,9 +626,9 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
     # The cancelled request and the second control item are not backlog.
     assert ifb.num_queued_context_requests == 2
     assert ifb.num_queued_ctx_tokens == 300
-    assert ifb.num_queued_gen_requests == 1
-    assert ifb.num_queued_gen_kv_tokens == 300
-    assert stats.num_queued_requests == 3
+    assert ifb.num_queued_gen_requests == 2
+    assert ifb.num_queued_gen_kv_tokens == 800
+    assert stats.num_queued_requests == 4
 
 
 def test_queued_excludes_current_overlap_batch():

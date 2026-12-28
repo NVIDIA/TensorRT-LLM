@@ -44,6 +44,7 @@ def _task(tid, kind, satisfies=(), deps=(), priority="required", touches=None):
         id=tid,
         kind=kind,
         goal=f"do {tid}",
+        ref="onboard:ops/test/op" if kind == "kernel" else "",
         depends_on=list(deps),
         touches=list(touches if touches is not None else [f"models/{tid}/"]),
         gpus=1,
@@ -294,7 +295,7 @@ def test_the_worker_names_the_checks_its_landing_runs():
     from agent_flow.workflows.trtllm_modeling_v2.run.execution.handoff import TaskResult
     from agent_flow.workflows.trtllm_modeling_v2.run.execution.tasks import ExecutionStage
 
-    stage = SimpleNamespace(workflow=SimpleNamespace(_contract=_STANDING))
+    stage = SimpleNamespace(workflow=SimpleNamespace(contract=_STANDING))
     task = _task("mtp", "feature", _MTP)
     said = TaskResult("UNIT_READY", data={"satisfies": [_MTP[1], _CORE[1], "core:boot@tp9"]})
     ExecutionStage._take_named_checks(stage, task, said)
@@ -890,15 +891,13 @@ def test_an_attempt_whose_worktree_was_never_prepared_does_not_spend_a_worker_ru
     assert _orchestrator_orchestrator(tmp_path, services).not_started_attempts == {
         "core": [1, 2, 3]
     }
-    # The run sets how many worker runs a task gets; a long goal is adopted, and said.
+    # The run sets how many worker runs a task gets.
     failed = g.Graph(tasks=[_task("core", "assemble", _KEYS)])
     failed.tasks[0].status, failed.tasks[0].attempts = "failed", 3
     retry = g.Graph(tasks=[_task("core", "assemble", _KEYS)])
-    retry.tasks[0].goal = "x" * (g.MAX_GOAL_CHARS + 1)
     assert "failed on attempt 3 of 3" in g.apply_revision(failed, retry, "retry")[1][0]
     adopted, refused = g.apply_revision(failed, retry, "retry", max_attempts=4)
     assert not refused and adopted.tasks[0].attempts == 4
-    assert "it was adopted" in g.long_goals(failed, retry)[0]
 
 
 def test_an_attempt_the_environment_ended_does_not_spend_a_worker_run(tmp_path, monkeypatch):
@@ -988,7 +987,7 @@ def test_feature_work_on_the_core_waits_for_its_boot(tmp_path):
                     task("core", "assemble", "core", satisfies=_CONCURRENT_KEYS),
                     mtp,
                     task("mtp-test", "feature", "mtp"),
-                    task("k1-draft-head", "kernel", "gemm/draft_head"),
+                    task("k1-draft-head", "kernel", "onboard:gemm/draft_head"),
                 ]
             )
             return PlannerAnswer("GRAPH_UPDATED", "plan", graph)
@@ -1094,7 +1093,9 @@ def test_test_jobs_fit_the_gate_sessions_and_keep_the_test_budget(tmp_path, monk
             )
 
     monkeypatch.setattr(test_jobs, "select_command_executor", lambda *args, **kwargs: Executor())
-    wf = SimpleNamespace(task_data={"trtllm_repo_path": str(tmp_path)}, _gate_env=lambda: env)
+    wf = SimpleNamespace(
+        task_data={"trtllm_repo_path": str(tmp_path)}, gate_env=lambda: env, workspace=tmp_path
+    )
     tree_at, run, python = test_jobs.job_runner(wf, "delivery-tests")
     files = [f"tests/test_{i}.py" for i in range(6)]
 
@@ -1123,6 +1124,8 @@ def test_test_jobs_fit_the_gate_sessions_and_keep_the_test_budget(tmp_path, monk
     )
     walled_env = RunEnvironment("session_spool", "p", spool="/g", sessions=(walled,))
     assert test_jobs.job_timeout(walled_env) == 4500
+    short = SessionSpec("g", "/g", time_limit_s=3600)
+    assert 0 < test_jobs.job_timeout(replace(walled_env, sessions=(short,))) < 3480
     assert test_jobs.job_timeout(RunEnvironment("local", "p")) == test_jobs.JOB_TIMEOUT_S
     # Only the sessions gate jobs reach size them: a longer `work` session on another spool
     # never receives one, while an `any` session on its own spool does.

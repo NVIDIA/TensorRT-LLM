@@ -15,11 +15,21 @@
 """Bitwise tests for the family's noaux_tc_fp4_quantize_stage_out against noaux_tc_op + fp4_quantize, and for
 noaux_tc_route_stage_out against noaux_tc_fp4_quantize_stage_out's ids and weights."""
 
+import os
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers the trtllm ops)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local.route_quant import (
+    ROUTEQ_PORT_MIN_ROWS,
+    _flashinfer_fp4_quantize_tail_args,
+    _flashinfer_nvfp4_quantizer,
+    route_quant,
+)
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeBuffers
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(
@@ -281,3 +291,58 @@ def test_route_stage_matches_the_fused_stage(num_experts, topk, num_tokens, cap_
     assert bool((routed[0][num_tokens:, :topk] == -1).all())
     assert bool((routed[1][num_tokens:, :topk] == 0).all())
     assert not bool(torch.signbit(routed[1][num_tokens:, :topk]).any())
+
+
+@pytest.mark.parametrize("cell", route_quant.CELLS, ids=lambda c: c.why)
+def test_dep_route_quant(cell):
+    if get_sm_version() != 107:
+        pytest.skip("MiniMax M3.1 DEP requires SM107")
+    rows, cap = cell.spec["rows"], cell.spec["capacity"]
+    hidden, topk = 256, 4
+
+    def buffers():
+        stage = _stage(cap, topk, hidden, 0, "cuda")
+        return MegaMoeBuffers(
+            activation=stage["fp4_out"],
+            activation_sf=stage["sf_out"],
+            topk_idx_local=stage["topk_indices"],
+            topk_weights=stage["topk_weights"],
+            combine_output=torch.empty(0, device="cuda"),
+            shared_workspace=torch.empty(0, device="cuda", dtype=torch.uint8),
+            peer_offsets=(0,),
+        )
+
+    # Exactly representable values keep activation codes away from rounding boundaries.
+    x = torch.full((rows, hidden), 3.0, dtype=torch.bfloat16, device="cuda")
+    x[1::2, ::2] = -1.5
+    logits = torch.zeros((rows, 128), device="cuda", dtype=torch.float32)
+    bias = torch.arange(128, device="cuda", dtype=torch.float32) / 128
+    scale = torch.ones((), device="cuda", dtype=torch.float32)
+    mask = torch.zeros(rows, device="cuda", dtype=torch.uint8)
+    mask[1::5] = 1
+    quantizer = None
+    if rows >= ROUTEQ_PORT_MIN_ROWS:
+        fp4 = pytest.importorskip(
+            "flashinfer.quantization.fp4_quantization", exc_type=ModuleNotFoundError
+        )
+        if getattr(fp4, "gen_fp4_quantization_sm107_module", None) is None:
+            pytest.skip("FlashInfer does not provide an SM107 NVFP4 quantizer")
+        for name in getattr(fp4, "NVFP4_QUANT_ENV_VARS", ()):
+            if os.environ.get(name):
+                pytest.skip(f"{name} disables the FlashInfer NVFP4 quantizer")
+        module = _flashinfer_nvfp4_quantizer(x.device)
+        assert module is not None, "FlashInfer failed to load its SM107 NVFP4 quantizer"
+        quantizer = Mock(wraps=module)
+    tail = _flashinfer_fp4_quantize_tail_args() if quantizer is not None else ()
+    actual, expected = buffers(), buffers()
+    inputs = x, logits, bias, scale, 1.5
+    options = mask, True, quantizer, tail, False
+    route_quant.is_valid(*inputs, actual, *options)
+    route_quant(*inputs, actual, *options)
+    if quantizer is not None:
+        quantizer.fp4_quantize.assert_called()
+    route_quant.reference(*inputs, expected, *options)
+    assert torch.equal(actual.topk_idx_local, expected.topk_idx_local)
+    assert torch.equal(actual.topk_weights, expected.topk_weights)
+    assert torch.equal(actual.activation[:rows], expected.activation[:rows])
+    assert torch.equal(actual.activation_sf[:rows], expected.activation_sf[:rows])

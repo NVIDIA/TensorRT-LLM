@@ -20,7 +20,6 @@ import yaml
 
 from ..spec.derive import SPEC_DEC_ALGO
 from ..spec.task_schema import features_through, resolve_per_unit
-from ..spec.variants import base_unit, is_variant
 from ..spec.verification import DEFAULT_BENCHMARK
 from .check_config import load_llm_api_options
 
@@ -86,8 +85,7 @@ def speculation(task_data: Mapping[str, Any], feature: str) -> str | None:
     The algorithm of the first speculator among the features its target implements,
     a variant's those of its unit, as ``check_config.check_configuration`` sets it.
     """
-    unit = base_unit(task_data, feature) if is_variant(task_data, feature) else feature
-    names = {str(f).lower() for f in features_through(task_data, unit)}
+    names = {f.lower() for f in features_through(task_data, feature)}
     return next((algo for name, algo in SPEC_DEC_ALGO.items() if name in names), None)
 
 

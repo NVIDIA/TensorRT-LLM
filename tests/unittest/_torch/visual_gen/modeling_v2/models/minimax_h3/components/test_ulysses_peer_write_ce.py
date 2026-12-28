@@ -26,16 +26,15 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     ulysses_peer_write_attention as peer_write_attention_module,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
-    H3FA4Attention,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.runtime import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3AttentionRuntime,
-)
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.vanilla import (
+    H3CuteFMHAAttention,
+    H3FA4Attention,
+    H3SkipSoftmax,
     H3VanillaAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
     wrap_parallel_attention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_peer_write_attention import (
@@ -54,6 +53,7 @@ from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels 
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 from .._peer_write_fixtures import (
     Group,
@@ -886,16 +886,52 @@ def test_wrap_selects_the_copy_engine_output_by_rule(monkeypatch: pytest.MonkeyP
         one_head = wrap(H3FA4Attention(num_heads=1, head_dim=HEAD_DIM), 2, False)
         assert not one_head.ce_output
     assert not [call for call in emitted.call_args_list if "store kernel" in call.args[1]]
-    # The rule names FA4: an adapter without ``forward_last_head_apart`` is never selected.
+    # The rule names FA4 (SM100) and unquantized dense CUTEDSL (SM100/SM103).
     select = peer_write_attention_module._select_ce_output
+    cute_dense = H3CuteFMHAAttention(None, num_heads=7, head_dim=HEAD_DIM)
+    cute_one_head = H3CuteFMHAAttention(None, num_heads=1, head_dim=HEAD_DIM)
+    cute_quant = H3CuteFMHAAttention(
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"), num_heads=7, head_dim=HEAD_DIM
+    )
+    cute_sparse = H3CuteFMHAAttention(
+        None,
+        num_heads=7,
+        head_dim=HEAD_DIM,
+        sparse_params=H3SkipSoftmax(threshold=8.0, disabled_until_timestep=None),
+    )
     assert not select(H3VanillaAttention(num_heads=7, head_dim=HEAD_DIM))
     assert select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
     assert not select(H3FA4Attention(num_heads=1, head_dim=HEAD_DIM))
-    for capability in ((10, 3), (10, 7)):
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda c=capability: c)
-        assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    assert select(cute_dense)
+    assert not select(cute_one_head)
+    assert not select(cute_quant)
+    assert not select(cute_sparse)
+    # Dense CUTEDSL selects peer write; quantized and skip-softmax CUTEDSL keep stock Ulysses.
+    cute_wrapped = wrap(cute_dense, 8, True)
+    assert cute_wrapped.ce_output and cute_wrapped.peer_push
+    for unsupported in (cute_quant, cute_sparse):
+        mapping = SimpleNamespace(ulysses_size=8, ulysses_group=Group())
+        with (
+            patch.object(dist, "get_world_size", return_value=8),
+            patch.object(dist, "get_rank", return_value=0),
+        ):
+            stock = wrap_parallel_attention(
+                unsupported,
+                visual_gen_mapping=mapping,
+                async_ulysses=False,
+                runtime=H3AttentionRuntime(),
+                fused_qkv_epilogue=True,
+            )
+        assert type(stock) is H3UlyssesAttention
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    assert select(cute_dense)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    assert not select(cute_dense)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    assert not select(cute_dense)
     # The path stays one compiler-disabled call: a compiled block must not trace the host side
     # of the exchange.
     path = H3UlyssesPeerWriteAttention._peer_write_attend_ce_output

@@ -2633,8 +2633,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     || dictHasNonNone(resDict, sn.encoderOutput) || dictHasNonNone(resDict, sn.addCtxOutputs)
                     || dictHasNonNone(resDict, sn.addGenOutputs) || dictHasNonNone(resDict, sn.requestPerfMetrics)
                     || hasActiveSpecDecStats(res, resDict) || dictHasTruthy(resDict, sn.streamingTensorRanges)
-                    || dictHasTruthy(resDict, sn.mmEmbeddingHandles) || dictHasTruthy(resDict, sn.mropePosIdsHandle)
-                    || dictHasTruthy(resDict, sn.mropePosDeltasHandle) || dictHasTruthy(resDict, sn.isRequestDone)
+                    || dictHasNonNone(resDict, sn.mmEmbeddingHandles) || dictHasNonNone(resDict, sn.mropePosIdsHandle)
+                    || dictHasNonNone(resDict, sn.mropePosDeltasHandle) || dictHasTruthy(resDict, sn.isRequestDone)
                     || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, resDict)))
                 {
                     return nb::none();
@@ -2682,8 +2682,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     || hasNonNoneAttr(res, sn.encoderOutput) || hasNonNoneAttr(res, sn.addCtxOutputs)
                     || hasNonNoneAttr(res, sn.addGenOutputs) || hasNonNoneAttr(res, sn.requestPerfMetrics)
                     || hasActiveSpecDecStats(res, nullptr) || hasTruthyAttr(res, sn.streamingTensorRanges)
-                    || hasTruthyAttr(res, sn.mmEmbeddingHandles) || hasTruthyAttr(res, sn.mropePosIdsHandle)
-                    || hasTruthyAttr(res, sn.mropePosDeltasHandle) || hasTruthyAttr(res, sn.isRequestDone)
+                    || hasNonNoneAttr(res, sn.mmEmbeddingHandles) || hasNonNoneAttr(res, sn.mropePosIdsHandle)
+                    || hasNonNoneAttr(res, sn.mropePosDeltasHandle) || hasTruthyAttr(res, sn.isRequestDone)
                     || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, nullptr)))
                 {
                     return nb::none();
@@ -2860,8 +2860,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 || hasActiveSpecDecStats(res, nullptr) || hasNonNoneAttr(res, sn.ctxUsage)
                 || hasNonNoneAttr(res, sn.remoteTailStart)
                 || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, nullptr))
-                || hasTruthyAttr(res, sn.streamingTensorRanges) || hasTruthyAttr(res, sn.mmEmbeddingHandles)
-                || hasTruthyAttr(res, sn.mropePosIdsHandle) || hasTruthyAttr(res, sn.mropePosDeltasHandle))
+                || hasTruthyAttr(res, sn.streamingTensorRanges) || hasNonNoneAttr(res, sn.mmEmbeddingHandles)
+                || hasNonNoneAttr(res, sn.mropePosIdsHandle) || hasNonNoneAttr(res, sn.mropePosDeltasHandle))
             {
                 return nb::none();
             }

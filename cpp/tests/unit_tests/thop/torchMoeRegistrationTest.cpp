@@ -25,8 +25,12 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::default_moe_routing_op
     {"trtllm::adaptive_eplb_record", c10::DispatchKey::CUDA, true},
     {"trtllm::adaptive_eplb_route_into", c10::DispatchKey::CUDA, true},
     {"trtllm::adaptive_eplb_solve_shares", c10::DispatchKey::CPU, true},
+#if defined(TLLM_TEST_HAS_SM103_DRAFT_MOE)
+    {"trtllm::dsv4_draft_moe_sm103", c10::DispatchKey::CUDA, true},
+#endif
     {"trtllm::sm103_build_tile8_tables", c10::DispatchKey::CUDA, true},
     {"trtllm::sm103_fast_shared_fc1_swiglu", c10::DispatchKey::CUDA, true},
+    {"trtllm::sm103_fast_shared_fc2_ab", c10::DispatchKey::CUDA, true},
     {"trtllm::sm103_lowm_moe_fc1", c10::DispatchKey::CUDA, true},
     {"trtllm::sm103_lowm_moe_fc2", c10::DispatchKey::CUDA, true},
     {"trtllm::sm103_lowm_moe_supported", c10::DispatchKey::CompositeImplicitAutograd, true},

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import TYPE_CHECKING, Any, List
 
 from examples.scaffolding.mcp.fetch_webpage import VisitController, VisitTask
 from examples.scaffolding.mcp.tavily_search import TavilyController, TavilyTask
@@ -47,6 +47,9 @@ from .utils import get_today_str
 
 @dataclass
 class ResearchTask(Task):
+    if TYPE_CHECKING:
+        research_findings: str | None = field(init=False)
+
     research_topic: str = field(default=None)
     research_result: str = field(default=None)
     tool_call_id: str = field(default=None)

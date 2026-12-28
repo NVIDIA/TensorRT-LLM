@@ -133,7 +133,10 @@ class KimiK3DSparkWorker(DSparkWorker):
         """Everything ``_k3_accept_applies`` checks but the target logits."""
         if not self.k3_decode:
             return False
-        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+            KDAVerifyMode,
+            KimiK3HybridCacheManager,
+        )
 
         if num_contexts != 0 or not 0 < num_gens <= 8 or self.guided_decoder is not None:
             return False
@@ -161,7 +164,7 @@ class KimiK3DSparkWorker(DSparkWorker):
         if (
             not isinstance(mgr, KimiK3HybridCacheManager)
             or type(mgr).update_mamba_states is not KimiK3HybridCacheManager.update_mamba_states
-            or not mgr.use_kda_replay_update
+            or mgr.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY
             or mgr._kda_replay.prev_num_accepted_tokens is None
             or getattr(mgr, "_dummy_request_mask", None) is None
             or mamba_metadata is None

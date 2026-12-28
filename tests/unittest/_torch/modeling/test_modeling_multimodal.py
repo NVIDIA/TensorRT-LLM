@@ -37,6 +37,10 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_qwen3_hybrid,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.engine import multimodal
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+    resolve_mamba_metadata_cls,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import CppMambaHybridCacheManager
 from tensorrt_llm._utils import str_dtype_to_torch
@@ -168,7 +172,6 @@ class MultimodalScenario:
             "text",
             "multiple_image",
             "mixture_text_image",
-            "audio",
         ]
         if self.modality not in valid_modalities:
             raise ValueError(
@@ -266,14 +269,6 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         elif modality == "text":
             prompts = ["Who invented the internet?"]
             media = []
-        elif modality == "audio":
-            prompts = ["What is the audio content?"]
-            audio_data_root = Path(
-                os.path.join(
-                    llm_models_root(), "multimodals", "Phi-4-multimodal-instruct", "examples"
-                )
-            )
-            media = [str(audio_data_root / "what_is_shown_in_this_image.wav")]
         else:
             raise ValueError(
                 f"Invalid modality: {modality}. "
@@ -304,6 +299,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         )
         model_class = self.get_trtllm_model_class()
         model = model_class(model_config, **kwargs).to("cuda")
+        slots = max(self.get_kv_cache_config(s)["batch_size"] for s in self.get_scenarios())
+        multimodal.maybe_bind_mrope_delta_cache(model, slots)
 
         if load_weights:
             weight_mapper_class = self.get_weight_mapper_class()
@@ -810,6 +807,9 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             max_num_tokens=max_num_tokens,
             kv_cache_manager=self.kv_cache_manager,
             runtime_features=self.runtime_features,
+        )
+        self.attn_metadata.mamba_metadata_cls = resolve_mamba_metadata_cls(
+            self.trtllm_model, self.kv_cache_manager
         )
 
     def run_scenario_test(self, scenario: MultimodalScenario) -> bool:

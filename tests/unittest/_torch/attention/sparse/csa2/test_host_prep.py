@@ -36,6 +36,140 @@ def _require_native():
     return csa2_host_prep
 
 
+def _decode_snapshot(
+    ids: list[int], start: list[int], capacity: list[int], version: list[int]
+) -> tuple:
+    return (
+        tuple(ids),
+        tuple(ids),
+        (6,) * len(ids),
+        np.array(start, dtype=np.int64),
+        np.array(capacity, dtype=np.int64),
+        np.full(len(ids), 6, dtype=np.int64),
+        np.array(version, dtype=np.uint64),
+    )
+
+
+@pytest.mark.parametrize("block", [128, 256, -128])
+@pytest.mark.parametrize(
+    "current",
+    [
+        _decode_snapshot([1, 2, 3, 4], [249, 123, 253, 1018], [255, 129, 259, 1024], [3, 5, 0, 9]),
+        _decode_snapshot([2, 2, 3, 5], [123, 123, 253, 0], [129, 129, 259, 6], [5, 5, 0, 1]),
+        _decode_snapshot([1, 2, 3, 4], [247, 123, 253, 1018], [253, 129, 259, 1024], [2, 5, 0, 9]),
+        _decode_snapshot([1, 2, 3, 4], [254, 123, 253, 1018], [260, 129, 259, 1024], [2, 5, 0, 9]),
+        _decode_snapshot([1, 2, 3, 4], [255, 123, 253, 1018], [261, 129, 259, 1024], [2, 5, 0, 9]),
+    ],
+    ids=["version", "remap", "backward", "full_advance", "excess_advance"],
+)
+def test_decode_page_changes_matches_numpy(
+    monkeypatch: pytest.MonkeyPatch, block: int, current: tuple
+) -> None:
+    _require_native()
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _BANK_WRITER
+
+    metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.num_contexts = 0
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=block, layout=SimpleNamespace(window_size=256), max_seq_len=1024
+    )
+    metadata._csa2_buffers = {_BANK_WRITER: 1}
+    metadata._csa2_forward_serial = 1
+    metadata._csa2_steady_snapshot = _decode_snapshot(
+        [1, 2, 3, 4], [248, 122, 252, 1017], [254, 128, 258, 1023], [2, 5, 0, 9]
+    )
+    native = host_prep.decode_page_changes
+    calls = []
+
+    def checked(*args) -> np.ndarray | bool:
+        result = native(*args)
+        assert result is not None
+        calls.append(result is not False)
+        return result
+
+    monkeypatch.setattr(host_prep, "decode_page_changes", checked)
+    actual = metadata._steady_generation_step(current)
+    monkeypatch.setattr(host_prep, "decode_page_changes", lambda *args: None)
+    expected = metadata._steady_generation_step(current)
+    assert calls == [expected is not None]
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual is not None
+        np.testing.assert_array_equal(actual[0], expected[0])
+        assert actual[1].tobytes() == expected[1].tobytes()
+
+
+def test_decode_page_changes_declines_unaligned_inputs() -> None:
+    native = _require_native()
+    starts, capacities, lengths, versions = _decode_snapshot([1], [0], [6], [0])[3:]
+    rows = np.array([0], dtype=np.int64)
+    inputs = [starts, capacities, lengths, versions, starts, capacities, versions, rows]
+    moved = np.ones(1, dtype=np.bool_)
+    assert native.decode_page_changes(*inputs, 128, 256, 1024, moved) == 1
+    assert not moved[0]
+
+    for index, array in enumerate(inputs):
+        unaligned = np.ndarray(
+            array.shape, array.dtype, buffer=bytearray(array.nbytes + 1), offset=1
+        )
+        unaligned[:] = array
+        assert unaligned.flags.c_contiguous and not unaligned.flags.aligned
+        args = inputs.copy()
+        args[index] = unaligned
+        moved[0] = True
+        assert native.decode_page_changes(*args, 128, 256, 1024, moved) == -1, index
+        assert moved[0]
+
+
+def test_decode_page_changes_declines_excess_capacity() -> None:
+    _require_native()
+    previous = _decode_snapshot([1], [1017], [1023], [9])
+    current = _decode_snapshot([1], [1018], [1025], [9])
+    assert (
+        host_prep.decode_page_changes(current[3:], previous[3:], slice(None), 128, 256, 1024)
+        is None
+    )
+
+
+def test_decode_page_changes_empty_batch() -> None:
+    _require_native()
+    empty = _decode_snapshot([], [], [], [])
+    result = host_prep.decode_page_changes(empty[3:], empty[3:], slice(None), 128, 256, 1024)
+    assert isinstance(result, np.ndarray) and result.size == 0
+
+
+def test_decode_page_changes_independent_boundaries() -> None:
+    _require_native()
+    block, window = 256, 128
+    lengths = np.full(4, 6, dtype=np.int64)
+    versions = np.zeros(4, dtype=np.uint64)
+    # Query-end crossing, SWA-only crossing, capacity-only crossing, and no crossing.
+    previous = (
+        np.array([250, 378, 30, 48], dtype=np.int64),
+        np.array([300, 500, 256, 256], dtype=np.int64),
+        lengths,
+        versions,
+    )
+    current = (
+        np.array([251, 379, 31, 49], dtype=np.int64),
+        np.array([300, 500, 257, 256], dtype=np.int64),
+        lengths,
+        versions,
+    )
+    metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=block, layout=SimpleNamespace(window_size=window)
+    )
+    metadata._csa2_steady_snapshot = (None, None, None, *previous)
+    rows = slice(None)
+    expected = metadata._steady_pages_moved((None, None, None, *current), rows)
+    np.testing.assert_array_equal(expected, [True, True, True, False])
+    actual = host_prep.decode_page_changes(current, previous, rows, block, window, 1024)
+    assert isinstance(actual, np.ndarray)
+    assert actual.tobytes() == expected.tobytes()
+
+
 def _ref_page_check(
     starts,
     lengths,

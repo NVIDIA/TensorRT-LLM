@@ -78,7 +78,7 @@ Among these Nemotron models, ``--tool_parser auto`` selects ``qwen3_coder`` only
 for Nemotron 3.5 Super VL (``nemotron_h_omni``). For Nemotron 3 Nano, Super, and
 Ultra (``nemotron_h``), specify ``--tool_parser qwen3_coder`` explicitly.
 
-The module ``tensorrt_llm/serve/tool_parser/qwen3_coder_parser.py`` implements this
+The module ``tensorrt_llm/serve/parsers/tool/qwen3_coder_parser.py`` implements this
 shared format. ``--reasoning_parser`` separately controls reasoning extraction;
 ``nemotron-v3`` and ``nano-v3`` are aliases for the same Nemotron reasoning parser.
 
@@ -374,22 +374,42 @@ the video's grid and timing.
 
 .. note::
    The embedding parts of one request share a byte limit,
-   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
-   base64 length before anything is decoded. It applies to ``image_embeds``
-   and ``video_embeds`` alike, and counts every embeddings part the request
-   carries, resent conversation history included. Each part counts as at
-   least 64 KiB, so the default limit admits at most 4,096 embeddings parts
-   per request. Both take float16, bfloat16 or float32
-   tensors; cast float64 embeddings before sending them. Tensors holding NaN,
-   Inf or values outside +-1024 are rejected. The bound catches malformed
-   input; it does not make embeddings from untrusted clients safe. On a model
-   served in float16, rows crafted within the bound can still overflow, and
-   the NaN logits of a sampled request can then fail the sampler's device-side
-   assert, which ends every in-flight request until the server is restarted.
-   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
-   untrusted clients away from a model served in float16, for example with a
-   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
-   server of the deployment, which refuses every embeddings part with a 400.
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB). Every server built on
+   ``OpenAIServer`` reads it at startup, VisualGen and embedding servers
+   included, so a bad value stops the launch. The ``trtllm-serve
+   disaggregated`` frontend and the ``--grpc`` servers do not read it. Like ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts
+   decoded bytes. The server checks the base64 length, less an allowance for
+   line breaks, before it decodes anything. Then it counts each decoded
+   payload again. The limit applies to ``image_embeds`` and ``video_embeds``
+   alike. It counts every embeddings part of the request, resent conversation
+   history included. Each part counts as at least 64 KiB, so the default
+   limit admits at most 4,096 embeddings parts per request. For scale, take
+   15 seconds of video at 4 fps on a Qwen3.5 model with hidden size 5120.
+   Assume the ``[4, 34, 60]`` grid of the example above for each 8 frames.
+   That is 510 rows per temporal patch, or 15,300 bfloat16 rows: 149 MiB
+   decoded and 199 MiB of base64. The default admits one such clip per
+   request.
+   Unlike ``prompt_embeds``, these parts need no server flag. Only the byte
+   limit and the value bound below apply to them, and neither makes them
+   safe from untrusted clients. Image and video embeddings take float16,
+   bfloat16 or float32 tensors; cast float64 embeddings before sending them.
+   Tensors holding NaN, Inf or values outside +-1024 are rejected. The bound
+   catches malformed input. On a model
+   served in float16, rows crafted within the bound can still overflow. The
+   server then fails that request with a non-finite logits error, and the
+   other requests continue. Completions and non-streaming chat return the
+   error; a streamed chat request ends without an error event.
+   GLM-5.3-Flash-NVFP4 with MTP is an exception when the server logs that
+   the glm5_next tp4 target does not run the deployment: the overflow also
+   reaches the other prompts prefilled in the same step, so those requests
+   fail too. Under one-model speculative decoding, the server checks the
+   final hidden states instead of the logits. It does not see an overflow
+   that starts later, in the LM head or in a final norm or collapse (for
+   example in DeepSeek-V4, Qwen4-Exp and Step3.7). Such a request can return
+   incorrect text without an error. To refuse embeddings parts from
+   untrusted clients, drop them at a gateway, or set
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every server of the deployment, which
+   refuses every embeddings part with a 400.
 
 **Audio**
 

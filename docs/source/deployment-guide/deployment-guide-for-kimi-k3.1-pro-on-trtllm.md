@@ -62,7 +62,7 @@ The checkpoint is in the Hugging Face format: `config.json` (`model_type: kimi_k
 
 All three run FP8 KV caches and DFlash2 speculative decoding.
 
-Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache, and the attention-DP performance target for DEP16. Every other admitted deployment, including the checkpoint's BF16 latents (`kv_cache_config.dtype: auto`), runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`. With `modeling_v2: require`, a deployment no target accepts fails at startup with the first rule it breaks (see `routing.py` in the family directory).
+Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache, and the attention-DP performance target for DEP16. It takes the Helix performance target `kimi_k31_pro_mxfp4__sm_103__helix8` for a disaggregated generation server with Helix CP 8 (TP 1), a MoE TP split (TP8 x EP1, TP4 x EP2 or TP2 x EP4), DFlash2, FP8 index keys, a cache transceiver and no block reuse, on GPUs with multicast memory. Every other admitted deployment, including the checkpoint's BF16 latents (`kv_cache_config.dtype: auto`), runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`. With `modeling_v2: require`, a deployment no target accepts fails at startup with the first rule it breaks (see `routing.py` in the family directory).
 
 | Feature | Status |
 | :-- | :-- |
@@ -271,7 +271,7 @@ These options are set in the YAML file passed to `trtllm-serve --config`. See th
 ### Kimi K3.1 Pro API Behavior
 
 * **Reasoning:** Thinking is on by default, with effort `max`. Turn it off per request with `"thinking": {"type": "disabled"}`, `"reasoning_effort": "none"` or `"chat_template_kwargs": {"thinking": false}`. Set the effort with `thinking.effort` or `reasoning_effort`: `low`, `high` or `max`; a `thinking.effort` outside these values returns HTTP 400, and a `reasoning_effort` with no Kimi equivalent (for example `medium`) leaves the default. Explicit `chat_template_kwargs` take precedence, then the `thinking` object, then `reasoning_effort`. With `--reasoning_parser kimi_k31`, the reasoning is returned in `reasoning_content` and the answer in `content`.
-* **Tool calling:** With `--tool_parser kimi_k3`, calls are returned in `tool_calls`. `tool_choice` accepts `auto`, `required` and `none`. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, `tool_choice: "required"` is requested through the chat template: the model normally calls a tool, but a response without one is possible.
+* **Tool calling:** With `--tool_parser kimi_k3`, calls are returned in `tool_calls`. `tool_choice` accepts `auto`, `required` and `none`. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, `tool_choice: "required"` is requested through the chat template: the model normally calls a tool, but a response without one is possible. Setting `TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1` (default `0`, off; requires `guided_decoding_backend: xgrammar`) enables strict JSON-schema tool constraints for `tool_choice: "auto"` and template-fallback `"required"` on `/v1/chat/completions` and `/v1/messages`, defaulting omitted/null `strict` to `true` (pass `strict: false` to opt out; schemas xgrammar cannot compile fall back to unconstrained bodies on omitted `strict`; K3.1's native required-tool grammar checks explicit `strict: true`). Keep it off unless needed—see the device-side assert note in the [Kimi K3 deployment guide](deployment-guide-for-kimi-k3-on-trtllm.md#kimi-specific-api-behavior-and-environment-variables).
 * **Sampling:** Use `temperature` 1.0 and `top_p` 0.95. `TRTLLM_KIMI_PARAM_POLICY=1` in the server environment enforces Kimi's pinned sampling parameters: `top_p` 0.95 (unset or `1.0` is coerced, other values return HTTP 400), no presence or frequency penalty, `n` 1 and `temperature` within [0, 1]. Kimi Vendor Verifier certification runs need it.
 * **Images:** Aggregated servers and the disaggregated router accept images as `image_url` content parts (data URLs, or `http(s)` URLs that the server downloads). Image tokens count against `max_seq_len`.
 * **Usage reporting:** Streaming responses report `usage` in the final chunk without `stream_options`. `usage.prompt_tokens` excludes the 3-token generation-channel opener that ends the rendered prompt.
@@ -381,7 +381,7 @@ Disaggregated serving runs separate context (prefill) and generation (decode) se
   export UCX_CUDA_IPC_ENABLE_MNNVL=y  # KV transfer over NVLink across trays
   export TRTLLM_KV_TRANSFER_NUM_THREADS=8
   # Context servers only:
-  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # short cached turns go ahead of long uncached prefills
+  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # prioritize short turns before prefill starts when preemption is unavailable
   export TLLM_MULTIMODAL_DISAGGREGATED=1                                             # text-only context server
   # Generation servers only: the DSA indexer's logits workspace, which the KV cache budget reserves.
   export TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912

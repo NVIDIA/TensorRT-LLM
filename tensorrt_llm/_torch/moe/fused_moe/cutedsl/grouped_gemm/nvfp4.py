@@ -25,6 +25,9 @@ from .....autotuner import AutoTuner
 from .....cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from .....locality_domain_utils import _copy_to_new_cuda_allocation
 from .....utils import ActivationType, AuxStreamType, EventType, Fp4QuantizedTensor
+from ....core.cutedsl.autotune.runners.nvfp4 import CuteDslFusedMoENvfp4Runner
+from ....core.cutedsl.experts.grouped_gemm.nvfp4 import grouped_gemm_nvfp4_experts
+from ....core.cutedsl.routing import MoeSortOutputs, moe_sort
 from ...activation import ActivationParamShape, MoEActivationSupport
 from ...cutlass.eligibility import SmSupport
 from ...impl_contract import (
@@ -46,11 +49,11 @@ from ...routing import DeepSeekV4MoeRoutingMethod
 from ..identity import grouped_gemm_identity
 from ..kernel_inputs import (
     NvFp4WeightView,
+    build_local_nvfp4_weight_view,
     finalize_routing_scales,
     prequantized_nvfp4_input_scale,
     quantize_input_nvfp4,
 )
-from ..runners import CuteDslFusedMoENvfp4Runner
 from .base import CuteDslFusedMoEBase
 from .eligibility import check_grouped_gemm_leaf
 
@@ -247,18 +250,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             event.wait()
             self._pending_x_ready_event = None
 
-    def _build_local_weight_view(self) -> NvFp4WeightView:
-        """Build the weight view from this backend's per-layer weights."""
-        return NvFp4WeightView(
-            w3_w1_weight=self.w3_w1_weight,
-            fc1_weight_scale=self.quant_scales.fc1_weight_block,
-            fc1_global_scale=self.quant_scales.fc1_global,
-            w2_weight=self.w2_weight,
-            fc2_weight_scale=self.quant_scales.fc2_weight_block,
-            fc2_global_scale=self.quant_scales.fc2_global,
-            expert_size_per_partition=self.expert_size_per_partition,
-            slot_start=self.slot_start,
-        )
+    _build_local_weight_view = build_local_nvfp4_weight_view
 
     def run_moe(
         self,
@@ -472,7 +464,6 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         all-to-all row padding, keeping FC1 whole-buffer zeroing enabled
         regardless of ``moe_ep_size / effective_top_k``.
         """
-        output_dtype = torch.bfloat16
         sm_version = get_sm_version()
         use_rubin = sm_version == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE
 
@@ -503,20 +494,17 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 raise RuntimeError("Expert-major DeepEP input requires count-native metadata")
             # Count-native runners interpret each metadata argument as the
             # same expert-count tensor and do not materialize adapter arrays.
-            tile_idx_to_expert_idx = recv_expert_count
-            tile_idx_to_mn_limit = recv_expert_count
-            expanded_idx_to_permuted_idx = recv_expert_count
-            permuted_idx_to_expanded_idx = recv_expert_count
-            _total_num_padded_tokens = None
-            num_non_exiting_tiles = recv_expert_count
+            sort_outputs = MoeSortOutputs(*(recv_expert_count,) * 6)
+            expert_capacity = deep_ep_expert_capacity
         else:
+            expert_capacity = 0
             if use_count_native_expert_metadata:
                 raise RuntimeError("Count-native metadata requires DeepEP receive counts")
             if sort_tables is not None:
                 assert sort_tables.tile_size == tile_size
                 sort_outputs = sort_tables.outputs
             else:
-                sort_outputs = torch.ops.trtllm.moe_sort(
+                sort_outputs = moe_sort(
                     token_selected_experts=token_selected_experts,
                     token_final_scales=token_final_scales,
                     num_experts=self.num_slots,
@@ -525,14 +513,6 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                     local_num_experts=esp,
                     tile_tokens_dim=tile_size,
                 )
-            (
-                tile_idx_to_expert_idx,
-                tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx,
-                _total_num_padded_tokens,
-                num_non_exiting_tiles,
-            ) = sort_outputs
 
         # With the expert all-to-all, FC1's scheduler warp zeroes the FC2 finalize output while FC1
         # runs instead of a memset, which could only start once FC1's persistent CTAs drain. It
@@ -548,226 +528,37 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             and self.activation_type == ActivationType.Swiglu
             and moe_output.is_contiguous()
         )
-        has_aux_streams = self._has_moe_output_memset_aux_stream()
-        main_stream = None
-        if self.use_fused_finalize and has_aux_streams and not fc1_zero:
-            main_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
-            memset_stream = self._moe_output_memset_run_stream()
-            self.event_dict[EventType.Main].record(main_stream)
-            moe_output.record_stream(memset_stream)
-            with torch.cuda.stream(memset_stream):
-                self.event_dict[EventType.Main].wait(memset_stream)
-                if use_count_native_expert_metadata:
-                    torch.ops.trtllm.moe_output_memset_from_expert_counts_inplace(
-                        input=moe_output,
-                        expert_counts=recv_expert_count,
-                        expert_capacity=deep_ep_expert_capacity,
-                        ep_size=self.mapping.moe_ep_size,
-                        enable_alltoall=enable_alltoall,
-                    )
-                else:
-                    torch.ops.trtllm.moe_output_memset_inplace(
-                        input=moe_output,
-                        tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                        expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                        permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                        num_non_exiting_tiles=num_non_exiting_tiles,
-                        tile_tokens_dim=tile_size,
-                        top_k=effective_top_k,
-                        ep_size=self.mapping.moe_ep_size,
-                        enable_alltoall=enable_alltoall,
-                    )
-                self.event_dict[EventType.MoeOutputMemset].record(memset_stream)
-
-        # Fused gather + GEMM + activation + quantize for FC1.
-        # For gated (SwiGLU): weights are interleaved [up, gate], output is N/2.
-        # For non-gated (Relu2): weights are plain, output is N.
-        gather_act_op = (
-            torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin
-            if use_rubin
-            else torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell
+        overlap_memset = (
+            self.use_fused_finalize and not fc1_zero and self._has_moe_output_memset_aux_stream()
         )
-
-        gather_act_kwargs = dict(
-            input=x.view(torch.float4_e2m1fn_x2),
-            weight=weight_view.w3_w1_weight.view(torch.float4_e2m1fn_x2),
-            input_scale=x_sf.view(torch.uint8),
-            weight_scale=weight_view.fc1_weight_scale.view(torch.uint8),
-            alpha=weight_view.fc1_global_scale,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            global_sf=self.fc2_input_scale,
+        return grouped_gemm_nvfp4_experts(
+            x,
+            x_sf,
+            weight_view,
+            self.fc2_input_scale,
+            sort_outputs,
+            token_final_scales,
+            moe_output,
             num_experts=self.num_slots,
             top_k=effective_top_k,
-            num_local_experts=esp,
-            local_expert_offset=slot_start,
             tile_size=tile_size,
+            ep_size=self.mapping.moe_ep_size,
+            activation_type=self.activation_type,
+            use_rubin=use_rubin,
+            situ_beta=self.act_alpha,
+            situ_linear_beta=self.act_beta,
+            swiglu_limit=self.act_clamp,
+            memset_stream=self._moe_output_memset_run_stream() if overlap_memset else None,
+            main_event=self.event_dict[EventType.Main] if overlap_memset else None,
+            memset_event=self.event_dict[EventType.MoeOutputMemset] if overlap_memset else None,
+            wait_for_input=self._join_pending_x_ready,
+            enable_alltoall=enable_alltoall,
+            fused_finalize=self.use_fused_finalize,
+            fc1_zero=fc1_zero,
+            expert_counts=recv_expert_count,
+            expert_capacity=expert_capacity,
+            weights_evict_first_max_tokens=self.fc2_weights_evict_first_rows,
         )
-        if use_count_native_expert_metadata:
-            gather_act_kwargs["expert_counts"] = recv_expert_count
-            gather_act_kwargs["expert_capacity"] = deep_ep_expert_capacity
-        if use_rubin:
-            gather_act_kwargs["output_tensor"] = None
-            gather_act_kwargs["output_sf_tensor"] = None
-        gather_act_kwargs["activation_type"] = self.activation_type
-        # ``act_alpha`` / ``act_beta`` are where ``SiTuActivation.constants()``
-        # lands: gate_softcap -> alpha, linear_softcap -> beta, both reduced to
-        # a uniform scalar by the shape this backend declares. Only forwarded
-        # for SiTU so every other activation keeps the op's ``None`` default --
-        # passing them unconditionally would make the op signature lie about
-        # which kinds have soft-caps.
-        if self.activation_type == ActivationType.SiTu:
-            gather_act_kwargs["situ_beta"] = self.act_alpha
-            gather_act_kwargs["situ_linear_beta"] = self.act_beta
-        # The clamp is a SwiGLU-only constant: Relu2 layers materialize
-        # act_clamp as +inf, and the kernels reject a finite limit on any
-        # other activation, so only SwiGLU layers forward it.
-        if self.activation_type == ActivationType.Swiglu:
-            gather_act_kwargs["swiglu_limit_scalar"] = self.act_clamp
-
-        # Join the async input quantization (quantize_input_async): x/x_sf were
-        # produced on the aux stream and are first read here, after moe_sort
-        # ran on the main stream in parallel with the quantization.
-        self._join_pending_x_ready()
-        if fc1_zero:
-            x, x_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell(
-                **{
-                    name: gather_act_kwargs[name]
-                    for name in (
-                        "input",
-                        "weight",
-                        "input_scale",
-                        "weight_scale",
-                        "alpha",
-                        "tile_idx_to_group_idx",
-                        "tile_idx_to_mn_limit",
-                        "permuted_idx_to_expanded_idx",
-                        "num_non_exiting_tiles",
-                        "global_sf",
-                        "num_experts",
-                        "top_k",
-                        "num_local_experts",
-                        "local_expert_offset",
-                        "tile_size",
-                        "swiglu_limit_scalar",
-                    )
-                },
-                zero_out=moe_output,
-                activation_type=int(self.activation_type),
-            )
-        else:
-            x, x_sf = gather_act_op(**gather_act_kwargs)
-
-        if self.use_fused_finalize:
-            if fc1_zero:
-                pass  # FC2 follows FC1, which zeroed moe_output, on this stream.
-            elif has_aux_streams:
-                self.event_dict[EventType.MoeOutputMemset].wait(main_stream)
-            elif use_count_native_expert_metadata:
-                torch.ops.trtllm.moe_output_memset_from_expert_counts_inplace(
-                    input=moe_output,
-                    expert_counts=recv_expert_count,
-                    expert_capacity=deep_ep_expert_capacity,
-                    ep_size=self.mapping.moe_ep_size,
-                    enable_alltoall=enable_alltoall,
-                )
-            else:
-                torch.ops.trtllm.moe_output_memset_inplace(
-                    input=moe_output,
-                    tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                    expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                    permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                    num_non_exiting_tiles=num_non_exiting_tiles,
-                    tile_tokens_dim=tile_size,
-                    top_k=effective_top_k,
-                    ep_size=self.mapping.moe_ep_size,
-                    enable_alltoall=enable_alltoall,
-                )
-
-            # FC2: Grouped GEMM + Finalize (scatter-add) fusion
-            finalize_inplace_op = (
-                torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_rubin
-                if use_rubin
-                else torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell
-            )
-
-            finalize_inplace_kwargs = dict(
-                input=x.view(torch.float4_e2m1fn_x2),
-                weight=weight_view.w2_weight.view(torch.float4_e2m1fn_x2),
-                input_scale=x_sf.view(torch.uint8),
-                weight_scale=weight_view.fc2_weight_scale.view(torch.uint8),
-                alpha=weight_view.fc2_global_scale,
-                output=moe_output,
-                tile_idx_to_group_idx=tile_idx_to_expert_idx,
-                tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles=num_non_exiting_tiles,
-                token_final_scales=token_final_scales,
-                num_experts=self.num_slots,
-                top_k=effective_top_k,
-                num_local_experts=esp,
-                local_expert_offset=slot_start,
-                tile_size=tile_size,
-                output_dtype=output_dtype,
-            )
-            if use_rubin:
-                # The Rubin op has no count-native variant, so it does not
-                # accept the expert-count arguments at all. Reaching here with
-                # count-native metadata would mean can_use_deep_ep_direct_metadata
-                # stopped excluding SM107.
-                if use_count_native_expert_metadata:
-                    raise NotImplementedError(
-                        "Count-native DeepEP expert metadata is not supported "
-                        "by the Rubin (SM107) fused-finalize grouped GEMM."
-                    )
-            else:
-                finalize_inplace_kwargs["expert_counts"] = (
-                    recv_expert_count if use_count_native_expert_metadata else None
-                )
-                finalize_inplace_kwargs["expert_capacity"] = (
-                    deep_ep_expert_capacity if use_count_native_expert_metadata else 0
-                )
-                finalize_inplace_kwargs["weights_evict_first"] = (
-                    token_selected_experts.size(0) <= self.fc2_weights_evict_first_rows
-                )
-                finalize_inplace_kwargs["weights_evict_first_max_tokens"] = (
-                    self.fc2_weights_evict_first_rows
-                )
-
-            finalize_inplace_op(**finalize_inplace_kwargs)
-        else:
-            if use_rubin:
-                # Rubin does not have a basic grouped GEMM kernel (without
-                # fused finalize) yet. Force use_fused_finalize=True for Rubin.
-                raise NotImplementedError(
-                    "Rubin (SM107) MOE requires use_fused_finalize=True. "
-                    "Basic grouped GEMM without finalize fusion is not yet "
-                    "supported on Rubin."
-                )
-            x = torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_blackwell(
-                input=x.view(torch.float4_e2m1fn_x2),
-                weight=weight_view.w2_weight.view(torch.float4_e2m1fn_x2),
-                input_scale=x_sf.view(torch.uint8),
-                weight_scale=weight_view.fc2_weight_scale.view(torch.uint8),
-                alpha=weight_view.fc2_global_scale,
-                tile_idx_to_group_idx=tile_idx_to_expert_idx,
-                num_non_exiting_tiles=num_non_exiting_tiles,
-                num_experts=self.num_slots,
-                top_k=effective_top_k,
-                num_local_experts=esp,
-                local_expert_offset=slot_start,
-                tile_size=tile_size,
-                output_dtype=output_dtype,
-            )
-            torch.ops.trtllm.moe_unpermute_inplace(
-                permuted_input=x,
-                output=moe_output,
-                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                topk_scales=token_final_scales,
-            )
-        return moe_output
 
     def _run_moe_nvfp4_locality_domain(
         self,
@@ -799,7 +590,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             permuted_idx_to_expanded_idx,
             total_num_padded_tokens,
             num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        ) = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,

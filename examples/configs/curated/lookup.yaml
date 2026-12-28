@@ -58,6 +58,26 @@
   disagg: true
 - model: Qwen/Qwen4-35B-A3B
   arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-bf16.yaml
+  scenario: General deployment (MTP3)
+  gpu_compatibility: "B300, GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8.yaml
+  scenario: General deployment (MTP3, chunked prefill, block reuse)
+  gpu_compatibility: "B300, GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml
+  scenario: Low latency, TP4 (MTP3, block-major decode MoE)
+  gpu_compatibility: "B300, GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml
+  scenario: High throughput, long multi-turn agentic traffic (MTP3, NVFP4 KV, 128 GiB host KV tier)
+  gpu_compatibility: "B300, GB300"
+- model: Qwen/Qwen4-35B-A3B
+  arch: Qwen4ExpForConditionalGeneration
   config_path: examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml
   scenario: Single RTX PRO 6000
   gpu_compatibility: "H100, H200, B200, B300, GB200, GB300, RTX PRO 6000, Vera Rubin"
@@ -211,6 +231,18 @@
   config_path: examples/configs/curated/deepseek-v4-pro-throughput.yaml
   scenario: Max Throughput
   gpu_compatibility: "B200"
+- model: reflection/Beam-1.0-501B-A23B-NVFP4
+  arch: BeamForCausalLM
+  config_path: examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml
+  scenario: BF16 KV baseline
+  gpu_compatibility: "4x GB300"
+  recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
+- model: reflection/Beam-1.0-501B-A23B-NVFP4
+  arch: BeamForCausalLM
+  config_path: examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml
+  scenario: DFlash2 with FP8 KV
+  gpu_compatibility: "4x GB300"
+  recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 - model: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
   arch: MuseSparkForConditionalGeneration
   config_path: examples/configs/curated/musespark-open.yaml

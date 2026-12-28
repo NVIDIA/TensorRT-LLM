@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
 __extra_import_path__ = ["..", "../ops/ssm"]
 from _k31_utils import (  # noqa: E402 — needs the path declared above
@@ -257,7 +258,7 @@ def _rank_verify_replay(checkpoint: str):
                 cache = SimpleNamespace(
                     temporal=a["recurrent_state"],
                     conv=x.new_empty((pool, 3 * 12288, 3)),
-                    has_kda_replay_caches=True,
+                    kda_verify_mode=KDAVerifyMode.FUSED_REPLAY,
                     prev_num_accepted_tokens=a["num_accepted_tokens"],
                     **{"kda_conv_" + k: a["cs_" + k] for k in ("q", "k", "v")},
                     **{"kda_" + k: a[k] for k in ("k_cache", "g_cache", "v_cache", "beta_cache")},

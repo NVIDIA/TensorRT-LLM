@@ -22,7 +22,7 @@ The FL2VA checkpoint runs one full-attention sequence laid out as
 audio coordinates share a 40-unit-per-second rotary clock, so the float64
 coordinate construction here is part of the checkpoint contract.
 
-The geometry helpers come from Diffusers 0.40, which exposes them at module
+Diffusers' MiniMax-H3 modular pipeline exposes the geometry helpers at module
 scope: ``resolve_canvas_size``, ``align_num_frames``, ``video_latent_num_frames``
 and ``audio_latent_num_frames`` take the chunk and canvas parameters this model
 pins as constants, and ``patchify_video_latents`` is re-exported as-is.

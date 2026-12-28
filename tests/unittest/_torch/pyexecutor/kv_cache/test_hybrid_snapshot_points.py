@@ -112,6 +112,7 @@ def _counters_stub():
     mgr._branch_snapshots_taken_total = 0
     mgr.kv_cache_map = {}
     mgr.tokens_per_block = 128
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=True,
         block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),

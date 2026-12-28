@@ -148,6 +148,7 @@ def decoder_prompt_embeddings(cls, tower, params, num_mm_tokens, hidden_size):
     spec = SimpleNamespace(gather_ids=positions[:1])
     resource_manager = object()
     llm.one_rank = True
+    llm._dp_head_shard = None
     llm.model.split_spec_output.return_value = (table, table.new_empty((len(ids), 1)))
     llm.logits_processor = Mock()
     llm.lm_head = torch.nn.Identity()

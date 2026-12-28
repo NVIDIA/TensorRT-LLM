@@ -1544,7 +1544,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             step_iter = (
                 self._profile_denoise_steps(steps.timesteps)
                 if self._profiler.enabled and not self._is_warmup
-                else enumerate(steps.timesteps)
+                else self._count_denoise_steps(enumerate(steps.timesteps), len(steps.timesteps))
             )
             for i, timestep in step_iter:
                 out = tf.forward_causal(x, timestep, **chunk)

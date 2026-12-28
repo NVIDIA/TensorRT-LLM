@@ -21,13 +21,12 @@ deployment can carry on that one engine: GSM8K, the acceptance length of its dra
 pass keys in prompts past the QSA indexer's 2048-token budget. A failed check does not stop the
 checks after it; the case reports every failed check at the end (``deferred_checks``).
 
-GSM8K runs the harness's default protocol (few-shot, no chat template), the one the
-``Qwen/Qwen4-35B-A3B`` rows of references/gsm8k.yaml were measured under. Every case passes
+GSM8K runs the short-reasoning chat-template protocol (matching ``TestQwen3_8_Flash_Next``), the
+one the ``Qwen/Qwen4-35B-A3B`` rows of references/gsm8k.yaml were measured under. Every case passes
 ``modeling_v2="require"``: under ``"auto"`` a deployment that missed its ModelCore would run the
 built-in implementation and report the built-in's numbers as the ModelCore's.
 """
 
-import copy
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -42,6 +41,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs import load_video
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
@@ -51,15 +51,31 @@ from ...accuracy_core import GSM8K, assert_acceptance_length, compute_acceptance
 from .._env import scoped_env_overrides
 
 # References are keyed by this name plus the quantization the engine resolves: FP8_BLOCK_SCALES
-# for the FP8 checkpoint, none for the BF16 one.
+# for the FP8 checkpoint, MIXED_PRECISION for the NVFP4 one, none for the BF16 one.
 MODEL_NAME = "Qwen/Qwen4-35B-A3B"
 FP8_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
 BF16_PATH = f"{llm_models_root()}/Qwen4-35B-A3B"
+NVFP4_PATH = f"{llm_models_root()}/nvidia-Qwen4-35B-A3B-NVFP4"
+
+GSM8K_MAX_OUTPUT_LEN = 512
+GSM8K_EVALUATOR_KWARGS = dict(
+    apply_chat_template=True,
+    fewshot_as_multiturn=True,
+    system_prompt=(
+        "Use at most three short reasoning sentences, then "
+        "end with `#### NUMBER`. Do not restate the problem."
+    ),
+    chat_template_kwargs=dict(enable_thinking=True, reasoning_effort="xhigh"),
+)
 
 # Read only where a GPU is present, so the module collects on a CPU-only node.
 _GPU = divmod(get_sm_version(), 10) if torch.cuda.is_available() else None
 skip_unless_sm_103 = pytest.mark.skipif(
     _GPU != archs.SM_103, reason="Modeling V2 serves Qwen4-35B-A3B on sm_103 only"
+)
+skip_unless_sm_10x = pytest.mark.skipif(
+    _GPU not in archs.SERVED,
+    reason=f"Modeling V2 serves Qwen4-35B-A3B NVFP4 on {archs.served_names()} only",
 )
 
 # Check the step contract on the first forward; the flag has to reach every rank.
@@ -71,78 +87,10 @@ LONG_CONTEXT_LENGTHS = (3000, 10000, 20000, 30000)
 Check = Callable[..., Any]
 
 
-_SERVING_PROFILES: dict[str, dict] = {
-    "qwen4-35b-a3b-bf16.yaml": {
-        "trust_remote_code": True,
-        "max_batch_size": 16,
-        "max_num_tokens": 32768,
-        "encoder_max_batch_size": 8,
-        "encoder_max_num_tokens": 65536,
-        "cuda_graph_config": {"enable_padding": True, "max_batch_size": 16},
-        "kv_cache_config": {"free_gpu_memory_fraction": 0.5},
-        "speculative_config": {"decoding_type": "MTP", "max_draft_len": 3},
-    },
-    "qwen4-35b-a3b-fp8.yaml": {
-        "trust_remote_code": True,
-        "max_batch_size": 16,
-        "enable_chunked_prefill": True,
-        "encoder_max_batch_size": 8,
-        "encoder_max_num_tokens": 65536,
-        "cuda_graph_config": {"enable_padding": True, "max_batch_size": 16},
-        "kv_cache_config": {
-            "free_gpu_memory_fraction": 0.5,
-            "enable_block_reuse": True,
-            "mamba_state_config": {"periodic_snapshot_interval": 256},
-        },
-        "speculative_config": {"decoding_type": "MTP", "max_draft_len": 3},
-    },
-    "qwen4-35b-a3b-fp8-tp4-low-latency.yaml": {
-        "trust_remote_code": True,
-        "tensor_parallel_size": 4,
-        "moe_tensor_parallel_size": 4,
-        "moe_expert_parallel_size": 1,
-        "max_batch_size": 4,
-        "enable_chunked_prefill": True,
-        "encoder_max_batch_size": 8,
-        "encoder_max_num_tokens": 65536,
-        "cuda_graph_config": {"enable_padding": True, "max_batch_size": 4},
-        "kv_cache_config": {
-            "free_gpu_memory_fraction": 0.5,
-            "enable_block_reuse": True,
-            "mamba_state_config": {"periodic_snapshot_interval": 256},
-        },
-        "speculative_config": {"decoding_type": "MTP", "max_draft_len": 3},
-    },
-    "qwen4-35b-a3b-fp8-high-throughput.yaml": {
-        "trust_remote_code": True,
-        "max_batch_size": 160,
-        "max_seq_len": 262144,
-        "enable_chunked_prefill": True,
-        "cuda_graph_config": {"enable_padding": True, "max_batch_size": 160},
-        "kv_cache_config": {
-            "dtype": "nvfp4",
-            "free_gpu_memory_fraction": 0.85,
-            "host_cache_size": 137438953472,
-            "avg_seq_len": 65536,
-            "mamba_ssm_cache_dtype": "bfloat16",
-            "enable_block_reuse": True,
-            "block_reuse_config": {"policy": "per_conversation", "max_num_turns": 3},
-            "mamba_state_config": {"additional_snapshot_offsets_from_end": [2]},
-        },
-        "speculative_config": {"decoding_type": "MTP", "max_draft_len": 3},
-        "sparse_attention_config": {"algorithm": "qsa", "index_share_for_mtp_iteration": True},
-        "prefill_cuda_graph_backend": "breakable",
-        "prefill_capture_num_tokens": [128, 256, 512, 1024, 2048, 4096, 8192],
-    },
-}
-
-
 def curated_config(name: str) -> dict:
-    """``examples/configs/curated/<name>`` as a dict, or the inline GB300 profile when absent."""
+    """``examples/configs/curated/<name>`` as a dict."""
     path = Path(get_llm_root()) / "examples" / "configs" / "curated" / name
-    if path.is_file():
-        return yaml.safe_load(path.read_text())
-    return copy.deepcopy(_SERVING_PROFILES[name])
+    return yaml.safe_load(path.read_text())
 
 
 def _merged(base: dict, update: dict) -> dict:
@@ -227,7 +175,13 @@ def acceptance_length(check: Check, key: str, value: float, label: str) -> None:
 
 def gsm8k(check: Check, llm: LLM, label: str, acceptance_key: str | None = None) -> None:
     """GSM8K against the engine's row of references/gsm8k.yaml; with drafts, their acceptance."""
-    check(f"{label} gsm8k", GSM8K(MODEL_NAME).evaluate, llm)
+    check(
+        f"{label} gsm8k",
+        GSM8K(MODEL_NAME).evaluate,
+        llm,
+        extra_evaluator_kwargs=GSM8K_EVALUATOR_KWARGS,
+        sampling_params=SamplingParams(max_tokens=GSM8K_MAX_OUTPUT_LEN),
+    )
     if acceptance_key is None:
         return
     value = check(f"{label} gsm8k acceptance length", compute_acceptance_length, llm)
@@ -341,3 +295,44 @@ def passkeys(check: Check, llm: LLM, label: str, acceptance_key: str) -> None:
     value = check(f"{label} pass keys", _passkey_acceptance, llm, prompts, f"{label} pass keys")
     if value is not None:
         acceptance_length(check, acceptance_key, value, f"{label} pass keys")
+
+
+def assert_resend_reuses_conversation(llm: LLM, conversation_id: str) -> None:
+    """Send a ~6k-token pass-key prompt twice in one conversation and verify block reuse."""
+    max_tokens = passkey_max_tokens()
+    prompt, key = passkey_prompts(llm.tokenizer, (6000,))[1]
+    params = SamplingParams(max_tokens=max_tokens, temperature=0, return_perf_metrics=True)
+    conversation = ConversationParams(conversation_id=conversation_id)
+    turns = [
+        llm.generate([prompt], params, conversation_params=conversation, use_tqdm=False)[0]
+        for _ in range(2)
+    ]
+    texts = [turn.outputs[0].text for turn in turns]
+    assert all(key in text[:max_tokens] for text in texts), (key, texts)
+    reused = turns[1].outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
+    assert reused > 0, "the second turn reused no KV block of the first"
+
+
+def stochastic_passkey(
+    check: Check, llm: LLM, label: str, *, include_temperature_only: bool = False
+) -> None:
+    """Verify non-greedy sampling (top-k/top-p, plus optional temperature-only) on the loaded engine."""
+    max_tokens = passkey_max_tokens()
+    prompt, key = passkey_prompts(llm.tokenizer, (3000,))[1]
+    modes = [
+        (
+            "top-k/top-p",
+            SamplingParams(max_tokens=max_tokens, temperature=0.3, top_k=20, top_p=0.95, seed=42),
+        )
+    ]
+    if include_temperature_only:
+        modes.append(
+            ("temperature-only", SamplingParams(max_tokens=max_tokens, temperature=0.3, seed=42))
+        )
+
+    def _run(params: SamplingParams) -> None:
+        text = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0].text
+        assert key in text[:max_tokens], f"{label}: key {key!r} missing from {text[:max_tokens]!r}"
+
+    for mode_name, params in modes:
+        check(f"{label} stochastic passkey ({mode_name})", _run, params)

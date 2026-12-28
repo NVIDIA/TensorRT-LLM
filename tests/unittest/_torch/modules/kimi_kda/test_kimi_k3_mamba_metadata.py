@@ -9,7 +9,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
-from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import (
+    KDAVerifyMode,
+    KimiK3MambaMetadata,
+)
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -266,7 +269,7 @@ def test_prepared_metadata_matches_device_generation_across_layers_and_replays(
 
 def test_k3_prepare_materializes_stable_aligned_generation_indices() -> None:
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.FUSED_REPLAY
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
@@ -327,7 +330,7 @@ def test_prepare_fills_static_replay_slots_for_private_replay() -> None:
             return self.state_indices[: len(request_ids)]
 
     class PrivateReplayCacheManager(StateIndexCacheManager):
-        replay_layer_group_id = 1
+        replay_layer_group_id: int | None = 1
 
         def __init__(self, state_indices: list[int], replay_indices: list[int]) -> None:
             super().__init__(state_indices)
@@ -361,6 +364,15 @@ def test_prepare_fills_static_replay_slots_for_private_replay() -> None:
     assert metadata.replay_state_indices.data_ptr() == address
     assert metadata.replay_state_indices.tolist() == [3, 5]
 
+    class LiveHistoryCacheManager(PrivateReplayCacheManager):
+        # The 2FP4 history table owns its rows outside the V2 pools.
+        replay_layer_group_id = None
+        uses_replay_slots = True
+
+    metadata.prepare(decode_step(LiveHistoryCacheManager([4, 1], [1, 0])))
+    assert metadata.replay_state_indices.data_ptr() == address
+    assert metadata.replay_state_indices.tolist() == [1, 0]
+
     coupled = KimiK3MambaMetadata(max_batch_size=2, chunk_size=8, max_num_tokens=8)
     coupled.prepare(decode_step(StateIndexCacheManager([4, 1])))
     assert coupled.replay_state_indices is coupled.state_indices
@@ -372,7 +384,7 @@ def test_k3_prepare_materializes_stable_aligned_generation_replay_indices() -> N
     slots."""
 
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.FUSED_REPLAY
         replay_layer_group_id = 1
 
         def __init__(self) -> None:
@@ -440,14 +452,48 @@ def test_k3_prepare_materializes_stable_aligned_generation_replay_indices() -> N
     assert metadata.generation_replay_state_indices is metadata.generation_state_indices
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_prepare_encodes_packed_prefill_state_indices(packed: bool) -> None:
+    metadata = KimiK3MambaMetadata(max_batch_size=4, chunk_size=128, max_num_tokens=512)
+    metadata.state_indices.copy_(torch.tensor([3, 1, 2, 0], dtype=torch.int32, device="cuda"))
+    attn_metadata = _make_attention_metadata([16, 32, 48])
+    mode = KDAVerifyMode.REPLAY_2FP4 if packed else KDAVerifyMode.INTERMEDIATE
+    attn_metadata.kv_cache_manager = SimpleNamespace(kda_verify_mode=mode)
+    attn_metadata.kv_cache_params.num_cached_tokens_per_seq = torch.tensor(
+        [5, 0, 7], dtype=torch.int
+    )
+
+    metadata.prepare(attn_metadata)
+
+    if not packed:
+        assert metadata.kda_packed_state_indices is None
+        return
+    # Contexts without an initial state are encoded as ~slot.
+    torch.testing.assert_close(
+        metadata.kda_packed_state_indices,
+        torch.tensor([3, -2, 2], dtype=torch.int32, device="cuda"),
+    )
+    data_ptr = metadata.kda_packed_state_indices.data_ptr()
+
+    attn_metadata.kv_cache_params.num_cached_tokens_per_seq = torch.zeros(3, dtype=torch.int)
+    metadata.prepare(attn_metadata)
+    assert metadata.kda_packed_state_indices.data_ptr() == data_ptr
+    torch.testing.assert_close(
+        metadata.kda_packed_state_indices,
+        torch.tensor([-4, -2, -3], dtype=torch.int32, device="cuda"),
+    )
+
+    metadata.prepare(_make_attention_metadata([]))
+    assert metadata.kda_packed_state_indices is None
+
+
 @pytest.mark.parametrize("mtp_replay", [True, False])
 def test_k3_prepare_interleaves_generation_slots_for_the_mtp_replay(mtp_replay: bool) -> None:
     """The KDA MTP replay reads each generation row's (state slot, replay slot) as one pair."""
 
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.MTP_REPLAY if mtp_replay else KDAVerifyMode.FUSED_REPLAY
         replay_layer_group_id = 1
-        use_kda_mtp_replay = mtp_replay
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(

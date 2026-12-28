@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm._torch.attention.backends.interface import merge_attention_forward_args
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
@@ -1141,9 +1141,10 @@ def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tenso
 
     The engine backend (``mla.mqa``, :func:`create_helix_attention`) attends over this rank's CP-owned pages and
     returns its softmax statistics; :data:`helix_target_combine` exchanges the CP partials and returns this rank's head
-    shard. ``kwargs`` are the backend's forward arguments (``AttentionForwardArgs`` fields).
+    shard. ``kwargs`` are the backend's forward arguments, including the MLA scale keywords.
     """
     stats = torch.empty((q.shape[0], mla.num_heads_attn, 2), device=q.device, dtype=torch.float32)
+    kwargs["softmax_stats_tensor"] = stats
     # A token-sparse MLA call: under Helix the backend attends one row per generation token, each as long as this
     # rank's kept Top-K entries (``K31HelixDSAMetadata.token_major_gen_view``).
     with metadata.token_sparse_call():
@@ -1152,7 +1153,7 @@ def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tenso
             None,
             None,
             metadata,
-            forward_args=AttentionForwardArgs(softmax_stats_tensor=stats, **kwargs),
+            forward_args=merge_attention_forward_args(None, kwargs),
         )
     return helix_target_combine(
         partial,

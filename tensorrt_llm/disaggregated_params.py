@@ -33,6 +33,9 @@ class DisaggScheduleStyle(IntEnum):
     GENERATION_FIRST = 1
 
 
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
+
+
 @dataclass(slots=True, kw_only=True)
 class DisaggregatedParams:
     """Disaggregated serving parameters.
@@ -99,6 +102,15 @@ class DisaggregatedParams:
     prompt_embeds: Optional["PromptEmbeds"] = None
 
     def get_context_phase_params(self) -> tllme.ContextPhaseParams:
+        if (
+            isinstance(self.opaque_state, (bytes, bytearray, memoryview))
+            and memoryview(self.opaque_state)[: len(SIGNED_HANDOFF_OPAQUE_MAGIC)].tobytes()
+            == SIGNED_HANDOFF_OPAQUE_MAGIC
+        ):
+            raise ValueError(
+                "SignedHandoff-wrapped opaque_state is only valid for remote gRPC "
+                "disaggregated serving and cannot be passed to native ContextPhaseParams."
+            )
         # Prefer disagg_request_id over ctx_request_id
         request_id = (
             self.disagg_request_id if self.disagg_request_id is not None else self.ctx_request_id

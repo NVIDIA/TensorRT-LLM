@@ -2119,6 +2119,8 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         self._step_stream = caller
         self._tokens_ready = False
         try:
+            # SpecWorkerBase.forward checks the target's hidden states for non-finite rows on this stream first.
+            side.stream.wait_stream(caller)
             with torch.cuda.stream(side.stream):
                 return self(**kwargs)
         finally:
