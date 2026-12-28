@@ -113,6 +113,24 @@ def _iter_marker_matches(
             pos = end
 
 
+def pattern_files(metadata_dir: Path) -> list[Path]:
+    """Return the pattern files of *metadata_dir*, sorted by name.
+
+    A YAML file with a name that starts with ``_`` is not a pattern file.
+    """
+    return [path for path in sorted(metadata_dir.glob("*.yml")) if not path.name.startswith("_")]
+
+
+def read_pattern_entries(pattern_file: Path) -> list[Dict[str, Any]]:
+    """Return the dependency entries of one pattern file.
+
+    A pattern file holds one entry, or a list of entries below the key ``dependencies``.
+    """
+    with open(pattern_file) as f:
+        data = yaml.safe_load(f)
+    return data.get("dependencies", [data] if "name" in data else [])
+
+
 @dataclass
 class DependencyMapping:
     """Maps a file to a dependency."""
@@ -141,6 +159,8 @@ class PatternMatcher:
         self._non_vendor_prefixes: Set[str] = set()
         self.fetch_content: Dict[str, Dict[str, Any]] = {}
         self._fetch_content_by_dir: dict[str, str] = {}
+        # dependency -> version of its YAML entry, for files with no other version source
+        self._yaml_versions: Dict[str, str] = {}
         self._version_cache: Dict[str, str] = {}
         self._warnings: Set[str] = set()
 
@@ -157,14 +177,9 @@ class PatternMatcher:
         self._add_project_root_pattern()
 
     def _load_yaml(self, metadata_dir: Path):
-        for yaml_file in sorted(metadata_dir.glob("*.yml")):
-            if yaml_file.name.startswith("_"):
-                continue
+        for yaml_file in pattern_files(metadata_dir):
             try:
-                with open(yaml_file) as f:
-                    data = yaml.safe_load(f)
-                deps = data.get("dependencies", [data] if "name" in data else [])
-                for dep in deps:
+                for dep in read_pattern_entries(yaml_file):
                     self._add_dependency(dep, yaml_file)
             except Exception as e:
                 print(f"Warning: Error loading {yaml_file.name}: {e}", file=sys.stderr)
@@ -179,6 +194,15 @@ class PatternMatcher:
         name = dep.get("name")
         if not name:
             return
+
+        if dep.get("version"):
+            version = str(dep["version"])
+            if self._yaml_versions.get(name, version) != version:
+                print(
+                    f"Warning: Second version '{version}' for '{name}' in {source.name}",
+                    file=sys.stderr,
+                )
+            self._yaml_versions[name] = version
 
         for key in dep.get("basename_matches", []):
             if key in self.patterns and key not in self._warnings:
@@ -238,8 +262,17 @@ class PatternMatcher:
     def _add_project_root_pattern(self):
         """Add internal TensorRT-LLM directory aliases mapped to tensorrt-llm.
 
-        Only internal C++ trees are mapped so vendored third-party code elsewhere
-        under tensorrt_llm/ remains visible to coverage checks.
+        These aliases map the C++ tree and the native sources of the executor.
+        metadata/tensorrt-llm.yml maps the Modeling V2 source directories.
+        A file below a mapped directory gets the name tensorrt-llm, and the scan ignores it.
+        These files are the exceptions:
+        - a file that an entry of a different project matches (file name or deeper directory)
+        - a file below a fetched source tree
+        - a file below a fetched build tree that is not a known generated file
+        - a file below a vendor directory such as ext/<name>/
+        Thus code of a different project below a mapped directory must have an entry of its own
+        in metadata/.
+        Other directories below tensorrt_llm/ have no alias, so the scan reports their files.
         """
         # Get project root (4 levels up: scan -> attribution -> scripts -> root)
         project_root = Path(__file__).resolve().parents[3]
@@ -383,8 +416,8 @@ class PatternMatcher:
             if version:
                 return version
 
-        # Special cases
-        return self._get_special_version(dep, file_path)
+        # Special cases. The version of the YAML entry is the last source.
+        return self._get_special_version(dep, file_path) or self._yaml_versions.get(dep, "")
 
     def _get_git_version(self, file_path: str) -> str:
         """Get version from git submodule."""

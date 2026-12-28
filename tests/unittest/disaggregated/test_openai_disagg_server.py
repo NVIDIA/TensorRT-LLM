@@ -25,8 +25,10 @@ from starlette.datastructures import Headers
 from starlette.types import Message
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole, extract_disagg_cfg
-from tensorrt_llm.serve import anthropic_adapter, openai_disagg_server
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve import openai_disagg_server
+from tensorrt_llm.serve._base import app_builder
+from tensorrt_llm.serve.api.anthropic import adapter as anthropic_adapter
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -65,8 +67,8 @@ async def test_server_keep_alive_timeout_is_passed_to_uvicorn(
     config_factory = Mock(return_value=uvicorn_config)
     uvicorn_server = SimpleNamespace(serve=AsyncMock(), started=True)
     server_factory = Mock(return_value=uvicorn_server)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", config_factory)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Server", server_factory)
+    monkeypatch.setattr(app_builder.uvicorn, "Config", config_factory)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", server_factory)
 
     await server(host="localhost", port=8000)
 
@@ -99,10 +101,8 @@ async def test_single_process_server_fails_seat_waiters_when_shutdown_begins(tmp
                 await asyncio.sleep(0.02)
 
         uvicorn_server.serve = serve
-        monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", Mock())
-        monkeypatch.setattr(
-            openai_disagg_server, "create_uvicorn_server", Mock(return_value=uvicorn_server)
-        )
+        monkeypatch.setattr(app_builder.uvicorn, "Config", Mock())
+        monkeypatch.setattr(app_builder, "create_uvicorn_server", Mock(return_value=uvicorn_server))
         await asyncio.wait_for(server(host="127.0.0.1", port=0), timeout=10)
         fail.assert_awaited_once()
 

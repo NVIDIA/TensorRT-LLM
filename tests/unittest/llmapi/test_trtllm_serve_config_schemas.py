@@ -1727,6 +1727,33 @@ def test_load_balancer_schema_defaults_match_runtime(
         ({"output_length_prediction": {"predictor": "ema"}}, False),
         ({"output_length_prediction": {"unknown": 1}}, False),
         ({"output_length_prediction": {}, "schedule_style": "generation_first"}, False),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "priority",
+                    }
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "max_queue_wait_s": 30,
+                        "queue_order": "shortest_previous_turn",
+                    }
+                },
+            },
+            False,
+        ),
     ],
 )
 def test_output_length_prediction_schema_matches_runtime(
@@ -3245,6 +3272,104 @@ _LB = "load_balancing"
         ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
         ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
         ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
+            True,
+        ),
+        ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "fifo"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": 30,
+                "queue_order": "Shortest_Previous_Turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": True,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "PRIORITY"}, True),
+        ("generation_servers", {"type": "round_robin", "queue_order": "priority"}, True),
+        (
+            "generation_servers",
+            {
+                "type": "round_robin",
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": 5},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ""},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ["priority"]},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "priority\n"},
+            False,
+        ),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
+        ("context_servers", {"type": _LB, "queue_order": None}, True),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        # A null option is unset, also for a router that takes neither option.
+        (
+            "context_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
     ],
 )
 def test_pooled_router_keys_match_runtime(
@@ -3266,6 +3391,20 @@ def test_pooled_router_keys_match_runtime(
             start()
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid({section: {"router": router}}) == valid
+
+
+@pytest.mark.parametrize("section", ["context_servers", "generation_servers"])
+def test_a_router_plugin_keeps_its_queue_options(schemas: dict[str, dict], section: str) -> None:
+    """A custom router plugin gets queue_order and a null option as written, and the schema accepts them."""
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    router = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo", "max_queue_wait_s": None}
+    config = extract_disagg_cfg(**{section: {"router": copy.deepcopy(router)}})
+    role = config.ctx_router_config if section == "context_servers" else config.gen_router_config
+    assert role.args == {"queue_order": "fifo", "max_queue_wait_s": None}
+    assert Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(
+        {section: {"router": router}}
+    )
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
@@ -3816,3 +3955,54 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
             },
         }
     )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig
+
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run"}
+    assert not validator.is_valid({"engram_config": base})
+    with pytest.raises(ValidationError):
+        EngramRuntimeConfig.model_validate(base)
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({}, True),
+        ({"discovery_timeout_s": 0}, True),
+        ({"role": "ctx_import"}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"directory": "/shared/../run"}, False),
+        ({"directory": "/shared//run"}, False),
+        ({"directory": "/shared/$USER"}, False),
+        ({"directory": "/shared/.private/run-42/"}, True),
+        ({"discovery_timeout_s": -1}, False),
+        ({"discovery_timeout_s": float("inf")}, False),
+        ({"discovery_timeout_s": 3600}, True),
+        ({"discovery_timeout_s": 3601}, False),
+        ({"replicas": 0}, False),
+        ({"num_export_shards": 4}, True),
+        ({"export_tp": 2}, False),
+        ({"num_export_shards": False}, False),
+        ({"num_export_shards": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        settings = {"fabric_sharing": value}
+        config = {"engram_config": settings}
+        if filename == generator.DISAGG_SCHEMA:
+            section = (
+                "generation_servers" if value.get("role") == "gen_export" else "context_servers"
+            )
+            config = {section: config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            runtime = EngramRuntimeConfig.model_validate(settings)
+            assert runtime.fabric_sharing is not None
+            assert runtime.fabric_sharing.role == value.get("role")
+        else:
+            with pytest.raises(ValidationError):
+                EngramRuntimeConfig.model_validate(settings)

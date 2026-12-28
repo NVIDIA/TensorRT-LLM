@@ -24,17 +24,21 @@ l0_b300:
   - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
   - unittest/_torch/speculative/test_dspark_decode_graph.py
+  - unittest/_torch/speculative/test_dflash2.py TIMEOUT (30)
+  - unittest/_torch/speculative/test_dflash_attention.py TIMEOUT (30)
+  - unittest/_torch/speculative/test_dflash_draft_pool_provisioning.py TIMEOUT (30)
   # SM103 kernels of the DS-V4.1 replay, DSpark draft and DS-V4 MoE routing paths.
   - unittest/_torch/modeling/test_deepseek_v41_ced.py
   - unittest/_torch/modeling/test_deepseek_v41_encoder_replay.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_draft_step.py
+  - unittest/_torch/speculative/test_dspark_sm103.py
   - unittest/_torch/speculative/test_dspark_tp1_argmax.py
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_replay
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
-  - unittest/_torch/moe/test_sm103_shared_fc2.py
-  - unittest/_torch/moe/test_sm103_draft_moe.py
+  - unittest/_torch/moe/kernels/serial/decode/test_sm103_shared_fc2.py
+  - unittest/_torch/moe/kernels/serial/decode/test_sm103_draft_moe.py
   # The MegaMoE route staging and the adaptive route of the dispatch routers against its definition.
   - unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py::test_bf16_inputs_stage_in_one_launch_as_in_two
@@ -58,7 +62,9 @@ l0_b300:
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp4_paged_mqa_logits.py
   - unittest/_torch/modeling_v2/models/kimi_k31/ops/attention/test_modeling_v2_fp4_paged_mqa_logits.py::test_fp4_1pass_logits_bitwise_parity_sm103
   - unittest/_torch/attention/sparse/csa2/test_fp4_paged_mqa_tactics.py
-  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_ratio2_group_large_decode_on_gen_fmha
+  - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_swa_dispatch
+  - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_native_mxfp8_projection
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py -k "test_ratio2_group_large_decode_on_gen_fmha or test_sm103_context_ or test_sm103_exact_softmax_spiky_snr_and_cuda_graph"
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill or test_sm103_full_prefill_throwaway"
   - unittest/_torch/attention/sparse/csa2/test_steady_page_tables.py::test_dynamic_batch_owner_copy_after_intervening_conversion
   - unittest/_torch/attention/sparse/csa2/test_block_select.py
@@ -97,9 +103,9 @@ l0_b300:
   - unittest/_torch/modules/test_qwen4_exp_ple_offload.py
   # Qwen3.5 decode kernels: MoE engines and CuTe FC2; FP8 / BF16 GEMMs with weights loaded before
   # the PDL wait (bitwise against SM103 cuBLAS).
-  - unittest/_torch/moe/test_moe_nvfp4_engine.py
-  - unittest/_torch/moe/test_moe_bf16_engine.py
-  - unittest/_torch/moe/test_moe_lowm_fc2.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_nvfp4_engine.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_bf16_engine.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py
   - unittest/_torch/modules/test_resident_fp8_gemm.py
   - unittest/_torch/modules/test_expert_l2_prefetch.py
   - unittest/_torch/modules/test_inproj_ba_splitk.py
@@ -110,10 +116,10 @@ l0_b300:
   - unittest/_torch/moe/models/kimi_k3/test_kimi_k3_situ_moe.py -m "not post_merge"
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
   # SM103 exercises the cvt.rn.bf16x2.e2m1x2 fast FP4 TopkReduce path while SM100 exercises
   # the generic path, so B200 runs it before merge too.
-  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Keep the FP4 formats and the unquantized/e128 W4A16 regression cases (NVBug 6165866).
   # See MOE_DEVELOPER_GUIDE.md ("Tests"). Keep the two TRTLLM -k filters complementary.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
@@ -319,12 +325,12 @@ l0_b300:
   # Kimi K3 routing shape (896 experts, top_k 16). Single-GPU, random weights.
   # Same sm100f routing kernel as the B200 entry; this is the SM103 run.
   # Too heavy for pre_merge, and it does not need the 4-GPU stage.
-  - unittest/_torch/moe/test_moe_impl.py -k "kimi_k3_shape"
+  - unittest/_torch/moe/impls/test_moe_impl.py -k "kimi_k3_shape"
   # ---- moved to post-merge (MoE CI optimization) ----
-  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
-  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "trtllm.trtllm_gen.fused_moe."
-  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutedsl.grouped_gemm. or trtllm.cutedsl.fused_fc12. or trtllm.cutedsl.mega_moe.)"
-  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.)"
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "trtllm.trtllm_gen.fused_moe."
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "(trtllm.cutedsl.grouped_gemm. or trtllm.cutedsl.fused_fc12. or trtllm.cutedsl.mega_moe.)"
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.)"
   # The SM103 runs of what pre-merge leaves to B200 (shared sm_100f kernels or SM-agnostic)
   # or H100, of CUTLASS, and of the cases pre-merge trims.
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
@@ -363,7 +369,7 @@ l0_b300:
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100 / sm_103): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b300.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py --ignore=unittest/_torch/moe/kernels/serial/decode
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
@@ -371,14 +377,14 @@ l0_b300:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and not (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.) and not deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/models/kimi_k3/test_kimi_k3_situ_moe.py -m "post_merge"
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_fp8_block_scales_fused_shared_experts
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_fp8_block_scales_fuse_shared_expert_layout
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
-  - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_bf16_unquantized_moe
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_fp8_block_scales_fused_shared_experts
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_fp8_block_scales_fuse_shared_expert_layout
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
   # Compare CuTe DSL fused FC12 with the MXFP8 reference on SM103.
   # The op test runs pre-merge via moe/kernels/parallel.
-  - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   # MXFP8 MoE weight loading and partial refits on SM103 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
   - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py

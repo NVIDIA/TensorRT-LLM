@@ -74,9 +74,12 @@ def _references(
     return refs
 
 
+_GLOBAL_HOOK = "pytest session/collection hook"
+
+
 def _shared_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]) -> str:
     if node.name.startswith("pytest_") and node.name not in _PER_TEST_HOOKS:
-        return "pytest session/collection hook"
+        return _GLOBAL_HOOK
     for decorator in node.decorator_list:
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         name = aliases.get(_leaf(target), _leaf(target))
@@ -201,29 +204,116 @@ def _facts(source: str) -> tuple[dict[str, set[str]], dict[str, str]]:
     return graph, shared
 
 
+def is_pytest_module(path: str, source: str) -> bool:
+    """Exclude package test support, including aliased pytest imports."""
+    if Path(path).name == "conftest.py" or "/testing/" in path or "/tests/" in path:
+        return True
+    if "pytest" not in source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "pytest":
+            return True
+        if isinstance(node, ast.Import) and any(
+            alias.name.split(".")[0] == "pytest" for alias in node.names
+        ):
+            return True
+    return False
+
+
+class PytestDependencyError(Exception):
+    """A dependency could not be inspected for shared pytest state."""
+
+
 class PytestImpactIndex:
-    """Decline only changes reaching shared pytest state, including imported helpers."""
+    """Identify changes reaching shared pytest state, including imported helpers."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
-        self.references = RepositoryReferenceIndex(repo_root)
+        self.references = RepositoryReferenceIndex(repo_root, module_prefixes=("tests",))
         self._sources: dict[str, str | None] = {}
 
-    def decline_reason(
+    def _check_importer_hooks(self, consumer: str) -> None:
+        try:
+            source = (self.repo_root / consumer).read_text(encoding="utf-8")
+            _, shared = _facts(source)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            raise PytestDependencyError(f"unreadable dependency: {consumer}") from exc
+        if _GLOBAL_HOOK in shared.values():
+            raise PytestDependencyError(f"{consumer} ({_GLOBAL_HOOK})")
+
+    def helper_test_importers(self, path: str) -> set[str]:
+        """Follow module imports when a changed helper has no reliable binding names."""
+        return self.test_consumers(self.references.static_importer_paths(path))
+
+    def test_consumers(self, importers: set[str], *, require_tests: bool = False) -> set[str]:
+        """Find test modules through helper imports and explicit script references."""
+        pending = list(importers)
+        helpers: dict[str, set[str]] = {}
+        visited: set[str] = set()
+        tests: set[str] = set()
+        scripts: set[str] = set()
+        while pending or scripts:
+            if not pending:
+                # A test can also be a script. Find its launchers in one pass per level.
+                pending.extend(self.references.test_launchers(scripts) - visited)
+                scripts.clear()
+                continue
+            consumer = pending.pop()
+            if not consumer.startswith("tests/") or consumer in visited:
+                continue
+            visited.add(consumer)
+            self._check_importer_hooks(consumer)
+            if consumer.startswith(("tests/unittest/", "tests/integration/defs/")) and Path(
+                consumer
+            ).name.startswith(("test_", "_test_")):
+                tests.add(consumer)
+                if require_tests:
+                    scripts.add(consumer)
+                continue
+            parents = {
+                path
+                for path in self.references.static_importer_paths(
+                    consumer, include_launchers=require_tests
+                )
+                if path.startswith("tests/")
+            }
+            if require_tests:
+                if Path(consumer).name in {"conftest.py", "__init__.py"}:
+                    raise PytestDependencyError(f"unbounded test reference: {consumer}")
+                helpers[consumer] = parents
+            pending.extend(parents)
+        # A cycle of helper imports alone does not identify a test.
+        reachable = set(tests)
+        while helpers:
+            found = {path for path, parents in helpers.items() if parents & reachable}
+            if not found:
+                raise PytestDependencyError(f"unbounded test reference: {min(helpers)}")
+            reachable.update(found)
+            for path in found:
+                del helpers[path]
+        return tests
+
+    def shared_state_reason(
         self, path: str, source: str, changed: set[str], *, pre_source: str | None = None
     ) -> str:
         """Check both source images so removing a decorator cannot hide shared scope."""
         # Product functions already use the existing coverage policy. The added
         # repository-wide eligibility needs these extra test-infrastructure bounds.
-        if path.startswith("tensorrt_llm/"):
+        if path.startswith("tensorrt_llm/") and not any(
+            is_pytest_module(path, image) for image in (source, pre_source) if image is not None
+        ):
             return ""
+        shared = ""
         for image in (source, pre_source):
             if image is None:
                 continue
-            reason = self._check(path, image, changed - {"<module>"}, set())
-            if reason:
-                return f"shared test infrastructure change: {reason}"
-        return ""
+            reason = self._check(path, image, changed, set())
+            shared = shared or reason
+        return shared
 
     def _check(
         self, path: str, source: str, changed: set[str], visited: set[tuple[str, str]]
@@ -234,8 +324,8 @@ class PytestImpactIndex:
         visited.update((path, name) for name in fresh)
         try:
             graph, shared = _facts(source)
-        except SyntaxError:
-            return f"unparsable dependency: {path}"
+        except SyntaxError as exc:
+            raise PytestDependencyError(f"unparsable dependency: {path}") from exc
         affected = set(fresh)
         # Compute callers as well as fixture-parameter and module-alias dependencies.
         while True:
@@ -247,11 +337,16 @@ class PytestImpactIndex:
             if wider == affected:
                 break
             affected = wider
-        for name in sorted(affected & shared.keys()):
-            return f"{path}::{name} ({shared[name]})"
-        top = {name for name in affected if "." not in name}
+        # A global hook can change collection before any per-test context exists.
+        reason = ""
+        for name, kind in sorted(shared.items()):
+            if kind == _GLOBAL_HOOK and (name in affected or "<module>" in affected):
+                raise PytestDependencyError(f"{path}::{name} ({kind})")
+            if name in affected and not reason:
+                reason = f"{path}::{name} ({kind})"
+        top = {name for name in affected if "." not in name and name != "<module>"}
         if not top or not (self.repo_root / path).is_file():
-            return ""
+            return reason
         external = self.references.external_reference_paths(path, top)
         for consumer in sorted({p for paths in external.values() for p in paths}):
             if consumer.startswith("tensorrt_llm/"):
@@ -265,12 +360,12 @@ class PytestImpactIndex:
                     self._sources[consumer] = None
             consumer_source = self._sources[consumer]
             if consumer_source is None:
-                return f"unreadable dependency: {consumer}"
+                raise PytestDependencyError(f"unreadable dependency: {consumer}")
             names = {name for name, paths in external.items() if consumer in paths}
             try:
                 tree = ast.parse(consumer_source)
-            except SyntaxError:
-                return f"unparsable dependency: {consumer}"
+            except SyntaxError as exc:
+                raise PytestDependencyError(f"unparsable dependency: {consumer}") from exc
             # Preserve aliases and module-object imports conservatively; the
             # reference index already established this file references the owner.
             for node in ast.walk(tree):
@@ -280,7 +375,6 @@ class PytestImpactIndex:
                             "."
                         ):
                             names.add(alias.asname or alias.name.split(".")[0])
-            reason = self._check(consumer, consumer_source, names, visited)
-            if reason:
-                return reason
-        return ""
+            dependency = self._check(consumer, consumer_source, names, visited)
+            reason = reason or dependency
+        return reason

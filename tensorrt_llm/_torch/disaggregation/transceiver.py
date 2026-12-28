@@ -1577,9 +1577,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                             )
                     continue
                 if self._retirement_blocked(session):
+                    self._cancel_unreached_bounce_writers(session)
                     continue
                 failed.append(rid)
         return completed, failed
+
+    @staticmethod
+    def _cancel_unreached_bounce_writers(session: object) -> None:
+        """Cancel the writers of a blocked bounce receive that no cancel has reached yet.
+
+        A broadcast candidate whose group was not selected never writes and
+        reports only when asked to stop.
+        """
+        if isinstance(session, RxSession) and session._bounce_writers_pending():
+            unsent = session.capture_cancel_targets() - session._cancelled_sender_endpoints
+            if unsent:
+                session.notify_cancel(unsent, nonblocking=True)
 
     def _build_to_process(
         self, sessions: dict, consensus: list, wait_num: int, block_all: bool
@@ -2140,7 +2153,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._drain_rank_info_replies()
         retired = False
         for rid, session in list(self._recv_sessions.items()):
-            if self._retirement_blocked(session) or session.close() is False:
+            if self._retirement_blocked(session):
+                self._cancel_unreached_bounce_writers(session)
+                continue
+            if session.close() is False:
                 continue
             req = self._recv_reqs.pop(rid)
             del self._recv_sessions[rid]

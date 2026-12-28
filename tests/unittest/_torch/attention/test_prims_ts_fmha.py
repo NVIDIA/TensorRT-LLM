@@ -679,6 +679,7 @@ def test_rejects_unsupported_mla_verification_layouts(
     assert expected_reason in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "case",
     [
@@ -728,6 +729,7 @@ def test_supported_matrix(case: dict) -> None:
     assert supported, reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("phase", list(AttentionInputType))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("use_v2", [False, True])
@@ -742,6 +744,7 @@ def test_fp8_standard_supported(phase, dtype, use_v2) -> None:
     assert supported, reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("num_heads", [6, 12, 64, 96, 128])
 @pytest.mark.parametrize("use_kv_cache_v2", [False, True])
 @pytest.mark.parametrize("tokens_per_block", [16, 32, 64, 128])
@@ -763,6 +766,7 @@ def test_fp8_mla_supported(
     assert supported, reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("overrides", "expected_reason"),
     [
@@ -798,6 +802,7 @@ def test_fp8_mla_unsupported(overrides: dict, expected_reason: str) -> None:
     assert expected_reason in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("name", "buffer"),
     [
@@ -827,6 +832,7 @@ def test_fp8_mla_requires_preprocessed_buffers(name: str, buffer: _TensorSpec | 
     assert name in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("phase", [FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
 def test_phase_support_check_preserves_whole_request_semantics(phase: FmhaPhase) -> None:
     supported, reason = _support_result(
@@ -911,6 +917,7 @@ def test_is_supported_applies_perf_policy_and_forwards_phase(
         support_check.assert_not_called()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("case", "expected_reason"),
     [
@@ -1169,6 +1176,7 @@ def test_unsupported_matrix_falls_through(case: dict, expected_reason: str) -> N
     assert expected_reason in reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("sm", "compiler_version", "is_mla", "expected"),
     [
@@ -1212,6 +1220,7 @@ def test_static_availability_gate(
         target_version.assert_not_called()
 
 
+@pytest.mark.cpu_only
 def test_static_availability_gate_fails_closed_when_compiler_query_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1228,6 +1237,7 @@ def test_static_availability_gate_fails_closed_when_compiler_query_fails(
     cutlass.target_version.assert_called_once_with(min_version="13.3")
 
 
+@pytest.mark.cpu_only
 def test_unsupported_cutlass_compiler_excludes_prims_ts_from_fmha_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1255,6 +1265,7 @@ def test_unsupported_cutlass_compiler_excludes_prims_ts_from_fmha_selection(
     target_version.assert_called_once_with(min_version="13.3")
 
 
+@pytest.mark.cpu_only
 def test_v2_total_page_bound_is_not_expanded() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -1269,6 +1280,7 @@ def test_v2_total_page_bound_is_not_expanded() -> None:
     assert get_page_index_upper_bound.call_args.args[0] == 0
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("is_mla", [False, True], ids=["standard", "mla"])
 def test_v1_total_page_bound_excludes_slots_before_selected_layer(is_mla: bool) -> None:
     attn = _Attention(is_mla=is_mla)
@@ -1289,6 +1301,7 @@ def test_v1_total_page_bound_excludes_slots_before_selected_layer(is_mla: bool) 
     assert fmha._get_total_num_blocks(metadata) == 64 * 4 * kv_factor - 3 * kv_factor
 
 
+@pytest.mark.cpu_only
 def test_kv_page_offset_uses_v2_manager_displacement() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -1311,6 +1324,7 @@ def test_kv_page_offset_uses_v2_manager_displacement() -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -1337,6 +1351,7 @@ def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_fixed_block_tables_are_zero_copy_plane_zero_view() -> None:
     block_tables = torch.tensor(
         [
@@ -1368,6 +1383,7 @@ def test_fixed_block_tables_are_zero_copy_plane_zero_view() -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_sequence_lengths_are_live_source_view() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -1713,6 +1729,7 @@ def test_mla_context_rejects_unprepared_helix_execution(input_type: AttentionInp
         PrimsTSFmha(attn).run_mla_context(params)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_context_wrapper_plans_once_and_reads_live_fixed_metadata(
     monkeypatch: pytest.MonkeyPatch,
@@ -1915,6 +1932,7 @@ def test_context_wrapper_plans_once_and_reads_live_fixed_metadata(
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     (
         "use_split_kv",
@@ -2148,6 +2166,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
     torch.testing.assert_close(params.workspace[40:], torch.full((24,), 9, dtype=torch.uint8))
 
 
+@pytest.mark.cpu_only
 def test_decode_layer_adapters_bind_the_same_shared_workspace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2193,6 +2212,7 @@ def test_decode_layer_adapters_bind_the_same_shared_workspace(
         assert wrapper.plan.call_args.kwargs["workspace_buffer"] is shared_workspace
 
 
+@pytest.mark.cpu_only
 def test_context_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2237,6 +2257,7 @@ def test_context_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     assert set(fmha._context_wrappers) == {1, 2}
 
 
+@pytest.mark.cpu_only
 def test_decode_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2284,6 +2305,7 @@ def test_decode_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     assert set(fmha._decode_wrappers) == {1, 2}
 
 
+@pytest.mark.cpu_only
 def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -2460,6 +2482,7 @@ def _get_test_mla_wrapper(
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 @pytest.mark.parametrize(
     "query_width,helix_mode,page_size",
@@ -2662,6 +2685,7 @@ def test_mla_eager_wrapper_plans_once_and_reads_live_fixed_metadata(
     }
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("buffer_dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     monkeypatch: pytest.MonkeyPatch, buffer_dtype: torch.dtype
@@ -2705,6 +2729,7 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     device_read.assert_not_called()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("scale_name", ["bmm1_scale", "bmm2_scale"])
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
 def test_mla_fp8_rejects_invalid_scales(
@@ -2724,6 +2749,7 @@ def test_mla_fp8_rejects_invalid_scales(
     assert fmha._mla_fp8_scales is None
 
 
+@pytest.mark.cpu_only
 def test_mla_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2795,6 +2821,7 @@ def test_mla_wrapper_cache_plans_each_batch_once_and_reuses_a_b_a(
     assert fmha._mla_decode_plan_profiles == profiles
 
 
+@pytest.mark.cpu_only
 def test_mla_wrapper_capture_uses_cached_plan_and_rejects_plan_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2879,6 +2906,7 @@ def test_mla_wrapper_cache_separates_query_widths(
         wrapper.plan.assert_called_once()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("is_cuda_graph", [False, True], ids=["eager", "cuda-graph"])
 def test_mla_wrapper_receives_v2_bound_and_shared_workspace(
     monkeypatch: pytest.MonkeyPatch,
@@ -2999,6 +3027,7 @@ def test_mla_wrapper_receives_v2_bound_and_shared_workspace(
     get_page_index_upper_bound.assert_called_once()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "is_cuda_graph,fp8,query_width,with_stats,helix",
     [
@@ -3073,6 +3102,7 @@ def test_mla_prepare_workspace_sizes_caller_owned_workspace(
     assert workspace.numel() == 48
 
 
+@pytest.mark.cpu_only
 def test_mla_prepare_workspace_preserves_cached_wrappers_with_stable_allocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3119,6 +3149,7 @@ def test_mla_prepare_workspace_preserves_cached_wrappers_with_stable_allocation(
     workspace_size.assert_called_once()
 
 
+@pytest.mark.cpu_only
 def test_mla_caller_workspace_grows_across_plan_profiles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3330,6 +3361,7 @@ def test_mla_context_workspace_tracks_each_chunk_without_decode_size_cache(
     assert prims_ts_module._get_cached_workspace_size_functions.cache_info().currsize == 0
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("fp8", [False, True])
 def test_decode_prepare_workspace_reserves_tail_after_compact_preprocessing(
     monkeypatch: pytest.MonkeyPatch,
@@ -3401,6 +3433,7 @@ def test_decode_prepare_workspace_reserves_tail_after_compact_preprocessing(
     workspace_size.assert_called_once()
 
 
+@pytest.mark.cpu_only
 def test_decode_workspace_tail_is_stable_across_mixed_context_layouts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3460,6 +3493,7 @@ def test_decode_workspace_tail_is_stable_across_mixed_context_layouts(
     assert first_workspace.numel() == second_workspace.numel() == 48
 
 
+@pytest.mark.cpu_only
 def test_workspace_cannot_grow_during_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -3504,6 +3538,7 @@ def test_workspace_cannot_grow_during_capture(monkeypatch: pytest.MonkeyPatch) -
         )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "input_type,is_mla,is_fused_qkv,has_kv",
     [
@@ -3628,6 +3663,7 @@ def test_phased_forward_routes_query_and_qkv_by_phase(
         assert params.output.data_ptr() == output[token_slice].data_ptr()
 
 
+@pytest.mark.cpu_only
 def test_cache_free_context_plans_contiguous_wrapper_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """The cache-free context path plans one contiguous wrapper per shape and reuses it."""
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)

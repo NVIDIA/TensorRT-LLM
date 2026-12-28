@@ -15,6 +15,7 @@ from dataclasses import replace
 import torch
 import torch.nn as nn
 
+from tensorrt_llm._torch.visual_gen.utils import Modality as TokenModality
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 from ..ltx2.ltx2_core.adaln import AdaLayerNormSingle
@@ -70,7 +71,16 @@ class LTX23TransformerBlock(nn.Module):
             dense_config = config.model_copy(update={"attention": attention})
 
         def attn(
-            name, query_dim, context_dim, kv, gated, model_config=dense_config, *, parallel=False
+            name,
+            query_dim,
+            context_dim,
+            kv,
+            gated,
+            model_config=dense_config,
+            *,
+            parallel=False,
+            modality,
+            kv_modality=None,
         ):
             return LTX2Attention(
                 query_dim=query_dim,
@@ -84,29 +94,64 @@ class LTX23TransformerBlock(nn.Module):
                 layer_idx=idx,
                 module_name=f"transformer_blocks.{idx}.{name}",
                 enable_sequence_parallel=parallel,
+                modality=modality,
+                kv_modality=kv_modality,
             )
 
         if video is not None:
             gated_v = video.apply_gated_attention
             # Quantized attention applies only to video self-attention; audio
             # head dimensions and cross-attention require the dense backend.
-            self.attn1 = attn("attn1", video.dim, None, video, gated_v, config, parallel=True)
-            self.attn2 = attn("attn2", video.dim, video.context_dim, video, gated_v)
+            self.attn1 = attn(
+                "attn1",
+                video.dim,
+                None,
+                video,
+                gated_v,
+                config,
+                parallel=True,
+                modality=TokenModality.VISUAL,
+            )
+            self.attn2 = attn(
+                "attn2",
+                video.dim,
+                video.context_dim,
+                video,
+                gated_v,
+                modality=TokenModality.VISUAL,
+                kv_modality=TokenModality.TEXT,
+            )
             self.ff = BasicAVTransformerBlock._make_mlp(video, config, idx)
             self.scale_shift_table = nn.Parameter(torch.empty(9, video.dim))
             self.prompt_scale_shift_table = nn.Parameter(torch.empty(2, video.dim))
 
         if audio is not None:
             gated_a = audio.apply_gated_attention
-            self.audio_attn1 = attn("audio_attn1", audio.dim, None, audio, gated_a)
-            self.audio_attn2 = attn("audio_attn2", audio.dim, audio.context_dim, audio, gated_a)
+            self.audio_attn1 = attn(
+                "audio_attn1", audio.dim, None, audio, gated_a, modality=TokenModality.AUDIO
+            )
+            self.audio_attn2 = attn(
+                "audio_attn2",
+                audio.dim,
+                audio.context_dim,
+                audio,
+                gated_a,
+                modality=TokenModality.AUDIO,
+                kv_modality=TokenModality.TEXT,
+            )
             self.audio_ff = BasicAVTransformerBlock._make_mlp(audio, config, idx)
             self.audio_scale_shift_table = nn.Parameter(torch.empty(9, audio.dim))
             self.audio_prompt_scale_shift_table = nn.Parameter(torch.empty(2, audio.dim))
 
         if audio is not None and video is not None:
             self.audio_to_video_attn = attn(
-                "audio_to_video_attn", video.dim, audio.dim, audio, video.apply_gated_attention
+                "audio_to_video_attn",
+                video.dim,
+                audio.dim,
+                audio,
+                video.apply_gated_attention,
+                modality=TokenModality.VISUAL,
+                kv_modality=TokenModality.AUDIO,
             )
             self.video_to_audio_attn = attn(
                 "video_to_audio_attn",
@@ -115,6 +160,8 @@ class LTX23TransformerBlock(nn.Module):
                 audio,
                 audio.apply_gated_attention,
                 parallel=True,
+                modality=TokenModality.AUDIO,
+                kv_modality=TokenModality.VISUAL,
             )
             self.scale_shift_table_a2v_ca_audio = nn.Parameter(torch.empty(5, audio.dim))
             self.scale_shift_table_a2v_ca_video = nn.Parameter(torch.empty(5, video.dim))
