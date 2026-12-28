@@ -1929,7 +1929,7 @@ class KvCacheCreator:
         available_kv_mem = before_fraction * fraction
         min_free = self._kv_cache_config.context_server_free_gpu_memory_bytes
         if min_free > 0 and self._is_context_server() and min(
-                available_kv_mem, before_fraction - min_free) <= 0:
+                int(available_kv_mem), int(before_fraction - min_free)) <= 0:
             # A zero budget would leave the KV cache unbounded by bytes.
             raise _KvFloorError(
                 "kv_cache_config.context_server_free_gpu_memory_bytes "
@@ -2655,16 +2655,6 @@ class KvCacheCreator:
         except _KvFloorError as error:
             kv_floor_error = error
             before_fraction = fraction_budget = 0
-        if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
-                and self._is_context_server()):
-            # Every rank of the server takes this branch, so a floor only one
-            # rank cannot keep fails every rank instead of stranding the others
-            # in a later collective.
-            if _any_rank_failed(kv_floor_error is not None, self._mapping):
-                raise kv_floor_error or _KvFloorError(
-                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
-                    "no GPU memory for the KV cache on another rank; see that "
-                    "rank's error.")
         kv_cache_max_memory = fraction_budget
         drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
         if drafter_reserve > 0:
@@ -2675,6 +2665,22 @@ class KvCacheCreator:
                 f"context-KV-only drafter's resident tensors: KV cache budget "
                 f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
             )
+        if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+                and self._is_context_server()):
+            # Every rank of the server takes this branch, so a floor only one
+            # rank cannot keep fails every rank instead of stranding the others
+            # in a later collective. Checked on the final integer budget: a zero
+            # budget would leave the KV cache bounded by max_tokens alone.
+            if kv_floor_error is None and int(kv_cache_max_memory) <= 0:
+                kv_floor_error = _KvFloorError(
+                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
+                    "no GPU memory for the KV cache after the drafter's reserve."
+                )
+            if _any_rank_failed(kv_floor_error is not None, self._mapping):
+                raise kv_floor_error or _KvFloorError(
+                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
+                    "no GPU memory for the KV cache on another rank; see that "
+                    "rank's error.")
 
         # Estimation uses inferred pool sizing; the final manager uses the
         # user-provided configuration.
