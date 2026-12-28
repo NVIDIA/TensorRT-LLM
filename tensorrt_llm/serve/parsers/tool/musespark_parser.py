@@ -9,11 +9,11 @@ deliberate deviation from it has a case in
 
 from __future__ import annotations
 
-import itertools
 import json
 import re
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -25,8 +25,10 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     _GetInfoFunc,
 )
 from tensorrt_llm.serve.parsers.tool.utils import (
-    _MAX_REFS_FOLLOWED,
+    _REF_TYPE_SIBLING_KEYS,
     _resolve_local_ref,
+    _tools_schema_key,
+    _unwrap_pure_ref,
     infer_type_from_json_schema,
 )
 
@@ -67,39 +69,377 @@ def _declared_schema(
     return None, None
 
 
+_NullDecision = Literal["admits", "rejects", "unconstrained", "unresolved"]
+
+
+@dataclass
+class _NullNodeState:
+    schema: Dict[str, Any]
+    cached_decision: Optional[_NullDecision] = None
+    leaf_rejects: bool = False
+    leaf_admits: bool = False
+    has_ref: bool = False
+    ref_target: Any = None
+    has_all_of: bool = False
+    all_admits: int = 0
+    all_rejects: int = 0
+    all_unresolved: int = 0
+    has_any_of: bool = False
+    any_admits: int = 0
+    any_unconstrained: int = 0
+    any_unresolved: int = 0
+    has_one_of: bool = False
+    one_admits: int = 0
+    one_matching: int = 0
+    one_rejects: int = 0
+    one_unresolved: int = 0
+
+
+def _static_decision(child: Any) -> _NullDecision:
+    if child is True:
+        return "unconstrained"
+    if child is False or not isinstance(child, dict):
+        return "rejects"
+    return "unresolved"
+
+
+def _collect_null_graph(
+    schema: Dict[str, Any],
+    root: Optional[dict],
+    null_cache: Optional[Dict[Tuple[int, int], _NullDecision]] = None,
+) -> Tuple[Dict[int, _NullNodeState], List[int], Dict[int, List[Tuple[int, str]]]]:
+    """Iteratively collect reachable schema nodes in post-order with incremental state."""
+    states: Dict[int, _NullNodeState] = {}
+    dependents: Dict[int, List[Tuple[int, str]]] = {}
+    postorder: List[int] = []
+    visited: Set[int] = set()
+    root_id = id(root)
+    stack: List[Tuple[Dict[str, Any], bool]] = [(schema, False)]
+
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if expanded:
+            postorder.append(nid)
+            continue
+        if nid in visited:
+            continue
+        visited.add(nid)
+        st = _NullNodeState(schema=node)
+        states[nid] = st
+        stack.append((node, True))
+
+        if null_cache is not None and (nid, root_id) in null_cache:
+            st.cached_decision = null_cache[(nid, root_id)]
+            continue
+
+        if "type" in node:
+            declared = node["type"]
+            if isinstance(declared, str):
+                if declared != "null":
+                    st.leaf_rejects = True
+                    continue
+                st.leaf_admits = True
+            elif isinstance(declared, list):
+                if "null" not in declared:
+                    st.leaf_rejects = True
+                    continue
+                st.leaf_admits = True
+
+        enum = node.get("enum")
+        if isinstance(enum, list):
+            if None not in enum:
+                st.leaf_rejects = True
+                continue
+            st.leaf_admits = True
+
+        if "const" in node:
+            if node["const"] is not None:
+                st.leaf_rejects = True
+                continue
+            st.leaf_admits = True
+
+        children: List[Tuple[Any, str]] = []
+        if "not" in node:
+            children.append((node["not"], "not"))
+        if "if" in node and ("then" in node or "else" in node):
+            children.append((node["if"], "if"))
+            if "then" in node:
+                children.append((node["then"], "then"))
+            if "else" in node:
+                children.append((node["else"], "else"))
+        if "$ref" in node:
+            st.has_ref = True
+            ref = node["$ref"]
+            target = _resolve_local_ref(ref, root) if isinstance(ref, str) else None
+            st.ref_target = target
+            if target is not None:
+                children.append((target, "ref"))
+
+        all_of = node.get("allOf")
+        if isinstance(all_of, list):
+            st.has_all_of = True
+            for branch in all_of:
+                dec = _static_decision(branch)
+                if dec == "rejects":
+                    st.all_rejects += 1
+                elif dec == "unresolved":
+                    st.all_unresolved += 1
+                    children.append((branch, "all"))
+
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list):
+            st.has_any_of = True
+            for branch in any_of:
+                dec = _static_decision(branch)
+                if dec == "unconstrained":
+                    st.any_unconstrained += 1
+                elif dec == "unresolved":
+                    st.any_unresolved += 1
+                    children.append((branch, "any"))
+
+        one_of = node.get("oneOf")
+        if isinstance(one_of, list):
+            st.has_one_of = True
+            for branch in one_of:
+                dec = _static_decision(branch)
+                if dec == "unconstrained":
+                    st.one_matching += 1
+                elif dec == "rejects":
+                    st.one_rejects += 1
+                elif dec == "unresolved":
+                    st.one_unresolved += 1
+                    children.append((branch, "one"))
+
+        for child, kind in reversed(children):
+            if isinstance(child, dict):
+                cid = id(child)
+                dependents.setdefault(cid, []).append((nid, kind))
+                if cid not in visited:
+                    stack.append((child, False))
+
+    return states, postorder, dependents
+
+
+def _classify_null(
+    schema: Any,
+    root: Optional[dict] = None,
+    *,
+    null_cache: Optional[Dict[Tuple[int, int], _NullDecision]] = None,
+) -> _NullDecision:
+    """Classify a schema's nullability via iterative graph collection + O(|V|+|E|) fixpoint.
+
+    Decisions form a flat information lattice (``unresolved`` < definite values
+    ``admits`` / ``rejects`` / ``unconstrained``). Combinator nodes maintain
+    incremental O(1) branch counters updated only when a child transitions from
+    ``unresolved`` to a definite decision, so each node transitions at most once
+    and every reverse edge is processed at most once in O(1) time.
+    """
+    if schema is True:
+        return "unconstrained"
+    if schema is False or not isinstance(schema, dict):
+        return "rejects"
+
+    root_id = id(root)
+    if null_cache is not None:
+        cached = null_cache.get((id(schema), root_id))
+        if cached is not None:
+            return cached
+
+    states, postorder, dependents = _collect_null_graph(schema, root, null_cache=null_cache)
+    values: Dict[int, _NullDecision] = {uid: "unresolved" for uid in postorder}
+
+    def read_child(child: Any) -> _NullDecision:
+        if child is True:
+            return "unconstrained"
+        if child is False or not isinstance(child, dict):
+            return "rejects"
+        return values[id(child)]
+
+    def eval_node(uid: int) -> _NullDecision:
+        st = states[uid]
+        if st.cached_decision is not None:
+            return st.cached_decision
+        if st.leaf_rejects:
+            return "rejects"
+        cur = st.schema
+        admits = st.leaf_admits
+        unresolved = False
+
+        if "not" in cur:
+            neg = read_child(cur["not"])
+            if neg == "unresolved":
+                unresolved = True
+            elif neg == "rejects":
+                admits = True
+            else:
+                return "rejects"
+
+        if "if" in cur and ("then" in cur or "else" in cur):
+            cond = read_child(cur["if"])
+            if cond == "unresolved":
+                unresolved = True
+            else:
+                branch_key = "then" if cond != "rejects" else "else"
+                if branch_key in cur:
+                    decision = read_child(cur[branch_key])
+                    if decision == "rejects":
+                        return "rejects"
+                    if decision == "unresolved":
+                        unresolved = True
+                    elif decision == "admits" or (
+                        decision == "unconstrained" and cond in ("admits", "rejects")
+                    ):
+                        admits = True
+                elif cond in ("admits", "rejects"):
+                    admits = True
+
+        if st.has_ref:
+            if st.ref_target is None:
+                unresolved = True
+            else:
+                decision = read_child(st.ref_target)
+                if decision == "rejects":
+                    return "rejects"
+                if decision == "unresolved":
+                    unresolved = True
+                elif decision == "admits":
+                    admits = True
+
+        if st.has_all_of:
+            if st.all_rejects > 0:
+                return "rejects"
+            if st.all_admits > 0:
+                admits = True
+            if st.all_unresolved > 0:
+                unresolved = True
+
+        if st.has_any_of:
+            if st.any_admits > 0:
+                admits = True
+            elif st.any_unconstrained > 0:
+                pass
+            elif st.any_unresolved > 0:
+                unresolved = True
+            else:
+                return "rejects"
+
+        if st.has_one_of:
+            if st.one_matching > 1:
+                return "rejects"
+            if st.one_unresolved > 0:
+                unresolved = True
+            elif st.one_matching != 1:
+                return "rejects"
+            elif st.one_admits == 1 or st.one_rejects > 0:
+                admits = True
+
+        if unresolved:
+            return "unresolved"
+        return "admits" if admits else "unconstrained"
+
+    def on_child_resolved(
+        pid: int, kind: str, old_val: _NullDecision, new_val: _NullDecision
+    ) -> None:
+        st = states[pid]
+        if kind == "all":
+            if old_val == "unresolved":
+                st.all_unresolved -= 1
+            elif old_val == "rejects":
+                st.all_rejects -= 1
+            elif old_val == "admits":
+                st.all_admits -= 1
+            if new_val == "unresolved":
+                st.all_unresolved += 1
+            elif new_val == "rejects":
+                st.all_rejects += 1
+            elif new_val == "admits":
+                st.all_admits += 1
+        elif kind == "any":
+            if old_val == "unresolved":
+                st.any_unresolved -= 1
+            elif old_val == "admits":
+                st.any_admits -= 1
+            elif old_val == "unconstrained":
+                st.any_unconstrained -= 1
+            if new_val == "unresolved":
+                st.any_unresolved += 1
+            elif new_val == "admits":
+                st.any_admits += 1
+            elif new_val == "unconstrained":
+                st.any_unconstrained += 1
+        elif kind == "one":
+            if old_val == "unresolved":
+                st.one_unresolved -= 1
+            elif old_val == "rejects":
+                st.one_rejects -= 1
+            else:
+                st.one_matching -= 1
+                if old_val == "admits":
+                    st.one_admits -= 1
+            if new_val == "unresolved":
+                st.one_unresolved += 1
+            elif new_val == "rejects":
+                st.one_rejects += 1
+            else:
+                st.one_matching += 1
+                if new_val == "admits":
+                    st.one_admits += 1
+
+    queue: deque[int] = deque(postorder)
+    in_queue: Set[int] = set(postorder)
+    seen_values: Dict[int, Set[_NullDecision]] = {uid: {"unresolved"} for uid in postorder}
+    while queue:
+        uid = queue.popleft()
+        in_queue.discard(uid)
+        old_val = values[uid]
+        new_val = eval_node(uid)
+        if new_val != old_val and new_val not in seen_values[uid]:
+            values[uid] = new_val
+            seen_values[uid].add(new_val)
+            for pid, kind in dependents.get(uid, ()):
+                on_child_resolved(pid, kind, old_val, new_val)
+                if pid not in in_queue:
+                    in_queue.add(pid)
+                    queue.append(pid)
+
+    if null_cache is not None:
+        for uid in postorder:
+            null_cache[(uid, root_id)] = values[uid]
+    return values[id(schema)]
+
+
 def _admits_null(
     schema: Any,
     root: Optional[dict] = None,
-    _refs_followed: Optional[Iterator[int]] = None,
+    *,
+    null_cache: Optional[Dict[Tuple[int, int], _NullDecision]] = None,
 ) -> bool:
     """Whether a JSON schema accepts `null`: `Optional[str]` and its kin.
 
     Covers a `null` type or type-list member, a local `$ref`, an
-    `anyOf`/`oneOf` branch that admits it (pydantic writes `Optional[str]`
-    as `anyOf[string, null]`), and a `null` enum value.
+    `allOf`/`anyOf`/`oneOf`/`not`/`if`/`then`/`else` combinator that admits it
+    (pydantic writes `Optional[str]` as `anyOf[string, null]`), and a `null`
+    enum/const value, while respecting restrictive sibling constraints on the
+    same schema.
     """
-    if not isinstance(schema, dict):
-        return False
-    if _refs_followed is None:
-        _refs_followed = itertools.count()
-    declared = schema.get("type")
-    if declared == "null" or (isinstance(declared, list) and "null" in declared):
-        return True
-    if "$ref" in schema and next(_refs_followed) < _MAX_REFS_FOLLOWED:
-        if _admits_null(_resolve_local_ref(schema["$ref"], root), root, _refs_followed):
-            return True
-    enum = schema.get("enum")
-    if isinstance(enum, list) and None in enum:
-        return True
-    return any(
-        _admits_null(branch, root, _refs_followed)
-        for key in ("anyOf", "oneOf")
-        if isinstance(schema.get(key), list)
-        for branch in schema[key]
-    )
+    return _classify_null(schema, root, null_cache=null_cache) == "admits"
 
 
-def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict] = None) -> Any:
+_REF_PARAM_SIBLING_KEYS = _REF_TYPE_SIBLING_KEYS | frozenset({"const", "not", "if", "then", "else"})
+_SchemaCache = Tuple[
+    Dict[Tuple[int, int], Optional[str]],
+    Dict[Tuple[int, int], _NullDecision],
+]
+
+
+def _parse_param_value(
+    raw: str,
+    schema: Optional[dict],
+    root: Optional[dict] = None,
+    *,
+    schema_cache: Optional[_SchemaCache] = None,
+) -> Any:
     """Type a parameter value the way the reference does.
 
     `json.loads` on the raw text, else keep the raw string (no trimming).
@@ -114,14 +454,33 @@ def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict] = 
     as `None`: the chat template writes a `None` argument that way, so it is
     how the model says "no value".
     """
-    if schema is not None and infer_type_from_json_schema(schema, root=root) == "string":
-        if raw.strip() == "null" and _admits_null(schema, root=root):
-            return None
-        return raw
+    if schema is not None:
+        if schema_cache is not None:
+            type_cache, null_cache = schema_cache
+            inferred_type = infer_type_from_json_schema(schema, root=root, cache=type_cache)
+        else:
+            null_cache = None
+            inferred_type = infer_type_from_json_schema(schema, root=root)
+        if inferred_type == "string":
+            if raw.strip() == "null":
+                if null_cache is not None:
+                    null_target, null_path, hit_null_cycle = _unwrap_pure_ref(
+                        schema, root, _REF_PARAM_SIBLING_KEYS, cache=null_cache
+                    )
+                    decision = _classify_null(null_target, root=root, null_cache=null_cache)
+                    if not hit_null_cycle and null_path:
+                        root_id = id(root)
+                        for nid in null_path:
+                            null_cache[(nid, root_id)] = decision
+                    if decision == "admits":
+                        return None
+                elif _admits_null(schema, root=root):
+                    return None
+            return raw
     try:
         value = json.loads(raw)
-        json.dumps(value, allow_nan=False)
-    except ValueError:
+        json.dumps({"": value}, allow_nan=False)
+    except (ValueError, RecursionError):
         return raw
     return value
 
@@ -523,9 +882,19 @@ class MuseSparkToolParser(BaseToolParser):
         self._block_scan = _BlockScan()
         self._block_base_index = 0
         self._block_invoke_count = 0
-        # Per tool index: the end of the last closed parameter that was parsed
-        # in a still-open invoke, and the invokes whose arguments are final.
+        # Per tool index: the end of the last closing parameter tag checked,
+        # the cursor past the last complete _PARAM_RE match, accumulated parsed
+        # parameters, and the invokes whose arguments are final.
         self._parsed_params_end: Dict[int, int] = {}
+        self._parsed_params_cursor: Dict[int, int] = {}
+        self._parsed_params_cache: Dict[int, Dict[str, Any]] = {}
+        self._last_param_match_end = 0
+        self._stream_schema_cache: _SchemaCache = ({}, {})
+        self._stream_schema_tools_key: Optional[Tuple[Any, ...]] = None
+        self._stream_canonical_tools: Optional[List[Tool]] = None
+        self._active_schema_cache: Optional[_SchemaCache] = None
+        self._active_seen_params: Optional[Dict[str, Any]] = None
+        self._incremental_stop_on_open_tag = False
         self._finished_tools: set = set()
         self.prev_tool_call_arr = []
         self.streamed_args_for_tool = []
@@ -559,14 +928,27 @@ class MuseSparkToolParser(BaseToolParser):
         self, invoke_content: str, func_name: str, tools: List[Tool]
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {}
+        cache: _SchemaCache = (
+            self._active_schema_cache if self._active_schema_cache is not None else ({}, {})
+        )
+        seen_params = self._active_seen_params
+        stop_on_open_tag = self._incremental_stop_on_open_tag
+        last_end = 0
         for m in self._PARAM_RE.finditer(invoke_content):
+            if stop_on_open_tag and invoke_content.find(_PARAM_OPEN, last_end, m.start()) != -1:
+                # An earlier unclosed `<atem:parameter` precedes this match;
+                # stop advancing while streaming so a nested tag inside an open
+                # parameter name cannot be committed prematurely.
+                break
+            last_end = m.end()
             name = next(group for group in m.group(1, 2, 3) if group is not None)
-            if name in params:
+            if name in params or (seen_params is not None and name in seen_params):
                 # The first value wins: streamed arguments only ever extend, so a
                 # repeated name cannot replace a value a client already has.
                 continue
             schema, root = _declared_schema(name, func_name, tools)
-            params[name] = _parse_param_value(m.group(4), schema, root=root)
+            params[name] = _parse_param_value(m.group(4), schema, root=root, schema_cache=cache)
+        self._last_param_match_end = last_end
         return params
 
     def _parse_invoke_content(
@@ -583,10 +965,16 @@ class MuseSparkToolParser(BaseToolParser):
             try:
                 # The scan skips all white space before `{`, also kinds that JSON does not allow.
                 obj = json.loads(invoke_content.strip())
-            except ValueError:
+            except json.JSONDecodeError:
                 pass
+            except (ValueError, RecursionError):
+                return {}
             else:
                 if isinstance(obj, dict):
+                    try:
+                        json.dumps(obj, allow_nan=False)
+                    except (ValueError, RecursionError):
+                        return {}
                     return obj
         return self._parse_params(invoke_content, func_name, tools)
 
@@ -609,18 +997,26 @@ class MuseSparkToolParser(BaseToolParser):
         )
 
         calls: List[ToolCallItem] = []
-        for body, scan in blocks:
-            for invoke in scan.invokes:
-                params = self._parse_invoke_content(
-                    body[invoke.start : invoke.end], invoke.name, tools, invoke.json_body is True
-                )
-                calls.append(
-                    ToolCallItem(
-                        tool_index=len(calls),
-                        name=invoke.name,
-                        parameters=json.dumps(params, ensure_ascii=False),
+        prev_active_cache = self._active_schema_cache
+        self._active_schema_cache = ({}, {})
+        try:
+            for body, scan in blocks:
+                for invoke in scan.invokes:
+                    params = self._parse_invoke_content(
+                        body[invoke.start : invoke.end],
+                        invoke.name,
+                        tools,
+                        invoke.json_body is True,
                     )
-                )
+                    calls.append(
+                        ToolCallItem(
+                            tool_index=len(calls),
+                            name=invoke.name,
+                            parameters=json.dumps(params, ensure_ascii=False),
+                        )
+                    )
+        finally:
+            self._active_schema_cache = prev_active_cache
 
         if expect_tool_calls and not calls:
             # Reference raises ToolCallParsingException("Function tool call
@@ -921,49 +1317,103 @@ class MuseSparkToolParser(BaseToolParser):
             self._block_invoke_count += 1
             calls.append(ToolCallItem(tool_index=idx, name=func_name, parameters=""))
 
-        for local, invoke in enumerate(invokes[: self._block_invoke_count]):
-            idx = self._block_base_index + local
-            if idx in self._finished_tools:
-                continue
-            settled = invoke.closed or block_complete
-            if not settled and invoke.json_body is not False:
-                # A bare JSON body, or a body whose form is not known yet, is parsed
-                # once, when the invoke closes.
-                continue
-            parsable = self._block_text[invoke.start : invoke.end]
+        tools_key = _tools_schema_key(tools)
+        if self._stream_schema_tools_key != tools_key:
+            self._stream_schema_cache[0].clear()
+            self._stream_schema_cache[1].clear()
+            self._parsed_params_cache.clear()
+            self._parsed_params_cursor.clear()
+            self._parsed_params_end.clear()
+            self._stream_schema_tools_key = tools_key
+            self._stream_canonical_tools = list(tools)
+        canonical_tools = (
+            self._stream_canonical_tools if self._stream_canonical_tools is not None else tools
+        )
 
-            if settled:
-                params = self._parse_invoke_content(
-                    parsable, invoke.name, tools, invoke.json_body is True
-                )
-                self._finished_tools.add(idx)
-            else:
-                # Only closed parameters stream, and they change only when
-                # another one closes: parse up to the last closing tag, and
-                # skip the parse while that has not moved. A long open value
-                # then costs one `rfind` per delta, not a regex pass and a
-                # re-serialization of every argument.
-                params_end = parsable.rfind(_PARAM_END)
-                if params_end < 0 or params_end == self._parsed_params_end.get(idx):
+        prev_active_cache = self._active_schema_cache
+        self._active_schema_cache = self._stream_schema_cache
+        try:
+            for local, invoke in enumerate(invokes[: self._block_invoke_count]):
+                idx = self._block_base_index + local
+                if idx in self._finished_tools:
                     continue
-                self._parsed_params_end[idx] = params_end
-                params = self._parse_params(
-                    parsable[: params_end + len(_PARAM_END)], invoke.name, tools
-                )
-            if idx < len(self.prev_tool_call_arr):
-                self.prev_tool_call_arr[idx]["arguments"] = params
+                settled = invoke.closed or block_complete
+                if not settled and invoke.json_body is not False:
+                    # A bare JSON body, or a body whose form is not known yet, is parsed
+                    # once, when the invoke closes.
+                    continue
+                parsable = self._block_text[invoke.start : invoke.end]
 
-            prev = self.streamed_args_for_tool[idx]
-            if params:
-                full = json.dumps(params, ensure_ascii=False)
-                cur = full if settled else full[:-1]
-            elif settled:
-                cur = "{}"
-            else:
-                continue
-            if len(cur) > len(prev) and cur.startswith(prev):
-                self.streamed_args_for_tool[idx] = cur
-                calls.append(ToolCallItem(tool_index=idx, parameters=cur[len(prev) :]))
+                if settled:
+                    self._parsed_params_end.pop(idx, None)
+                    cursor = self._parsed_params_cursor.pop(idx, 0)
+                    cached = self._parsed_params_cache.pop(idx, None)
+                    if invoke.json_body is not True and cached is not None:
+                        prev_seen = self._active_seen_params
+                        prev_stop = self._incremental_stop_on_open_tag
+                        self._active_seen_params = cached
+                        self._incremental_stop_on_open_tag = False
+                        try:
+                            delta = self._parse_params(
+                                parsable[cursor:], invoke.name, canonical_tools
+                            )
+                        finally:
+                            self._active_seen_params = prev_seen
+                            self._incremental_stop_on_open_tag = prev_stop
+                        for k, v in delta.items():
+                            cached.setdefault(k, v)
+                        params = cached
+                    else:
+                        params = self._parse_invoke_content(
+                            parsable, invoke.name, canonical_tools, invoke.json_body is True
+                        )
+                    self._finished_tools.add(idx)
+                else:
+                    # Only closed parameters stream, and they change only when
+                    # another one closes: parse incrementally from the end of the
+                    # last complete parameter match so quoted `</atem:parameter>`
+                    # or embedded `<atem:parameter>` inside an opening tag cannot
+                    # advance past an unclosed parameter.
+                    params_end = parsable.rfind(_PARAM_END)
+                    if params_end < 0 or params_end == self._parsed_params_end.get(idx):
+                        continue
+                    self._parsed_params_end[idx] = params_end
+                    cursor = self._parsed_params_cursor.get(idx, 0)
+                    cached = self._parsed_params_cache.setdefault(idx, {})
+                    prev_seen = self._active_seen_params
+                    prev_stop = self._incremental_stop_on_open_tag
+                    self._active_seen_params = cached
+                    self._incremental_stop_on_open_tag = True
+                    try:
+                        delta = self._parse_params(
+                            parsable[cursor : params_end + len(_PARAM_END)],
+                            invoke.name,
+                            canonical_tools,
+                        )
+                    finally:
+                        self._active_seen_params = prev_seen
+                        self._incremental_stop_on_open_tag = prev_stop
+                    if self._last_param_match_end > 0:
+                        self._parsed_params_cursor[idx] = cursor + self._last_param_match_end
+                    for k, v in delta.items():
+                        cached.setdefault(k, v)
+                    params = cached
+                if idx < len(self.prev_tool_call_arr):
+                    self.prev_tool_call_arr[idx]["arguments"] = dict(params)
+
+                prev = self.streamed_args_for_tool[idx]
+                if params:
+                    full = json.dumps(params, ensure_ascii=False)
+                    cur = full if settled else full[:-1]
+                elif settled:
+                    cur = "{}"
+                else:
+                    continue
+                if len(cur) > len(prev) and cur.startswith(prev):
+                    self.streamed_args_for_tool[idx] = cur
+                    calls.append(ToolCallItem(tool_index=idx, parameters=cur[len(prev) :]))
+        finally:
+            self._active_schema_cache = prev_active_cache
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Flush at end of stream.
@@ -991,6 +1441,10 @@ class MuseSparkToolParser(BaseToolParser):
             if tail is not None:
                 leftover = leftover[: tail.start()]
             normal_text = self._clean(leftover)
+        self._stream_schema_cache[0].clear()
+        self._stream_schema_cache[1].clear()
+        self._stream_schema_tools_key = None
+        self._stream_canonical_tools = None
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
     # ------------------------------------------------------- structural tags

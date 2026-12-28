@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import re
 from typing import Any
 
@@ -24,7 +25,7 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.parsers.tool.utils import _tools_schema_key, infer_type_from_json_schema
 
 from .registry import register_tool_parser
 
@@ -36,9 +37,17 @@ ARG_VALUE_START = "<arg_value>"  # nosec B105
 ARG_VALUE_END = "</arg_value>"  # nosec B105
 
 
-def _get_argument_type(func_name: str, arg_key: str, tools: list[Tool]) -> str | None:
+def _get_argument_type(
+    func_name: str,
+    arg_key: str,
+    tools: list[Tool],
+    *,
+    name_to_tool: dict[str, Tool] | None = None,
+    schema_cache: dict[tuple[int, int], str | None] | None = None,
+) -> str | None:
     """Return the JSON-schema type for a tool argument, if declared."""
-    name_to_tool = {tool.function.name: tool for tool in tools}
+    if name_to_tool is None:
+        name_to_tool = {tool.function.name: tool for tool in tools}
     tool = name_to_tool.get(func_name)
     if tool is None:
         return None
@@ -55,7 +64,7 @@ def _get_argument_type(func_name: str, arg_key: str, tools: list[Tool]) -> str |
     if not isinstance(schema, dict):
         return None
 
-    return infer_type_from_json_schema(schema, root=parameters)
+    return infer_type_from_json_schema(schema, root=parameters, cache=schema_cache)
 
 
 def _convert_number(value: str) -> Any:
@@ -74,19 +83,24 @@ def _parse_argument_value(value: str, arg_type: str | None) -> Any:
 
     try:
         parsed = json.loads(value)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         parsed = None
     else:
+        try:
+            json.dumps({"": parsed}, allow_nan=False)
+        except (ValueError, RecursionError):
+            return value
         if arg_type == "integer" and not isinstance(parsed, bool):
             try:
                 return int(parsed)
-            except (TypeError, ValueError):
+            except (OverflowError, TypeError, ValueError):
                 return parsed
         if arg_type == "number" and not isinstance(parsed, bool):
             try:
-                return float(parsed)
-            except (TypeError, ValueError):
+                coerced = float(parsed)
+            except (OverflowError, TypeError, ValueError):
                 return parsed
+            return coerced if math.isfinite(coerced) else value
         return parsed
 
     if arg_type == "integer":
@@ -97,9 +111,12 @@ def _parse_argument_value(value: str, arg_type: str | None) -> Any:
 
     if arg_type == "number":
         try:
-            return _convert_number(value)
+            converted = _convert_number(value)
         except (TypeError, ValueError):
             return value
+        if isinstance(converted, float) and not math.isfinite(converted):
+            return value
+        return converted
 
     if arg_type == "boolean":
         if value.lower() == "true":
@@ -135,6 +152,9 @@ class PoolsideV1ToolParser(BaseToolParser):
             rf"{ARG_KEY_START}(.*?){ARG_KEY_END}(?:\\n|\s)*{ARG_VALUE_START}(.*?){ARG_VALUE_END}",
             re.DOTALL,
         )
+        self._stream_schema_cache: dict[tuple[int, int], str | None] = {}
+        self._stream_schema_tools_key: tuple[Any, ...] | None = None
+        self._stream_canonical_tools: list[Tool] | None = None
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
@@ -170,8 +190,9 @@ class PoolsideV1ToolParser(BaseToolParser):
             cursor = block_end
 
         calls = []
+        schema_cache: dict[tuple[int, int], str | None] = {}
         for match_text in match_texts:
-            call = self._parse_tool_call_block(match_text, tools)
+            call = self._parse_tool_call_block(match_text, tools, schema_cache=schema_cache)
             if call is not None:
                 calls.append(call)
 
@@ -184,6 +205,15 @@ class PoolsideV1ToolParser(BaseToolParser):
         deltas for any complete tool-call blocks. Incomplete tool calls remain
         buffered and produce no tool-call delta.
         """
+        tools_key = _tools_schema_key(tools)
+        if self._stream_schema_tools_key != tools_key:
+            self._stream_schema_cache.clear()
+            self._stream_schema_tools_key = tools_key
+            self._stream_canonical_tools = list(tools)
+        canonical_tools = (
+            self._stream_canonical_tools if self._stream_canonical_tools is not None else tools
+        )
+
         self._buffer += new_text
         normal_text_parts: list[str] = []
         calls: list[ToolCallItem] = []
@@ -206,7 +236,9 @@ class PoolsideV1ToolParser(BaseToolParser):
                 break
 
             block = self._buffer[:block_end]
-            call = self._parse_tool_call_block(block, tools)
+            call = self._parse_tool_call_block(
+                block, canonical_tools, schema_cache=self._stream_schema_cache
+            )
             if call is not None:
                 if not self.current_tool_name_sent:
                     calls.append(self._start_streaming_tool_call(call.name or ""))
@@ -232,7 +264,13 @@ class PoolsideV1ToolParser(BaseToolParser):
         """Return structural tag info for guided decoding."""
         raise NotImplementedError()
 
-    def _parse_tool_call_block(self, text: str, tools: list[Tool]) -> ToolCallItem | None:
+    def _parse_tool_call_block(
+        self,
+        text: str,
+        tools: list[Tool],
+        *,
+        schema_cache: dict[tuple[int, int], str | None] | None = None,
+    ) -> ToolCallItem | None:
         """Parse one complete <tool_call>...</tool_call> block.
 
         Returns a ToolCallItem with JSON-encoded arguments, or None when the
@@ -255,7 +293,10 @@ class PoolsideV1ToolParser(BaseToolParser):
             return None
 
         arguments = self._parse_argument_pairs(
-            self.func_arg_regex.findall(func_args), func_name, tools
+            self.func_arg_regex.findall(func_args),
+            func_name,
+            tools,
+            schema_cache=schema_cache,
         )
         tool_indices = self._get_tool_indices(tools)
         tool_index = tool_indices.get(func_name, -1)
@@ -268,15 +309,31 @@ class PoolsideV1ToolParser(BaseToolParser):
             parameters=json.dumps(arguments, ensure_ascii=False),
         )
 
-    def _parse_argument_pairs(self, pairs, func_name: str, tools: list[Tool]) -> dict[str, Any]:
+    def _parse_argument_pairs(
+        self,
+        pairs,
+        func_name: str,
+        tools: list[Tool],
+        *,
+        schema_cache: dict[tuple[int, int], str | None] | None = None,
+    ) -> dict[str, Any]:
         """Convert regex argument key/value matches into a Python dict.
 
         Returns argument names mapped to schema-coerced Python values.
         """
+        if schema_cache is None:
+            schema_cache = {}
+        name_to_tool = {tool.function.name: tool for tool in tools}
         arguments = {}
         for arg_key, arg_value in pairs:
             arg_key = arg_key.strip()
-            arg_type = _get_argument_type(func_name, arg_key, tools)
+            arg_type = _get_argument_type(
+                func_name,
+                arg_key,
+                tools,
+                name_to_tool=name_to_tool,
+                schema_cache=schema_cache,
+            )
             arguments[arg_key] = _parse_argument_value(arg_value, arg_type)
         return arguments
 

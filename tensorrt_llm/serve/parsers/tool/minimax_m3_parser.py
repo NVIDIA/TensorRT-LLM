@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -13,7 +14,7 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.parsers.tool.utils import _tools_schema_key, infer_type_from_json_schema
 
 from .registry import register_tool_parser
 
@@ -25,7 +26,12 @@ _M3_NS = "]<]minimax[>["
 _M3_NS_RE = re.escape(_M3_NS)
 
 
-def _get_param_type(param_name: str, func_name: str, tools: List[Tool]) -> Optional[str]:
+def _get_param_type(
+    param_name: str,
+    func_name: str,
+    tools: List[Tool],
+    schema_cache: Optional[Dict[Tuple[int, int], Optional[str]]] = None,
+) -> Optional[str]:
     """Look up the declared JSON-schema type of a parameter, if any."""
     for tool in tools:
         if tool.function.name != func_name:
@@ -38,8 +44,25 @@ def _get_param_type(param_name: str, func_name: str, tools: List[Tool]) -> Optio
             continue
         if param_name not in properties:
             continue
-        return infer_type_from_json_schema(properties[param_name], root=parameters)
+        return infer_type_from_json_schema(
+            properties[param_name], root=parameters, cache=schema_cache
+        )
     return None
+
+
+def _is_json_finite(value: Any) -> bool:
+    """Return True iff ``value`` contains no NaN/Infinity floats (iteratively)."""
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                return False
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+    return True
 
 
 def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
@@ -57,16 +80,23 @@ def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
         return value_str
 
     try:
-        return json.loads(value_str)
-    except (json.JSONDecodeError, ValueError):
+        parsed = json.loads(value_str)
+        if _is_json_finite(parsed):
+            json.dumps({"": parsed}, allow_nan=False)
+            return parsed
+        return value_str
+    except (json.JSONDecodeError, ValueError, RecursionError):
         pass
 
     if param_type in ("number", "integer"):
         try:
             if "." in value_str or "e" in value_str.lower():
-                return float(value_str)
+                val = float(value_str)
+                if math.isfinite(val):
+                    return val
+                return value_str
             return int(value_str)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             pass
 
     if param_type == "boolean":
@@ -132,20 +162,20 @@ class MiniMaxM3ToolParser(BaseToolParser):
             f"{_M3_NS_RE}<([^/\\s>]+)>(.*?){_M3_NS_RE}</\\1>",
             re.DOTALL,
         )
+        self._schema_type_cache: Dict[Tuple[int, int], Optional[str]] = {}
+        self._schema_cache_tools_key: Optional[Tuple[Any, ...]] = None
+        self._schema_canonical_tools: Optional[List[Tool]] = None
 
     def has_tool_call(self, text: str) -> bool:
         """Return True iff ``text`` contains an M3 tool-call opening tag."""
         return self.bot_token in text
 
-    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        """One-shot parse: extract every tool call, return remaining prose.
-
-        The text before the first ``]<]minimax[>[<tool_call>`` opener and
-        the text after the last ``]<]minimax[>[</tool_call>`` closer are
-        joined into ``normal_text`` (matching the M2 parser's contract).
-        Each ``<invoke name=...>`` block produces one :class:`ToolCallItem`
-        with the parameter dict JSON-encoded.
-        """
+    def _parse_text(
+        self,
+        text: str,
+        tools: List[Tool],
+        schema_cache: Dict[Tuple[int, int], Optional[str]],
+    ) -> StreamingParseResult:
         idx = text.find(self.bot_token)
         if idx == -1:
             return StreamingParseResult(normal_text=text, calls=[])
@@ -170,17 +200,29 @@ class MiniMaxM3ToolParser(BaseToolParser):
                 for param_name, param_value in self.param_regex.findall(params_text):
                     param_name = param_name.strip()
                     arguments[param_name] = _coerce_value(
-                        param_value, _get_param_type(param_name, func_name, tools)
+                        param_value,
+                        _get_param_type(param_name, func_name, tools, schema_cache=schema_cache),
                     )
                 calls.append(
                     ToolCallItem(
                         tool_index=tool_index,
                         name=func_name,
-                        parameters=json.dumps(arguments, ensure_ascii=False),
+                        parameters=json.dumps(arguments, ensure_ascii=False, allow_nan=False),
                     )
                 )
                 tool_index += 1
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        """One-shot parse: extract every tool call, return remaining prose.
+
+        The text before the first ``]<]minimax[>[<tool_call>`` opener and
+        the text after the last ``]<]minimax[>[</tool_call>`` closer are
+        joined into ``normal_text`` (matching the M2 parser's contract).
+        Each ``<invoke name=...>`` block produces one :class:`ToolCallItem`
+        with the parameter dict JSON-encoded.
+        """
+        return self._parse_text(text, tools, schema_cache={})
 
     def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
         """Buffer text until a complete tool-call block is seen, then parse.
@@ -194,6 +236,15 @@ class MiniMaxM3ToolParser(BaseToolParser):
         ``<tool_call>`` opener are flushed as normal text so non-tool
         responses still stream incrementally.
         """
+        tools_key = _tools_schema_key(tools)
+        if tools_key != self._schema_cache_tools_key:
+            self._schema_type_cache.clear()
+            self._schema_cache_tools_key = tools_key
+            self._schema_canonical_tools = list(tools)
+        canonical_tools = (
+            self._schema_canonical_tools if self._schema_canonical_tools is not None else tools
+        )
+
         self._buffer += new_text
         current_text = self._buffer
 
@@ -211,7 +262,9 @@ class MiniMaxM3ToolParser(BaseToolParser):
             return StreamingParseResult()
 
         try:
-            result = self.detect_and_parse(current_text, tools)
+            result = self._parse_text(
+                current_text, canonical_tools, schema_cache=self._schema_type_cache
+            )
         except Exception as exc:
             logger.error(f"Error in MiniMaxM3 parse_streaming_increment: {exc}")
             return StreamingParseResult(normal_text=current_text)

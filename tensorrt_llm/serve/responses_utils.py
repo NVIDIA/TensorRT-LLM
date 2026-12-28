@@ -187,7 +187,7 @@ def _parse_response_input(
     if not isinstance(input_msg, dict):
         input_msg = input_msg.model_dump()
 
-    _responses_debug_log(f"------- Parsing input -----------")
+    _responses_debug_log("------- Parsing input -----------")
     _responses_debug_log(input_msg)
     _responses_debug_log("")
 
@@ -300,7 +300,7 @@ class ConversationHistoryStore:
         _responses_debug_log(
             f"ConversationHistoryStore storing resp: {resp_id}")
         if envs.TRTLLM_RESPONSES_DEBUG:
-            _responses_debug_log(f" -> resp_msgs:")
+            _responses_debug_log(" -> resp_msgs:")
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
 
@@ -345,8 +345,7 @@ class ConversationHistoryStore:
                              msgs: Union[list[Message],
                                          list[ChatCompletionMessageParam]],
                              prev_resp_id: Optional[str]) -> None:
-        """
-        Store the messages in the conversation store.
+        """Store the messages in the conversation store.
 
         `msgs` should always contains the whole conversation messages, including the previous messages and the new messages.
 
@@ -358,7 +357,7 @@ class ConversationHistoryStore:
         Returns:
             None
         """
-        _responses_debug_log(f"ConversationHistoryStore storing msg:")
+        _responses_debug_log("ConversationHistoryStore storing msg:")
         if envs.TRTLLM_RESPONSES_DEBUG:
             for msg in msgs:
                 _responses_debug_log(f" -> {msg}")
@@ -384,7 +383,7 @@ class ConversationHistoryStore:
     async def get_conversation_history(
             self, resp_id: str
     ) -> Union[list[Message], list[ChatCompletionMessageParam]]:
-        _responses_debug_log(f"ConversationHistoryStore getting prev_msgs:")
+        _responses_debug_log("ConversationHistoryStore getting prev_msgs:")
         _responses_debug_log(f" -> prev_resp_id: {resp_id}")
         async with self.conversations_lock:
             if resp_id in self.response_to_conversation:
@@ -631,8 +630,7 @@ def _parse_output_tokens(tokens: list[int]) -> list[Message]:
 
 
 def _parse_output_message_harmony(message: Message) -> list[ResponseOutputItem]:
-    """
-    Parse a Harmony message into a list of output response items.
+    """Parse a Harmony message into a list of output response items.
     """
     if message.author.role != "assistant":
         # This is a message from a tool to the assistant (e.g., search result).
@@ -1200,8 +1198,7 @@ def _stored_tool_name(call) -> str:
 
 def _create_output_messages(
         output_contents: dict[str, Any]) -> list[ChatCompletionMessageParam]:
-    """
-    Convert output contents to chat completion messages for conversation store.
+    """Convert output contents to chat completion messages for conversation store.
 
     Reasoning is stored and stripped on replay (_create_input_messages). Tool
     calls go on the reasoning message, else the text message, else a bare
@@ -1738,7 +1735,7 @@ async def request_preprocess(
         prev_msgs = await conversation_store.get_conversation_history(
             prev_response_id)
 
-        _responses_debug_log(f"Prev msgs:")
+        _responses_debug_log("Prev msgs:")
         for msg in prev_msgs:
             _responses_debug_log(f" -> {msg}")
 
@@ -2630,6 +2627,20 @@ class ResponsesStreamingEventsHelper:
 
     def __init__(self):
         self.state_tracker = ResponsesStreamingStateTracker()
+        self._cached_tools_source: Any = None
+        self._cached_function_tools: Optional[
+            list[ChatCompletionToolsParam]] = None
+
+    def get_function_tools(
+            self,
+            tools: Optional[list[Tool]]) -> list[ChatCompletionToolsParam]:
+        """Return converted chat-completion function tools, cached per request."""
+        if (self._cached_function_tools is None
+                or self._cached_tools_source is not tools):
+            self._cached_tools_source = tools
+            self._cached_function_tools = _get_chat_completion_function_tools(
+                tools)
+        return self._cached_function_tools
 
     def tool_call_fragments(self,
                             output_index: int) -> dict[int, dict[str, Any]]:
@@ -2990,7 +3001,7 @@ def _generate_streaming_event(
     reasoning_parser_dict: Optional[dict[int, BaseReasoningParser]] = None,
     tool_parser_dict: Optional[dict[int, BaseToolParser]] = None,
 ):
-    available_tools = _get_chat_completion_function_tools(request.tools)
+    available_tools = streaming_events_helper.get_function_tools(request.tools)
     tool_parser_id = _effective_tool_parser(tool_parser_id, request)
     output_idx = output.index
     delta_text = output.text_diff
@@ -3772,8 +3783,7 @@ class PeriodicLatencyLogger:
 
 
 class ResponseHooks(ABC):
-    """
-    Hooks for response processing and (disagg) service perf observability.
+    """Hooks for response processing and (disagg) service perf observability.
     """
 
     @abstractmethod

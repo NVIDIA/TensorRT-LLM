@@ -708,7 +708,6 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_complete_tool_call(
             self, sample_tools, parser):
         """Test streaming parser with complete tool call in chunks."""
-
         # Send bot token
         parser.parse_streaming_increment("<|tool_calls_section_begin|>",
                                          sample_tools)
@@ -738,7 +737,6 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
         Each call goes out whole, with its arguments, in the increment that
         completes it.
         """
-
         # First tool
         parser.parse_streaming_increment('<|tool_calls_section_begin|>',
                                          sample_tools)
@@ -814,7 +812,6 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
 
     def test_kimi_k2_format_compliance(self, sample_tools, parser):
         """Test that KimiK2ToolParser follows the documented format structure."""
-
         # Test the exact format from the docstring
         text = '<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{"location":"Tokyo"}<|tool_call_end|><|tool_calls_section_end|>'
 
@@ -1231,7 +1228,6 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_complete_tool_call(
             self, sample_tools, parser):
         """Test streaming parser with complete tool call in chunks."""
-
         # Send bot token
         parser.parse_streaming_increment("<tool_call>\n", sample_tools)
 
@@ -1255,7 +1251,6 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_end_token_handling(
             self, sample_tools, parser):
         """Test streaming parser handles end token correctly."""
-
         # Send complete tool call
         parser.parse_streaming_increment(
             '<tool_call>\n{"name":"get_weather","arguments":{"location":"NYC"}}\n</tool_call>',
@@ -1268,7 +1263,6 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_multiple_tools_streaming(
             self, sample_tools, parser):
         """Test streaming parser handles multiple tool calls."""
-
         # First tool
         parser.parse_streaming_increment('<tool_call>\n', sample_tools)
         parser.parse_streaming_increment(
@@ -1311,7 +1305,6 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
 
     def test_qwen3_format_compliance(self, sample_tools, parser):
         """Test that Qwen3ToolParser follows the documented format structure."""
-
         # Test the exact format from the docstring
         text = '<tool_call>\n{"name":"get_weather", "arguments":{"location":"Tokyo"}}\n</tool_call>'
 
@@ -3204,7 +3197,6 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_complete_tool_call(
             self, sample_tools, parser):
         """Test streaming parser with complete tool call in chunks."""
-
         # Send tool call start token
         result = parser.parse_streaming_increment("<tool_call>\n", sample_tools)
         assert len(result.calls) == 0
@@ -3234,7 +3226,6 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_end_token_handling(
             self, sample_tools, parser):
         """Test streaming parser handles end token correctly."""
-
         # Send complete tool call
         parser.parse_streaming_increment(
             "<tool_call>\n"
@@ -3250,7 +3241,6 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_multiple_tools_streaming(
             self, sample_tools, parser):
         """Test streaming parser handles multiple tool calls."""
-
         # First tool.
         parser.parse_streaming_increment("<tool_call>\n", sample_tools)
         parser.parse_streaming_increment("<function=get_weather>\n",
@@ -3272,7 +3262,6 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_multiple_parameters(
             self, sample_tools, parser):
         """Test parser handles multiple parameters in a single function call."""
-
         tool_def = ChatCompletionToolsParam(
             type="function",
             function=FunctionDefinition(
@@ -3471,7 +3460,6 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
         parser,
     ):
         """Test that Qwen3CoderToolParser follows the documented format structure."""
-
         # Test the exact format from the docstring
         text = ("<tool_call>\n"
                 "<function=execute_bash>\n"
@@ -4287,7 +4275,6 @@ class TestDeepSeekV32Parser(BaseToolParserTestClass):
 
     def test_deepseek_v32_format_compliance(self, sample_tools, parser):
         """Test that DeepSeekV32Parser follows the documented format structure."""
-
         # Test the exact format from the docstring
         text = "<｜DSML｜function_calls> <｜DSML｜invoke name=\"get_weather\"> <｜DSML｜parameter name=\"location\" string=\"true\">NYC</｜DSML｜parameter> </｜DSML｜invoke> </｜DSML｜function_calls>"
         result = parser.detect_and_parse(text, sample_tools)
@@ -4996,7 +4983,6 @@ class TestGlm4ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_complete_tool_call(
             self, sample_tools, parser):
         """Test streaming parser with complete tool call in chunks."""
-
         # Nothing is reported until the call is complete
         result = parser.parse_streaming_increment("<tool_call>get_weather\n",
                                                   sample_tools)
@@ -5014,7 +5000,6 @@ class TestGlm4ToolParser(BaseToolParserTestClass):
     def test_parse_streaming_increment_multiple_tools_streaming(
             self, sample_tools, parser):
         """Test streaming parser handles multiple tool calls."""
-
         # First tool
         parser.parse_streaming_increment("<tool_call>get_weather\n",
                                          sample_tools)
@@ -5104,7 +5089,6 @@ class TestGlm4ToolParser(BaseToolParserTestClass):
 
     def test_glm4_format_compliance(self, sample_tools, parser):
         """Test that Glm4ToolParser follows the documented format structure."""
-
         text = ("<tool_call>get_weather\n"
                 "<arg_key>location</arg_key>\n"
                 "<arg_value>Tokyo</arg_value>\n"
@@ -5118,7 +5102,6 @@ class TestGlm4ToolParser(BaseToolParserTestClass):
 
     def test_streaming_no_args(self, sample_tools, parser):
         """Test streaming a tool call with no arguments."""
-
         result1 = parser.parse_streaming_increment("<tool_call>get_weather\n",
                                                    sample_tools)
         assert result1.calls == []
@@ -5982,6 +5965,8 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
         assert params == [{"location": "NYC"}, {"query": "AI"}]
 
     def test_poolside_v1_resolves_local_json_schema_refs(self, parser):
+        big_int_text = "1" + "0" * 400
+        big_int = int(big_int_text)
         tools = [
             ChatCompletionToolsParam(
                 type="function",
@@ -6000,6 +5985,9 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                             "Count": {
                                 "type": "integer"
                             },
+                            "BigNumber": {
+                                "type": "number"
+                            },
                         },
                         "definitions": {
                             "Code": {
@@ -6016,6 +6004,9 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                             "count": {
                                 "$ref": "#/$defs/Count"
                             },
+                            "big_num": {
+                                "$ref": "#/$defs/BigNumber"
+                            },
                             "code": {
                                 "$ref": "#/definitions/Code"
                             },
@@ -6024,20 +6015,106 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                 ),
             ),
         ]
-        text = ("<tool_call>configure\n"
-                "<arg_key>mode</arg_key>\n<arg_value>1</arg_value>\n"
-                "<arg_key>flag</arg_key>\n<arg_value>True</arg_value>\n"
-                "<arg_key>count</arg_key>\n<arg_value>3.0</arg_value>\n"
-                "<arg_key>code</arg_key>\n<arg_value>true</arg_value>\n"
-                "</tool_call>")
-        expected = {"mode": "1", "flag": True, "count": 3, "code": "true"}
+        text = (
+            "<tool_call>configure\n"
+            "<arg_key>mode</arg_key>\n<arg_value>1</arg_value>\n"
+            "<arg_key>flag</arg_key>\n<arg_value>True</arg_value>\n"
+            "<arg_key>count</arg_key>\n<arg_value>3.0</arg_value>\n"
+            f"<arg_key>big_num</arg_key>\n<arg_value>{big_int_text}</arg_value>\n"
+            "<arg_key>code</arg_key>\n<arg_value>true</arg_value>\n"
+            "</tool_call>")
+        expected = {
+            "mode": "1",
+            "flag": True,
+            "count": 3,
+            "big_num": big_int,
+            "code": "true",
+        }
 
         result = parser.detect_and_parse(text, tools)
         assert len(result.calls) == 1
-        assert json.loads(result.calls[0].parameters) == expected
+        parsed_params = json.loads(result.calls[0].parameters)
+        assert parsed_params == expected
+        assert type(parsed_params["count"]) is int
+        assert type(parsed_params["big_num"]) is int
 
         streamed = _streamed_calls(PoolsideV1ToolParser(), [text], tools)
         assert streamed == [("configure", expected)]
+        assert type(streamed[0][1]["count"]) is int
+        assert type(streamed[0][1]["big_num"]) is int
+
+        def _reject_non_standard_constant(token):
+            raise ValueError(f"Non-standard JSON constant emitted: {token}")
+
+        non_finite_tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="limits",
+                    description="Check non-finite values",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "int_inf": {
+                                "type": "integer"
+                            },
+                            "int_neg_inf": {
+                                "type": "integer"
+                            },
+                            "int_nan": {
+                                "type": "integer"
+                            },
+                            "num_inf": {
+                                "type": "number"
+                            },
+                            "num_literal_inf": {
+                                "type": "number"
+                            },
+                            "num_nan": {
+                                "type": "number"
+                            },
+                            "arr_inf": {
+                                "type": "array"
+                            },
+                            "obj_nested": {
+                                "type": "object"
+                            },
+                        },
+                    },
+                ),
+            ),
+        ]
+        non_finite_text = (
+            "<tool_call>limits\n"
+            "<arg_key>int_inf</arg_key>\n<arg_value>1e999</arg_value>\n"
+            "<arg_key>int_neg_inf</arg_key>\n<arg_value>-1e999</arg_value>\n"
+            "<arg_key>int_nan</arg_key>\n<arg_value>NaN</arg_value>\n"
+            "<arg_key>num_inf</arg_key>\n<arg_value>1e999</arg_value>\n"
+            "<arg_key>num_literal_inf</arg_key>\n<arg_value>Infinity</arg_value>\n"
+            "<arg_key>num_nan</arg_key>\n<arg_value>NaN</arg_value>\n"
+            "<arg_key>arr_inf</arg_key>\n<arg_value>[1e999]</arg_value>\n"
+            '<arg_key>obj_nested</arg_key>\n<arg_value>{"a": [NaN, -Infinity]}</arg_value>\n'
+            "</tool_call>")
+        expected_non_finite = {
+            "int_inf": "1e999",
+            "int_neg_inf": "-1e999",
+            "int_nan": "NaN",
+            "num_inf": "1e999",
+            "num_literal_inf": "Infinity",
+            "num_nan": "NaN",
+            "arr_inf": "[1e999]",
+            "obj_nested": '{"a": [NaN, -Infinity]}',
+        }
+        nf_result = parser.detect_and_parse(non_finite_text, non_finite_tools)
+        assert len(nf_result.calls) == 1
+        assert json.loads(
+            nf_result.calls[0].parameters,
+            parse_constant=_reject_non_standard_constant,
+        ) == expected_non_finite
+
+        nf_streamed = _streamed_calls(PoolsideV1ToolParser(), [non_finite_text],
+                                      non_finite_tools)
+        assert nf_streamed == [("limits", expected_non_finite)]
 
 
 class TestPoolsideV1ToolParserFactory:
@@ -10771,3 +10848,141 @@ def test_minimax_m3_resolves_local_json_schema_refs():
 
     streamed = _streamed_calls(MiniMaxM3ToolParser(), [text], tools)
     assert streamed == [("configure", expected)]
+
+    # Streaming across many complete tool-call blocks must reuse cached $ref
+    # resolutions (O(n), not O(n^2)) and invalidate when `tools` changes.
+    from unittest.mock import patch
+
+    import tensorrt_llm.serve.parsers.tool.utils as tool_utils
+
+    chain_n = 80
+    chain_defs = {str(i): {"$ref": f"#/$defs/{i + 1}"} for i in range(chain_n)}
+    chain_defs[str(chain_n)] = {"type": "string"}
+    chain_tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function=FunctionDefinition(
+                name="f",
+                parameters={
+                    "type": "object",
+                    "$defs": chain_defs,
+                    "properties": {
+                        "x": {
+                            "$ref": "#/$defs/0"
+                        }
+                    },
+                },
+            ),
+        )
+    ]
+    block_msg = (f"{ns}<tool_call>{ns}<invoke name=\"f\">"
+                 f"{ns}<x>42{ns}</x>{ns}</invoke>{ns}</tool_call>")
+    ref_calls = [0]
+    orig_resolve = tool_utils._resolve_local_ref
+
+    def _counted_resolve(ref, root):
+        ref_calls[0] += 1
+        return orig_resolve(ref, root)
+
+    stream_parser = MiniMaxM3ToolParser()
+    base_params = chain_tools[0].function.parameters
+    with patch.object(tool_utils,
+                      "_resolve_local_ref",
+                      side_effect=_counted_resolve):
+        for _ in range(chain_n):
+            # Shallow-copy wrapper and parameters each chunk to verify
+            # `_schema_canonical_tools` prevents cache-key misses on `id(root)`.
+            chunk_tools = [
+                ChatCompletionToolsParam(
+                    type="function",
+                    function=FunctionDefinition(
+                        name="f",
+                        parameters=dict(base_params),
+                    ),
+                )
+            ]
+            res = stream_parser.parse_streaming_increment(
+                block_msg, chunk_tools)
+            assert len(res.calls) == 1
+            assert json.loads(res.calls[0].parameters) == {"x": "42"}
+        assert 0 < ref_calls[0] <= 2 * chain_n
+
+        # Mutating tools to an integer schema must invalidate the cache.
+        int_tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="f",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "x": {
+                                "type": "integer"
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        res_int = stream_parser.parse_streaming_increment(block_msg, int_tools)
+        assert len(res_int.calls) == 1
+        assert json.loads(res_int.calls[0].parameters) == {"x": 42}
+
+
+def test_outer_dict_recursion_boundary_falls_back_to_raw_string():
+    """Values at the exact outer-dict json.dumps RecursionError boundary fall back cleanly."""
+    lo, hi = 1, 20000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = "[" * mid + "0" + "]" * mid
+        try:
+            parsed_cand = json.loads(cand)
+            json.dumps(parsed_cand, allow_nan=False)
+            lo = mid
+        except RecursionError:
+            hi = mid - 1
+    boundary_raw = "[" * lo + "0" + "]" * lo
+    parsed_boundary = json.loads(boundary_raw)
+    json.dumps(parsed_boundary, allow_nan=False)
+    with pytest.raises(RecursionError):
+        json.dumps({"v": parsed_boundary}, allow_nan=False)
+
+    depth_tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function=FunctionDefinition(
+                name="deep_fn",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "v": {
+                            "type": "array"
+                        }
+                    },
+                },
+            ),
+        )
+    ]
+
+    xml_text = ("<tool_call>deep_fn\n"
+                f"<arg_key>v</arg_key>\n<arg_value>{boundary_raw}</arg_value>\n"
+                "</tool_call>")
+    for xml_cls in (PoolsideV1ToolParser, Glm4ToolParser):
+        xml_res = xml_cls().detect_and_parse(xml_text, depth_tools)
+        assert len(xml_res.calls) == 1
+        assert json.loads(xml_res.calls[0].parameters) == {"v": boundary_raw}
+        assert _streamed_calls(xml_cls(), [xml_text],
+                               depth_tools) == [("deep_fn", {
+                                   "v": boundary_raw
+                               })]
+
+    for model in ("m2", "m3"):
+        mm_cls, opener, closer, invoke = _MINIMAX_FORMATS[model]
+        mm_text = opener + invoke("deep_fn", "v", boundary_raw) + closer
+        mm_res = mm_cls().detect_and_parse(mm_text, depth_tools)
+        assert len(mm_res.calls) == 1
+        assert json.loads(mm_res.calls[0].parameters) == {"v": boundary_raw}
+        assert _streamed_calls(mm_cls(), [mm_text],
+                               depth_tools) == [("deep_fn", {
+                                   "v": boundary_raw
+                               })]
