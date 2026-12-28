@@ -103,11 +103,18 @@ def _setup_kernel_cache() -> None:
 
     See :mod:`tensorrt_llm.kernel_cache`. Runs before :func:`_setup_jit_share` and
     :func:`_setup_unified_cache`, so that its directories take precedence over theirs.
+    With ``TRTLLM_LOCAL_CACHE_DIR`` set, the Triton and Inductor caches stay in the per-worker
+    directories of :mod:`tensorrt_llm._local_cache`.
     """
     if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
         from . import kernel_cache
 
-        kernel_cache.configure(os.environ, Path(__file__).resolve().parent)
+        exclude: tuple[str, ...] = ()
+        if os.environ.get(_LOCAL_CACHE_ROOT_ENV):
+            from ._local_cache import _MANAGED_VARS
+
+            exclude = tuple(name for name, _ in _MANAGED_VARS)
+        kernel_cache.configure(os.environ, Path(__file__).resolve().parent, exclude)
 
 
 def _setup_unified_cache() -> None:

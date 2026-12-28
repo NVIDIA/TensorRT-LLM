@@ -1918,16 +1918,38 @@ COLD_START_WATCHED_HOME_PATHS = (
 )
 
 
+def _is_in_dir(path: str, directory: str) -> bool:
+    """Return whether path is directory or a path in it."""
+    path, directory = (os.path.abspath(os.path.expanduser(p)) for p in (path, directory))
+    return os.path.commonpath([path, directory]) == directory
+
+
 def cold_start_env(env: Dict[str, str], cold_dir: str) -> Dict[str, str]:
-    """Return env with every compile and tuning cache moved under the empty cold_dir."""
+    """Return env with every compile and tuning cache moved under the empty cold_dir.
+
+    A cache variable with a path in TRTLLM_KERNEL_CACHE_DIR, as
+    tensorrt_llm.kernel_cache.configure() sets it, is removed. The server then
+    sets it again in the moved directory, where TensorRT-LLM manages it as it
+    does in the job: for instance, each rank locks a FlashInfer workspace of
+    its own.
+    """
     env = dict(env)
     # One-letter names: MPI and ZeroMQ create Unix sockets under TMPDIR, and a
     # socket path may not exceed 107 bytes.
     for name, subdir in (("HOME", "h"), ("XDG_CACHE_HOME", "x"), ("TMPDIR", "t")):
         env[name] = os.path.join(cold_dir, subdir)
         os.makedirs(env[name])
+    kernel_cache_dir = env.get("TRTLLM_KERNEL_CACHE_DIR")
     for name in COLD_START_CACHE_ENV:
-        if name in env:
+        if name not in env:
+            continue
+        if (
+            kernel_cache_dir
+            and name != "TRTLLM_KERNEL_CACHE_DIR"
+            and _is_in_dir(env[name], kernel_cache_dir)
+        ):
+            del env[name]
+        else:
             env[name] = os.path.join(cold_dir, name.lower())
     for name in COLD_START_UNSET_ENV:
         env.pop(name, None)

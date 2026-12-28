@@ -396,7 +396,8 @@ SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
 editable install, these two caches are left out. An individually configured
 variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
 caches, such as the AutoTuner's, whose results apply only to the setup that
-tuned them.
+tuned them. When `TRTLLM_LOCAL_CACHE_DIR` is set, the Triton and Inductor
+caches stay in its per-worker slots.
 
 The `tensorrt_llm.kernel_cache` commands share the directory between jobs
 through a store directory:

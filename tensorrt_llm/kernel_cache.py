@@ -90,7 +90,7 @@ import sysconfig
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, TypeVar
 
@@ -291,7 +291,9 @@ def source_digests(package_dir: Path | None = None) -> dict[str, str]:
 
 
 def configure(
-    environ: MutableMapping[str, str] | None = None, package_dir: Path | None = None
+    environ: MutableMapping[str, str] | None = None,
+    package_dir: Path | None = None,
+    exclude: Collection[str] = (),
 ) -> dict[str, str]:
     """Point the caches of :data:`CACHES` into ``$TRTLLM_KERNEL_CACHE_DIR``.
 
@@ -301,6 +303,7 @@ def configure(
         environ: The environment to update; ``os.environ`` by default.
         package_dir: The ``tensorrt_llm`` package whose RECORD names the directories of the caches
             with a :attr:`Cache.source_tree`.
+        exclude: Variables of caches to leave as they are.
 
     Returns:
         The variables that were set, with their values.
@@ -313,7 +316,7 @@ def configure(
     digests = None
     changed = {}
     for cache in CACHES:
-        if cache.env in environ:
+        if cache.env in environ or cache.env in exclude:
             continue
         path = root / cache.subdir
         if cache.source_tree:
