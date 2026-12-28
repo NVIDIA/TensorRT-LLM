@@ -16,12 +16,16 @@
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from importlib import import_module
 from pathlib import Path
 
 import pytest
 
 from tensorrt_llm.llmapi.reasoning import inkling
-from tensorrt_llm.serve.tool_parser import inkling_tool_parser
+from tensorrt_llm.serve.tool_parser.inkling_tool_parser import InklingToolParser
+
+# Resolve the implementation module when the public import is a compatibility shim.
+inkling_tool_parser = import_module(InklingToolParser.__module__)
 
 pytestmark = [
     pytest.mark.cpu_only,

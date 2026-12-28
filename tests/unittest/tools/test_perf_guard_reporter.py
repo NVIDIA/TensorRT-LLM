@@ -35,6 +35,8 @@ pytestmark = pytest.mark.cpu_only
         ("teardown", "raise KeyboardInterrupt()", False, "execution_error", 2),
         ("teardown", "raise RuntimeError('finalizer')", False, "execution_error", 1),
         ("call", "pass", True, "passed", 0),
+        ("call", "pass", False, "passed", 0),
+        ("setup", "pytest.skip('unavailable')", True, "skipped", 0),
         ("setup", "pytest.skip('unavailable')", False, "skipped", 0),
     ],
 )
@@ -44,8 +46,8 @@ def test_guard_lifecycle_report(
     if workers:
         pytest.importorskip("xdist")
     source = Path(__file__).resolve().parents[3] / "tests/integration/defs/perf/function_guards"
-    guards = tmp_path / "guards"
-    guards.mkdir()
+    guards = tmp_path / "tests/integration/defs/perf/function_guards"
+    guards.mkdir(parents=True)
     (guards / "__init__.py").touch()
     for name in ("reporter.py", "conftest.py"):
         shutil.copyfile(source / name, guards / name)
@@ -70,7 +72,7 @@ def test_guard_lifecycle_report(
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PYTEST_ADDOPTS": "",
     }
-    command = [sys.executable, "-m", "pytest", "-q", "--junitxml=results.xml", "guards"]
+    command = [sys.executable, "-m", "pytest", "-q", "--junitxml=results.xml", str(guards)]
     if workers:
         command += ["-p", "xdist.plugin", "-n", "1", "--max-worker-restart=0"]
     result = subprocess.run(
@@ -86,6 +88,8 @@ def test_guard_lifecycle_report(
     assert card["errors"] == (1 if status == "execution_error" else 0)
     if status == "execution_error":
         assert card["failures"]
-    if status == "passed":
+    if status in ("passed", "skipped"):
+        expected = "2 passed" if status == "passed" else "1 passed, 1 skipped"
+        assert expected in result.stdout, result.stdout
         cases = ET.parse(tmp_path / "results.xml").findall(".//testcase")
         assert sorted(case.attrib["name"] for case in cases) == ["test_guard", "test_unmarked"]

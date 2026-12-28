@@ -53,6 +53,12 @@ class _DailyGuardReporter:
         self.output_path = output_path
         self._nodes: dict[str, dict[str, object]] = {}
 
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_report_teststatus(self, report: pytest.TestReport) -> tuple[str, str, str] | None:
+        if report.when == "perf_guard_start":
+            return "", "", ""
+        return None
+
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         identity = getattr(report, "perf_guard_identity", None)
         if identity is None:
