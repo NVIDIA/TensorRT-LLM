@@ -31,10 +31,14 @@ from .pareto_runner import (
     aggregate_module_breakdown_ms,
     classify_submodule_bucket,
     compute_proxy_metrics,
+    detect_total_layers,
     pareto_cuda_graph_batch_sizes,
     parse_layer_window,
+    resolve_model_path,
+    select_workloads,
     validate_pareto_payload,
 )
+from .test_lwb_pareto import PARETO_CASES
 
 QA_TEST_LIST = Path(__file__).resolve().parents[3] / "test_lists" / "qa" / "llm_lwb_module_perf.yml"
 
@@ -250,13 +254,64 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
 
 
 @pytest.mark.cpu_only
+def test_detect_total_layers_and_select_workloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    top_dir = tmp_path / "top"
+    top_dir.mkdir()
+    (top_dir / "config.json").write_text('{"num_hidden_layers": 88}', encoding="utf-8")
+    assert detect_total_layers(top_dir, 40) == 88
+
+    nested_dir = tmp_path / "nested"
+    nested_dir.mkdir()
+    (nested_dir / "config.json").write_text(
+        '{"text_config": {"num_hidden_layers": 64}}', encoding="utf-8"
+    )
+    assert detect_total_layers(nested_dir, 40) == 64
+    assert detect_total_layers(tmp_path / "missing", 52) == 52
+
+    beam_workloads = select_workloads(None, MODEL_SPECS["beam"])
+    beam_ids = [w["id"] for w in beam_workloads]
+    assert "ctx_4k" in beam_ids
+    assert "ctx_12k" not in beam_ids
+    assert "chunk_4k_kv8k" not in beam_ids
+    assert "mixed_2k_b32_kv4k" not in beam_ids
+
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("TRTLLM_TEST_TARGET_RELATIVE_PATH", "custom/beam-ckpt")
+    assert resolve_model_path(MODEL_SPECS["beam"]) == tmp_path / "custom/beam-ckpt"
+
+
+@pytest.mark.cpu_only
 def test_qa_lwb_module_perf_yaml_schema() -> None:
     assert QA_TEST_LIST.exists(), f"Missing QA test list: {QA_TEST_LIST}"
     data = yaml.safe_load(QA_TEST_LIST.read_text(encoding="utf-8"))
     assert "llm_lwb_module_perf" in data
     blocks = data["llm_lwb_module_perf"]
-    assert len(blocks) >= 2
+    assert len(blocks) >= 4
+    known_case_ids = {p.id for p in PARETO_CASES}
     for block in blocks:
         assert "condition" in block and "tests" in block
         assert len(block["tests"]) >= 1
-    assert set(MODEL_SPECS.keys()) >= {"glm53", "dsv41", "kimi31"}
+        for entry in block["tests"]:
+            test_node = entry.split()[0]
+            assert "[" in test_node and test_node.endswith("]"), f"Bad test node: {test_node}"
+            case_id = test_node.split("[", 1)[1][:-1]
+            assert case_id in known_case_ids, f"Unknown PARETO_CASES id in QA YAML: {case_id}"
+    assert set(MODEL_SPECS.keys()) >= {
+        "glm53",
+        "glm53_fp8",
+        "dsv41",
+        "kimi31",
+        "muse_spark",
+        "mistral_large4",
+        "qwen4_35b",
+        "inkling2",
+        "beam",
+        "nemotron3_super",
+        "nemotron3_ultra",
+        "nemotron3_nano_30b",
+        "nemotron3_nano_4b",
+        "nemotron3_nano_omni",
+        "nemotron35_lightning",
+    }

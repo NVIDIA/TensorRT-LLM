@@ -7,9 +7,10 @@ llm_lwb_module_perf:
 # LWB Multi-Workload Pareto & Dual-Pass Module Probe QA Test List
 #
 # Hardware tiers:
-#   1: B200, GB200 (SM100, >=4 GPUs) -- full-model sweeps for models <=180 GiB/GPU
-#   2: B300, GB300 (SM103, >=4 GPUs, >260 GiB/GPU) -- full GLM/DS + Kimi prefix diff
-#   3: B300, GB300, VR200 (SM103/107, >=8 GPUs) -- full 93L Kimi-K3.1-Pro
+#   1: B200, GB200 (SM100, >=4 GPUs) -- Plan A + Nemotron-3 sweeps
+#   2: B300, GB300 (SM103, >=4 GPUs, >260 GiB/GPU) -- Plan A + SM103 Modeling V2 + Nemotron-3
+#   3: VR200 (SM107, >=4 GPUs, >260 GiB/GPU) -- SM107-supported Plan A + Nemotron-3
+#   4: B200, GB200, B300, GB300, VR200 (SM100/103/107, >=8 GPUs) -- 8-GPU full models
 # ===============================================================================
 
 # 1: B200, GB200 (SM100, >=4 GPUs)
@@ -23,6 +24,13 @@ llm_lwb_module_perf:
   tests:
   - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[glm_5_3_flash_nvfp4-full_45l-tp4_ep1] TIMEOUT(30)
   - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[deepseek_v4_1_flash_nvfp4-full_40l-tp4_ep2] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[muse_spark_open_816b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_super_120b_nvfp4-full-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_ultra_550b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_4b_fp8-full-tp1_ep1] TIMEOUT(15)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_omni_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_5_lightning_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
 
 # 2: B300, GB300 (SM103, >=4 GPUs, >260 GiB/GPU)
 - condition:
@@ -40,8 +48,56 @@ llm_lwb_module_perf:
   # Kimi-K3.1-Pro 4-GPU prefix differential pair (exact 4-layer KDA+MLA period)
   - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[kimi_k3_1_pro-prefix_12l-tp4_ep4] TIMEOUT(30)
   - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[kimi_k3_1_pro-prefix_16l-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[muse_spark_open_816b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[mistral_large_4_nvfp4-full_72l-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[qwen4_35b_a3b_nvfp4-full_40l-tp4_ep1] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[inkling_2_small-full_48l-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[reflection_beam_nvfp4-full_52l-tp4_ep1] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_super_120b_nvfp4-full-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_ultra_550b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_4b_fp8-full-tp1_ep1] TIMEOUT(15)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_omni_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_5_lightning_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
 
-# 3: B300, GB300, VR200 (SM103/107, >=8 GPUs)
+# 3: VR200 (SM107, >=4 GPUs, >260 GiB/GPU)
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+      compute_capability:
+        gte: 10.7
+        lte: 10.7
+      gpu_memory:
+        gt: 266240
+  tests:
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[deepseek_v4_1_flash_nvfp4-full_40l-tp4_ep2] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[kimi_k3_1_pro-prefix_12l-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[kimi_k3_1_pro-prefix_16l-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[muse_spark_open_816b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[mistral_large_4_nvfp4-full_72l-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[qwen4_35b_a3b_nvfp4-full_40l-tp4_ep1] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_super_120b_nvfp4-full-tp4_ep4] TIMEOUT(30)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_ultra_550b_nvfp4-full-tp4_ep4] TIMEOUT(45)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_4b_fp8-full-tp1_ep1] TIMEOUT(15)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_nano_omni_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[nemotron_3_5_lightning_30b_nvfp4-full-tp1_ep1] TIMEOUT(20)
+
+# 4a: B200, GB200, B300, GB300, VR200 (SM100/103/107, >=8 GPUs)
+- condition:
+    terms:
+      compute_capability:
+      - 10.0
+      - 10.3
+      - 10.7
+    ranges:
+      system_gpu_count:
+        gte: 8
+  tests:
+  - perf/lwb_perf/test_lwb_pareto.py::test_lwb_pareto_sweep[glm_5_3_fp8-full-tp8_ep8] TIMEOUT(45)
+
+# 4b: B300, GB300, VR200 (SM103/107, >=8 GPUs, >260 GiB/GPU)
 - condition:
     terms:
       compute_capability:

@@ -183,7 +183,13 @@ class ModelSpec:
     max_batch_size: int = 256
     default_kv_max_tokens: int = 900_000
     extra_kv_cfg: tuple[tuple[str, Any], ...] = ()
+    extra_llm_kwargs: tuple[tuple[str, Any], ...] = ()
     sparse_attention_kind: Optional[str] = None
+    checkpoint_format: Optional[str] = None
+    env_subdir_var: Optional[str] = None
+    enable_cuda_graph: bool = True
+    enable_chunked_prefill: bool = True
+    disable_overlap_scheduler: bool = False
     # True when the runtime exposes Python decoder layers for forward-hook probing;
     # False for fused native C++ step targets (e.g. glm_5_3_flash_nvfp4__sm_10x__tp4).
     supports_module_probe: bool = True
@@ -202,6 +208,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         modeling_v2="require",
         extra_kv_cfg=(("enable_kv_pool_rebalance", False),),
         supports_module_probe=False,
+    ),
+    "glm53_fp8": ModelSpec(
+        key="glm53_fp8",
+        name="GLM-5.3",
+        subdir="GLM-5.3",
+        total_layers=92,
+        default_tp=8,
+        default_ep=8,
+        tokens_per_block=128,
+        kv_cache_dtype="auto",
+        modeling_v2="auto",
+        supports_module_probe=True,
     ),
     "dsv41": ModelSpec(
         key="dsv41",
@@ -236,6 +254,177 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         sparse_attention_kind="dsa_fp8",
         supports_module_probe=True,
     ),
+    "muse_spark": ModelSpec(
+        key="muse_spark",
+        name="Muse-Spark-Open-816B-A42B-NVFP4",
+        subdir="Muse-Spark-Open-816B-A42B-NVFP4",
+        total_layers=64,
+        default_tp=4,
+        default_ep=4,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        extra_llm_kwargs=(
+            ("moe_config", {"backend": "TRTLLM"}),
+            ("allreduce_strategy", "NCCL"),
+            ("disable_mm_encoder", True),
+        ),
+        supports_module_probe=True,
+    ),
+    "mistral_large4": ModelSpec(
+        key="mistral_large4",
+        name="Mistral-Large-4-1T-A52B-NVFP4",
+        subdir="Mistral-Large-4-1T-A52B-NVFP4",
+        total_layers=72,
+        default_tp=4,
+        default_ep=4,
+        tokens_per_block=64,
+        kv_cache_dtype="fp8",
+        modeling_v2="require",
+        checkpoint_format="mistral",
+        extra_kv_cfg=(("enable_kv_pool_rebalance", False),),
+        supports_module_probe=False,
+    ),
+    "qwen4_35b": ModelSpec(
+        key="qwen4_35b",
+        name="Qwen4-35B-A3B-NVFP4",
+        subdir="nvidia-Qwen4-35B-A3B-NVFP4",
+        total_layers=40,
+        default_tp=4,
+        default_ep=1,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="require",
+        supports_module_probe=False,
+    ),
+    "inkling2": ModelSpec(
+        key="inkling2",
+        name="Inkling-2-Small",
+        subdir="Inkling-2-Small",
+        total_layers=48,
+        default_tp=4,
+        default_ep=4,
+        tokens_per_block=128,
+        kv_cache_dtype="auto",
+        modeling_v2="require",
+        enable_cuda_graph=False,
+        enable_chunked_prefill=False,
+        disable_overlap_scheduler=True,
+        extra_kv_cfg=(
+            ("use_kv_cache_manager_v2", True),
+            ("enable_block_reuse", False),
+            ("enable_swa_scratch_reuse", False),
+        ),
+        supports_module_probe=False,
+    ),
+    "beam": ModelSpec(
+        key="beam",
+        name="Reflection-Beam-NVFP4",
+        subdir="Reflection-Beam-NVFP4",
+        env_subdir_var="TRTLLM_TEST_TARGET_RELATIVE_PATH",
+        total_layers=52,
+        default_tp=4,
+        default_ep=1,
+        tokens_per_block=32,
+        kv_cache_dtype="auto",
+        modeling_v2="require",
+        checkpoint_format="beam_nvfp4",
+        max_num_tokens=8192,
+        enable_cuda_graph=False,
+        enable_chunked_prefill=False,
+        disable_overlap_scheduler=True,
+        supports_module_probe=False,
+    ),
+    "nemotron3_super": ModelSpec(
+        key="nemotron3_super",
+        name="NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
+        subdir="NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
+        total_layers=88,
+        default_tp=4,
+        default_ep=4,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        extra_kv_cfg=(
+            ("mamba_ssm_cache_dtype", "float16"),
+            ("mamba_ssm_stochastic_rounding", True),
+            ("mamba_ssm_philox_rounds", 5),
+        ),
+        extra_llm_kwargs=(("moe_config", {"backend": "CUTLASS"}),),
+        supports_module_probe=True,
+    ),
+    "nemotron3_ultra": ModelSpec(
+        key="nemotron3_ultra",
+        name="NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+        subdir="NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
+        total_layers=118,
+        default_tp=4,
+        default_ep=4,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        extra_kv_cfg=(
+            ("mamba_ssm_cache_dtype", "float16"),
+            ("mamba_ssm_stochastic_rounding", True),
+            ("mamba_ssm_philox_rounds", 5),
+        ),
+        extra_llm_kwargs=(("moe_config", {"backend": "CUTEDSL"}),),
+        supports_module_probe=True,
+    ),
+    "nemotron3_nano_30b": ModelSpec(
+        key="nemotron3_nano_30b",
+        name="NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
+        subdir="NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
+        total_layers=52,
+        default_tp=1,
+        default_ep=1,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        supports_module_probe=True,
+    ),
+    "nemotron3_nano_4b": ModelSpec(
+        key="nemotron3_nano_4b",
+        name="NVIDIA-Nemotron-3-Nano-4B-FP8",
+        subdir="NVIDIA-Nemotron-3-Nano-4B-FP8",
+        total_layers=32,
+        default_tp=1,
+        default_ep=1,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        supports_module_probe=True,
+    ),
+    "nemotron3_nano_omni": ModelSpec(
+        key="nemotron3_nano_omni",
+        name="NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4",
+        subdir="NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4",
+        total_layers=52,
+        default_tp=1,
+        default_ep=1,
+        tokens_per_block=128,
+        kv_cache_dtype="auto",
+        modeling_v2="auto",
+        extra_kv_cfg=(("mamba_ssm_cache_dtype", "float32"),),
+        extra_llm_kwargs=(
+            ("moe_config", {"backend": "CUTLASS"}),
+            ("disable_mm_encoder", True),
+        ),
+        supports_module_probe=True,
+    ),
+    "nemotron35_lightning": ModelSpec(
+        key="nemotron35_lightning",
+        name="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+        subdir="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+        total_layers=52,
+        default_tp=1,
+        default_ep=1,
+        tokens_per_block=128,
+        kv_cache_dtype="fp8",
+        modeling_v2="auto",
+        extra_llm_kwargs=(("moe_config", {"backend": "CUTEDSL"}),),
+        supports_module_probe=True,
+    ),
 }
 
 
@@ -244,9 +433,39 @@ def resolve_model_path(spec: ModelSpec, model_path_override: Optional[str] = Non
     if model_path_override:
         return Path(model_path_override)
     models_root = os.environ.get("LLM_MODELS_ROOT", "")
+    if spec.env_subdir_var:
+        env_val = os.environ.get(spec.env_subdir_var, "").strip()
+        if env_val:
+            candidate = Path(env_val)
+            if candidate.is_absolute():
+                return candidate
+            if models_root:
+                return Path(models_root) / candidate
     if not models_root:
         raise ValueError("Set LLM_MODELS_ROOT or pass --model-path.")
     return Path(models_root) / spec.subdir
+
+
+def detect_total_layers(checkpoint_dir: Path, fallback: int) -> int:
+    """Read num_hidden_layers from checkpoint config.json when available."""
+    cfg_path = checkpoint_dir / "config.json"
+    if not cfg_path.is_file():
+        return fallback
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return fallback
+    for container in (
+        cfg,
+        cfg.get("text_config"),
+        cfg.get("llm_config"),
+        cfg.get("language_config"),
+    ):
+        if isinstance(container, dict):
+            val = container.get("num_hidden_layers")
+            if isinstance(val, int) and val > 0:
+                return val
+    return fallback
 
 
 def parse_layer_window(text: str, total_layers: int) -> tuple[int, int]:
@@ -351,7 +570,9 @@ def validate_pareto_payload(
     assert payload.get("model_name") == spec.name, (
         f"Expected model_name={spec.name!r}, got {payload.get('model_name')!r}"
     )
-    workloads = expected_workloads if expected_workloads is not None else DEFAULT_PARETO_WORKLOADS
+    workloads = (
+        expected_workloads if expected_workloads is not None else select_workloads(None, spec)
+    )
     expected_ids = [w["id"] for w in workloads]
     probe_ids = {w["id"] for w in workloads if w.get("probe")}
 
@@ -401,14 +622,30 @@ def validate_pareto_payload(
                 )
 
 
-def _select_workloads(workload_ids: Optional[list[str]]) -> list[dict[str, Any]]:
-    if not workload_ids:
-        return list(DEFAULT_PARETO_WORKLOADS)
-    wanted = set(workload_ids)
-    selected = [w for w in DEFAULT_PARETO_WORKLOADS if w["id"] in wanted]
-    if not selected:
-        raise ValueError(f"No matching workloads for filter: {sorted(wanted)}")
-    return selected
+def select_workloads(
+    workload_ids: Optional[list[str]],
+    spec: Optional[ModelSpec] = None,
+) -> list[dict[str, Any]]:
+    """Return Pareto workloads filtered by explicit IDs and model constraints."""
+    candidates = list(DEFAULT_PARETO_WORKLOADS)
+    if workload_ids:
+        wanted = set(workload_ids)
+        candidates = [w for w in candidates if w["id"] in wanted]
+    if spec is not None:
+        filtered: list[dict[str, Any]] = []
+        for w in candidates:
+            if int(w["batch_size"]) > spec.max_batch_size:
+                continue
+            step_tokens = int(w["ctx_len"]) + (int(w["batch_size"]) if w["kind"] == "mixed" else 0)
+            if not spec.enable_chunked_prefill and w["kind"] in ("chunked", "mixed"):
+                continue
+            if step_tokens > spec.max_num_tokens:
+                continue
+            filtered.append(w)
+        candidates = filtered
+    if not candidates:
+        raise ValueError(f"No matching workloads for filter: {sorted(workload_ids or [])}")
+    return candidates
 
 
 def _build_sparse_attention_config(kind: Optional[str]) -> Any:
@@ -651,9 +888,10 @@ def run_pareto_sweep(
     t_import = time.perf_counter()
     spec = MODEL_SPECS[model_key]
     resolved_path = resolve_model_path(spec, model_path)
-    win_start, win_end = parse_layer_window(layer_window_str, spec.total_layers)
+    actual_total_layers = detect_total_layers(resolved_path, spec.total_layers)
+    win_start, win_end = parse_layer_window(layer_window_str, actual_total_layers)
     num_layers = win_end - win_start
-    workloads = _select_workloads(workload_ids)
+    workloads = select_workloads(workload_ids, spec)
 
     rank = mpi_rank()
     world_size = mpi_world_size()
@@ -681,17 +919,24 @@ def run_pareto_sweep(
         "max_batch_size": spec.max_batch_size,
         "max_num_tokens": spec.max_num_tokens,
         "max_seq_len": spec.max_seq_len,
-        "enable_chunked_prefill": True,
+        "enable_chunked_prefill": spec.enable_chunked_prefill,
         "kv_cache_config": kv_cfg,
-        "cuda_graph_config": {"batch_sizes": cg_batches},
+        "cuda_graph_config": {"batch_sizes": cg_batches} if spec.enable_cuda_graph else None,
         "sparse_attention_config": _build_sparse_attention_config(spec.sparse_attention_kind),
     }
     sig = inspect.signature(TorchLlmArgs)
     if "modeling_v2" in sig.parameters:
         llm_args_kwargs["modeling_v2"] = spec.modeling_v2
+    if spec.disable_overlap_scheduler and "disable_overlap_scheduler" in sig.parameters:
+        llm_args_kwargs["disable_overlap_scheduler"] = True
+    if spec.checkpoint_format is not None and "checkpoint_format" in sig.parameters:
+        llm_args_kwargs["checkpoint_format"] = spec.checkpoint_format
+    for k, v in spec.extra_llm_kwargs:
+        if k in sig.parameters:
+            llm_args_kwargs[k] = v
 
     t_exec0 = time.perf_counter()
-    trunc_num_layers = num_layers if num_layers < spec.total_layers else None
+    trunc_num_layers = num_layers if num_layers < actual_total_layers else None
     executor = None
     try:
         with Runner.truncate_layers_ctx(str(resolved_path), trunc_num_layers):
@@ -858,7 +1103,7 @@ def run_pareto_sweep(
             "ep_size": eff_ep,
             "layer_window": [win_start, win_end],
             "num_layers": num_layers,
-            "total_layers": spec.total_layers,
+            "total_layers": actual_total_layers,
             "probe_available": probe.available,
             "probe_expected": spec.supports_module_probe,
             "kv_blocks": getattr(kv_mgr, "blocks_in_primary_pool", None),

@@ -26,9 +26,9 @@ from pathlib import Path
 import pytest
 
 from .pareto_runner import (
-    DEFAULT_PARETO_WORKLOADS,
     MODEL_SPECS,
     resolve_model_path,
+    select_workloads,
     validate_pareto_payload,
 )
 
@@ -42,6 +42,14 @@ PARETO_CASES = [
         1,
         id="glm_5_3_flash_nvfp4-full_45l-tp4_ep1",
         marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "glm53_fp8",
+        "full",
+        8,
+        8,
+        id="glm_5_3_fp8-full-tp8_ep8",
+        marks=pytest.mark.skip_less_device(8),
     ),
     pytest.param(
         "dsv41",
@@ -74,6 +82,94 @@ PARETO_CASES = [
         8,
         id="kimi_k3_1_pro-full_93l-tp8_ep8",
         marks=pytest.mark.skip_less_device(8),
+    ),
+    pytest.param(
+        "muse_spark",
+        "full",
+        4,
+        4,
+        id="muse_spark_open_816b_nvfp4-full-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "mistral_large4",
+        "0:72",
+        4,
+        4,
+        id="mistral_large_4_nvfp4-full_72l-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "qwen4_35b",
+        "0:40",
+        4,
+        1,
+        id="qwen4_35b_a3b_nvfp4-full_40l-tp4_ep1",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "inkling2",
+        "0:48",
+        4,
+        4,
+        id="inkling_2_small-full_48l-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "beam",
+        "0:52",
+        4,
+        1,
+        id="reflection_beam_nvfp4-full_52l-tp4_ep1",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "nemotron3_super",
+        "full",
+        4,
+        4,
+        id="nemotron_3_super_120b_nvfp4-full-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "nemotron3_ultra",
+        "full",
+        4,
+        4,
+        id="nemotron_3_ultra_550b_nvfp4-full-tp4_ep4",
+        marks=pytest.mark.skip_less_device(4),
+    ),
+    pytest.param(
+        "nemotron3_nano_30b",
+        "full",
+        1,
+        1,
+        id="nemotron_3_nano_30b_nvfp4-full-tp1_ep1",
+        marks=pytest.mark.skip_less_device(1),
+    ),
+    pytest.param(
+        "nemotron3_nano_4b",
+        "full",
+        1,
+        1,
+        id="nemotron_3_nano_4b_fp8-full-tp1_ep1",
+        marks=pytest.mark.skip_less_device(1),
+    ),
+    pytest.param(
+        "nemotron3_nano_omni",
+        "full",
+        1,
+        1,
+        id="nemotron_3_nano_omni_30b_nvfp4-full-tp1_ep1",
+        marks=pytest.mark.skip_less_device(1),
+    ),
+    pytest.param(
+        "nemotron35_lightning",
+        "full",
+        1,
+        1,
+        id="nemotron_3_5_lightning_30b_nvfp4-full-tp1_ep1",
+        marks=pytest.mark.skip_less_device(1),
     ),
 ]
 
@@ -130,9 +226,10 @@ def test_lwb_pareto_sweep(
 
     env = os.environ.copy()
     env.setdefault("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
+    env.setdefault("OMPI_MCA_coll_ucc_enable", "0")
     proc = subprocess.run(cmd, env=env, check=False)
     assert proc.returncode == 0, f"pareto_runner failed with exit code {proc.returncode}"
     assert out_json.exists(), f"Expected Pareto JSON output at {out_json}"
 
     payload = json.loads(out_json.read_text(encoding="utf-8"))
-    validate_pareto_payload(payload, spec, DEFAULT_PARETO_WORKLOADS)
+    validate_pareto_payload(payload, spec, select_workloads(None, spec))
