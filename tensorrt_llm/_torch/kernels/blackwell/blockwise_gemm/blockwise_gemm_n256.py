@@ -37,6 +37,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
@@ -1134,6 +1135,9 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     if is_leader_cta:
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+                        if cutlass.const_expr(self.use_2cta_instrs):
+                            # Order both the accumulator and the input stages after successful probes.
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         num_kblocks = cute.size(tCrA, mode=[2])
                         for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
                             kblock_coord = (
@@ -1308,6 +1312,9 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     scale_pair = _pack_f32x2(scale, scale)
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                    if cutlass.const_expr(self.use_2cta_instrs):
+                        # A successful probe skips the blocking wait and its TMEM fence.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     for subtile_idx in cutlass.range_constexpr(num_subtiles):
                         cute.copy(
