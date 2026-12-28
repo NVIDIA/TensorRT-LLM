@@ -1286,6 +1286,44 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert not thop_cache.workspaces
     assert not cudnn_cache.graphs
 
+    # H3PrimsDensePlanCache, H3PrimsRoutedPlanCache, H3CudnnCache, and H3FlashInferCache
+    # enforce bounded LRU eviction just like H3TrtllmWorkspaceCache.
+    bounded_dense = H3PrimsDensePlanCache(max_plans=2)
+    bounded_dense.plans[("a",)] = 1
+    bounded_dense.plans[("b",)] = 2
+    assert bounded_dense.plans[("a",)] == 1  # refresh ("a",) so ("b",) is LRU
+    bounded_dense.plans[("c",)] = 3
+    assert list(bounded_dense.plans.keys()) == [("a",), ("c",)]
+
+    bounded_routed = H3PrimsRoutedPlanCache(max_plans=2)
+    bounded_routed.plans[("x",)] = 1
+    bounded_routed.plans[("y",)] = 2
+    assert bounded_routed.plans.get(("x",)) == 1
+    bounded_routed.plans[("z",)] = 3
+    assert list(bounded_routed.plans.keys()) == [("x",), ("z",)]
+
+    bounded_cudnn = H3CudnnCache(max_graphs=2)
+    bounded_cudnn.graphs[("g1",)] = 1
+    bounded_cudnn.graphs[("g2",)] = 2
+    assert bounded_cudnn.graphs[("g1",)] == 1
+    bounded_cudnn.graphs[("g3",)] = 3
+    assert list(bounded_cudnn.graphs.keys()) == [("g1",), ("g3",)]
+
+    bounded_fi = H3FlashInferCache(max_plans=2)
+    fi_plans = bounded_fi.state.setdefault("v2_flashinfer_plans", {})
+    fi_plans[("p1",)] = 1
+    fi_plans[("p2",)] = 2
+    assert fi_plans.get(("p1",)) == 1
+    fi_plans[("p3",)] = 3
+    assert list(fi_plans.keys()) == [("p1",), ("p3",)]
+    bounded_fi.cleanup()
+    assert not bounded_fi.state
+    # After cleanup(), setdefault() re-creates a bounded LRU sub-cache.
+    fi_plans_after = bounded_fi.state.setdefault("v2_flashinfer_plans", {})
+    for idx in range(4):
+        fi_plans_after[(idx,)] = idx
+    assert list(fi_plans_after.keys()) == [(2,), (3,)]
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(

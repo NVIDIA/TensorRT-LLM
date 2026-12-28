@@ -1117,6 +1117,13 @@ class ModelEngine:
         self._lora_owner = None
         if self.model is not None:
             release_localized_moe_weights(self.model)
+            for module in self.model.modules():
+                clear_rope = getattr(module, "clear_rope_cache", None)
+                if callable(clear_rope):
+                    clear_rope()
+                rope_cache = getattr(module, "__dict__", {}).get("_rotary_pos_emb_thw_cache")
+                if rope_cache is not None:
+                    rope_cache.cache_clear()
         self.model = None
         self.mrope_deltas = None
         self.input_processor = None
@@ -1171,7 +1178,18 @@ class ModelEngine:
             raise prepare_error
         if not manager_safe:
             raise RuntimeError("MoE load-balancer collective shutdown was not safe on every rank")
+        self._close_collective_model_workspaces()
         self.finish_cleanup()
+
+    def _close_collective_model_workspaces(self) -> None:
+        """Close model-owned collective IPC workspaces during rank-aligned terminal teardown."""
+        model = getattr(self, "model", None)
+        if model is None:
+            return
+        for module in model.modules():
+            close_ws = getattr(module, "close_finalize_allreduce_workspace", None)
+            if callable(close_ws):
+                close_ws()
 
     def __del__(self) -> None:
         """Best-effort rank-local cleanup during garbage collection."""

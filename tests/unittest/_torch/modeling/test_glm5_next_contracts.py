@@ -2635,3 +2635,48 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     vit.post_load_weights()
     assert not vit._downsample_gemm_weight.is_inference()
     assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 2.0, dtype=torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_glm5_next_vision_rope_cache_is_per_tile_byte_bounded_and_cleared():
+    from collections import OrderedDict
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVisionModel
+
+    vit = Glm5NextVisionModel.__new__(Glm5NextVisionModel)
+    torch.nn.Module.__init__(vit)
+    vit.spatial_merge_size = 2
+    vit.head_dim = 64
+    freq_dim = vit.head_dim // 2
+    vit._rope_inv_freq_cpu = 1.0 / (
+        10000.0 ** (torch.arange(0, freq_dim, 2, dtype=torch.float32) / freq_dim)
+    )
+    vit._rope_inv_freq_by_device = {}
+    vit._rope_cache = OrderedDict()
+    vit._rope_cache_limit = 64
+    vit._rope_cache_bytes = 0
+    vit._blocks_graph_runner = None
+    vit.patch_embed = torch.nn.Module()
+    vit.patch_embed.proj = torch.nn.Linear(1, 1, bias=False)
+
+    # Multi-image batches cache individual tiles rather than the whole batch tuple.
+    tile_bytes = (1 * 8 * 8) * vit.head_dim * 4 * 2
+    vit._rope_cache_max_bytes = tile_bytes + (1 * 8 * 6) * vit.head_dim * 4 * 2
+    cos_a, sin_a = vit.rot_pos_emb([[1, 8, 8], [1, 4, 4]])
+    assert set(vit._rope_cache.keys()) == {(1, 8, 8), (1, 4, 4)}
+    cos_single, sin_single = vit.rot_pos_emb([[1, 8, 8]])
+    assert cos_single is vit._rope_cache[(1, 8, 8)][0]
+    assert torch.equal(cos_a[:64], cos_single) and torch.equal(sin_a[:64], sin_single)
+
+    # Adding a third tile that pushes total bytes over the cap evicts the LRU tile ((1, 4, 4)),
+    # preserving the refreshed MRU tile ((1, 8, 8)).
+    vit.rot_pos_emb([[1, 8, 6]])
+    assert vit._rope_cache_bytes <= vit._rope_cache_max_bytes
+    assert (1, 8, 8) in vit._rope_cache
+    assert (1, 8, 6) in vit._rope_cache
+    assert (1, 4, 4) not in vit._rope_cache
+
+    vit.clear_blocks_cuda_graph()
+    assert vit._rope_cache == {}
+    assert vit._rope_cache_bytes == 0
+    assert vit._rope_inv_freq_by_device == {}

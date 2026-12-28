@@ -152,6 +152,23 @@ class _IdentityRope:
             cls._tables[device] = table
         return table
 
+    @classmethod
+    def clear(cls, *, include_active: bool = False) -> None:
+        """Release superseded (and optionally active) identity rope tables after graph teardown."""
+        devices = {t.cos_sin.device for t in cls._superseded if t.cos_sin.is_cuda}
+        if include_active:
+            devices.update(t.cos_sin.device for t in cls._tables.values() if t.cos_sin.is_cuda)
+        for dev in devices:
+            torch.cuda.synchronize(dev)
+        cls._superseded.clear()
+        if include_active:
+            cls._tables.clear()
+
+
+def release_identity_rope_tables(*, include_active: bool = False) -> None:
+    """Release superseded (and when no executor is live, active) Kimi K3 MLA identity rope tables."""
+    _IdentityRope.clear(include_active=include_active)
+
 
 def resolve_attention_quant_config(
     config: ModelConfig | None, layer_idx: int, projection: str

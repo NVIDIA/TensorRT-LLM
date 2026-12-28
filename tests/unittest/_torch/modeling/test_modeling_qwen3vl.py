@@ -3660,6 +3660,42 @@ def test_rot_pos_emb_cos_sin_matches_old_repeat_chain():
     torch.testing.assert_close(sin_new, sin_old, atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.cpu_only
+def test_rotary_pos_emb_thw_instance_cache_does_not_pin_self_and_bounds_bytes():
+    """The per-instance _rotary_pos_emb_thw cache must not prevent GC of Qwen3VisionModel
+    and must evict LRU entries when the byte budget is exceeded."""
+    import gc
+    import weakref
+
+    vm = Qwen3VisionModel.__new__(Qwen3VisionModel)
+    torch.nn.Module.__init__(vm)
+    vm.spatial_merge_size = 2
+    rope_dim = 36
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim))
+    freqs = torch.outer(torch.arange(64, dtype=torch.float32), inv_freq)
+    rotary_pos_emb = torch.nn.Module()
+    rotary_pos_emb.rotary_cos_sin = torch.stack([freqs.cos(), freqs.sin()], dim=1)
+    vm.rotary_pos_emb = rotary_pos_emb
+    vm.patch_embed = torch.nn.Module()
+    vm.patch_embed.proj = torch.nn.Linear(1, 1, bias=False)
+
+    # Bound to ~2 entries of (1, 8, 8) (each 64 * 36 * 4 * 2 = 18432 bytes).
+    entry_bytes = 64 * 36 * 4 * 2
+    vm._rotary_pos_emb_thw._max_bytes = entry_bytes * 2
+    c1, s1 = vm._rotary_pos_emb_thw(1, 8, 8)
+    c2, s2 = vm._rotary_pos_emb_thw(1, 6, 8)
+    assert vm._rotary_pos_emb_thw(1, 8, 8)[0] is c1  # refresh (1, 8, 8) as MRU
+    vm._rotary_pos_emb_thw(1, 8, 6)
+    assert vm._rotary_pos_emb_thw._total_bytes <= entry_bytes * 2
+    assert (1, 8, 8) in vm._rotary_pos_emb_thw._entries
+    assert (1, 6, 8) not in vm._rotary_pos_emb_thw._entries
+
+    ref = weakref.ref(vm)
+    del c1, s1, c2, s2, vm
+    gc.collect()
+    assert ref() is None, "_rotary_pos_emb_thw cache must not keep Qwen3VisionModel alive"
+
+
 # ---------------------------------------------------------------------------
 # Pre-computed cos/sin buffer (RotaryEmbedding.rotary_cos_sin) used by
 # `_rotary_pos_emb_thw` to gather without firing per-forward

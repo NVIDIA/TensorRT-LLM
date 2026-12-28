@@ -122,3 +122,104 @@ def test_other_dtypes_and_devices_are_not(device):
     assert not modeling._finalize_allreduce_supported(_mapping(), BF16, _layers())
     device.available = False
     assert not modeling._finalize_allreduce_supported(_mapping(), BF16, _layers())
+
+
+def test_close_finalize_allreduce_workspace_clears_model_and_layer_refs():
+    closed = []
+
+    class _FakeWorkspace:
+        def close(self):
+            closed.append(True)
+
+    ws = _FakeWorkspace()
+    model = modeling.MuseSparkOpenModel.__new__(modeling.MuseSparkOpenModel)
+    torch.nn.Module.__init__(model)
+    model.finalize_allreduce_workspace = ws
+    model.layers = torch.nn.ModuleList()
+    for _ in range(2):
+        layer = torch.nn.Module()
+        layer.feed_forward = SimpleNamespace(finalize_allreduce_workspace=ws)
+        model.layers.append(layer)
+
+    model.close_finalize_allreduce_workspace()
+    assert closed == [True]
+    assert model.finalize_allreduce_workspace is None
+    assert all(layer.feed_forward.finalize_allreduce_workspace is None for layer in model.layers)
+    # Idempotent on repeated calls.
+    model.close_finalize_allreduce_workspace()
+    assert closed == [True]
+
+
+def test_release_accept_workspace_clears_fields_and_runs_barriers():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.accept_workspace import (
+        release_accept_workspace,
+    )
+
+    events = []
+
+    class _FakeComm:
+        def Barrier(self):
+            events.append("barrier")
+
+        def Free(self):
+            events.append("free")
+
+    ws = SimpleNamespace(
+        uc=torch.zeros(4, dtype=torch.int64),
+        mc_ptr=0x1234,
+        keys=torch.zeros(4, dtype=torch.int64),
+        counters=torch.zeros(2, dtype=torch.int32),
+        handle=object(),
+        comm=_FakeComm(),
+    )
+    release_accept_workspace(ws)
+    assert events == ["barrier", "barrier", "free"]
+    assert ws.uc is None and ws.keys is None and ws.counters is None
+    assert ws.handle is None and ws.comm is None and ws.mc_ptr == 0
+
+
+def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch):
+    import ast
+    from pathlib import Path
+
+    mla_path = (
+        Path(modeling.__file__).resolve().parents[1]
+        / "modeling_v2"
+        / "models"
+        / "kimi_k3_vl"
+        / "mla.py"
+    )
+    tree = ast.parse(mla_path.read_text())
+    ns = {
+        "Dict": dict,
+        "List": list,
+        "torch": torch,
+        "_ROPE_THETA": 10000.0,
+    }
+    for node in tree.body:
+        if (isinstance(node, ast.ClassDef) and node.name == "_IdentityRope") or (
+            isinstance(node, ast.FunctionDef) and node.name == "release_identity_rope_tables"
+        ):
+            exec(compile(ast.Module([node], []), str(mla_path), "exec"), ns)
+
+    _IdentityRope = ns["_IdentityRope"]
+    release_identity_rope_tables = ns["release_identity_rope_tables"]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    _IdentityRope.clear(include_active=True)
+    try:
+        dev = torch.device("cpu")
+        t1 = _IdentityRope.get(dev, 8, 16)
+        t2 = _IdentityRope.get(dev, 16, 16)
+        assert t2 is not t1
+        assert _IdentityRope._superseded == [t1]
+        assert _IdentityRope._tables[dev] is t2
+
+        release_identity_rope_tables(include_active=False)
+        assert _IdentityRope._superseded == []
+        assert _IdentityRope._tables[dev] is t2
+
+        release_identity_rope_tables(include_active=True)
+        assert _IdentityRope._tables == {}
+    finally:
+        _IdentityRope.clear(include_active=True)

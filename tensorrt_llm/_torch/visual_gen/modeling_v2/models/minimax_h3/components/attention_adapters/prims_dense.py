@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 
 import torch
 
@@ -68,11 +69,44 @@ class PrimTSValueGrouping:
             self.centroids.copy_(centroids)
 
 
-class H3PrimsDensePlanCache:
-    """Shared PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+MAX_PRIMS_DENSE_PLANS = 16
 
-    def __init__(self) -> None:
-        self.plans: dict[tuple[object, ...], object] = {}
+
+class _BoundedPlanDict(OrderedDict):
+    """OrderedDict with bounded LRU eviction when new keys are inserted."""
+
+    def __init__(self, max_entries: int) -> None:
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}.")
+        super().__init__()
+        self.max_entries = max_entries
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.move_to_end(key)
+        return value
+
+    def get(self, key, default=None):
+        if key in self:
+            self.move_to_end(key)
+            return super().__getitem__(key)
+        return default
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        while len(self) > self.max_entries:
+            self.popitem(last=False)
+
+
+class H3PrimsDensePlanCache:
+    """Shared bounded-LRU PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self, *, max_plans: int = MAX_PRIMS_DENSE_PLANS) -> None:
+        if max_plans < 1:
+            raise ValueError(f"max_plans must be >= 1, got {max_plans}.")
+        self.max_plans = max_plans
+        self.plans: dict[tuple[object, ...], object] = _BoundedPlanDict(max_plans)
 
     def cleanup(self) -> None:
         """Clear cached PrimTS dense plans."""

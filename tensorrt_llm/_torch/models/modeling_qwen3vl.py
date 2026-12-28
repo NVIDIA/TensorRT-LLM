@@ -5,8 +5,10 @@ import copy
 import dataclasses
 import math
 import re
+import weakref
+from collections import OrderedDict
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 from typing import Mapping as TypingMapping
 
 import numpy as np
@@ -932,6 +934,99 @@ def _triton_pos_embed_interpolate(
     return output
 
 
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _BoundedRotaryPosEmbCache:
+    """Instance-scoped, byte-bounded LRU cache for ``_rotary_pos_emb_thw``.
+
+    Stored per ``Qwen3VisionModel`` instance via a weakref-backed descriptor so
+    cached GPU tensors never pin ``self`` in a class-level ``@lru_cache``
+    reference cycle while keeping ``cache_clear()`` / ``cache_info()`` intact.
+    """
+
+    def __init__(
+        self, owner: "Qwen3VisionModel", *, maxsize: int = 1024, max_bytes: int = 64 << 20
+    ):
+        self._owner = weakref.ref(owner)
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = (
+            OrderedDict()
+        )
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        owner = self._owner()
+        if owner is None:
+            raise RuntimeError("Qwen3VisionModel has been garbage-collected")
+        key = (int(t), int(h), int(w))
+        cached = self._entries.get(key)
+        if cached is not None:
+            if cached[0].device == owner.device:
+                self._hits += 1
+                self._entries.move_to_end(key)
+                return cached
+            self._entries.pop(key)
+            self._total_bytes -= (
+                cached[0].numel() * cached[0].element_size()
+                + cached[1].numel() * cached[1].element_size()
+            )
+        self._misses += 1
+        result = owner._compute_rotary_pos_emb_thw(key[0], key[1], key[2])
+        entry_bytes = (
+            result[0].numel() * result[0].element_size()
+            + result[1].numel() * result[1].element_size()
+        )
+        if entry_bytes <= self._max_bytes:
+            while self._entries and (
+                len(self._entries) >= self._maxsize
+                or self._total_bytes + entry_bytes > self._max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= (
+                    evicted[0].numel() * evicted[0].element_size()
+                    + evicted[1].numel() * evicted[1].element_size()
+                )
+            self._entries[key] = result
+            self._total_bytes += entry_bytes
+        return result
+
+    def cache_clear(self) -> None:
+        self._entries.clear()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
+
+
+class _RotaryPosEmbCacheDescriptor:
+    """Descriptor exposing a per-instance :class:`_BoundedRotaryPosEmbCache`."""
+
+    def __init__(self, *, maxsize: int = 1024, max_bytes: int = 64 << 20) -> None:
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    def __get__(self, instance: Optional["Qwen3VisionModel"], owner: type):
+        if instance is None:
+            return self
+        cache = instance.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is None:
+            cache = _BoundedRotaryPosEmbCache(
+                instance, maxsize=self._maxsize, max_bytes=self._max_bytes
+            )
+            instance.__dict__["_rotary_pos_emb_thw_cache"] = cache
+        return cache
+
+
 class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
     encoder_cuda_graph_modality = "vision"
 
@@ -1107,8 +1202,17 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
 
         return torch.from_numpy(np.stack([hpos_ids, wpos_ids], axis=-1))
 
-    @lru_cache(maxsize=1024)  # noqa: B019
-    def _rotary_pos_emb_thw(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    _rotary_pos_emb_thw = _RotaryPosEmbCacheDescriptor(maxsize=1024, max_bytes=64 << 20)
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        super().clear_blocks_cuda_graph(release_nccl_window_owners=release_nccl_window_owners)
+        cache = self.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is not None:
+            cache.cache_clear()
+
+    def _compute_rotary_pos_emb_thw(
+        self, t: int, h: int, w: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-(t, h, w) rotary (cos, sin) pair, cached as device tensors.
 
         Gathers from `self.rotary_pos_emb.rotary_cos_sin` (sized to the

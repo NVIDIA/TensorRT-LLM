@@ -27,6 +27,7 @@ version is documented in the deployment guide.
 import copy
 import re
 from bisect import bisect_left
+from collections import OrderedDict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -458,13 +459,15 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             10000.0 ** (torch.arange(0, freq_dim, 2, dtype=torch.float32, device="cpu") / freq_dim)
         )
         self._rope_inv_freq_by_device: Dict[torch.device, torch.Tensor] = {}
-        # Per-grid (cos, sin) tables on the model device; image grids repeat
-        # heavily in practice and the numpy position build + H2D copy per call
-        # is pure host latency otherwise.
-        self._rope_cache: Dict[
-            Tuple[Tuple[int, int, int], ...], Tuple[torch.Tensor, torch.Tensor]
-        ] = {}
+        # Per-tile (t, h, w) (cos, sin) tables on the model device, bounded by
+        # both entry count and total GPU bytes so multi-image batches share
+        # individual tiles instead of caching whole-batch concatenations.
+        self._rope_cache: OrderedDict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = (
+            OrderedDict()
+        )
         self._rope_cache_limit = 64
+        self._rope_cache_max_bytes = 64 << 20
+        self._rope_cache_bytes = 0
 
         # The vision backend is fixed to plain TRTLLM.
         self.metadata_cls = TrtllmAttention.Metadata
@@ -589,14 +592,20 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             pos = pos.repeat(t, 1)
         return pos
 
-    def rot_pos_emb(self, grid_rows: List[List[int]]) -> Tuple[torch.Tensor, torch.Tensor]:
-        key = tuple(tuple(int(v) for v in row) for row in grid_rows)
+    def _rot_pos_emb_tile(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        key = (int(t), int(h), int(w))
+        target_device = self.device
         cached = self._rope_cache.get(key)
-        if cached is not None and cached[0].device == self.device:
-            return cached
-        pos = torch.cat(
-            [self.rot_pos_ids(t, h, w, self.spatial_merge_size) for t, h, w in grid_rows], dim=0
-        ).to(self.device)
+        if cached is not None:
+            if cached[0].device == target_device:
+                self._rope_cache.move_to_end(key)
+                return cached
+            self._rope_cache.pop(key)
+            self._rope_cache_bytes -= (
+                cached[0].numel() * cached[0].element_size()
+                + cached[1].numel() * cached[1].element_size()
+            )
+        pos = self.rot_pos_ids(key[0], key[1], key[2], self.spatial_merge_size).to(target_device)
         inv_freq = self._rope_inv_freq_by_device.get(pos.device)
         if inv_freq is None:
             inv_freq = self._rope_inv_freq_cpu.to(pos.device)
@@ -604,10 +613,43 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         freqs = (pos.unsqueeze(-1).float() * inv_freq).flatten(1)
         emb = torch.cat((freqs, freqs), dim=-1)
         result = (emb.cos(), emb.sin())
-        if len(self._rope_cache) >= self._rope_cache_limit:
-            self._rope_cache.pop(next(iter(self._rope_cache)))
-        self._rope_cache[key] = result
+        entry_bytes = (
+            result[0].numel() * result[0].element_size()
+            + result[1].numel() * result[1].element_size()
+        )
+        if entry_bytes <= self._rope_cache_max_bytes:
+            while self._rope_cache and (
+                len(self._rope_cache) >= self._rope_cache_limit
+                or self._rope_cache_bytes + entry_bytes > self._rope_cache_max_bytes
+            ):
+                _, evicted = self._rope_cache.popitem(last=False)
+                self._rope_cache_bytes -= (
+                    evicted[0].numel() * evicted[0].element_size()
+                    + evicted[1].numel() * evicted[1].element_size()
+                )
+            self._rope_cache[key] = result
+            self._rope_cache_bytes += entry_bytes
         return result
+
+    def clear_rope_cache(self) -> None:
+        """Release cached device rotary tables."""
+        self._rope_cache.clear()
+        self._rope_cache_bytes = 0
+        self._rope_inv_freq_by_device.clear()
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        super().clear_blocks_cuda_graph(release_nccl_window_owners=release_nccl_window_owners)
+        self.clear_rope_cache()
+
+    def rot_pos_emb(self, grid_rows: List[List[int]]) -> Tuple[torch.Tensor, torch.Tensor]:
+        if len(grid_rows) == 1:
+            t, h, w = grid_rows[0]
+            return self._rot_pos_emb_tile(t, h, w)
+        pieces = [self._rot_pos_emb_tile(t, h, w) for t, h, w in grid_rows]
+        return (
+            torch.cat([cos for cos, _ in pieces], dim=0),
+            torch.cat([sin for _, sin in pieces], dim=0),
+        )
 
     # -- forward -------------------------------------------------------------
     @torch.inference_mode()

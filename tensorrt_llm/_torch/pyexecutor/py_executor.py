@@ -4386,6 +4386,12 @@ class PyExecutor:
                 "MoE load-balancer collective shutdown was not safe on every rank"
             )
 
+        for engine in engines:
+            close_ws = getattr(engine, "_close_collective_model_workspaces",
+                               None)
+            if callable(close_ws):
+                close_ws()
+
         local_errors = []
         for engine in engines:
             try:
@@ -4439,6 +4445,11 @@ class PyExecutor:
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
             if shared_expert is not None:
                 shared_expert.release_shared_activation_buffers()
+
+            k3_mla = sys.modules.get(
+                "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.mla")
+            if k3_mla is not None:
+                k3_mla.release_identity_rope_tables(include_active=True)
 
     def can_enqueue_requests(self) -> bool:
         """
