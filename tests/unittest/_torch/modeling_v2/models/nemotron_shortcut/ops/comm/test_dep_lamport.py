@@ -1134,9 +1134,9 @@ def _require_multi_gpu_ipc_capability(world: int) -> None:
         pytest.skip("Requires ENABLE_MULTI_DEVICE build")
     for dev in range(world):
         cc = torch.cuda.get_device_capability(dev)
-        if cc not in ((10, 0), (10, 3)):
+        if cc not in ((10, 0), (10, 3), (10, 7)):
             pytest.skip(
-                f"Requires SM100/SM103 GPUs for NVFP4 DEP Lamport tests, got SM{cc[0]}{cc[1]}"
+                f"Requires SM100/SM103/SM107 GPUs for NVFP4 DEP Lamport tests, got SM{cc[0]}{cc[1]}"
             )
     for i in range(world):
         for j in range(i + 1, world):

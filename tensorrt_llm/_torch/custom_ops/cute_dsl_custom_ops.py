@@ -28,7 +28,7 @@ from ..cute_dsl_utils import (
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
     MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS, MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
-    reserved_max_active_clusters, sm_reserve)
+    graph_safe_cute_tensor, reserved_max_active_clusters, sm_reserve)
 from ..locality_domain.autotune import tune_locality_domain_concurrent
 from ..locality_domain.runtime import LocalityDomainRuntime
 from ..locality_domain_utils import (get_current_locality_domain,
@@ -94,6 +94,21 @@ _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 # Legacy Rubin ops use a float sentinel for absent SiTU soft-caps.
 # The Blackwell act-fusion op accepts Optional[float] directly.
 SITU_BETA_DISABLED = -1.0
+
+
+def _canonicalize_relu2_clamp(activation_type: ActivationType,
+                              relu2_clamp: Optional[float],
+                              swiglu_limit: float) -> Optional[float]:
+    if relu2_clamp is None:
+        return None
+    if activation_type != ActivationType.Relu2:
+        raise ValueError("relu2_clamp requires ActivationType.Relu2")
+    if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
+        raise ValueError(
+            "relu2_clamp and its reciprocal must be normal float32")
+    if swiglu_limit != float("inf"):
+        raise ValueError("relu2_clamp cannot be combined with swiglu_limit")
+    return float(relu2_clamp)
 
 
 def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
@@ -4463,18 +4478,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.situ_linear_beta = situ_linear_beta
             self.swiglu_limit_scalar = swiglu_limit_scalar
             self.has_row_scales = has_row_scales
-            if relu2_clamp is not None:
-                if self.activation_type != ActivationType.Relu2:
-                    raise ValueError(
-                        "relu2_clamp requires ActivationType.Relu2")
-                if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
-                    raise ValueError(
-                        "relu2_clamp and its reciprocal must be normal float32")
-                if self.swiglu_limit_scalar != float("inf"):
-                    raise ValueError(
-                        "relu2_clamp cannot be combined with swiglu_limit")
-            self.relu2_clamp = None if relu2_clamp is None else float(
-                relu2_clamp)
+            self.relu2_clamp = _canonicalize_relu2_clamp(
+                self.activation_type, relu2_clamp, self.swiglu_limit_scalar)
             self.num_experts = num_experts
             self.top_k = top_k
             self.num_local_experts = num_local_experts
@@ -18318,40 +18323,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 m, n, k = a_tensor.shape[0], b_tensor.shape[0], a_tensor.shape[
                     1]
 
+                # The wrapper builds packed layouts from raw pointers. The
+                # untuned TMA path also needs 16-byte FP8 and FP16/BF16 rows.
+                if not a_tensor.is_contiguous() or not b_tensor.is_contiguous():
+                    raise ValueError("FP8 GEMM inputs must be contiguous")
+                if k % 16 or n % 8:
+                    raise ValueError(
+                        "FP8 GEMM requires 16-byte aligned rows: K must be a "
+                        "multiple of 16 and N a multiple of 8")
+
+                # TVM FFI cache hits pass raw addresses and bypass make_ptr.
+                a_addr = a_tensor.data_ptr()
+                b_addr = b_tensor.data_ptr()
+                if (a_addr | b_addr) % 16:
+                    raise ValueError("FP8 GEMM inputs must be 16-byte aligned")
+
                 c_tensor = torch.empty(*(m, n),
                                        dtype=self.output_dtype,
                                        device="cuda")
                 c_tmp = c_tensor.view((1, m, n))
                 c_tmp = c_tmp.permute(1, 2, 0)
 
-                if not self.use_tvm_ffi:
-                    a_ptr = make_ptr(
-                        cutlass.Float8E4M3FN,
-                        a_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    b_ptr = make_ptr(
-                        cutlass.Float8E4M3FN,
-                        b_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    c_cute_tensor = cute.runtime.from_dlpack(
-                        c_tmp).mark_layout_dynamic(leading_dim=1)
-                    a_scale_ptr = make_ptr(
-                        cutlass.Float32,
-                        a_scale_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                    )
-                    b_scale_ptr = make_ptr(
-                        cutlass.Float32,
-                        b_scale_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                    )
-                    # get stream
-                    stream = cuda.CUstream(
-                        torch.cuda.current_stream().cuda_stream)
+                # Direct tactics require whole N tiles. Aligned rows let CuTe
+                # use 256-bit stores while keeping the predicates for padded CTAs.
+                element_bytes = c_tensor.element_size()
+                store_alignment = element_bytes
+                if not use_tma_store:
+                    vector_bytes = 32
+                    row_bytes = n * element_bytes
+                    if (c_tensor.data_ptr() | row_bytes) % vector_bytes == 0:
+                        store_alignment = vector_bytes
 
                 cache_key = (
                     use_2cta_instrs,
@@ -18362,37 +18363,50 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     raster_along,
                     self.use_tvm_ffi,
                     self.output_dtype,
+                    store_alignment,
                 )
-                if cache_key not in self.__class__.kernel_cache:
+                cache = self.__class__.kernel_cache
+                cache_hit = cache_key in cache
+                if not self.use_tvm_ffi or not cache_hit:
+                    a_ptr = make_ptr(
+                        cutlass.Float8E4M3FN,
+                        a_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    b_ptr = make_ptr(
+                        cutlass.Float8E4M3FN,
+                        b_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    c_cute_tensor = graph_safe_cute_tensor(
+                        c_tmp,
+                        assumed_align=store_alignment,
+                        dynamic_leading_dim=1)
+                    if store_alignment > element_bytes:
+                        c_cute_tensor.mark_compact_shape_dynamic(
+                            mode=1,
+                            stride_order=(2, 0, 1),
+                            divisibility=store_alignment // element_bytes)
+                    a_scale_ptr = make_ptr(
+                        cutlass.Float32,
+                        a_scale_tensor.data_ptr(),
+                        cute.AddressSpace.gmem,
+                    )
+                    b_scale_ptr = make_ptr(
+                        cutlass.Float32,
+                        b_scale_tensor.data_ptr(),
+                        cute.AddressSpace.gmem,
+                    )
                     if self.use_tvm_ffi:
-                        a_ptr = make_ptr(
-                            cutlass.Float8E4M3FN,
-                            a_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        )
-                        b_ptr = make_ptr(
-                            cutlass.Float8E4M3FN,
-                            b_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        )
-                        c_cute_tensor = cute.runtime.from_dlpack(
-                            c_tmp).mark_layout_dynamic(leading_dim=1)
-                        a_scale_ptr = make_ptr(
-                            cutlass.Float32,
-                            a_scale_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                        )
-                        b_scale_ptr = make_ptr(
-                            cutlass.Float32,
-                            b_scale_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                        )
-                        # make faked stream for TVM FFI
                         stream = cute.runtime.make_fake_stream(
                             use_tvm_ffi_env_stream=True)
+                    else:
+                        stream = cuda.CUstream(
+                            torch.cuda.current_stream().cuda_stream)
 
+                if not cache_hit:
                     gemm = self.__class__.kernel_class(
                         cutlass.Float32,  # acc_dtype
                         use_2cta_instrs,  # use_2cta_instrs
@@ -18423,9 +18437,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         options="--opt-level 2 --enable-tvm-ffi"
                         if self.use_tvm_ffi else "--opt-level 2",
                     )
-                    self.__class__.kernel_cache[cache_key] = compiled_gemm
+                    cache[cache_key] = compiled_gemm
                 else:
-                    compiled_gemm = self.__class__.kernel_cache[cache_key]
+                    compiled_gemm = cache[cache_key]
 
                 # launch gemm kernel
                 if self.use_tvm_ffi:
@@ -18433,8 +18447,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         m,
                         n,
                         k,
-                        a_tensor.data_ptr(),
-                        b_tensor.data_ptr(),
+                        a_addr,
+                        b_addr,
                         a_scale_tensor.data_ptr(),
                         b_scale_tensor.data_ptr(),
                         c_tmp,
@@ -18547,7 +18561,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     situ_beta: Optional[float] = None,
                     situ_linear_beta: Optional[float] = None,
                     swiglu_limit_scalar: float = float("inf"),
-                    sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN):
+                    sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
+                    relu2_clamp: Optional[float] = None):
                 super().__init__()
                 self.num_experts = num_experts
                 self.top_k = top_k
@@ -18567,6 +18582,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # share a compilation or a tuning result.
                 self.swiglu_limit = _canonicalize_swiglu_limit_scalar(
                     swiglu_limit_scalar)
+                self.relu2_clamp = _canonicalize_relu2_clamp(
+                    self.activation_type, relu2_clamp, self.swiglu_limit)
                 self.is_gated = is_gated_activation(self.activation_type)
 
                 if (sm_version := get_sm_version()) != 107:
@@ -18591,7 +18608,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.situ_beta,
                     self.situ_linear_beta,
                     self.swiglu_limit,
-                ) + _rubin_sf_dtype_key(self.sf_dtype)
+                ) + _rubin_sf_dtype_key(self.sf_dtype) + (
+                    () if self.relu2_clamp is None else
+                    ("relu2_clamp", self.relu2_clamp))
 
             def get_valid_tactics(
                 self,
@@ -18919,6 +18938,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              int(self.activation_type), self.situ_beta,
                              self.situ_linear_beta, self.swiglu_limit,
                              max_active_clusters)
+                if self.relu2_clamp is not None:
+                    cache_key += ("relu2_clamp", self.relu2_clamp)
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         sf_vec_size=self.scaling_vector_size,
@@ -18933,6 +18954,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         activation_type=self.activation_type,
                         situ_beta=self.situ_beta,
                         situ_linear_beta=self.situ_linear_beta,
+                        relu2_clamp=self.relu2_clamp,
                         swiglu_limit=self.swiglu_limit,
                     )
                     compiled_gemm = cute.compile(
@@ -19016,6 +19038,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             precomputed_tactic: Optional[str],
             tuner_key: str,
             sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             tuner = AutoTuner.get()
             if output_tensor is not None or output_sf_tensor is not None:
@@ -19042,6 +19065,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 activation_type=activation_type,
                 situ_beta=_canonicalize_situ_beta(situ_beta),
                 situ_linear_beta=_canonicalize_situ_beta(situ_linear_beta),
+                relu2_clamp=relu2_clamp,
                 swiglu_limit_scalar=_canonicalize_swiglu_limit_scalar(
                     swiglu_limit_scalar),
                 sf_dtype=sf_dtype,
@@ -19087,7 +19111,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             f"SymInt activation_type={int(ActivationType.Swiglu)}, "
             "float situ_beta=-1.0, float situ_linear_beta=-1.0, "
             "float swiglu_limit_scalar=-1.0, "
-            "str? precomputed_tactic=None) -> (Tensor?, Tensor?)",
+            "str? precomputed_tactic=None, float? relu2_clamp=None) -> (Tensor?, Tensor?)",
             device_types="cuda")
         def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
             input: torch.Tensor,
@@ -19114,17 +19138,35 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_linear_beta: float = SITU_BETA_DISABLED,
             swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
             precomputed_tactic: Optional[str] = None,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             return _run_nvfp4_gather_grouped_gemm_act_fusion_rubin(
-                input, weight, input_scale, weight_scale, alpha,
-                tile_idx_to_group_idx, tile_idx_to_mn_limit,
-                permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf,
-                num_experts, top_k, num_local_experts, local_expert_offset,
-                tile_size, output_tensor, output_sf_tensor,
-                scaling_vector_size, partition_id,
-                ActivationType(activation_type), situ_beta, situ_linear_beta,
-                swiglu_limit_scalar, precomputed_tactic,
-                "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin")
+                input,
+                weight,
+                input_scale,
+                weight_scale,
+                alpha,
+                tile_idx_to_group_idx,
+                tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx,
+                num_non_exiting_tiles,
+                global_sf,
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                output_tensor,
+                output_sf_tensor,
+                scaling_vector_size,
+                partition_id,
+                ActivationType(activation_type),
+                situ_beta,
+                situ_linear_beta,
+                swiglu_limit_scalar,
+                precomputed_tactic,
+                "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin",
+                relu2_clamp=relu2_clamp)
 
         @torch.library.register_fake(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin")
@@ -19153,6 +19195,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_linear_beta: float = SITU_BETA_DISABLED,
             swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
             precomputed_tactic: Optional[str] = None,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             m = permuted_idx_to_expanded_idx.size(0)
             n = weight.size(1)

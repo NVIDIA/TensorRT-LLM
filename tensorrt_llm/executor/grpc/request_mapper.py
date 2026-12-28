@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
+from tensorrt_llm.executor.whisper_suppress import attach_whisper_suppress_tokens
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.scheduling_params import SchedulingParams
 
@@ -86,7 +87,11 @@ def _split_word_sequences(
     return None, parsed
 
 
-def _build_sampling_params(req: pb.request_pb2.Request) -> tuple[SamplingParams, bool, int]:
+def _build_sampling_params(
+    req: pb.request_pb2.Request,
+    *,
+    vocab_size: int | None = None,
+) -> tuple[SamplingParams, bool, int]:
     sp_kwargs: dict[str, object] = {}
     s = req.sampling if req.HasField("sampling") else pb.request_pb2.SamplingParams()
     st = req.stop if req.HasField("stop") else pb.request_pb2.StopParams()
@@ -239,6 +244,12 @@ def _build_sampling_params(req: pb.request_pb2.Request) -> tuple[SamplingParams,
     if s.logit_bias:
         sp.embedding_bias = tuple((int(lb.token_id), float(lb.bias)) for lb in s.logit_bias)
     sp._decoder_output_token_prefix = tuple(int(t) for t in s.decoder_output_token_prefix)
+    attach_whisper_suppress_tokens(
+        sp,
+        st.suppress_token_ids,
+        st.begin_suppress_token_ids,
+        vocab_size=vocab_size,
+    )
     if stop_word_ids:
         sp.stop = [_WIRE_WORD_PLACEHOLDER] * len(stop_word_ids)
         sp._stop_word_ids = stop_word_ids
@@ -326,6 +337,7 @@ def map_request_proto(
     req: pb.request_pb2.Request,
     *,
     prompt_tokens_override: Sequence[int] | None = None,
+    vocab_size: int | None = None,
 ) -> MappedDirectRequest:
     """Convert a validated ``trtllm.engine.v1.Request`` into a native ``GenerationRequest``.
 
@@ -354,7 +366,7 @@ def map_request_proto(
     if not prompt_tokens:
         raise ValueError("Request.prompt_tokens must not be empty")
 
-    sp, is_beam, expected_sequences = _build_sampling_params(req)
+    sp, is_beam, expected_sequences = _build_sampling_params(req, vocab_size=vocab_size)
 
     lora_req: LoRARequest | None = None
     if req.HasField("lora"):
@@ -468,8 +480,13 @@ def map_request_bytes(
     raw: bytes | bytearray | memoryview,
     *,
     prompt_tokens_override: Sequence[int] | None = None,
+    vocab_size: int | None = None,
 ) -> MappedDirectRequest:
     """Parse serialized ``trtllm.engine.v1.Request`` bytes and map to ``MappedDirectRequest``."""
     msg = pb.request_pb2.Request()
     msg.ParseFromString(bytes(raw))
-    return map_request_proto(msg, prompt_tokens_override=prompt_tokens_override)
+    return map_request_proto(
+        msg,
+        prompt_tokens_override=prompt_tokens_override,
+        vocab_size=vocab_size,
+    )

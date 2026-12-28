@@ -22,14 +22,20 @@ a prompt tokenizes to the same ids no matter which of them produced it.
 from __future__ import annotations
 
 import copy
+import re
 import threading
 import weakref
-from typing import Any, List, Optional, Tuple
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple
 
 from .._utils import nvtx_range_debug
-from .prefix_token_cache import PrefixTokenCache
+from ..logger import logger
+from .prefix_token_cache import BoundaryPrefixTokenCache, PrefixTokenCache, PrefixTokenCacheConfig
 
-__all__ = ["TIKTOKEN_ALLOWED_SPECIAL_TOKENS", "tokenize_prompt"]
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+
+__all__ = ["TIKTOKEN_ALLOWED_SPECIAL_TOKENS", "MediaTokenizer", "tokenize_prompt"]
 
 # Special tokens a tiktoken-backed tokenizer must be told to allow in text.
 TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
@@ -50,6 +56,185 @@ TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
     "<|call|>",
     "<|reserved_200013|>",
 }
+
+
+class MediaTokenizer(ABC):
+    """Reuse rendered history after HF expands the media placeholders."""
+
+    _markers: tuple[str, ...]
+    _media_markers: tuple[str, ...] = ()
+    _added_vocab_pattern = r"<[^<>]+>|[^<>]+"
+
+    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+        self._tokenizer = tokenizer
+        # HF changes backend padding and truncation state for request options.
+        # Keep the default encodes independent of concurrent overrides.
+        self._plain = copy.deepcopy(tokenizer)
+        config = PrefixTokenCacheConfig.from_env()
+        self._min_chars = config.min_chars
+        self._cache = BoundaryPrefixTokenCache(config, self._markers)
+        self._decline_lock = threading.Lock()
+        self._warned = False
+        self._pending_padding_side: str | None = None
+
+    @staticmethod
+    @abstractmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        """Check the exact processor and tokenizer classes before inspecting the backend."""
+
+    @abstractmethod
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> Mapping[str, Any] | None:
+        """Return the cached encoding or None to use the original tokenizer call."""
+
+    @staticmethod
+    def _supports_normalized(content: str) -> bool:
+        """Accept a normalized added token only if it preserves all segment boundaries."""
+        return False
+
+    @staticmethod
+    def _supports_backend(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers import pre_tokenizers
+        from tokenizers.normalizers import NFC
+
+        backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
+        return (
+            (backend.normalizer is None or isinstance(backend.normalizer, NFC))
+            and len(parts) == 2
+            and isinstance(parts[0], pre_tokenizers.Split)
+            and isinstance(parts[1], pre_tokenizers.ByteLevel)
+            and not parts[1].add_prefix_space
+        )
+
+    @staticmethod
+    def _supports_output(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import ByteLevel
+
+        post = tokenizer.backend_tokenizer.post_processor
+        return (
+            (post is None or isinstance(post, ByteLevel))
+            and tokenizer.num_special_tokens_to_add() == 0
+            and tokenizer.pad_token_id is not None
+        )
+
+    @classmethod
+    def install(cls, processor: ProcessorMixin) -> str | None:
+        """Install the adapter or return the reason for keeping the original tokenizer."""
+        from tokenizers.models import BPE
+
+        if not cls._supports(processor):
+            return "unsupported processor or tokenizer class"
+        # ProcessorMixin installs its modality-specific attributes at runtime.
+        tokenizer: PreTrainedTokenizerFast = getattr(processor, "tokenizer")
+        if not tokenizer.is_fast:
+            return "the tokenizer has no fast backend"
+        backend = tokenizer.backend_tokenizer
+        if not isinstance(backend.model, BPE) or backend.model.dropout is not None:
+            return "the adapter requires BPE without dropout"
+        if not cls._supports_backend(tokenizer):
+            return "unsupported normalizer or pre-tokenizer"
+        if not cls._supports_output(tokenizer):
+            return "unsupported post-processor or padding configuration"
+        if tokenizer.add_prefix_space or tokenizer.split_special_tokens:
+            return "add_prefix_space or split_special_tokens is enabled"
+        if tokenizer.model_input_names != ["input_ids", "attention_mask"]:
+            return "unexpected tokenizer output fields"
+        added = tokenizer.added_tokens_decoder.values()
+        for token in added:
+            if token.normalized and not cls._supports_normalized(token.content):
+                return f"added token {token.content!r} requires normalization"
+            if token.single_word or token.lstrip or token.rstrip:
+                return f"added token {token.content!r} depends on adjacent text"
+            if not re.fullmatch(cls._added_vocab_pattern, token.content):
+                return f"unsupported added token {token.content!r}"
+        contents = {token.content for token in added}
+        if not cls._markers or not set(cls._markers) <= contents:
+            return "the tokenizer lacks a required segment marker"
+
+        adapter = cls(tokenizer)
+        for marker in adapter._markers:
+            # Both scans consume an earlier marker first. A different added token
+            # can hide a marker by starting earlier or matching a longer string.
+            prefixes = tuple(marker[:i] for i in range(1, len(marker)))
+            for content in contents:
+                if content == marker:
+                    continue
+                if marker in content or (
+                    content not in adapter._markers and content[1:].endswith(prefixes)
+                ):
+                    return f"added token {content!r} overlaps marker {marker!r}"
+        setattr(processor, "tokenizer", adapter)
+        return None
+
+    def __reduce__(self) -> tuple:
+        """Rebuild copies with a private tokenizer and an empty cache."""
+        return type(self), (self._tokenizer,)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tokenizer, name)
+
+    def __repr__(self) -> str:
+        return repr(self._tokenizer)
+
+    def __len__(self) -> int:
+        return len(self._tokenizer)
+
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
+        # Check the merged HF options, including the checkpoint defaults.
+        text = args[0] if len(args) == 1 and "text" not in kwargs else None
+        if not args:
+            text = kwargs.get("text")
+        if isinstance(text, list) and len(text) == 1 and isinstance(text[0], str):
+            result = self._try_encode(text[0], kwargs)
+            if result is not None:
+                if kwargs.get("padding") is True:
+                    self._pending_padding_side = kwargs.get(
+                        "padding_side", self._tokenizer.padding_side
+                    )
+                return result
+        self._warn_declined(args[0] if args else text, kwargs)
+        # HF validates a padding direction only when it changes. Restore the last
+        # cached call's setting here so misses never mutate a concurrent encode.
+        if self._pending_padding_side is not None:
+            from transformers.tokenization_utils_base import PaddingStrategy, TruncationStrategy
+
+            self._tokenizer.set_truncation_and_padding(
+                padding_strategy=PaddingStrategy.LONGEST,
+                truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
+                max_length=None,
+                stride=0,
+                pad_to_multiple_of=None,
+                padding_side=self._pending_padding_side,
+            )
+            self._pending_padding_side = None
+        return self._tokenizer(*args, **kwargs)
+
+    def _has_cacheable_prefix(self, prompt: str) -> bool:
+        return len(prompt) >= self._min_chars
+
+    def _warn_declined(self, text: object, kwargs: dict[str, Any]) -> None:
+        if self._warned:
+            return
+        prompts = text if isinstance(text, (list, tuple)) else (text,)
+        if any(
+            marker in prompt
+            for prompt in prompts
+            if isinstance(prompt, str) and self._has_cacheable_prefix(prompt)
+            for marker in self._media_markers
+        ):
+            with self._decline_lock:
+                if not self._warned:
+                    self._warned = True
+                    logger.warning(
+                        f"Media token cache declined a call in {type(self).__name__} "
+                        f"with options {sorted(kwargs)}. Using the original tokenizer."
+                    )
+
+    def _encode(self, prompt: str) -> dict[str, list[list[int]]]:
+        # Padding to the longest sequence adds nothing to a singleton.
+        ids = self._cache.encode(self._plain, prompt)
+        return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
 
 
 # A fast tokenizer changes its own state to truncate (``enable_truncation``) and a later plain

@@ -1,5 +1,6 @@
 # Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
 import copy
+import json
 import math
 import re
 from dataclasses import dataclass, replace
@@ -14,6 +15,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     Union,
@@ -54,8 +56,10 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...logger import logger
 from ...sampling_params import SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from ..peft.lora.config import LoraConfig
@@ -85,6 +89,8 @@ from .modeling_utils import (
 )
 
 if TYPE_CHECKING:
+    from transformers.image_processing_utils import BatchFeature
+
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import (
         MultimodalConfig,
@@ -92,6 +98,15 @@ if TYPE_CHECKING:
         TorchLlmArgs,
     )
     from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    class _NemotronImageProcessor(Protocol):
+        max_num_tiles: int
+        use_thumbnail: bool
+
+        def __call__(
+            self, *, images: list[Image.Image | torch.Tensor], return_tensors: str
+        ) -> BatchFeature: ...
+
 
 # Set max_num_tiles to 1 for video modality, to match the training behavior.
 VIDEO_MAX_NUM_TILES = 1
@@ -816,7 +831,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs_per_video(
         self, mm_embed: torch.Tensor, video_sizes: List[Tuple]
-    ) -> Tuple[torch.Tensor, List[int]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Apply EVS to the multimodal embedding for a single video.
 
         mm_embed may be 2D [total_tokens, hidden] (mixed aspect ratios) or
@@ -870,7 +885,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs(
         self, mm_embedding: List[torch.Tensor], multimodal_data_lst: List[Dict[str, Any]]
-    ) -> Tuple[List[torch.Tensor], Optional[List[List[int] | None]]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         """Apply EVS to the multimodal embedding."""
         # Skip EVS if pruning ratio is 0.
         if self.video_pruning_rate <= 0:
@@ -896,7 +911,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def forward(
         self, multimodal_params: List[MultimodalParams]
-    ) -> Tuple[List[torch.Tensor], List[List[int] | None]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         # Group each param into one of three encoder sub-paths and call
         # each encoder once over its bucket. RADIO's temporal path packs
         # each tubelet as its own attention sequence, so cross-request
@@ -1162,9 +1177,59 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
         ]
 
 
+class _NemotronMediaTokenizer(MediaTokenizer):
+    _markers = ("<img>", "</img>")
+    _media_markers = _markers
+
+    def __init__(self, tokenizer: transformers.PreTrainedTokenizerFast) -> None:
+        added = tokenizer.get_added_vocab()
+        self._markers += tuple(
+            m for m in ("<SPECIAL_11>", "<|im_start|>", "<so_start>", "<so_end>") if m in added
+        )
+        super().__init__(tokenizer)
+
+    @staticmethod
+    def _supports(processor: object) -> bool:
+        return type(getattr(processor, "tokenizer", None)) is transformers.PreTrainedTokenizerFast
+
+    @staticmethod
+    def _supports_output(tokenizer: transformers.PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import ByteLevel, TemplateProcessing
+
+        # Unpadded encode disables special tokens. The template must keep the input exactly once.
+        post = tokenizer.backend_tokenizer.post_processor
+        if isinstance(post, TemplateProcessing):
+            single = json.loads(post.__getstate__())["single"]
+            return [s["Sequence"]["id"] for s in single if "Sequence" in s] == ["A"]
+        return post is None or isinstance(post, ByteLevel)
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> None:
+        # This processor uses encode() directly. Forward all batched calls.
+        return None
+
+    def encode(self, /, *args: Any, **kwargs: Any) -> Any:
+        if (
+            len(args) == 1
+            and type(args[0]) is str
+            and len(args[0]) >= self._min_chars
+            and kwargs.get("add_special_tokens") is False
+            and type(kwargs.get("return_tensors")) is str
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 2
+            and ("<img>" in args[0] or "<so_start>" in args[0])
+        ):
+            ids = self._cache.encode(self._plain, args[0])
+            return transformers.BatchEncoding({"input_ids": [ids]}, tensor_type="pt")["input_ids"]
+        self._warn_declined(args[0] if args else kwargs.get("text"), kwargs)
+        return self._tokenizer.encode(*args, **kwargs)
+
+
 class NemotronHMultimodalInputProcessor(
     BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder
 ):
+    supports_tokenization_cache = True
+    media_tokenizer = _NemotronMediaTokenizer
+    _media_encoder: _NemotronMediaTokenizer | None = None
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
     @property
@@ -1241,7 +1306,7 @@ class NemotronHMultimodalInputProcessor(
         self,
         model_path: str,
         config: transformers.PretrainedConfig,
-        tokenizer: transformers.AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1266,6 +1331,15 @@ class NemotronHMultimodalInputProcessor(
                 model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
             )
         )
+        if self._tokenization_cache_requested:
+            # Keep the caller's tokenizer for streaming and guided decoding.
+            raw = self._tokenizer
+            if type(raw) is TransformersTokenizer:
+                raw = raw.tokenizer
+            owner = SimpleNamespace(tokenizer=raw)
+            self._init_media_tokenization_cache(owner)
+            if isinstance(owner.tokenizer, _NemotronMediaTokenizer):
+                self._media_encoder = owner.tokenizer
         self._processor = transformers.AutoImageProcessor.from_pretrained(
             model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
         )
@@ -1416,7 +1490,7 @@ class NemotronHMultimodalInputProcessor(
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1424,7 +1498,7 @@ class NemotronHMultimodalInputProcessor(
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_NemotronImageProcessor":
         return self._processor
 
     @property
@@ -2149,7 +2223,7 @@ class NemotronHMultimodalInputProcessor(
         both streams; at each placeholder boundary, `video_expansions[i]` is
         appended to `expanded` and `video_evs_expansions[i]` to `evs`.
         """
-        text = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+        text: str = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
         placeholder = self.video_context_token  # "<video>"
         segments = text.split(placeholder)
         num_placeholders = len(segments) - 1
@@ -2563,7 +2637,8 @@ class NemotronHMultimodalInputProcessor(
             audio_data, prompt = self._process_audio(prompt, audios)
             multimodal_data["audio"] = audio_data
 
-        input_ids = self.tokenizer.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        encoder = self.tokenizer if self._media_encoder is None else self._media_encoder
+        input_ids = encoder.encode(prompt, add_special_tokens=False, return_tensors="pt")
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 

@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT: Optional[str]
     TLLM_DISAGG_COLOCATED_INSTANCES: Optional[str]
     TLLM_EXECUTOR_ATTACH_INFO: bool
+    TLLM_REMOTE_FRONTEND_ATTACHED: bool
     TLLM_EXECUTOR_FRONTEND_ID: int
     TLLM_FRONTEND_READY_FD: Optional[str]
     TLLM_FRONTEND_AFFINITY_FD: Optional[str]
@@ -766,6 +767,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/llmapi/engine_client/executor.py",
             "tensorrt_llm/llmapi/llm.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_REMOTE_FRONTEND_ATTACHED",
+        "internal",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
+        description=(
+            "The multi-frontend launcher sets this to '1' for attached frontends under "
+            "TLLM_ENGINE_ENDPOINT. Child frontends then connect to the remote engine directly "
+            "without classic IPC attach info."
         ),
     ),
     EnvVar(

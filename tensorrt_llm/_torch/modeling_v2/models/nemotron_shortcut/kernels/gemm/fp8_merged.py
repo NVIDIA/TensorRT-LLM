@@ -21,6 +21,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from ..dense.ptx_math import ENABLE_PDL
+from ..rubin_tcgen05 import cublas_scaled_mm_sm107, is_sm107, tuned_fp8_gemm_sm107
 
 #: The most rows of one launch here; larger steps keep one projection per launch.
 MAX_ROWS = 32
@@ -57,19 +58,6 @@ def _seg_rescale_split_kernel(
     tl.store(out1 + row * (N_TOT - SPLIT_OUT) + (col - SPLIT_OUT), y, mask=m1)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-
-
-_UNIT_SCALE_F32: dict[int, torch.Tensor] = {}
-
-
-def _unit_scale_f32(device: torch.device) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    scale = _UNIT_SCALE_F32.get(idx)
-    if scale is None:
-        scale = torch.ones((1,), dtype=torch.float32, device=device)
-        if not torch.cuda.is_current_stream_capturing():
-            _UNIT_SCALE_F32[idx] = scale
-    return scale
 
 
 def _validate_scales_and_weight(
@@ -145,6 +133,8 @@ def _cublas_rescale_split(
     scales_rel: torch.Tensor,
     split_out: int,
     out_dtype: torch.dtype,
+    *,
+    allow_autotune: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not (
         packed.is_cuda
@@ -164,17 +154,21 @@ def _cublas_rescale_split(
     )
     rows = packed.shape[0]
     n_tot = weight.shape[0]
-    unit = _unit_scale_f32(packed.device)
-    raw = torch.ops.trtllm.cublas_scaled_mm(
-        packed,
-        weight.t(),
-        scale_a=unit,
-        scale_b=unit,
-        bias=None,
-        out_dtype=torch.float32,
-        output_buffer_kind=0,
-        group=None,
-    )
+    unit = ws0
+    if is_sm107(packed.device):
+        mm_fn = tuned_fp8_gemm_sm107 if allow_autotune else cublas_scaled_mm_sm107
+        raw = mm_fn(packed, weight, unit, unit, torch.float32)
+    else:
+        raw = torch.ops.trtllm.cublas_scaled_mm(
+            packed,
+            weight.t(),
+            scale_a=unit,
+            scale_b=unit,
+            bias=None,
+            out_dtype=torch.float32,
+            output_buffer_kind=0,
+            group=None,
+        )
     out0 = torch.empty((rows, split_out), dtype=out_dtype, device=packed.device)
     out1 = torch.empty((rows, n_tot - split_out), dtype=out_dtype, device=packed.device)
     pdl = ENABLE_PDL
@@ -699,7 +693,14 @@ def _tuning():
                 x, input_scale.reshape(1)
             )
             return _cublas_rescale_split(
-                packed, weight, input_scale, ws0, scales_rel, self.split_out, x.dtype
+                packed,
+                weight,
+                input_scale,
+                ws0,
+                scales_rel,
+                self.split_out,
+                x.dtype,
+                allow_autotune=False,
             )
 
     config = TuningConfig(
@@ -751,16 +752,13 @@ def make_merged_fp8_scales(
     weight_scales: torch.Tensor,
     segment_rows: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute base scale ``ws0`` and per-column original weight scale vector."""
+    """Create stream-ordered FP32 unit scale ``ws0`` and per-column absolute weight scale vector."""
     ws = weight_scales.reshape(-1).float()
-    ws0_val = ws[:1]
-    ws0_safe = torch.where(ws0_val != 0, ws0_val, torch.ones_like(ws0_val)).contiguous()
+    unit_scale = torch.ones((1,), dtype=torch.float32, device=ws.device)
     scales_col = torch.cat(
         [ws[i : i + 1].expand(sr) for i, sr in enumerate(segment_rows)]
     ).contiguous()
-    if ws.is_cuda:
-        _unit_scale_f32(ws.device)
-    return ws0_safe, scales_col
+    return unit_scale, scales_col
 
 
 def pack_merged_fp8_weights(parts: Sequence[Any], split_out: int) -> MergedFp8Weights:

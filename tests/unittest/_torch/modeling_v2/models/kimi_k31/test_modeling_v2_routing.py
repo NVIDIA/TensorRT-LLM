@@ -3,7 +3,8 @@
 """Kimi K3.1 target routing, driven by synthetic configs on CPU.
 
 Moonshot's MXFP4 checkpoint routes to the general target (``kimi_k31_pro_mxfp4__sm_10x__default``)
-and, on sm_103's TEP and DEP16 layouts, to the perf targets (``kimi_k31_pro_mxfp4__sm_103__{tep,dep}``).
+and, on sm_103's TEP, DEP16 and Helix CP 8 layouts, to the perf targets
+(``kimi_k31_pro_mxfp4__sm_103__{tep,dep,helix8}``).
 The ModelOpt NVFP4 export routes on sm_107 to the specialized targets
 (``kimi_k31_pro_nvfp4__sm_107__{dep16,helix8,tep8}``) first, and on sm_103 and sm_107 to the NVFP4
 default target (``kimi_k31_pro_nvfp4__sm_10x__default``) on the validated cells
@@ -195,6 +196,7 @@ _TEP_TARGET = (
 _DEP_TARGET = (
     "models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling.ModelingV2KimiK31ProMxfp4Sm103Dep"
 )
+_HELIX8_TARGET = "models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8.modeling.ModelingV2KimiK31ProMxfp4Sm103Helix8"
 _TEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1)
 
 
@@ -1168,6 +1170,153 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
     config = _model_config(_k31_config(), **_helix(cp, tp=tp))
     args = _llm_args(mode="require", kv={"enable_block_reuse": False})
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, DFlash2
+# and FP8 index keys, as a disaggregated generation server without block reuse, runs the Helix perf target; the
+# EP-only split, no drafter, FP4 index keys and sm_107 keep the general target.
+_HELIX8_CASES = {
+    "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-tp4-ep2": ((10, 3), (4, 2), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-tp2-ep4": ((10, 3), (2, 4), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-ep8": ((10, 3), (1, 8), _DFLASH2, "fp8", _TARGET),
+    "no-drafter": ((10, 3), (4, 2), None, "fp8", _TARGET),
+    "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _TARGET),
+    "sm107": ((10, 7), (4, 2), _DFLASH2, "fp8", _TARGET),
+}
+
+
+def _helix8_deployment(monkeypatch, capability=(10, 3), moe=(4, 2), mnnvl_missing=False):
+    on_gpu(monkeypatch, capability)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda *_: mnnvl_missing)
+    return _model_config(
+        _k31_config(),
+        spec_config=_DFLASH2,
+        indexer_k_dtype="fp8",
+        **dict(_helix(8), moe_tp_size=moe[0], moe_ep_size=moe[1]),
+    )
+
+
+@pytest.mark.parametrize("case", list(_HELIX8_CASES.values()), ids=list(_HELIX8_CASES))
+def test_k31_helix8_picks_the_target(monkeypatch, case):
+    capability, (moe_tp, moe_ep), spec_config, indexer_k_dtype, expected = case
+    on_gpu(monkeypatch, capability)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda *_: False)
+    mapping = dict(_helix(8), moe_tp_size=moe_tp, moe_ep_size=moe_ep)
+    config = _model_config(
+        _k31_config(), spec_config=spec_config, indexer_k_dtype=indexer_k_dtype, **mapping
+    )
+    for mode in ("auto", "require"):
+        args = _llm_args(
+            mode,
+            indexer_k_dtype=indexer_k_dtype,
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        )
+        assert _qualified(modeling_v2_resolve(config, args)) == expected
+
+
+# The Helix perf target is validated for a disaggregated generation server without block reuse on GPUs with
+# multicast memory (its accuracy waiver names that deployment): any other Helix deployment of the same shape keeps
+# the general target, which also serves an aggregated server and one that cannot allocate multicast workspaces
+# (Helix with block reuse has no target at all: ``_NEAR_MISSES["helix8-block-reuse"]`` covers it.)
+_HELIX8_FALLBACKS = {
+    "aggregated": (dict(kv=dict(enable_block_reuse=False)), False),
+    "no-multicast": (
+        dict(kv=dict(enable_block_reuse=False), cache_transceiver_config=_DISAGG),
+        True,
+    ),
+    "nccl-collectives": (
+        dict(
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+            allreduce_strategy="NCCL",
+        ),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_HELIX8_FALLBACKS.values()), ids=list(_HELIX8_FALLBACKS))
+def test_k31_helix8_keeps_the_general_target_where_it_is_not_validated(monkeypatch, case):
+    args_kwargs, mnnvl_missing = case
+    config = _helix8_deployment(monkeypatch, mnnvl_missing=mnnvl_missing)
+    for mode in ("auto", "require"):
+        args = _llm_args(mode, indexer_k_dtype="fp8", **args_kwargs)
+        assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+def test_mnnvl_missing_is_false_without_a_cuda_device(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert routing._mnnvl_missing() is False
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def _probe(monkeypatch, *, nvls=True, nvlink=True, fabric=True):
+    """Stand in for the multicast probes on a GPU host."""
+    import torch
+
+    from tensorrt_llm import bindings
+    from tensorrt_llm._torch.distributed import peer_buffers
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(bindings, "ipc_nvls_supported", lambda: nvls)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: nvlink))
+    monkeypatch.setattr(peer_buffers, "device_supports_fabric", lambda ordinal: fabric)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_mnnvl_missing_follows_the_fabric_check(monkeypatch, supported):
+    _probe(monkeypatch, nvlink=supported)
+    assert routing._mnnvl_missing() is (not supported)
+
+
+def test_mnnvl_missing_without_multicast_support_on_the_devices(monkeypatch):
+    """``McastDeviceMemory`` asserts multicast support on every device, which NVLink being up does not imply."""
+    _probe(monkeypatch, nvls=False, nvlink=True)
+    assert routing._mnnvl_missing() is True
+
+
+def test_mnnvl_missing_asks_for_fabric_handles_only_across_nodes(monkeypatch):
+    """``McastDeviceMemory`` asserts fabric handle support only for a group that spans nodes."""
+    _probe(monkeypatch, fabric=False)
+    one_node = Mapping(world_size=8, gpus_per_node=8, tp_size=8)
+    two_nodes = Mapping(world_size=8, gpus_per_node=4, tp_size=8)
+    assert routing._mnnvl_missing(one_node) is False
+    assert routing._mnnvl_missing(two_nodes) is True
+
+
+def test_mnnvl_missing_when_the_probe_raises_on_a_gpu_host(monkeypatch):
+    """A GPU is visible but the fabric probe raises (an NVML error): routing cannot confirm multicast, so it keeps
+    the general target, which loads on any host."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    def _probe_fails():
+        raise RuntimeError("NVML: the fabric query failed")
+
+    _probe(monkeypatch)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(_probe_fails))
+    assert routing._mnnvl_missing() is True
+
+
+def test_k31_helix8_keeps_the_general_target_on_a_context_server(monkeypatch):
+    """The perf target turns the multimodal encoder off, so a Helix context server, which serves image prompts,
+    keeps the general target; the same deployment as a generation server takes the perf target."""
+    config = _helix8_deployment(monkeypatch)
+    args = _llm_args(
+        "require",
+        indexer_k_dtype="fp8",
+        kv=dict(enable_block_reuse=False),
+        cache_transceiver_config=_DISAGG,
+    )
+    monkeypatch.setattr(routing, "server_role", lambda: "context")
+    assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+    monkeypatch.setattr(routing, "server_role", lambda: "generation")
+    assert _qualified(modeling_v2_resolve(config, args)) == _HELIX8_TARGET
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---

@@ -45,6 +45,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.utils import get_device_uuid
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -121,7 +122,7 @@ def test_twoshot_fallback_warning_once():
         "TLLM_LOG_LEVEL_BY_MODULE": "warning:thop",
     }
     # Fresh workers give this test its own process-wide warning state.
-    with MPIPoolExecutor(max_workers=2, env=worker_env) as executor:
+    with create_mpi_pool_executor(max_workers=2, env=worker_env) as executor:
         logs = list(executor.map(_run_twoshot_fallback_warning, range(2)))
     assert len(logs) == 2
     for log in logs:

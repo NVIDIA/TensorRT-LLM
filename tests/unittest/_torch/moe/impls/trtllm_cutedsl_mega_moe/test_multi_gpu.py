@@ -63,7 +63,7 @@ if torch.cuda.device_count() >= _WORLD:
     from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
 
 if torch.cuda.device_count() >= _WORLD_SIZE:
-    from mpi4py.futures import MPIPoolExecutor
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 
 if torch.cuda.device_count() >= min(_WORLD_SIZE, _WORLD):
     from mpi4py import MPI
@@ -178,7 +178,7 @@ def test_megamoe_quantized_combine_tactics_bitwise() -> None:
         return
     if mpi_world_size() > 1:
         pytest.skip(f"Requires MPI world size {_WORLD_SIZE} or a single process")
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
         results = [executor.submit(_run_quantized_combine) for _ in range(_WORLD_SIZE)]

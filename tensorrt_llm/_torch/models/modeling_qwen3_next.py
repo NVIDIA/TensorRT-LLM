@@ -28,7 +28,7 @@ from typing import (TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple,
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 
 from torch import nn
 from transformers import Qwen3NextConfig
@@ -749,9 +749,10 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         nvfp4_draft_experts = False
         spec_config = model_config.spec_config
         n_hidden = getattr(config, "num_hidden_layers", None)
-        if (spec_config is not None
-                and spec_config.spec_dec_mode.is_mtp_one_model()
-                and spec_config.draft_moe_dtype == "nvfp4"
+        mtp_config: Optional["MTPDecodingConfig"] = (
+            spec_config if spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_one_model() else None)
+        if (mtp_config is not None and mtp_config.draft_moe_dtype == "nvfp4"
                 and layer_idx is not None and n_hidden is not None
                 and layer_idx >= n_hidden):
             from ..modules.draft_experts_nvfp4 import experts_unquantized
@@ -2422,7 +2423,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                     f"checkpoint/config reports num_nextn_predict_layers={ckpt_num_nextn}. "
                     "Forcing num_nextn_predict_layers=1 to keep eagle-style recurrence."
                 )
-            model_config.pretrained_config.num_nextn_predict_layers = 1
+            setattr(model_config.pretrained_config, "num_nextn_predict_layers",
+                    1)
 
         super().__init__(
             Qwen3NextModel(model_config),

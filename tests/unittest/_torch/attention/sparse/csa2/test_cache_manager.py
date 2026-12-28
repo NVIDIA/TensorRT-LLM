@@ -857,6 +857,46 @@ def test_swa_publication_is_scoped_transaction_with_exact_request_and_destinatio
             raise RuntimeError("later preparation failed")
     assert manager._swa_publication_token is manager._swa_publication is None
 
+    # Metadata v2 preparation consumes the open publication and rotates to a fresh token,
+    # both on success and when prepare_csa2 raises, so stale publications are never reused.
+    from tensorrt_llm._torch.attention.metadata.base import _Registry
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+    csa2 = object.__new__(CSA2Metadata)
+    object.__setattr__(csa2, "_registry", _Registry())
+    csa2.kv_cache_manager = manager
+    seen_tokens: list[object] = []
+    object.__setattr__(
+        csa2, "prepare_csa2", lambda *, swa_publication=None: seen_tokens.append(swa_publication)
+    )
+    step = SimpleNamespace(stage_host=True, backend_inputs=None)
+
+    tok1 = manager.open_swa_publication()
+    manager.copy_batch_block_offsets(destination, ids, 1, 2, 3)
+    assert manager._get_swa_publication(tok1, destination, ids, 2, 3) is not None
+    csa2.prepare(step)
+    assert seen_tokens == [tok1]
+    tok2 = manager.swa_publication_token
+    assert tok2 is not None and tok2 is not tok1
+    assert manager._get_swa_publication(tok1, destination, ids, 2, 3) is None
+    assert manager._get_swa_publication(tok2, destination, ids, 2, 3) is None
+
+    manager.copy_batch_block_offsets(destination, ids, 1, 2, 3)
+    assert manager._get_swa_publication(tok2, destination, ids, 2, 3) is not None
+
+    def fail_prepare_csa2(*, swa_publication=None) -> None:
+        seen_tokens.append(swa_publication)
+        raise RuntimeError("prepare_csa2 failure")
+
+    object.__setattr__(csa2, "prepare_csa2", fail_prepare_csa2)
+    with pytest.raises(RuntimeError, match="prepare_csa2 failure"):
+        csa2.prepare(step)
+    assert seen_tokens == [tok1, tok2]
+    tok3 = manager.swa_publication_token
+    assert tok3 is not None and tok3 is not tok2
+    assert manager._get_swa_publication(tok2, destination, ids, 2, 3) is None
+    assert manager._get_swa_publication(tok3, destination, ids, 2, 3) is None
+
 
 # Embedded DSpark linear verification replayed with the executor protocol.
 DRAFT_LEN = 5

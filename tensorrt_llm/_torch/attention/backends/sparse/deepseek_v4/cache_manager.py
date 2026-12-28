@@ -16,7 +16,7 @@
 from collections import defaultdict
 from dataclasses import replace
 from math import ceil, gcd
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, cast
 
 import torch
 
@@ -47,7 +47,6 @@ from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig, KvCach
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import ceil_div
-from tensorrt_llm.runtime import ModelConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
     AttentionLayerConfig,
@@ -72,6 +71,9 @@ from .params import (
     compress_ratio_has_attention,
     is_overlap_compressor,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 COMPRESS_BLOCK_SCALE_ROLE = DataRole("deepseek_v4_compress_block_scale")
 _ATTENTION_TYPE_ROLES = frozenset(str(t.role) for t in DeepseekV4AttentionType)
@@ -1968,14 +1970,13 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         host_block_table[:num_seqs] = self._compute_shared_block_table(pool_id, scale, copy_idx)
 
     @staticmethod
-    def get_cache_size_per_token(model_config: ModelConfig, mapping: Mapping, **kwargs):
+    def get_cache_size_per_token(model_config: "ModelConfig", mapping: Mapping, **kwargs):
         config = model_config.pretrained_config
         head_dim = config.kv_lora_rank + config.qk_rope_head_dim
-        index_head_dim = model_config.sparse_attention_config.index_head_dim
+        sparse_config = cast(DeepSeekV4SparseAttentionConfig, model_config.sparse_attention_config)
+        index_head_dim = sparse_config.index_head_dim
         pp_layers = mapping.pp_layers(model_config.get_num_attention_layers())
-        compress_ratios = [
-            model_config.sparse_attention_config.compress_ratios[layer] for layer in pp_layers
-        ]
+        compress_ratios = [sparse_config.compress_ratios[layer] for layer in pp_layers]
         quant_config = model_config.quant_config
         has_nvfp4_compress = bool(
             quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache()
@@ -1984,13 +1985,13 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             quant_config is not None
             and (quant_config.quant_mode.has_fp8_kv_cache() or has_nvfp4_compress)
         )
-        indexer_k_dtype = model_config.sparse_attention_config.indexer_k_dtype
+        indexer_k_dtype = sparse_config.indexer_k_dtype
         kv_cache_config = kwargs.get("kv_cache_config")
         use_fp8_ds_mla = (
             kv_cache_config is not None
             and getattr(kv_cache_config, "dtype", "auto") == "fp8_ds_mla"
         )
-        offload = model_config.sparse_attention_config.enable_kv_cache_offload
+        offload = sparse_config.enable_kv_cache_offload
         non_sliding_attn_size_per_token = _estimate_non_sliding_attn_size_per_token(
             head_dim,
             index_head_dim,
@@ -2012,7 +2013,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             compress_ratios,
             has_fp8_kv_cache,
             kwargs["tokens_per_block"],
-            model_config.sparse_attention_config.window_size,
+            sparse_config.window_size,
             context=False,
             scratch=False,
             indexer_k_dtype=indexer_k_dtype,

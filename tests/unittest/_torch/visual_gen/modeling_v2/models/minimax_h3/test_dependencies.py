@@ -43,6 +43,7 @@ _VISUAL_GEN_SERVICES = {
     "sleep.SleepRestoreMode",
     "ulysses_ce_context.HeadChunkedUlysses",
     "ulysses_ce_context.log_ulysses_ce_fallback",
+    "utils.Modality",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",
@@ -66,6 +67,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.mapping.Mapping",
     "tensorrt_llm.mapping.MpiTopology",
     "tensorrt_llm.models.modeling_utils.QuantConfig",
+    "tensorrt_llm.models.modeling_utils.module_name_matches",
     "tensorrt_llm.quantization.mode.QuantAlgo",
     "tensorrt_llm.visual_gen.args.AttentionConfig",
     "tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig",
@@ -119,6 +121,7 @@ _CATALOG_PROVIDERS = {
     "attention/deco_attention.py": {
         f"{_VG_CUTE}.blackwell._deco_eligibility",
         f"{_VG_CUTE}.blackwell.deco_attention",
+        f"{_VG}.utils.kernel_tags",
     },
     "attention/sol_predictor.py": {
         f"{_VG}.attention.backends.sparse.sol.kernels.visual_gen_sol_predictor"
