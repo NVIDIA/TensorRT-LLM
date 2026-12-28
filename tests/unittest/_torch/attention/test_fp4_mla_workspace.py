@@ -11,6 +11,8 @@ from tensorrt_llm._torch.attention.backends.fp4_mla import layout, packed_plan
 from tensorrt_llm._torch.attention.backends.fp4_mla.config import _FP4_MLA_SPLIT_KV_ENV
 from tensorrt_llm._torch.attention.backends.fp4_mla.state import Fp4MlaState
 
+pytestmark = pytest.mark.cpu_only
+
 CPU = torch.device("cpu")
 
 

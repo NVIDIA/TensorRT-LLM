@@ -36,6 +36,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -93,6 +94,8 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
 if TYPE_CHECKING:
+    from transformers import BatchEncoding, ProcessorMixin
+
     from ..pyexecutor.llm_request import LlmRequest
 
 
@@ -142,7 +145,7 @@ def _prepare_qwen_vl_mrope_config(
     num_generation_requests: int,
     position_ids: Optional[torch.Tensor],
     rotary_emb: MRotaryEmbedding,
-    mrope_position_deltas_cache: torch.Tensor,
+    mrope_position_deltas_cache: torch.Tensor | None,
     mrope_rotary_cos_sin_workspace: torch.Tensor,
     mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
     mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
@@ -150,6 +153,7 @@ def _prepare_qwen_vl_mrope_config(
     mrope_config: Dict[str, torch.Tensor] = {}
 
     if mrope_delta_write_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before writing sequence slots"
         seq_slots = mrope_delta_write_seq_slots
         num_seq_slots = seq_slots.numel()
         delta_tensors = []
@@ -186,6 +190,7 @@ def _prepare_qwen_vl_mrope_config(
         mrope_config['mrope_rotary_cos_sin'] = packed
 
     if mrope_delta_read_seq_slots is not None:
+        assert mrope_position_deltas_cache is not None, "Bind M-RoPE deltas before reading sequence slots"
         mrope_config[
             'mrope_position_deltas'] = mrope_position_deltas_cache.index_select(
                 0, mrope_delta_read_seq_slots).unsqueeze(1)
@@ -217,12 +222,6 @@ def _pad_qwen_vl_mrope_deltas(inputs: Dict[str, Any]) -> Dict[str, Any]:
     inputs["mrope_config"] = dict(mrope_config,
                                   mrope_position_deltas=padded_deltas)
     return inputs
-
-
-# Attached embedding dtypes. Batching concatenates items before casting to the
-# model dtype, and float8 does not promote with other dtypes.
-_ATTACHED_EMBEDDING_DTYPES = (torch.float16, torch.bfloat16, torch.float32,
-                              torch.float64)
 
 
 @dataclass(frozen=True)
@@ -317,26 +316,14 @@ def _as_positive_float(value: Any,
     return value
 
 
-def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
-    """Check the dense floating rank-2 tensor contract of an attached embedding."""
-    if not isinstance(embedding, torch.Tensor):
-        raise TypeError(
-            f"{name} must be a torch.Tensor, got {type(embedding).__name__}")
-    if embedding.layout != torch.strided:
-        raise ValueError(
-            f"{name} must be a dense tensor, got layout {embedding.layout}")
-    if embedding.device.type not in ("cpu", "cuda"):
-        raise ValueError(
-            f"{name} must be on cpu or cuda, got {embedding.device.type}")
-    # A broadcast view (stride 0) claims more rows than its storage holds.
-    if (embedding.untyped_storage().nbytes()
-            < embedding.numel() * embedding.element_size()):
-        raise ValueError(f"{name} must not be a self-overlapping view; "
-                         "pass a contiguous copy")
-    if embedding.dtype not in _ATTACHED_EMBEDDING_DTYPES:
-        raise ValueError(
-            f"{name} must be a float16, bfloat16, float32 or float64 tensor, "
-            f"got {embedding.dtype}")
+def _check_attached_embedding(embedding: torch.Tensor,
+                              name: str) -> torch.Tensor:
+    """Check the rank-2 shape of an attached embedding.
+
+    `attach_multimodal_embeddings` has already checked its type, layout,
+    device, dtype and values, and that its logical size in bytes fits in its
+    backing storage.
+    """
     if embedding.dim() != 2:
         raise ValueError(
             f"{name} must be rank 2, got shape {tuple(embedding.shape)}")
@@ -346,10 +333,52 @@ def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
     return embedding
 
 
+class _QwenMediaTokenizer(MediaTokenizer):
+    _VISION = "<|vision_start|>"
+    _MESSAGE = "<|im_start|>"
+    _media_markers = (_VISION, "<|vision_end|>")
+    _markers = (_MESSAGE, *_media_markers)
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        from transformers import (PreTrainedTokenizerFast, Qwen2_5_VLProcessor,
+                                  Qwen2Tokenizer, Qwen2VLProcessor,
+                                  Qwen3VLProcessor)
+
+        if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
+                                   Qwen3VLProcessor):
+            return False
+        tokenizer = getattr(processor, "tokenizer")
+        return type(tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+
+    def _has_cacheable_prefix(self, prompt: str) -> bool:
+        vision = prompt.rfind(self._VISION)
+        message = prompt.rfind(self._MESSAGE)
+        return vision >= 0 and max(vision, message) >= self._min_chars
+
+    def _try_encode(self, prompt: str,
+                    kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        # Padding to the longest sequence adds nothing to one prompt.
+        side = kwargs.get("padding_side", "right")
+        if (kwargs.get("padding") is True and isinstance(side, str)
+                and side in ("left", "right")
+                and kwargs.get("return_token_type_ids", False) is False
+                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
+                    "padding", "padding_side", "return_token_type_ids",
+                    "return_tensors"
+                }):
+            if self._has_cacheable_prefix(prompt):
+                from transformers import BatchEncoding
+
+                return BatchEncoding(self._encode(prompt))
+        return None
+
+
 class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    media_tokenizer = _QwenMediaTokenizer
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
@@ -449,6 +478,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          config=config,
                          tokenizer=tokenizer,
                          trust_remote_code=trust_remote_code,
+                         enable_tokenization_cache=enable_tokenization_cache,
                          **kwargs)
         self._dtype = self._config.torch_dtype
         self._tokenizer: PreTrainedTokenizerBase = (
@@ -466,6 +496,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             model_path,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)
+        self._init_media_tokenization_cache(self._processor)
 
         # temporal patch size for video frames
         self.temporal_patch_size = getattr(self.config.vision_config,
@@ -1691,20 +1722,15 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             raise NotImplementedError(
                 f"{type(self).__name__} does not support external multimodal embeddings"
             )
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
         unsupported = set(multimodal_embedding) - {"image", "video"}
         if unsupported:
             raise ValueError(
                 f"Unsupported modalities {sorted(unsupported)} for external "
                 "multimodal embeddings; supported: ['image', 'video']")
-        given: Dict[str, Tuple[List[Any], List[Dict[str, Any]]]] = {}
-        for modality, entries in multimodal_embedding.items():
-            if not isinstance(entries, (torch.Tensor, dict, list, tuple)):
-                raise TypeError(
-                    f"multi_modal_embeddings['{modality}'] must be a tensor, "
-                    "dict, or a list of them")
-            given[modality] = split_multimodal_embedding_items(entries)
+        given: Dict[str, Tuple[List[Any], List[Dict[str, Any]]]] = {
+            modality: split_multimodal_embedding_items(entries)
+            for modality, entries in multimodal_embedding.items()
+        }
         if not any(tensors for tensors, _ in given.values()):
             raise ValueError("At least one multimodal embedding is required")
         text_prompt = inputs.get("prompt")
@@ -2851,14 +2877,6 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
             raise ValueError("Qwen2/2.5-VL only supports TRTLLM backend now")
         if not disable_fuse_rope:
             self.init_mrope_embedding(model_config)
-            # Extra slot is reserved for CUDA graph / warmup dummy requests.
-            max_mrope_delta_slots = (
-                model_config.max_num_tokens * model_config.mapping.pp_size + 1)
-            self.register_buffer('mrope_position_deltas_cache',
-                                 torch.zeros(max_mrope_delta_slots,
-                                             dtype=torch.int32,
-                                             device='cuda'),
-                                 persistent=False)
             rotary_dim = self.rotary_emb.rotary_cos_sin.shape[-1]
             self.register_buffer(
                 'mrope_rotary_cos_sin_workspace',
@@ -2977,18 +2995,19 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
     @nvtx_range("Qwen2.5-VL prepare_mrope_config")
     def prepare_mrope_config(
-            self,
-            multimodal_params: List[MultimodalParams],
-            num_generation_requests: int,
-            position_ids: torch.Tensor,
-            mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
-            mrope_delta_read_seq_slots: Optional[torch.Tensor] = None):
+        self,
+        multimodal_params: List[MultimodalParams],
+        num_generation_requests: int,
+        position_ids: torch.Tensor,
+        mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
+        mrope_delta_read_seq_slots: Optional[torch.Tensor] = None
+    ) -> Dict[str, torch.Tensor]:
         return _prepare_qwen_vl_mrope_config(
             multimodal_params=multimodal_params,
             num_generation_requests=num_generation_requests,
             position_ids=position_ids,
             rotary_emb=self.rotary_emb,
-            mrope_position_deltas_cache=self.mrope_position_deltas_cache,
+            mrope_position_deltas_cache=self._mrope_deltas,
             mrope_rotary_cos_sin_workspace=self.mrope_rotary_cos_sin_workspace,
             mrope_delta_write_seq_slots=mrope_delta_write_seq_slots,
             mrope_delta_read_seq_slots=mrope_delta_read_seq_slots)

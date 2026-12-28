@@ -19,7 +19,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.transforms import InterpolationMode
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedTokenizerFast,
+    ProcessorMixin,
+)
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_utils import ChannelDimension, PILImageResampling, SizeDict, get_image_size
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
@@ -76,6 +82,7 @@ from .modeling_qwen2vl import (
     Qwen2_5_VLVisionAttention,
     _prepare_qwen_vl_vision_attn_metadata,
     _qwen_vision_groups,
+    _QwenMediaTokenizer,
 )
 from .modeling_qwen3vl import (
     Qwen3VLInputProcessorBase,
@@ -965,7 +972,18 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+class _Cosmos3EdgeMediaTokenizer(_QwenMediaTokenizer):
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        return (
+            type(processor) is Cosmos3EdgeProcessor
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+
 class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
+    media_tokenizer = _Cosmos3EdgeMediaTokenizer
+
     # Keep the frames of an already sampled clip unless the request asks for sampling.
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
 

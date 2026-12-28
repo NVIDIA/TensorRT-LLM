@@ -417,6 +417,11 @@ Routing can query the automatic dtype before it selects a target. The loader
 validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
+If MTP layers must share the target cache, call `register_shared_mtp_kv_cache`
+in `routing.py` with the checkpoint's `model_type` values. This covers configs
+that omit `architectures`. [GLM5Next routing](models/glm5_next/routing.py)
+registers both the composite and text model types.
+
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
 `moe_impls_honored` lists the ids a `moe_config.tactic` may resolve to for the
