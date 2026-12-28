@@ -4559,21 +4559,35 @@ def test_normalization_video_frame_options() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen3")
-    processor._vision_gpu_normalize = True
-    frames = np.zeros((6, 64, 64, 3), dtype=np.uint8)
-    clip = VideoData(frames, {"fps": 30.0})
+    frames = np.random.default_rng(42).integers(0, 256, (6, 64, 64, 3), dtype=np.uint8)
+    media = {"video": [VideoData(frames, {"fps": 30.0})]}
     prompt = "<|vision_start|><|video_pad|><|vision_end|>"
-    options = {"do_sample_frames": False, "fps": 4.0}
-    result = processor._preprocess(prompt, {"video": [clip]}, options)
-    assert result["video_grid_thw"][0, 0].item() == 3
-    assert result["pixel_values_videos"].dtype == torch.uint8
-    assert "video" in result["vision_normalization"]
+    sampling = {"fps": 4.0}
+    processor._vision_gpu_normalize = False
+    reference = processor._preprocess(prompt, media, sampling)
+    processor._vision_gpu_normalize = True
+    options = {**sampling, "do_sample_frames": False}
+    full = processor._preprocess(prompt, media, options)
+    assert full["video_grid_thw"][0, 0].item() == 3
+    assert full["pixel_values_videos"].dtype == torch.uint8
+    assert "video" in full["vision_normalization"]
+
+    sampled = processor._preprocess(prompt, media, sampling)
+    assert 0 < sampled["video_grid_thw"][0, 0].item() < full["video_grid_thw"][0, 0].item()
+    assert torch.equal(sampled["video_grid_thw"], reference["video_grid_thw"])
+    assert torch.equal(sampled["input_ids"], reference["input_ids"])
+    raw = sampled["pixel_values_videos"]
+    assert raw.dtype == torch.uint8
+    spec = sampled["vision_normalization"]["video"]
+    actual = normalize_vision_pixels(raw.view(-1, 3, raw.shape[-1] // 3), spec).view(raw.shape)
+    assert torch.equal(actual, reference["pixel_values_videos"].to(spec.out_dtype))
+
     for override in (
         {**options, "do_normalize": False},
         {"max_frames": 1},
         {"videos_kwargs": {"fps": 4.0}},
     ):
-        result = processor._preprocess(prompt, {"video": [clip]}, override)
+        result = processor._preprocess(prompt, media, override)
         assert "vision_normalization" not in result
 
 
