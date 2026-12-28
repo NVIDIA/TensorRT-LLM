@@ -582,6 +582,13 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_fabric_write: batched copy-engine KV writes to fabric peers;
     # both disagg sides must agree before the transceiver is built.
     kv_fabric_write: bool = False
+    # On a disaggregated generation server without multi-rank attention DP, the overlap loop holds the first
+    # token of a newly received request until its forward is launched, and sends it with the pass's transfer
+    # flush (PyExecutor._handle_first_token_response). The first decode step then starts before the response
+    # work; TTFT grows by that work. Read by this model's executor at construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - defer_disagg_first_token_flush: the first-token response
+    # rides the transfer flush after the forward launch; response delivery is the executor's.
+    defer_disagg_first_token_flush: bool = False
     # The transfer agent's bounce buffer scatters received KV on the execution stream, between forwards, the copy
     # engines scatter where no order stream is registered, and its private copy streams take the default priority
     # (agent_bounce_params scatter_on_order_stream=1, scatter_copy_engine=1, copy_stream_priority=default). Applied

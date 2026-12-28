@@ -981,12 +981,16 @@ def _ssm_state_dtype(model_config: ModelConfig) -> torch.dtype | None:
 
 def _runtime_hooks() -> RuntimeHooks:
     """Step-loop hooks of the fast paths: one execution stream, steady decode prepare, packed spec
-    RNG uploads, and one-launch verify prologue."""
+    RNG uploads, and one-launch verify prologue.
+
+    On a disaggregated generation server the first token of a received request goes out with the
+    pass's transfer flush, after the first decode step is launched (`defer_disagg_first_token_flush`)."""
     return RuntimeHooks(
         loop_on_execution_stream=True,
         decode_prologue=SpecStepMetadataPrologue(),
         steady_decode_prepare=True,
         pack_spec_rng_uploads=True,
+        defer_disagg_first_token_flush=True,
         qsa=QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True),
     )
 
