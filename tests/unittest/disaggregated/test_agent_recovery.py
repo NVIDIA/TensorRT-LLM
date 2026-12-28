@@ -364,6 +364,11 @@ def test_peer_replacement_is_enabled_only_for_ucx(
 
     assert sender._peer_refresh_enabled is enabled
     assert transfer.agent_recovery_supported(False, False, 0) is enabled
+    request = Mock()
+    sender.hold_req_infos(1, request)
+    assert list(sender._held_requests.values()) == [request]
+    del request
+    assert not sender._held_requests
     if not enabled:
         old = SimpleNamespace(instance_name="decode", instance_rank=11, transfer_engine_info=b"old")
         new = SimpleNamespace(instance_name="decode", instance_rank=11, transfer_engine_info=b"new")
