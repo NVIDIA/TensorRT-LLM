@@ -353,7 +353,7 @@ def _gather_pinned_embedding_kernel(
     values = tl.load(
         weight_ptr + local_id * embedding_dim + offsets,
         mask=is_owned & mask,
-        other=0,
+        other=0.0,
     )
     values = fp8_to_bf16(values)
     if apply_weight_scale:
