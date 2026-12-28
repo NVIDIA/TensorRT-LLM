@@ -24,12 +24,8 @@ from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
-    AsyncRequests,
-    KvCacheConnectorManager,
-    KvCacheConnectorScheduler,
-    KvCacheConnectorSchedulerOutputManager,
-    KvCacheConnectorWorker,
-)
+    AsyncRequests, KvCacheConnectorManager, KvCacheConnectorScheduler,
+    KvCacheConnectorSchedulerOutputManager, KvCacheConnectorWorker)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.logger import logger
@@ -326,20 +322,20 @@ def test_a_skipped_leader_call_is_reported_by_call_site(mpi_pool_executor):
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-@pytest.mark.parametrize("diverge", [None, "allocation", "new_block_ids"])
+@pytest.mark.parametrize("diverge",
+                         [None, "allocation", "committed", "new_block_ids"])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
     """The leader's metadata writes every rank's load into the page slots the
     leader allocated. A follower whose own slots differ (here request 1 got
-    slot 1 instead of 0) fails before it binds, so no load or save is started
-    into another request's pages.
+    slot 1 instead of 0), or that committed another connector token count for
+    them, fails before it binds, so no load or save is started into another
+    request's pages.
     """
 
     def test():
         from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
-            RequestData,
-            SchedulerOutput,
-        )
+            RequestData, SchedulerOutput)
 
         scheduler = MagicMock() if mpi_rank() == 0 else None
         if scheduler is not None:
@@ -348,11 +344,14 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         manager = KvCacheConnectorManager(worker, scheduler=scheduler)
         follower = mpi_rank() == 1
         slot = 1 if follower and diverge == "allocation" else 0
-        manager.update_state_after_alloc(_order_test_request(1), [], [[slot]])
+        req = _order_test_request(1)
+        req.py_num_connector_matched_tokens = (
+            128 if follower and diverge == "committed" else 64)
+        manager.update_state_after_alloc(req, [], [[slot]])
         block = 9 if follower and diverge == "new_block_ids" else 8
         manager.set_scheduler_output(
             SchedulerOutput(new_requests=[
-                RequestData(request_id=2,
+                RequestData(request_id=1,
                             new_tokens=[],
                             new_block_ids=[block],
                             computed_position=0,
@@ -368,6 +367,29 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
                 match="out of step with the TP leader.*handle_metadata"):
             manager.handle_metadata()
         worker.bind_connector_meta.assert_not_called()
+
+    run_across_mpi(mpi_pool_executor, test, 2)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_request_finished_checks_the_save_source_pages(mpi_pool_executor):
+    """A follower whose finished request holds other pages than the leader's
+    fails instead of taking the leader's save decision for them."""
+
+    def test():
+        scheduler = MagicMock() if mpi_rank() == 0 else None
+        if scheduler is not None:
+            scheduler.request_finished.return_value = True
+        manager = KvCacheConnectorManager(MagicMock(), scheduler=scheduler)
+        req = _order_test_request(1)
+        pages = [3] if mpi_rank() == 1 else [2]
+        if mpi_rank() == 0:
+            assert manager.request_finished(req, pages) is True
+            return
+        with pytest.raises(RuntimeError,
+                           match="request_finished for \\(1, \\(3,\\)\\)"):
+            manager.request_finished(req, pages)
+        assert 1 not in manager.new_async_requests.saving
 
     run_across_mpi(mpi_pool_executor, test, 2)
 

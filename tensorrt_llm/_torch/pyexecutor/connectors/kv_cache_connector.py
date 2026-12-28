@@ -177,14 +177,39 @@ class PrefixLoad(PrefixReservation):
     cache_salt: Optional[str]
 
 
+def _grouped_pages_key(groups: Optional[List[List[int]]]) -> tuple:
+    return tuple(tuple(int(page) for page in group) for group in groups or ())
+
+
+def _tokens_key(tokens: List[int]) -> tuple:
+    # The hash of a tuple of ints is the same in every process, unlike a str hash.
+    return len(tokens), hash(tuple(tokens))
+
+
 def _request_data_key(data: RequestData) -> tuple:
     """One request's part of a batch every tensor-parallel rank must agree on, page slots included."""
     return (
         data.request_id,
         data.computed_position,
         data.num_scheduled_tokens,
+        _tokens_key(data.new_tokens),
+        data.cache_salt,
         tuple(data.new_block_ids),
-        tuple(tuple(group) for group in data.new_block_ids_by_layer_group),
+        _grouped_pages_key(data.new_block_ids_by_layer_group),
+    )
+
+
+def _prefix_load_key(load: PrefixLoad) -> tuple:
+    """A confirmed transfer every tensor-parallel rank must agree on: its range and destination."""
+    return (
+        load.reservation_id,
+        load.request_id,
+        load.start,
+        load.end,
+        load.is_async,
+        _grouped_pages_key(load.block_ids_by_layer_group),
+        _tokens_key(load.tokens),
+        load.cache_salt,
     )
 
 
@@ -197,17 +222,18 @@ def _scheduler_output_key(
     and every rank binds it, so a load or save lands in the page slots the leader
     allocated. The ranks must therefore describe the same batch: the same requests
     at the same computed position, scheduling the same number of tokens into the
-    same page slots per layer group, and the same allocations reported since the
-    last metadata (``allocations``: request id -> page slots per layer group, where
-    a parked request's asynchronous load is written). Sorted by request id, because
-    the metadata is keyed by request, not by position.
+    same page slots per layer group, the same confirmed prefix transfers, and the
+    same allocations reported since the last metadata (``allocations``: request id
+    -> committed connector tokens and page slots per layer group, where a parked
+    request's asynchronous load is written). Sorted by request id, because the
+    metadata is keyed by request, not by position.
     """
     if output is None:
         return None
     return (
         tuple(sorted(_request_data_key(data) for data in output.new_requests)),
         tuple(sorted(_request_data_key(data) for data in output.cached_requests)),
-        tuple(sorted(load.reservation_id for load in output.prefix_loads)),
+        tuple(sorted(_prefix_load_key(load) for load in output.prefix_loads)),
         tuple(sorted((allocations or {}).items())),
     )
 
@@ -1313,9 +1339,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         leader's answer for another call, which surfaces much later as a load
         this rank never started, or as a load into another request's pages.
         """
-        if self.enable_attention_dp:
+        if self.enable_attention_dp or mpi_world_size() <= 1:
             # V2 request callbacks are owner-local. ADP owners can call
             # them in different orders and counts, so never broadcast here.
+            # A single rank has no follower to pair with.
             return f()
         self._leader_bcast_seq += 1
         local = (self._leader_bcast_seq, site, key() if callable(key) else key)
@@ -2156,13 +2183,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     req, cache_block_ids_by_layer_group
                 ),
                 site="request_finished",
-                key=req.request_id,
+                key=(req.request_id, _grouped_pages_key(cache_block_ids_by_layer_group)),
             )
         else:
             saving_async = self._run_on_leader(
                 lambda: self.scheduler.request_finished(req, cache_block_ids),
                 site="request_finished",
-                key=req.request_id,
+                key=(req.request_id, tuple(int(page) for page in cache_block_ids)),
             )
 
         # This is similar to take_scheduled_requests_pending_load.
@@ -2346,14 +2373,17 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         block_ids: List[int],
         block_ids_by_layer_group: Optional[List[List[int]]] = None,
     ) -> None:
-        if not self.enable_attention_dp and not self.capacity_only and mpi_world_size() > 1:
-            # Every TP rank records its own slots; the leader's metadata is checked
-            # against them before any rank binds it (see `handle_metadata`).
-            groups = block_ids_by_layer_group or [block_ids]
-            self._reported_allocations[req.request_id] = tuple(
-                tuple(int(page) for page in group) for group in groups
+        if self.capacity_only or _is_dummy_request(req):
+            return
+        if not self.enable_attention_dp and mpi_world_size() > 1:
+            # Every TP rank records its own slots and committed connector tokens;
+            # the leader's metadata is checked against them before any rank binds
+            # it (see `handle_metadata`).
+            self._reported_allocations[req.request_id] = (
+                int(getattr(req, "py_num_connector_matched_tokens", 0) or 0),
+                _grouped_pages_key(block_ids_by_layer_group or [block_ids]),
             )
-        if self.scheduler is None or self.capacity_only or _is_dummy_request(req):
+        if self.scheduler is None:
             return
         # A cache that reports per layer group is reported that way, whatever
         # the group count -- including one empty list per group for a request
