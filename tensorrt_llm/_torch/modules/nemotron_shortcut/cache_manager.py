@@ -34,7 +34,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHyb
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
-    _num_reserved_dummy_slots,
     resolve_mamba_base_geometry,
 )
 from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -531,15 +530,6 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             **kwargs,
         )
 
-    def _get_reserved_device_bytes(self) -> int:
-        reserved = super()._get_reserved_device_bytes()
-        spec = self._gdp_replay_spec
-        if spec is not None and self.local_num_mamba_layers:
-            reserved += GdpReplayState.reserved_gpu_bytes(
-                spec, self.local_num_mamba_layers, self._state_layout.state_index_capacity
-            )
-        return reserved
-
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config: Any, mapping: Any, **kwargs: Any) -> int:
         kv_cache_config = kwargs.get("kv_cache_config") or kwargs.get("_nemotron_kv_cache_config")
@@ -596,35 +586,6 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         return GdpReplayRegion.estimate_fixed_bytes(
             spec, layers, mapping, max_batch_size, kv_cache_config.max_util_for_resume, **kwargs
         )
-
-    @classmethod
-    def _estimate_reserved_device_bytes(
-        cls,
-        model_config: Any,
-        mapping: Any,
-        *,
-        max_batch_size: int,
-        kv_cache_config: Any,
-        **kwargs: Any,
-    ) -> int:
-        spec, layers, _, _ = _resolve_replay_state_for_estimate(
-            model_config,
-            mapping,
-            kv_cache_config=kv_cache_config,
-            spec_config=kwargs.get("spec_config"),
-            is_draft=bool(kwargs.get("is_draft", False)),
-            is_disagg=bool(kwargs.get("is_disagg", False)),
-            use_separate_draft_kv_cache=bool(kwargs.get("use_separate_draft_kv_cache", False)),
-        )
-        if spec is None or not layers:
-            return 0
-        state_index_capacity = max_batch_size + _num_reserved_dummy_slots(
-            kwargs.get("spec_config"),
-            max_batch_size,
-            mapping,
-            int(kwargs.get("num_reserved_index_slots", 0)),
-        )
-        return GdpReplayState.reserved_gpu_bytes(spec, layers, state_index_capacity)
 
     @classmethod
     def _estimate_attention_cache_cost(

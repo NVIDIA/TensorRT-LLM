@@ -974,6 +974,64 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
     assert (out_got[1] == 0).all()
     torch.testing.assert_close(out_got[0], out_ref[0], atol=5e-2, rtol=5e-2)
 
+    # Confirm workspace=None passes validation and runs cleanly without a cache-manager workspace.
+    out_none_ws = torch.full(
+        (batch, tokens, heads, dv), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    gdp_replay_decode_op.is_valid(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        base,
+        hist_len,
+        ring_bank,
+        valid_len,
+        rand_seed,
+        dk**-0.5,
+        9,
+        None,
+        z,
+        nw,
+        1e-6,
+        -5.0,
+        out_none_ws,
+    )
+    gdp_replay_decode_op(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        base,
+        hist_len,
+        ring_bank,
+        valid_len,
+        rand_seed,
+        dk**-0.5,
+        9,
+        None,
+        z,
+        nw,
+        1e-6,
+        -5.0,
+        out_none_ws,
+    )
+    assert not torch.isnan(out_none_ws).any()
+    assert (out_none_ws[1] == 0).all()
+    torch.testing.assert_close(out_none_ws[0], out_ref[0], atol=5e-2, rtol=5e-2)
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -1158,6 +1216,7 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     state = gdp_replay_state.GdpReplayState(spec, compile_rows=True)
     state.bind_planes([planes], trackers)
     state.bind(SimpleNamespace(state_index_capacity=decodes), [ssm_state], [conv_state])
+    assert not hasattr(state, "workspace")
     cache = state.make_layer_cache(0, conv_state, ssm_state)
 
     conv_w = torch.randn((conv_ch, 4), dtype=torch.bfloat16, device=dev) * 0.25
@@ -1246,6 +1305,12 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
             # warm_single_token=True pre-compiles all allowed widths (1, max_tokens) on first step.
             assert spec.allowed_tokens == (1, max_tokens)
             assert state.compiled_rows is True
+            ws_ptr = core._gdp_replay_workspace.data_ptr()
+            assert core._gdp_replay_workspace.numel() >= gdp_op.workspace_bytes(
+                max_tokens, decodes, heads
+            )
+        else:
+            assert core._gdp_replay_workspace.data_ptr() == ws_ptr
         ref_out = _ref_step(proj[:step_tokens], step_tokens, accept_count)
         torch.testing.assert_close(out_got[:step_tokens], ref_out, atol=5e-2, rtol=5e-2)
         assert (out_got[step_tokens:] == 0).all()
@@ -1277,6 +1342,7 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     torch.testing.assert_close(static_out[0], updated_eager[0], atol=1e-3, rtol=1e-3)
     assert not torch.allclose(static_out[0], capture_eager[0], atol=1e-2, rtol=1e-2)
     assert (static_out[1] == 0).all()
+    assert core._gdp_replay_workspace.data_ptr() == ws_ptr
 
     # Reject non-admitted widths (intermediate and out-of-range) and non-divisible decode rows.
     for bad_tokens in (2, max_tokens + 1):

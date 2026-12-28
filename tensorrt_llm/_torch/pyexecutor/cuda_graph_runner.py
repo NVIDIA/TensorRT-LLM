@@ -2721,10 +2721,11 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
         pick the attention kernels of the rank's own rows.
         """
         agreement = self.adp_shape_agreement
-        # The policy agreement covers shape, not the in-graph sampling tier.
+        # The policy agreement covers shape, not the in-graph sampling tier or
+        # collective-sensitive capture keys.
         reuse_agreement = bool(
             agreement is not None and agreement.reuse_graph_shape
-            and not self.enable_in_graph_sampling
+            and not self.enable_in_graph_sampling and key_tag is None
             and getattr(self, "_policy_iteration", None) is not None
             and agreement.matches(batch, self._policy_iteration, padded=True))
         if reuse_agreement:
@@ -2761,10 +2762,16 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
                 local_graph_shape[1] if local_graph_shape is not None else self.
                 _graph_variants_for_batch(batch, new_tensors_device,
                                           promoted_context_request_ids))
+        if key_tag is not None:
+            local_shape.append(key_tag)
         peer_shapes = self.config.dist.tp_allgather_int64(local_shape).tolist()
         if (not all(peer[0] for peer in peer_shapes)
                 or not all(peer[1:4] == peer_shapes[0][1:4]
                            for peer in peer_shapes)):
+            return False, None, None
+        if key_tag is not None and not all(
+                peer[-1] == peer_shapes[0][-1] and peer[-1] >= 0
+                for peer in peer_shapes):
             return False, None, None
         forced_sample_type = (local_sample_type if all(
             peer[4] == peer_shapes[0][4]

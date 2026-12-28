@@ -4003,7 +4003,9 @@ class KvCacheCreator:
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             num_reserved_index_slots=0,
             has_guard_page=False,
-            gen_preemption_headroom=self._gen_preemption_headroom)
+            gen_preemption_headroom=self._gen_preemption_headroom,
+            prefetch_headroom=disagg_gen_prefetch_leases(
+                is_disagg=self._is_disagg, mapping=self._mapping))
         window = self._standalone_draft_mirror_window(kv_cache_config,
                                                       tokens_per_block)
         if window is None:
@@ -4069,7 +4071,6 @@ class KvCacheCreator:
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
-        enforce_gpu_byte_cap: bool = False,
     ) -> Optional[KVCacheManager]:
         """
         Create a KV cache manager for draft model layers in one-model mode
@@ -4134,10 +4135,6 @@ class KvCacheCreator:
             logger.info(
                 f"Separate draft KV cache page size {draft_tokens_per_block} "
                 f"(target pool uses {self._tokens_per_block}).")
-        draft_opt_ins = dict(self._draft_kv_opt_ins)
-        if enforce_gpu_byte_cap and issubclass(draft_kv_cache_manager_cls,
-                                               KVCacheManagerV2):
-            draft_opt_ins["enforce_gpu_byte_cap"] = True
         draft_kv_cache_manager = _create_kv_cache_manager(
             model_engine=None,
             numa_local_pinned_buffers=runtime_hooks_of(
@@ -4173,7 +4170,7 @@ class KvCacheCreator:
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             remote_donor=remote_donor,
-            **draft_opt_ins,
+            **self._draft_kv_opt_ins,
         )
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
                                     self._model_engine.model)
@@ -4531,30 +4528,6 @@ class KvCacheCreator:
                     f"{draft_budget / GB:.2f} GiB.")
                 draft_budget = draft_cap
                 target_budget = total_budget - draft_budget
-
-        if budget_attr == "max_gpu_total_bytes" and draft_budget > 0:
-            cls = getattr(self, "_kv_cache_manager_cls", None)
-            if (isinstance(cls, type) and issubclass(cls, KVCacheManagerV2)
-                    and getattr(cls, "_get_reserved_device_bytes", None)
-                    is not KVCacheManagerV2._get_reserved_device_bytes):
-                from .kv_cache.kv_cache_manager_v2 import _gpu_alloc_granularity
-
-                draft_gran = _gpu_alloc_granularity(draft_budget)
-                aligned_draft = (
-                    (draft_budget + draft_gran - 1) // draft_gran) * draft_gran
-                if aligned_draft > draft_budget:
-                    target_budget = total_budget - aligned_draft
-                    draft_budget = aligned_draft
-                    if target_budget < target_kv.intercept or (
-                            target_budget == target_kv.intercept
-                            and target_kv.slope > 0):
-                        raise ResourceError(
-                            f"KV cache GPU budget ({total_budget / GB:.2f} GiB) is "
-                            f"insufficient after aligning the draft GPU budget "
-                            f"({draft_budget / GB:.2f} GiB) alongside the target "
-                            f"fixed cost ({target_kv.intercept / GB:.2f} GiB). "
-                            "Increase free_gpu_memory_fraction or "
-                            "max_gpu_total_bytes, or reduce max_batch_size.")
 
         logger.info(
             f"Splitting KV cache {budget_attr}: total={total_budget / GB:.2f} GiB, "
@@ -4985,7 +4958,6 @@ class KvCacheCreator:
                 self._start_remote_donation()
 
         # Split combined KV cache budgets before creating managers.
-        needs_gpu_split = False
         draft_kv_cache_config = None
         if has_separate_one_model_draft:
             # The GPU split applies when each manager sizes its pools from
@@ -4995,21 +4967,10 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
-
-                split_error: Optional[Exception] = None
-                try:
-                    self_kv_cache_config, draft_kv_cache_config = (
-                        self._split_kv_cache_budget_for_draft(
-                            "max_gpu_total_bytes", self_kv_cache_config,
-                            draft_kv_cache_config))
-                except ResourceError as error:
-                    split_error = error
-                _raise_on_every_rank(
-                    split_error,
-                    self._mapping,
-                    "Splitting the KV cache GPU budget between target and draft",
-                )
+                self_kv_cache_config, draft_kv_cache_config = (
+                    self._split_kv_cache_budget_for_draft(
+                        "max_gpu_total_bytes", self_kv_cache_config,
+                        draft_kv_cache_config))
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -5042,26 +5003,13 @@ class KvCacheCreator:
             if early_donor is None:
                 early_donor = getattr(kv_cache_manager, "remote_donor", None)
             self._handed_remote_donor, self._remote_donor = early_donor, None
-        enforce_draft_gpu_byte_cap = (
-            not estimating_kv_cache and has_separate_one_model_draft
-            and needs_gpu_split and draft_kv_cache_config is not None
-            and (draft_kv_cache_config.max_gpu_total_bytes or 0) > 0
-            and isinstance(kv_cache_manager, KVCacheManagerV2) and getattr(
-                type(kv_cache_manager), "_get_reserved_device_bytes",
-                None) is not KVCacheManagerV2._get_reserved_device_bytes)
         try:
             draft_kv_cache_manager, cross_kv_cache_manager = (
                 self._build_secondary_managers(
-                    has_separate_one_model_draft,
-                    original_max_seq_len,
-                    estimating_kv_cache,
-                    self_kv_cache_config,
-                    draft_kv_cache_config,
-                    cross_kv_cache_config,
-                    cold_page_codec_provider,
-                    early_donor,
-                    enforce_draft_gpu_byte_cap=enforce_draft_gpu_byte_cap,
-                ))
+                    has_separate_one_model_draft, original_max_seq_len,
+                    estimating_kv_cache, self_kv_cache_config,
+                    draft_kv_cache_config, cross_kv_cache_config,
+                    cold_page_codec_provider, early_donor))
         except BaseException as error:
             # Nothing holds the target manager yet: withdraw its donation with the failure marker, then shut it down.
             if not estimating_kv_cache:
@@ -5098,17 +5046,12 @@ class KvCacheCreator:
                 compression_manager)
 
     def _build_secondary_managers(
-        self,
-        has_separate_one_model_draft: bool,
-        original_max_seq_len: int,
-        estimating_kv_cache: bool,
-        self_kv_cache_config: KvCacheConfig,
+        self, has_separate_one_model_draft: bool, original_max_seq_len: int,
+        estimating_kv_cache: bool, self_kv_cache_config: KvCacheConfig,
         draft_kv_cache_config: Optional[KvCacheConfig],
         cross_kv_cache_config: Optional[KvCacheConfig],
         cold_page_codec_provider: Optional[object],
-        early_donor: Optional["RemoteMemDonor"],
-        *,
-        enforce_draft_gpu_byte_cap: bool = False,
+        early_donor: Optional["RemoteMemDonor"]
     ) -> tuple[Optional["BaseResourceManager"],
                Optional["BaseResourceManager"]]:
         """The one-model draft and encoder-decoder cross managers built beside the target; the draft waits for
@@ -5125,8 +5068,7 @@ class KvCacheCreator:
                 estimating_kv_cache,
                 kv_cache_config_override=draft_build_kv_cache_config,
                 cold_page_codec_provider=cold_page_codec_provider,
-                remote_donor=early_donor,
-                enforce_gpu_byte_cap=enforce_draft_gpu_byte_cap)
+                remote_donor=early_donor)
 
         # Encoder-decoder cross-attention pool
         cross_kv_cache_manager = None

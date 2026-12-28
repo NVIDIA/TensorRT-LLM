@@ -10,6 +10,7 @@ import torch
 
 from tensorrt_llm._torch.modules.mamba.replay_region import replay_slot_count
 from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import disagg_gen_prefetch_leases
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
     _read_guard_page_setting,
@@ -133,14 +134,16 @@ class GdpReplayRegion:
         reserved = _get_num_cuda_graph_padding_dummy_slots(
             kwargs.get("spec_config"), max_batch_size
         ) + int(mapping.enable_attention_dp)
+        is_disagg = kwargs.get("is_disagg", False)
         _, capacity = _compute_index_mapper_capacity(
             max_batch_size,
             mapping,
-            is_disagg=kwargs.get("is_disagg", False),
+            is_disagg=is_disagg,
             disable_overlap_scheduler=kwargs.get("disable_overlap_scheduler", False),
             num_reserved_index_slots=reserved,
             has_guard_page=_read_guard_page_setting()[1] is not None,
             gen_preemption_headroom=kwargs.get("gen_preemption_headroom", 0),
+            prefetch_headroom=disagg_gen_prefetch_leases(is_disagg=is_disagg, mapping=mapping),
         )
         slots = replay_slot_count(capacity, max_util_for_resume)
         estimate = slots * replay_bytes_per_slot(spec, layers)

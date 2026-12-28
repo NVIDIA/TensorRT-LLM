@@ -1851,6 +1851,58 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     assert key_out == k_b8
     assert key_calls == 1
 
+    # DSparkCUDAGraphRunner._agree_graph_shape must also enforce key_tag equality and bypass
+    # cached policy shape reuse when key_tag is active.
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import DSparkCUDAGraphRunner
+
+    dspark_sent: list[list[int]] = []
+    dspark_peer = [1, 4, 8, 2, SampleType.FULL.value, tag_b1024]
+
+    def _dspark_allgather(payload: Any) -> np.ndarray:
+        row = [int(v) for v in payload]
+        dspark_sent.append(row)
+        return np.array([row, dspark_peer], dtype=np.int64)
+
+    dspark_batch = SimpleNamespace(
+        batch_size=4,
+        context_requests=[],
+        generation_requests=[
+            SimpleNamespace(py_draft_tokens=[0, 0], py_verify_len=2) for _ in range(4)
+        ],
+    )
+    dspark = DSparkCUDAGraphRunner.__new__(DSparkCUDAGraphRunner)
+    dspark.enabled = True
+    dspark.enable_in_graph_sampling = False
+    dspark.graph_variants = ()
+    dspark.agreed_ragged_bucket = 8
+    dspark._policy_iteration = 1
+    dspark.adp_shape_agreement = SimpleNamespace(
+        reuse_graph_shape=True,
+        graph_batch_size=4,
+        ragged_bucket=8,
+        draft_len=2,
+        matches=lambda *_a, **_kw: True,
+    )
+    dspark.config = SimpleNamespace(
+        enable_attention_dp=True,
+        mapping=SimpleNamespace(tp_size=2),
+        dist=SimpleNamespace(tp_allgather_int64=_dspark_allgather),
+    )
+    dspark._resolve_sample_type = lambda *_a, **_kw: SampleType.FULL
+    dspark._graph_variants_for_batch = lambda *_a, **_kw: ()
+    assert dspark._agree_graph_shape(dspark_batch, True, frozenset(), key_tag=tag_b8) == (
+        False,
+        None,
+        None,
+    )
+    assert dspark_sent == [[1, 4, 8, 2, SampleType.FULL.value, tag_b8]]
+    dspark_peer = [1, 4, 8, 2, SampleType.FULL.value, tag_b8]
+    assert dspark._agree_graph_shape(dspark_batch, True, frozenset(), key_tag=tag_b8) == (
+        True,
+        SampleType.FULL,
+        (),
+    )
+
 
 def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step(
     monkeypatch: pytest.MonkeyPatch,

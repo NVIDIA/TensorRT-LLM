@@ -8,9 +8,37 @@ from collections.abc import Sequence
 
 import torch
 
-from .ops.ssm.gdp_replay_decode import gdp_replay_decode_op
+from .ops.ssm.gdp_replay_decode import gdp_replay_decode_op, replay_workspace_bytes
 
 _DEFAULT_WARMUP_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+
+
+def ensure_replay_workspace(
+    core,
+    tokens: int,
+    batch_size: int,
+    heads: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Return a reusable model-owned replay scratch buffer, growing outside graph capture."""
+    if batch_size <= 0:
+        return None
+    need = replay_workspace_bytes(tokens, batch_size, heads)
+    ws = getattr(core, "_gdp_replay_workspace", None)
+    if (
+        ws is not None
+        and ws.device == device
+        and ws.dtype == torch.uint8
+        and ws.ndim == 1
+        and ws.is_contiguous()
+        and ws.numel() >= need
+    ):
+        return ws
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+    ws = torch.empty(need, dtype=torch.uint8, device=device)
+    core._gdp_replay_workspace = ws
+    return ws
 
 
 def prepare_replay_weights(layer: dict, clamp=None) -> None:
@@ -52,6 +80,7 @@ def _replay(core, layer, projection, cache, decodes, metadata, out_buf=None):
         else projection.new_empty((projection.shape[0], value))
     )
     lower_bound = None if core.gdp_g_clamp_value is None else -abs(float(core.gdp_g_clamp_value))
+    workspace = ensure_replay_workspace(core, tokens, decodes, replay.spec.heads, projection.device)
     gdp_replay_decode_op(
         projection[:, value:conv_end],
         projection[:, conv_end : conv_end + (core.m + 1) * core.gdp_heads],
@@ -70,7 +99,7 @@ def _replay(core, layer, projection, cache, decodes, metadata, out_buf=None):
         cache.seed if replay.stochastic else None,
         core.gdp_dk**-0.5,
         int(replay.spec.flush_min),
-        replay.workspace,
+        workspace,
         projection[:, :value],
         layer["gdp_norm"],
         core.gdp_eps,
@@ -97,6 +126,13 @@ def warmup_replay_decode(
     if max_count == 0:
         replay.compiled_rows = True
         return
+    ensure_replay_workspace(
+        core,
+        max(replay.spec.allowed_tokens),
+        max_count,
+        replay.spec.heads,
+        projection.device,
+    )
     idle = (replay.idle_slots,) + (replay.idle_words,) * 4
     for width in replay.spec.allowed_tokens:
         rows = projection.new_zeros((max_count * width, projection.stride(0)))

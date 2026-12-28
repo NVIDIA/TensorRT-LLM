@@ -35,6 +35,12 @@ def _resolve_gdp_replay_op():
 _GDP_OP = _resolve_gdp_replay_op()
 
 
+def replay_workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
+    """Return scratch bytes required by the separate conv-to-GDP replay path."""
+    assert _GDP_OP is not None, "gdp_conv_replay_kernels is not available"
+    return int(_GDP_OP.workspace_bytes(tokens, batch_size, heads))
+
+
 def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
     val = x.float()
     return val * torch.rsqrt(val.square().sum(-1, keepdim=True) + 1e-6)
@@ -70,7 +76,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -134,7 +140,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -215,7 +221,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -223,10 +229,23 @@ class GdpReplayDecode(OpWrapper):
         out: torch.Tensor,
         launch_dependents: bool = True,
     ) -> None:
-        del rand_seed, workspace
+        del rand_seed
         assert conv_in.is_cuda and out.is_cuda and out.ndim == 4
         batch, tokens, heads, dv = out.shape
         assert 1 <= tokens <= _MAX_REPLAY_TOKENS
+        if workspace is not None:
+            assert (
+                workspace.is_cuda
+                and workspace.device == conv_in.device
+                and workspace.dtype == torch.uint8
+                and workspace.ndim == 1
+                and workspace.is_contiguous()
+                and workspace.data_ptr() % 128 == 0
+                and (
+                    _GDP_OP is None
+                    or workspace.numel() >= int(_GDP_OP.workspace_bytes(tokens, batch, heads))
+                )
+            )
         assert conv_in.shape[0] == batch * tokens and ab.shape[0] == batch * tokens
         assert (
             ab.stride(0) == conv_in.stride(0)
@@ -296,4 +315,4 @@ class GdpReplayDecode(OpWrapper):
 
 gdp_replay_decode_op = GdpReplayDecode()
 
-__all__ = ["GdpReplayDecode", "gdp_replay_decode_op"]
+__all__ = ["GdpReplayDecode", "gdp_replay_decode_op", "replay_workspace_bytes"]
