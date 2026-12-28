@@ -6,8 +6,10 @@ Bitwise equal to the family's `_qsa_paged_index_scores_qtile_kernel` (`only_visi
 columns at and past a row's visible block count are unspecified. A persistent CTA takes
 (64-row tile, `CHUNK_TILES` x 128-block chunk) items; per tile one tcgen05 MMA chain
 `D[block, 4 r + h]` (M 128, N 256, K 128, bf16 in, fp32 in tensor memory, two accumulators).
-Warps 9-10 gather q rows and keys with `cp.async` into a `STAGES`-slot SW128 ring, warp 8 issues
-the MMAs, warps 0-7 store the scores. A tile spanning several requests runs once per request.
+Warps 9-12 gather q rows and keys with `cp.async` into a `STAGES`-slot SW128 ring, warp 8 issues
+the MMAs, warps 0-7 store the scores. They stage a tile of one request's 64 rows in shared memory
+and store it with TMA boxes. Other tiles use masked scalar stores. A tile spanning several requests
+runs once per request.
 """
 
 from __future__ import annotations
@@ -43,22 +45,27 @@ QROWS = 64
 BN = QROWS * HEADS
 #: Compressed blocks a tile (the MMA's M).
 BM = 128
-#: Key ring slots (32 KB each); with the 64 KB query operand, ~192 KB of shared memory.
+#: Key ring slots (32 KB each); with the 64 KB query operand and the epilogue's 32 KB of staged
+#: boxes, ~226 KB of shared memory.
 STAGES = 4
 CHUNK_TILES = 8
 #: Epilogue warps: two per tensor-memory lane quadrant, each taking half the accumulator.
 EPI_WARPS = 8
 MMA_WARP = 8
 LOAD_WARP0 = 9
-LOAD_WARPS = 2
+LOAD_WARPS = 4
 #: Accumulator columns an epilogue thread loads at a time (8 rows x 4 heads).
 EPI_COLS = 32
+#: Rows one epilogue load covers: a warp stores them as one (32 blocks, EPI_ROWS rows) TMA box.
+EPI_ROWS = EPI_COLS // HEADS
+#: Staged boxes an epilogue warp holds: one for each of its loads of a tile (32 KB in all).
+OUT_BUFS = BN // 2 // EPI_COLS
 #: Items a CTA's metadata table holds (more: each role derives an item's metadata itself).
 MAX_ITEMS = 64
 THREADS = 32 * (EPI_WARPS + 1 + LOAD_WARPS)
 LOAD_THREADS = 32 * LOAD_WARPS
-#: Keys a page holds: one load thread's two token rows (`__init__`'s assert).
-KEYS_PER_PAGE = 2 * (LOAD_THREADS // 16)
+#: Keys a page holds (`__init__`'s assert): one token row a load thread.
+KEYS_PER_PAGE = LOAD_THREADS // 16
 
 
 @dsl_user_op
@@ -78,7 +85,7 @@ class _IndexScoresKernel:
         self.cr = compress_ratio
         self.kpp = tokens_per_block // compress_ratio  # keys a page
         assert BM % self.kpp == 0 and BM // self.kpp <= 32
-        assert self.kpp == KEYS_PER_PAGE, "a thread's keys: two token rows of each page"
+        assert self.kpp == KEYS_PER_PAGE, "a thread's key: one token row of each page"
         self.pages_per_tile = BM // self.kpp
 
     @cute.jit
@@ -137,6 +144,19 @@ class _IndexScoresKernel:
             meta_req: cute.struct.MemRange[Int32, MAX_ITEMS]
             sA: cute.struct.Align[cute.struct.MemRange[BF16, cute.cosize(a_layout)], 1024]
             sB: cute.struct.Align[cute.struct.MemRange[BF16, cute.cosize(b_layout)], 1024]
+            sOut: cute.struct.Align[
+                cute.struct.MemRange[Float32, 32 * EPI_ROWS * OUT_BUFS * EPI_WARPS], 1024
+            ]
+
+        # The epilogue's TMA store: the score table viewed as (block, row), one box = a warp's
+        # 32 blocks of `EPI_ROWS` rows, staged unswizzled (a row's blocks in 128 contiguous bytes).
+        m_out = cute.make_tensor(out, cute.make_layout((width, rows), stride=(1, out_stride)))
+        tma_atom_out, tma_out = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileS2GOp(),
+            m_out,
+            cute.make_layout((32, EPI_ROWS), stride=(1, 32)),
+            (32, EPI_ROWS),
+        )
 
         self.shared_storage = SharedStorage
         self.kernel(
@@ -144,6 +164,8 @@ class _IndexScoresKernel:
             mma_acc,
             a_layout,
             b_layout,
+            tma_atom_out,
+            tma_out,
             q,
             cache,
             table,
@@ -253,6 +275,8 @@ class _IndexScoresKernel:
         mma_acc: cute.TiledMma,
         a_layout: cute.ComposedLayout,
         b_layout: cute.ComposedLayout,
+        tma_atom_out: cute.CopyAtom,
+        tma_out: cute.Tensor,
         q: cute.Pointer,
         cache: cute.Pointer,
         table: cute.Pointer,
@@ -422,6 +446,9 @@ class _IndexScoresKernel:
             self.epilogue_role(
                 thr,
                 tmem_ptr,
+                tma_atom_out,
+                tma_out,
+                storage.sOut.data_ptr(),
                 tidx,
                 lane,
                 bid,
@@ -443,7 +470,7 @@ class _IndexScoresKernel:
             )
             tmem_users.arrive_and_wait()
 
-    # ------------------------------------------------------------------ loaders (warps 9-10)
+    # ------------------------------------------------------------------ loaders (warps 9-12)
     @cute.jit
     def load_role(
         self,
@@ -546,8 +573,8 @@ class _IndexScoresKernel:
                             )
                         cute.arch.mbarrier_wait(k_empty + ring, ring_phase)
                         full = b0 + BM <= hi
-                        # Key m = kq + kstep * it: page it // 2 (a broadcast shuffle), token row
-                        # kq + kstep * (it % 2); only a partial tile tests the bound per key.
+                        # Key m = kq + kstep * it: page it (a broadcast shuffle), token row kq;
+                        # only a partial tile tests the bound per key.
                         sbase = ring * (BM * DIM)
                         if full:
                             self.copy_keys(
@@ -613,8 +640,8 @@ class _IndexScoresKernel:
         for pp in cutlass.range_constexpr(BM // self.kpp):
             pg = cute.arch.shuffle_sync(page, offset=pp)
             pbase = Int64(pg) * cache_stride_page
-            for par in cutlass.range_constexpr(2):
-                it = 2 * pp + par
+            for par in cutlass.range_constexpr(self.kpp // kstep):
+                it = (self.kpp // kstep) * pp + par
                 src = cute.make_tensor(
                     cache + cute.assume(pbase + toff[par], divby=8), cute.make_layout((8,))
                 )
@@ -728,6 +755,9 @@ class _IndexScoresKernel:
         self,
         thr,
         tmem_ptr,
+        tma_atom_out: cute.CopyAtom,
+        tma_out: cute.Tensor,
+        out_smem: cute.Pointer,
         tidx: Int32,
         lane: Int32,
         bid: Int32,
@@ -771,6 +801,23 @@ class _IndexScoresKernel:
         tLc = thr_load.partition_D(tCcAcc_c)
         mOut = cute.make_tensor(out, cute.make_layout((1 << 30,)))
         m = tLc[0][0]
+        # Each warp stages its loads in its own boxes (32 blocks x `EPI_ROWS` rows), one box a
+        # load of a tile, and stores each box with TMA.
+        warp = tidx // 32
+        sBox = cute.make_tensor(
+            out_smem,
+            cute.make_layout(
+                (32, EPI_ROWS, OUT_BUFS, EPI_WARPS),
+                stride=(1, 32, 32 * EPI_ROWS, 32 * EPI_ROWS * OUT_BUFS),
+            ),
+        )
+        tOsO, tOgO = cpasync.tma_partition(
+            tma_atom_out,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sBox, 0, 2),
+            cute.group_modes(cute.flat_divide(tma_out, (32, EPI_ROWS)), 0, 2),
+        )
         t = Int32(0)
         nmine = Int32(0)
         if bid < items:
@@ -804,39 +851,64 @@ class _IndexScoresKernel:
                         base = Int64(row0) * out_stride + b
                         cute.arch.mbarrier_wait(acc_full + ab, (t // 2) % 2)
                         _fence_after()
-                        for cc in cutlass.range_constexpr(BN // 2 // cols):
-                            rv = cute.make_rmem_tensor(tLc.shape, Float32)
-                            col0 = half * (BN // 2) + cc * cols
-                            cute.copy(
-                                load,
-                                cute.make_tensor(tL.iterator + ab * BN + col0, tL.layout),
-                                rv,
-                            )
-                            cute.arch.fence_view_async_tmem_load()
-                            if cutlass.const_expr(cc == BN // 2 // cols - 1):
-                                _fence_before()
-                                cute.arch.mbarrier_arrive(acc_empty + ab)
-                            r0 = half * (QROWS // 2) + cc * rpc
-                            for rr in cutlass.range_constexpr(rpc):
-                                val = (
-                                    self.head_sum(
-                                        rv[HEADS * rr],
-                                        rv[HEADS * rr + 1],
-                                        rv[HEADS * rr + 2],
-                                        rv[HEADS * rr + 3],
+                        if whole:
+                            box_b = (c0 + j * BM + m) // 32
+                            for cc in cutlass.range_constexpr(OUT_BUFS):
+                                # The box's previous store has read it.
+                                if lane == 0:
+                                    cute.arch.cp_async_bulk_wait_group(OUT_BUFS - 1, read=True)
+                                cute.arch.sync_warp()
+                                rv = self.load_scores(load, tL, tLc, ab, half, cc, acc_empty)
+                                for rr in cutlass.range_constexpr(rpc):
+                                    sBox[m % 32, rr, cc, warp] = self.score(rv, rr, scale)
+                                cute.arch.fence_view_async_shared()
+                                cute.arch.sync_warp()
+                                if lane == 0:
+                                    box_r = (row0 + half * (QROWS // 2) + cc * rpc) // EPI_ROWS
+                                    cute.copy(
+                                        tma_atom_out, tOsO[None, cc, warp], tOgO[None, box_b, box_r]
                                     )
-                                    * scale
-                                )
-                                r = r0 + rr
-                                if whole:
-                                    mOut[base + Int64(r) * out_stride] = val
-                                else:
+                                    cute.arch.cp_async_bulk_commit_group()
+                        else:
+                            for cc in cutlass.range_constexpr(OUT_BUFS):
+                                rv = self.load_scores(load, tL, tLc, ab, half, cc, acc_empty)
+                                r0 = half * (QROWS // 2) + cc * rpc
+                                for rr in cutlass.range_constexpr(rpc):
+                                    r = r0 + rr
                                     if r >= s:
                                         if r < e:
                                             if b < sVis[r]:
-                                                mOut[base + Int64(r) * out_stride] = val
+                                                mOut[base + Int64(r) * out_stride] = self.score(
+                                                    rv, rr, scale
+                                                )
                         t = t + 1
                     s = e
+        # No store reads the boxes when the CTA retires.
+        if lane == 0:
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+    @cute.jit
+    def load_scores(self, load, tL, tLc, ab: Int32, half: Int32, cc: cutlass.Constexpr, acc_empty):
+        """Load `cc` of accumulator `ab`'s half `half`: the thread's block, `EPI_ROWS` rows x 4
+        heads. The tile's last load releases the accumulator to the MMA warp."""
+        rv = cute.make_rmem_tensor(tLc.shape, Float32)
+        col0 = half * (BN // 2) + cc * EPI_COLS
+        cute.copy(load, cute.make_tensor(tL.iterator + ab * BN + col0, tL.layout), rv)
+        cute.arch.fence_view_async_tmem_load()
+        if cutlass.const_expr(cc == OUT_BUFS - 1):
+            _fence_before()
+            cute.arch.mbarrier_arrive(acc_empty + ab)
+        return rv
+
+    @cute.jit
+    def score(self, rv, rr: cutlass.Constexpr, scale: Float32):
+        """Row `rr` of a load: the scaled head sum."""
+        return (
+            self.head_sum(
+                rv[HEADS * rr], rv[HEADS * rr + 1], rv[HEADS * rr + 2], rv[HEADS * rr + 3]
+            )
+            * scale
+        )
 
 
 _COMPILED: dict = {}

@@ -67,7 +67,7 @@ from tensorrt_llm._torch.visual_gen.models.flux3.sm120_nvfp4 import (
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -553,6 +553,8 @@ class Flux3Attention(Attention):
         )
         # Set by post_load_weights when the static NVFP4 Q/K/V can run fused on Prims-TS.
         self.prims_ts_qkv: Optional[PrimsTsQKV] = None
+        vgm = config.visual_gen_mapping
+        self._ulysses_size = vgm.ulysses_size if vgm is not None else 1
         if self.tp_size > 1:
             # The block all-reduces the attention and MLP partial sums together.
             self.to_out = nn.ModuleList(
@@ -653,9 +655,27 @@ class Flux3Attention(Attention):
                 return None
             return 0, grouped_lengths[sample]
 
+        def tags(sample: int, length: int) -> Union[Modality, Tensor]:
+            # Ulysses gathers the [image | text] shards of all ranks in rank order.
+            if grouped_lengths is not None and grouped_lengths[sample] == 0:
+                return Modality.TEXT
+            span = grouped(sample, length)
+            if span is None:
+                return Modality.VISUAL
+            return modality_tags(
+                *[(Modality.VISUAL, span[1]), (Modality.TEXT, length - span[1])]
+                * self._ulysses_size,
+                device=q.device,
+            )
+
         if sample_bounds is None:
             return self._attn_impl(
-                q, k, v, timestep=timestep, grouped_tokens=grouped(0, q.shape[1])
+                q,
+                k,
+                v,
+                timestep=timestep,
+                grouped_tokens=grouped(0, q.shape[1]),
+                token_tags=tags(0, q.shape[1]),
             )
         if q.shape[0] == 1 and len(sample_bounds) > 1:
             length = sample_bounds[0][1]
@@ -673,6 +693,7 @@ class Flux3Attention(Attention):
                     *(x.view(len(sample_bounds), length, x.shape[-1]) for x in (q, k, v)),
                     timestep=timestep,
                     grouped_tokens=grouped(0, length),
+                    token_tags=tags(0, length),
                 ).reshape_as(q)
         # HND backends take strided [B, H, S, D] views; the others need contiguous slices.
         layout = getattr(self.attn, "preferred_layout", AttentionTensorLayout.NHD)
@@ -693,6 +714,7 @@ class Flux3Attention(Attention):
                     v_sample,
                     timestep=timestep,
                     grouped_tokens=grouped(sample, end - start),
+                    token_tags=tags(sample, end - start),
                 )
         return output
 

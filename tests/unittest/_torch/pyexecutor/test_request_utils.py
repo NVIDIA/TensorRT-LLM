@@ -26,6 +26,9 @@ import torch
 from mpi4py import MPI
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    CONTROL_REQUEST_ID,
+    PROFILE_START_REQUEST_ID,
+    SHUTDOWN_REQUEST_ID,
     ExecutorRequestQueue,
     RequestQueueItem,
 )
@@ -1131,6 +1134,34 @@ def test_single_round_busy_iteration_sends_requests_and_py_objects_once():
     kind, payload = dist.calls[0]
     assert kind == "broadcast_or_none"
     assert payload == items
+
+
+@pytest.mark.parametrize("single_round", [True, False])
+def test_owner_broadcast_strips_prompt_before_serialization(single_round: bool) -> None:
+    dist = _SingleRoundDist(rank=0, supports=single_round)
+    broadcaster = RequestBroadcaster(dist, MagicMock(), prompts_to_owners=True)
+    tokens = np.arange(32_768, dtype=np.int32)
+    request = ExecutorRequest.adapt(trtllm.Request(input_token_ids=tokens, max_tokens=8))
+    request.inputs.conversation_params = ConversationParams(conversation_id="session")
+    request.inputs.prompt_trimmed_prefix = 128
+    controls = [
+        RequestQueueItem(2, is_canceled_request=True),
+        RequestQueueItem(CONTROL_REQUEST_ID, control_handler="test"),
+        RequestQueueItem(PROFILE_START_REQUEST_ID, profile_config={"num_steps": 5}),
+        RequestQueueItem(SHUTDOWN_REQUEST_ID),
+    ]
+    items = [RequestQueueItem(1, request), *controls]
+    assert broadcaster.broadcast(items) is items
+    assert dist.calls[-1][0] == ("broadcast_or_none" if single_round else "broadcast")
+    wire = pickle.dumps(dist.calls[-1][1])
+    assert len(wire) < tokens.nbytes
+    peer, *received_controls = pickle.loads(wire)
+    assert peer.request.num_input_tokens == 1
+    assert peer.num_input_tokens == len(tokens)
+    assert peer.request.py_conversation_params.conversation_id == "session"
+    assert peer.request.py_prompt_trimmed_prefix == 128
+    assert received_controls == controls
+    np.testing.assert_array_equal(request.get_input_token_ids_array(), tokens)
 
 
 def test_single_round_non_root_receives_payload_or_nothing():
@@ -2560,7 +2591,10 @@ def test_suppressed_response_preserves_pending_logprobs() -> None:
 
 
 @pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
-def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: str) -> None:
+@pytest.mark.parametrize("prompts_to_owners", [False, True])
+def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(
+    broadcast_kind: str, prompts_to_owners: bool
+) -> None:
     # Other ranks get the identity; first-stage TP ranks receive each chunk's
     # rows from TP rank 0 when it runs.
     from contextlib import nullcontext
@@ -2584,7 +2618,9 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
     transport.is_first_pp_rank, transport.is_last_pp_rank = True, False
     transport.pp_size = 2
     transport.tp_cp_broadcast.side_effect = lambda value, root: value
-    broadcaster = RequestBroadcaster(transport, SimpleNamespace(pause=nullcontext))
+    broadcaster = RequestBroadcaster(
+        transport, SimpleNamespace(pause=nullcontext), prompts_to_owners=prompts_to_owners
+    )
     with patch.dict("os.environ", {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}):
         assert broadcaster.broadcast(items, known_nonempty=True) is items
         if broadcast_kind == "single_round":
@@ -2600,6 +2636,7 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
     assert sent_calls
     for call in sent_calls:
         sent, sent_generation_only, cancel = pickle.loads(pickle.dumps(call.args[0]))
+        assert sent.request.num_input_tokens == (1 if prompts_to_owners else 3)
         peer = sent.request.inputs.prompt_embeds
         assert peer.embeds is None and peer.prefillable
         assert peer.digest == prompt_embeds.digest
