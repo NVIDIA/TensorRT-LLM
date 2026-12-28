@@ -2109,6 +2109,10 @@ class StoreHostDonor:
         node = reg.share.numa_node
         requested = reg.bytes
         reg.bytes = reg.bytes // EGM_ALIGN * EGM_ALIGN
+        if self._egm_stop is None and self.measured is not None and self._uncharged_seen():
+            # A donor of this job on the node already allocated memory its
+            # cgroup misses: allocate no more against that reading.
+            self.stop_lending("egm_uncharged")
         if self._egm_stop is not None:
             # Lending stops for good on this rank; the server keeps what it has.
             logger.warning(
