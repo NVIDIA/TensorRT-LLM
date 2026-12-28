@@ -323,6 +323,25 @@ def managed(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def disown(environ: MutableMapping[str, str], names: Collection[str]) -> None:
+    """Remove ``names`` from :data:`MANAGED_ENV` of ``environ``: the caller gave them their values.
+
+    A :func:`configure` of a child process then keeps these variables, also when a value is equal
+    to one that a :func:`configure` set (:func:`managed`).
+    """
+    try:
+        found = json.loads(environ.get(MANAGED_ENV) or "{}")
+    except ValueError:
+        return
+    if not isinstance(found, dict) or not any(name in found for name in names):
+        return
+    kept = {name: value for name, value in found.items() if name not in names}
+    if kept:
+        environ[MANAGED_ENV] = json.dumps(kept, sort_keys=True)
+    else:
+        environ.pop(MANAGED_ENV, None)
+
+
 def configure(
     environ: MutableMapping[str, str] | None = None,
     package_dir: Path | None = None,

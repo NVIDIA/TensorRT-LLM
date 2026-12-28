@@ -231,6 +231,9 @@ def _mpi_pool_worker_options(
                             or name in _NVCC_ENV_NAMES):
                     env[name] = value
     env.update(overrides)
+    # An override is the caller's own value, also when it is equal to the
+    # value that the kernel cache set: the workers keep it.
+    kernel_cache.disown(env, overrides)
     explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV in overrides)
     cache_root = env.get("TRTLLM_CACHE_DIR")
     unified_root = (os.path.join(os.path.expanduser(cache_root), "flashinfer")

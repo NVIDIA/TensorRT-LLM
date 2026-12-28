@@ -622,7 +622,8 @@ not: the slots are then under its `flashinfer` directory, that of
 `TRTLLM_KERNEL_CACHE_DIR` first. A `FLASHINFER_WORKSPACE_BASE` that still has
 the value that the kernel cache set, as in a child process, is not explicit:
 the slots are then under the `flashinfer` directory of `TRTLLM_KERNEL_CACHE_DIR`,
-or in that workspace without it. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
+or in that workspace without it. A cache variable in the environment overrides of
+an MPI pool is explicit, also when it has that value. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank
