@@ -70,6 +70,17 @@ def _mla_rope_mixing_off(monkeypatch):
     _set_mla_rope_mixing(monkeypatch, False)
 
 
+@pytest.fixture(autouse=True)
+def _determinism_env_off(monkeypatch):
+    """Isolate routing tests from inherited deterministic-mode environment variables."""
+    for name in (
+        "FORCE_DETERMINISTIC",
+        "FORCE_ATTENTION_KERNEL_DETERMINISTIC",
+        "FORCE_MOE_KERNEL_DETERMINISTIC",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _set_mla_rope_mixing(monkeypatch, on: bool) -> None:
     monkeypatch.setattr(mla_rope_hadamard, "mla_rope_hadamard_enabled", lambda: on)
 
@@ -177,6 +188,33 @@ def test_glm52_on_sm103_does_not_match():
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match=r"compute capability \(10, 3\)"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("tp", [4, 8, 16])
+@pytest.mark.parametrize(
+    "env_var",
+    ["FORCE_DETERMINISTIC", "FORCE_ATTENTION_KERNEL_DETERMINISTIC"],
+)
+def test_glm52_sm107_low_latency_declines_deterministic_mode(_on_sm107, monkeypatch, tp, env_var):
+    """Deterministic mode falls back to the built-in model across all sm107 TP sizes."""
+    mapping_kwargs = dict(world_size=tp, tp_size=tp, moe_ep_size=1, moe_tp_size=tp)
+    monkeypatch.setenv(env_var, "1")
+    config = _model_config(_glm52_config(), **mapping_kwargs)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match=rf"{env_var}=1"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+    monkeypatch.delenv(env_var, raising=False)
+    config = _model_config(_glm52_config(), **mapping_kwargs)
+    override = dict(env_overrides={env_var: "1"})
+    assert modeling_v2_resolve(config, _llm_args("auto", **override)) is None
+    with pytest.raises(ValueError, match=rf"{env_var}=1"):
+        modeling_v2_resolve(config, _llm_args("require", **override))
+
+    monkeypatch.setenv(env_var, "1")
+    config = _model_config(_glm52_config(), **mapping_kwargs)
+    cleared = dict(env_overrides={env_var: "0"})
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require", **cleared))) == _GLM52_TARGET
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
