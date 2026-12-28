@@ -60,6 +60,7 @@ from .beam_search import (
 from .finish_reasons import FinishReasonsHandler
 from .logprobs import LogProbsHandler, LogProbsState, LogProbsStateList, LogProbsStore
 from .ops.custom import fused_sample_from_logits, fused_sample_from_logits_with_probs
+from .ops.triton import selected_processed_logprobs
 from .ops.vanilla import greedy_search_sampling_batch
 from .penalties import PenaltyHandler, has_occurrence_penalty
 from .sampler_common import (
@@ -2193,8 +2194,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         batch_next_tokens_cuda_int = torch.empty(
             (logits_cuda.size(0), self.max_beam_width), device=cuda_device, dtype=token_dtype
         )
-        # Only processed logprobs need a full-vocabulary buffer. Raw logprobs
-        # are selected directly from logits; beam search uses its own history.
+        # Neither raw nor processed logprobs retain a full-vocabulary buffer:
+        # raw logprobs are selected directly from logits, processed logprobs are
+        # reduced per group into compact [rows, top_k] tensors before the group's
+        # probabilities are freed, and beam search uses its own history.
         reqs_indices_needing_raw_logprobs: list[int] = []
         reqs_indices_needing_raw_logits: list[int] = []
         num_logprobs_rows = 0
@@ -2212,13 +2215,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     reqs_indices_needing_raw_logits.append(req_idx)
                 if need_processed_logprobs[slot]:
                     num_logprobs_rows += num_generated_tokens
-        batch_processed_logprobs_cuda = (
-            torch.empty(
-                (num_logprobs_rows, logits_cuda.size(1)), device=cuda_device, dtype=torch.float32
-            )
-            if return_log_probs
-            else None
+        proc_top_k = self._log_probs.batch_max_topk_logprobs if return_log_probs else 0
+        processed_selected: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+            None
         )
+        if return_log_probs and num_logprobs_rows > 0:
+            processed_selected = (
+                torch.empty((num_logprobs_rows,), device=cuda_device, dtype=torch.float32),
+                torch.empty((num_logprobs_rows,), device=cuda_device, dtype=torch.int32),
+                torch.empty(
+                    (num_logprobs_rows, proc_top_k), device=cuda_device, dtype=torch.float32
+                ),
+                torch.empty((num_logprobs_rows, proc_top_k), device=cuda_device, dtype=torch.int32),
+            )
         reqs_indices_needing_processed_logprobs: list[int] = []
         batch_processed_logprobs_offset = 0
         batch_req_idx_offset_start = 0
@@ -2249,8 +2258,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
             group_temperature_cuda: torch.Tensor | None = None
             if group.mode is SamplingMode.GREEDY:
+                # Greedy processed logprobs are deterministic (0.0 at argmax, -inf elsewhere)
+                # so no full-vocab one-hot probability matrix is needed.
                 group_next_tokens_cuda, group_softmax_cuda = greedy_search_sampling_batch(
-                    group_logits_cuda, return_probs=group.needs_probs
+                    group_logits_cuda, return_probs=False
                 )
             elif group.mode is SamplingMode.SAMPLING:
                 group_slots_per_step = [
@@ -2272,8 +2283,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     stop_words_metadata_cuda = (
                         self._finish_reasons_handler.store.stop_words_metadata_cuda
                     )
+                # Beam-search requests with beam_width > 1 read logprobs from beam history,
+                # so only request probabilities from BeamSearchStep if a single-beam row needs them.
+                beam_needs_probs = group.needs_probs and any(
+                    requests[req_idx].py_beam_width == 1 for req_idx in group.req_indices
+                )
                 beam_step = BeamSearchStep.from_params(
-                    group.beam_params, cuda_device, return_probs=group.needs_probs
+                    group.beam_params, cuda_device, return_probs=beam_needs_probs
                 )
                 group_next_tokens_cuda, group_softmax_cuda = beam_step.sample(
                     group_logits_cuda,
@@ -2306,100 +2322,136 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
             # --- Processed logprobs: every request of a group with needs_probs wants them ---
             if group.needs_probs:
-                assert batch_processed_logprobs_cuda is not None
-                assert group_softmax_cuda is not None
-                assert group_softmax_cuda.dtype == torch.float32
                 reqs_indices_needing_processed_logprobs += group.req_indices
 
                 # Beam-search requests get theirs from the beam history instead,
-                # so gather logprobs only for the single-beam ones.
+                # so select logprobs only for the single-beam ones.
                 gather_processed_logprobs = (
                     [requests[req_idx].py_beam_width == 1 for req_idx in group.req_indices]
                     if self._use_beam_search
                     else None
                 )
-                proc_lp_temperature_cuda: torch.Tensor | None
+                group_steps_list = req_num_generated_tokens[group_req_indices].tolist()
                 if gather_processed_logprobs is None or all(gather_processed_logprobs):
-                    proc_lp_logits_cuda = group_logits_cuda
-                    proc_lp_softmax_cuda = group_softmax_cuda
-                    proc_lp_temperature_cuda = group_temperature_cuda
-                    if proc_lp_temperature_cuda is not None:
-                        proc_lp_temperature_cuda = proc_lp_temperature_cuda.unsqueeze(-1)
+                    selected_row_indices_cuda: torch.Tensor | None = None
+                    selected_count = sum(group_steps_list)
+                    selected_tokens_cuda = group_next_tokens_cuda[:, 0].contiguous()
+                    selected_temp_cuda = group_temperature_cuda
                 else:
-                    # Masked with an output size computed on the host, so that
-                    # selecting the rows does not sync with the device.
-                    proc_lp_group_steps = req_num_generated_tokens[group_req_indices]
-                    proc_lp_req_mask = torch.tensor(gather_processed_logprobs, dtype=torch.bool)
-                    proc_lp_step_mask_cuda = torch.repeat_interleave(
-                        proc_lp_req_mask.to(device=cuda_device, non_blocking=True),
-                        proc_lp_group_steps.to(device=cuda_device, non_blocking=True),
-                        output_size=cast(int, proc_lp_group_steps.sum().item()),
-                    ).unsqueeze(-1)
-                    proc_lp_steps_num_selected = cast(
-                        int,
-                        (proc_lp_req_mask.to(dtype=proc_lp_group_steps.dtype) * proc_lp_group_steps)
-                        .sum()
-                        .item(),
-                    )
-
-                    def _select_steps(t: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-                        selected = t.new_empty((proc_lp_steps_num_selected, *t.shape[1:]))
-                        torch.masked_select(t, mask, out=selected.view(-1))
-                        return selected
-
-                    proc_lp_logits_cuda = _select_steps(group_logits_cuda, proc_lp_step_mask_cuda)
-                    proc_lp_softmax_cuda = _select_steps(group_softmax_cuda, proc_lp_step_mask_cuda)
-                    proc_lp_temperature_cuda = None
-                    if group_temperature_cuda is not None:
-                        proc_lp_temperature_cuda = _select_steps(
-                            group_temperature_cuda, proc_lp_step_mask_cuda.squeeze(-1)
-                        ).unsqueeze(-1)
-
-                # Apply temperature and compute reconstruction in float32.
-                if proc_lp_temperature_cuda is not None:
-                    if (
-                        proc_lp_logits_cuda is group_logits_cuda
-                        or proc_lp_logits_cuda.dtype != torch.float32
+                    row_indices: list[int] = []
+                    cursor = 0
+                    for is_single_beam, n_steps in zip(
+                        gather_processed_logprobs, group_steps_list, strict=True
                     ):
-                        proc_lp_logits_cuda = proc_lp_logits_cuda / proc_lp_temperature_cuda
+                        if is_single_beam:
+                            row_indices.extend(range(cursor, cursor + n_steps))
+                        cursor += n_steps
+                    selected_count = len(row_indices)
+                    if selected_count > 0:
+                        selected_row_indices_cuda = torch.tensor(
+                            row_indices, dtype=torch.int64, pin_memory=prefer_pinned()
+                        ).to(device=cuda_device, non_blocking=True)
+                        selected_tokens_cuda = (
+                            group_next_tokens_cuda[:, 0]
+                            .index_select(0, selected_row_indices_cuda)
+                            .contiguous()
+                        )
+                        selected_temp_cuda = (
+                            group_temperature_cuda.index_select(0, selected_row_indices_cuda)
+                            if group_temperature_cuda is not None
+                            else None
+                        )
                     else:
-                        proc_lp_logits_cuda /= proc_lp_temperature_cuda
-                elif proc_lp_logits_cuda.dtype != torch.float32:
-                    proc_lp_logits_cuda = proc_lp_logits_cuda.to(torch.float32)
+                        selected_row_indices_cuda = None
+                        selected_tokens_cuda = group_next_tokens_cuda[:0, 0]
+                        selected_temp_cuda = None
 
-                # Reconstruct processed logprobs from softmax and logits
-                proc_lp_max_logits_cuda, proc_lp_max_logit_indices = proc_lp_logits_cuda.max(dim=-1)
-                # NB: The operations below could be fused using torch.compile (cf. Fusions) for performance.
-                proc_lp_renorm_offset_cuda = (
-                    proc_lp_softmax_cuda.gather(
-                        dim=1, index=proc_lp_max_logit_indices.unsqueeze(-1)
-                    )
-                    .log()
-                    .squeeze(-1)
-                    - proc_lp_max_logits_cuda
-                )
+                if selected_count > 0:
+                    assert processed_selected is not None
+                    offset_start = batch_processed_logprobs_offset
+                    offset_end = offset_start + selected_count
+                    batch_processed_logprobs_offset = offset_end
+                    out_vals, out_ranks, out_top_vals, out_top_toks = processed_selected
+                    if group.mode is SamplingMode.GREEDY:
+                        # Under greedy decoding only the argmax token has prob=1 (logprob=0),
+                        # and every other token has prob=0 (logprob=-inf).
+                        out_vals[offset_start:offset_end].zero_()
+                        out_ranks[offset_start:offset_end].zero_()
+                        if proc_top_k > 0:
+                            out_top_vals[offset_start:offset_end].fill_(float("-inf"))
+                            out_top_vals[offset_start:offset_end, 0].zero_()
+                            if proc_top_k > 1:
+                                # Pick distinct filler token IDs in [0, vocab) excluding argmax.
+                                cols = torch.arange(
+                                    proc_top_k - 1, device=cuda_device, dtype=torch.int32
+                                ).unsqueeze(0)
+                                argmax_i32 = selected_tokens_cuda.to(torch.int32).unsqueeze(1)
+                                fillers = torch.where(cols >= argmax_i32, cols + 1, cols)
+                                out_top_toks[offset_start:offset_end, 1:].copy_(fillers)
+                            out_top_toks[offset_start:offset_end, 0].copy_(selected_tokens_cuda)
+                    else:
+                        assert group_softmax_cuda is not None
+                        assert group_softmax_cuda.dtype == torch.float32
+                        if (
+                            group_logits_cuda.is_cuda
+                            and group_logits_cuda.stride(1) == 1
+                            and group_softmax_cuda.stride(1) == 1
+                        ):
+                            vals, ranks, top_vals, top_toks = selected_processed_logprobs(
+                                group_logits_cuda,
+                                group_softmax_cuda,
+                                selected_tokens_cuda,
+                                proc_top_k,
+                                temperatures=selected_temp_cuda,
+                                rows=selected_row_indices_cuda,
+                            )
+                            out_vals[offset_start:offset_end].copy_(vals)
+                            out_ranks[offset_start:offset_end].copy_(ranks)
+                            out_top_vals[offset_start:offset_end].copy_(top_vals)
+                            out_top_toks[offset_start:offset_end].copy_(top_toks)
+                        else:
+                            # Fallback for non-CUDA or non-unit-stride test tensors.
+                            src_logits = (
+                                group_logits_cuda.index_select(0, selected_row_indices_cuda)
+                                if selected_row_indices_cuda is not None
+                                else group_logits_cuda
+                            )
+                            src_probs = (
+                                group_softmax_cuda.index_select(0, selected_row_indices_cuda)
+                                if selected_row_indices_cuda is not None
+                                else group_softmax_cuda
+                            )
+                            scaled = (
+                                src_logits.float() / selected_temp_cuda.unsqueeze(-1)
+                                if selected_temp_cuda is not None
+                                else src_logits.float()
+                            )
+                            max_logits, max_indices = scaled.max(dim=-1)
+                            renorm = (
+                                src_probs.gather(dim=1, index=max_indices.unsqueeze(-1))
+                                .log()
+                                .squeeze(-1)
+                                - max_logits
+                            )
+                            scaled.add_(renorm.unsqueeze(-1))
+                            scaled.masked_fill_(src_probs == 0, float("-inf"))
+                            vals = scaled.gather(
+                                dim=1, index=selected_tokens_cuda.long().unsqueeze(-1)
+                            ).squeeze(-1)
+                            ranks = (
+                                scaled.greater(vals.unsqueeze(-1))
+                                .count_nonzero(dim=-1)
+                                .to(torch.int32)
+                            )
+                            top_vals, top_toks = torch.topk(scaled, k=proc_top_k, dim=-1)
+                            out_vals[offset_start:offset_end].copy_(vals)
+                            out_ranks[offset_start:offset_end].copy_(ranks)
+                            out_top_vals[offset_start:offset_end].copy_(top_vals)
+                            out_top_toks[offset_start:offset_end].copy_(top_toks)
+                # Drop group-scoped full-vocab tensors before the next group allocates.
+                del group_softmax_cuda
 
-                batch_processed_logprobs_offset_next = (
-                    batch_processed_logprobs_offset + proc_lp_max_logits_cuda.size(0)
-                )
-                proc_lp_dest_cuda_view = batch_processed_logprobs_cuda[
-                    batch_processed_logprobs_offset:batch_processed_logprobs_offset_next
-                ]
-                batch_processed_logprobs_offset = batch_processed_logprobs_offset_next
-                torch.add(
-                    proc_lp_logits_cuda,
-                    proc_lp_renorm_offset_cuda.unsqueeze(-1),
-                    out=proc_lp_dest_cuda_view,
-                )
-                # NB: In principle. copying and masking whole-vocab tensors could be avoided by storing:
-                #        -  the number of unmasked tokens 'nu'
-                #        -  r := log(max(probs)) - max(logits)
-                #   Later, processed logprobs can be reconstructed from logits _after_ applying
-                #   top-k: Add 'r' and mask smallest entries so that only min(k, nu) tokens remain.
-                #   Currently, this approach is not viable because various tie-breaking behaviors are
-                #   unspecified for several of the kernels involved.
-                proc_lp_dest_cuda_view.masked_fill_(proc_lp_softmax_cuda == 0, float("-inf"))
-
+            del group_logits_cuda
             batch_next_tokens_offset_start = batch_next_tokens_offset_end
             batch_req_idx_offset_start = batch_req_idx_offset_end
 
@@ -2418,7 +2470,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             raw_logprobs_logit_indices_cuda=batch_raw_logprob_indices_cuda,
             processed_logprobs_reqs_indices=reqs_indices_needing_processed_logprobs,
             processed_logprobs_end=batch_processed_logprobs_offset,
-            logprobs_cuda=batch_processed_logprobs_cuda,
+            processed_logprobs_selected=processed_selected,
         )
 
     def _unbatch_sampling_results(
