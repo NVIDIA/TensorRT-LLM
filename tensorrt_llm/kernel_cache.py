@@ -610,7 +610,8 @@ def _copied_units(directory: Path) -> dict[str, dict[str, str]]:
     except ValueError as error:
         raise StoreError(f"{path} is not a list of copied units: {error}") from error
     if not isinstance(found, dict) or not all(
-        isinstance(units, dict) and all(isinstance(digest, str) for digest in units.values())
+        isinstance(units, dict)
+        and all(isinstance(digest, str) and _SHA256.fullmatch(digest) for digest in units.values())
         for units in found.values()
     ):
         raise StoreError(f"{path} is not a list of copied units")
