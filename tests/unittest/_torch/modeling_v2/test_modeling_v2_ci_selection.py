@@ -297,18 +297,23 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
     """
     problems = []
     waived = set()
+    registry = repo / _PY / "models/__init__.py"
+    registry_imports = _imports(registry, repo) if registry.is_file() else []
+    if not registry.is_file():
+        problems.append(f"{registry.relative_to(repo)}: missing")
     for family_dir in _families(repo):
         routing = family_dir / "routing.py"
         where = routing.relative_to(repo)
+        prefix = f"{_MODELS_PACKAGE}.{family_dir.name}"
+        imported = any(name == prefix or name.startswith(prefix + ".") for name in registry_imports)
         if family_dir.name in _COMPONENT_ONLY_FAMILIES:
-            registry = repo / _PY / "models/__init__.py"
-            prefix = f"{_MODELS_PACKAGE}.{family_dir.name}"
-            imported = any(
-                name == prefix or name.startswith(prefix + ".") for name in _imports(registry, repo)
-            )
             if routing.exists() or imported:
                 problems.append(f"{where}: component-only exemption has routing or registration")
             continue
+        if not imported:
+            problems.append(
+                f"{registry.relative_to(repo)}: does not import {family_dir.name}'s routing module"
+            )
         if not routing.is_file():
             problems.append(f"{where}: missing")
             continue
@@ -662,3 +667,32 @@ def test_feature_decorators_are_on_innermost_step_targets(repo: Path = _REPO):
                             f"@{name} without being listed in step_targets"
                         )
     assert not offenders, "\n".join(offenders)
+
+
+def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path):
+    """An unregistered family in ``models/__init__.py`` fails routing validation."""
+    models_root = tmp_path / _PY / "models"
+    family_dir = models_root / "sample_family"
+    target_dir = family_dir / "sample_target"
+    target_dir.mkdir(parents=True)
+    (models_root / "__init__.py").write_text("", encoding="utf-8")
+    (family_dir / "__init__.py").write_text("", encoding="utf-8")
+    (target_dir / "modeling.py").write_text("class SampleModel:\n    pass\n", encoding="utf-8")
+    (family_dir / "routing.py").write_text(
+        '@routes("SampleForCausalLM")\n'
+        "def route(*args):\n"
+        "    from .sample_target.modeling import SampleModel\n"
+        "    return SampleModel\n",
+        encoding="utf-8",
+    )
+    acc_dir = tmp_path / _ACC / "sample_family" / "sample_target"
+    acc_dir.mkdir(parents=True)
+    (acc_dir / "test_accuracy.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="models/__init__.py"):
+        test_every_routed_target_has_accuracy_tests(tmp_path)
+
+    (models_root / "__init__.py").write_text(
+        "from .sample_family import routing as sample_family_routing\n", encoding="utf-8"
+    )
+    test_every_routed_target_has_accuracy_tests(tmp_path)

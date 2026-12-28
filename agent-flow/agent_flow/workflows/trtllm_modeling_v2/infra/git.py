@@ -201,9 +201,9 @@ class CommitPolicy:
                 "spec, not the file"
             )
         for prefix in self.denied_paths:
-            if path.startswith(prefix):
+            if _path_matches(path, prefix):
                 return f"{path} is under {prefix}, which this run never commits (its own workspace)"
-        if self.allowed_paths and not any(path.startswith(p) for p in self.allowed_paths):
+        if self.allowed_paths and not any(_path_matches(path, p) for p in self.allowed_paths):
             return (
                 f"{path} is outside the paths this run may commit: {', '.join(self.allowed_paths)}"
             )
@@ -251,9 +251,27 @@ def _path_problem(entry: str) -> str:
 
 
 def _as_prefix(entry: str) -> str:
-    """A repo-relative prefix: a bare file name stays one; a directory gets its slash."""
+    """Normalize a repo-relative path entry, preserving a trailing slash for directories."""
     entry = entry.strip()
-    return entry if entry.endswith("/") or "." in entry.rsplit("/", 1)[-1] else entry + "/"
+    trailing = entry.endswith("/")
+    clean = entry.rstrip("/")
+    return f"{clean}/" if trailing and clean else clean
+
+
+def _path_matches(path: str, entry: str) -> bool:
+    """Whether repo-relative ``path`` matches ``entry`` on a path-segment boundary.
+
+    A trailing ``/`` matches paths strictly inside that directory. An entry without
+    a trailing ``/`` matches either that exact path or paths inside it when it names
+    a directory, never a sibling sharing only a string prefix.
+    """
+    path = path.lstrip("/")
+    entry = _as_prefix(entry)
+    if not entry:
+        return False
+    if entry.endswith("/"):
+        return path.startswith(entry)
+    return path == entry or path.startswith(entry + "/")
 
 
 def _relative_inside(path: Path, root: Path) -> str:

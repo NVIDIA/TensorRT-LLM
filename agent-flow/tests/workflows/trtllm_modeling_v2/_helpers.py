@@ -128,11 +128,14 @@ def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:
     )
     routing = root / catalog_paths.MODELING_V2_PACKAGE / "models" / "gpt_oss" / "routing.py"
     routing.write_text(
+        '@routes("GptOssForCausalLM")\n'
         "def route(*args):\n"
         "    from .gpt_oss_120b__sm_103__tp1.modeling import ModelingV2GptOss120bSm103Tp1\n"
         "    return ModelingV2GptOss120bSm103Tp1\n",
         encoding="utf-8",
     )
+    models_init = root / catalog_paths.MODELING_V2_PACKAGE / "models" / "__init__.py"
+    models_init.write_text("from .gpt_oss import routing as gpt_oss_routing\n", encoding="utf-8")
 
     refs = root / delivery.ACCURACY_REFERENCES_DIR
     refs.mkdir(parents=True)
@@ -150,8 +153,9 @@ def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:
     db = root / delivery.TEST_DB_DIR
     db.mkdir(parents=True)
     listed = generated.removeprefix("tests/integration/defs/")
+    unit_listed = catalog_paths.model_ops_tests_dir(TARGET_REL).removeprefix("tests/")
     (db / "l0_gb300.yml").write_text(
-        f"- condition: {{}}\n  tests:\n  - {listed}\n",
+        f"- condition: {{}}\n  tests:\n  - {listed}\n  - {unit_listed}\n",
         encoding="utf-8",
     )
     return root
