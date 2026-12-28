@@ -1458,7 +1458,7 @@ TRTLLM_NAMESPACE_END
     do                                                                                                                 \
     {                                                                                                                  \
         cudaError_t const _tllm_cuda_warn_err = (stat);                                                                \
-        if (TLLM_UNLIKELY(_tllm_cuda_warn_err != cudaSuccess))                                                         \
+        if (_tllm_cuda_warn_err != cudaSuccess) [[unlikely]]                                                           \
         {                                                                                                              \
             TLLM_LOG_WARNING(                                                                                          \
                 "CUDA error in %s (%s:%d): %s", #stat, __FILE__, __LINE__, cudaGetErrorString(_tllm_cuda_warn_err));   \

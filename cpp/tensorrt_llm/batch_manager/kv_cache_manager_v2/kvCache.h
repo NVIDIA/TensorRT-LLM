@@ -176,7 +176,7 @@ struct SeqBlock
     bool isCommitted() const noexcept
     {
         bool ret = treeBlock != nullptr;
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             // Committed blocks have one canonical beam; publication concerns reusable pages.
             // Request-private state stays uncommitted.

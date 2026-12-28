@@ -2320,7 +2320,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         }
 
         // Assert correct combined slot count.
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             for (LifeCycleId lc{0}; lc < numLc; ++lc)
             {
@@ -3831,7 +3831,7 @@ SharedPtr<Block> const& KvCache::_getTreeBlock(BlockOrdinal ordinal) const
     TLLM_CHECK_DEBUG(mBlocks[ordinal].isCommitted());
     auto const& ret = mBlocks[ordinal].treeBlock;
     TLLM_CHECK_DEBUG(ret);
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
 
         auto const& beamBlock = mBlocks[ordinal].pages[kDefaultBeamIndex];
@@ -4111,7 +4111,7 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
     //
     // Gated on the package's cached gDebug rather than TLLM_CHECK_DEBUG_WITH_INFO, whose
     // gate is an out-of-line call into another TU. This runs once per page per life cycle.
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         TLLM_CHECK_WITH_INFO(mBatch == nullptr || !mBatch->_publishInFlight(),
             "A publish is still reading the staged page indices of Batch row %d; call Batch::waitPublished() before "
@@ -4155,7 +4155,7 @@ Span<int const> KvCache::getBasePageIndices(LayerGroupId lgId, BeamIndex beamIdx
         },
         buf);
     // Cross-validate cached indices against freshly computed reference (mirrors Python lines ~350-354).
-    if (TLLM_UNLIKELY(gDebug) && isActive())
+    if (gDebug && isActive()) [[unlikely]]
     {
         auto ref = getAggregatedPageIndices(lgId, beamIdx);
         auto len = static_cast<size_t>(std::min(result.len, static_cast<int32_t>(ref.size())));
@@ -4419,7 +4419,7 @@ Span<int const> ScratchSlots::indices() const
             return {buf.data(), static_cast<int32_t>(mSlots.size())};
         },
         mIndices);
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         for (size_t i = 0; i < mSlots.size(); ++i)
         {

@@ -338,7 +338,7 @@ private:
     //! out-of-line call into another TU, which would undo size() being inline.
     void check() const
     {
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             TLLM_CHECK_WITH_INFO(
                 toSizeT(mLifeCycleList.size()) == mLifeCycleIdMap.size(), "corrupted life cycle registry");

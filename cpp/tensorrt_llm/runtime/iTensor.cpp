@@ -51,7 +51,7 @@ ITensor::UniquePtr ITensor::slice(SharedPtr tensor, Shape const& offsetDims, ITe
         offset += offsetDims.d[di] * strides.d[di];
     }
 
-    if (TLLM_LIKELY(offsetDims.nbDims > 0))
+    if (offsetDims.nbDims > 0) [[likely]]
     {
         TLLM_CHECK(offsetDims.d[offsetDims.nbDims - 1] + size <= shape.d[offsetDims.nbDims - 1]);
         offset += offsetDims.d[offsetDims.nbDims - 1] * strides.d[offsetDims.nbDims - 1];

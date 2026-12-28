@@ -144,7 +144,7 @@ void const* getCommSessionHandle();
     do                                                                                                                 \
     {                                                                                                                  \
         ncclResult_t r = cmd;                                                                                          \
-        if (TLLM_UNLIKELY(r != ncclSuccess))                                                                           \
+        if (r != ncclSuccess) [[unlikely]]                                                                             \
         {                                                                                                              \
             TLLM_THROW("Failed, NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(r));                  \
         }                                                                                                              \
@@ -270,7 +270,7 @@ TRTLLM_NAMESPACE_END
     do                                                                                                                 \
     {                                                                                                                  \
         nvmlReturn_t r = cmd;                                                                                          \
-        if (TLLM_UNLIKELY(r != NVML_SUCCESS))                                                                          \
+        if (r != NVML_SUCCESS) [[unlikely]]                                                                            \
         {                                                                                                              \
             TLLM_THROW("Failed, NVML error %s:%d '%s'\n", __FILE__, __LINE__,                                          \
                 tensorrt_llm::common::NVMLWrapper::getInstance()->nvmlErrorString(r));                                 \

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -605,7 +605,11 @@ public:
     //!
     void* data() override
     {
-        return TLLM_LIKELY(mSize > 0) ? mBuffer : nullptr;
+        if (mSize > 0) [[likely]]
+        {
+            return mBuffer;
+        }
+        return nullptr;
     }
 
     //!
@@ -614,7 +618,11 @@ public:
     //!
     [[nodiscard]] void const* data() const override
     {
-        return TLLM_LIKELY(mSize > 0) ? mBuffer : nullptr;
+        if (mSize > 0) [[likely]]
+        {
+            return mBuffer;
+        }
+        return nullptr;
     }
 
     //!

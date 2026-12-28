@@ -213,7 +213,7 @@ UncommittedPage::~UncommittedPage()
     //  - the slot at this position is null, CommittedPage, or this page itself (self-destruction).
     // The "p == this" condition is C++-specific: std::variant destroys the old value before
     // switching to monostate, so during destruction the slot still references this page.
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         bool const isSsm = manager->lifeCycles().isSsm(lifeCycle);
         if (!isSsm)

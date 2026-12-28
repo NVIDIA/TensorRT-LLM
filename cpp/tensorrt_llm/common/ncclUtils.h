@@ -62,7 +62,7 @@
     do                                                                                                                 \
     {                                                                                                                  \
         ncclResult_t const _tllm_nccl_warn_r = (cmd);                                                                  \
-        if (TLLM_UNLIKELY(_tllm_nccl_warn_r != ncclSuccess))                                                           \
+        if (_tllm_nccl_warn_r != ncclSuccess) [[unlikely]]                                                             \
         {                                                                                                              \
             TLLM_LOG_WARNING(                                                                                          \
                 "NCCL error in %s (%s:%d): %s", #cmd, __FILE__, __LINE__, ncclGetErrorString(_tllm_nccl_warn_r));      \
