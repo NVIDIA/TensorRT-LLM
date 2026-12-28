@@ -5947,13 +5947,13 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
                     assert writer.try_send([b"queued"])
                 with writer._lock:
                     session.notify_cancel()
-                assert receiver._sleep_tracker._live_cancels == {rid: {"ctx0"}}
+                assert receiver._sleep_tracker.cancels.live == {rid: {"ctx0"}}
                 writer.try_send = Mock(wraps=writer.try_send)
                 receiver.drain_rank_info_replies()
                 writer.try_send.assert_called_once_with(
                     [MessageType.CANCEL_SESSION, b"152", b"gen", b"0"]
                 )
-                assert not receiver._sleep_tracker._live_cancels
+                assert not receiver._sleep_tracker.cancels.live
                 session.notify_cancel()
                 assert KvCacheTransceiverV2._retirement_blocked(session)
                 receiver._request_sender_data("ctx0", b"next", b"token", writer=("ctx", 0))

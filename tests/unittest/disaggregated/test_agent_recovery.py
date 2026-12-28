@@ -399,6 +399,37 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         assert info.shared_ucx_progress is False
         assert "ctx0" in warning.call_args.args[0]
         assert "TRTLLM_NIXL_NUM_THREADS=0" in warning.call_args.args[0]
+        assert "refresh its registration" in warning.call_args.args[0]
+
+        receiver._refresh_registrations = set()
+        receiver._sender_ep_instance_map["healthy"] = SimpleNamespace(
+            shared_ucx_progress=True, sender_endpoints=["healthy0"]
+        )
+        assert receiver.begin_rank_info(params) is None
+        with receiver._sessions_lock, pytest.raises(RuntimeError, match="ctx-info"):
+            receiver.require_shared_progress_locked()
+        assert receiver._refresh_registrations == {"ctx-info"}
+        assert receiver._sender_ep_instance_map["ctx-info"] is info
+
+        # Restart CTX at the same bootstrap address and writer port.
+        patch.setattr(sender, "_shared_ucx_progress", True)
+        patch.setattr(sender._registrar.self_rank_info, "instance_name", "upgraded")
+        original = info
+        info = SimpleNamespace(instance_name="upgraded", sender_endpoints=["ctx0"])
+        if late:
+            attempt = receiver.begin_rank_info(params)
+            assert attempt is not None
+            try:
+                assert attempt.wait() is info
+            finally:
+                attempt.release()
+        else:
+            assert receiver._get_sender_info(params) is info
+        assert info.shared_ucx_progress and not receiver._refresh_registrations
+        assert receiver.begin_rank_info(params) is None
+        with receiver._sessions_lock:
+            receiver.require_shared_progress_locked()
+        info = original
 
     for version, descriptor in enumerate((b"first", b"second"), start=1):
         receiver._kv_binding_version = version
@@ -489,17 +520,19 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         receiver.clear_session(73)
     else:
         tracker.quiesced(74, 0)
-    tracker.reap_dealers(receiver, force=True)
+    receiver.reap_dealers(force=True)
     old_route.stop.assert_not_called()
     if late:
         tracker.quiesced(74, 0)
     else:
         receiver.clear_session(73)
-    receiver._sender_ep_instance_map["shared"] = SimpleNamespace(sender_endpoints=["ctx0"])
-    tracker.reap_dealers(receiver, force=True)
+    receiver._sender_ep_instance_map["shared"] = SimpleNamespace(
+        instance_name="shared", sender_endpoints=["ctx0"]
+    )
+    receiver.reap_dealers(force=True)
     old_route.stop.assert_not_called()
-    del receiver._sender_ep_instance_map["shared"]
-    tracker.routes_changed()
+    with receiver._sessions_lock:
+        receiver.invalidate_sender_locked("shared", "ctx0")
     receiver.drain_rank_info_replies()
     old_route.stop.assert_called_once()
     assert set(receiver._dealers) == {"ctx-next"}
@@ -1465,6 +1498,8 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
             _shutdown_requested=False,
             _ownership_poisoned=None,
             _sleep_tracker=SleepWriterTracker(),
+            reap_dealers=Mock(),
+            require_shared_progress_locked=Mock(),
             _sender_ep_instance_map={},
             _fabric_export_lock=threading.Lock(),
             _registrar=SimpleNamespace(self_rank_info=SimpleNamespace(fabric_export=None)),
@@ -1678,10 +1713,10 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     assert not proven_rx._receiver._sleep_tracker
 
     cancelled = _make_rx(transfer.AgentResult.FAILED, cancel_before_close=True)._receiver
-    assert not cancelled._sleep_tracker._live_cancels
+    assert not cancelled._sleep_tracker.cancels.live
     assert cancelled._sleep_tracker.pending
     assert cancelled._dealers["ctx"].try_send.call_count == (1 if initial_cancel_queued else 2)
-    assert bool(cancelled._sleep_tracker._unsent) == (not initial_cancel_queued)
+    assert bool(cancelled._sleep_tracker.cancels.closed) == (not initial_cancel_queued)
 
     unproven_rx = _make_rx(transfer.AgentResult.FAILED)
     receiver = unproven_rx._receiver
@@ -1689,7 +1724,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     receiver._registrations = {}
     receiver._dealers["ctx"].try_send.return_value = True
     receiver.drain_rank_info_replies()
-    receiver._sleep_tracker._next_service_retry = 0
+    receiver._sleep_tracker.cancels._next_retry = 0
     receiver.drain_rank_info_replies()
     assert receiver.send_cancel_to_senders.call_count == (1 if initial_cancel_queued else 2)
     if not initial_cancel_queued:
@@ -1851,7 +1886,9 @@ def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
 
     tracker = SleepWriterTracker()
     sender = SimpleNamespace(instance_name="old", sender_endpoints=["ctx0", "ctx1"])
-    receiver = SimpleNamespace(
+    receiver = object.__new__(transfer.Receiver)
+    receiver.__dict__.update(
+        _shutdown=True,
         _rank_info_auth_key=b"key",
         _sessions_lock=threading.Lock(),
         _sender_ep_instance_map={"bootstrap": sender},
@@ -1897,6 +1934,7 @@ def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
     assert set(dealers) == {"ctx0"}
     assert set(tracker.pending) == {(3, 1)}
     assert not receiver._sender_ep_instance_map
+    assert receiver._reap_at == 0.0
     for dealer in dealers.values():
         dealer.stop.assert_called_once()
 
@@ -1938,6 +1976,8 @@ def test_sleep_refuses_exported_kv_fabric(worker, monkeypatch):
         _sessions={},
         _ownership_poisoned=None,
         _sleep_tracker=SleepWriterTracker(),
+        reap_dealers=Mock(),
+        require_shared_progress_locked=Mock(),
         _sender_ep_instance_map={},
         _sleep_fenced=False,
     )
@@ -2058,6 +2098,8 @@ def _make_sleep_worker(
             _shutdown_requested=False,
             _ownership_poisoned=None,
             _sleep_tracker=SleepWriterTracker(),
+            reap_dealers=Mock(),
+            require_shared_progress_locked=Mock(),
             _sender_ep_instance_map={},
             _fabric_export_lock=threading.Lock(),
             _registrar=SimpleNamespace(self_rank_info=SimpleNamespace(fabric_export=None)),

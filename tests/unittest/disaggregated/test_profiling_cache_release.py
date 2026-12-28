@@ -15,7 +15,7 @@ from tensorrt_llm._torch.disaggregation.native.kv_sleep import (
     KvTransportSleepAdapter,
     SleepWriterTracker,
 )
-from tensorrt_llm._torch.disaggregation.native.transfer import Sender, TransferWorker
+from tensorrt_llm._torch.disaggregation.native.transfer import Receiver, Sender, TransferWorker
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import MemoryRegionLifecycle
 
@@ -209,9 +209,16 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     with pytest.raises(RuntimeError, match="KV sleep was not enabled"):
         worker.prepare_sleep()
     worker._receiver._sleep_tracker = SleepWriterTracker()
+    worker._receiver._refresh_registrations = set()
+    worker._receiver.require_shared_progress_locked = (
+        Receiver.require_shared_progress_locked.__get__(worker._receiver)
+    )
     with pytest.raises(RuntimeError, match="TRTLLM_NIXL_NUM_THREADS=0.*ctx"):
         worker.prepare_sleep()
+    assert worker._receiver._refresh_registrations == {"ctx"}
+    assert not sender._sleep_fenced and not worker._receiver._sleep_fenced
     peer.shared_ucx_progress = True
+    worker._receiver._refresh_registrations.clear()
     transceiver.kv_transfer_timeout_ms = 60000
     for attr in (
         "_send_sessions",
@@ -319,8 +326,15 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     assert worker._receiver._kv_binding_version == 1
     assert worker._receiver._refresh_registrations == {"ctx"}
     assert sender._sleep_fenced
-    worker.resume_transfers()
-    assert not sender._sleep_fenced
+    transceiver._mapping = SimpleNamespace(rank=0, world_size=2)
+    transceiver._instance_name = "gen"
+    local = participant.wake_endpoints()
+    for records in ([local], [local, local], [local, (1, "gen", 0)], [local, (1, "other", 1)]):
+        with pytest.raises(RuntimeError, match="mismatched KV registration"):
+            participant.publish_wake_endpoints(records)
+        assert sender._sleep_fenced and worker._receiver._sleep_fenced
+    participant.publish_wake_endpoints([(1, "gen", 1), local])
+    assert not sender._sleep_fenced and not worker._receiver._sleep_fenced
 
 
 def test_only_result_sends_retry_interruptibly() -> None:

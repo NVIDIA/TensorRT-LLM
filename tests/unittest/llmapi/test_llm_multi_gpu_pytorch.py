@@ -471,6 +471,11 @@ def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
                 backend="NIXL",
                 transceiver_runtime="PYTHON",
                 kv_cache_bounce_size_mb=bounce_mb,
+                # Matching TP layouts can pack all layers into one block descriptor.
+                agent_bounce_params={
+                    "min_descriptor_count": "1",
+                    "max_average_descriptor_size": f"{bounce_mb}MB",
+                } if bounce_mb else None,
                 enable_kv_sleep=enable_sleep),
             sleep_config=sleep if enable_sleep else None,
         )

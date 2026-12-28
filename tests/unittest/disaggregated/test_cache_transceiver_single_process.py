@@ -2158,7 +2158,10 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
 
 
 @pytest.mark.timeout(90)
-def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("bounce_mb", [0, 32])
+def test_kv_transfer_after_sleep_with_resident_peer(
+    monkeypatch: pytest.MonkeyPatch, bounce_mb: int
+) -> None:
     """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
     from tensorrt_llm._torch.disaggregation.native import transfer
     from tensorrt_llm._torch.virtual_memory import RestoreMode
@@ -2169,7 +2172,15 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
         _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
     ]
     config = CacheTransceiverConfig(
-        backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=0
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=bounce_mb,
+        agent_bounce_params={
+            "min_descriptor_count": "1",
+            "max_average_descriptor_size": "1MB",
+        }
+        if bounce_mb
+        else None,
     )
     config._rank_info_auth_key = os.urandom(32)
     with ExitStack() as cleanup:
@@ -2249,12 +2260,17 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
                 _init_pool_data_v2([ctx_manager], 1, False, seed_base=unique_id)
                 _init_pool_data_v2([gen_manager], 1, False, fill_random=False)
                 torch.cuda.synchronize()
+                if bounce_mb:
+                    ctx_agent = ctx._transfer_worker._agent
+                    before = ctx_agent.bounce_submit_count
                 gen.request_and_receive_async(gen_req)
                 ctx.respond_and_send_async(ctx_req)
                 sent = ctx.check_context_transfer_status(None, mark_complete=True)
                 received = gen.check_gen_transfer_status(None)
                 assert sent.completed_request_ids == [unique_id], sent
                 assert received.completed_request_ids == [unique_id], received
+                if bounce_mb:
+                    assert ctx_agent.bounce_submit_count > before, ctx_agent.bounce_reject_counts
                 # Rediscover once per binding, on first use after each remap.
                 assert fetch.call_count == min(iteration + 1, 3)
                 torch.testing.assert_close(

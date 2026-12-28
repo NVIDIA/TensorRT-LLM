@@ -967,6 +967,7 @@ class _SessionQuiescence:
 # finish after the writer drained before the process fail-stops.
 _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 _SLEEP_DRAIN_TIMEOUT_S = 5.0
+_DEALER_REAP_INTERVAL_S = 0.25
 
 
 class _ResultDealer(ZMQMessenger):
@@ -5203,6 +5204,7 @@ class Receiver(ReceiverBase):
     _fabric_export_done = True
     _kv_binding_version = 0
     _sleep_tracker: SleepWriterTracker | None = None
+    _reap_at: float | None = None
     _sleep_fenced = False
 
     def __init__(
@@ -5309,7 +5311,7 @@ class Receiver(ReceiverBase):
         with self._sessions_lock:
             self._sessions.pop(unique_rid, None)
             if self._sleep_tracker is not None:
-                self._sleep_tracker.forget_live_cancels(unique_rid)
+                self._sleep_tracker.cancels.forget_live(unique_rid)
 
     def _get_ownership_admission_lock(self) -> threading.Lock:
         lock = getattr(self, "_ownership_admission_lock", None)
@@ -5665,6 +5667,57 @@ class Receiver(ReceiverBase):
             self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return self._dealers[endpoint]
 
+    def require_shared_progress_locked(self) -> None:
+        """Refuse sleep until each incompatible context peer registers again."""
+        incompatible = [
+            endpoint
+            for endpoint, peer in self._sender_ep_instance_map.items()
+            if not peer.shared_ucx_progress
+        ]
+        if incompatible:
+            # Recheck on the next request without dropping routes used by old writers.
+            self._refresh_registrations.update(incompatible)
+            raise RuntimeError(
+                "KV sleep requires TRTLLM_NIXL_NUM_THREADS=0 on every context peer. "
+                f"Peers {incompatible[:8]} did not confirm shared UCX progress. "
+                "Retry release after a request registers each upgraded peer."
+            )
+
+    def invalidate_sender_locked(self, instance: str, endpoint: str) -> None:
+        """Drop only mappings to the replaced writer while holding the sessions lock."""
+        for bootstrap, peer in list(self._sender_ep_instance_map.items()):
+            if peer.instance_name == instance and endpoint in peer.sender_endpoints:
+                del self._sender_ep_instance_map[bootstrap]
+                self._reap_at = 0.0
+
+    def reap_dealers(self, *, force: bool = False) -> None:
+        """Close superseded request sockets on the executor thread after their last user."""
+        due = self._reap_at
+        if due is None or (not force and time.monotonic() < due):
+            return
+        # The probe thread can invalidate a mapping, but only the executor closes sockets.
+        with self._sessions_lock:
+            unused = set(self._dealers)
+            for peer in self._sender_ep_instance_map.values():
+                unused.difference_update(peer.sender_endpoints)
+            unmapped = len(unused)
+            if unused:
+                for rid, entry in self._sessions.items():
+                    session = self._resolve_session_entry(rid, entry)
+                    if session is not None:
+                        unused.difference_update(session._sender_endpoints)
+                assert self._sleep_tracker is not None
+                self._sleep_tracker.exclude_writer_endpoints(unused)
+            self._reap_at = (
+                time.monotonic() + _DEALER_REAP_INTERVAL_S if len(unused) < unmapped else None
+            )
+            retired = [self._dealers.pop(endpoint) for endpoint in unused]
+        for dealer in retired:
+            try:
+                dealer.stop()
+            except zmq.ZMQError as error:
+                logger.warning(f"Failed to close retired KV dealer at {dealer.endpoint}: {error}")
+
     def _cached_sender_info(self, info_endpoint: str) -> RankInfo | None:
         cached_rejection = self._incompatible_peers.get(info_endpoint)
         if cached_rejection is not None:
@@ -5690,11 +5743,30 @@ class Receiver(ReceiverBase):
         registration.acquire()
         return registration
 
+    def _retry_unsent_cancels(self, tracker: SleepWriterTracker) -> None:
+        batch = tracker.cancels.take_due()
+        if batch is None:
+            return
+        live, closed = batch
+        for rid, endpoints in live:
+            session = self._get_session(rid)
+            if session is not None:
+                with session.lock:
+                    session.notify_sleep_cancel_locked(endpoints, tracker)
+        for key, cancel in closed:
+            sent = self.send_cancel_to_senders(
+                key[0],
+                cancel.endpoints,
+                nonblocking=True,
+                receiver_identity=cancel.receiver_identity,
+            )
+            tracker.defer_unsent((key,), cancel.endpoints - sent)
+
     def drain_rank_info_replies(self) -> None:
         """Progress abandoned registrations on the executor thread, without admission votes."""
         if self._sleep_tracker is not None:
-            self._sleep_tracker.retry_unsent(self)
-            self._sleep_tracker.reap_dealers(self)
+            self._retry_unsent_cancels(self._sleep_tracker)
+            self.reap_dealers()
         if self._registrations:
             for registration in list(self._registrations.values()):
                 registration.drain()
@@ -5727,7 +5799,7 @@ class Receiver(ReceiverBase):
             return PeerIncompatibleError(msg)
 
         if self._sleep_tracker is not None:
-            self._sleep_tracker.reap_dealers(self, force=True)
+            self.reap_dealers(force=True)
         # A restart can keep the bootstrap address while changing any sender port.
         # Rediscover on each sleep refresh, including retries after a timeout.
         sender_info = (
@@ -5890,16 +5962,18 @@ class Receiver(ReceiverBase):
                         if version:
                             raise PeerIncompatibleError(reason)
                         logger.warning(
-                            f"{reason} Transfers can continue but KV release is blocked."
+                            f"{reason} Transfers can continue but KV release is blocked. "
+                            "After a refused release, send a request to the upgraded peer "
+                            "to refresh its registration before retrying release."
                         )
                     sender_info.shared_ucx_progress = missing_progress is None
                     if info_endpoint in self._sender_ep_instance_map:
-                        self._sleep_tracker.routes_changed()
+                        self._reap_at = 0.0
                 self._sender_ep_instance_map[info_endpoint] = sender_info
                 if getattr(self, "_refresh_registrations", None):
                     self._refresh_registrations.discard(info_endpoint)
             if self._sleep_tracker is not None:
-                self._sleep_tracker.reap_dealers(self, force=True)
+                self.reap_dealers(force=True)
             return sender_info
 
     def _fetch_sender_info(
@@ -7172,6 +7246,26 @@ class RxSession(RxSessionBase):
         with self.lock:
             return set(self._sender_endpoints)
 
+    def notify_sleep_cancel_locked(self, targets: set[str], tracker: SleepWriterTracker) -> None:
+        """Queue each live cancel once under the session lock, independently of drain proof."""
+        if self._closed:
+            return
+        targets = targets - self._cancelled_sender_endpoints
+        if not targets:
+            return
+        rid = self.disagg_request_id
+        receiver = self._receiver
+        rank = receiver._registrar.self_rank_info
+        # Pass the identity directly so the nonblocking send needs no session lookup.
+        sent = receiver.send_cancel_to_senders(
+            rid,
+            targets,
+            nonblocking=True,
+            receiver_identity=(rank.instance_name, rank.instance_rank),
+        )
+        self._cancelled_sender_endpoints.update(sent)
+        tracker.cancels.update_live(rid, targets, sent)
+
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
     ) -> None:
@@ -7192,7 +7286,7 @@ class RxSession(RxSessionBase):
                     isinstance(self._receiver, Receiver)
                     and self._receiver._sleep_tracker is not None
                 ):
-                    self._receiver._sleep_tracker.notify_live_locked(self, sender_endpoints)
+                    self.notify_sleep_cancel_locked(sender_endpoints, self._receiver._sleep_tracker)
                     return
             sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
@@ -7770,7 +7864,7 @@ class TransferWorker:
         if tracker is None:
             raise RuntimeError("KV sleep was not enabled for this transfer worker")
         tracker.check_overflow()
-        tracker.reap_dealers(self._receiver, force=True)
+        self._receiver.reap_dealers(force=True)
         with self._receiver._sessions_lock:
             peers = self._receiver._sender_ep_instance_map.values()
             fanout = max((len(peer.sender_endpoints) for peer in peers), default=0)
@@ -7840,18 +7934,13 @@ class TransferWorker:
                 raise RuntimeError("KV transfer worker has unretired transfer handles")
             if tracker:
                 tracker.wait_for_retirement(self._receiver, deadline)
-                tracker.reap_dealers(self._receiver, force=True)
+                self._receiver.reap_dealers(force=True)
             with self._receiver._sessions_lock:
                 if tracker:
                     raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
                 if getattr(self._receiver, "_registrations", None):
                     raise RuntimeError("KV transfer worker has unretired rank registrations")
-                for endpoint, peer in self._receiver._sender_ep_instance_map.items():
-                    if not peer.shared_ucx_progress:
-                        raise RuntimeError(
-                            "KV sleep requires TRTLLM_NIXL_NUM_THREADS=0 on every context peer. "
-                            f"Peer '{endpoint}' did not confirm shared UCX progress."
-                        )
+                self._receiver.require_shared_progress_locked()
                 if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
                     raise RuntimeError("KV transfer worker has unretired receives")
                 self._receiver._sleep_fenced = True
@@ -8358,7 +8447,7 @@ class TransferWorker:
                 # before requesting any writes into its registered regions.
                 receiver._sender_ep_instance_map.clear()
                 if getattr(receiver, "_sleep_tracker", None) is not None:
-                    receiver._sleep_tracker.routes_changed()
+                    receiver._reap_at = 0.0
                 receiver._refresh_registrations = set()
                 if receiver._kv_binding_version:
                     receiver._kv_binding_version += 1

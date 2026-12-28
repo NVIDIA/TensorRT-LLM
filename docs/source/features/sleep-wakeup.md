@@ -312,8 +312,13 @@ KV sleep is off by default. For a worker that releases KV memory, configure
 This requires the C++ NIXL agent with UCX. Upgrade context workers first and set
 `TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
 including resident peers. The sleeping worker checks its own setting at startup
-and each known context rank's progress mode before release. Weights-only sleep
-does not require this opt-in or a change to the default eight UCX threads.
+and each known context rank's progress mode before release. If a peer fails
+this check, restart it with shared UCX progress and route a request through
+its bootstrap address before retrying release. The request refreshes the
+peer's registration even if the address stayed the same.
+
+Weights-only sleep does not require this opt-in or a change to the default
+eight UCX threads.
 
 Leave `UCX_RCACHE_ENABLE` unset or set it to `n` on workers that release KV.
 The KV-sleep agent disables its UCX registration cache so exported CUDA file
