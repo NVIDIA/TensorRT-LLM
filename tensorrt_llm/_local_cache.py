@@ -691,7 +691,7 @@ def _read_entry(
                 os.path.join(src_dir, gname), rem_g, reg_stats[gname], min_age_s, now
             )
             if status is not None:
-                return status
+                return INCOMPLETE if status == _CHANGED else status
             if not gdata:
                 return INVALID
             group_read += len(gdata)
@@ -1226,8 +1226,8 @@ def _seed(
     deadline = t0 + time_cap_s
     stats: dict[str, int] = {"copied": 0, "present": 0, YOUNG: 0, INCOMPLETE: 0, INVALID: 0}
     try:
+        keys = sorted(os.listdir(src_root))
         src_real_root = os.path.realpath(src_root, strict=True)
-        keys = sorted(os.listdir(src_real_root))
     except OSError:
         stats["missing"] = 1
         return stats
@@ -1457,7 +1457,10 @@ def _record_publish_failure(
 
 
 def _has_traversable_dotdot(path: str) -> bool:
-    """Return True when ``path`` has no ``..`` or its prefix through the last ``..`` is a dir."""
+    """Return True when ``path`` has no ``..`` or its prefix through the last ``..`` is a dir.
+
+    Propagates target-wide errors (``EROFS``, ``EACCES``); other ``OSError`` failures return False.
+    """
     parts = path.split(os.sep)
     last_dd = max((i for i, p in enumerate(parts) if p == ".."), default=-1)
     if last_dd < 0:
@@ -1465,8 +1468,31 @@ def _has_traversable_dotdot(path: str) -> bool:
     prefix = os.sep.join(parts[: last_dd + 1]) or os.sep
     try:
         return stat.S_ISDIR(os.stat(prefix).st_mode)
-    except OSError:
+    except OSError as exc:
+        if exc.errno in _TARGET_WIDE_ERRNOS:
+            raise
         return False
+
+
+def _ensure_target_dir(target_root: str) -> None:
+    """Create ``target_root``, creating only ordinary segments after any literal ``..``."""
+    parts = target_root.split(os.sep)
+    last_dd = max((i for i, p in enumerate(parts) if p == ".."), default=-1)
+    if last_dd < 0:
+        os.makedirs(target_root, exist_ok=True)
+        return
+    cur = os.sep.join(parts[: last_dd + 1]) or os.sep
+    for part in parts[last_dd + 1 :]:
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.isdir(cur):
+            continue
+        try:
+            os.mkdir(cur)
+        except FileExistsError:
+            if not os.path.isdir(cur):
+                raise
 
 
 def _publish_pass(
@@ -1485,8 +1511,6 @@ def _publish_pass(
     Streams one candidate key at a time in random order.
     Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
-    if not _has_traversable_dotdot(target_root):
-        return 0
     try:
         keys = os.listdir(local_root)
     except OSError:
@@ -1494,6 +1518,8 @@ def _publish_pass(
     now = time.time() if now is None else now
     candidates = [k for k in keys if k not in done and not k.startswith(_SKIP_PREFIXES)]
     if not candidates:
+        return 0
+    if not _has_traversable_dotdot(target_root):
         return 0
     if len(candidates) > 1:
         _SHUFFLE_RNG.shuffle(candidates)
@@ -1560,7 +1586,7 @@ def _publish_pass(
             continue
         try:
             try:
-                os.makedirs(target_root, exist_ok=True)
+                _ensure_target_dir(target_root)
                 installed = _install_entry(entry, target_root, key)
             finally:
                 entry = None
@@ -1729,11 +1755,17 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
     shared_triton: str | None = None
     if shared_root and local_triton:
         try:
+            local_st = os.stat(local_triton)
             candidate = _resolve_shared_triton_dir(shared_root)
-            if not _has_traversable_dotdot(candidate):
-                raise FileNotFoundError(errno.ENOENT, "untraversable '..' prefix", candidate)
-            if os.path.realpath(candidate) != os.path.realpath(local_triton):
+            try:
+                target_st = os.stat(candidate)
+            except FileNotFoundError:
                 shared_triton = candidate
+            else:
+                if not stat.S_ISDIR(target_st.st_mode):
+                    raise NotADirectoryError(errno.ENOTDIR, "not a directory", candidate)
+                if (target_st.st_dev, target_st.st_ino) != (local_st.st_dev, local_st.st_ino):
+                    shared_triton = candidate
         except OSError as exc:
             _log(
                 f"WARNING: cannot resolve {_UNIFIED_CACHE_ROOT_ENV}={shared_root!r} ({exc!r}); "

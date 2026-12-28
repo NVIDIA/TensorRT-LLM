@@ -1532,28 +1532,32 @@ def test_local_cache_seed_hardlink_pool_and_budget(
     assert staged_old.exists() and staged_young.exists()
     # Deadline expiring after age stat skips deletion; once time allows, aged temp is removed.
     sweep_ticks = iter([0.0, 0.0, 2.0])
-    monkeypatch.setattr(_local_cache.time, "monotonic", lambda: next(sweep_ticks, 2.0))
-    _local_cache._sweep_pool_temps(str(pool_dir), lock_file, now, deadline=1.0)
-    monkeypatch.setattr(_local_cache.time, "monotonic", time.monotonic)
+    with monkeypatch.context() as mp:
+        mp.setattr(_local_cache.time, "monotonic", lambda: next(sweep_ticks, 2.0))
+        _local_cache._sweep_pool_temps(str(pool_dir), lock_file, now, deadline=1.0)
     assert staged_old.exists()
     _local_cache._sweep_pool_temps(str(pool_dir), lock_file, now)
     assert not staged_old.exists() and staged_young.exists()
 
     # Final inventory stat finishing past deadline raises _SeedDeadlineError instead of admitting.
+    one_file_inv = tmp_path / "one_file_inv"
+    one_file_inv.mkdir()
+    only_file = one_file_inv / "only.bin"
+    only_file.write_bytes(b"x" * 64)
     inv_ticks = [0.0]
     real_lstat_dl = os.lstat
 
     def _slow_last_lstat(path: str | os.PathLike[str], *a: Any, **kw: Any) -> os.stat_result:
         res = real_lstat_dl(path, *a, **kw)
-        inv_ticks[0] = 2.0
+        if str(path) == str(only_file):
+            inv_ticks[0] = 2.0
         return res
 
-    monkeypatch.setattr(_local_cache.time, "monotonic", lambda: inv_ticks[0])
-    monkeypatch.setattr(os, "lstat", _slow_last_lstat)
-    with pytest.raises(_local_cache._SeedDeadlineError):
-        _local_cache._node_cache_bytes(None, str(slot0), None, deadline=1.0)
-    monkeypatch.setattr(os, "lstat", real_lstat_dl)
-    monkeypatch.setattr(_local_cache.time, "monotonic", time.monotonic)
+    with monkeypatch.context() as mp:
+        mp.setattr(_local_cache.time, "monotonic", lambda: inv_ticks[0])
+        mp.setattr(os, "lstat", _slow_last_lstat)
+        with pytest.raises(_local_cache._SeedDeadlineError):
+            _local_cache._node_cache_bytes(None, str(one_file_inv), None, deadline=1.0)
 
     # Same-path key replacement between provenance snapshot and read never promotes wrong bytes.
     rep_dir = tmp_path / "rep_same_path"
@@ -1978,6 +1982,49 @@ def test_local_cache_publish_errors_unreadable_key_and_stale_temp_cleanup(
     )
     assert (target / "SO_RACE" / "cuda_utils.so").read_bytes() == new_so
 
+    # Replacing only the completion manifest mid-read misses pass 1 and publishes on pass 2.
+    marker_race = _make_triton_entry(local, "MARKER_ONLY_RACE")
+    grp_bytes = (marker_race / "__grp__k.json").read_bytes()
+    marker_swapped = [False]
+
+    def _swap_marker_only(path: str | os.PathLike[str], *a: Any, **kw: Any) -> Any:
+        if not marker_swapped[0] and str(path) == str(marker_race / "__grp__k.json"):
+            marker_swapped[0] = True
+            new_tmp = marker_race / "tmp.grp"
+            new_tmp.write_bytes(grp_bytes)
+            os.replace(new_tmp, marker_race / "__grp__k.json")
+            os.utime(marker_race / "__grp__k.json", (settled_ts, settled_ts))
+        return real_open_race(path, *a, **kw)
+
+    monkeypatch.setattr(_local_cache, "open", _swap_marker_only, raising=False)
+    assert (
+        _local_cache._publish_pass(
+            str(local),
+            str(target),
+            done,
+            settle_s=5.0,
+            now=now,
+            failures=failures,
+            invalid_markers=race_invalid,
+        )
+        == 0
+    )
+    monkeypatch.delattr(_local_cache, "open", raising=False)
+    assert marker_swapped[0] and "MARKER_ONLY_RACE" not in done
+    assert (
+        _local_cache._publish_pass(
+            str(local),
+            str(target),
+            done,
+            settle_s=5.0,
+            now=now + 10.0,
+            failures=failures,
+            invalid_markers=race_invalid,
+        )
+        == 1
+    )
+    assert (target / "MARKER_ONLY_RACE" / "__grp__k.json").is_file()
+
 
 def test_local_cache_publish_pass_bounds_memory(tmp_path: Path) -> None:
     local, target = tmp_path / "local", tmp_path / "shared"
@@ -2274,14 +2321,15 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
         for p in alias_grp["child_paths"].values()
     )
 
-    # 2b. Untraversable "<base>/missing/../store" skips shared sync without creating missing/.
+    # 2b. Permanently missing "<base>/missing/../store" never creates missing/ on poll or flush,
+    #     while transient ESTALE on a valid "alias/../store" defers without charging failures.
     unres_local = tmp_path / "local_unres"
     unres_shared = str(tmp_path / "missing" / ".." / "store")
     monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(unres_local))
     monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, unres_shared)
     try:
         assert _local_cache.setup() == str(unres_local / "worker-0")
-        assert _local_cache._publisher is None
+        pub_u = _local_cache._publisher
         _make_triton_entry(Path(os.environ["TRITON_CACHE_DIR"]), "UNRES_KEY")
         assert (
             _local_cache._publish_pass(
@@ -2289,6 +2337,10 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
             )
             == 0
         )
+        _local_cache.release_publisher(flush=True)
+        if pub_u is not None:
+            pub_u.thread.join(timeout=15.0)
+            assert not pub_u.thread.is_alive()
     finally:
         _local_cache.release_publisher()
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
@@ -2297,25 +2349,76 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
         os.close(_local_cache._held_locks.pop())
     _local_cache._managed_paths.clear()
     assert not (tmp_path / "missing").exists()
+    assert not (tmp_path / "store").exists()
 
-    # 2c. OSError from os.path.realpath on the shared alias warns and keeps the local slot.
+    dotdot_parent = tmp_path / "dd_parent"
+    dotdot_sub = dotdot_parent / "sub"
+    dotdot_sub.mkdir(parents=True)
+    dotdot_alias = tmp_path / "dd_alias"
+    os.symlink(dotdot_sub, dotdot_alias)
+    dotdot_target = f"{dotdot_alias}/../dd_store/triton"
+    dotdot_local = tmp_path / "dd_local"
+    _make_triton_entry(dotdot_local, "DD_KEY")
+    dd_done: set[str] = set()
+    dd_failures: dict[str, int] = {}
+    real_stat_dd = os.stat
+    stale_once = [True]
+
+    def _estale_dotdot_prefix(path: str | os.PathLike[str], *a: Any, **kw: Any) -> os.stat_result:
+        if stale_once[0] and str(path) == f"{dotdot_alias}/..":
+            stale_once[0] = False
+            raise OSError(errno.ESTALE, "transient stale prefix")
+        return real_stat_dd(path, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", _estale_dotdot_prefix)
+        assert (
+            _local_cache._publish_pass(
+                str(dotdot_local), dotdot_target, dd_done, settle_s=0.0, failures=dd_failures
+            )
+            == 0
+        )
+    assert not dd_failures and "DD_KEY" not in dd_done
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "stat",
+            lambda p, *a, **kw: (
+                (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied"))
+                if str(p) == f"{dotdot_alias}/.."
+                else real_stat_dd(p, *a, **kw)
+            ),
+        )
+        with pytest.raises(PermissionError):
+            _local_cache._publish_pass(
+                str(dotdot_local), dotdot_target, dd_done, settle_s=0.0, failures=dd_failures
+            )
+    assert (
+        _local_cache._publish_pass(
+            str(dotdot_local), dotdot_target, dd_done, settle_s=0.0, failures=dd_failures
+        )
+        == 1
+    )
+    assert (dotdot_parent / "dd_store" / "triton" / "DD_KEY" / "__grp__k.json").is_file()
+
+    # 2c. OSError from os.stat on the shared target during setup() warns and keeps the local slot.
     eio_local = tmp_path / "local_eio"
     monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(eio_local))
     monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(common_alias))
-    real_realpath = os.path.realpath
+    real_stat = os.stat
 
-    def _eio_on_alias(p: str | os.PathLike[str], *, strict: bool = False) -> str:
-        if str(p).startswith(str(common_alias)):
-            raise OSError(errno.EIO, "readlink failed")
-        return real_realpath(p, strict=strict)
+    def _eio_on_alias(path: str | os.PathLike[str], *a: Any, **kw: Any) -> os.stat_result:
+        if str(path) == str(common_alias / "triton"):
+            raise OSError(errno.EIO, "shared stat failed")
+        return real_stat(path, *a, **kw)
 
-    monkeypatch.setattr(os.path, "realpath", _eio_on_alias)
-    try:
-        assert _local_cache.setup() == str(eio_local / "worker-0")
-        assert _local_cache._publisher is None
-    finally:
-        monkeypatch.setattr(os.path, "realpath", real_realpath)
-        _local_cache.release_publisher()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", _eio_on_alias)
+        try:
+            assert _local_cache.setup() == str(eio_local / "worker-0")
+            assert _local_cache._publisher is None
+        finally:
+            _local_cache.release_publisher()
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
     while len(_local_cache._held_locks) > base_locks:
