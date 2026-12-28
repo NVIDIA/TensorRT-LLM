@@ -31,7 +31,7 @@ from tensorrt_llm.quantization.utils.fp4_utils import (
     shuffle_matrix_sf_a)
 
 # NOTE: Some tests in this file are deprecated and skipped. They are now covered by the
-# unified MoE test framework in tests/unittest/_torch/moe/test_moe_impl.py
+# unified MoE test framework in tests/unittest/_torch/moe/impls/test_moe_impl.py
 # and test_moe_module.py. Add new MoE tests there instead of here.
 
 
@@ -723,7 +723,7 @@ def are_groups_valid(top_k_groups, n_groups):
 
 @pytest.mark.skip(
     reason=
-    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_impl.py and test_moe_module.py. Add new tests there."
+    "Deprecated: covered by tests/unittest/_torch/moe/impls/test_moe_impl.py and test_moe_module.py. Add new tests there."
 )
 @pytest.mark.skipif(
     getSMVersion() < 100 or getSMVersion() >= 110,
@@ -1430,7 +1430,7 @@ def _run_moe_mxe2m1_weights(
 
 @pytest.mark.skip(
     reason=
-    "Deprecated: covered by tests/unittest/_torch/moe/test_moe_impl.py and test_moe_module.py. Add new tests there."
+    "Deprecated: covered by tests/unittest/_torch/moe/impls/test_moe_impl.py and test_moe_module.py. Add new tests there."
 )
 @pytest.mark.skipif(
     getSMVersion() != 100,

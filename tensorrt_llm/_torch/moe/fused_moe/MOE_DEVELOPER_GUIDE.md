@@ -709,9 +709,9 @@ Choose the test directory by the behavior under test, regardless of GPU count.
 
 | Behavior under test | File |
 |---------------------|------|
-| Backend configuration, selection, identity, rejection and leaf declarations.<br>`ConfigurableMoE` construction and quantization checks with a stubbed backend. | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
-| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
-| Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
+| Backend configuration, selection, identity, rejection and leaf declarations.<br>`ConfigurableMoE` construction and quantization checks with a stubbed backend. | `impls/test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
+| Generated catalog in `moe-perf-guide.md` | `impls/test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` execution contracts, including numerical parity | `impls/test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
 | `ConfigurableMoE` integration with real backends (Impl × Comm × EPLB) | `test_moe_module.py` |
 | Communication and routing | Put communication tests in `communication/`. Extend the shared matrix in `communication/test_moe_comm.py` when possible. Register new multi-GPU test files in `getMultiGpuFileChanged()` in `jenkins/L0_MergeRequest.groovy`. Use `test_moe_routing.py` for routing tests. |
