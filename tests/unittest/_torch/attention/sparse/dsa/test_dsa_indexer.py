@@ -116,6 +116,7 @@ def has_deep_gemm():
         return False
 
 
+@pytest.mark.cpu_only
 def test_fp8_ds_mla_layout_resolves_shared_inline_scale_module():
     enabled, storage_head_dim = _resolve_fp8_ds_mla_head_dim(
         KvCacheConfig(dtype="fp8_ds_mla"),
@@ -128,6 +129,7 @@ def test_fp8_ds_mla_layout_resolves_shared_inline_scale_module():
     assert storage_head_dim == 328
 
 
+@pytest.mark.cpu_only
 def test_fp8_ds_mla_layout_treats_binding_config_as_auto():
     enabled, storage_head_dim = _resolve_fp8_ds_mla_head_dim(
         BindingKvCacheConfig(),
@@ -149,6 +151,7 @@ def _set_torch_top_k(indexer: Indexer) -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_vanilla_indexer_q_projection_supports_fp8_qdq_weight():
     qr = torch.tensor([[0.25, -0.5, 0.75, -1.0]], dtype=torch.float32)
     input_scale = torch.tensor(0.125)
@@ -172,6 +175,7 @@ def test_vanilla_indexer_q_projection_supports_fp8_qdq_weight():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_vanilla_indexer_q_projection_uses_linear_dtype_for_prequantized_input():
     input_scale = torch.tensor(0.125)
     qr = torch.tensor([[2.0, -4.0, 6.0, -8.0]], dtype=torch.float8_e4m3fn)
@@ -200,6 +204,7 @@ def test_vanilla_indexer_q_projection_uses_linear_dtype_for_prequantized_input()
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "sm_version,use_cute_dsl,disable_deep_gemm,rubin_available,int32_scale,expected_ue8m0",
     [
@@ -360,6 +365,7 @@ def test_vanilla_indexer_fp8_block_qdq_matches_native_quantizer(monkeypatch, use
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_vanilla_weighted_relu_scores_query_tiling_matches_single_pass():
     torch.manual_seed(0)
     num_queries = DSAVanillaIndexer._SCORE_QUERY_TILE * 2 + 17
@@ -379,6 +385,7 @@ def test_vanilla_weighted_relu_scores_query_tiling_matches_single_pass():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_vanilla_indexer_q_projection_supports_nvfp4_weight():
     in_features = 16
     out_features = 2
@@ -413,6 +420,7 @@ def test_vanilla_indexer_q_projection_supports_nvfp4_weight():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_vanilla_nvfp4_activation_qdq_matches_rne_and_satfinite():
     midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
     actual_codes = DSAVanillaIndexer._to_e2m1_rne(midpoints)
@@ -424,6 +432,7 @@ def test_vanilla_nvfp4_activation_qdq_matches_rne_and_satfinite():
     torch.testing.assert_close(actual_scales, torch.tensor([1.0, 1.25, 448.0, 448.0, 448.0]))
 
 
+@pytest.mark.cpu_only
 def test_vanilla_indexer_q_projection_supports_nvfp4_activation_qdq():
     in_features = 16
     packed_weight = torch.full((1, in_features // 2), 0x22, dtype=torch.uint8)
@@ -451,6 +460,7 @@ def test_vanilla_indexer_q_projection_supports_nvfp4_activation_qdq():
     torch.testing.assert_close(actual, torch.tensor([[40.0]]))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "use_fp8_ds_mla,skip_rope,expected_rope_calls,expected_append",
     [
@@ -530,6 +540,7 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
     local_topk_to_global.assert_called_once_with(topk, metadata, 0, True)
 
 
+@pytest.mark.cpu_only
 def test_vanilla_fp4_cache_write_preserves_packed_scale_bytes():
     indexer = DSAVanillaIndexer.__new__(DSAVanillaIndexer)
     torch.nn.Module.__init__(indexer)
@@ -555,6 +566,7 @@ def test_vanilla_fp4_cache_write_preserves_packed_scale_bytes():
     torch.testing.assert_close(cache[8:16], packed_scale.view(torch.uint8).flatten())
 
 
+@pytest.mark.cpu_only
 def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
     attention = DSAVanillaAttention.__new__(DSAVanillaAttention)
     attention.layer_idx = 1
@@ -896,6 +908,7 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
     assert metadata._cached_pool_view.data_ptr() == fp8_pool.data_ptr()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
 def test_vanilla_inline_scale_latent_round_trip(kv_layout):
     latent = torch.randn(3, 576, dtype=torch.bfloat16)
@@ -959,6 +972,7 @@ def _make_vanilla_scoring_indexer():
     return indexer
 
 
+@pytest.mark.cpu_only
 def test_vanilla_indexer_uses_dense_topk_when_context_scoring_is_skipped():
     indexer = _make_vanilla_scoring_indexer()
     metadata = _make_vanilla_scoring_metadata(skip_context=True)
@@ -977,6 +991,7 @@ def test_vanilla_indexer_uses_dense_topk_when_context_scoring_is_skipped():
     torch.testing.assert_close(actual, metadata.topk_indices_buffer[:2])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_self_sampling", [True, False])
 def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_sampling):
     sparse_config = DeepSeekV4SparseAttentionConfig(
@@ -1077,6 +1092,7 @@ def test_cute_dsl_paged_mqa_logits_gate(requested, cute_dsl_available, sm_100f, 
     assert indexer_decision is expected
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "next_n,kernel_atoms,batch_size,max_ctx,expected",
     [
@@ -1100,6 +1116,7 @@ def test_pick_dsl_split(next_n, kernel_atoms, batch_size, max_ctx, expected):
     assert got == expected
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("next_n,num_atoms", [(4, 2), (5, 2), (7, 2), (7, 3), (8, 3)])
 def test_atom_ctx_offsets_match_kernel(next_n, num_atoms):
     """The indexer's stagger must equal the kernel's _atom_ctx_len stagger."""
@@ -1114,6 +1131,7 @@ def test_atom_ctx_offsets_match_kernel(next_n, num_atoms):
     ]
 
 
+@pytest.mark.cpu_only
 def test_cute_dsl_paged_mqa_logits_default_is_aligned():
     """ModelConfig.from_pretrained's no-config fallback reads the config
     default, so the config classes and DSAParams must agree on it."""
@@ -1122,6 +1140,7 @@ def test_cute_dsl_paged_mqa_logits_default_is_aligned():
     assert DSAParams().use_cute_dsl_paged_mqa_logits is True
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
@@ -1167,6 +1186,7 @@ def test_use_self_sampling_gvr(kwargs, expected):
     assert use_self_sampling_gvr(**base) is expected
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("use_self_sampling_topk", [True, False])
 @pytest.mark.parametrize("use_gvr_emission", [False, True])
 def test_use_gvr_emission_threads_to_params(use_gvr_emission, use_self_sampling_topk):
@@ -1187,6 +1207,7 @@ def test_use_gvr_emission_threads_to_params(use_gvr_emission, use_self_sampling_
     assert sparse_config.to_sparse_metadata_params().use_gvr_emission is use_gvr_emission
 
 
+@pytest.mark.cpu_only
 def test_use_gvr_emission_defaults_off():
     """Default keeps the emission block-skip optimization disabled end to end."""
     sparse_config = DeepSeekV4SparseAttentionConfig(index_topk=512)
@@ -1407,6 +1428,7 @@ def test_gvr_prior_writeback_uses_aux_stream():
         cache_manager.shutdown()
 
 
+@pytest.mark.cpu_only
 def test_shared_topk_lifecycle(monkeypatch):
     # This test exercises the shared-topk buffer read/write lifecycle, not the
     # cross-layer group-remap fan-out (covered by the test_group_remap_* tests).
@@ -1530,6 +1552,7 @@ def test_shared_topk_lifecycle(monkeypatch):
     assert metadata.shared_topk_indices is buffer
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("enabled", [False, True])
 def test_kv_len_update_refreshes_ragged_rows_only_when_enabled(enabled):
     metadata = DSAtrtllmAttentionMetadata.__new__(DSAtrtllmAttentionMetadata)
@@ -1560,6 +1583,7 @@ def test_kv_len_update_refreshes_ragged_rows_only_when_enabled(enabled):
     assert metadata.refresh_token_major_gen_rows.call_count == expected_calls
 
 
+@pytest.mark.cpu_only
 def test_indexer_post_load_weights_caches_fused_weight():
     indexer = Indexer.__new__(Indexer)
     torch.nn.Module.__init__(indexer)
@@ -1755,6 +1779,7 @@ def test_indexer_projection_dtype_follows_bf16_flag(monkeypatch, flag_value, exp
     assert indexer.weights_proj.dtype == expected_dtype
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "is_tree,is_dynamic,max_draft_len,max_total_draft_tokens,spec_tree_manager,rows_per_sequence",
     [
@@ -1880,6 +1905,7 @@ def dsa_cache_manager():
         manager.shutdown()
 
 
+@pytest.mark.cpu_only
 def test_transform_local_topk_uses_v2_page_mapping():
     """Use the V2 pool scale and offset when flattening DSA indices."""
     cache_manager = SimpleNamespace(
@@ -2988,6 +3014,7 @@ def _create_mock_metadata(
     return MockMetadata(cache_manager)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("disabled_ratio", [0, 1])
 def test_indexer_compress_ratio_zero_or_one_means_uncompressed(disabled_ratio):
     metadata = object.__new__(DSAtrtllmAttentionMetadata)
@@ -6833,6 +6860,7 @@ def _seam_indexer():
     return indexer
 
 
+@pytest.mark.cpu_only
 def test_reused_topk_copy_is_the_row_copy():
     gen = torch.Generator().manual_seed(0)
     shared = torch.randint(0, 1000, (4, 16), generator=gen, dtype=torch.int32)
@@ -6847,6 +6875,7 @@ def test_reused_topk_copy_is_the_row_copy():
     assert torch.equal(buffer, expected)
 
 
+@pytest.mark.cpu_only
 def test_fill_decode_topk_leaves_the_rows_to_the_decode_branch():
     buffer = torch.full((6, 8), -1, dtype=torch.int32)
 
@@ -6889,6 +6918,7 @@ def _stored_rows_inline(
             shared_topk_indices[row_start : row_start + rows.shape[0], : rows.shape[1]].copy_(rows)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("has_prefill, has_decode", [(False, True), (True, True), (True, False)])
 @pytest.mark.parametrize("is_generation", [True, False])
 @pytest.mark.parametrize("preset", [False, True], ids=["unset", "preset"])

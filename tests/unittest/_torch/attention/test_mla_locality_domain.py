@@ -33,6 +33,8 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _FakeAttention(nn.Module):
     def support_fused_rope(self) -> bool:
