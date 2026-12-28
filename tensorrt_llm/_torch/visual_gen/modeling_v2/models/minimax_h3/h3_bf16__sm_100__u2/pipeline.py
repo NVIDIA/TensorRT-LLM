@@ -584,8 +584,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         with ctx:
             return view.to(self.device, non_blocking=True)
 
-    def _get_audio_decode_stream(self) -> torch.cuda.Stream:
-        target_device = self._cuda_device()
+    def _get_audio_decode_stream(self, device: torch.device | None = None) -> torch.cuda.Stream:
+        target_device = device if device is not None else self._cuda_device()
         stream = getattr(self, "_audio_decode_stream", None)
         if stream is None or stream.device != target_device:
             stream = torch.cuda.Stream(device=target_device)
