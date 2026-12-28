@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the QA benchmark harness on CPU; substitute only GPU/process boundaries."""
 
+import contextlib
 import csv
+import io
+import runpy
 import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -351,12 +355,22 @@ def _make_serve_runner(
     return runner
 
 
+def _real_benchmark_serving_help(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(sys, "argv", ["benchmark_serving", "--help"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        with pytest.raises(SystemExit) as caught:
+            runpy.run_module("tensorrt_llm.serve.scripts.benchmark_serving", run_name="__main__")
+    assert caught.value.code == 0
+    return buf.getvalue()
+
+
 @pytest.mark.parametrize(
     ("case", "help_stdout", "expected_flag", "unexpected_flags"),
     [
         (
             SPEC_DEC_CONTROL_CASE,
-            "  --ignore-eos, --no-ignore-eos\n",
+            None,
             "--no-ignore-eos",
             ("--ignore-eos",),
         ),
@@ -381,17 +395,20 @@ def test_qa_serve_eos_flags(
     perf_modules,
     qa_environment,
     case: str,
-    help_stdout: str,
+    help_stdout: str | None,
     expected_flag: str | None,
     unexpected_flags: tuple[str, ...],
 ) -> None:
     runner = _make_serve_runner(case, tmp_path, monkeypatch, perf_modules, qa_environment)
+    resolved_help = (
+        _real_benchmark_serving_help(monkeypatch) if help_stdout is None else help_stdout
+    )
     help_probes: list[list[str]] = []
 
     def fake_run(cmd, *args, **kwargs):
         if "--help" in cmd:
             help_probes.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout=help_stdout, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=resolved_help, stderr="")
         raise AssertionError(f"Unexpected subprocess call: {cmd}")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -405,6 +422,8 @@ def test_qa_serve_eos_flags(
             assert flag not in cmd
     if expected_flag == "--ignore-eos":
         assert help_probes == []
+    elif expected_flag == "--no-ignore-eos" or help_probes:
+        assert help_probes == [commands.client_cmds[0][:3] + ["--help"]]
 
 
 def test_qa_serve_eos_help_probe_reused_across_rebuilds(
@@ -460,7 +479,7 @@ def test_qa_serve_eos_probe_failure_raises(
         if failure_mode == "nonzero_exit":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="broken client")
         if failure_mode == "timeout":
-            raise subprocess.TimeoutExpired(cmd, timeout=60)
+            raise subprocess.TimeoutExpired(cmd, timeout=300)
         raise FileNotFoundError("python")
 
     monkeypatch.setattr(subprocess, "run", fake_run)

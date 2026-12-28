@@ -1605,17 +1605,18 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         """Return True when the serve client CLI accepts --no-ignore-eos.
 
         Perf definitions are sometimes reused with an older wheel during
-        release walkbacks and bisection. Pre-PR-#21338 clients honor EOS when
-        --ignore-eos is omitted and reject --no-ignore-eos; newer clients
-        auto-enable ignore_eos on non-speculative servers unless
-        --no-ignore-eos is passed.
+        release walkbacks and bisection. Clients whose ``--ignore-eos`` is a
+        plain ``store_true`` flag honor EOS when it is omitted and reject
+        ``--no-ignore-eos``; clients using ``BooleanOptionalAction`` auto-enable
+        ``ignore_eos`` on non-speculative servers unless ``--no-ignore-eos`` is
+        passed.
 
         Probes ``python -m tensorrt_llm.serve.scripts.benchmark_serving
         --help`` once per runner in ``self.get_working_dir()`` so the check
         uses the same interpreter, environment, and working directory as
         ``PerfServeScriptTestCmds.run_cmd``.
         """
-        cached = getattr(self, "_serve_client_supports_no_ignore_eos", None)
+        cached = self._serve_client_supports_no_ignore_eos
         if cached is not None:
             return cached
 
@@ -1633,7 +1634,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                 env=os.environ.copy(),
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
