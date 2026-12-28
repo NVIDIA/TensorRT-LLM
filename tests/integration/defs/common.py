@@ -543,8 +543,7 @@ def enforce_aiperf_error_rate(artifact_dir,
     (HTTP 499 / RequestCancellationError) are excluded from both the numerator
     and the denominator — stress tests cancel a fraction of requests on purpose.
 
-    Record schema validated against aiperf==0.8.0 (the pin in
-    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
+    AIPerf 0.8.0 writes each JSONL line as a MetricRecordInfo object
     ({"metadata", "metrics", "error"}), and both cancellation construction
     sites in aiperf's aiohttp client emit exactly error.code == 499 with
     error.type == "RequestCancellationError". Reference gate output from the

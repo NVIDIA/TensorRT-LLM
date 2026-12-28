@@ -47,6 +47,7 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
+from test_common.aiperf_cli import with_aiperf
 from test_common.disagg_timeout import configure_weight_loading
 from test_common.error_utils import is_benign_line
 from test_common.perf_metrics_utils import (get_timing_metrics,
@@ -2644,7 +2645,7 @@ def run_disaggregated_aiperf(config_file,
 
         # Run aiperf
         all_worker_procs = [w.process for w in ctx_workers + gen_workers]
-        check_call(aiperf_cmd,
+        check_call(with_aiperf(aiperf_cmd),
                    env=env,
                    poll_procs=all_worker_procs + [disagg_server.process])
 

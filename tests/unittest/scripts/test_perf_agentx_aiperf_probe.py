@@ -83,8 +83,6 @@ def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
 
 
 def test_upstream_aiperf_is_not_usable(client: ModuleType, monkeypatch, tmp_path: Path):
-    # requirements-dev.txt installs the PyPI aiperf, which has no AgentX scenario
-    # and rejects --scenario; it must trigger the fork install, not skip it.
     _write_stub_site(tmp_path, fork=False)
     usable, log = _probe(client, monkeypatch, tmp_path)
     assert not usable

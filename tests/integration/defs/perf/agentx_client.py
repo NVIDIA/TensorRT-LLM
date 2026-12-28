@@ -188,9 +188,8 @@ def aiperf_is_usable() -> bool:
     Checks importability, that the ``aiperf`` found is the agentx-harness fork
     (it alone ships the ``inferencex-agentx-mvp`` scenario), *and* the datasets
     major version, since a container with aiperf but datasets 3.x fails only
-    later, when loading the corpus. The fork check matters because
-    requirements-dev.txt pins the upstream PyPI ``aiperf``, which imports fine
-    but rejects ``--scenario`` at the start of the run.
+    later, when loading the corpus. The upstream PyPI package imports
+    successfully but rejects ``--scenario`` at the start of the run.
 
     The scenario is looked up through ``aiperf.common.scenario.registry``, the
     module path in the pinned ``DEFAULT_AIPERF_REF`` build. The reason for a

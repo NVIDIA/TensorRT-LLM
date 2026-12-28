@@ -50,26 +50,8 @@ from defs.conftest import (get_device_count, get_device_memory, get_sm_version,
                            is_sm_100f, is_sm_120f, llm_models_root)
 from defs.trt_test_alternative import (Popen, cleanup_process_tree, print_info,
                                        print_warning)
+from test_common.aiperf_cli import with_aiperf
 from test_common.moe_tactics import fp8_block_scales_moe_tactic
-
-# Install aiperf in requirements-dev.txt will affect triton and pytorch version mismatch
-# def aiperf_install():
-#     """Ensures aiperf is installed without affecting the global environment"""
-
-#     import os
-#     import subprocess
-#     import sys
-
-#     current_dir = os.path.dirname(os.path.abspath(__file__))
-#     requirements_file = os.path.join(current_dir,
-#                                      "requirements-stress-test.txt")
-
-#     if not os.path.exists(requirements_file):
-#         with open(requirements_file, "w") as f:
-#             f.write("aiperf\n")
-
-#     subprocess.check_call(
-#         [sys.executable, "-m", "pip", "install", "-r", requirements_file])
 
 # Define a constant for process termination timeouts
 GRACEFUL_TERMINATION_TIMEOUT = 300  # seconds - set longer when stress large model
@@ -513,11 +495,6 @@ def stress_test(config,
         stress_time: Optional stress time in seconds, overrides the default in StressTestConfig
         stress_timeout: Optional stress timeout in seconds, overrides the default in StressTestConfig
     """
-    # Ensure aiperf is installed
-    # aiperf_install()
-    # Import aiperf - needed after installation to make sure it's available
-    # import aiperf  # noqa: F401
-
     # Test mode handling - determine which tests to run
     if test_mode == "stress-test":
         run_performance = True
@@ -1052,7 +1029,7 @@ def run_aiperf_process(cmd,
         except (BrokenPipeError, IOError, ValueError):
             pass
 
-    process = Popen(cmd,
+    process = Popen(with_aiperf(cmd),
                     start_new_session=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
