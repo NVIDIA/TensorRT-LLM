@@ -87,9 +87,19 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def r5_tail_split_mode() -> str:
+    """Return tail-split mode: ``"0"``, ``"1"``, or ``"auto"`` (default)."""
+    raw = os.environ.get("H3_R5_TAIL_SPLIT", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return "0"
+    if raw in ("1", "true", "yes", "on", "force"):
+        return "1"
+    return "auto"
+
+
 def r5_tail_split_enabled() -> bool:
-    """Return True when Round-5 symbolic tail-row splitting is enabled (H3_R5_TAIL_SPLIT=1)."""
-    return _env_bool("H3_R5_TAIL_SPLIT", False)
+    """Return True when ``H3_R5_TAIL_SPLIT`` is explicitly forced on."""
+    return r5_tail_split_mode() == "1"
 
 
 def r5_tail_split_max_rows() -> int:
@@ -114,8 +124,8 @@ def r5_tail_kv_splits(num_tasks: int, kv_len: int, *, num_sms: int = 152) -> int
             pass
     tasks = max(1, int(num_tasks))
     sms = max(1, int(num_sms))
-    # Strictly <= 1 SM wave (e.g., 152 // 7 = 21 -> 147 CTAs <= 152 SMs).
-    target = max(1, min(MAX_TAIL_SPLITS, sms // tasks))
+    # Target 2 CTAs/SM for the 4-warp Stage-1 kernel, capped at MAX_TAIL_SPLITS (32).
+    target = max(1, min(MAX_TAIL_SPLITS, (2 * sms) // tasks))
     max_useful = max(1, (int(kv_len) + _BLOCK_N - 1) // _BLOCK_N)
     return min(target, max_useful)
 
@@ -126,18 +136,12 @@ def r5_tail_split_main_rows(
     *,
     enabled: bool | None = None,
     max_tail_rows: int | None = None,
+    heads: int = 7,
+    num_sms: int | None = None,
 ) -> int:
-    """Return ``S_main = floor(eff_q / 512) * 512`` if tail splitting should engage, else ``0``.
-
-    Pure-CPU deterministic rule:
-      - ``V00`` (37912): ``tail = 24 <= 64`` -> ``37888`` (saves 7 clusters/rank, doubles deleg headroom)
-      - ``V03`` (37893): ``tail = 5 <= 64`` -> ``37888``
-      - ``V19`` (37898): ``tail = 10 <= 64`` -> ``37888``
-      - ``bike_repair`` (37894): ``tail = 6 <= 64`` -> ``37888``
-      - ``V11`` (37886): ``tail = 510 > 64`` -> ``0`` (no split; already 74 clusters/head)
-    """
-    eff_en = r5_tail_split_enabled() if enabled is None else bool(enabled)
-    if not eff_en:
+    """Return ``S_main = floor(eff_q / 512) * 512`` when tail splitting saves a 2-CTA wave, else ``0``."""
+    mode = r5_tail_split_mode() if enabled is None else ("1" if enabled else "0")
+    if mode == "0":
         return 0
     cap = r5_tail_split_max_rows() if max_tail_rows is None else max(1, int(max_tail_rows))
     q_i = int(eff_q)
@@ -147,7 +151,28 @@ def r5_tail_split_main_rows(
     tail = q_i % CLUSTER_M
     if tail == 0 or tail > cap:
         return 0
-    return q_i - tail
+    main = q_i - tail
+    if mode == "1":
+        return main
+    sms = (
+        int(num_sms)
+        if num_sms is not None
+        else (
+            int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+            if torch.cuda.is_available()
+            else 0
+        )
+    )
+    if sms <= 0:
+        return 0
+    num_clusters = max(1, sms // 2)
+    h = max(1, int(heads))
+    if 2 * h > num_clusters:
+        return 0
+    main_clusters = h * (main // CLUSTER_M)
+    rounds_main = -(-main_clusters // num_clusters)
+    rounds_single = -(-(main_clusters + h) // num_clusters)
+    return main if rounds_main < rounds_single else 0
 
 
 def tail_p2p_triton_available() -> bool:
@@ -800,6 +825,7 @@ __all__ = [
     "prewarm_tail_p2p",
     "r5_tail_kv_splits",
     "r5_tail_split_enabled",
+    "r5_tail_split_mode",
     "r5_tail_split_main_rows",
     "r5_tail_split_max_rows",
     "reset_tail_compile_stats",

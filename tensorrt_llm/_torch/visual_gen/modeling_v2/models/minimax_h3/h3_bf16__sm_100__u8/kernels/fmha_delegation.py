@@ -3966,7 +3966,12 @@ def resolve_dit_attn_2cta_delegation_plan(
         from .dit_attn_tail_p2p_triton import r5_tail_split_main_rows, tail_p2p_triton_available
 
         eff_s_main = (
-            r5_tail_split_main_rows(valid_seq_len, valid_seq_len)
+            r5_tail_split_main_rows(
+                valid_seq_len,
+                valid_seq_len,
+                heads=num_heads // world_size,
+                num_sms=num_sms,
+            )
             if ((r5_p2p or head_perm is not None) and tail_p2p_triton_available())
             else 0
         )

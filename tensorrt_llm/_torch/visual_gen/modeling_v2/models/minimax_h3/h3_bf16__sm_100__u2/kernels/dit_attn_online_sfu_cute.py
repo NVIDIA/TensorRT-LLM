@@ -1545,9 +1545,10 @@ if _CUTE_DSL_AVAILABLE:
         )
         to = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mo, osk, (M, D))
 
-        seq_len = q.shape[0]
+        q_len = q.shape[0]
+        seq_len = k.shape[0]
         heads = q.shape[1]
-        group_tiles = (seq_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
+        group_tiles = (q_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
         total_clusters = group_tiles * heads
         grid = (2 * total_clusters, 1, 1)
 
@@ -1631,9 +1632,10 @@ if _CUTE_DSL_AVAILABLE:
         )
         to = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mo, osk, (M, D))
 
-        seq_len = q.shape[0]
+        q_len = q.shape[0]
+        seq_len = k.shape[0]
         heads = q.shape[1]
-        group_tiles = (seq_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
+        group_tiles = (q_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
         total_clusters = group_tiles * heads
         grid = (2 * total_clusters, 1, 1)
 
@@ -1667,6 +1669,8 @@ if _CUTE_DSL_AVAILABLE:
 _compiled_sfu: dict[tuple[int, int, int, int, int], object] = {}
 _compiled_hybrid: dict[tuple[int, int, int, int, int, int], object] = {}
 _hybrid_meta_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_device_sms_cache: dict[int, int] = {}
+_tail_prewarmed: set[tuple[int, int]] = set()
 _dispatch_counts: dict[str, int] = {
     "online_sfu": 0,
     "hybrid_with_qk_max": 0,
@@ -1792,11 +1796,12 @@ def _get_compiled_sfu(
     code = _compiled_sfu.get(key)
     if code is None:
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
-            s_sym = cute.sym_int()
-            q_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            k_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            v_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            o_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_out, D, 1), assumed_align=32)
+            q_sym = cute.sym_int()
+            kv_sym = cute.sym_int()
+            q_f = make_fake_tensor(BFloat16, (q_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            k_f = make_fake_tensor(BFloat16, (kv_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            v_f = make_fake_tensor(BFloat16, (kv_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            o_f = make_fake_tensor(BFloat16, (q_sym, h, D), stride=(rs_out, D, 1), assumed_align=32)
             code = cute.compile(
                 _launch_online_sfu,
                 q_f,
@@ -1829,11 +1834,12 @@ def _get_compiled_hybrid(
     code = _compiled_hybrid.get(key)
     if code is None:
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
-            s_sym = cute.sym_int()
-            q_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            k_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            v_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
-            o_f = make_fake_tensor(BFloat16, (s_sym, h, D), stride=(rs_out, D, 1), assumed_align=32)
+            q_sym = cute.sym_int()
+            kv_sym = cute.sym_int()
+            q_f = make_fake_tensor(BFloat16, (q_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            k_f = make_fake_tensor(BFloat16, (kv_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            v_f = make_fake_tensor(BFloat16, (kv_sym, h, D), stride=(rs_in, D, 1), assumed_align=32)
+            o_f = make_fake_tensor(BFloat16, (q_sym, h, D), stride=(rs_out, D, 1), assumed_align=32)
             qk_max_f = make_fake_tensor(
                 Float32, (2, 2, cols), stride=(2 * cols, cols, 1), assumed_align=32
             )
@@ -1856,6 +1862,92 @@ def _get_compiled_hybrid(
     return code
 
 
+def _get_device_num_sms(device: torch.device) -> int:
+    idx = _device_index(device)
+    sms = _device_sms_cache.get(idx)
+    if sms is None:
+        sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _device_sms_cache[idx] = sms
+    return sms
+
+
+def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device) -> int:
+    """Return ``floor(seq_q / 512) * 512`` when splitting the tail saves a 2-CTA wave, else 0."""
+    raw = os.environ.get("H3_U2_TAIL_SPLIT", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    cluster_m = 2 * PAIR_M
+    tail = seq_q % cluster_m
+    main = seq_q - tail
+    if main < MIN_SEQ_LEN or tail == 0 or tail > PAIR_M or seq_k < cluster_m:
+        return 0
+    num_sms = _get_device_num_sms(device)
+    num_clusters = max(1, num_sms // 2)
+    if 2 * heads > num_clusters:
+        return 0
+    if raw in ("1", "true", "yes", "on", "force"):
+        return main
+    main_clusters = heads * (main // cluster_m)
+    rounds_main = -(-main_clusters // num_clusters)
+    rounds_single = -(-(main_clusters + heads) // num_clusters)
+    return main if rounds_main < rounds_single else 0
+
+
+def _run_tail_attn_u2(
+    q_tail: torch.Tensor,
+    k_full: torch.Tensor,
+    v_full: torch.Tensor,
+    out_tail: torch.Tensor,
+    device: torch.device,
+) -> None:
+    from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+    if flash_attention_4.split_key_available():
+        num_sms = _get_device_num_sms(device)
+        n_splits = max(1, min(16, num_sms // max(1, int(q_tail.shape[2]))))
+        flash_attention_4.split_key_forward(
+            q_tail,
+            k_full,
+            v_full,
+            softmax_scale=SCALE,
+            out=out_tail,
+            num_splits=n_splits,
+            two_cta=False,
+        )
+        return
+    res = (
+        F.scaled_dot_product_attention(
+            q_tail.transpose(1, 2),
+            k_full.transpose(1, 2),
+            v_full.transpose(1, 2),
+            scale=SCALE,
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+    out_tail.copy_(res)
+
+
+def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
+    if _tail_split_rows_u2(37912, 37912, heads, device) <= 0:
+        return
+    idx = _device_index(device)
+    key = (idx, int(heads))
+    if key in _tail_prewarmed:
+        return
+    from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+    if not flash_attention_4.split_key_available():
+        return
+    with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
+        q_d = torch.empty((1, 16, heads, D), dtype=torch.bfloat16, device=device)
+        k_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
+        v_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
+        o_d = torch.empty_like(q_d)
+        _run_tail_attn_u2(q_d, k_d, v_d, o_d, device)
+    _tail_prewarmed.add(key)
+
+
 def precompile_online_sfu(
     device: torch.device,
     *,
@@ -1874,6 +1966,7 @@ def precompile_online_sfu(
         out_row_stride=out_row_stride,
         fma_chunks=fma_chunks,
     )
+    _prewarm_tail_attn_u2(device, int(heads))
 
 
 def precompile_hybrid_poly_sfu(
@@ -1897,6 +1990,7 @@ def precompile_hybrid_poly_sfu(
         out_row_stride=out_row_stride,
         fma_chunks=fma_chunks,
     )
+    _prewarm_tail_attn_u2(device, int(heads))
 
 
 @torch.no_grad()
@@ -1910,6 +2004,10 @@ def run_online_sfu(
 ) -> None:
     """Execute the isolated Direct Online-SFU kernel into preallocated ``out`` ``[1, S, H, 128]``."""
     q0, k0, v0, o0 = q[0], k[0], v[0], out[0]
+    if q0.shape[0] != k0.shape[0] and (q0.shape[0] % (2 * PAIR_M)) != 0:
+        raise ValueError(
+            f"Expected q_len multiple of {2 * PAIR_M} when q_len != kv_len, got {q0.shape[0]} vs {k0.shape[0]}"
+        )
     heads = int(q0.shape[1])
     if (
         _can_use_strided_zero_copy(q0)
@@ -1955,6 +2053,10 @@ def run_hybrid_poly_sfu(
 ) -> None:
     """Execute the single-launch Hybrid Poly+Online-SFU kernel into ``out`` ``[1, S, H, 128]``."""
     q0, k0, v0, o0 = q[0], k[0], v[0], out[0]
+    if q0.shape[0] != k0.shape[0] and (q0.shape[0] % (2 * PAIR_M)) != 0:
+        raise ValueError(
+            f"Expected q_len multiple of {2 * PAIR_M} when q_len != kv_len, got {q0.shape[0]} vs {k0.shape[0]}"
+        )
     heads = int(q0.shape[1])
     qk_max_c = _ensure_aligned_32(precomputed_qk_max)
     cols = int(qk_max_c.shape[2])
@@ -2098,7 +2200,24 @@ def dit_attn_online_sfu_cute(
                 k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
                 v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
                 o_v = out[:, :valid_len].view(1, valid_len, heads, D)
-                run_online_sfu(q_v, k_v, v_v, o_v)
+                s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_online_sfu(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
+                else:
+                    run_online_sfu(q_v, k_v, v_v, o_v)
                 if not torch.compiler.is_compiling():
                     _dispatch_counts["online_sfu"] += 1
                 if valid_len < s_pad:
@@ -2179,21 +2298,57 @@ def dit_attn_hybrid_poly_sfu_cute(
                 v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
                 o_v = out[:, :valid_len].view(1, valid_len, heads, D)
                 resolved_fma_chunks = None if int(fma_chunks) < 0 else int(fma_chunks)
+                s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
                 if _valid_qk_max(precomputed_qk_max, q_c.device, heads):
-                    run_hybrid_poly_sfu(
-                        q_v,
-                        k_v,
-                        v_v,
-                        o_v,
-                        precomputed_qk_max,
-                        fma_chunks=resolved_fma_chunks,
-                    )
+                    if s_main > 0:
+                        tail_len = valid_len - s_main
+                        run_hybrid_poly_sfu(
+                            q_v[:, :s_main].view(1, s_main, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, :s_main].view(1, s_main, heads, D),
+                            precomputed_qk_max,
+                            fma_chunks=resolved_fma_chunks,
+                        )
+                        _run_tail_attn_u2(
+                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            q_c.device,
+                        )
+                    else:
+                        run_hybrid_poly_sfu(
+                            q_v,
+                            k_v,
+                            v_v,
+                            o_v,
+                            precomputed_qk_max,
+                            fma_chunks=resolved_fma_chunks,
+                        )
                     if not torch.compiler.is_compiling():
                         _dispatch_counts["hybrid_with_qk_max"] += 1
                         fma_key = f"hybrid_with_qk_max_fma{int(fma_chunks)}"
                         _dispatch_counts[fma_key] = _dispatch_counts.get(fma_key, 0) + 1
                 else:
-                    run_online_sfu(q_v, k_v, v_v, o_v, fma_chunks=resolved_fma_chunks)
+                    if s_main > 0:
+                        tail_len = valid_len - s_main
+                        run_online_sfu(
+                            q_v[:, :s_main].view(1, s_main, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, :s_main].view(1, s_main, heads, D),
+                            fma_chunks=resolved_fma_chunks,
+                        )
+                        _run_tail_attn_u2(
+                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            q_c.device,
+                        )
+                    else:
+                        run_online_sfu(q_v, k_v, v_v, o_v, fma_chunks=resolved_fma_chunks)
                     if not torch.compiler.is_compiling():
                         _dispatch_counts["hybrid_fallback_online_sfu"] += 1
                 if valid_len < s_pad:

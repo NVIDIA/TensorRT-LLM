@@ -389,7 +389,9 @@ class H3DitAttnCuteCache:
         eff_include_ragged = False if include_ragged is None else bool(include_ragged)
         eff_include_ragged_p2p = False if include_ragged_p2p is None else bool(include_ragged_p2p)
         eff_include_r5_tail = (
-            r5_tail_split_enabled() if include_r5_tail_p2p is None else bool(include_r5_tail_p2p)
+            r5_tail_split_main_rows(37912, 37912, heads=heads, num_sms=_device_num_sms(device)) > 0
+            if include_r5_tail_p2p is None
+            else bool(include_r5_tail_p2p)
         )
         eff_include_fused = (
             (pr24441_fused_qk_norm_enabled() or r4_fused_qk_norm_v2_enabled())
@@ -680,7 +682,10 @@ class H3DitAttnCuteCache:
         eff_persist = (
             r4_persistent_pass1_enabled() if persistent_pass1 is None else bool(persistent_pass1)
         )
-        s_main = r5_tail_split_main_rows(eff_q, eff_k, enabled=tail_split)
+        num_sms = _device_num_sms(q.device)
+        s_main = r5_tail_split_main_rows(
+            eff_q, eff_k, enabled=tail_split, heads=heads, num_sms=num_sms
+        )
         use_r5_tail = s_main > 0 and tail_p2p_triton_available()
 
         self.maybe_prewarm(

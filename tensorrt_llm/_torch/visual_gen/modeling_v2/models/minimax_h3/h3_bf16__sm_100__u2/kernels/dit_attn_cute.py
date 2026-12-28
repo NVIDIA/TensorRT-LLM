@@ -1674,9 +1674,10 @@ if _CUTE_DSL_AVAILABLE:
         )
         to = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mo, osk, (M, D))
 
-        seq_len = q.shape[0]
+        q_len = q.shape[0]
+        seq_len = k.shape[0]
         heads = q.shape[1]
-        group_tiles = (seq_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
+        group_tiles = (q_len + (2 * PAIR_M - 1)) // (2 * PAIR_M)
         total_clusters = group_tiles * heads
 
         h3_dit_attn_certify_heads_from_max_cute(
@@ -1730,6 +1731,8 @@ if _CUTE_DSL_AVAILABLE:
 
 _compiled = {}
 _compiled_precert = {}
+_device_sms_cache: dict[int, int] = {}
+_tail_prewarmed: set[tuple[int, int]] = set()
 _dit_attn_cute_failed = False
 # Single-entry weakref cache for per-step static key_padding_mask -> (is_prefix, prefix_len),
 # eliminating 49/50 redundant GPU reductions & host syncs per denoising step.
@@ -1871,19 +1874,20 @@ def _get_compiled_precert(
     if code is None:
         max_pass2_clusters = _get_max_active_clusters(device)
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
-            s_sym = cute.sym_int()
+            q_sym = cute.sym_int()
+            kv_sym = cute.sym_int()
             flags_sym = cute.sym_int()
             q_f = make_fake_tensor(
-                BFloat16, (s_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
+                BFloat16, (q_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
             )
             k_f = make_fake_tensor(
-                BFloat16, (s_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
+                BFloat16, (kv_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
             )
             v_f = make_fake_tensor(
-                BFloat16, (s_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
+                BFloat16, (kv_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
             )
             o_f = make_fake_tensor(
-                BFloat16, (s_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
+                BFloat16, (q_sym, heads, D), stride=(heads * D, D, 1), assumed_align=32
             )
             flags_f = make_fake_tensor(Int32, (flags_sym,), stride=(1,), assumed_align=32)
             qk_max_f = make_fake_tensor(
@@ -1911,6 +1915,92 @@ def _get_compiled_precert(
     return code
 
 
+def _get_device_num_sms(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sms = _device_sms_cache.get(idx)
+    if sms is None:
+        sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _device_sms_cache[idx] = sms
+    return sms
+
+
+def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device) -> int:
+    """Return ``floor(seq_q / 512) * 512`` when splitting the tail saves a 2-CTA wave, else 0."""
+    raw = os.environ.get("H3_U2_TAIL_SPLIT", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    cluster_m = 2 * PAIR_M
+    tail = seq_q % cluster_m
+    main = seq_q - tail
+    if main < MIN_SEQ_LEN or tail == 0 or tail > PAIR_M or seq_k < cluster_m:
+        return 0
+    num_sms = _get_device_num_sms(device)
+    num_clusters = max(1, num_sms // 2)
+    if 2 * heads > num_clusters:
+        return 0
+    if raw in ("1", "true", "yes", "on", "force"):
+        return main
+    main_clusters = heads * (main // cluster_m)
+    rounds_main = -(-main_clusters // num_clusters)
+    rounds_single = -(-(main_clusters + heads) // num_clusters)
+    return main if rounds_main < rounds_single else 0
+
+
+def _run_tail_attn_u2(
+    q_tail: torch.Tensor,
+    k_full: torch.Tensor,
+    v_full: torch.Tensor,
+    out_tail: torch.Tensor,
+    device: torch.device,
+) -> None:
+    from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+    if flash_attention_4.split_key_available():
+        num_sms = _get_device_num_sms(device)
+        n_splits = max(1, min(16, num_sms // max(1, int(q_tail.shape[2]))))
+        flash_attention_4.split_key_forward(
+            q_tail,
+            k_full,
+            v_full,
+            softmax_scale=SCALE,
+            out=out_tail,
+            num_splits=n_splits,
+            two_cta=False,
+        )
+        return
+    res = (
+        F.scaled_dot_product_attention(
+            q_tail.transpose(1, 2),
+            k_full.transpose(1, 2),
+            v_full.transpose(1, 2),
+            scale=SCALE,
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+    out_tail.copy_(res)
+
+
+def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
+    if _tail_split_rows_u2(37912, 37912, heads, device) <= 0:
+        return
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (idx, int(heads))
+    if key in _tail_prewarmed:
+        return
+    from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+    if not flash_attention_4.split_key_available():
+        return
+    with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
+        q_d = torch.empty((1, 16, heads, D), dtype=torch.bfloat16, device=device)
+        k_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
+        v_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
+        o_d = torch.empty_like(q_d)
+        _run_tail_attn_u2(q_d, k_d, v_d, o_d, device)
+    _tail_prewarmed.add(key)
+
+
 def precompile_for_heads(
     device: torch.device,
     *,
@@ -1923,6 +2013,7 @@ def precompile_for_heads(
         return
     _get_compiled(device, length, heads)
     _get_compiled_precert(device, length, heads, qk_max_cols=qk_max_cols)
+    _prewarm_tail_attn_u2(device, heads)
 
 
 _compiled_deployed_norm_partials = {}
@@ -2012,15 +2103,20 @@ def run_precert(
     adaptive_shift: Optional[bool] = None,
 ) -> None:
     """Execute DiT dense attention using precomputed ``[2, 2, C]`` FP32 Q/K max squared norms (``C >= H``)."""
-    length, heads = q.shape[1], q.shape[2]
-    group_tiles = (length + 2 * PAIR_M - 1) // (2 * PAIR_M)
+    q_len, heads = q.shape[1], q.shape[2]
+    kv_len = k.shape[1]
+    if q_len != kv_len and (q_len % (2 * PAIR_M)) != 0:
+        raise ValueError(
+            f"Expected q_len multiple of {2 * PAIR_M} when q_len != kv_len, got {q_len} vs {kv_len}"
+        )
+    group_tiles = (q_len + 2 * PAIR_M - 1) // (2 * PAIR_M)
     total_clusters = group_tiles * heads
     flags = torch.empty((2 * total_clusters + 1,), dtype=torch.int32, device=q.device)
     certified = torch.empty((heads,), dtype=torch.int32, device=q.device)
     head_shifts = torch.empty((heads,), dtype=torch.float32, device=q.device)
     code = _get_compiled_precert(
         q.device,
-        length,
+        kv_len,
         heads,
         qk_max_cols=qk_max.shape[2],
         adaptive_shift=adaptive_shift,
@@ -2128,7 +2224,25 @@ def dit_attn_cute(
                     and precomputed_qk_max.shape[2] >= heads
                 ):
                     qk_max_c = _ensure_aligned_32(precomputed_qk_max)
-                    run_precert(q_v, k_v, v_v, o_v, qk_max_c)
+                    s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+                    if s_main > 0:
+                        tail_len = valid_len - s_main
+                        run_precert(
+                            q_v[:, :s_main].view(1, s_main, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, :s_main].view(1, s_main, heads, D),
+                            qk_max_c,
+                        )
+                        _run_tail_attn_u2(
+                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            k_v,
+                            v_v,
+                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                            q_c.device,
+                        )
+                    else:
+                        run_precert(q_v, k_v, v_v, o_v, qk_max_c)
                 else:
                     run(q_v, k_v, v_v, o_v)
                 if valid_len < s_pad:
