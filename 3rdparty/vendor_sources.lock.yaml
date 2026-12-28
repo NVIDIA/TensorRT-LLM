@@ -15,7 +15,7 @@ vendors:
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
     branch: attention-pipeline-sync--vendor
-    commit: 44640564b972d90c0954ce9ecb4c3e5dd4226443
+    commit: 204179a3b8a3d75dc4fefbf4222d4576397b4dbf
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
