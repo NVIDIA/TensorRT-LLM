@@ -7,7 +7,7 @@ index aa53a161..4fc7e6f5 100644
          const TenantId& tenant_id, ReplicaType replica_type);
  
 +    /**
-+     * @brief R1: like BatchEvictDiskReplica, but a LOCAL_DISK replica read
++     * @brief Like BatchEvictDiskReplica, but a LOCAL_DISK replica read
 +     * within second_chance::kReadWindowNs (and not yet kept for that read)
 +     * is kept and reported as OBJECT_HAS_LEASE; the caller re-queues it.
 +     */
@@ -28,7 +28,7 @@ index aa53a161..4fc7e6f5 100644
 +                              const ReplicaID* expected_replica_id,
 +                              bool second_chance)
          -> tl::expected<bool, ErrorCode>;
-+    // R1: consecutive second-chance refusals (reset by any eviction) and a
++    // consecutive second-chance refusals (reset by any eviction) and a
 +    // running total for the log.
 +    std::atomic<uint32_t> second_chance_refusal_run_{0};
 +    std::atomic<uint64_t> second_chance_kept_total_{0};
@@ -51,7 +51,7 @@ index 7515cb08..d81d7d44 100644
      // Replica IDs scope this action to the current write. PutEnd does not
      // carry a generation token, so a stale End from the same client cannot
      // otherwise be distinguished from the current write.
-+    // R1: last read stamp and the read stamp that last bought a reprieve.
++    // last read stamp and the read stamp that last bought a reprieve.
 +    mutable int64_t last_read_ns GUARDED_BY(lock) = 0;
 +    mutable int64_t reprieved_read_ns GUARDED_BY(lock) = 0;
      HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
@@ -61,14 +61,14 @@ index 7515cb08..d81d7d44 100644
          lease_->GrantReadLease(ttl);
      }
  
-+    // R1 second chance (offset_second_chance.h): stamp a read (get / exist /
++    // Second chance (offset_second_chance.h): stamp a read (get / exist /
 +    // prefetch; DRAM and SSD hits alike). Per object, not per group.
 +    void MarkRead() const {
 +        SpinLocker locker(&lock);
 +        last_read_ns = second_chance::NowNs();
 +    }
 +
-+    // R1: true = keep the disk replica this time (one reprieve per read).
++    // true = keep the disk replica this time (one reprieve per read).
 +    bool TakeDiskSecondChance(int64_t now_ns, uint32_t refusal_run) const {
 +        SpinLocker locker(&lock);
 +        if (!second_chance::ShouldKeep(now_ns, last_read_ns,
@@ -84,13 +84,13 @@ index 7515cb08..d81d7d44 100644
          SpinLocker locker(&lock);
 diff --git a/mooncake-store/include/offset_second_chance.h b/mooncake-store/include/offset_second_chance.h
 new file mode 100644
-index 00000000..9f89536f
+index 00000000..21a4e8f0
 --- /dev/null
 +++ b/mooncake-store/include/offset_second_chance.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,103 @@
 +#pragma once
 +
-+// R1: second-chance (CLOCK with a read window) eviction for the
++// second-chance (CLOCK with a read window) eviction for the
 +// offset_allocator SSD tier.
 +//
 +// Before: the offset backend evicts its FIFO head (oldest write) once the SSD
@@ -113,6 +113,10 @@ index 00000000..9f89536f
 +// needs no flag: it protects only keys a client asks about through the
 +// second-chance RPC; every other eviction (dangling-replica heal, bucket and
 +// file backends) keeps the old unconditional RPC.
++//
++// This master build serves BatchEvictDiskReplicaSecondChance. The SSD owners
++// call it only with a store client built with the store patch series
++// (mooncake_store_02), which adds the client side.
 +
 +#include <chrono>
 +#include <cstdint>
@@ -125,7 +129,7 @@ index 00000000..9f89536f
 +
 +namespace mooncake::second_chance {
 +
-+// A read within this window protects a key from one eviction (desk T, fixed).
++// A read within this window protects a key from one eviction (fixed).
 +inline constexpr int64_t kReadWindowNs =
 +    std::chrono::duration_cast<std::chrono::nanoseconds>(
 +        std::chrono::seconds(1200))
@@ -195,7 +199,7 @@ index 6abb3511..fda60928 100644
          const UUID& client_id, const std::vector<std::string>& keys,
          const std::string& tenant_id, ReplicaType replica_type);
  
-+    // R1: second-chance variant (OBJECT_HAS_LEASE = kept, re-queue it).
++    // second-chance variant (OBJECT_HAS_LEASE = kept, re-queue it).
 +    std::vector<tl::expected<void, ErrorCode>>
 +    BatchEvictDiskReplicaSecondChance(const UUID& client_id,
 +                                      const std::vector<std::string>& keys,
@@ -213,7 +217,7 @@ index fdc34d8c..e3b5960e 100644
          // refreshed.
          metadata.GrantReadLease(
              std::chrono::milliseconds(default_kv_lease_ttl_));
-+        metadata.MarkRead();  // R1 second chance
++        metadata.MarkRead();  // Second chance
      }
      return true;
  }
@@ -221,7 +225,7 @@ index fdc34d8c..e3b5960e 100644
              results.emplace(key, std::move(replica_list));
              metadata.GrantReadLease(
                  std::chrono::milliseconds(default_kv_lease_ttl_));
-+            metadata.MarkRead();  // R1 second chance
++            metadata.MarkRead();  // Second chance
          }
      }
  
@@ -229,7 +233,7 @@ index fdc34d8c..e3b5960e 100644
      // when the client is reading it. Read path is group-agnostic: only the
      // object's own lease is refreshed.
      metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
-+    metadata.MarkRead();  // R1 second chance (DRAM and SSD hits)
++    metadata.MarkRead();  // Second chance (DRAM and SSD hits)
  
      // Promotion-on-hit eligibility: only when no MEMORY replica is
      // present but at least one LOCAL_DISK replica is. Decided here while
@@ -247,7 +251,7 @@ index fdc34d8c..e3b5960e 100644
          return false;
      }
  
-+    // R1 second chance: keep a LOCAL_DISK replica read within the window
++    // Second chance: keep a LOCAL_DISK replica read within the window
 +    // (once per read); the caller re-queues it at its FIFO tail.
 +    if (second_chance && replica_type == ReplicaType::LOCAL_DISK &&
 +        metadata.HasReplica(target_pred)) {
@@ -319,7 +323,7 @@ index fdc34d8c..e3b5960e 100644
          // DRAM replica survives until the follow-up get() arrives.
          metadata.GrantReadLease(
              std::chrono::milliseconds(default_kv_lease_ttl_));
-+        metadata.MarkRead();  // R1 second chance
++        metadata.MarkRead();  // Second chance
      }
      return {};
  }

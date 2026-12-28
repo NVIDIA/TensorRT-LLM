@@ -1,22 +1,16 @@
-diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 934e35dc..0d427aad 100644
---- a/mooncake-store/include/file_storage.h
-+++ b/mooncake-store/include/file_storage.h
-@@ -260,7 +260,8 @@ class FileStorage {
- 
-     tl::expected<void, ErrorCode> BatchQuerySegmentSlices(
-         const std::vector<std::string>& keys, const std::string& tenant_id,
--        std::unordered_map<std::string, std::vector<Slice>>& batched_slices);
-+        std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
-+        std::vector<std::shared_ptr<AllocatedBatch>>* remote_batches = nullptr);
- 
-     tl::expected<void, ErrorCode> RegisterLocalMemory();
- 
 diff --git a/mooncake-store/include/local_ssd/manager.h b/mooncake-store/include/local_ssd/manager.h
-index df6a5576..95eb22a2 100644
+index df6a5576..ab05173f 100644
 --- a/mooncake-store/include/local_ssd/manager.h
 +++ b/mooncake-store/include/local_ssd/manager.h
-@@ -35,6 +35,11 @@ class LocalSsdTaskMailbox {
+@@ -11,6 +11,7 @@
+ #include <vector>
+ #include <ylt/util/tl/expected.hpp>
+ 
++#include "client_liveness.h"
+ #include "mutex.h"
+ #include "tenant_id.h"
+ #include "types.h"
+@@ -35,6 +36,11 @@ class LocalSsdTaskMailbox {
      void RequestRemoveAll();
      bool ConsumeRemoveAll();
  
@@ -28,7 +22,7 @@ index df6a5576..95eb22a2 100644
     private:
      mutable Mutex mutex_;
      bool enable_offloading_ GUARDED_BY(mutex_);
-@@ -107,6 +112,59 @@ class LocalSsdManager {
+@@ -107,6 +113,63 @@ class LocalSsdManager {
  
      void Clear();
  
@@ -84,11 +78,15 @@ index df6a5576..95eb22a2 100644
 +    // [ColdPlace] hot fleet fill = sum used / sum (max_ratio x capacity) over
 +    // hot clients that report a capacity (0 when none).
 +    double HotFleetFill(double max_ratio) const;
++    // [ColdTier] the client's liveness record. A client whose record is not
++    // ACTIVE takes no redirected offload.
++    void SetLiveness(const UUID& client_id,
++                     std::shared_ptr<const ClientLivenessRecord> liveness);
 +
     private:
      struct ClientRecord {
          explicit ClientRecord(bool enable_offloading)
-@@ -118,6 +176,13 @@ class LocalSsdManager {
+@@ -118,8 +181,20 @@ class LocalSsdManager {
          mutable Mutex stats_mutex;
          int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
          std::atomic<int64_t> used_bytes{0};
@@ -99,9 +97,16 @@ index df6a5576..95eb22a2 100644
 +        std::atomic<int64_t> last_ok_ms{0};
 +        std::atomic<uint64_t> ok_puts{0};
 +        std::atomic<int64_t> outstanding{0};
++        std::shared_ptr<const ClientLivenessRecord> liveness
++            GUARDED_BY(stats_mutex);
          LocalSsdTaskMailbox mailbox;
      };
++    // [ColdTier] whether a redirect target is serving (no record: unknown,
++    // treated as serving, as before).
++    static bool Serving(const ClientRecord& record);
  
+     struct ClientAccess {
+         ClientAccess(UUID id, std::shared_ptr<ClientRecord> client)
 diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
 index 4fc7e6f5..c71a2557 100644
 --- a/mooncake-store/include/master_service.h
@@ -119,185 +124,8 @@ index 4fc7e6f5..c71a2557 100644
      auto ReportSsdCapacity(const UUID& client_id,
                             int64_t ssd_total_capacity_bytes)
          -> tl::expected<void, ErrorCode>;
-diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index efb4ef0c..28a4be89 100644
---- a/mooncake-store/src/file_storage.cpp
-+++ b/mooncake-store/src/file_storage.cpp
-@@ -126,6 +126,36 @@ FileStorage::~FileStorage() {
-     }
- }
- 
-+namespace {
-+// [ColdTier] client side: MOONCAKE_SSD_COLD_TIER=1 marks this SSD owner as a
-+// cold (overflow-only) tier; sent to the master as bit 62 of the capacity.
-+int64_t ColdTierCapacityFlag() {
-+    static const int64_t flag = [] {
-+        const char* env = std::getenv("MOONCAKE_SSD_COLD_TIER");
-+        const bool cold = env != nullptr && std::string(env) == "1";
-+        if (cold) {
-+            LOG(WARNING) << "[ColdTier] this SSD owner is a cold tier: its DRAM "
-+                            "pages are offloaded to hot owners first";
-+        }
-+        return cold ? (int64_t{1} << 62) : int64_t{0};
-+    }();
-+    return flag;
-+}
-+// MOONCAKE_OFFLOAD_REMOTE_FETCH=0 turns off pulling offload sources that are
-+// not in local memory (hot owners need it for redirected cold pages).
-+bool RemoteFetchEnabled() {
-+    static const bool enabled = [] {
-+        const char* env = std::getenv("MOONCAKE_OFFLOAD_REMOTE_FETCH");
-+        return !(env != nullptr && std::string(env) == "0");
-+    }();
-+    return enabled;
-+}
-+std::atomic<uint64_t> g_remote_fetch_ok{0};
-+std::atomic<uint64_t> g_remote_fetch_fail{0};
-+std::atomic<uint64_t> g_remote_fetch_bytes{0};
-+std::atomic<int64_t> g_remote_fetch_last_log_s{0};
-+}  // namespace
-+
- tl::expected<void, ErrorCode> FileStorage::Init() {
-     auto register_memory_result = RegisterLocalMemory();
-     if (!register_memory_result) {
-@@ -174,7 +204,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
-     // Called once at init; old Masters that lack this RPC will log an error
-     // but FileStorage continues normally.
-     if (config_.total_size_limit > 0) {
--        auto cap_result = client_->ReportSsdCapacity(config_.total_size_limit);
-+        auto cap_result = client_->ReportSsdCapacity(
-+            config_.total_size_limit | ColdTierCapacityFlag());
-         if (!cap_result) {
-             LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
-                          << cap_result.error();
-@@ -456,6 +487,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
-     // left waiting on the TTL reaper.
-     std::optional<ErrorCode> abort_error;
- 
-+    // [ColdTier] staging that holds sources pulled from another node; kept
-+    // until every bucket of this cycle is written.
-+    std::vector<std::shared_ptr<AllocatedBatch>> remote_batches;
-     for (const auto& keys : buckets_keys) {
-         for (const auto& k : keys) all_bucket_keys.insert(k);
-         std::unordered_map<std::string, std::vector<Slice>> batch_object;
-@@ -477,7 +511,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
-             std::unordered_map<std::string, std::vector<Slice>>
-                 user_batch_object;
-             [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
--                user_keys, tenant_id, user_batch_object);
-+                user_keys, tenant_id, user_batch_object, &remote_batches);
-             // BatchQuerySegmentSlices is now best-effort: it always returns
-             // OK. Keys present in user_batch_object go to batch_object; the
-             // rest are reported as failed.
-@@ -835,7 +869,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
-                     // re-reporting it here avoids the 0 B display.
-                     if (config_.total_size_limit > 0) {
-                         auto cap_result = client_->ReportSsdCapacity(
--                            config_.total_size_limit);
-+                            config_.total_size_limit |
-+                            ColdTierCapacityFlag());
-                         if (!cap_result) {
-                             LOG(WARNING)
-                                 << "ReportSsdCapacity failed during "
-@@ -1251,13 +1286,20 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
- 
- tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
-     const std::vector<std::string>& keys, const std::string& tenant_id,
--    std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-+    std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
-+    std::vector<std::shared_ptr<AllocatedBatch>>* remote_batches) {
-     auto batched_query_results = client_->BatchQuery(keys, tenant_id);
-     if (batched_query_results.empty()) {
-         return {};
-     }
-+    // [ColdTier] sources in another node's memory (pages a cold owner's DRAM
-+    // holds, redirected here by the master) are pulled into staging first.
-+    std::vector<std::string> remote_keys;
-+    std::vector<int64_t> remote_sizes;
-+    std::vector<QueryResult> remote_queries;
-     for (size_t i = 0; i < batched_query_results.size(); ++i) {
-         if (batched_query_results[i]) {
-+            bool local = false;
-             for (const auto& descriptor :
-                  batched_query_results[i].value().replicas) {
-                 if (client_->IsReplicaOnLocalMemory(descriptor)) {
-@@ -1269,11 +1311,74 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
-                     slices.emplace_back(Slice{
-                         slice_ptr, memory_descriptor.buffer_descriptor.size_});
-                     batched_slices.insert({keys[i], std::move(slices)});
-+                    local = true;
-                     break;
-                 }
-             }
-+            if (local || remote_batches == nullptr || !RemoteFetchEnabled()) {
-+                continue;
-+            }
-+            const auto& result = batched_query_results[i].value();
-+            std::vector<Replica::Descriptor> memory_replicas;
-+            for (const auto& descriptor : result.replicas) {
-+                if (descriptor.is_memory_replica()) {
-+                    memory_replicas.push_back(descriptor);
-+                }
-+            }
-+            if (memory_replicas.empty()) {
-+                continue;
-+            }
-+            remote_sizes.push_back(static_cast<int64_t>(
-+                memory_replicas.front()
-+                    .get_memory_descriptor()
-+                    .buffer_descriptor.size_));
-+            remote_keys.push_back(keys[i]);
-+            remote_queries.emplace_back(std::move(memory_replicas),
-+                                        result.lease_timeout,
-+                                        result.object_checksum,
-+                                        result.resolved_tenant_id);
-         }
-     }
-+    if (remote_keys.empty()) {
-+        return {};
-+    }
-+    auto allocated =
-+        AllocateBatch(remote_keys, remote_sizes, *client_buffer_allocator_);
-+    if (!allocated) {
-+        g_remote_fetch_fail.fetch_add(remote_keys.size());
-+        LOG(WARNING) << "[ColdTier] remote offload staging full for "
-+                     << remote_keys.size() << " key(s): " << allocated.error();
-+        return {};
-+    }
-+    std::unordered_map<std::string, std::vector<Slice>> remote_slices;
-+    for (const auto& key : remote_keys) {
-+        remote_slices[key] = {allocated.value()->slices.at(key)};
-+    }
-+    auto results = client_->BatchGet(remote_keys, remote_queries, remote_slices);
-+    for (size_t i = 0; i < remote_keys.size() && i < results.size(); ++i) {
-+        if (results[i]) {
-+            g_remote_fetch_ok.fetch_add(1, std::memory_order_relaxed);
-+            g_remote_fetch_bytes.fetch_add(remote_sizes[i],
-+                                           std::memory_order_relaxed);
-+            batched_slices.insert(
-+                {remote_keys[i], std::move(remote_slices[remote_keys[i]])});
-+        } else {
-+            g_remote_fetch_fail.fetch_add(1, std::memory_order_relaxed);
-+        }
-+    }
-+    remote_batches->push_back(std::move(allocated.value()));
-+    const int64_t now_s =
-+        std::chrono::duration_cast<std::chrono::seconds>(
-+            std::chrono::steady_clock::now().time_since_epoch())
-+            .count();
-+    int64_t last = g_remote_fetch_last_log_s.load(std::memory_order_relaxed);
-+    if (now_s - last >= 60 &&
-+        g_remote_fetch_last_log_s.compare_exchange_strong(last, now_s)) {
-+        LOG(WARNING) << "[ColdTier] remote offload fetch ok="
-+                     << g_remote_fetch_ok.load()
-+                     << " fail=" << g_remote_fetch_fail.load()
-+                     << " bytes=" << g_remote_fetch_bytes.load();
-+    }
-     return {};
- }
- 
 diff --git a/mooncake-store/src/local_ssd/manager.cpp b/mooncake-store/src/local_ssd/manager.cpp
-index add47977..8be3eccb 100644
+index add47977..c9ca4e6d 100644
 --- a/mooncake-store/src/local_ssd/manager.cpp
 +++ b/mooncake-store/src/local_ssd/manager.cpp
 @@ -1,6 +1,10 @@
@@ -311,10 +139,24 @@ index add47977..8be3eccb 100644
  #include <iterator>
  #include <mutex>
  #include <utility>
-@@ -217,13 +221,353 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
+@@ -217,13 +221,373 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
      return true;
  }
  
++bool LocalSsdManager::Serving(const ClientRecord& record) {
++    MutexLocker stats_lock(&record.stats_mutex);
++    return !record.liveness || record.liveness->IsServing();
++}
++
++void LocalSsdManager::SetLiveness(
++    const UUID& client_id,
++    std::shared_ptr<const ClientLivenessRecord> liveness) {
++    auto client = FindClient(client_id);
++    if (!client) return;
++    MutexLocker stats_lock(&client->record->stats_mutex);
++    client->record->liveness = std::move(liveness);
++}
++
 +bool LocalSsdTaskMailbox::OffloadingEnabled() const {
 +    MutexLocker lock(&mutex_);
 +    return enable_offloading_;
@@ -375,7 +217,9 @@ index add47977..8be3eccb 100644
 +            MutexLocker stats_lock(&r.stats_mutex);
 +            capacity = r.total_capacity_bytes;
 +        }
-+        if (capacity <= 0 || !r.mailbox.OffloadingEnabled()) continue;
++        if (capacity <= 0 || !r.mailbox.OffloadingEnabled() || !Serving(r)) {
++            continue;
++        }
 +        const double room =
 +            g.max_ratio * static_cast<double>(capacity) -
 +            static_cast<double>(r.used_bytes.load(std::memory_order_relaxed));
@@ -465,7 +309,8 @@ index add47977..8be3eccb 100644
 +            MutexLocker stats_lock(&record.stats_mutex);
 +            capacity = record.total_capacity_bytes;
 +        }
-+        if (capacity <= 0 || !record.mailbox.OffloadingEnabled()) {
++        if (capacity <= 0 || !record.mailbox.OffloadingEnabled() ||
++            !Serving(record)) {
 +            continue;
 +        }
 +        double room =
@@ -521,7 +366,8 @@ index add47977..8be3eccb 100644
 +            MutexLocker stats_lock(&record->stats_mutex);
 +            capacity = record->total_capacity_bytes;
 +        }
-+        if (capacity <= 0 || !record->mailbox.OffloadingEnabled()) {
++        if (capacity <= 0 || !record->mailbox.OffloadingEnabled() ||
++            !Serving(*record)) {
 +            continue;
 +        }
 +        const double room =
@@ -553,7 +399,9 @@ index add47977..8be3eccb 100644
 +            MutexLocker stats_lock(&r.stats_mutex);
 +            capacity = r.total_capacity_bytes;
 +        }
-+        if (capacity <= 0 || !r.mailbox.OffloadingEnabled()) continue;
++        if (capacity <= 0 || !r.mailbox.OffloadingEnabled() || !Serving(r)) {
++            continue;
++        }
 +        const int64_t out =
 +            std::max<int64_t>(0, r.outstanding.load(std::memory_order_relaxed));
 +        const double room =
@@ -666,7 +514,7 @@ index add47977..8be3eccb 100644
  }
  
  tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-@@ -233,14 +577,26 @@ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
+@@ -233,14 +597,26 @@ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
      if (!client) {
          return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
      }
@@ -695,7 +543,7 @@ index add47977..8be3eccb 100644
  }
  
  size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
-@@ -248,7 +604,10 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
+@@ -248,7 +624,10 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
      auto clients = SnapshotClients();
      size_t removed = 0;
      for (auto& client : clients) {
@@ -707,7 +555,7 @@ index add47977..8be3eccb 100644
      }
      return removed;
  }
-@@ -292,6 +651,7 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
+@@ -292,6 +671,7 @@ bool LocalSsdManager::CancelOffloadsIfAllPending(
      }
      for (auto& client : clients) {
          client.record->mailbox.pending_offloads_.erase(index);
@@ -716,7 +564,7 @@ index add47977..8be3eccb 100644
      return true;
  }
 diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
-index e3b5960e..f1acf302 100644
+index e3b5960e..a1c0377b 100644
 --- a/mooncake-store/src/master_service.cpp
 +++ b/mooncake-store/src/master_service.cpp
 @@ -2,6 +2,7 @@
@@ -727,19 +575,23 @@ index e3b5960e..f1acf302 100644
  #include <array>
  #include <cassert>
  #include <cctype>
-@@ -143,7 +144,18 @@ struct MasterService::MemoryEviction {
+@@ -143,7 +144,22 @@ struct MasterService::MemoryEviction {
      class Policy final : public eviction::EvictionPolicy {
         public:
          Policy(const MasterService& service, bool allow_soft_pinned)
 -            : service_(service), allow_soft_pinned_(allow_soft_pinned) {}
 +            : service_(service), allow_soft_pinned_(allow_soft_pinned) {
++            // Off by default: deferred objects share the fallback with
++            // soft-pinned ones, so with it on a soft pin no longer outranks
++            // an unreplicated page. MOONCAKE_EVICT_DEFER_UNREPLICATED=1 turns
++            // it on.
 +            const char* e = std::getenv("MOONCAKE_EVICT_DEFER_UNREPLICATED");
-+            defer_unreplicated_ = !(e && std::strcmp(e, "0") == 0);
-+            LOG(WARNING) << "[DeferUnrep] memory eviction defers objects "
-+                            "without an SSD replica: "
-+                         << (defer_unreplicated_
-+                                 ? "ON"
-+                                 : "OFF (MOONCAKE_EVICT_DEFER_UNREPLICATED=0)");
++            defer_unreplicated_ = e && std::strcmp(e, "1") == 0;
++            LOG(INFO) << "[DeferUnrep] memory eviction defers objects "
++                         "without an SSD replica: "
++                      << (defer_unreplicated_
++                              ? "ON (MOONCAKE_EVICT_DEFER_UNREPLICATED=1)"
++                              : "OFF");
 +        }
 +
 +        // [DeferUnrep] objects deferred / taken in the fallback since start.
@@ -747,7 +599,7 @@ index e3b5960e..f1acf302 100644
  
          tl::expected<eviction::Plan, eviction::SkipReason> Decide(
              const eviction::Candidate& candidate) const override {
-@@ -163,6 +175,17 @@ struct MasterService::MemoryEviction {
+@@ -163,6 +179,17 @@ struct MasterService::MemoryEviction {
                      return tl::make_unexpected(eviction::SkipReason::kDeferred);
                  }
              }
@@ -765,15 +617,25 @@ index e3b5960e..f1acf302 100644
              eviction::Plan plan;
              for (const Replica& replica : candidate.metadata.GetAllReplicas()) {
                  if (service_.IsEvictableMemoryReplica(replica)) {
-@@ -179,6 +202,7 @@ struct MasterService::MemoryEviction {
+@@ -179,6 +206,7 @@ struct MasterService::MemoryEviction {
         private:
          const MasterService& service_;
          const bool allow_soft_pinned_;
-+        bool defer_unreplicated_ = true;
++        bool defer_unreplicated_ = false;
      };
  
      // Takes the replicas off the object on the spot, with the cache and
-@@ -8142,6 +8166,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8011,6 +8039,9 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
+     if (observation == ClientLivenessObservation::REJECTED_OFFLINE) {
+         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+     }
++    if (err == ErrorCode::OK || err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
++        local_ssd_manager_.SetLiveness(client_id, record);
++    }
+     if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
+         if (inserted) {
+             client_liveness_records_.erase(client_id);
+@@ -8142,6 +8173,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
      if (ssd_total_capacity_bytes < 0) {
          return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
      }
@@ -784,7 +646,7 @@ index e3b5960e..f1acf302 100644
      const auto record = FindClientRecord(client_id);
      auto retaining_guard =
          record ? record->TryAcquireRetainingGuard() : std::nullopt;
-@@ -8158,6 +8186,14 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8158,6 +8193,14 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
          }
          return tl::make_unexpected(capacity.error());
      }
@@ -799,12 +661,21 @@ index e3b5960e..f1acf302 100644
      int64_t old_capacity = capacity->previous_bytes;
      if (ssd_total_capacity_bytes != old_capacity) {
          if (old_capacity > 0) {
-@@ -8172,6 +8208,18 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
+@@ -8172,6 +8215,27 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
      return {};
  }
  
 +namespace {
-+// [ColdTier fix] defined here: NotifyOffloadSuccess precedes the other ColdTier helpers in this file.
++// [DramRetain] MOONCAKE_PROMOTION_PRESSURE_GATE=0 admits a promotion under DRAM
++// pressure; by default the gate stays. Read once.
++bool PromotionPressureGateOn() {
++    static const bool on = [] {
++        const char* env = std::getenv("MOONCAKE_PROMOTION_PRESSURE_GATE");
++        return !(env != nullptr && std::string(env) == "0");
++    }();
++    return on;
++}
++// [ColdTier] defined here: NotifyOffloadSuccess precedes the other ColdTier helpers in this file.
 +std::atomic<uint64_t> g_cold_requeued{0};
 +bool ColdRequeueEnabled() {
 +    static const bool enabled = [] {
@@ -818,7 +689,7 @@ index e3b5960e..f1acf302 100644
  auto MasterService::NotifyOffloadSuccess(
      const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
      const std::vector<StorageObjectMetadata>& metadatas)
-@@ -8190,6 +8238,12 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8190,6 +8254,12 @@ auto MasterService::NotifyOffloadSuccess(
      // below). NACK cleanups still run for the rest of the batch; the caller
      // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
      bool refused_unmounted = false;
@@ -831,13 +702,20 @@ index e3b5960e..f1acf302 100644
  
      for (size_t i = 0; i < tasks.size(); ++i) {
          const auto& task = tasks[i];
-@@ -8208,6 +8262,35 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8208,6 +8278,51 @@ auto MasterService::NotifyOffloadSuccess(
              MetadataAccessorRW accessor(this, request_object_id);
              if (accessor.Exists()) {
                  auto& offloading_task = accessor.GetState().offloading_task;
-+                if (offloading_task && ColdRedirectEnabled() &&
++                // Only a destination the task is waiting on may hand it on.
++                const bool is_mirror =
++                    offloading_task &&
++                    std::find(offloading_task->mirror_clients.begin(),
++                              offloading_task->mirror_clients.end(),
++                              client_id) !=
++                        offloading_task->mirror_clients.end();
++                if (is_mirror && ColdRedirectEnabled() &&
 +                    ColdRequeueEnabled()) {
-+                    // [ColdTier fix] a redirect target could not persist the
++                    // [ColdTier] a redirect target could not persist the
 +                    // page: hand it back to the cold source owner's own SSD
 +                    // (overflow path) instead of dropping it. Task + pin kept.
 +                    auto source = accessor.Get().GetReplicaByID(
@@ -859,7 +737,16 @@ index e3b5960e..f1acf302 100644
 +                                            .key = task.key,
 +                                            .size = task.size},
 +                            offloading_queue_limit_) == ErrorCode::OK) {
-+                        offloading_task->mirror_clients = {*owner};
++                        // The failed destination hands its part to the
++                        // owner; the other destinations keep theirs.
++                        auto& mirrors = offloading_task->mirror_clients;
++                        mirrors.erase(std::remove(mirrors.begin(),
++                                                  mirrors.end(), client_id),
++                                      mirrors.end());
++                        if (std::find(mirrors.begin(), mirrors.end(),
++                                      *owner) == mirrors.end()) {
++                            mirrors.push_back(*owner);
++                        }
 +                        g_cold_requeued.fetch_add(1);
 +                        continue;
 +                    }
@@ -867,7 +754,7 @@ index e3b5960e..f1acf302 100644
                  if (offloading_task) {
                      auto source = accessor.Get().GetReplicaByID(
                          offloading_task->source_id);
-@@ -8359,6 +8442,197 @@ auto MasterService::NotifyOffloadSuccess(
+@@ -8359,6 +8474,199 @@ auto MasterService::NotifyOffloadSuccess(
      return {};
  }
  
@@ -882,10 +769,12 @@ index e3b5960e..f1acf302 100644
 +    const double ratio = env != nullptr ? std::atof(env) : 0.95;
 +    return (ratio > 0.0 && ratio <= 1.0) ? ratio : 0.95;
 +}
-+// [FullRedir] kill switch, read per call (MOONCAKE_OFFLOAD_FULL_REDIRECT=0).
++// [FullRedir] off by default: it moves a full hot owner's own pages to other
++// owners, which must fetch them remotely (a store client with the cold-tier
++// patches). MOONCAKE_OFFLOAD_FULL_REDIRECT=1 turns it on; read per call.
 +bool FullRedirectEnabled() {
 +    const char* env = std::getenv("MOONCAKE_OFFLOAD_FULL_REDIRECT");
-+    return !(env != nullptr && std::string(env) == "0");
++    return env != nullptr && std::string(env) == "1";
 +}
 +std::atomic<uint64_t> g_full_redirect_hot{0};
 +std::atomic<uint64_t> g_full_redirect_cold{0};
@@ -937,7 +826,7 @@ index e3b5960e..f1acf302 100644
 +    return EnvInt("MOONCAKE_OFFLOAD_ALT_HOT_TRIES", 3, 0, 64);
 +}
 +// DRAM allocator fill is NOT a pressure signal by default: a serving KV pool
-+// sits at ~.999 by design (18935 02:46:48: four fresh hot owners with spare
++// sits at ~.999 by design (seen in a run: four fresh hot owners with spare
 +// mailboxes all at .999). Default 1.0 = off; a value < 1 opts the guard in.
 +double AltHotMaxDramRatio() {
 +    const char* env = std::getenv("MOONCAKE_OFFLOAD_ALT_HOT_MAX_DRAM_RATIO");
@@ -1065,7 +954,7 @@ index e3b5960e..f1acf302 100644
  tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
      const ObjectIdentity& object_id, Replica& replica,
      std::vector<UUID>* mirror_clients) {
-@@ -8414,12 +8688,320 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8414,12 +8722,320 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
          }
          const int64_t size =
              source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
@@ -1392,7 +1281,7 @@ index e3b5960e..f1acf302 100644
          if (err == ErrorCode::SEGMENT_NOT_FOUND) {
              return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
          }
-@@ -8431,9 +9013,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
+@@ -8431,9 +9047,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
              return tl::make_unexpected(err);
          }
          if (mirror_clients != nullptr) {
@@ -1404,7 +1293,7 @@ index e3b5960e..f1acf302 100644
          any_enqueued = true;
      }
      // Every segment name was nullopt (or EnqueueOffload found no usable
-@@ -8816,7 +9398,24 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
+@@ -8816,7 +9432,22 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
      // pressure. The check is best-effort (state can change between this
      // sample and the actual allocation in PromotionAllocStart).
      const double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
@@ -1414,9 +1303,7 @@ index e3b5960e..f1acf302 100644
 +    // MOONCAKE_PROMOTION_PRESSURE_GATE=0 admits a promotion under pressure and
 +    // the lease-ordered evictor makes room (the promoted page was just read,
 +    // so it ranks newest). By default the gate stays.
-+    const char* gate_env = std::getenv("MOONCAKE_PROMOTION_PRESSURE_GATE");
-+    const bool kPressureGate =
-+        !(gate_env != nullptr && std::string(gate_env) == "0");
++    const bool kPressureGate = PromotionPressureGateOn();
 +    static std::once_flag dram_retain_logged;
 +    std::call_once(dram_retain_logged, [kPressureGate] {
 +        LOG(INFO) << "[DramRetain] promotion under DRAM pressure "
@@ -1430,17 +1317,21 @@ index e3b5960e..f1acf302 100644
          MasterMetricManager::instance().inc_promotion_rejected_watermark();
          if (record_candidate && !force) {
              MetadataAccessorRW accessor(this, object_id);
-@@ -9149,6 +9748,9 @@ auto MasterService::PromotionAllocStart(
+@@ -9149,6 +9780,13 @@ auto MasterService::PromotionAllocStart(
      auto allocation_result = allocation_strategy_->Allocate(
          allocator_snapshot, size, config.replica_num, preferred_segments);
      if (!allocation_result) {
-+        // [DramRetain] a full tier: ask the evictor for room so the
-+        // candidate's retry (backoff) finds space.
-+        need_mem_eviction_.store(true, std::memory_order_relaxed);
++        // [DramRetain] with the pressure gate off, a full tier asks the
++        // evictor for room so the candidate's retry (backoff) finds space.
++        // Other refusals (and the gated default) leave eviction alone.
++        if (!PromotionPressureGateOn() &&
++            allocation_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
++            need_mem_eviction_.store(true, std::memory_order_relaxed);
++        }
          return tl::make_unexpected(allocation_result.error());
      }
      staged_replicas = std::move(allocation_result.value());
-@@ -9789,6 +10391,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
+@@ -9789,6 +10427,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
          eviction::Scope::All(),
          eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound});
