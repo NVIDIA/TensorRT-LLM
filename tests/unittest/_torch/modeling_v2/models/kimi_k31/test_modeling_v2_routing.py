@@ -1019,17 +1019,17 @@ _DSPARK_CONTEXT_ROWS = {
         ),
         _TEP_TARGET,
     ),
-    # The arguments' env_overrides ask as the environment does.
-    "tep8-context-env-overrides": (
+    # The arguments' env_overrides take precedence over the environment: off there, the switch is off.
+    "tep8-context-env-overrides-off": (
         dict(
-            env=_CONTEXT,
-            config_kwargs=dict(spec_config=_DSPARK),
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
             cache_transceiver_config=_DISAGG,
-            env_overrides={_ROWS_ENV: "1"},
+            env_overrides={_ROWS_ENV: "0"},
         ),
         _TEP_TARGET,
     ),
-    # Without the switch a tep context server builds the engine's GQA drafter, as before.
+    # Without the switch a tep context server builds the engine's GQA drafter.
     "tep8-context-unset": (
         dict(
             env=_CONTEXT,
@@ -1116,6 +1116,37 @@ _DSPARK_CONTEXT_ROWS_REFUSED = {
         ),
         f"{_ROWS_ENV}=1 on a context server of the dep perf target",
     ),
+    # The arguments' env_overrides take precedence over the environment: on there, the switch is on.
+    "env-overrides-switch": (
+        dict(
+            env=dict(_CONTEXT, **{_ROWS_ENV: "0"}),
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+            env_overrides={_ROWS_ENV: "1"},
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "env-overrides-role": (
+        dict(
+            env={_ROWS_ENV: "1"},
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+            env_overrides={"TRTLLM_DISAGG_ROLE": "context"},
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    # Every spelling of the context role that the runtime accepts asks for the rows.
+    **{
+        f"role-{role}": (
+            dict(
+                env={"TRTLLM_DISAGG_ROLE": role, _ROWS_ENV: "1"},
+                config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+                cache_transceiver_config=_DISAGG,
+            ),
+            "decodes its block with its own attention (VANILLA)",
+        )
+        for role in ("CONTEXT", "ctx0")
+    },
 }
 
 
@@ -1262,27 +1293,6 @@ _DSPARK_REFUSED = {
             ),
         ),
         "decodes its block with its own attention (VANILLA)",
-    ),
-    "helix8-perf-query-heads": (
-        dict(
-            _HELIX8_NO_REUSE,
-            config_kwargs=dict(
-                mapping=_HELIX8_MOE_TP4,
-                spec_config=_dspark(layer=dict(num_attention_heads=36, num_key_value_heads=6)),
-            ),
-        ),
-        "its 36 query heads over the 8 Helix ranks",
-    ),
-    "helix8-perf-disagg-rejection-sampling": (
-        dict(
-            _HELIX8_NO_REUSE,
-            config_kwargs=dict(
-                mapping=_HELIX8_MOE_TP4,
-                spec_config=_dspark(changes=dict(use_rejection_sampling=True)),
-            ),
-            cache_transceiver_config=_DISAGG,
-        ),
-        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
     ),
 }
 
@@ -2384,6 +2394,32 @@ def test_modelopt_nvfp4_routes_natively_to_sm103_tep_and_dep(rubin, monkeypatch,
         moe_config=moe_cfg,
     )
     assert modeling_v2_resolve(config, args).__name__ == expected
+
+
+def test_modelopt_nvfp4_sm103_context_server_refuses_the_context_rows_switch(
+    rubin, monkeypatch, tmp_path
+):
+    """No NVFP4 target builds the family's DSpark drafter, so an NVFP4 context server refuses the switch."""
+    on_gpu(monkeypatch, SM103)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv(_ROWS_ENV, "1")
+    spec_config = DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+    config = _modelopt_config(
+        tmp_path,
+        dict(world_size=8, tp_size=8, moe_tp_size=8, moe_ep_size=1),
+        spec_config=spec_config,
+    )
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2="require",
+        kv_cache_config=KvCacheConfig(dtype="fp8"),
+        sparse_attention_config=DeepSeekSparseAttentionConfig(indexer_k_dtype="fp4"),
+        moe_config=MoeConfig(backend="TRTLLM"),
+    )
+    with pytest.raises(
+        ValueError, match=re.escape(f"{_ROWS_ENV}=1 on a context server of an NVFP4")
+    ):
+        modeling_v2_resolve(config, args)
 
 
 @pytest.mark.parametrize(

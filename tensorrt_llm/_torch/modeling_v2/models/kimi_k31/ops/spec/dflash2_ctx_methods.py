@@ -254,6 +254,9 @@ def _lazy_init_ctx_buffers(
         # Holding the old pool's tensors across that writes freed memory.
         logger.info("DFlash: KV cache manager replaced, rebinding the ctx cache.")
         self._ctx_buf_inited = False
+        # Released before the new arena is allocated, so the two never coexist.
+        self._ctx_kv_buf = None
+        self._ctx_page_table = None
     self._ctx_sized_by = cache_manager
 
     # Recorded even when the buffers stay private, so that the estimation

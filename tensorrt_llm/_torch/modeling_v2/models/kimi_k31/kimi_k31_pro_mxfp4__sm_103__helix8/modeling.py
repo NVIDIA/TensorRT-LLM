@@ -9,9 +9,9 @@ the general target (``kimi_k31_pro_mxfp4__sm_10x__default``). The model puts the
 causal LM builds every layer but the MLA attention on the repurposed mapping (the CP ranks become TP ranks), which is
 the TEP8 layout of the attention-TP perf target (``kimi_k31_pro_mxfp4__sm_103__tep``): the KDA layers, the MoE, the
 dense MLP, the attention-residual mixes and the flattened layer chain are that target's. The MLA attention and the
-DFlash2 drafter with its worker, which also computes the target logits, are the general target's, and the DSpark
-drafter is the family's under that worker, as the general target runs it; they run under Helix as the engine's Helix
-support runs them (``ops/attention/helix``, functional only).
+DFlash2 drafter with its worker, which also computes the target logits, are the general target's. The DSpark drafter
+is the family's, under that worker, as on the general target. They run under Helix as the engine's Helix support
+runs them (``ops/attention/helix``, functional only).
 
 **Architecture.** Kimi K3.1's language model: 93 layers, hidden 7168, vocabulary 163840. Every fourth layer (3, 7,
 ..., 91) and the last layer (92) are MLA attention, 24 layers: 96 query heads, q_lora 1536, kv_lora 512, a 64-wide rope
@@ -110,15 +110,20 @@ latents are page-sharded over the CP ranks (`DraftModelBase._helix_mapping`) in 
 cache, and the worker selects, samples and accepts through the family spec ops.
 
 **Speculative decoding: DSpark.** One-engine DSpark with the family's standalone GQA drafter (`K31DSparkDraftModel`,
-`ops/spec/dspark_drafter`: Qwen3-style layers with per-head Q / K norms, RoPE and a causal sliding window, the
-`shift_label` slot convention and the vanilla Markov head; the confidence head is not built) drafts a block of
-`max_draft_len` tokens, which the target verifies as it verifies a DFlash2 block. It runs as on the general target
-under Helix, functional only: the drafter is built on the repurposed mapping, its one context row per token and
-layer (`[K | V]` of every KV head) is page-sharded over the CP ranks in the unified draft cache, and
-`K31HelixDSparkWorker` is the Helix DFlash worker above with the DSpark head policies of `ops/spec/dspark_worker`
-(the block's slot convention and the Markov bias on the block logits). The block decode is torch: the projections on
-cuBLAS, the Q / K norm and rotation in FP32, and an eager FP32 attention over each rank's pages merged over the CP
-group (`ops/attention/dspark_window`). None of this target's GEMM plans or kernels serve the drafter.
+`ops/spec/dspark_drafter`). The drafter has Qwen3-style layers with per-head Q / K norms, RoPE and a causal sliding
+window. It uses the `shift_label` slot convention and the vanilla Markov head; the confidence head is not built. It
+drafts a block of `max_draft_len` tokens, and the target verifies the block as it verifies a DFlash2 block. It runs
+as on the general target under Helix, functional only:
+
+* the drafter is built on the repurposed mapping;
+* its one context row per token and layer (`[K | V]` of every KV head) is page-sharded over the CP ranks in the
+  unified draft cache;
+* `K31HelixDSparkWorker` is the Helix DFlash worker above with the DSpark head policies of `ops/spec/dspark_worker`
+  (the slot convention of the block and the Markov bias on the block logits).
+
+The block decode is torch: the projections on cuBLAS, the Q / K norm and rotation in FP32, and an eager FP32 attention
+over the pages of each rank, merged over the CP group (`ops/attention/dspark_window`). None of the GEMM plans or
+kernels of this target serve the drafter.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents and FP4 index keys, pipeline parallelism, an EP load
@@ -516,7 +521,7 @@ from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX, expert_ckpt_spec
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
 
 
 # ====================================================================================================================
@@ -4844,20 +4849,22 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             f"{type(spec_worker).__name__}"
         )
 
-    def _build_dspark(self, model_config: ModelConfig, spec_config) -> None:
-        """The drafter's config (its checkpoint under the target's execution layout and KV dtype), the family's GQA
-        DSpark drafter and the Helix DFlash worker with the DSpark head policies, appended to the epilogue in that
-        order. The drafted block is ``max_draft_len`` wide under the drafter's ``shift_label`` convention, one wider
-        without it, whatever the checkpoint's ``block_size``."""
+    def _build_dspark(self, model_config: ModelConfig, spec_config: DecodingBaseConfig) -> None:
+        """Build the drafter's config, the family's GQA DSpark drafter and the Helix DFlash worker with the DSpark
+        head policies, and append them to the epilogue in that order.
+
+        The drafter's config is its checkpoint under the target's execution layout and KV dtype. The drafted block
+        is ``max_draft_len`` wide under the ``shift_label`` convention of the drafter, else one wider. The
+        ``block_size`` of the checkpoint does not change it."""
         raw = dspark_checkpoint_config(spec_config.speculative_model)
         if raw is None:
             raise ValueError(
                 f"The Kimi K3.1 DSpark drafter {spec_config.speculative_model!r} has no readable config.json."
             )
-        # The drafter's context lives in the KV cache manager's unified draft cache, as the DFlash2 drafter's: the
-        # engine builds no separate draft KV cache manager for it. The model loader turns the flag off on the
-        # engine's config before the KV caches are built (the family's runtime hooks:
-        # ``standalone_dspark_owns_context``); this covers a config that did not come through the loader.
+        # The drafter's context lives in the unified draft cache of the KV cache manager, as the DFlash2 drafter's
+        # does. Thus the engine must build no separate draft KV cache manager for it. The model loader turns the flag
+        # off before the KV caches are built (runtime hook ``standalone_dspark_owns_context``). This line covers a
+        # config that did not come through the loader.
         spec_config._allow_separate_draft_kv_cache = False
         draft_config = dflash2_draft_config(model_config, spec_config)
         self.draft_config = draft_config
@@ -8398,8 +8405,10 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
     # The family's hybrid KDA + MLA + DSA cache manager, and the engine attention backend class that declares the
     # Helix DSA metadata.
-    # The SM103 perf targets prewarm the TVM-FFI step-copy kernels after warmup (K31ExecutorEvents); the other hooks of
-    # K31_SM103_PERF_RUNTIME_HOOKS serve the DSpark and ADP paths this target does not run.
+    # The SM103 perf targets prewarm the TVM-FFI step-copy kernels after warmup (K31ExecutorEvents). The other hooks of
+    # K31_SM103_PERF_RUNTIME_HOOKS serve the engine's GQA DSpark drafter and the ADP paths, which this target does not
+    # run. This target builds the family's DSpark drafter, which needs ``standalone_dspark_owns_context`` True from
+    # K31_RUNTIME_HOOKS.
     runtime_hooks = replace(
         K31_RUNTIME_HOOKS,
         attention_backend_cls=K31HelixDSABackend,

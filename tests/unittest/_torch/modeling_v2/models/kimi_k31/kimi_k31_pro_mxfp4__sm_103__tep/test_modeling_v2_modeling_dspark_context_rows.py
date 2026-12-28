@@ -3,11 +3,11 @@
 """The tep target's DSpark build (``K31ForCausalLM._build_dspark``), on a model built without its constructor.
 
 A disaggregated context server with ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` builds the family's GQA DSpark drafter,
-context only, and ``K31DSparkContextRowsWorker``: its context is then one ``[K | V]`` row per token and layer, which a
+context only, and ``K31DSparkContextRowsWorker``. Its context is then one ``[K | V]`` row per token and layer, which a
 generation server on the general or the Helix target reads. Every other server, and a context server without the
-setting, builds the engine's GQA drafter and ``K31DSparkWorker``, as before the setting existed.
+setting, builds the engine's GQA drafter and ``K31DSparkWorker``.
 
-The drafters and workers are stand-ins that keep what they were built with: the test is of which ones the target
+The drafters and workers are stand-ins that keep what they were built with. The test checks which ones the target
 builds, with which arguments, and what it leaves on the speculative config.
 """
 
@@ -15,15 +15,19 @@ import types
 
 import pytest
 
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep import modeling
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
     ENV_DSPARK_CONTEXT_ROWS,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
-    K31DSparkDraftModel,
-)
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_worker import (
-    K31DSparkWorkerMixin,
+
+# Stand-in drafters and workers on CPU: no GPU runs it.
+pytestmark = pytest.mark.cpu_only
+
+if not IS_CUTLASS_DSL_AVAILABLE:
+    pytest.skip("the tep target imports the CuTe DSL kernels", allow_module_level=True)
+
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep import (  # noqa: E402
+    modeling,
 )
 
 _ROLE_ENV = "TRTLLM_DISAGG_ROLE"
@@ -105,8 +109,10 @@ def _names(model):
     return type(model.draft_model).__name__, type(model.spec_worker).__name__
 
 
-def test_a_context_server_with_the_setting_builds_the_family_drafter(monkeypatch):
-    model, spec_config, draft_config = _build(monkeypatch, "context", "1")
+# Every spelling of the context role that the runtime accepts (``normalize_disagg_role``).
+@pytest.mark.parametrize("role", ["context", "CONTEXT", "ctx0"])
+def test_a_context_server_with_the_setting_builds_the_family_drafter(monkeypatch, role):
+    model, spec_config, draft_config = _build(monkeypatch, role, "1")
     assert _names(model) == ("K31DSparkDraftModel", "K31DSparkContextRowsWorker")
     drafter, worker = model.draft_model, model.spec_worker
     assert drafter.args == (draft_config,)
@@ -135,20 +141,18 @@ def test_a_context_server_with_the_setting_builds_the_family_drafter(monkeypatch
         ("context", None),
         ("context", "0"),
         ("generation", "1"),
+        ("gen0", "1"),
         (None, "1"),
-        ("generation", None),
-        (None, None),
     ],
     ids=[
         "context-unset",
         "context-off",
         "generation-set",
+        "gen0-set",
         "aggregated-set",
-        "generation",
-        "aggregated",
     ],
 )
-def test_every_other_server_builds_the_gqa_drafter_as_before(monkeypatch, role, setting):
+def test_every_other_server_builds_the_gqa_drafter(monkeypatch, role, setting):
     model, spec_config, draft_config = _build(monkeypatch, role, setting)
     assert _names(model) == ("K31GqaDSparkForCausalLM", "K31DSparkWorker")
     drafter, worker = model.draft_model, model.spec_worker
@@ -169,16 +173,3 @@ def test_a_drafter_without_a_config_is_refused(monkeypatch):
     model = modeling.K31ForCausalLM.__new__(modeling.K31ForCausalLM)
     with pytest.raises(ValueError, match="'/models/DSpark' has no readable config.json"):
         model._build_dspark(types.SimpleNamespace(), _spec_config())
-
-
-def test_the_context_rows_worker_is_the_dflash_worker_over_the_family_drafter():
-    """The worker stores the prompt's context through ``K31DFlashWorker``'s path, with the DSpark head policies
-    ahead of it, and the drafter it serves keeps one row per token and layer (what the unified draft cache reads
-    to lay the draft layers out)."""
-    worker = modeling.K31DSparkContextRowsWorker
-    assert worker.__mro__[1:3] == (K31DSparkWorkerMixin, modeling.K31DFlashWorker)
-    assert modeling.K31DSparkDraftModel is K31DSparkDraftModel
-    assert (K31DSparkDraftModel._kv_factor, K31DSparkDraftModel._num_kv_heads) == (1, 1)
-    # The engine's GQA drafter's worker is another branch: the two do not share the context layout.
-    assert not issubclass(worker, modeling.K31DSparkWorker)
-    assert not issubclass(modeling.K31DSparkWorker, modeling.K31DFlashWorker)

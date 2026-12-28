@@ -73,14 +73,16 @@ so the MLA never pads its heads; the KDA and shared-expert heads are split over 
 
 **Code layout.** `modeling.py` holds the whole model: the KDA layer, the MLA attention, the MoE, the decoder layer,
 the text model and causal LM, the DFlash2 drafter and its worker (`K31DFlashWorker` over the engine's
-`DFlashWorker`), the vision tower and the vision-language wrapper. `weights.py` holds the checkpoint loading (the lazy
+`DFlashWorker`), the DSpark workers (`K31DSparkWorker`, `K31DSparkContextRowsWorker`), the vision tower and the
+vision-language wrapper. `weights.py` holds the checkpoint loading (the lazy
 checkpoint reader, every key mapping, conversion and sharding) with this target's MLA packing. The target's own ops
 live under `ops/<category>/`, their kernels under `kernels/<category>/`.
 
 **What this target asserts** (`routing.py` raises `NoTarget` with the reason): the general target's rules (the K3.1
 shape with a `dsa_config` and the MXFP4 checkpoint, DSA with FP8 index keys, an FP8 latent KV cache, KV cache manager
 V2, beam width 1, no KV pool rebalance, 32-, 64- or 128-token pages, the TRTLLM MoE backend, the Python NIXL
-transceiver for disaggregated serving, DFlash2 or no speculative decoding), sm_103, and one of the layouts above
+transceiver for disaggregated serving, DFlash2, standalone DSpark or no speculative decoding), sm_103, and one of the
+layouts above
 without attention DP or an EP load balancer. Construction checks the MoE backend the engine resolved.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`); the index keys
@@ -96,9 +98,16 @@ between disaggregated servers and keep them with a reused conversation), and the
 through the family spec ops. A disaggregated context server (`TRTLLM_DISAGG_ROLE=context`) runs a context-only
 drafter.
 
+**Speculative decoding: DSpark.** One-engine DSpark with a standalone GQA drafter. By default the target builds the
+engine's GQA drafter (`K31GqaDSparkForCausalLM`) and `K31DSparkWorker`. That drafter keeps its context as K / V
+planes, which a `tep` or `dep` generation server reads. A disaggregated context server with
+`TRTLLM_K31_DSPARK_CONTEXT_ROWS=1` builds the family's drafter (`ops/spec/dspark_drafter`) instead, context only, and
+`K31DSparkContextRowsWorker`. It stores one `[K | V]` row per token and layer, which a generation server on the
+general or the Helix target reads.
+
 **Out of scope:** attention DP (the dep target), sm_107 and sm_100, the `nvfp4_ds_mla` KV cache and FP4 index keys,
 pipeline and context parallelism, an EP load balancer, MoE backends other than TRTLLM, and speculative decoding other
-than DFlash2."""
+than DFlash2 and standalone DSpark."""
 
 from __future__ import annotations
 
@@ -360,7 +369,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_window_row
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
     ENV_DSPARK_CONTEXT_ROWS,
     dspark_checkpoint_config,
-    dspark_context_rows_requested,
+    dspark_context_rows_server,
     dspark_sliding_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
@@ -587,7 +596,7 @@ from .weights import PROJECTOR_PREFIX, VISION_TOWER_PREFIX, expert_ckpt_spec
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
 
 
 def _topp_cluster_serves(logits, temperatures, top_ks, top_ps) -> bool:
@@ -5312,11 +5321,13 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             else:
                 self._build_dflash2(model_config, spec_config)
 
-    def _build_dspark(self, model_config: ModelConfig, spec_config) -> None:
-        """Build standalone GQA DSpark drafter (e.g. Inferact/Kimi-K3.1-Pro-DSpark) and K31DSparkWorker; on a
-        context server asked for the family drafter's rows, the family's drafter (:meth:`_build_dspark_context_rows`).
+    def _build_dspark(self, model_config: ModelConfig, spec_config: DecodingBaseConfig) -> None:
+        """Build the standalone GQA DSpark drafter (e.g. Inferact/Kimi-K3.1-Pro-DSpark) and K31DSparkWorker.
+
+        A context server asked for the family drafter's rows builds the family's drafter instead
+        (:meth:`_build_dspark_context_rows`).
         """
-        if disagg_role() == "context" and dspark_context_rows_requested():
+        if dspark_context_rows_server():
             self._build_dspark_context_rows(model_config, spec_config)
             return
         draft_config = dflash2_draft_config(model_config, spec_config)
@@ -5345,25 +5356,26 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             f"{type(spec_worker).__name__}"
         )
 
-    def _build_dspark_context_rows(self, model_config: ModelConfig, spec_config) -> None:
-        """A context server asked for the family drafter's rows (``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1``): the
-        family's GQA DSpark drafter, context only, and the DFlash worker with the DSpark head policies, as the
-        general target builds them on a context server.
+    def _build_dspark_context_rows(
+        self, model_config: ModelConfig, spec_config: DecodingBaseConfig
+    ) -> None:
+        """Build the family's GQA DSpark drafter, context only, and the DFlash worker with the DSpark head policies.
 
-        The engine's GQA drafter above keeps its context as K / V planes, which only a ``tep`` or ``dep`` generation
-        server reads. The family's drafter keeps one ``[K | V]`` row per token and layer, the same on every rank of
-        every layout, so this server's rows serve a generation server on the general or the Helix target. The rows
-        live in the KV cache manager's unified draft cache, which lays the draft layers out from the drafter it
-        finds on the model (``UnifiedDraftCacheMixin.unified_draft_cache_kwargs``), and travel with the prompt's KV.
+        A context server with ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` builds them, as the general target does on a
+        context server. The engine's GQA drafter keeps its context as K / V planes, which only a ``tep`` or ``dep``
+        generation server reads. The family's drafter keeps one ``[K | V]`` row per token and layer. A generation
+        server on the general or the Helix target reads these rows. The rows live in the unified draft cache of the
+        KV cache manager and travel with the prompt's KV. That cache lays out the draft layers from the drafter on the
+        model (``UnifiedDraftCacheMixin.unified_draft_cache_kwargs``).
         """
         raw = dspark_checkpoint_config(spec_config.speculative_model)
         if raw is None:
             raise ValueError(
                 f"The Kimi K3.1 DSpark drafter {spec_config.speculative_model!r} has no readable config.json."
             )
-        # The rows live in the unified draft cache, as the DFlash2 drafter's latents: the engine builds no separate
-        # draft KV cache manager for them. This target's runtime hooks leave that flag to the engine's GQA drafter
-        # (``standalone_dspark_owns_context`` False), so it is turned off here, before the KV caches are built.
+        # The rows live in the unified draft cache, so the engine must build no separate draft KV cache manager.
+        # This target's runtime hooks keep ``standalone_dspark_owns_context`` False for the engine's GQA drafter.
+        # Thus the flag is turned off here, before the KV caches are built.
         spec_config._allow_separate_draft_kv_cache = False
         draft_config = dflash2_draft_config(model_config, spec_config)
         self.draft_config = draft_config
@@ -10230,12 +10242,11 @@ class K31DFlashWorker(
 
 
 class K31DSparkContextRowsWorker(K31DSparkWorkerMixin, K31DFlashWorker):
-    """The DFlash worker over the family's DSpark drafter (``ops/spec/dspark_drafter``) on a context server that
-    stores the drafter's rows (``K31ForCausalLM._build_dspark_context_rows``).
+    """The DFlash worker over the family's DSpark drafter (``ops/spec/dspark_drafter``) on a context server.
 
-    The worker only stores the prompt's context in the draft pages and never drafts, so it runs
-    :class:`K31DFlashWorker`'s context path unchanged; ``K31DSparkWorkerMixin`` gives the block the drafter's
-    ``shift_label`` width."""
+    ``K31ForCausalLM._build_dspark_context_rows`` builds it. The worker stores the prompt's context in the draft pages
+    and never drafts, so it runs the context path of :class:`K31DFlashWorker` unchanged. ``K31DSparkWorkerMixin``
+    gives the block the ``shift_label`` width of the drafter."""
 
 
 # ====================================================================================================================

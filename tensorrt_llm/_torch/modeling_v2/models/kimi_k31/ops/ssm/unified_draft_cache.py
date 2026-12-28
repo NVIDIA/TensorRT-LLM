@@ -994,9 +994,11 @@ class UnifiedDraftCacheMixin:
             return {}
         draft_model = getattr(model_engine.model, "draft_model", None)
         if not spec_config.spec_dec_mode.is_dflash():
-            # Main's general-target K31DSparkDraftModel declares _kv_factor == 1 and owns its
-            # context through the MLA/single-latent unified path below; SM103 perf targets run
-            # GQA DSpark (_kv_factor == 2, TRTLLM backend) with a windowed unified draft cache.
+            # The family's K31DSparkDraftModel (general and helix8 targets, and a tep context
+            # server with TRTLLM_K31_DSPARK_CONTEXT_ROWS=1) declares _kv_factor == 1. It owns its
+            # context through the MLA/single-latent unified path below. Otherwise the SM103 tep and
+            # dep perf targets run GQA DSpark (_kv_factor == 2, TRTLLM backend) with a windowed
+            # unified draft cache.
             if getattr(draft_model, "_kv_factor", 2) != 1:
                 if (
                     not is_disagg

@@ -1160,7 +1160,10 @@ def test_a_dspark_role_mismatch_names_the_context_rows_setting():
     assert manager.pool_role_mismatch_hint([61]) is None  # no speculative config
     manager.spec_config = _dspark_spec()
     assert manager.pool_role_mismatch_hint([0, 61]) == DSPARK_CONTEXT_LAYOUT_HINT
-    assert f"{ENV_DSPARK_CONTEXT_ROWS}=1 on a tep perf context server" in DSPARK_CONTEXT_LAYOUT_HINT
+    assert (
+        f"{ENV_DSPARK_CONTEXT_ROWS}=1 on an MXFP4 tep perf context server"
+        in DSPARK_CONTEXT_LAYOUT_HINT
+    )
     assert manager.pool_role_mismatch_hint([0, 1, 60]) is None
     # An attention cache layout policy doubles the ids the draft layers are transferred under.
     manager._attention_cache_layout_policy = object()
