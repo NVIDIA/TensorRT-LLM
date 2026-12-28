@@ -47,7 +47,7 @@ from typing import Any, Iterable, List, Optional, Sequence
 import torch
 import yaml
 from mpi4py import MPI
-from report import build_cases  # shared case enumeration (same dir on sys.path)
+from report import build_cases, select_ctx_addr  # shared helpers (same dir on sys.path)
 
 import tensorrt_llm
 import tensorrt_llm.bindings
@@ -63,6 +63,7 @@ from tensorrt_llm.llmapi.llm_args import (
     BlockReuseConfig,
     CacheTransceiverConfig,
     KvPoolRebalanceConfig,
+    RemoteCacheConfig,
 )
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
@@ -99,8 +100,13 @@ class KvCacheConfigV2:
     sink_token_length: Optional[int] = None
     free_gpu_memory_fraction: Optional[float] = None
     host_cache_size: Optional[int] = None
+    host_cache_bind_to_gpu_numa_node: bool = False
     disk_cache_size: Optional[int] = None
     disk_cache_path: Optional[str] = None
+    disk_io_threads: int = 0
+    disk_keep_copy_after_restore: bool = False
+    disk_write_through: bool = False
+    disk_protected_copy_fraction: float = 1.0
     onboard_blocks: bool = True
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None
@@ -120,6 +126,14 @@ class KvCacheConfigV2:
     # tensorrt_llm/llmapi/llm_args.py; KVCacheManagerV2._build_base_config()
     # reads it unconditionally.
     kv_pool_rebalance_config: KvPoolRebalanceConfig = field(default_factory=KvPoolRebalanceConfig)
+    # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
+    remote_cache_config: Optional[RemoteCacheConfig] = None
+    enable_kv_pool_rebalance: bool = False
+    # Mirrors KvCacheConfig.enable_disagg_completion_reservation in
+    # tensorrt_llm/llmapi/llm_args.py; KVCacheManagerV2.__init__() reads it.
+    enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    disagg_gen_prealloc_tokens: int = 0
 
 
 class _Timeout(Exception):
@@ -745,6 +759,23 @@ def _preserve_cpp_csvs(csv_dir, ci, rank):
                 os.replace(os.path.join(csv_dir, name), os.path.join(csv_dir, f"{base}__c{ci}.csv"))
 
 
+def _open_gen_leader_sock(zmq_ctx, ctx_node: str, zmq_port: int, rcv_timeout_ms: int):
+    """Connect the gen leader REQ socket, honoring gen's DNS match iff ctx owns it."""
+    import zmq
+
+    candidates = [c for c in os.environ.get("CTT_CTX_CANDIDATES", "").split(",") if c]
+    dial_host = select_ctx_addr(
+        ctx_node,
+        os.environ.get("CTT_CTX_HOST", ""),
+        candidates,
+    )
+    s = zmq_ctx.socket(zmq.REQ)
+    s.setsockopt(zmq.LINGER, 0)
+    s.setsockopt(zmq.RCVTIMEO, rcv_timeout_ms)
+    s.connect(f"tcp://{dial_host}:{zmq_port}")
+    return s
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--role", required=True, choices=["ctx", "gen"])
@@ -829,10 +860,7 @@ def main():
                         raise
                     time.sleep(0.5)
         else:
-            s = zmq_ctx.socket(zmq.REQ)
-            s.setsockopt(zmq.LINGER, 0)
-            s.setsockopt(zmq.RCVTIMEO, rcv_timeout_ms)
-            s.connect(f"tcp://{ctx_node}:{zmq_port}")
+            return _open_gen_leader_sock(zmq_ctx, ctx_node, zmq_port, rcv_timeout_ms)
         return s
 
     zmq_sock = open_sock()
@@ -1008,12 +1036,16 @@ def main():
             backend=backend,
             transceiver_runtime=(None if runtime == "CPP" else "PYTHON"),
             max_tokens_in_buffer=cfg["kv_cache"]["max_tokens_in_buffer"],
-            # PYTHON (V2) only; 0 keeps bounce off. With bounce on, the KV data
-            # rides a fabric-VMM staging buffer (CU_MEM_HANDLE_TYPE_FABRIC), which
-            # is what lets UCX pick cuda_ipc across NVL72 nodes -- direct
-            # pool-to-pool transfers from non-fabric allocations fall back to
-            # much slower host-staged tcp, so enable bounce for cross-node
-            # transfers inside an NVLink domain.
+            # PYTHON (V2) only; 0 keeps bounce off. A positive size enables the C++
+            # transfer-agent bounce buffer (a fabric-memory arena where available). Its
+            # default admission gate only admits writes with >= 1024 descriptors averaging
+            # <= 16 KiB (head-mismatch layouts). This harness is symmetric, so it sends one
+            # descriptor per block (far above 16 KiB) and at most a few hundred blocks per
+            # request: with the default gate every transfer is declined. To exercise the
+            # bounce, set TRTLLM_NIXL_BOUNCE_MIN_DESCRIPTOR_COUNT=1 and
+            # TRTLLM_NIXL_BOUNCE_MAX_AVERAGE_DESCRIPTOR_SIZE_BYTES=4MB on both sides (this
+            # harness has no agent_bounce_params passthrough); bounce_submit_count in the
+            # shutdown log shows engagement.
             kv_cache_bounce_size_mb=int(cfg["kv_cache"].get("bounce_size_mb", 0)),
             # For the Python sender, leave deterministic headroom for the
             # signal handler and final CTX/GEN ownership handshake after its

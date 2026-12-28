@@ -35,7 +35,7 @@ namespace tk = tensorrt_llm::kernels;
 //! need.
 tk::FusedSamplingParams buildParams(torch::Tensor const& logits, torch::Tensor const& temperatures,
     torch::Tensor const& topKs, torch::Tensor const& topPs, torch::Tensor const& minPs,
-    std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset)
+    std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset, double greedyThreshold)
 {
     TORCH_CHECK(logits.dim() == 2, "logits must be [numRows, vocabSize], got ", logits.dim(), "D");
     TORCH_CHECK(logits.is_cuda(), "logits must be a CUDA tensor");
@@ -59,6 +59,7 @@ tk::FusedSamplingParams buildParams(torch::Tensor const& logits, torch::Tensor c
     tk::FusedSamplingParams params;
     params.logits = logits.const_data_ptr();
     params.temperatures = temperatures.const_data_ptr<float>();
+    params.greedyTemperatureThreshold = static_cast<float>(greedyThreshold);
     params.topKs = topKs.const_data_ptr<int32_t>();
     params.topPs = topPs.const_data_ptr<float>();
     params.minPs = minPs.const_data_ptr<float>();
@@ -97,9 +98,9 @@ void dispatchByDtype(torch::Tensor const& logits, tk::FusedSamplingParams const&
 
 torch::Tensor fused_sample_from_logits(torch::Tensor const& logits, torch::Tensor const& temperatures,
     torch::Tensor const& topKs, torch::Tensor const& topPs, torch::Tensor const& minPs,
-    std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset)
+    std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset, double greedyThreshold)
 {
-    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, seed, offset);
+    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, seed, offset, greedyThreshold);
     auto tokens = torch::empty({logits.size(0)}, logits.options().dtype(torch::kInt32));
     params.outputTokens = tokens.data_ptr<int32_t>();
     dispatchByDtype(logits, params);
@@ -108,9 +109,10 @@ torch::Tensor fused_sample_from_logits(torch::Tensor const& logits, torch::Tenso
 
 std::tuple<torch::Tensor, torch::Tensor> fused_sample_from_logits_with_probs(torch::Tensor const& logits,
     torch::Tensor const& temperatures, torch::Tensor const& topKs, torch::Tensor const& topPs,
-    torch::Tensor const& minPs, std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset)
+    torch::Tensor const& minPs, std::optional<torch::Tensor> const& seed, std::optional<torch::Tensor> const& offset,
+    double greedyThreshold)
 {
-    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, seed, offset);
+    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, seed, offset, greedyThreshold);
     auto tokens = torch::empty({logits.size(0)}, logits.options().dtype(torch::kInt32));
     auto probs = torch::empty_like(logits, logits.options().dtype(torch::kFloat32));
     params.outputTokens = tokens.data_ptr<int32_t>();
@@ -120,9 +122,9 @@ std::tuple<torch::Tensor, torch::Tensor> fused_sample_from_logits_with_probs(tor
 }
 
 torch::Tensor fused_compute_probs_from_logits(torch::Tensor const& logits, torch::Tensor const& temperatures,
-    torch::Tensor const& topKs, torch::Tensor const& topPs, torch::Tensor const& minPs)
+    torch::Tensor const& topKs, torch::Tensor const& topPs, torch::Tensor const& minPs, double greedyThreshold)
 {
-    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, std::nullopt, std::nullopt);
+    auto params = buildParams(logits, temperatures, topKs, topPs, minPs, std::nullopt, std::nullopt, greedyThreshold);
     auto probs = torch::empty_like(logits, logits.options().dtype(torch::kFloat32));
     params.outputProbs = probs.data_ptr<float>();
     dispatchByDtype(logits, params);
@@ -135,13 +137,15 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
         "fused_sample_from_logits(Tensor logits, Tensor temperatures, Tensor top_ks, "
-        "Tensor top_ps, Tensor min_ps, Tensor? seed=None, Tensor? offset=None) -> Tensor");
+        "Tensor top_ps, Tensor min_ps, Tensor? seed=None, Tensor? offset=None, float greedy_threshold=0.0) "
+        "-> Tensor");
     m.def(
         "fused_sample_from_logits_with_probs(Tensor logits, Tensor temperatures, Tensor top_ks, "
-        "Tensor top_ps, Tensor min_ps, Tensor? seed=None, Tensor? offset=None) -> (Tensor, Tensor)");
+        "Tensor top_ps, Tensor min_ps, Tensor? seed=None, Tensor? offset=None, float greedy_threshold=0.0) "
+        "-> (Tensor, Tensor)");
     m.def(
         "fused_compute_probs_from_logits(Tensor logits, Tensor temperatures, Tensor top_ks, "
-        "Tensor top_ps, Tensor min_ps) -> Tensor");
+        "Tensor top_ps, Tensor min_ps, float greedy_threshold=0.0) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

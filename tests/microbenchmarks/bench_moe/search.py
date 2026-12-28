@@ -30,11 +30,18 @@ except ImportError:
     from cuda import cuda
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm._torch.moe.fused_moe.activation import (
+    Relu2Activation,
+    SwigluActivation,
+    SwigluBiasActivation,
+    activation_constant_names,
+)
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEProblem,
     canonical_activation,
     canonical_quant,
+    check_activation_support,
     normalize_quant,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
@@ -104,12 +111,16 @@ def _check_backend_can_implement(
     dtype_activation: torch.dtype,
     swiglu_gptoss_style: bool,
     activation_type: ActivationType,
+    expert_bias: Optional[bool] = None,
+    activation_constants: frozenset[str] = frozenset(),
 ) -> Tuple[bool, Optional[str]]:
     """Resolve backend_str to its MoE class and ask whether it can serve this.
 
     The topology-dependent gates are deliberately not exercised here: this runs
     before ``_resolve_mapping_layout``, and the EP / comm constraints get their
     own explicit checks in :func:`is_candidate_valid` with better messages.
+    ``ConfigurableMoE.validate_backend`` checks unfinalized-output support on
+    the constructed backend and the actual communication strategy.
     """
     try:
         backend_type = MoeBackendType(backend_str.upper())
@@ -132,6 +143,8 @@ def _check_backend_can_implement(
         quant=canonical_quant(quant_algo),
         dtype_act=dtype_activation,
         swiglu_gptoss_style=swiglu_gptoss_style,
+        bias=expert_bias,
+        activation_constants=activation_constants,
         # Defaults to SwiGLU when unset, which would make every upstream
         # activation gate evaluate the wrong activation.
         activation=canonical_activation(activation_type),
@@ -153,10 +166,10 @@ def _check_backend_can_implement(
                 f"{backend_cls.__name__}.can_implement raised {type(exc).__name__}: {exc}"
             )
         if verdict.eligible:
-            return True, None
-        # The last candidate's reason, not the first: without the opt-in flag
-        # every FlashInfer leaf rejects for the flag alone, which says nothing
-        # about why the configuration is unrunnable.
+            rejection = check_activation_support(backend_cls, problem)
+            if rejection is None:
+                return True, None
+            verdict = rejection
         reason = f"{verdict.reject_reason.value}: {verdict.detail}"
     return False, reason
 
@@ -239,13 +252,37 @@ def is_candidate_valid(
     act_dtype: torch.dtype,
 ) -> Tuple[bool, Optional[str]]:
     """Return ``(ok, reason)`` based on backend / mapping / comm gates."""
-    # Backend can_implement gate.
+    if config.comm_method.upper() == "DEEPEPLOWLATENCY":
+        from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import (
+            DeepEPLowLatency,
+        )
+
+        if model.hidden_size not in DeepEPLowLatency.SUPPORTED_HIDDEN_SIZES:
+            return False, f"DEEPEPLOWLATENCY does not support hidden_size={model.hidden_size}."
+
+    # Check backend eligibility and activation support before resolving the layout.
     ok, reason = _check_backend_can_implement(
         config.backend,
         model.quant_algo_enum,
         act_dtype,
         model.swiglu_gptoss_style,
         model.activation_type_enum,
+        expert_bias=model.swiglu_gptoss_style if model.expert_bias is None else model.expert_bias,
+        activation_constants=(
+            activation_constant_names(Relu2Activation(tanh_clamp=model.relu2_tanh_scale))
+            if model.relu2_tanh_scale is not None
+            else activation_constant_names(SwigluActivation(clamp=model.swiglu_clamp))
+            if model.swiglu_clamp is not None
+            else activation_constant_names(
+                SwigluBiasActivation(
+                    gate_sigmoid_scale=model.swiglu_alpha,
+                    linear_offset=model.swiglu_beta,
+                    clamp=model.swiglu_limit,
+                )
+            )
+            if model.swiglu_gptoss_style and model.expert_bias is False
+            else frozenset()
+        ),
     )
     if not ok:
         return False, reason
@@ -255,6 +292,12 @@ def is_candidate_valid(
         moe_ep, moe_tp, enable_dp = _resolve_mapping_layout(config, world_size)
     except ValueError as exc:
         return False, str(exc)
+
+    if model.routing_method == "MUSE_SPARK_OPEN":
+        pure_ep = moe_tp == 1 and moe_ep == world_size
+        pure_tp = moe_ep == 1 and moe_tp == world_size and not enable_dp
+        if not (pure_ep or pure_tp):
+            return False, "MuseSparkOpen requires pure MoE EP or pure MoE TP without attention DP"
 
     # DenseGEMM only supports TP; any EP configuration (TEP, DEP, custom ep>1) is unsupported.
     if config.backend.upper() == "DENSEGEMM" and moe_ep > 1:

@@ -423,6 +423,7 @@ def test_prefill_sparse_kv_compaction(scenario: ContextScenario) -> None:
         )
 
         output = attention.forward(inputs.fused_qkv, None, None, inputs.metadata)
+        assert isinstance(output, torch.Tensor)
         assert output.shape == reference_output.shape
         torch.testing.assert_close(output, reference_output, atol=ATOL, rtol=RTOL)
 
@@ -849,6 +850,7 @@ def test_prefill_sparse_mqa_gqa(scenario: ContextScenario) -> None:
 
         output = attention.forward(inputs.fused_qkv, None, None, inputs.metadata)
         expected_shape = (scenario.nnz_q, scenario.num_heads * scenario.head_dim)
+        assert isinstance(output, torch.Tensor)
         assert output.shape == expected_shape
         assert torch.isfinite(output).all()
         torch.testing.assert_close(output, reference_output, atol=ATOL, rtol=RTOL)
@@ -912,6 +914,7 @@ def test_generation_sparse_mqa_gqa(scenario: GenerationScenario) -> None:
             forward_args=forward_args,
         )
         expected_shape = (scenario.nnz_q, scenario.num_heads * scenario.head_dim)
+        assert isinstance(output, torch.Tensor)
         assert output.shape == expected_shape
         uses_fp8 = scenario.kvcache_dtype == torch.float8_e4m3fn or scenario.fp8_output
         output_for_comparison = output.float() if uses_fp8 else output
@@ -1615,7 +1618,7 @@ def _create_generation_inputs(s: GenerationScenario) -> _GenerationInputs:
         metadata.spec_decoding_generation_lengths = torch.tensor(
             [s.query_len] * s.batch_size, dtype=torch.int32, device=device
         )
-        metadata.update_position_offsets_for_cpp(s.max_query_len)
+        metadata.spec_decoding_query_len = s.max_query_len
         metadata.spec_decoding_param_prepare_for_blackwell()
     metadata.prepare()
 

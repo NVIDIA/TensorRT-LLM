@@ -106,7 +106,9 @@ def test_optional_model_inside_list_does_not_fabricate_null_leaf(
     if invalid:
         # A valid missing model must not hide a later unsafe value.
         items = args.items[0] if nested else args.items
-        items[-1].value = "private"
+        leaf = items[-1]
+        assert isinstance(leaf, _Leaf)
+        leaf.value = "private"
     config, metadata = _collect(args)
     assert config == {}
     assert metadata["capture_succeeded"] is True

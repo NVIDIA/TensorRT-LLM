@@ -9,10 +9,97 @@ The kernel performs: C = alpha_post * SwiGLU(alpha * (A @ B.T))
 import pytest
 import torch
 
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core.cutedsl.experts.dense_gemm.nvfp4 import (
+    pack_dense_gemm_fc2_scales,
+    pack_dense_gemm_fc2_weight,
+)
+from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslDenseGemmNvfp4Impl
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEEnvironment
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEEnvFlag, override_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.quantization import interleave_linear_and_gate
 from tensorrt_llm._torch.utils import swizzle_sf, unswizzle_sf
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+
+
+@pytest.mark.cpu_only
+def test_dense_fc2_packs_experts_across_k() -> None:
+    """Each hidden row contains the K slice of every local expert, for weights and scales."""
+    num_experts, hidden, intermediate = 2, 128, 256
+    generator = torch.Generator().manual_seed(42)
+    weights = torch.randint(
+        256, (num_experts, hidden, intermediate // 2), dtype=torch.uint8, generator=generator
+    )
+    scales = torch.randint(
+        256, (num_experts, hidden, intermediate // 16), dtype=torch.uint8, generator=generator
+    )
+    expected_weights = torch.cat(weights.unbind(), dim=1)
+    expected_scales = swizzle_sf(
+        torch.cat(scales.unbind(), dim=1), hidden, num_experts * intermediate
+    )
+    swizzled = swizzle_sf(scales, hidden, intermediate).view_as(scales)
+
+    packed = pack_dense_gemm_fc2_weight(weights)
+    packed_scales = pack_dense_gemm_fc2_scales(swizzled, num_experts, hidden, intermediate, 16)
+    assert packed.shape == weights.shape and packed_scales.shape == swizzled.shape
+    assert torch.equal(packed.view_as(expected_weights), expected_weights)
+    assert torch.equal(packed_scales.flatten(), expected_scales.flatten())
+
+
+@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="DenseGEMM requires Blackwell")
+def test_densegemm_scalar_alpha_tp2_shard() -> None:
+    """Run rank zero's 384-wide shard. Only the combined FC2 K spans whole 256 tiles."""
+    hidden, intermediate = 256, 768
+    env = MoEEnvironment(sm=get_sm_version(), env_flags=((MoEEnvFlag.FUSED_FC2_ALPHA.value, "1"),))
+    config = ModelConfig(
+        moe_backend="DENSEGEMM",
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2, moe_tp_size=2, moe_ep_size=1),
+    )
+    with torch.device("cuda"), override_moe_environment(env):
+        backend = TrtllmCutedslDenseGemmNvfp4Impl(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+            num_experts=2,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            dtype=torch.bfloat16,
+            model_config=config,
+        )
+        assert backend.use_fused_fc2_alpha and backend.intermediate_size_per_partition == 384
+        # E2M1 code 2 and unit block scales encode ones. Each expert writes a different
+        # half of the output so that exchanging their routing weights cannot cancel out.
+        weights = {}
+        for expert, alpha in enumerate((0.125, 0.25)):
+            for proj in ("w1", "w2", "w3"):
+                down = proj == "w2"
+                rows, k = (hidden, intermediate) if down else (intermediate, hidden)
+                prefix = f"{expert}.{proj}"
+                packed = torch.full((rows, k // 2), 0x22, dtype=torch.uint8)
+                if down:
+                    packed.chunk(2)[1 - expert].zero_()
+                weights[f"{prefix}.weight"] = packed
+                weights[f"{prefix}.weight_scale"] = torch.ones(rows, k // 16).to(
+                    torch.float8_e4m3fn
+                )
+                weights[f"{prefix}.input_scale"] = torch.tensor(1.0)
+                weights[f"{prefix}.weight_scale_2"] = torch.tensor(alpha if down else 12 / hidden)
+        backend.load_weights([weights])
+        backend.post_load_weights()
+        torch.testing.assert_close(backend.fc2_alpha_max, torch.tensor([0.25]))
+        output = backend.run_moe_nvfp4(
+            x=torch.full((1, hidden // 2), 0x22, dtype=torch.uint8),
+            x_sf=torch.ones(1, hidden // 16).to(torch.float8_e4m3fn).view(torch.uint8),
+            token_selected_experts=torch.tensor([[1, 0]], dtype=torch.int32),
+            token_final_scales=torch.tensor([[0.75, 0.25]]),
+        )
+        # SwiGLU(12, 12) rounds to 144. After normalization FC1 requantizes 18 and 108,
+        # both exact NVFP4 blocks (value 6 with block scales 3 and 18). FC2 uses one alpha.
+        expected = torch.tensor([18.0, 108.0]).repeat_interleave(hidden // 2) * (384 * 0.25)
+        torch.testing.assert_close(output, expected[None].bfloat16(), rtol=0, atol=0)
 
 
 def swiglu_ref(x: torch.Tensor) -> torch.Tensor:
@@ -234,6 +321,48 @@ def test_nvfp4_dense_gemm_swiglu_blackwell(
     sf_close_ratio = (sf_diff <= 1).sum().item() / c_sf_valid.numel()
     assert sf_close_ratio > 0.95, (
         f"Scale factor: only {sf_close_ratio * 100:.2f}% within ±1, expected >= 95%"
+    )
+
+
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103),
+    reason="This test is only supported on SM 100 and SM 103 GPUs",
+)
+def test_nvfp4_dense_gemm_swiglu_cluster_padded_n_tiles():
+    """N tiles that the cluster shape pads past the last expert leave every output byte as is."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLNVFP4DenseGemmSwigluRunner
+
+    sf_vec_size = 16
+    # 7 experts x 1536 columns are 42 N tiles of 256: cluster N 4 pads two of them, cluster N 2
+    # none. 1024 tokens take several persistent waves, so padded tiles run after valid ones.
+    num_expert, weight_per_expert, m, k = 7, 1536, 1024, 256
+    a_bf16 = torch.randint(-1, 2, (m, k), dtype=torch.int32, device="cuda").to(torch.bfloat16)
+    b_bf16 = torch.randint(
+        -1, 2, (num_expert, weight_per_expert, k), dtype=torch.int32, device="cuda"
+    ).to(torch.bfloat16)
+    a_global_sf = a_bf16.abs().max().float() / (448 * 6)
+    b_global_sf = b_bf16.abs().amax(dim=(1, 2)).float() / (448 * 6)
+    a, a_sf = torch.ops.trtllm.fp4_quantize(a_bf16, 1 / a_global_sf, sf_vec_size, False)
+    b, b_sf = torch.ops.trtllm.fp4_quantize(b_bf16, 1 / b_global_sf, sf_vec_size, False)
+    inputs = [
+        a.view(torch.float4_e2m1fn_x2),
+        b.view(torch.float4_e2m1fn_x2),
+        a_sf,
+        b_sf.view(num_expert, weight_per_expert, k // sf_vec_size),
+        a_global_sf * b_global_sf,
+        torch.rand(m, num_expert, dtype=torch.float32, device="cuda") * 0.4 + 0.8,
+        # |up * silu(gate)| <= k * k for entries in [-1, 1].
+        torch.tensor([448 * 6 / k**2], dtype=torch.float32, device="cuda"),
+    ]
+    runner = CuteDSLNVFP4DenseGemmSwigluRunner(
+        num_expert, weight_per_expert, torch.float4_e2m1fn_x2, sf_vec_size
+    )
+    padded_c, padded_sf = runner(inputs, tactic=((128, 256), (1, 4)))
+    c, c_sf = runner(inputs, tactic=((128, 256), (1, 2)))
+
+    assert torch.equal(padded_c.view(torch.uint8), c.view(torch.uint8))
+    assert torch.equal(padded_sf, c_sf), (
+        f"{(padded_sf != c_sf).sum().item()} scale-factor bytes differ"
     )
 
 

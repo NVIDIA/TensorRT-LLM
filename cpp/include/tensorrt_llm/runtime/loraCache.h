@@ -446,6 +446,7 @@ private:
 
     void loadWeights(TaskValue& cacheValue, TensorPtr weights, TensorPtr config);
     void bumpTaskInProgress(TaskIdType taskId);
+    std::list<TaskIdType>::iterator moveTaskToDoneLocked(TaskValue& taskValue);
     [[nodiscard]] ValueStatus getStatus(TaskIdType taskId) const;
 
     /**

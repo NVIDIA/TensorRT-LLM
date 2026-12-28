@@ -80,7 +80,7 @@ def fake_blocks(monkeypatch):
     fake_module = types.ModuleType(_BLOCKS)
     fake_module.YAMLIndex = FakeYAMLIndex
     fake_module.block_matches_stage = lambda block, stage: block.yaml_stem == stage.yaml_stem
-    fake_module.parse_stages_from_groovy = lambda _path, include_post_merge: stages
+    fake_module.parse_stages = lambda _path, include_post_merge, **_kw: stages
     monkeypatch.setitem(sys.modules, _BLOCKS, fake_module)
     return stages
 
@@ -131,9 +131,9 @@ def test_case_counts_use_scheduled_unsharded_pre_merge_universe(report_module, f
         _decision(), "pre_merge", str(REPO_ROOT), multi_gpu_scheduled=False
     )
 
-    # One 100-case single-GPU family narrowed to 20, plus a force-kept
-    # 10-case PerfSanity family. The two shards are one partitioned case set.
-    assert (cbts_cases, total_cases) == (30, 110)
+    # Count the narrowed 20-case family once across its two shards. PerfSanity
+    # contributes only to the baseline total because CBTS did not select it.
+    assert (cbts_cases, total_cases) == (20, 110)
 
 
 def test_case_counts_include_selected_multi_gpu_when_gate_is_open(report_module, fake_blocks):
@@ -141,7 +141,7 @@ def test_case_counts_include_selected_multi_gpu_when_gate_is_open(report_module,
         _decision(), "pre_merge", str(REPO_ROOT), multi_gpu_scheduled=True
     )
 
-    assert (cbts_cases, total_cases) == (35, 160)
+    assert (cbts_cases, total_cases) == (25, 160)
 
 
 def test_case_counts_include_coverage_multi_gpu_at_full_size(report_module, fake_blocks):
@@ -153,7 +153,7 @@ def test_case_counts_include_coverage_multi_gpu_at_full_size(report_module, fake
         decision, "pre_merge", str(REPO_ROOT), multi_gpu_scheduled=True
     )
 
-    assert (cbts_cases, total_cases) == (80, 160)
+    assert (cbts_cases, total_cases) == (70, 160)
 
 
 @pytest.mark.parametrize(
@@ -173,6 +173,7 @@ def test_build_document_filters_unscheduled_stages_and_persists_valid_rate(
         "H100-PyTorch-1": 1,
         "H100-4_GPUs-PyTorch-1": 1,
     }
+    decision["coverage_dedup"] = {"removed_cases": 10, "applied": True}
     decision["coverage_compatibility"] = "conflict"
     decision["coverage_decline_reason"] = "residual conflict"
     decision["coverage_decline_category"] = "compatibility_conflict"
@@ -195,6 +196,8 @@ def test_build_document_filters_unscheduled_stages_and_persists_valid_rate(
     assert document["b_case_skip_rate_valid"] is True
     assert document["b_non_cbts_multi_gpu_required"] is True
     assert document["b_multi_gpu_label_gate_open"] is False
+    assert document["l_gpu_dedup_removed"] == (10 if cbts_applied else 0)
+    assert document["b_gpu_dedup_applied"] is cbts_applied
     assert document["b_cbts_applied"] is cbts_applied
     assert document["b_coverage_pilot_eligible"] is coverage_pilot_eligible
     assert document["s_coverage_compatibility"] == "conflict"

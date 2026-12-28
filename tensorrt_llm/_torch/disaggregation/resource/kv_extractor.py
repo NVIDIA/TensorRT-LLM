@@ -14,6 +14,8 @@
 # limitations under the License.
 
 from collections import defaultdict
+from dataclasses import replace
+from operator import index
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -24,6 +26,7 @@ from tensorrt_llm._torch.disaggregation.base.region import (
     RegionExtractorBase,
     SpecRegion,
 )
+from tensorrt_llm._torch.disaggregation.resource.dkv import get_dkv_layout
 from tensorrt_llm._torch.disaggregation.resource.page import (
     BUFFER_ENTRY_DTYPE,
     AttentionLayerGroup,
@@ -44,9 +47,13 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    CacheTier,
+    DataRole,
+    SlotDescVariant,
+    SsmLayerConfig,
+)
 
 # Mapper kinds a V2 manager may declare via get_disagg_role_mapper_kinds().
 # A physical pool may mix kinds (V2 storage coalesces buffers purely by
@@ -187,7 +194,9 @@ def _compute_global_layer_ids(manager, lg_idx: int) -> List[int]:
     (model_layer, attn_type) into synthetic IDs via the
     _layer_attn_to_layer_id inverse mapping.
     """
-    local_layer_ids = manager.impl.layer_grouping[lg_idx]
+    local_layer_ids = list(
+        dict.fromkeys(int(buffer.layer_id) for buffer in manager.impl.buffer_grouping[lg_idx])
+    )
 
     get_global_layer_ids = getattr(manager, "get_disagg_global_layer_ids", None)
     if get_global_layer_ids is not None:
@@ -236,6 +245,8 @@ def _build_pool_views_for_variant(
     role_layouts: Optional[Dict] = None,
     ignored_roles: frozenset[DataRole] = frozenset(),
     view_partition: Optional[Callable] = None,
+    kv_heads_for_layer: Optional[Callable[[int], int]] = None,
+    pages_per_buffer: int = 1,
 ) -> List[PoolView]:
     """Bucket one slot-desc variant's coalesced buffers into pool views.
 
@@ -243,6 +254,10 @@ def _build_pool_views_for_variant(
     kind share a view (KEY+VALUE), roles with different kinds in the same
     physical pool get separate views (M3 coalesced index-K). ``role_layouts``
     supplies the per-role resharding geometry carried onto the view.
+    ``view_partition`` further splits roles of one kind (e.g. by owning
+    model). ``kv_heads_for_layer`` gives a layer's positive per-rank KV-head
+    count; head-sharded views also partition by that count so equal-sized
+    buffers with different head geometry never share a view.
     """
     role_layouts = role_layouts or {}
     bucket_entries: Dict[tuple, list] = defaultdict(list)
@@ -250,6 +265,8 @@ def _build_pool_views_for_variant(
     bucket_layouts: Dict[tuple, set] = defaultdict(set)
     for pool_idx, coalesced_buffer in enumerate(variant.coalesced_buffers):
         single_buffer_size = int(coalesced_buffer.single_buffer_size)
+        # Expanded views copy one physical page. Offsets still span the whole buffer.
+        page_bytes = single_buffer_size // pages_per_buffer
         offset = 0
         for buffer_id in coalesced_buffer.buffer_ids:
             # Local-only buffers still occupy physical slot offsets,
@@ -261,10 +278,14 @@ def _build_pool_views_for_variant(
                     if view_partition is not None
                     else None
                 )
-                bucket_key = (pool_idx, kind, partition)
-                bucket_entries[bucket_key].append(
-                    (int(buffer_id.layer_id), offset, single_buffer_size)
+                num_kv_heads = (
+                    kv_heads_for_layer(int(buffer_id.layer_id))
+                    if kv_heads_for_layer is not None
+                    and kind in (MapperKind.INDEXED, MapperKind.NHD)
+                    else None
                 )
+                bucket_key = (pool_idx, kind, partition, num_kv_heads)
+                bucket_entries[bucket_key].append((int(buffer_id.layer_id), offset, page_bytes))
                 bucket_roles[bucket_key].add(str(buffer_id.role))
                 bucket_layouts[bucket_key].add(role_layouts.get(buffer_id.role))
             offset += single_buffer_size
@@ -279,7 +300,7 @@ def _build_pool_views_for_variant(
         key=lambda key: (key[0], min(entry[1] for entry in bucket_entries[key])),
     )
     for bucket_key in lg_bucket_keys:
-        pool_idx, mapper_kind, _ = bucket_key
+        pool_idx, mapper_kind, _, num_kv_heads = bucket_key
         roles = frozenset(bucket_roles[bucket_key])
         context = (
             f"View(layer_group={layer_group_id}, pool={pool_idx}, "
@@ -310,6 +331,15 @@ def _build_pool_views_for_variant(
                 f"{context} bytes_per_layer={bytes_per_layer} is not a multiple of "
                 f"bytes_per_head={layout.bytes_per_head}"
             )
+        if layout.ring_slot_bytes is not None and (
+            mapper_kind != MapperKind.REPLICATED
+            or layout.ring_slot_bytes <= 0
+            or bytes_per_layer % layout.ring_slot_bytes != 0
+        ):
+            raise ValueError(
+                f"{context} ring_slot_bytes={layout.ring_slot_bytes} needs a REPLICATED view "
+                f"whose bytes_per_layer={bytes_per_layer} is a positive multiple of it"
+            )
         pool_views.append(
             PoolView(
                 pool_idx=pool_idx,
@@ -321,13 +351,75 @@ def _build_pool_views_for_variant(
                     list(layout.section_bytes) if layout.section_bytes is not None else None
                 ),
                 bytes_per_head=layout.bytes_per_head,
+                num_kv_heads=num_kv_heads,
+                ring_slot_bytes=layout.ring_slot_bytes,
             )
         )
 
     return pool_views
 
 
-def _build_page_table_v2(manager) -> KVCachePageTable:
+def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
+    """Mapped byte ranges of a V2 pool, or None when its whole extent is backed."""
+    ranges = getattr(pool, "mapped_ranges", None)
+    if not ranges:
+        return None
+    return tuple((int(start), int(end)) for start, end in ranges)
+
+
+def _build_draft_pool_views(
+    manager: KVCacheManagerV2,
+    variant: SlotDescVariant,
+    physical_group: PhysicalPoolGroup,
+    pages_per_block: int,
+) -> tuple[PhysicalPoolGroup, list[PoolView]]:
+    """Expose each physical page of a draft layer as a transfer slot.
+
+    Each ledger slot holds all K pages followed by all V pages for each layer.
+    The head mapper copies one physical page per role. The reuse adapter supplies its page index.
+    """
+    if len(variant.coalesced_buffers) != 1 or len(physical_group.pools) != 1:
+        raise ValueError("Standalone draft layers must share one equal-sized K/V pool")
+    buffer = variant.coalesced_buffers[0]
+    # A draft head owns all positions in a ledger block, possibly across several pages.
+    if (
+        pages_per_block < 1
+        or pages_per_block * manager.tokens_per_block != manager.impl.init_config.tokens_per_block
+    ):
+        raise ValueError("Draft heads must hold all positions in each ledger block")
+    buffer_size = int(buffer.single_buffer_size)
+    if buffer_size <= 0 or buffer_size % pages_per_block:
+        raise ValueError("Draft buffers must contain whole physical pages")
+    page_bytes = buffer_size // pages_per_block
+    physical_pool = physical_group.pools[0]
+    slot_bytes = int(physical_pool.slot_bytes)
+    if slot_bytes % page_bytes:
+        raise ValueError("Draft pool slots must contain whole physical-token pages")
+    pool_group = PhysicalPoolGroup(
+        pools=[
+            replace(
+                physical_pool,
+                slot_bytes=page_bytes,
+                num_slots=physical_pool.num_slots * (slot_bytes // page_bytes),
+                slot_stride_bytes=page_bytes,
+            )
+        ]
+    )
+    if any(b.role not in (Role.KEY, Role.VALUE) for b in buffer.buffer_ids):
+        raise ValueError("Standalone draft transfer expects only K/V buffers")
+    views = _build_pool_views_for_variant(
+        variant,
+        {},
+        MapperKind.INDEXED,
+        int(variant.layer_group_id),
+        view_partition=lambda layer, role: role,
+        kv_heads_for_layer=lambda layer: int(manager.num_kv_heads_per_layer[layer]),
+        pages_per_buffer=pages_per_block,
+    )
+    return pool_group, views
+
+
+def _build_page_table_v2(manager: KVCacheManagerV2) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
     Uses KVCacheManagerV2's public ``pool_group_descs`` layout API and
@@ -394,10 +486,72 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
 
         raise ValueError(f"Cannot resolve layer config for internal layer {internal_layer_id}")
 
+    virtual_layer_mapping = getattr(manager, "_layer_attn_to_layer_id", None)
+    model_layer_by_internal_id: dict[int, int] = {}
+    if virtual_layer_mapping is not None:
+        # Shared caches are declared by their owner before dependent layers.
+        for (model_layer, _attn_type), internal_layer_id in virtual_layer_mapping.items():
+            model_layer_by_internal_id.setdefault(int(internal_layer_id), int(model_layer))
+    # A mixed-precision high layer has the head geometry of the local layer it belongs to.
+    local_layer_by_mixed_precision_high_layer = {
+        int(high_layer): int(local_layer)
+        for local_layer, high_layer in manager.mixed_precision_high_layers.items()
+    }
+
+    def _kv_heads_for_layer(internal_layer_id: int) -> int:
+        if internal_layer_id in local_layer_by_mixed_precision_high_layer:
+            local_layer_id = local_layer_by_mixed_precision_high_layer[internal_layer_id]
+        elif virtual_layer_mapping is not None:
+            model_layer = model_layer_by_internal_id.get(internal_layer_id)
+            if model_layer is None:
+                raise ValueError(
+                    f"Cannot resolve KV-head count for internal layer {internal_layer_id}: "
+                    "no owning model layer"
+                )
+            local_layer_id = manager.layer_offsets.get(model_layer)
+            if local_layer_id is None:
+                raise ValueError(
+                    f"Cannot resolve KV-head count for internal layer {internal_layer_id}: "
+                    f"model layer {model_layer} is not local to this rank"
+                )
+        else:
+            # Without a virtual layer mapping, the internal id is the layer offset.
+            local_layer_id = internal_layer_id
+        heads = manager.num_kv_heads_per_layer
+        if not 0 <= local_layer_id < len(heads):
+            raise ValueError(
+                f"Cannot resolve KV-head count for internal layer {internal_layer_id}: "
+                f"local layer {local_layer_id} is outside the per-layer head list"
+            )
+        num_kv_heads = int(heads[local_layer_id])
+        if num_kv_heads <= 0:
+            raise ValueError(
+                f"Internal layer {internal_layer_id} must have a positive KV-head count, "
+                f"got {num_kv_heads}"
+            )
+        return num_kv_heads
+
+    def _is_recurrent_layer(internal_layer_id: int) -> bool:
+        return 0 <= internal_layer_id < len(config.layers) and isinstance(
+            config.layers[internal_layer_id], SsmLayerConfig
+        )
+
     pool_groups: List[PhysicalPoolGroup] = []
     storage_pg_to_list_idx: Dict[int, int] = {}
-    layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.layer_grouping)
+    layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.buffer_grouping)
 
+    draft = manager.get_disagg_draft_layout()
+    draft_ids = frozenset(draft.layer_ids) if draft is not None else frozenset()
+    independent = getattr(manager, "independent_draft_layer_ids", None)
+    if independent and independent != draft_ids:
+        raise ValueError(
+            "KV transfer requires a head-sharded view for each independent draft layer"
+        )
+    if draft is not None and not callable(manager.get_draft_page_indices):
+        raise ValueError("Standalone draft transfer requires a physical page mapping")
+
+    dkv = get_dkv_layout(manager)
+    dkv_life_cycles = dkv.life_cycles if dkv is not None else ()
     for pg_desc in pool_group_descs:
         storage_pg_idx = int(pg_desc.pool_group_index)
         storage_pg_to_list_idx[storage_pg_idx] = len(pool_groups)
@@ -408,6 +562,16 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                         base_address=int(pool.base_address),
                         slot_bytes=int(pool.slot_bytes),
                         num_slots=int(pg_desc.num_slots),
+                        # A sparse pool of the GPU tier is host memory mapped into the
+                        # device address space; the pool, not its group, reports that.
+                        memory_type=(
+                            "VRAM" if pool.storage_medium == CacheTier.GPU_MEM else "DRAM"
+                        ),
+                        mapped_ranges=(
+                            _mapped_ranges_of(pool)
+                            if getattr(manager, "num_locality_domains", 1) > 1
+                            else None
+                        ),
                     )
                     for pool in pg_desc.pools
                 ]
@@ -421,31 +585,72 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
         # memory is reused, not concatenated.
         for variant in pg_desc.slot_desc.variants:
             layer_group_id = int(variant.layer_group_id)
-            all_internal_layer_ids = list(manager.impl.layer_grouping[layer_group_id])
+            all_internal_layer_ids = list(
+                dict.fromkeys(
+                    int(buffer.layer_id) for buffer in manager.impl.buffer_grouping[layer_group_id]
+                )
+            )
+            is_draft = not draft_ids.isdisjoint(all_internal_layer_ids)
             all_global_layer_ids = _compute_global_layer_ids(manager, layer_group_id)
             local_layers = [
                 LocalLayer(local_layer_id=int(iid), global_layer_id=int(gid))
                 for iid, gid in zip(all_internal_layer_ids, all_global_layer_ids)
             ]
 
-            # A life cycle is recurrent when its layers are the manager's
-            # mamba layers. Recurrent and attention layers never share a life
-            # cycle: their buffer configs differ, so V2 groups them apart.
-            is_recurrent = isinstance(manager, MambaHybridCacheManagerV2) and any(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+            first_layer_id = int(all_internal_layer_ids[0])
+            if is_draft:
+                # The drafter addresses its pages on its own rank grid.
+                assert draft is not None
+                if (
+                    not draft_ids.issuperset(all_internal_layer_ids)
+                    or layer_group_id in dkv_life_cycles
+                ):
+                    raise ValueError("Standalone draft layers require a separate life cycle")
+                draft_pool_group, pool_views = _build_draft_pool_views(
+                    manager,
+                    variant,
+                    pool_groups[storage_pg_to_list_idx[storage_pg_idx]],
+                    index(draft.pages_per_block),
+                )
+                draft_pool_group_idx = len(pool_groups)
+                pool_groups.append(draft_pool_group)
+                layer_groups_by_id[layer_group_id] = AttentionLayerGroup(
+                    pool_group_idx=draft_pool_group_idx,
+                    local_layers=local_layers,
+                    pool_views=pool_views,
+                    kv_head_num_per_rank=int(manager.num_kv_heads_per_layer[first_layer_id]),
+                    sliding_window_size=_window_size_for_layer(first_layer_id),
+                    cp_as_tp=True,
+                    total_kv_head_num=index(draft.num_kv_heads),
+                    draft_window_size=index(draft.window_size),
+                )
+                continue
+
+            if layer_group_id in dkv_life_cycles:
+                for buffer in manager.impl.buffer_grouping[layer_group_id]:
+                    converter = manager.impl.get_page_index_converter(buffer.layer_id, buffer.role)
+                    if converter.expansion != 1:
+                        raise ValueError("DKV target buffers must hold one physical page per slot")
+
+            # A life cycle is recurrent when its layers carry SsmLayerConfig.
+            # Recurrent and attention layers never share a life cycle: their
+            # buffer configs differ, so V2 groups them apart. Appended
+            # high-precision layers (mixed-precision KV, FP4-MLA rings) are
+            # appended inside config.layers as AttentionLayerConfig; any id
+            # outside config.layers is also treated as non-recurrent.
+            is_recurrent = any(
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             )
             if is_recurrent and not all(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             ):
                 raise ValueError(
                     f"Layer group {layer_group_id} mixes recurrent and attention layers"
                 )
             cache_kind = CacheKind.STATE if is_recurrent else CacheKind.PAGED
 
-            # Bucket buffer entries by (pool, mapper kind). One PoolView is
-            # emitted per bucket and spans every layer of that role class,
-            # so the view count per layer group is bounded by the number of
-            # role classes — never by the layer count. ``pool_role`` stays
+            # Bucket buffer entries by pool, mapper kind, manager partition
+            # and resolved KV-head count. ``pool_role`` stays
             # the manager-supplied equivalence label used for peer matching
             # without enumerating role names. Buffer offsets within a slot
             # follow ``buffer_ids`` order: the i-th buffer of a coalesced
@@ -458,7 +663,12 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 role_layouts=role_layouts,
                 ignored_roles=ignored_roles,
                 view_partition=view_partition,
+                kv_heads_for_layer=None if is_recurrent else _kv_heads_for_layer,
             )
+            if not pool_views:
+                # Ignored-only groups keep their lifecycle index but have no
+                # transferable layers or regions to match against a peer.
+                local_layers = []
             for pool_view in pool_views:
                 if pool_view.mapper_kind not in _MAPPER_KINDS_BY_CACHE_KIND[cache_kind]:
                     raise ValueError(
@@ -476,15 +686,15 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 )
                 continue
 
-            # Determine layer group metadata.
-            # For managers with virtual layers, internal layer_ids
-            # may exceed the length of num_kv_heads_per_layer. Use index 0 as
-            # all layers within a pool group share the same kv_heads count.
+            if dkv is not None and pool_views and layer_group_id not in dkv_life_cycles:
+                raise ValueError(f"Target layer group {layer_group_id} has no DKV page owner")
+
+            # The group field describes its first head-sharded view; each
+            # view carries the actual geometry used for transfer.
             first_local_layer = all_internal_layer_ids[0]
-            if first_local_layer < len(manager.num_kv_heads_per_layer):
-                num_kv_heads = manager.num_kv_heads_per_layer[first_local_layer]
-            else:
-                num_kv_heads = manager.num_kv_heads_per_layer[0]
+            num_kv_heads = next(
+                (view.num_kv_heads for view in pool_views if view.num_kv_heads is not None), 0
+            )
             sliding_window_size = _window_size_for_layer(first_local_layer)
 
             layer_groups_by_id[layer_group_id] = AttentionLayerGroup(
@@ -503,7 +713,10 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
         layer_groups.append(layer_group)
 
     return KVCachePageTable(
-        tokens_per_block=config.tokens_per_block,
+        # Peers address physical pages even when a logical block spans several ranks.
+        tokens_per_block=index(dkv.tokens_per_block)
+        if dkv is not None
+        else config.tokens_per_block,
         layer_groups=layer_groups,
         pool_groups=pool_groups,
     )
@@ -513,4 +726,20 @@ def build_page_table_from_manager(manager: KVCacheManagerV2) -> KVCachePageTable
     """Build a KVCachePageTable from a V2 cache manager."""
     if not isinstance(manager, KVCacheManagerV2):
         raise ValueError("Python KV cache transfer requires KVCacheManagerV2; V1 is unsupported.")
-    return _build_page_table_v2(manager)
+    table = _build_page_table_v2(manager)
+    # A DKV transfer addresses individual physical pages, even for a TP-only group.
+    if manager.dkv is not None and table.tokens_per_block != manager.dkv.tokens_per_block:
+        raise ValueError("DKV transfer requires a page table with the physical page width")
+    draft = manager.independent_draft_layer_ids
+    if draft:
+        head_sharded = {
+            layer.local_layer_id
+            for group in table.layer_groups
+            if getattr(group, "cp_as_tp", False)
+            for layer in group.local_layers
+        }
+        if head_sharded != draft:
+            raise ValueError(
+                "KV transfer requires a head-sharded view for each independent draft layer"
+            )
+    return table

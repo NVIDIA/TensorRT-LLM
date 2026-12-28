@@ -1,0 +1,65 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+Plan the work for `task.yaml`. Aim for a usable core early. Workers change code in
+isolated worktrees; the workflow measures it. Do not edit the target or the contract.
+Keep applicable work, use only real dependencies, and let independent work overlap.
+A survey is optional. Its rows are proposals, not automatically scheduled tasks.
+A missing implementation in this checkout is not evidence of a ceiling.
+
+For `GRAPH_UPDATED` write two YAML files in the workspace, using exactly the
+two paths in the dispatch. First write the complete proposed graph in this shape
+(`tasks` at the top level, no `graph` wrapper; replace placeholders):
+
+```yaml
+tasks:
+  - id: <unique-id>
+    kind: <worker kind or check>
+    goal: <outcome and evidence>
+    ref: <unit, variant or operator reference>  # omit when not applicable
+    touches: ["<repo-relative file this task edits>"]  # [] for no edits
+    satisfies: []  # fill only with keys copied from this dispatch
+```
+
+Then write the separate decision file with `decision: GRAPH_UPDATED` and a
+`summary` explaining the revision. Other decisions need only the decision file.
+Do not edit the current graph. Choose kinds according to the work needed:
+{{ kind_rows }}
+
+- `assemble` and `feature`: `ref` is the exact unit from the contract, e.g. `core`,
+  not a directory or task ID. For `kernel`, use an existing survey queue number
+  or name the entry directly: `onboard:<category>/<name>` or `verify:<category>/<name>`
+  for shared entries (optional `@<site>` for a local variant), `onboard:ops/<category>/<name>`
+  or `verify:ops/<category>/<name>` for target ops. Direct refs need no survey.
+  A target op `ops/<category>/<name>` lives at `<target>/ops/<category>/<name>.py`;
+  include the files being written (implementation and any tests) in `touches`.
+  Read-only verification can leave `touches` empty.
+- `touches`: list of repository files the worker may commit. Same-file edits
+  serialize; directory scopes do not. Workspace outputs never go in `touches`.
+  A survey edits no source; only one can own `plan.md` and `vocabulary.yaml`.
+  Use it for unresolved operator questions, not to schedule known work.
+- `satisfies`: copy exact strings from the contract key list. The worker's
+  landing runs these checks. Only name checks that can run on that tree;
+  a component that cannot yet run a whole model can leave `satisfies` empty.
+  A passing check on the same tree is reused. Do not duplicate landing checks.
+  Use `check` when only measurement is needed:
+  nonempty `satisfies`, zero GPUs, empty `touches` and `tags`. Delivery files
+  and registration are not contract keys.
+
+Optional fields (omit unused ones):
+- `tags` defaults to `[]`. Its only legal values are extra worker kinds listed
+  above, never feature names, labels or `check`.
+- `depends_on`: list of task IDs needed to start. `depends_on_soft`: IDs that
+  need only start first; integration waits for them to land or finish. Soft
+  edges connect `kernel`, `assemble`, `feature` or `integrate` tasks. No cycles.
+- `resources: {gpus: N, est_minutes: M}`: worker reservation and duration estimate.
+  Checks reserve their own GPUs.
+  `exclusive: true` runs a task alone. `priority`: `required` or `nice_to_have`.
+  Tasks naming checks cannot hard-depend on `investigate` or `nice_to_have`;
+  a kernel cannot hard-depend on a check.
+
+Feature checks inherit earlier engine settings (such as a drafter), not a build
+order. Only the multimodal unit and its variants get an implicit image probe.
+The workflow tracks status and attempts. To retry a failed task within its limit,
+use its ID with `status: pending` and explain what changed in your summary.
+
+{{ ending }}

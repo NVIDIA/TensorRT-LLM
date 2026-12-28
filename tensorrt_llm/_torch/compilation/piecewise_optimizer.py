@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import os
 from typing import Callable, List, Optional, Sequence, Union
 from unittest.mock import patch
 
@@ -21,7 +22,12 @@ from ..utils import (get_model_extra_attrs,
                      set_piecewise_running)
 from .multi_stream.auto_multi_stream import multi_stream_schedule
 from .utils import (get_capture_piecewise_cuda_graph_flag,
-                    get_optional_trtllm_op, is_call_function)
+                    get_optional_trtllm_op, is_call_function,
+                    minimax_m31_target_op_names)
+
+# TLLM_PWCG_NVTX_PROBE=1 brackets every piecewise runner call in an NVTX range
+# (host-side attribution of the glue between graph launches in nsys traces).
+_PWCG_NVTX_PROBE = os.environ.get("TLLM_PWCG_NVTX_PROBE", "0") == "1"
 
 
 def _piecewise_boundary_ops():
@@ -32,6 +38,8 @@ def _piecewise_boundary_ops():
         "gdn_custom_op_inplace",
         "mamba2_custom_op_inplace",
         "minimax_m3_attn_custom_op_inplace",
+        *minimax_m31_target_op_names("attn_custom_op_inplace"),
+        "modeling_v2_m3_prefill_attention",
     ]
     return [
         op for op in (get_optional_trtllm_op(op_name) for op_name in op_names)
@@ -198,6 +206,15 @@ class PiecewiseRunner(object):
             entry.output = None
 
     def __call__(self, *args):
+        if _PWCG_NVTX_PROBE:
+            torch.cuda.nvtx.range_push("pwcg_runner")
+            try:
+                return self._call(*args)
+            finally:
+                torch.cuda.nvtx.range_pop()
+        return self._call(*args)
+
+    def _call(self, *args):
         runtime_num_of_token = None
         if self.runtime_num_tokens_idx != None:
             runtime_num_of_token = int(

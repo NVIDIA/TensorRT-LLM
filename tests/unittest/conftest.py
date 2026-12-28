@@ -23,6 +23,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generator
 
+# Disable Ray OpenTelemetry before importing ray so ray_constants caches it.
+os.environ.setdefault("RAY_enable_open_telemetry", "0")
+
 try:
     import ray
 except ModuleNotFoundError:
@@ -32,16 +35,16 @@ import _pytest.outcomes
 import pytest
 import torch
 import tqdm
-from mpi4py.futures import MPIPoolExecutor
 from packaging.version import Version
 from utils.cpp_paths import llm_root  # noqa: F401
-from utils.util import get_current_process_gpu_memory
+from utils.util import get_current_process_gpu_memory, skip_num_gpus_less_than
 
 from tensorrt_llm._utils import print_all_stacks
 
 # Bootstrap: makes common utilities under tests/ importable.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from integration.defs import test_list_parser
+from integration.defs.utils import periodic_junit
 # Dispatched explicitly (not via pytest_plugins, which pytest forbids in a
 # non-top-level conftest: a repo-root invocation like `pytest tests` loads
 # this file as a NESTED conftest and would fail collection; and not via "-p"
@@ -51,6 +54,9 @@ from integration.defs import test_list_parser
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import subtest_lastfailed, xdist_phase
+from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
+from test_common.waive import waive_candidates
 
 
 def dump_threads(signum, frame):
@@ -67,6 +73,10 @@ def pytest_configure(config):
     # Dump all threads' stacks when SIGALRM is received
     signal.signal(signal.SIGALRM, dump_threads)
 
+    periodic = config.getoption("--periodic-junit", default=False)
+    if periodic:
+        periodic_junit.register_pytest_timeout_evidence(config)
+
     # xdist worker processes must not register PeriodicJUnitXML: all worker
     # reports are forwarded to the controller via xdist and processed there,
     # so registering on workers causes concurrent writers to the same
@@ -74,8 +84,9 @@ def pytest_configure(config):
     if hasattr(config, "workerinput"):
         return
 
+    subtest_lastfailed.register(config)
+
     # Register PeriodicJUnitXML when invoked from integration test_unittests.py
-    periodic = config.getoption("--periodic-junit", default=False)
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
                                               default=None)
     if periodic and periodic_junit_xmlpath:
@@ -86,6 +97,8 @@ def pytest_configure(config):
         periodic_batch_size = config.getoption("--periodic-batch-size")
         periodic_save_unfinished_test = config.getoption(
             "--periodic-save-unfinished-test", default=False)
+        periodic_unfinished_test_path = config.getoption(
+            "--periodic-unfinished-test-path", default=None)
         periodic_hang_traceback = config.getoption("--periodic-hang-traceback",
                                                    default=False)
         xml_dir = os.path.dirname(periodic_junit_xmlpath)
@@ -100,6 +113,7 @@ def pytest_configure(config):
                 'warning': print_warning
             },
             save_unfinished_test=periodic_save_unfinished_test,
+            unfinished_test_path=periodic_unfinished_test_path,
             dump_hang_traceback=periodic_hang_traceback,
         )
         config.pluginmanager.register(reporter, 'periodic_junit')
@@ -259,12 +273,19 @@ def pytest_addoption(parser):
         "Save unfinished test name to unfinished_test.txt. Only used with --periodic-junit.",
     )
     parser.addoption(
+        "--periodic-unfinished-test-path",
+        action="store",
+        default=None,
+        help="Override the unfinished_test.txt location (default: alongside "
+        "--periodic-junit-xmlpath). Only used with --periodic-save-unfinished-test.",
+    )
+    parser.addoption(
         "--periodic-hang-traceback",
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt shortly before a test timeout. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "shortly before a test timeout. Only used with --periodic-junit.",
     )
     # S3 upload options — must be registered here so they are recognized when
     # pytest is run with unittest paths (integration test_unittests.py spawns such a run).
@@ -273,6 +294,7 @@ def pytest_addoption(parser):
                      default=None,
                      help="output directory for test logs")
     s3_output.add_options(parser)
+    xdist_phase.add_options(parser)
 
 
 def _is_cpu_only_markexpr(config) -> bool:
@@ -291,7 +313,7 @@ def pytest_ignore_collect(collection_path, config):
         return None
 
     try:
-        return "pytest.mark.cpu_only" not in path.read_text()
+        return True if "pytest.mark.cpu_only" not in path.read_text() else None
     except OSError:
         return None
 
@@ -329,28 +351,11 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
         else:
             filtered_dict[waiver] = test_name_to_marker_dict[waiver]
 
-    # Fuzzy match is supported in the following order:
-    # 1. exact match
-    # 2. remove parameterization part in square brackets and try again (function level)
-    # 3. remove the last part after '::' and try again, until no '::' left (file level)
-    # Note: directory level match is not supported.
-    def match_waiver(id: str):
-        if id in filtered_dict:
-            return filtered_dict[id]
-        if id.endswith("]"):
-            id = id.split("[")[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-        while "::" in id:
-            id = id.rsplit("::", 1)[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-
-        return None
-
     # For each item in the list, apply waives if a waive entry exists
     for item in items:
-        waiver = match_waiver(item.nodeid)
+        waiver = next((filtered_dict[name]
+                       for name in waive_candidates(item.nodeid)
+                       if name in filtered_dict), None)
         if waiver:
             marker, reason, _ = waiver
             if marker:
@@ -363,6 +368,12 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
 def pytest_collection_modifyitems(session, config, items):
     test_prefix = config.getoption("--test-prefix")
     waives_file = config.getoption("--waives-file")
+
+    gpu_marks = {f"gpu{n}": skip_num_gpus_less_than(n) for n in (2, 4)}
+    for item in items:
+        for name, skip in gpu_marks.items():
+            if item.get_closest_marker(name) is not None:
+                item.add_marker(skip)
 
     yield
 
@@ -386,6 +397,9 @@ def pytest_collection_modifyitems(session, config, items):
             if "ray" in item.keywords:
                 item.add_marker(skip_marker)
 
+    # Last, so a waived no_xdist test is still reported as skipped by the serial phase.
+    xdist_phase.split_items(config, items)
+
 
 def pytest_sessionstart(session):
     if session.config.getoption("--run-ray"):
@@ -396,6 +410,10 @@ def pytest_sessionstart(session):
     # To counter TransformerEngine v2.3's lazy_compile deferral,
     # which will cause Pytest thinks there's a thread leakage.
     import torch._inductor.async_compile  # noqa: F401
+
+
+# Bound at import, before any test can monkeypatch torch.cuda.is_initialized.
+_cuda_is_initialized = torch.cuda.is_initialized
 
 
 @pytest.fixture(autouse=True)
@@ -411,7 +429,13 @@ def cuda_error_early_quit(capfd):
                                                     None):
         try:
             yield
-            torch.cuda.synchronize()
+            # The test's torch.cuda monkeypatches are still active here: a
+            # mocked synchronize(), current_device(), device_count() or
+            # is_initialized() must not decide whether this worker quits.
+            # Synchronize the device CUDA really uses through the C binding,
+            # and only if this process has initialized CUDA.
+            if _cuda_is_initialized():
+                torch._C._cuda_synchronize()
         except RuntimeError as e:
             msg = str(e)
             if 'CUDA error:' in msg:
@@ -436,8 +460,22 @@ def torch_empty_cache() -> None:
 
 @pytest.fixture(autouse=True)
 def verify_skipped_device_copies(monkeypatch) -> None:
+    """Verify skipped and unchanged device copies in every test.
+
+    The copy plan's check mode (device_copy.CHECK_MODE) is turned on when the test's modules imported
+    device_copy at collection, so tests that never touch it do not import the PyTorch backend.
+    """
     monkeypatch.setattr(
         "tensorrt_llm._device_copy._verify_skipped_device_copies", True)
+    module = sys.modules.get("tensorrt_llm._torch.pyexecutor.device_copy")
+    if module is not None:
+        monkeypatch.setattr(module, "CHECK_MODE", True)
+
+
+@pytest.fixture
+def mpi_pool_size(request, mpi_pool_executor) -> int:
+    """The pool size validated by the parametrized mpi_pool_executor fixture."""
+    return request.node.callspec.params["mpi_pool_executor"]
 
 
 @pytest.fixture(scope="module")
@@ -448,8 +486,10 @@ def mpi_pool_executor(request):
     Consumers must set the worker count via indirect parametrization, e.g.
     ``@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)``.
     """
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
     num_workers = request.param
-    with MPIPoolExecutor(num_workers) as executor:
+    with create_mpi_pool_executor(num_workers) as executor:
         # mpi4py exposes this as a read-only property in current releases.
         # Fall back to the requested value for older releases, but reject a
         # not-yet-populated or mismatched property before a test can submit
@@ -556,6 +596,7 @@ def setup_ray_cluster() -> Generator[int, None, None]:
     import time
 
     os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     runtime_env = {
         "env_vars": {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"

@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+modeling_v2: require
+reasoning_parser: beam_harmony_text
+tensor_parallel_size: 4
+max_batch_size: 1
+cuda_graph_config: null
+disable_overlap_scheduler: true

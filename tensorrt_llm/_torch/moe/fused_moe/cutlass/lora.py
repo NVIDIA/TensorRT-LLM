@@ -23,6 +23,7 @@ which the scheduler checks before it reaches for ``_moe_lora_active``.
 """
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -35,6 +36,11 @@ from ....peft.lora.layer import (
 )
 from ....peft.lora.validation import has_moe_lora_targets
 from ..impl_contract import MoERunContext
+
+if TYPE_CHECKING:
+    from ....utils import ActivationType
+    from ..routing import BaseMoeRoutingMethod
+    from .base import CutlassFusedMoEBase, FusedMoeOpFlags
 
 #: An MoE LoRA module's ``(ranks, weight_ptrs)``.
 _RanksAndPtrs = tuple[torch.Tensor, torch.Tensor]
@@ -54,12 +60,62 @@ def raise_moe_lora_multichunk_unsupported(num_chunks: int) -> None:
     )
 
 
+def moe_lora_active(lora_params: dict | None, layer_idx: int | None) -> bool:
+    """Return True when ``lora_params`` carries routed-expert MoE LoRA tensors
+    for layer ``layer_idx``.
+
+    ``lora_params`` describes every adapter of the forward, so a backend that
+    cannot fuse MoE LoRA asks this rather than refusing any ``lora_params``.
+    """
+    if not lora_params or layer_idx is None:
+        return False
+    # CUDA-graph slot-indexed mode carries MoE LoRA in cuda_graph_params
+    # rather than a per-layer eager dict (mirrors _extract_moe_lora_tensors),
+    # so consult the graph layer map to keep the multi-chunk guard effective
+    # during capture/replay.
+    if lora_params.get("use_cuda_graph_mode", False):
+        cuda_graph_params = lora_params.get("cuda_graph_params")
+        if cuda_graph_params is None:
+            return False
+        layer_module2key = getattr(cuda_graph_params, "layer_module2key", {})
+        return any(
+            (layer_idx, int(LoraModuleType.from_string(name))) in layer_module2key
+            for name in MOE_LORA_MODULE_NAMES
+        )
+    layer_params = lora_params.get(layer_idx, {})
+    if not layer_params:
+        return False
+    return any(
+        int(LoraModuleType.from_string(name)) in layer_params for name in MOE_LORA_MODULE_NAMES
+    )
+
+
 class CutlassMoELoraMixin:
     """The LoRA half of a CUTLASS leaf that supports routed-expert LoRA.
 
     Mixed in ahead of ``CutlassFusedMoEBase`` so ``_init_moe_lora`` and
     ``run_moe`` override the base's versions.
     """
+
+    if TYPE_CHECKING:
+        # The CUTLASS base and the leaf constructor supply these members.
+        _run_fused_moe_op = CutlassFusedMoEBase._run_fused_moe_op
+        FUSED_MOE_OP_FLAGS: FusedMoeOpFlags
+        routing_method: BaseMoeRoutingMethod
+        layer_idx: int | None
+        hidden_size: int
+        intermediate_size: int
+        dtype: torch.dtype
+        w3_w1_weight: torch.nn.Parameter
+        tp_size: int
+        tp_rank: int
+        ep_size: int
+        ep_rank: int
+        cluster_size: int
+        cluster_rank: int
+        use_fused_finalize: bool
+        activation_type: ActivationType
+        is_gated_activation: bool
 
     #: The activation dtype the leaf's ``quantize_input`` hands the op, when it
     #: is not the layer dtype (per-tensor FP8 casts to e4m3). Part of the
@@ -200,27 +256,7 @@ class CutlassMoELoraMixin:
         """Return True when lora_params carries routed-expert MoE LoRA tensors
         for this layer, meaning run_moe would fuse a LoRA delta.
         """
-        if not lora_params or self.layer_idx is None:
-            return False
-        # CUDA-graph slot-indexed mode carries MoE LoRA in cuda_graph_params
-        # rather than a per-layer eager dict (mirrors _extract_moe_lora_tensors),
-        # so consult the graph layer map to keep the multi-chunk guard effective
-        # during capture/replay.
-        if lora_params.get("use_cuda_graph_mode", False):
-            cuda_graph_params = lora_params.get("cuda_graph_params")
-            if cuda_graph_params is None:
-                return False
-            layer_module2key = getattr(cuda_graph_params, "layer_module2key", {})
-            return any(
-                (self.layer_idx, int(LoraModuleType.from_string(name))) in layer_module2key
-                for name in MOE_LORA_MODULE_NAMES
-            )
-        layer_params = lora_params.get(self.layer_idx, {})
-        if not layer_params:
-            return False
-        return any(
-            int(LoraModuleType.from_string(name)) in layer_params for name in MOE_LORA_MODULE_NAMES
-        )
+        return moe_lora_active(lora_params, self.layer_idx)
 
     @staticmethod
     def _empty_kernel_slot_dict() -> dict[str, torch.Tensor | None]:
@@ -284,7 +320,7 @@ class CutlassMoELoraMixin:
 
         # Gather (ranks, weight_ptrs) per kernel slot. weight_pointers is built
         # flat ([num_seqs * 3], row-major (A, B, DoRA) per seq) in
-        # PyTorchModelEngine._build_lora_params; the op expects [num_seqs, 3].
+        # ModelEngine._build_lora_params; the op expects [num_seqs, 3].
         active_max_rank = 0
 
         def _source(module_type: LoraModuleType) -> _RanksAndPtrs | None:
@@ -317,6 +353,7 @@ class CutlassMoELoraMixin:
             "host_request_types": _slice(lora_params["host_request_types"]),
             "host_context_lengths": _slice(lora_params["prompt_lens_cpu"]),
             "lora_max_low_rank": active_max_rank,
+            "lora_dtype": lora_params.get("data_type"),
         }
 
     def _extract_moe_lora_tensors_cuda_graph(self, lora_params: dict) -> dict[str, object] | None:
@@ -376,4 +413,5 @@ class CutlassMoELoraMixin:
             ),
             "token_to_slot": token_to_slot,
             "lora_max_low_rank": max_rank,
+            "lora_dtype": lora_params.get("data_type"),
         }

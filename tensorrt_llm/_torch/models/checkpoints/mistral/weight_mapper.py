@@ -1,9 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from typing import Protocol
+
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import register_mapper
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 
 
-@register_mapper("mistral", "MistralForCausalLM")
-@register_mapper("mistral", "PixtralForConditionalGeneration")
+class _AttentionConfig(Protocol):
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    hidden_size: int
+
+
+@register_mapper(CheckpointFormat.MISTRAL, "MistralForCausalLM")
+@register_mapper(CheckpointFormat.MISTRAL, "PixtralForConditionalGeneration")
 class MistralWeightMapper(HfWeightMapper):
     def __init__(self):
         super().__init__()
@@ -77,7 +90,7 @@ class MistralWeightMapper(HfWeightMapper):
             return ConsumableWeightsDict(renamed_weights)
         return renamed_weights
 
-    def permute_qk(self, weights: dict, config: dict):
+    def permute_qk(self, weights: dict, config: _AttentionConfig) -> dict:
         # Adapted from:
         # https://github.com/vllm-project/vllm/blob/883b42896a9ed9791750d721fad26005b7569eba/vllm/model_executor/models/llama.py#L657
 
@@ -105,10 +118,10 @@ class MistralWeightMapper(HfWeightMapper):
         return weights
 
 
-@register_mapper("mistral_large_3")
-@register_mapper("mistral_large_3", "PixtralForConditionalGeneration")
-@register_mapper("mistral_large_3", "MistralLarge3ForCausalLM")
-@register_mapper("mistral", "MistralLarge3ForCausalLM")
+@register_mapper(CheckpointFormat.MISTRAL_LARGE_3)
+@register_mapper(CheckpointFormat.MISTRAL_LARGE_3, "PixtralForConditionalGeneration")
+@register_mapper(CheckpointFormat.MISTRAL_LARGE_3, "MistralLarge3ForCausalLM")
+@register_mapper(CheckpointFormat.MISTRAL, "MistralLarge3ForCausalLM")
 class MistralLarge3WeightMapper(MistralWeightMapper):
     def __init__(self):
         super().__init__()

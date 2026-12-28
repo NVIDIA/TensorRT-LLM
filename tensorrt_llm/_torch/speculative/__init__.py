@@ -18,7 +18,8 @@ from .spec_sampler_base import (SampleStateSpec, SampleStateTensorsSpec,
                                 SpecSampler)
 from .spec_tree_manager import SpecTreeManager
 from .suffix_automaton import SuffixAutomatonManager
-from .utils import (get_draft_kv_cache_manager, get_num_extra_kv_tokens,
+from .utils import (get_draft_block_width, get_draft_kv_for_metadata,
+                    get_draft_request_manager, get_num_extra_kv_tokens,
                     get_num_spec_layers, get_spec_decoder, get_spec_drafter,
                     get_spec_metadata, get_spec_resource_manager,
                     get_spec_worker, update_spec_config_from_draft_model_config,
@@ -49,7 +50,9 @@ __all__ = [
     "SpecSampler",
     "SpecWorkerBase",
     "draft_prompt_lookahead",
-    "get_draft_kv_cache_manager",
+    "get_draft_kv_for_metadata",
+    "get_draft_request_manager",
+    "get_draft_block_width",
     "get_num_extra_kv_tokens",
     "get_num_spec_layers",
     "get_spec_decoder",

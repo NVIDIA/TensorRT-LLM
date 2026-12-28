@@ -30,6 +30,7 @@ from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.serve import serving_extensions
 from tensorrt_llm.serve.render import (
     RENDERED_REQUEST_SCHEMA_VERSION,
+    HarmonyConversionError,
     RenderedRequest,
     RenderResources,
     UnsupportedRenderError,
@@ -37,12 +38,12 @@ from tensorrt_llm.serve.render import (
     fingerprint_mismatch,
     fingerprint_summary,
     fingerprints_match,
-    legacy_render_enabled,
     render_chat,
+    render_chat_for_length,
     render_conversation,
     worker_resolves_thinking,
 )
-from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
+from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 from .render_helpers import (
     KIMI_K3,
@@ -81,7 +82,41 @@ def _expected_ids(tokenizer, request, *, add_special_tokens=False, tools=None, t
     return text, tokenizer.encode(text, add_special_tokens=add_special_tokens)
 
 
+class _NativeRendererTokenizer:
+    """A tokenizer-native renderer: its own ids when asked to tokenize, its text otherwise."""
+
+    chat_template = None
+    NATIVE_IDS = [5, 6, 7]
+
+    def apply_chat_template(self, conversation, **kwargs):
+        return list(self.NATIVE_IDS) if kwargs["tokenize"] else "rendered"
+
+    def encode(self, text, add_special_tokens=False, **kwargs):
+        return [1, 2, 3]
+
+
 class TestRenderChat:
+    @pytest.mark.parametrize(
+        ("request_fields", "server", "native"),
+        [
+            pytest.param({}, {}, True, id="native"),
+            pytest.param({"add_special_tokens": True}, {}, False, id="add_special_tokens"),
+            pytest.param({"truncate_prompt_tokens": 2}, {}, False, id="truncate_prompt_tokens"),
+            pytest.param(
+                {}, {"default_chat_template": SERVER_TEMPLATE}, False, id="server_template"
+            ),
+        ],
+    )
+    def test_takes_a_native_renderers_ids_exactly_when_the_chat_route_does(
+        self, request_fields, server, native
+    ) -> None:
+        # count_tokens, the router and the standalone renderer must see the executed prompt.
+        res = resources(_NativeRendererTokenizer(), **server)
+
+        result = render_chat(chat_request(**request_fields), res)
+
+        assert (result.token_ids == _NativeRendererTokenizer.NATIVE_IDS) is native
+
     def test_renders_and_tokenizes_like_the_template_and_the_tokenizer(self, tokenizer) -> None:
         request = chat_request()
         text, ids = _expected_ids(tokenizer, request)
@@ -157,7 +192,7 @@ class TestRenderChat:
         )
 
         rendered = render_chat(
-            request, RenderResources.from_tokenizer(tokenizer, model_type="kimi_k3")
+            request, RenderResources.from_tokenizer(tokenizer, model_type="kimi_k3"), tokenize=False
         )
 
         assert "{not json" in rendered.text
@@ -196,6 +231,183 @@ class TestRenderChat:
         )
         with pytest.raises(UnsupportedRenderError, match="Multimodal"):
             render_chat(request, resources(tokenizer))
+
+    def test_the_length_of_a_refused_request_renders_the_text_and_template_without_the_media(
+        self, tokenizer
+    ) -> None:
+        request = chat_request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "what is this"},
+                        {"type": "image_url", "image_url": {"url": "http://example.invalid/x.png"}},
+                    ],
+                }
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            length_render = render_chat_for_length(request, resources(tokenizer))
+            gc.collect()
+
+        text_only = chat_request(messages=[{"role": "user", "content": "what is this"}])
+        assert length_render.text == render_chat(text_only, resources(tokenizer)).text
+        assert length_render.token_ids
+        assert not [w for w in caught if "never awaited" in str(w.message)]
+
+        # A model with its own input processor is refused; its length uses the text tokenizer.
+        import tensorrt_llm._torch.models.modeling_vila  # noqa: F401
+
+        class OwnProcessor:
+            tokenizer = None
+
+        own = resources(tokenizer, model_type="llava_llama", input_processor=OwnProcessor())
+        with pytest.raises(UnsupportedRenderError):
+            render_chat(chat_request(), own)
+        assert (
+            render_chat_for_length(chat_request(), own).token_ids
+            == render_chat(chat_request(), resources(tokenizer)).token_ids
+        )
+
+    def test_the_length_counts_the_tool_calls_of_a_request_with_media_and_leaves_the_request_intact(
+        self, tokenizer
+    ) -> None:
+        image = {"type": "image_url", "image_url": {"url": "http://example.invalid/x.png"}}
+
+        def request():
+            return chat_request(
+                messages=[
+                    {"role": "user", "content": "weather in paris?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city": "paris"}',
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+                    {"role": "user", "content": [{"type": "text", "text": "and here"}, image]},
+                ],
+                tools=[WEATHER_TOOL],
+            )
+
+        same_request = request()
+        first = render_chat_for_length(same_request, resources(tokenizer))
+        second = render_chat_for_length(same_request, resources(tokenizer))
+
+        assert "paris" in first.text and "get_weather" in first.text  # the tool call is rendered
+        assert second.token_ids == first.token_ids  # and the request is not spent by the first
+        # The caller's request keeps its tool calls (the router forwards it) and its other fields.
+        assert all(
+            isinstance(dict(message).get("tool_calls"), list)
+            for message in same_request.messages
+            if dict(message).get("tool_calls") is not None
+        )
+        assert same_request.prompt_token_ids is None
+        assert "image_url" in str(list(same_request.messages))
+
+    def test_the_length_keeps_a_tool_choice_that_changes_which_tools_are_rendered(
+        self, tokenizer, harmony_vocab
+    ) -> None:
+        image = {"type": "image_url", "image_url": {"url": "http://example.invalid/x.png"}}
+        text = {"type": "text", "text": "what is this"}
+
+        def length(tool_choice):
+            request = chat_request(
+                messages=[{"role": "user", "content": [text, image]}],
+                tools=[WEATHER_TOOL],
+                tool_choice=tool_choice,
+            )
+            return render_chat_for_length(request, resources(tokenizer)).token_ids
+
+        def exact(tool_choice):
+            request = chat_request(
+                messages=[{"role": "user", "content": "what is this"}],
+                tools=[WEATHER_TOOL],
+                tool_choice=tool_choice,
+            )
+            return render_chat(request, resources(tokenizer)).token_ids
+
+        assert length("none") == exact("none")
+        assert length("auto") == exact("auto")
+        # A forcing choice is cleared: the length is that of the auto render.
+        assert length("required") == exact("auto")
+
+        # Harmony removes the tools for "none".
+        def harmony_length(tool_choice):
+            request = chat_request(tools=[WEATHER_TOOL], tool_choice=tool_choice)
+            return render_chat_for_length(request, harmony_resources()).token_ids
+
+        assert harmony_length("none") == render_chat(chat_request(), harmony_resources()).token_ids
+        assert len(harmony_length("auto")) > len(harmony_length("none"))
+
+    def test_the_length_of_a_kimi_k3_request_keeps_the_extensions_tool_serialization(self) -> None:
+        # kimi_k3 dumps tools without null defaults.
+        tokenizer = make_tokenizer(name=KIMI_K3)
+        res = resources(
+            tokenizer,
+            model_type="kimi_k3",
+            extension=serving_extensions.get_serving_extension("kimi_k3"),
+        )
+        image = {"type": "image_url", "image_url": {"url": "http://example.invalid/x.png"}}
+        with_media = chat_request(
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}, image]}],
+            tools=[WEATHER_TOOL],
+        )
+        text_only = chat_request(messages=[{"role": "user", "content": "hi"}], tools=[WEATHER_TOOL])
+
+        expected = render_chat(text_only, res).token_ids
+        assert expected
+        assert render_chat_for_length(with_media, res).token_ids == expected
+
+        # kimi_k3 keeps a tool-call argument that is not JSON.
+        call = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "not json"},
+                }
+            ],
+        }
+        lenient = chat_request(messages=[with_media.messages[0], call], tools=[WEATHER_TOOL])
+        lenient_text = chat_request(messages=[text_only.messages[0], call], tools=[WEATHER_TOOL])
+
+        expected = render_chat(lenient_text, res).token_ids
+        assert expected
+        assert render_chat_for_length(lenient, res).token_ids == expected
+
+    def test_only_a_harmony_conversion_error_falls_back_to_the_template_for_a_length(
+        self, tokenizer
+    ) -> None:
+        class FailingHarmony(ServingExtension):
+            def __init__(self, error):
+                self.error = error
+
+            def render_prompt(self, request, res=None):
+                raise self.error
+
+        def resources_failing_with(error):
+            return resources(
+                tokenizer, use_harmony=True, extension=FailingHarmony(error), model_type="gpt_oss"
+            )
+
+        fallback = render_chat_for_length(
+            chat_request(), resources_failing_with(HarmonyConversionError("no description"))
+        )
+        assert fallback.token_ids == render_chat(chat_request(), resources(tokenizer)).token_ids
+        with pytest.raises(RuntimeError, match="boom"):
+            render_chat_for_length(chat_request(), resources_failing_with(RuntimeError("boom")))
 
     def test_a_non_default_input_processor_is_rejected_not_approximated(self, tokenizer) -> None:
         class SpecialProcessor:
@@ -236,7 +448,6 @@ class TestExtensions:
         key = "render-core-test-model"
         mode = request.param
 
-        @register_serving_extension(model_types=(key,))
         class TestExtension(ServingExtension):
             def apply_chat_extensions(self, request) -> None:
                 request.chat_template_kwargs = {**(request.chat_template_kwargs or {}), "ran": 1}
@@ -252,15 +463,13 @@ class TestExtensions:
             def serialize_tool(self, tool) -> dict:
                 return {"type": "function", "function": {"name": "renamed_" + tool.function.name}}
 
-        try:
+        with serving_extensions.SERVING_EXTENSIONS.isolated({key: TestExtension()}):
             yield key
-        finally:
-            serving_extensions._BY_MODEL_TYPE.pop(key, None)
 
     def test_required_tool_choice_is_rejected_without_extension_support(self, tokenizer) -> None:
         request = chat_request(tools=[WEATHER_TOOL], tool_choice="required")
         # A ValueError for the routes (a 400) and an UnsupportedRenderError for callers
-        # that only need an estimate (the router, count_tokens).
+        # that only need a length (the router, count_tokens).
         with pytest.raises(UnsupportedRenderError, match="tool_choice='required' is not supported"):
             render_chat(request, resources(tokenizer))
         with pytest.raises(ValueError):
@@ -308,10 +517,10 @@ class TestExtensions:
         self, tokenizer
     ) -> None:
         # Registers the passthrough content format for this model type.
-        import tensorrt_llm._torch.models.modeling_mistral  # noqa: F401
+        import tensorrt_llm._torch.models.modeling_vila  # noqa: F401
 
         with pytest.raises(UnsupportedRenderError, match="own input processor"):
-            render_chat(chat_request(), resources(tokenizer, model_type="mistral_common"))
+            render_chat(chat_request(), resources(tokenizer, model_type="llava_llama"))
 
     def test_a_named_tool_choice_is_refused_for_harmony_like_the_chat_route(
         self, harmony_vocab
@@ -323,6 +532,8 @@ class TestExtensions:
 
         with pytest.raises(UnsupportedRenderError, match="named function is not yet supported"):
             render_chat(request, harmony_resources())
+        # A length (a router routing a request the worker will refuse) gets Harmony's ids.
+        assert render_chat_for_length(request, harmony_resources()).token_ids
 
     def test_the_extension_preprocesses_and_serializes_tools(
         self, tokenizer, extension_model
@@ -384,6 +595,83 @@ class TestExtensions:
             render_chat(chat_request(), res).token_ids
             != render_chat(chat_request(), harmony_resources()).token_ids
         )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "template", "expected"),
+        [
+            ({"reasoning_effort": "LOW"}, "{{ thinking_effort }}", "low"),
+            ({"reasoning_effort": "none"}, "{{ thinking }}", "False"),
+            ({"enable_thinking": False}, "{{ thinking }}", "False"),
+            (
+                {"reasoning_effort": "low", "thinking_effort": "high"},
+                "{{ thinking_effort }}",
+                "high",
+            ),
+            (
+                {"reasoning_effort": "low"},
+                "{{ reasoning_effort }}:{{ thinking_effort }}",
+                "low:low",
+            ),
+        ],
+    )
+    def test_kimi_generic_effort_is_consumed_before_jinja_validation(
+        self, tokenizer, monkeypatch, kwargs, template, expected
+    ) -> None:
+        monkeypatch.delenv("TRTLLM_ALLOW_UNUSED_CHAT_TEMPLATE_KWARGS", raising=False)
+        request = chat_request(chat_template=template, chat_template_kwargs=kwargs)
+        res = RenderResources.from_tokenizer(tokenizer, model_type="kimi_k3")
+
+        assert render_chat(request, res, tokenize=False).text == expected
+
+    def test_kimi_unrecognized_generic_effort_still_requires_a_template_consumer(
+        self, tokenizer, monkeypatch
+    ) -> None:
+        from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
+
+        monkeypatch.delenv("TRTLLM_ALLOW_UNUSED_CHAT_TEMPLATE_KWARGS", raising=False)
+        request = chat_request(
+            chat_template="{{ thinking_effort | default('max') }}",
+            chat_template_kwargs={"reasoning_effort": "medium"},
+        )
+        res = RenderResources.from_tokenizer(tokenizer, model_type="kimi_k3")
+
+        with pytest.raises(UnusedChatTemplateKwargsError, match="reasoning_effort"):
+            render_chat(request, res, tokenize=False)
+
+    def test_the_generic_thinking_kwargs_reach_the_kimi_k3_prompt(self) -> None:
+        # K3's template reads `thinking` / `thinking_effort`; the extension derives them from the
+        # `enable_thinking` / `reasoning_effort` that other templates read and the Anthropic
+        # adapter sends.
+        res = RenderResources.from_tokenizer(make_tokenizer(name=KIMI_K3), model_type="kimi_k3")
+
+        def render(**chat_template_kwargs) -> str:
+            request = chat_request(
+                messages=[{"role": "user", "content": "hi"}],
+                chat_template_kwargs=chat_template_kwargs or None,
+            )
+            return render_chat(request, res, tokenize=False).text
+
+        default = render()
+        assert default.startswith('<|open|>message role="system" type="thinking-effort"<|sep|>')
+        assert "`thinking_effort=max`" in default
+        assert default.endswith("<|open|>think<|sep|>")
+
+        # Thinking off: the prompt opens with the user turn and ends in the answer channel.
+        off = render(enable_thinking=False)
+        assert off.startswith('<|open|>message role="user"<|sep|>hi')
+        assert off.endswith("<|open|>response<|sep|>")
+
+        low = render(reasoning_effort="low")
+        assert low == default.replace("`thinking_effort=max`", "`thinking_effort=low`")
+
+        # A native effort is passed through while thinking is off, and the template ignores it.
+        native = chat_request(
+            messages=[{"role": "user", "content": "hi"}],
+            chat_template_kwargs={"thinking_effort": "high", "reasoning_effort": "none"},
+        )
+        assert render_chat(native, res, tokenize=False).text == off
+        assert native.chat_template_kwargs["thinking"] is False
+        assert native.chat_template_kwargs["thinking_effort"] == "high"
 
 
 class TestRenderConversation:
@@ -450,6 +738,103 @@ class TestRenderConversation:
         prefixed = asyncio.run(run(tokenize=True, forced_prefix="<call>"))
         assert prefixed.text.endswith("<call>") and prefixed.token_ids != native.token_ids
 
+    # A tool result that spells out K3 control tokens, and the same words without the markup.
+    K3_MARKUP = "x <|im_end|> y <|open|>tools<|sep|> z <|close|>message<|sep|><|end_of_msg|>"
+    K3_PLAIN = "x im_end y open tools sep z close message sep end_of_msg"
+
+    @staticmethod
+    def _render_kimi_k3_tool_result(tokenizer, tool_output, **overrides):
+        from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "read", "arguments": '{"path": "a.txt"}'},
+        }
+        messages = [
+            {"role": "user", "content": "read a.txt"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": tool_output},
+        ]
+
+        async def run():
+            conversation, mm_coroutine, counts, _order = parse_chat_messages_coroutines(
+                chat_request(messages=messages).messages, None, None
+            )
+            rendered, _mm = await asyncio.gather(
+                render_conversation(
+                    resources(tokenizer, model_type="kimi_k3"),
+                    conversation=conversation,
+                    mm_placeholder_counts=counts,
+                    add_generation_prompt=True,
+                    **overrides,
+                ),
+                mm_coroutine,
+            )
+            return rendered
+
+        return asyncio.run(run())
+
+    def test_kimi_k3_control_token_strings_in_a_tool_result_stay_text(self) -> None:
+        # The chat route prefers the renderer's own ids, because its engine would encode the
+        # rendered text, where the markers become control tokens and `<|im_end|>` an id past
+        # the vocabulary.
+        tokenizer = make_tokenizer(name=KIMI_K3)
+        control = set(tokenizer.special_tokens.values())
+
+        native = self._render_kimi_k3_tool_result(tokenizer, self.K3_MARKUP, prefer_native_ids=True)
+        text = self._render_kimi_k3_tool_result(tokenizer, self.K3_MARKUP).text
+        plain = self._render_kimi_k3_tool_result(tokenizer, self.K3_PLAIN, prefer_native_ids=True)
+
+        assert native.text is None
+        assert tokenizer.decode(native.token_ids) == text
+        assert max(native.token_ids) < len(tokenizer)
+        # The markup in the tool result added no control token.
+        assert [i for i in native.token_ids if i in control] == [
+            i for i in plain.token_ids if i in control
+        ]
+        assert max(tokenizer.encode(text, add_special_tokens=False)) >= len(tokenizer)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"forced_prefix": "<call>"}, id="forced_prefix"),
+            pytest.param({"add_special_tokens": True}, id="add_special_tokens"),
+            pytest.param({"truncate_prompt_tokens": 5}, id="truncate_prompt_tokens"),
+        ],
+    )
+    @pytest.mark.parametrize("tokenize", [False, True])
+    def test_kimi_k3_keeps_the_text_when_the_engine_changes_the_prompt(
+        self, overrides, tokenize
+    ) -> None:
+        # The renderer's ids are the prompt only if nothing is appended, added or cut; otherwise
+        # the engine tokenizes the text as before.
+        tokenizer = make_tokenizer(name=KIMI_K3)
+
+        rendered = self._render_kimi_k3_tool_result(
+            tokenizer, self.K3_PLAIN, prefer_native_ids=True, tokenize=tokenize, **overrides
+        )
+
+        assert rendered.text is not None
+        assert (rendered.token_ids is not None) == tokenize
+
+    @pytest.mark.parametrize("template_source", ["tokenizer", "request"])
+    def test_python_renderer_with_a_jinja_template_keeps_the_text_path(
+        self, template_source
+    ) -> None:
+        tokenizer = make_tokenizer(
+            name=KIMI_K3, chat_template=SERVER_TEMPLATE if template_source == "tokenizer" else None
+        )
+        overrides = {"chat_template": SERVER_TEMPLATE} if template_source == "request" else {}
+
+        rendered = self._render_kimi_k3_tool_result(
+            tokenizer, self.K3_PLAIN, tokenize=True, **overrides
+        )
+
+        assert rendered.text is not None
+        assert rendered.text.startswith("SERVER:")
+        assert rendered.token_ids == tokenizer.encode(rendered.text, add_special_tokens=False)
+
     def test_the_forced_prefix_is_appended_and_reported(self, tokenizer) -> None:
         from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 
@@ -477,6 +862,22 @@ class TestRenderConversation:
 
 
 class TestFingerprint:
+    @pytest.mark.parametrize("model_type", [None, ""])
+    def test_unknown_worker_model_type_matches_the_router(self, tokenizer, model_type) -> None:
+        worker = self._worker_resources(
+            tokenizer, model_config=SimpleNamespace(model_type=model_type)
+        )
+        router = RenderResources.from_tokenizer(tokenizer)
+        assert fingerprints_match(worker.fingerprint(), router.fingerprint())
+
+    @pytest.mark.parametrize("local,remote", [(None, "qwen3"), ("", "qwen3"), ("qwen2", "qwen3")])
+    def test_known_model_types_remain_distinct(self, tokenizer, local, remote) -> None:
+        base = resources(tokenizer)
+        assert not fingerprints_match(
+            dataclasses.replace(base, model_type=local).fingerprint(),
+            dataclasses.replace(base, model_type=remote).fingerprint(),
+        )
+
     def test_a_different_server_template_changes_the_digest(self, tokenizer) -> None:
         plain = compute_fingerprint(resources(tokenizer))
         with_template = compute_fingerprint(
@@ -754,6 +1155,11 @@ class TestPreparationContext:
         "{% if add_generation_prompt %}<assistant><think>{% endif %}"
     )
     PREFILLED_CLOSED = PREFILLED_OPEN.replace("<think>", "</think>")
+    # MiniMax-M3 in adaptive mode: the generation prompt is the bare assistant header.
+    M3_ADAPTIVE = (
+        "{% for m in messages %}]~b]{{ m.role }}\n{{ m.content }}[e~[\n{% endfor %}"
+        "{% if add_generation_prompt %}]~b]ai\n{% endif %}"
+    )
 
     def _context(self, template, **overrides):
         res = resources(make_tokenizer(chat_template=template), **overrides)
@@ -773,12 +1179,69 @@ class TestPreparationContext:
     def test_a_prompt_that_prefills_nothing_records_nothing(self, tokenizer) -> None:
         assert render_chat(chat_request(), resources(tokenizer)).context["resolved_thinking"] == {}
 
+    def test_the_minimax_m3_adaptive_header_is_recorded_as_off(self) -> None:
+        # The template prefills nothing after its header, so only that parser resolves the prompt.
+        assert self._context(self.M3_ADAPTIVE)["resolved_thinking"] == {"minimax_m3": False}
+
     def test_no_generation_prompt_records_nothing(self) -> None:
         res = resources(make_tokenizer(chat_template=self.PREFILLED_OPEN))
 
         context = render_chat(chat_request(add_generation_prompt=False), res).context
 
         assert context["resolved_thinking"] == {}
+
+    @staticmethod
+    def _usage_extension(asked: list) -> ServingExtension:
+        """An extension that leaves 3 tokens out of usage and records what it was asked."""
+
+        class UsageExtension(ServingExtension):
+            def prompt_tokens_excluded_from_usage(self, **facts) -> int:
+                asked.append(facts)
+                return 3
+
+        return UsageExtension()
+
+    @pytest.mark.parametrize(
+        ("overrides", "add_generation_prompt", "request_chat_template"),
+        [
+            pytest.param({}, True, None, id="generation_prompt"),
+            pytest.param({"add_generation_prompt": False}, False, None, id="no_generation_prompt"),
+            pytest.param(
+                {"chat_template": REQUEST_TEMPLATE}, True, REQUEST_TEMPLATE, id="request_template"
+            ),
+        ],
+    )
+    def test_the_usage_offset_is_asked_with_the_rendering_facts(
+        self, tokenizer, overrides, add_generation_prompt, request_chat_template
+    ) -> None:
+        asked: list = []
+        res = resources(
+            tokenizer, extension=self._usage_extension(asked), allow_request_chat_template=True
+        )
+
+        context = render_chat(chat_request(**overrides), res).context
+
+        assert context["prompt_tokens_excluded_from_usage"] == 3
+        assert asked == [
+            {
+                "add_generation_prompt": add_generation_prompt,
+                "pre_tokenized": False,
+                "request_chat_template": request_chat_template,
+            }
+        ]
+
+    def test_a_server_template_keeps_the_whole_prompt_in_usage(self, tokenizer) -> None:
+        asked: list = []
+        res = resources(
+            tokenizer,
+            extension=self._usage_extension(asked),
+            default_chat_template=SERVER_TEMPLATE,
+        )
+
+        context = render_chat(chat_request(), res).context
+
+        assert context["prompt_tokens_excluded_from_usage"] == 0
+        assert asked == []
 
     def test_only_a_context_without_decisions_is_trivial(self) -> None:
         from tensorrt_llm.serve.render import PreparedContext
@@ -827,6 +1290,7 @@ class TestRenderedRequest:
 
     def test_unknown_fields_are_rejected(self) -> None:
         with pytest.raises(ValidationError):
+            # pyrefly: ignore [unexpected-keyword]
             RenderedRequest(token_ids=[1], surprise=True)
 
     def test_an_unset_request_id_is_generated(self) -> None:
@@ -836,12 +1300,5 @@ class TestRenderedRequest:
 
     def test_a_per_response_fingerprint_is_no_longer_part_of_the_schema(self) -> None:
         with pytest.raises(ValidationError):
+            # pyrefly: ignore [unexpected-keyword]
             RenderedRequest(fingerprint={"digest": "abc"}, token_ids=[1])
-
-
-class TestLegacySwitch:
-    def test_off_by_default_and_enabled_by_the_environment(self, monkeypatch) -> None:
-        monkeypatch.delenv("TRTLLM_RENDER_LEGACY", raising=False)
-        assert legacy_render_enabled() is False
-        monkeypatch.setenv("TRTLLM_RENDER_LEGACY", "1")
-        assert legacy_render_enabled() is True

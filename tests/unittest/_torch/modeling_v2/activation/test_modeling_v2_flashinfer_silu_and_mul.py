@@ -11,11 +11,13 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul as op,
 )
 
 __extra_import_path__ = [".."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import validating  # noqa: E402 — needs the path declared above
 
 assert torch.cuda.is_available(), "flashinfer_silu_and_mul requires a CUDA device"
@@ -26,7 +28,31 @@ def _build(spec, seed):
     return torch.randn(spec["shape"], generator=g, device="cuda").to(spec["dtype"])
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:40] for c in op.CELLS])
+# The shapes each shipped target calls this entry with, by target directory
+# under `models/`. The entry's own `CELLS` are the op's whoever calls it.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "deepseek_v3/r1_0528_nvfp4__sm_10x__default": (
+        Cell(
+            why="deepseek default at attention TP8: the shared expert's gate+up, 2 x 2048/8",
+            spec=dict(shape=(16, 512), dtype=torch.bfloat16),
+        ),
+    ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_103__tep": (
+        Cell(
+            why="ML4 tep4 dense layer 0 gate+up: 2 x 24576/4",
+            spec=dict(shape=(16, 12288), dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="ML4 tep4 shared expert gate+up: 2 x 6144/4",
+            spec=dict(shape=(16, 3072), dtype=torch.bfloat16),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:40] for c in CELLS])
 def test_certified_cells(cell) -> None:
     x = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
     with validating(op):
@@ -60,3 +86,16 @@ def test_guard_refuses_widths_the_kernel_faults_on(width, match) -> None:
     with pytest.raises(AssertionError, match=match):
         with validating(op):
             op(x)
+
+
+def test_guard_refuses_strided_and_misaligned_inputs() -> None:
+    """The kernel ignores strides and faults on bases off a 16-byte boundary."""
+    strided = torch.randn(8, 3072, dtype=torch.bfloat16, device="cuda")[::2]
+    with pytest.raises(AssertionError, match="contiguous"):
+        with validating(op):
+            op(strided)
+
+    misaligned = torch.randn(4, 3074, dtype=torch.bfloat16, device="cuda")[:, 1:-1]
+    with pytest.raises(AssertionError, match="contiguous|16-byte aligned"):
+        with validating(op):
+            op(misaligned)

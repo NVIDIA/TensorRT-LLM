@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -298,7 +298,6 @@ class LongBenchV2(Evaluator):
         Returns:
             Cleaned prediction string that strips thinking content (if any)
         """
-
         try:
             idx = pred.rindex("</think>") + len("</think>")
         except ValueError:
@@ -372,8 +371,7 @@ class LongBenchV2(Evaluator):
         return super().evaluate(llm, sampling_params, streaming)
 
     def generate_samples(self) -> Iterable[tuple]:
-        """
-        Generate samples for evaluation.
+        """Generate samples for evaluation.
 
         Yields:
             tuple: A tuple containing the following items for each sample:
@@ -776,8 +774,9 @@ class LongBenchV2(Evaluator):
                 output_dir: Optional[str], random_seed: int,
                 apply_chat_template: bool, system_prompt: Optional[str],
                 max_len: int, max_input_length: int, max_output_length: int,
-                chat_template_kwargs: Optional[dict[str, Any]],
-                temperature: float, top_p: float) -> None:
+                chat_template_kwargs: Optional[dict[str,
+                                                    Any]], temperature: float,
+                top_p: float) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
 
         sampling_params = SamplingParams(max_tokens=max_output_length,
@@ -803,5 +802,6 @@ class LongBenchV2(Evaluator):
                                 system_prompt=system_prompt,
                                 chat_template_kwargs=chat_template_kwargs)
 
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples

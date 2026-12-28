@@ -20,7 +20,7 @@ import time
 import types
 from abc import ABC
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 import httpx
@@ -112,7 +112,9 @@ class OpenaiWorker(Worker):
         extra_body: Optional[Dict[str, Any]] = None,
     ):
         # Dynamic patch to support KV cache hint
-        async def send_kv_cache_hint(self, task: DropKVCacheTask, params: dict):
+        async def send_kv_cache_hint(self: openai.AsyncOpenAI,
+                                     task: DropKVCacheTask,
+                                     params: dict) -> httpx.Response:
             base_url = str(self.base_url).rstrip("/")
             # The control endpoint is outside the OpenAI-compatible /v1 API.
             if base_url.endswith("/v1"):
@@ -145,8 +147,8 @@ class OpenaiWorker(Worker):
                     headers=headers,
                 )
 
-        async_client.create_kv_cache_hint = types.MethodType(
-            send_kv_cache_hint, async_client)
+        setattr(async_client, "create_kv_cache_hint",
+                types.MethodType(send_kv_cache_hint, async_client))
 
         self.model = model
         self.async_client = async_client
@@ -456,7 +458,10 @@ class OpenaiWorker(Worker):
         if task.chat_task.tools is not None:
             params["tools"] = [tool.to_dict() for tool in task.chat_task.tools]
 
-        response = await self.async_client.create_kv_cache_hint(task, params)
+        create_hint: Callable[[DropKVCacheTask, dict],
+                              Awaitable[httpx.Response]] = getattr(
+                                  self.async_client, "create_kv_cache_hint")
+        response = await create_hint(task, params)
         if response.status_code != 200:
             return TaskStatus.WORKER_EXECEPTION
         return TaskStatus.SUCCESS
@@ -595,19 +600,24 @@ class TRTLLMWorker(Worker):
             ignore_eos=task.ignore_eos)
         return sampling_params
 
-    async def streaming_generate_helper(self, generate_result, step_at_least,
-                                        streaming_output_list):
+    async def streaming_generate_helper(
+            self, generate_result: GenerationResult,
+            step_at_least: Optional[int],
+            streaming_output_list: Optional[List[ScaffoldingOutput]]) -> None:
+        if step_at_least == 0:
+            # This worker is the only reader. Leave later arrivals for the next poll.
+            queue = generate_result.aqueue
+            if queue is None:
+                raise RuntimeError(
+                    "Streaming requires an asynchronous request.")
+            step_at_least = queue.qsize()
         step = 0
-        while not generate_result._done:
-            async_task = asyncio.create_task(generate_result._aresult_step())
-            if step_at_least and step >= step_at_least and not async_task.done(
-            ):
-                async_task.cancel()
-                break
-            await async_task
+        while not generate_result.finished and (step_at_least is None
+                                                or step < step_at_least):
+            await anext(generate_result)
             step += 1
             # do not put the last token to the streaming_output_list
-            if streaming_output_list is not None and not generate_result._done:
+            if streaming_output_list is not None and not generate_result.finished:
                 streaming_output_list.append(
                     ScaffoldingOutput(
                         generate_result.outputs[0].text,
@@ -652,11 +662,11 @@ class TRTLLMWorker(Worker):
 
         await self.streaming_generate_helper(
             task.request_handle, task.streaming_step,
-            task.streaming_output_queue if task.streaming_output_flag else None)
+            task.streaming_output_list if task.streaming_output_flag else None)
 
         self.fill_task_with_result(task, task.request_handle)
 
-        if task.request_handle._done:
+        if task.request_handle.finished:
             task.end_flag = True
         return TaskStatus.SUCCESS
 
@@ -903,7 +913,10 @@ class ApiaryMCPWorker(Worker):
                         return
                     try:
                         resp = await session.call_tool(tc.tool_name, tc.args)
-                        tc.set_result(resp.content[0].text)
+                        content = resp.content[0]
+                        if not hasattr(content, "text"):
+                            raise TypeError("Expected text from the MCP tool")
+                        tc.set_result(content.text)
                     except Exception as exc:
                         tc.set_result(f"Error: {exc}", error=True)
         except Exception:

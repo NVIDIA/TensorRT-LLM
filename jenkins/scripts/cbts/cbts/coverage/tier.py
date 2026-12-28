@@ -16,32 +16,37 @@
 from __future__ import annotations
 
 import math
-import re
 import shutil
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
 
 from cbts.blocks import (
-    ALWAYS_RUN_STAGE_PREFIX,
     TARGET_SHARD_SECONDS,
     Stage,
     YAMLIndex,
     _avg_duration,
-    _entry_applies_to_waive,
-    _entry_target,
     _estimate_entries_seconds,
-    _target_in_filter_subtree,
     block_matches_stage,
+    durations_for_family,
+    family_of_stage,
+    filtered_entries,
+    find_context_files,
+    is_never_pruned,
+    served_stage_names,
+    write_context_file,
 )
+from cbts.coverage.selection.dedup import deduplicate_gpu_entries, model_identities
 from cbts.coverage.selection.selector import (  # noqa: F401
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
     CoverageSelector,
 )
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
+from cbts.repository_reference import RepositoryReferenceIndex
 from cbts.rules.base import PRInputs, RuleResult
 
 
@@ -58,28 +63,7 @@ class CoverageTierResult:
     reason: str = ""
     must_run_reasons: dict[str, int] = field(default_factory=dict)
     detail: dict[str, object] = field(default_factory=dict)
-
-
-# Mirrors L0_Test.groovy multiGpuJobs: pre-merge stages with N_GPUs token.
-_MULTI_GPU_RE = re.compile(r"\d+_GPUs")
-
-
-def _is_multi_gpu(stage_name: str) -> bool:
-    return bool(_MULTI_GPU_RE.search(stage_name)) and "Post-Merge" not in stage_name
-
-
-def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
-    """Entries a rule's block_filters would keep."""
-    kept: set[str] = set()
-    for t in block.tests:
-        target = _entry_target(t)
-        matched: set[str] = set()
-        for prefix, waives in prefix_to_waives.items():
-            if _target_in_filter_subtree(target, prefix):
-                matched |= waives
-        if matched and any(_entry_applies_to_waive(t, w) for w in matched):
-            kept.add(t)
-    return kept
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
 
 _R_SAFE = "safe"
@@ -88,6 +72,7 @@ _R_UNTRUSTED = "untrusted"
 _R_NO_DATA = "no_data"
 _R_RULE_KEPT = "rule_kept"
 _R_COARSE = "coarse"
+_R_DEPENDENCY = "dependency_bound"
 
 
 def _entry_reason(
@@ -104,6 +89,9 @@ def _entry_reason(
     dbk = db_key(entry)
     if dbk is None:
         return _R_COARSE
+    # Check all families before returning an earlier family's direct-hit reason.
+    if any(dbk in cov.dependency_impacted.get(family, set()) for family in served_families):
+        return _R_DEPENDENCY
     for family in served_families:
         if dbk not in known.get(family, frozenset()):
             return _R_NO_DATA
@@ -118,46 +106,59 @@ def _build_narrowing(
     cov,
     stages: dict[str, Stage],
     yaml_index: YAMLIndex,
-    rule_block_filters: dict[tuple[str, int], dict[str, set[str]]],
+    pairs: list[tuple[object, RuleResult]],
     known: dict[str, set[str]],
     untrusted: set[str],
-) -> tuple[dict[tuple[str, int], set[str]], set[str], Counter]:
-    """Classify every candidate entry; return (removed per block, emptied stages, must-run tally)."""
-    # Dropping always-run families here keeps every block they serve out of pruning.
-    instrumented = {f for f in cov.skippable if not f.startswith(ALWAYS_RUN_STAGE_PREFIX)}
-    rule_kept = {
-        key: _rule_kept_entries(b, rule_block_filters[key])
-        for b in yaml_index.blocks
-        if (key := (b.yaml_stem, b.block_index)) in rule_block_filters
-    }
+) -> tuple[dict[tuple[str, int], set[str]], dict[tuple[str, int], set[str]], Counter]:
+    """Return safe removals, Tier-2-only candidates and counts for protected entries.
 
+    Use the writer's filter semantics, including the whole-block fallback on no
+    match. Whole-stage rule selections also protect every entry in that stage.
+    The caller counts impacted entries and empty stages after the final decision.
+    """
+    whole_stages = {
+        name for _, rule in pairs if not rule.block_filters for name in rule.affected_stages
+    }
     removed: dict[tuple[str, int], set[str]] = {}
-    must_run: Counter = Counter()
+    tier2_entries: dict[tuple[str, int], set[str]] = {}
+    must_run = Counter()
     for block in yaml_index.blocks:
-        served = [
-            s.name
-            for s in stages.values()
-            if s.yaml_stem == block.yaml_stem and block_matches_stage(block, s)
-        ]
+        served = served_stage_names(block, stages)
         served_families = sorted({stage_family(name) for name in served})
-        # shared-block rule: prune only when every served stage is instrumented
-        if not served or any(f not in instrumented for f in served_families):
+        if (
+            block.yaml_stem == "l0_sanity_check"
+            or not served
+            or any(map(is_never_pruned, served))
+            or any(f not in cov.skippable for f in served_families)
+        ):
             continue
         key = (block.yaml_stem, block.block_index)
-        keep_rule = rule_kept.get(key, set())
+        keep_rule = set(block.tests) if whole_stages.intersection(served) else set()
+        for _, rule in pairs:
+            if key in rule.block_filters:
+                keep_rule.update(filtered_entries(block.tests, rule.block_filters[key]))
         rm: set[str] = set()
         for entry in block.tests:
             reason = _entry_reason(entry, served_families, keep_rule, cov, known, untrusted)
             if reason == _R_SAFE:
                 rm.add(entry)
+            elif reason == _R_IMPACTED:
+                tier2_entries.setdefault(key, set()).add(entry)
             else:
                 must_run[reason] += 1
         if rm:
             removed[key] = rm
 
+    return removed, tier2_entries, must_run
+
+
+def _empty_stages(
+    stages: dict[str, Stage], yaml_index: YAMLIndex, removed: dict[tuple[str, int], set[str]]
+) -> set[str]:
+    """Find stages where the final selection removes every entry."""
     dropped: set[str] = set()
     for name, stage in stages.items():
-        if stage_family(name) not in instrumented:
+        if is_never_pruned(name):
             continue
         total = kept = 0
         for block in yaml_index.blocks:
@@ -170,7 +171,7 @@ def _build_narrowing(
                     kept += 1
         if total > 0 and kept == 0:
             dropped.add(name)
-    return removed, dropped, must_run
+    return dropped
 
 
 def coverage_preflight(
@@ -184,9 +185,10 @@ def coverage_preflight(
         return residual, "coverage tier skipped: a rule forced fallback (scope=null)"
     if not residual:
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
+    metadata = {path for _, rule in pairs for path in rule.vendor_metadata}
     for path in residual:
-        if not (path.endswith(".py") and path.startswith("tensorrt_llm/")):
-            return residual, f"coverage tier declined: non-core-Python residual file: {path}"
+        if not path.endswith(".py") and path not in metadata:
+            return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
 
 
@@ -199,23 +201,69 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    collection_paths: dict | None = None,
+    require_collection_paths: bool = False,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
     if note:
         return None, note
 
-    selector = CoverageSelector(db, repo_root, no_data_policy=no_data_policy)
-    cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
+    selector = CoverageSelector(
+        db,
+        repo_root,
+        no_data_policy=no_data_policy,
+        allow_shared_state_sanity=True,
+        allow_import_sanity=True,
+    )
+    vendors = {pair for _, rule in pairs for pair in rule.vendor_scopes}
+    whole_files: set[str] = set()
+    vendor_tests: set[str] = set()
+    python_files = residual
+    if vendors:
+        recorded = db.file_paths()
+        scopes = {scope for pair in vendors for scope in pair}
+        for old, new in vendors:
+            matches = {p for p in recorded if old.matches(p) or new.matches(p)}
+            if not any(db.file_has_touch_rows(p) for p in matches):
+                return None, f"coverage tier declined: no vendor coverage: {old.destination}"
+            whole_files.update(matches)
+        # A test can import a constant before collection assigns a test context.
+        managed = {
+            p for p in pr.changed_files if p.endswith(".py") and any(s.matches(p) for s in scopes)
+        }
+        missing_managed = sorted(p for p in managed if not (repo_root / p).is_file())
+        if missing_managed:
+            return None, f"coverage tier declined: no usable diff: {missing_managed[0]}"
+        vendor_tests = RepositoryReferenceIndex(repo_root).test_importers(managed)
+        python_files = [p for p in residual if p.endswith(".py") and p not in managed]
+
+    renamed: dict[str, str] = {}
+    missing = {p for p in python_files if not db.file_has_touch_rows(p)}
+    if missing and (require_collection_paths or collection_paths is not None):
+        if not collection_paths or not isinstance(collection_paths.get("renames"), dict):
+            return None, "coverage tier declined: missing collection path metadata"
+        patterns = collection_paths.get("include")
+        if not isinstance(patterns, list) or not patterns:
+            return None, "coverage tier declined: incomplete collection path metadata"
+        for path in sorted(missing):
+            old = collection_paths["renames"].get(path, path)
+            if not any(fnmatchcase(old, pattern) for pattern in patterns):
+                return None, f"coverage tier declined: outside coverage collection: {old}"
+            if old != path:
+                renamed[path] = old
+    moved = set(renamed) | set(renamed.values())
+    # Imports during test collection can precede the first attributed test context.
+    importers = RepositoryReferenceIndex(repo_root).test_importers(missing | moved)
+    cov = selector.decide(
+        python_files,
+        pr.raw_diffs or pr.diffs,
+        selection_diffs=pr.diffs,
+        whole_files=whole_files | moved,
+        test_importers=vendor_tests | importers,
+    )
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
-
-    rule_block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
-    for _, r in pairs:
-        for key, prefix_to_waives in r.block_filters.items():
-            dst = rule_block_filters.setdefault(key, {})
-            for prefix, waives in prefix_to_waives.items():
-                dst.setdefault(prefix, set()).update(waives)
 
     nd = ""
     if cov.no_data_funcs:
@@ -224,7 +272,7 @@ def apply_coverage_tier(
         caller_bounded = set(cov.caller_bounded_funcs)
         fallback_count = len(set(cov.no_data_funcs) - caller_bounded)
         bound = {
-            "file": "bounded to each file's whole test set",
+            "file": "bounded to all file touches",
             "importers": "bounded via importers",
             "ignore": "NOT bounded",
         }[no_data_policy]
@@ -237,14 +285,44 @@ def apply_coverage_tier(
 
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
-    removed, dropped, must_run_reasons = _build_narrowing(
-        cov, stages, yaml_index, rule_block_filters, known, untrusted
+    removed, tier2_entries, must_run_reasons = _build_narrowing(
+        cov, stages, yaml_index, pairs, known, untrusted
     )
-    # exclude multi-GPU and post-merge stages from the drop set (not coverage's to decide)
-    dropped = {s for s in dropped if not _is_multi_gpu(s)}
-    if not pr.post_merge:
-        dropped = {s for s in dropped if "Post-Merge" not in s}
-
+    dedup = {}
+    dedup_summary = {}
+    n_deduplicated = 0
+    # Future native tiers must contribute their own evidence before participating.
+    if all(path.endswith(".py") for path in residual):
+        # Mixed hits must match the same declaration evidence, even when their
+        # runtime hit comes from another file. Declaration-only hits stay protected.
+        projection = (
+            cov.changed_function_tests
+            | cov.consumer_function_tests
+            | cov.declaration_function_tests
+        )
+        duplicates, dedup = deduplicate_gpu_entries(
+            projection,
+            stages,
+            yaml_index,
+            tier2_entries,
+            untrusted,
+            models=model_identities(db) if projection and tier2_entries else {},
+        )
+        for key, entries in duplicates.items():
+            removed.setdefault(key, set()).update(entries)
+        n_deduplicated = dedup["removed_cases"]
+        dedup["applied"] = True
+        # Only scalar fields may travel in the Jenkins testFilter parameter.
+        dedup_summary = {
+            "keep_ratio": dedup["keep_ratio"],
+            "applied": True,
+            "removed_cases": n_deduplicated,
+            "unknown_model_entries": dedup["unknown_model_entries"],
+            "group_count": len(dedup["groups"]),
+        }
+    dropped = _empty_stages(stages, yaml_index, removed)
+    if tier2_entries:
+        must_run_reasons[_R_IMPACTED] = sum(map(len, tier2_entries.values())) - n_deduplicated
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -252,7 +330,8 @@ def apply_coverage_tier(
         reason = (
             f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted forced-run; "
-            f"removed {n_removed} case(s), dropped {len(dropped)} single-GPU stage(s){nd}"
+            f"removed {n_removed} case(s) ({n_deduplicated} GPU duplicates), "
+            f"dropped {len(dropped)} single-node stage(s){nd}"
         )
     else:
         reason = (
@@ -260,23 +339,46 @@ def apply_coverage_tier(
             f"{cov.n_untrusted} untrusted; nothing removable (all impacted / untrusted / not-in-DB){nd}"
         )
     result = CoverageTierResult(
-        # single-GPU only; multi-GPU re-added in Groovy under MULTI_GPU_FILE_CHANGED gate
-        affected_stages=({s for s in stages if not _is_multi_gpu(s)} - dropped)
+        affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
         removed=removed,
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
+        coverage_dedup=dedup,
         detail={
             "source": "coverage",
+            **(
+                {"import_sanity_files": sorted(cov.import_sanity_files)}
+                if cov.import_sanity_files
+                else {}
+            ),
+            **(
+                {"expanded_import_files": cov.expanded_import_files}
+                if cov.expanded_import_files
+                else {}
+            ),
+            **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
+            **({"coverage_previous_paths": renamed} if renamed else {}),
+            **({"module_test_importers": sorted(importers)} if importers else {}),
+            **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),
+            **({"vendor_test_importers": sorted(vendor_tests)} if vendor_tests else {}),
             "impacted": n_impacted,
+            "changed_functions": len(cov.changed_function_tests),
+            "declaration_functions": len(cov.declaration_function_tests),
+            "consumer_functions": len(cov.consumer_function_tests),
+            "dependency_protected_tests": sum(
+                len(tests) for tests in cov.dependency_impacted.values()
+            ),
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
+            **({"dedup": dedup_summary} if dedup_summary else {}),
             "dropped_stages": len(dropped),
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,
             "no_diff_files": len(cov.no_diff_files),
+            **({"zero_touch_files": sorted(cov.zero_touch_files)} if cov.zero_touch_files else {}),
             **({"no_data_funcs": list(cov.no_data_funcs)} if cov.no_data_funcs else {}),
             **(
                 {"caller_bounded_funcs": list(cov.caller_bounded_funcs)}
@@ -295,9 +397,10 @@ def write_coverage_test_db(
     # Clear first: a leftover YAML from an earlier run would ship in the artifact.
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    context_files = find_context_files(src_dir)
     for stem in sorted({stem for stem, _ in removed}):
-        src = src_dir / f"{stem}.yml"
-        if not src.exists():
+        src = context_files.get(stem)
+        if src is None:
             continue
         data = yaml.safe_load(src.read_text()) or {}
         blocks = data.get(stem)
@@ -310,9 +413,7 @@ def write_coverage_test_db(
             if not rm:
                 continue
             block_data["tests"] = [t for t in (block_data.get("tests") or []) if t not in rm]
-        (out_dir / src.name).write_text(
-            yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
-        )
+        write_context_file(out_dir, data, stem, blocks)
 
 
 def compute_coverage_stage_counts(
@@ -322,6 +423,7 @@ def compute_coverage_stage_counts(
     removed: dict[tuple[str, int], set[str]],
     durations: dict[str, float],
     target_seconds: int = TARGET_SHARD_SECONDS,
+    stage_durations: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Return per-stage (kept-entry count, resized split count) for narrowed stages only."""
     avg = _avg_duration(durations)
@@ -343,6 +445,7 @@ def compute_coverage_stage_counts(
         if not had_removal:
             continue
         test_counts[name] = len(entries)
-        seconds = _estimate_entries_seconds(entries, durations, avg)
+        family_durations = durations_for_family(durations, stage_durations, family_of_stage(name))
+        seconds = _estimate_entries_seconds(entries, family_durations, avg)
         split_counts[name] = max(1, min(math.ceil(seconds / target_seconds), stage.total_splits))
     return test_counts, split_counts

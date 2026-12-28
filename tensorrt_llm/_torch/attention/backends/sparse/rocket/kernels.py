@@ -375,9 +375,11 @@ def rocket_update_kt_cache_gen_kernel(
     if block_offset_in_seq >= max_kt_blocks_per_seq:
         return
 
+    # KVCacheManagerV2 page indices are scaled slot indices; int64 keeps the
+    # element offsets below from overflowing for large pools.
     block_idx = tl.load(
         kt_cache_block_offsets_ptr + batch_idx * max_kt_blocks_per_seq + block_offset_in_seq
-    )
+    ).to(tl.int64)
     token_idx_in_block = last_kt_token_idx % tokens_per_block
 
     cache_base = (
@@ -519,9 +521,14 @@ def rocket_update_kt_cache_ctx_kernel(
         k_values = tl.load(k_ptr + k_indices, mask=combined_mask, other=0.0)
 
         k_values = tl.reshape(k_values, (BLOCK_SIZE_DIM, BLOCK_SIZE_KT, kt_page_size))
+        mask_3d = tl.reshape(combined_mask, (BLOCK_SIZE_DIM, BLOCK_SIZE_KT, kt_page_size))
 
-        k_min = tl.min(k_values, axis=-1).to(kt_cache_tensor_ptr.dtype.element_ty)
-        k_max = tl.max(k_values, axis=-1).to(kt_cache_tensor_ptr.dtype.element_ty)
+        k_min = tl.min(tl.where(mask_3d, k_values, float("inf")), axis=-1).to(
+            kt_cache_tensor_ptr.dtype.element_ty
+        )
+        k_max = tl.max(tl.where(mask_3d, k_values, float("-inf")), axis=-1).to(
+            kt_cache_tensor_ptr.dtype.element_ty
+        )
 
         # Calculate cache locations [BLOCK_SIZE_KT]
         block_offsets_in_seq = kt_offsets // tokens_per_block
@@ -531,7 +538,7 @@ def rocket_update_kt_cache_ctx_kernel(
         block_offset_addrs = batch_idx * max_kt_blocks_per_seq + block_offsets_in_seq
         block_indices = tl.load(
             kt_cache_block_offsets_ptr + block_offset_addrs, mask=valid_block_mask, other=0
-        )
+        ).to(tl.int64)
 
         tokens_in_block = kt_offsets % tokens_per_block
 
@@ -656,7 +663,7 @@ def rocket_paged_kt_cache_bmm_kernel(
     dim_mask = dim_indices < head_dim
 
     q_indices = q_base + q_head_offsets[:, None] * q_stride_2 + dim_indices[None, :] * q_stride_3
-    q_values = tl.load(q_ptr + q_indices, mask=q_head_mask[:, None] & dim_mask[None, :])
+    q_values = tl.load(q_ptr + q_indices, mask=q_head_mask[:, None] & dim_mask[None, :], other=0.0)
 
     dim_pos_values = tl.sum(q_values, axis=0) > 0
     dim_pos_values = tl.broadcast_to(dim_pos_values[None, :], (KT_BLOCK_SIZE, DIM_BLOCK_SIZE))
@@ -677,7 +684,7 @@ def rocket_paged_kt_cache_bmm_kernel(
 
         block_indices = tl.load(
             kt_cache_block_offsets_ptr + block_offsets, mask=kt_token_mask, other=0
-        )
+        ).to(tl.int64)
         token_indices_in_block = kt_token_indices % tokens_per_block
 
         cache_bases = (

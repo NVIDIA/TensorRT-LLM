@@ -15,7 +15,7 @@ How the touch DB is turned into a decision about which cases to run. Collection 
 Tier 1  rules      every changed file claimed by a rule → narrow per the rule
    │               some file left unclaimed (residual)
    ▼
-Tier 2  coverage   residual is all core Python and all present in the DB → scope=coverage
+Tier 2  coverage   Residual passes analysis and DB compatibility → scope=coverage
    │               any condition unmet → decline
    ▼
         full fallback                                                     scope=null
@@ -32,18 +32,20 @@ Precision comes down to which qualname a changed line lands on. The shared
 
 | Changed line sits in | Attributed to | Note |
 |---|---|---|
-| A function or method body | `Class.method` / `func` | the only precise case |
+| A function or method body | `Class.method` / `func` | precise |
+| A closure body | `outer.<locals>.inner` | also precise: recorded under its own qualname, same as any function |
 | A module-level statement | `<module>` | module body, executed once at import |
-| A class body (class attribute) | `ClassName` | class body, executed once at import |
-| **A signature or decorator line** | **the enclosing scope** | a method's `def` line lands on `ClassName`, not on the method |
-| A closure body (`<locals>`) | **the nearest recorded enclosing scope** | changing `inner` in `def outer(): def inner()` lands on `outer` |
+| A class body outside a function | `ClassName` or `Outer.Inner` | runs at import |
+| A class body inside a function | the enclosing function | Changes to existing local class definitions require a full run. |
+| **A signature or decorator line** | **the enclosing scope and the function** | The selector compares each declaration in both images. |
+| A lambda or genexpr body | **the nearest enclosing named def** | `_collect_scopes` only discovers named `def`/`class` statements; changing a lambda in `def outer(): f = lambda: ...` lands on `outer` |
 
-The last three are where both the precision and the correctness problems come from: **the
-attributed qualname's DB rows do not represent the changed code's executions.**
+The DB cannot identify all consumers of a shared object.
+A later test can read a cached attribute without executing the factory or a recorded method.
 
-DB qualnames come from `co_qualname`, so they match what the AST derives (`Class.method`), but
-comprehensions, lambdas and closures are skipped during collection, so those names do not exist
-in the DB at all.
+DB qualnames come from `co_qualname`, so they match what the AST derives (`Class.method`,
+`outer.<locals>.inner`), but collection drops lambda and genexpr frames since selection has no way
+to resolve a line to them (`COLLECTION.md` §5.1), so those names do not exist in the DB at all.
 
 ## 3. The decline gates
 
@@ -52,129 +54,188 @@ of:
 
 | Gate | Condition |
 |---|---|
-| Non-core file | `path` is not a `.py` under `tensorrt_llm/` (checked on the **repo path**, not `canon()`) |
-| File absent from the DB | `file_has_touch_rows(cf)` is false — new or uninstrumented, so "who touches it" is unknown rather than empty |
-| **Unbounded import-executed change** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
+| Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
+| Outside collection | a residual file has no test-attributed rows and does not match the collector's include patterns |
+| Pytest dependency analysis failed | a dependency could not be read or parsed, or a standalone caller cannot schedule sanity for shared state |
+| **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
 | Closure change with no wider row set | see the next section |
 
-## 4. Bounding low-risk import-executed changes
+For mapped [vendor updates](../../rules/README.md#vendorrule), Tier 2 checks metadata paths for
+compatibility but does not pass them to Python analysis. It selects whole files from the
+DB across the old and new include sets. A missing changed managed module requires a full run.
+Tier 2 also keeps registered tests that directly import a changed managed module.
+This includes imports before a test context exists. It does not trace arbitrary runtime imports or transitive dependencies.
+Other Python changes still use symbol analysis. A vendor without any test-attributed row
+across both sets causes a full run.
 
-Import-phase rows are recorded only by the tests that spawn subprocesses (`../collection/COLLECTION.md`
-§5.2), so a `<module>` or `ClassName` row set is missing the tests served by MPI pool workers. Widening
-to the file's row set recovers some of them but is a **recovery heuristic, not an upper bound**: a test
-that imports the file and never enters any function in it records nothing there at all, so it is absent
-from the file set too. Measured on `llmapi/llm_args.py`, the widening goes from 509 holders to 735 while
-about 746 tests import the file — the gap does not close.
+Python paths in `examples/`, `scripts/`, and other repository directories use the same
+coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
 
-Consequently, Tier 2 never uses `<module>` or class-body rows as an impact bound. Most import-executed
-changes still decline. A small AST allowlist can instead translate these low-risk module statements to
-the local functions and methods that consume the changed binding:
+A file without attributed rows can contribute zero local runtime cases within the collection scope.
+The selector checks the current [collector configuration](../collection/coveragerc.template).
+In CI, the patch check reads the include patterns at the DB revision.
+It compares the DB and PR trees with `git diff --find-renames -l0` in its temporary repository.
+This disables the candidate limit for inexact rename detection.
+It passes both results through `collection_paths` in `--coverage-db-meta`.
+A missing map, an incomplete configuration, or an excluded historical path prevents selection for files without rows.
+The CI checkout needs no additional history.
 
-- a module binding whose value is a literal container/scalar, including replacement when both
-  the old and new statements are safe assignments to the same names;
-- an annotated literal when `from __future__ import annotations` postpones annotation evaluation;
-- a newly added builtin-module `import` (replacement imports remain unsupported);
-- an unambiguous top-level `from ... import ...` binding delta, computed from the complete pre- and
-  post-image; old targets must resolve to static declarations and new targets to static top-level
-  functions before their target and local-consumer rows are selected;
-- imports added inside an import-only `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` block whose
-  guard comes directly from `typing` and has not been rebound; these are ignored because the block is
-  statically false at runtime;
-- a newly added function or method with only unshadowed builtin `classmethod`, `property`, or
-  `staticmethod` decorators, literal defaults, and annotations validated as safe name loads or
-  supported builtin / `typing` / `collections.abc` forms; plain, unshadowed `torch.Tensor` and
-  `torch.dtype` annotation loads are also supported;
-- a new top-level dataclass using a unique, unchanged `from dataclasses import dataclass`
-  binding (aliases are supported), optionally called with a literal `frozen` boolean. These
-  classes must have no bases, metaclass keywords, type parameters, or executable class-body
-  statements. Fields require unshadowed builtin type annotations and immutable literal defaults
-  in valid order. Methods use the safe declaration checks above with builtin eager annotations;
-  duplicate members, special methods, namespace reflection, and unsupported decorators decline.
-  The class body and its new methods are bounded together by functions consuming the class
-  binding, retaining external reference checks and the normal no-data fallback;
-- added parameters on undecorated functions or methods with safe annotations and literal defaults
-  when provided, preserving the existing parameters' declarations, relative order, and defaults,
-  along with positional-only parameters, variadic parameters, and the type comment;
-- a safe return annotation added to an undecorated function or method, with the same restrictions on
-  any simultaneous parameter additions;
-- a literal module binding deletion, retaining consumers from both the pre- and post-image; unsupported
-  deletions adjacent to a declaration still decline rather than being ignored as signature changes.
+The decision records paths without rows in `zero_touch_files` and detected moves in `coverage_previous_paths`.
+The selector retains previous whole-file hits and direct test imports of either path.
+It also keeps direct test imports of files without rows, even without a detected move.
+Low similarity can hide a rename. Dynamic imports and indirect collection dependencies can escape static analysis.
+A function without rows in a partially covered file still uses the configured no-data policy.
 
-The AST layer reports bindings, consumers, and direct local caller edges; it does not infer visibility
-from underscores or any other spelling convention. Before using those facts, the selector checks the
-repository import/reference graph. A binding referenced from another file declines, as does an
-externally referenced no-data consumer whose local callers would otherwise be used as its bound.
-Every no-data caller reached during recursion is checked too; an external reference there declines
-the coverage decision instead of treating local callers or file rows as a complete bound.
+A pytest session or collection hook can change the test inventory before a test context exists.
+If an edit reaches a global hook, CBTS declines coverage selection.
+Tier 2 keeps the full package sanity list for changes reaching shared fixtures, cached helpers, or persistent state. Unknown fixture scopes and unresolved
+decorators receive the same treatment. The decision records each affected path and the
+detected dependency in `shared_state_sanity`. Direct coverage and explicit test rules still apply.
+For example, if only the first consumer executed a session fixture, its row keeps that test.
+Reusing the fixture alone does not select later consumers. Each worker or parameter may have
+its own execution, and teardown can have a separate row (COLLECTION.md §5.4). The selector
+keeps all recorded hits regardless of YAML order. Sanity cannot verify every consumer.
 
-The analysis also declines if either image contains an attribute whose name matches a changed module
-binding, because the attribute receiver may alias the module and its consumers are not bounded by
-direct name loads. Signature additions on decorated functions or methods decline even when the
-decorator expression is unchanged: decorators can inspect signatures and register schemas during
-import, with consumers that never execute the Python function.
+The analysis follows local dependencies, fixture parameters and repository-visible imports.
+Class method references include qualified dependencies; aliases, inherited methods, and
+unresolved attribute dispatch conservatively include same-named local methods.
+Module/class initialization assignments are shared bindings: a helper body change reaching
+one requests sanity even if the imports occur inside individual tests. Function-local assignments
+remain per-call. Both source images are checked, including removed shared dependencies.
+Unrelated shared fixtures in the same file do not block ordinary helper edits.
+Coverage explicitly requests diffs for all Python files, as DocsRule already does.
+Repository-relative DB keys retain their full path, so
+`examples/tensorrt_llm/x.py` cannot borrow coverage from `tensorrt_llm/x.py`.
+Existing Tier-1 forced fallbacks, missing/tainted test capture, and the residual patch
+compatibility check still apply. File-level records do not waive the import-time or
+changed-scope checks below.
 
-Validated annotation loads of new class bindings do not count as import-time execution consumers;
-their function declarations already contribute impact. Other import-time uses of the class, such
-as registration calls or module-level construction, still decline. Changes to existing decorated
-method signatures remain unsupported even when safe dataclass additions occur in the same file.
+## 4. Import and definition-time sanity policy
 
-The dataclass namespace-discovery check scans the entire post-image, including unchanged functions.
-It rejects `dir`, `__import__`, and `import_module` along with the other namespace APIs, whether
-loaded directly, accessed as attributes, or imported under an alias. Attribute checks match by name
-without resolving the receiver: any `.modules` or `.__dict__` access declines, including an unrelated
-`model.modules()` call. This conservative limit also covers aliases of `sys.modules`.
+Tier 2 analyzes unclaimed package modules under `tensorrt_llm/`.
+The package sanity policy excludes test support directories, conftest files, and modules that import pytest in either image.
+A missing post-image or an unusable patch requires a full run. This includes deleted modules and missing rename sources.
+An unbounded module statement or class definition requires a full run, even with an independent runtime change.
+This includes an import that changes the module behind an alias when the selector cannot bound its consumers.
+This protects GPU stages that package sanity and CPU tests cannot exercise.
+Mixed edits can add fresh names from an existing import source, `typing`, or `collections.abc`.
+These names must occur only in supported function annotations or trusted `TYPE_CHECKING` guards.
+The previous module must neither bind nor reference these names.
+Outside `typing` and `collections.abc`, the provider must define the class directly without a module `__getattr__`.
+A shortened import can leave only unchanged names when the same function switches to a new helper.
+If a repository module does not bind an added or removed name statically, CBTS requires a full run.
+The import can load a submodule or invoke the provider's `__getattr__`.
+When CBTS cannot compare all imports, deleted lines at a replacement must match the original import statement.
+Changes to `__future__` imports require a full run.
+Removing an import solely for registration or deleting a module call next to the import requires a full run.
+Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
+They retain runtime hits and package sanity.
 
-New classes without local consumers still go through external-reference checks. Registered external
-unit tests are selected; production-code references, unregistered test references, or references with
-unknown locations decline. A class with neither local consumers nor external references can have no
-impacted tests.
+For mixed runtime and definition changes, Tier 2 can also verify these changes across the PR.
 
+- Move unchanged classes and constants to a new module. The original module must re-export them with a matching literal `__all__`.
+- Append fields with built-in annotations and constant defaults to an existing standard dataclass.
+- Add the standard CuTe `set_name_prefix` call to a local kernel method. The class name and both profiler flags must match.
+
+The selector records these files and their reasons in `expanded_import_files`.
+It keeps whole-file hits for each source and its direct production importers.
+It keeps tests that import those modules and follows helper imports and literal script names to their tests.
+A script named `test_*.py` or `_test_*.py` can also have a launcher. The selector keeps both when registered.
+It also keeps all CPU tests and package sanity.
+Each source needs coverage from the file or a direct importer. A new module can use its original forwarding module.
+Unknown import effects, global pytest hooks, and test helpers without a selectable test path still require a full run.
+
+A cached function can become a wrapper that forwards cache methods to its local delegate.
+The selector verifies the same standard `functools.cache` or `functools.lru_cache` decorator and a direct return call.
+It accepts only matching `cache_clear`, `cache_info`, and `cache_parameters` assignments.
+It follows helpers that import the wrapper module. For production importers, it keeps whole-file coverage and direct tests.
+
+The selector compares every function declaration in both images, including repeated names.
+Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
+For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.
+An unresolved production reference can add package sanity without discarding known hits.
+If another production module imports a changed constant, this reference alone selects no GPU tests for the reader.
+Without an independent hit, CBTS can skip every GPU test that exercises the reader.
+Unregistered test references, test helpers, and conftest references to a changed binding require a full run.
+
+For unresolved changes in ordinary `tests/test_common/` helpers, the selector keeps whole-file hits and follows static imports through other helpers.
+It keeps importing tests and declines if an importer defines a global pytest hook.
+This requires both source images and excludes pytest code, conftest files, and package initializers as changed helpers.
+
+Changing or removing an existing function-local class definition requires a full run.
+The same applies when the definition reads a changed binding. New local classes and docstring-only changes avoid this restriction.
+Compile-time code outside the class definition, including method bodies, can record only the first compilation.
+A cached factory can also record only the first call to a helper that its class body uses.
+Later tests that reuse the cached class can lack rows for that helper.
+
+Every coverage decision sets `sanity_required=True`.
+Jenkins keeps all eligible PackageSanityCheck jobs, including jobs outside the static stage map.
+Other rules and coverage cannot narrow their shared `l0_sanity_check.yml` list.
 The analysis also declines if the binding is consumed by import-executed code. Otherwise its consumers
 are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
 may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
 unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
-(the whole file by default).
+(all touches in the same file by default, §5).
 This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
 callers without treating all import-time execution as safe or assuming that `_` means private.
 
 ### 4.1 Closures
 
-A closure body is not recorded at all, so a changed closure is attributed to its nearest recorded
-enclosing scope and put through `_underrecorded_bound(cf, qualname)`:
+A named closure's body is recorded under its own qualname (`COLLECTION.md` §2.1), so both ways a
+changed line reaches it resolve to the closure itself, not its enclosing def:
 
-```
-file rows > that qualname's rows  →  use the file rows (the wider bound)
-otherwise                        →  decline, run in full
-```
+- **A direct line change inside the closure** resolves to that qualname through `qualnames_for_lines`
+  and uses `tests_touching_func(f, q)` when it has rows. Otherwise `_uncovered_impact`
+  tries a local-caller bound for eligible consumers and applies the configured no-data
+  policy if no bound is available.
+- **Binding-consumer resolution** — "does this def use a binding that just changed" — is a separate
+  mechanism, `_FunctionNames` in `python_change_analysis.py`. `_recorded_definition_groups` records a
+  nested def under its own qualname, so it gets its own fact there too; only a nested def's *signature*
+  (decorators, defaults, annotations), which genuinely runs in the outer scope at definition time, rolls
+  up into the outer def's own fact (`_include_signature_loads`) — its body, which only runs when the
+  nested def itself is later called, gets its own independent `_FunctionNames` fact instead, same as
+  any other qualname in `definition_groups`. A closure built by one test and invoked by a different one
+  (a cached decorator, a session-scoped fixture) is why this distinction matters: resolving to the outer
+  def would only find the constructing test, missing the one that actually depends on the binding.
 
-`tests_touching_func(f, q)` is by construction a subset of `tests_touching_file(f)`, so a strictly
-larger file set contains tests the qualname set does not — tests that recorded some *other* function
-in the same file, which is what makes the file exercised beyond import time. When the two are equal
-the file is only ever recorded at import time (`__init__.py` and similar, 881 of 1149 files) and no
-bound exists.
-
-This bound carries the same incompleteness as the file-level widening of §4. It is narrower in blast radius
-(4.3% of core-Python commits touch a closure, against 82.6% for import-executed lines) but it is not
-sound either: a decorator's `wrapper` is created at import time, so the enclosing scope it attributes
-to can itself be import-only.
+One case remains conservative by construction: **a lambda or genexpr body** attributes to its nearest
+enclosing *named* def, since `_collect_scopes` only discovers named `def`/`class` statements. A lambda or
+genexpr can appear anywhere an expression can, nested inside each other and themselves to arbitrary depth,
+so there is no static-analysis path to resolve a changed line to it directly; collection follows this by
+dropping their frames too (`COLLECTION.md` §5.1). The enclosing def's rows stand in instead, but only
+reflect when the enclosing def *itself* ran, not when the lambda inside it did, so the gap is the same
+shape as the cached-closure case above: a lambda created by one test and invoked by another gives the
+invoking test no rows on the enclosing def, and it can be missed.
 
 ## 5. Full impact resolution
 
+Standalone coverage callers decline an unresolved import unless they opt in to package sanity.
+The selector retains independent runtime hits in either case where selection succeeds.
+
 ```
 for each residual file:
+  ├ no attributed rows and outside collection → decline
   ├ no usable diff / unparsable → decline
   ├ diff has no lines           → contributes nothing (comment / blank only)
   └ for each changed qualname:
        ├ supported module binding/declaration
-       │    ├ external reference / import-time consumer → decline
+       │    ├ unresolved reference → package sanity if eligible, otherwise decline
        │    └ local consumers → rows / local caller bound / no-data fallback
-       ├ other import-executed change          → decline
-       ├ closure         → _underrecorded_bound(cf, q)      bound or decline
-       ├ has DB rows     → tests_touching_func(cf, q)       precise
+       ├ unbounded module or class effect → decline
+       ├ no attributed rows in file → no local runtime cases
+       ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §2)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
+
+When a changed function has no coverage rows or caller bound, the default `file`
+policy keeps every test that touched its file. This includes tests with only
+`<module>` or class-body rows, even if other tests called functions in the file.
+A compiler can inline a helper without starting its Python frame.
+The selector protects these fallback entries from deduplication.
+The explicit `importers` policy uses only `<module>`. The `ignore` policy
+adds no fallback entries.
 
 Comments and blank lines are stripped upstream by `strip_noop_diff_lines` (`^\s*#` and empty
 lines), so a change that edits a function body and adds a module-level comment is not mistaken
@@ -186,8 +247,7 @@ same stripping, so this introduces no assumption the pipeline does not already m
 Verified literal docstring edits have a separate `DocsRule` contribution. For a
 mixed file, coverage uses its executable selection diff to compute changed lines
 and deletions, while reconstructing the pre-image from the original patch.
-Docstring edits therefore do not add function, class, or module impact here;
-the remaining code changes retain the same narrowing and decline policies.
+Import phase analysis compares the original source images. A mixed docstring edit can therefore affect phase attribution.
 The resulting stage set unions with every rule contribution, including
 `CPU-Build_Docs`, which is not represented by a test-db block.
 
@@ -197,10 +257,20 @@ The resulting stage set unions with every rule contribution, including
 
 | Signal | Meaning |
 |---|---|
-| `test_case_meta` reports incomplete | `outcome != passed`, `saved_procs < expected_workers + 1`, or `tainted != 0` — the compact DB's logical completeness view |
+| `test_case_meta` reports incomplete | `outcome` is missing or not `passed`, or `tainted != 0` — the compact DB's logical completeness view |
 | Drove inference but has no `py_executor` rows | the coordinator ran but the worker's coverage never arrived |
 | Footprint < 30 functions | the record is near-empty |
 | On a `-Ray-` stage | the GPU worker is uninstrumented, only driver-side rows exist |
+
+Test paths do not imply that inference ran: neither `disaggregated/` integration tests nor
+`unittest/disaggregated/` unit tests require `py_executor` rows solely because of their name.
+The missing-worker check requires a recorded call matching a generate launch marker; collection
+taints and outcomes apply regardless of the test path.
+
+For each test and stage, a recorded pass is sufficient when every other nonempty outcome is
+`passed` or `skipped`. A retry's skipped observation therefore does not invalidate the original
+pass. Skipped-only captures, failures, errors, and taints still force a run. Selection applies
+this reduction to raw outcomes even for existing schema-5 artifacts whose stored view predates it.
 
 `tainted` is the collection side's own admission that the context channel could not vouch for a
 record (`../collection/README.md`, "Taint"). It comes in two kinds — `attribution`, where rows
@@ -209,19 +279,20 @@ are missing. Selection treats them alike: either way the test's row set cannot b
 covers, so it runs. `taint_rows` carries the kind, the reason and the process for anyone reading the
 map by hand.
 
-Plus **CPU stages always run** (`ALWAYS_RUN_STAGE_PREFIX`): `main.py` adds them to
-`affected_stages`, and `coverage_tier` drops their families from `instrumented` so no block they
-serve is ever pruned.
+The coverage tier excludes CPU families (`ALWAYS_RUN_STAGE_PREFIX`) from `instrumented`.
+This preserves all eligible CPU stages, test blocks, and original splits.
 
 ## 7. From test sets to a narrowed test-db
 
-`coverage_tier._build_narrowing` classifies every entry of every block and removes only the `SAFE`
-ones:
+`_build_narrowing` classifies entries in eligible blocks. Tier 2 removes safe
+entries. It then [deduplicates eligible GPU hits](#gpu-deduplication-of-tier-2-hits)
+before writing the narrowed test DB.
 
 | Verdict | Meaning |
 |---|---|
 | `rule_kept` | a Tier 1 rule already asked to keep it |
 | `coarse` | the entry carries `-k` and expands to many nodeids, so there is no 1:1 DB key |
+| `dependency_bound` | a dependency bound or declaration-only hit protects the entry |
 | `no_data` | the entry has no rows in the DB |
 | `impacted` | it entered changed code |
 | `untrusted` | see the previous section |
@@ -231,35 +302,109 @@ Entries are keyed by **stage family**: `A10-PyTorch-2` → `A10-PyTorch`. pytest
 entry to exactly one shard and rebalances by duration, so only the family-level union answers "was
 this entry ever captured on this stage".
 
-A block is left untouched unless every stage family it serves is instrumented — coverage is
-collected on single-GPU post-merge stages only, so blocks belonging to multi-GPU or
-Post-Merge-only stages are never pruned.
+Trailing `ISOLATION` directives are removed from the lookup identity, like `TIMEOUT` and `SKIP`
+annotations. Kept entries retain their original directives so Jenkins still runs them in isolation.
+Matching the normalized identity does not bypass impact or capture-completeness checks.
 
-Single-GPU stages left with nothing go into `coverage_dropped_stages`. Multi-GPU stages are
-omitted here and re-added by Groovy under the `MULTI_GPU_FILE_CHANGED` gate.
+A block is left untouched unless every stage family it serves has coverage. Single-node
+single-GPU and multi-GPU stages can both be narrowed, including Post-Merge-only stages when
+scheduled. Blocks shared with multi-node stages are never pruned.
+
+Single-node stages left with nothing go into `coverage_dropped_stages`. Remaining multi-GPU
+stages are included in `affected_stages` and can have their splits resized. Groovy intersects
+the selection with the baseline-eligible stages, preserving the multi-GPU scheduling gates.
+Missing or untrusted coverage keeps cases running; empty stages are not re-added at baseline.
+
+### GPU deduplication of Tier-2 hits
+
+Tier 2 first protects all Tier-1 selections. These include whole stages and
+blocks where a rule filter matches no entry. Tier 2 also protects CPU,
+PackageSanityCheck and multi-node stages, untrusted captures, unknown models
+and entries without a projection in every family that the block serves.
+Caller bounds, file bounds, imported targets, external references and
+non-production dependencies protect an entry even when it also runs a
+changed production function.
+
+Only GPU entries selected exclusively by Tier 2 can enter a group.
+Tier 1 entries cannot fill a group's quota, even when coverage also selects them.
+
+For each remaining entry, the selector combines shard observations within
+the stage family. It builds the projection from changed functions and
+runtime consumers of changed bindings. Each member uses its file and
+qualified name. An entry with only declaration evidence stays protected.
+When an entry has both runtime and declaration evidence, the projection
+includes the declaration. An unrelated runtime hit cannot replace the only
+entry that loads a class.
+
+The coverage DB identifies model implementations through calls to
+`__init__`, `forward` and `load_weights`. The selector keeps the full set of
+model and drafter classes. It excludes the shared
+`SpecDecOneEngineForCausalLM` base but counts concrete Eagle3 classes.
+Some modes can still share a model identity, including NGram and SA without
+a drafter class, MTP variants that run the same classes, and an external
+drafter with the target architecture. The identity does not encode
+checkpoint, size or quantization.
+
+The selector groups only entries with the same stage family, full model
+class set, projection and block conditions. The condition check prevents
+a representative for one runtime environment from replacing an entry for
+another. The quota is `ceil(group_size * 0.5)`. A group of seven has four slots.
+
+Within a group, each pytest function gets one entry per round until the selector fills the quota.
+The function identity includes the file path, class names and function name.
+It excludes parameter IDs, pytest options and test-list directives.
+For entries that select a class, file or directory, the selector uses the full target.
+For example, `a.py::TestA::test_run[x]` and `a.py::TestA::test_run[y]` share an identity.
+The same method in `TestB` has a different identity.
+If the group has more functions than slots, some functions can have no representative.
+
+The selector sorts entries by raw test string, YAML context and block index.
+It visits functions in order of their first entry.
+Function number `i` starts at parameter index `i % variant_count`, counting from zero.
+It protects all representatives across families before it removes any duplicate from a shared block.
+
+Tier 2 applies GPU deduplication automatically. The console, decision JSON
+and dry-run summary show the `coverage_dedup` record, including
+representatives and removed entries. The quota applies to the
+family before Jenkins intersects the selection with any requested shards.
+A run limited to specific shards can omit a group's representatives.
+`coverage selection explain` shows impact before deduplication.
+
+The quota counts selected YAML entries. Deduplication does not read waive lists or evaluate skip directives.
+The runner can skip a selected representative, including the only representative of a group.
+
+Matching projections do not guarantee equal branch, input, assertion or
+fault coverage. The policy uses the changed functions and their consumers.
+It does not require all other functions in the file to match.
 
 ## 8. Where the DB comes from
 
-Only one producer exists: the `LLM/main/L0_PostMerge` job. After each architecture's single-GPU
-stages finish, it uploads `cbts_pystart_report_x86_64.tar.gz` and
-`cbts_pystart_report_SBSA.tar.gz`. Every pair therefore describes one revision of `main`
-(`artifact.COVERAGE_BRANCH`). The later full-report tarball is not used for test selection.
+The `LLM/main/L0_PostMerge` job can contain builds from main and release branches.
+Selection accepts only builds whose `build_info.txt` records `branch=main`.
+Missing branch metadata or another branch makes a build ineligible.
+Selection uses only the final
+`cbts_pystart_report.tar.gz`, which includes single-node single-GPU and multi-GPU coverage.
+A build with only early architecture archives is skipped. The compact DB in the final report
+is validated and used directly. Each accepted candidate describes one revision of `main`
+(`artifact.COVERAGE_BRANCH`).
 
 ### 8.1 Resolution
 
 ```
 run Tier 1                                      → Tier-2 residual paths
 GitHub compare main...<PR head>                 → PR base commit
-GET Artifactory pin at <PR number>/<PR head>:
-   200                                           → reuse its coverage build
-   404                                           → resolve the newest build below
-   other / malformed                             → decline Tier 2
+read helper, pin at <PR number>/<PR head>:
+   read                                          → reuse its coverage build
+   absent                                        → resolve the newest build below
+   refused / failed in transfer / malformed      → decline Tier 2
 when no pin:
    Jenkins REST lastBuild                        → newest build number N
    for b in N .. N-49:                            (_MAX_PROBE)
-      ranged GET both architecture tarballs      → skip b unless both exist
-      GET build_info.txt, parse `commit=`         → sha; skip when absent
-      first complete pair with a known sha        → latest coverage DB
+      read helper --exists, final report          → skip b when absent,
+                                                    or when a read fails in transfer
+      GET build_info.txt, check `branch=main`     → skip other or unknown branches
+      parse `commit=`                            → sha; skip when absent
+      first accepted final report with a sha     → latest coverage DB
    Python writes the build/commit pin locally
    Jenkins uploads that file                      → stable for this PR head
 compare <sha>...<PR base>                        → record topology and absolute distance
@@ -272,18 +417,21 @@ cherry-pick it onto the DB revision
 
 The pin lives under
 `LLM/main/cbts/coverage-db-pins/v1/<PR number>/<PR head>/cbts_db_pin.json`. A new PR head has no
-pin and therefore receives the freshest complete pair available at its first CBTS run. Repeated
+pin and therefore receives the freshest eligible main report at its first CBTS run. Repeated
 `/bot run` commands for the same head reuse that build even after newer post-merge DBs appear.
 `artifact.py --resolve-pin` owns pin lookup, schema validation, build selection, local pin
-creation, and fail-closed reasons. Groovy only supplies PR identity and uses Jenkins'
-authenticated artifact uploader when Python reports `pin_upload_required`. Lookup, validation,
+creation, and fail-closed reasons. It reads the pin with the read helper
+(`jenkins/scripts/fetch_build_artifact.sh`), as it reads the tarballs. Groovy only supplies PR
+identity and uses Jenkins' authenticated artifact uploader when Python reports
+`pin_upload_required`. Lookup, validation,
 and first-write upload fail closed; CBTS never silently substitutes a newer build when a pin
 cannot be read or written. Preparation also verifies that the pinned build's `build_info.txt`
-still names the commit recorded in the pin, so an overwritten or corrupted build cannot silently
-change a repeated run.
+still records `branch=main` and the pinned commit. This prevents silent changes to repeated runs.
+A pinned build without a final report declines Tier 2; it does not
+switch to early archives or another build.
 
-Requiring the architecture pair prevents the selector from narrowing only one CPU architecture.
-For an unpinned head, builds are probed newest first and the first complete pair with commit
+The final report covers both CPU architectures. Early architecture archives are not selection inputs.
+For an unpinned head, builds are probed newest first. The first final report with main branch and commit
 metadata is the only DB considered. The selector does not substitute an older DB merely because
 it is closer to the PR base or because the selected DB conflicts with the PR diff.
 
@@ -335,9 +483,9 @@ large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge 
 
 After Tier 1 computes the residual, `--resolve-pin FILE` returns a reuse/create/decline plan.
 Groovy uploads `FILE` only for a create plan, before any large download. `--prepare DIR --build
-BUILD --paths-json PATH` then resolves the PR base, validates the pinned pair's residual
-compatibility, streams both tarballs down, unpacks their identically named SQLite files
-separately, and unions them with `compact_db.merge_databases`.
+BUILD --paths-json PATH` then resolves the PR base, validates the pinned report's residual
+compatibility, downloads both tarballs with the read helper, unpacks their identically named
+SQLite files separately, and unions them with `compact_db.merge_databases`.
 It writes the selection JSON
 beside the merged SQLite as `cbts_coverage_db.json` and prints `{path, meta}`. Groovy binds the
 credentials, logs the successful compatibility check, and runs `coverage_audit.py` over the result.
@@ -375,7 +523,8 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "affected_stage_test_counts": {...},
   "affected_stage_split_counts": {...},
   "test_db_dir_override": "cbts_test_db",
-  "enable_multi_gpu": true,
+  "enable_multi_gpu": false,
+  "coverage_dedup": {"applied": true, "keep_ratio": 0.5, "removed_cases": 4, "groups": [...]},
   "coverage_dropped_stages": [...],
   "coverage_db_build": 2887,
   "coverage_db_commit": "50edd738...",
@@ -391,6 +540,9 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "reasons": [{"source": "coverage", "impacted": 118, "untrusted": 104, ...}]
 }
 ```
+
+Jenkins sends only the scalar dedup summary in `reasons` to downstream jobs.
+It keeps the full group list out of `testFilter`.
 
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.

@@ -18,11 +18,31 @@
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
 
+_run_phase_now_ms() {
+    local ms
+    ms=$(date +%s%3N 2>/dev/null || true)
+    if [[ "$ms" =~ ^[0-9]{13,}$ ]]; then
+        echo "$ms"
+    else
+        echo "$(date +%s)000"
+    fi
+}
+
+_emit_run_phase_line() {
+    if [ "${SLURM_PROCID:-0}" -ne 0 ] || [ -z "${jobWorkspace:-}" ]; then
+        return 0
+    fi
+    mkdir -p "$jobWorkspace" 2>/dev/null || true
+    printf '%s\n' "$1" >> "$jobWorkspace/phase_timeline.jsonl" 2>/dev/null || true
+}
+
+_emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"script_start\",\"ts_ms\":$(_run_phase_now_ms)}"
+
 cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
 # Only the first process will set the git config
-if [ $SLURM_PROCID -eq 0 ]; then
+if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
     # Update HOME/.gitconfig
     if ! git config --global --get-all safe.directory | grep -Fxq "*"; then
         git config --global --add safe.directory "*"
@@ -35,6 +55,15 @@ if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_run\.sh/slurm_install.sh/')"
     source "$installScriptPath"
     slurm_install_setup
+fi
+
+# Canonicalize llmSrcNode so pytest's --rootdir and working dir agree when
+# fat_sqsh links /tmp/TensorRT-LLM -> /opt/trtllm-fat/TensorRT-LLM; otherwise
+# pytest emits ../../../ node IDs that break --test-list matching.
+realLlmSrcNode="$(realpath "$llmSrcNode")"
+if [ "$realLlmSrcNode" != "$llmSrcNode" ]; then
+    pytestCommand="${pytestCommand//$llmSrcNode/$realLlmSrcNode}"
+    llmSrcNode="$realLlmSrcNode"
 fi
 
 if [[ "$stageName" == *GB200* ]]; then
@@ -101,6 +130,14 @@ if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
     done
 fi
 
+if [[ -n "${SANITY_MODE:-}" ]]; then
+    export OMPI_ALLOW_RUN_AS_ROOT=1
+    export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PRTE_ALLOW_RUN_AS_ROOT=1
+    export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PMIX_HOSTNAME=mpi-node0
+fi
+
 # The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it
 # is node-local: its wait loop only fences $SLURM_LOCALID peers on the same node,
 # and a node can never observe another node's lock. Nothing else stops one node
@@ -153,72 +190,63 @@ slurm_wait_all_ranks() {
     done
 }
 
+_sync_ntasks="${SLURM_NTASKS:-1}"
+_sync_start_ms=$(_run_phase_now_ms)
 slurm_wait_all_ranks
+if [ "$_sync_ntasks" -gt 1 ]; then
+    _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
+fi
+
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
+fi
 
 # Turn off "exit on error" so the following lines always run
 set +e
 
 pytest_exit_code=0
-perf_check_exit_code=0
-perf_report_exit_code=0
 
-eval $pytestCommand
-pytest_exit_code=$?
+if [ "${useRunTests:-false}" = "true" ]; then
+    # Single-node stages: run_tests.py renders the shard and runs regular,
+    # isolated and rerun pytest sessions, then merges the results.
+    runTestsArgs=(
+        python3 "$llmSrcNode/jenkins/scripts/run_tests.py"
+        --test-db-list "$testListPathNode"
+        --splits "${testSplits:-1}"
+        --group "${testGroup:-1}"
+        --pytest-base-cmd "$pytestCommand"
+        --stage-name "$stageName"
+        --output-dir "$jobWorkspace"
+        --working-dir "$llmSrcNode/tests/integration/defs"
+        --fail-signatures "${failSignaturesList:-}"
+    )
+    for target in ${pytestTargets:-}; do
+        runTestsArgs+=(--pytest-target "$target")
+    done
+    "${runTestsArgs[@]}" || pytest_exit_code=$?
+else
+    # Multi-node and perf-sanity launches: pytestCommand carries the test list,
+    # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
+    eval "$pytestCommand || pytest_exit_code=\$?"
+fi
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
+    _drain_start_ms=$(_run_phase_now_ms)
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
+    _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
 fi
 
-# DEBUG: Diagnose intermittent "unrecognized arguments" failure (Exit Code 4)
-# Remove this after the issue is resolved
-if [ $pytest_exit_code -eq 4 ]; then
-    echo "DEBUG: Pytest failed with usage error (exit code 4)"
-    echo "DEBUG: Directory state at $(pwd):"
-    ls -l
-    echo "DEBUG: Directory state at $llmSrcNode/tests/integration/defs:"
-    ls -l $llmSrcNode/tests/integration/defs
-
-    echo "DEBUG: conftest.py content:"
-    md5sum $llmSrcNode/tests/integration/defs/conftest.py
-
-    echo "DEBUG: pytest.ini content:"
-    md5sum $llmSrcNode/tests/integration/defs/pytest.ini
-
-    echo "DEBUG: Check importability of conftest.py"
-    python3 -c "import sys; sys.path.insert(0, '.'); import conftest; print('DEBUG: conftest imported successfully')"
+# Only single-task pytest failures are eligible for a TOT waive check. The refresh
+# also verifies report completeness; this file carries the compute-node GPU SM.
+if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "${SLURM_NTASKS:-1}" -eq 1 ] && \
+        { [ "$pytest_exit_code" -eq 1 ] || \
+          { [ "${useRunTests:-false}" = "true" ] && [ "$pytest_exit_code" -eq 4 ]; }; }; then
+    timeout 10s nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 \
+        > "$jobWorkspace/tot_waive_eligible.txt" || true
 fi
 
-if [ $SLURM_PROCID -eq 0 ] && [ "$perfMode" = "true" ]; then
-    # Only PyTorch perf stages remain; the TensorRT perf baseline was removed.
-    basePerfFilename="base_perf_pytorch.csv"
-    basePerfPath="$llmSrcNode/tests/integration/defs/perf/$basePerfFilename"
-    echo "Check Perf Result"
-    python3 $llmSrcNode/tests/integration/defs/perf/sanity_perf_check.py \
-        $stageName/perf_script_test_results.csv \
-        $basePerfPath
-    perf_check_exit_code=$?
-
-    echo "Create Perf Report"
-    python3 $llmSrcNode/tests/integration/defs/perf/create_perf_comparison_report.py \
-        --output_path $stageName/report.pdf \
-        --files $stageName/perf_script_test_results.csv \
-        $basePerfPath
-    perf_report_exit_code=$?
-    echo "Rank${SLURM_PROCID} Perf report finished execution with exit code $perf_report_exit_code"
-
-    if [ "$perf_check_exit_code" -eq 0 ] && [ "$perf_report_exit_code" -ne 0 ]; then
-        perf_check_exit_code=$perf_report_exit_code
-    fi
-    echo "Rank${SLURM_PROCID} Perf check finished execution with exit code $perf_check_exit_code"
-fi
-
-if [ "$pytest_exit_code" -ne 0 ]; then
-    final_exit_code=$pytest_exit_code
-elif [ "$perf_check_exit_code" -ne 0 ]; then
-    final_exit_code=$perf_check_exit_code
-else
-    final_exit_code=0
-fi
-echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $final_exit_code"
-exit $final_exit_code
+echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"
+exit $pytest_exit_code

@@ -32,16 +32,34 @@ b::BounceMsgHeader decodeOk(std::string const& blob, b::BounceMsgType expectType
     EXPECT_EQ(h.msgType, static_cast<std::uint16_t>(expectType));
     return h;
 }
+
+// A token whose bytes are first, first + 1, ..., so that every byte differs from its neighbors.
+template <typename Token>
+Token countingToken(std::uint8_t first)
+{
+    Token token{};
+    for (std::size_t i = 0; i < token.bytes.size(); ++i)
+    {
+        token.bytes[i] = static_cast<std::uint8_t>(first + i);
+    }
+    return token;
+}
+
+b::ReceiveToken const kReceiveToken = countingToken<b::ReceiveToken>(0x10);
+b::RequestToken const kRequestToken = countingToken<b::RequestToken>(0x80);
+constexpr b::ReceiveToken kNoReceiveToken{};
 } // namespace
 
-TEST(BounceMessageCodec, WantCarriesChunkSizesAndEndpoint)
+TEST(BounceMessageCodec, WantCarriesChunkSizesEndpointAndTokens)
 {
     std::vector<std::uint32_t> sizes{4096, 8192, 1024};
     std::string const ep = "tcp://10.0.0.3:5170";
-    auto blob = b::encodeWant(/*rid=*/42, sizes, ep);
+    auto blob = b::encodeWant(/*rid=*/42, kReceiveToken, kRequestToken, sizes, ep);
     auto h = decodeOk(blob, b::BounceMsgType::kWANT);
     EXPECT_EQ(h.requestId, 42u);
     EXPECT_EQ(h.count, 3u);
+    EXPECT_EQ(h.receiveToken, kReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     std::vector<std::uint32_t> out;
     std::string outEp;
     ASSERT_TRUE(b::decodeWant(blob, h, out, outEp));
@@ -49,12 +67,14 @@ TEST(BounceMessageCodec, WantCarriesChunkSizesAndEndpoint)
     EXPECT_EQ(outEp, ep);
 }
 
-TEST(BounceMessageCodec, CancelIsEmptyWantThatStillCarriesEndpoint)
+TEST(BounceMessageCodec, CancelIsEmptyWantThatStillCarriesEndpointAndTokens)
 {
     std::string const ep = "tcp://127.0.0.1:9999";
-    auto blob = b::encodeCancel(42, ep); // same wire form as an empty-chunk WANT
+    auto blob = b::encodeCancel(42, kReceiveToken, kRequestToken, ep); // same wire form as an empty-chunk WANT
     auto h = decodeOk(blob, b::BounceMsgType::kWANT);
-    EXPECT_EQ(h.count, 0u);              // no chunks -> cancel
+    EXPECT_EQ(h.count, 0u);                                            // no chunks -> cancel
+    EXPECT_EQ(h.receiveToken, kReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     std::vector<std::uint32_t> out;
     std::string outEp;
     ASSERT_TRUE(b::decodeWant(blob, h, out, outEp));
@@ -65,7 +85,7 @@ TEST(BounceMessageCodec, CancelIsEmptyWantThatStillCarriesEndpoint)
     // A real (non-empty) WANT is NOT a cancel.
     std::vector<std::uint32_t> real;
     std::string ep2;
-    auto wblob = b::encodeWant(43, std::vector<std::uint32_t>{4096}, ep);
+    auto wblob = b::encodeWant(43, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{4096}, ep);
     auto wh = decodeOk(wblob, b::BounceMsgType::kWANT);
     ASSERT_TRUE(b::decodeWant(wblob, wh, real, ep2));
     EXPECT_FALSE(b::isCancelWant(real));
@@ -73,7 +93,7 @@ TEST(BounceMessageCodec, CancelIsEmptyWantThatStillCarriesEndpoint)
 
 TEST(BounceMessageCodec, WantEmptyEndpointRoundTrips)
 {
-    auto blob = b::encodeWant(7, std::vector<std::uint32_t>{16}, "");
+    auto blob = b::encodeWant(7, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{16}, "");
     auto h = decodeOk(blob, b::BounceMsgType::kWANT);
     std::vector<std::uint32_t> out;
     std::string outEp;
@@ -85,9 +105,11 @@ TEST(BounceMessageCodec, WantEmptyEndpointRoundTrips)
 TEST(BounceMessageCodec, GrantRoundTrip)
 {
     std::vector<b::BounceCreditEntry> credits{{0x3000, 256, 1, 3}, {0x7000, 512, 1, 7}};
-    auto blob = b::encodeGrant(/*rid=*/99, credits);
+    auto blob = b::encodeGrant(/*rid=*/99, kRequestToken, credits);
     auto h = decodeOk(blob, b::BounceMsgType::kGRANT);
     EXPECT_EQ(h.requestId, 99u);
+    EXPECT_EQ(h.receiveToken, kNoReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     std::vector<b::BounceCreditEntry> out;
     ASSERT_TRUE(b::decodeCredits(blob, h, out));
     ASSERT_EQ(out.size(), 2u);
@@ -102,9 +124,12 @@ TEST(BounceMessageCodec, DataRoundTrip)
     // {bounceOffset, dstAddr, dstStride, bounceStride, pieceSize, count}: one plain extent + one
     // 3-piece strided run.
     std::vector<b::BounceScatterRun> entries{{0, 0xD000, 0, 0, 128, 1}, {128, 0xE000, 4096, 128, 64, 3}};
-    auto blob = b::encodeData(/*rid=*/7, /*chunk=*/2, /*numChunks=*/5, /*regionHandle=*/4, entries);
+    auto blob = b::encodeData(
+        /*rid=*/7, kReceiveToken, kRequestToken, /*chunk=*/2, /*numChunks=*/5, /*regionHandle=*/4, entries);
     auto h = decodeOk(blob, b::BounceMsgType::kDATA);
     EXPECT_EQ(h.requestId, 7u);
+    EXPECT_EQ(h.receiveToken, kReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     EXPECT_EQ(h.chunkIdx, 2u);
     EXPECT_EQ(h.numChunks, 5u);
     EXPECT_EQ(h.regionHandle, 4u);
@@ -122,9 +147,11 @@ TEST(BounceMessageCodec, DataRoundTrip)
 
 TEST(BounceMessageCodec, AckRoundTrip)
 {
-    auto blob = b::encodeAck(/*rid=*/7, /*chunk=*/3, /*regionHandle=*/9);
+    auto blob = b::encodeAck(/*rid=*/7, kRequestToken, /*chunk=*/3, /*regionHandle=*/9);
     auto h = decodeOk(blob, b::BounceMsgType::kACK);
     EXPECT_EQ(h.requestId, 7u);
+    EXPECT_EQ(h.receiveToken, kNoReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     EXPECT_EQ(h.chunkIdx, 3u);
     EXPECT_EQ(h.regionHandle, 9u);
 }
@@ -132,17 +159,29 @@ TEST(BounceMessageCodec, AckRoundTrip)
 TEST(BounceMessageCodec, NackRoundTrip)
 {
     // Header-only like ACK (payloadBytes 0); a request-level NACK is the same shape with 0/0.
-    auto blob = b::encodeNack(/*rid=*/7, /*chunk=*/3, /*regionHandle=*/9);
+    auto blob = b::encodeNack(/*rid=*/7, kRequestToken, /*chunk=*/3, /*regionHandle=*/9);
     auto h = decodeOk(blob, b::BounceMsgType::kNACK);
     EXPECT_EQ(h.requestId, 7u);
+    EXPECT_EQ(h.receiveToken, kNoReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
     EXPECT_EQ(h.chunkIdx, 3u);
     EXPECT_EQ(h.regionHandle, 9u);
     EXPECT_EQ(h.payloadBytes, 0u);
 }
 
+TEST(BounceMessageCodec, DrainAckRoundTrip)
+{
+    auto blob = b::encodeDrainAck(/*rid=*/11, kRequestToken);
+    auto h = decodeOk(blob, b::BounceMsgType::kDRAIN_ACK);
+    EXPECT_EQ(h.requestId, 11u);
+    EXPECT_EQ(h.receiveToken, kNoReceiveToken);
+    EXPECT_EQ(h.requestToken, kRequestToken);
+    EXPECT_EQ(h.payloadBytes, 0u);
+}
+
 TEST(BounceMessageCodec, EmptyEntriesSerialize)
 {
-    auto blob = b::encodeGrant(1, {});
+    auto blob = b::encodeGrant(1, kRequestToken, {});
     auto h = decodeOk(blob, b::BounceMsgType::kGRANT);
     EXPECT_EQ(h.count, 0u);
     EXPECT_EQ(h.payloadBytes, 0u);
@@ -162,7 +201,8 @@ TEST(BounceMessageCodec, LargeScatterCountRoundTrips)
     {
         entries[i] = {static_cast<std::uint64_t>(i) * 64, 0x10000000ULL + i, 0, 0, 64, 1};
     }
-    auto blob = b::encodeData(/*rid=*/1, /*chunk=*/0, /*numChunks=*/1, /*regionHandle=*/0, entries);
+    auto blob = b::encodeData(
+        /*rid=*/1, kReceiveToken, kRequestToken, /*chunk=*/0, /*numChunks=*/1, /*regionHandle=*/0, entries);
     auto h = decodeOk(blob, b::BounceMsgType::kDATA);
     EXPECT_EQ(h.count, kN);
     EXPECT_EQ(h.payloadBytes, kN * sizeof(b::BounceScatterRun));
@@ -184,7 +224,7 @@ TEST(BounceMessageCodec, LargeCreditCountRoundTrips)
     {
         credits[i] = {0x2000ULL + i, 4096, 0, i}; // {addr, len, devId, regionHandle}
     }
-    auto blob = b::encodeGrant(/*rid=*/5, credits);
+    auto blob = b::encodeGrant(/*rid=*/5, kRequestToken, credits);
     auto h = decodeOk(blob, b::BounceMsgType::kGRANT);
     EXPECT_EQ(h.count, kN);
     EXPECT_EQ(h.payloadBytes, kN * sizeof(b::BounceCreditEntry));
@@ -195,16 +235,32 @@ TEST(BounceMessageCodec, LargeCreditCountRoundTrips)
     EXPECT_EQ(out[kN - 1].addr, 0x2000ULL + (kN - 1));
 }
 
-TEST(BounceMessageCodec, ShortBlobRejected)
+// A header cut anywhere, including inside either token, is rejected.
+TEST(BounceMessageCodec, TruncatedHeaderRejected)
 {
-    std::string tiny(8, '\0');
+    auto const blob = b::encodeAck(1, kRequestToken, 0, 0);
+    ASSERT_EQ(blob.size(), sizeof(b::BounceMsgHeader));
     b::BounceMsgHeader h{};
-    EXPECT_FALSE(b::decodeHeader(tiny, h));
+    for (std::size_t length = 0; length < blob.size(); ++length)
+    {
+        EXPECT_FALSE(b::decodeHeader(blob.substr(0, length), h)) << "accepted the first " << length << " bytes";
+    }
+    EXPECT_TRUE(b::decodeHeader(blob, h));
+}
+
+// A peer on the version 3 header, which has no tokens, is not decoded.
+TEST(BounceMessageCodec, OtherVersionRejected)
+{
+    auto blob = b::encodeAck(1, kRequestToken, 0, 0);
+    std::uint16_t const versionThree = 3;
+    std::memcpy(blob.data() + offsetof(b::BounceMsgHeader, version), &versionThree, sizeof(versionThree));
+    b::BounceMsgHeader h{};
+    EXPECT_FALSE(b::decodeHeader(blob, h));
 }
 
 TEST(BounceMessageCodec, BadMagicRejected)
 {
-    auto blob = b::encodeAck(1, 0, 0);
+    auto blob = b::encodeAck(1, kRequestToken, 0, 0);
     blob[0] = 'X'; // corrupt magic
     b::BounceMsgHeader h{};
     EXPECT_FALSE(b::decodeHeader(blob, h));
@@ -212,7 +268,7 @@ TEST(BounceMessageCodec, BadMagicRejected)
 
 TEST(BounceMessageCodec, InflatedPayloadBytesRejected)
 {
-    auto blob = b::encodeAck(1, 0, 0);
+    auto blob = b::encodeAck(1, kRequestToken, 0, 0);
     // Corrupt payloadBytes to a value the blob can't satisfy.
     std::uint32_t inflated = 4096;
     std::memcpy(blob.data() + offsetof(b::BounceMsgHeader, payloadBytes), &inflated, sizeof(inflated));
@@ -223,7 +279,7 @@ TEST(BounceMessageCodec, InflatedPayloadBytesRejected)
 TEST(BounceMessageCodec, CrossTypeDecodeMismatchRejected)
 {
     // A WANT blob (4-byte u32 chunk sizes) decoded as credits (24-byte) -> count*24 != payloadBytes.
-    auto blob = b::encodeWant(1, std::vector<std::uint32_t>{4096, 8192}, "tcp://x:1");
+    auto blob = b::encodeWant(1, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{4096, 8192}, "tcp://x:1");
     b::BounceMsgHeader h{};
     ASSERT_TRUE(b::decodeHeader(blob, h));
     std::vector<b::BounceCreditEntry> wrong;
@@ -240,6 +296,7 @@ TEST(BounceMessageCodec, HandshakeRoundTrip)
     in.arenaUsableCapacityBytes = 256ULL << 20;
     in.maxChunkSizeBytes = 32ULL << 20;
     in.requestTimeoutMs = 45000;
+    in.receiveToken = countingToken<b::ReceiveToken>(0xA0);
     in.endpoint = "tcp://10.0.0.1:5555";
     b::BounceHandshake out;
     ASSERT_TRUE(b::decodeHandshake(b::encodeHandshake(in), out));
@@ -248,6 +305,7 @@ TEST(BounceMessageCodec, HandshakeRoundTrip)
     EXPECT_EQ(out.arenaUsableCapacityBytes, in.arenaUsableCapacityBytes);
     EXPECT_EQ(out.maxChunkSizeBytes, in.maxChunkSizeBytes);
     EXPECT_EQ(out.requestTimeoutMs, in.requestTimeoutMs);
+    EXPECT_EQ(out.receiveToken, in.receiveToken);
     EXPECT_EQ(out.endpoint, in.endpoint);
 }
 
@@ -273,9 +331,26 @@ TEST(BounceMessageCodec, HandshakeGarbageRejected)
 TEST(BounceMessageCodec, HandshakeTruncatedRejected)
 {
     b::BounceHandshake in;
+    in.receiveToken = countingToken<b::ReceiveToken>(0xC0);
     in.endpoint = "tcp://10.0.0.1:5555";
     auto blob = b::encodeHandshake(in);
     b::BounceHandshake out;
-    EXPECT_FALSE(b::decodeHandshake(blob.substr(0, blob.size() - 4), out)); // endpoint cut short
-    EXPECT_FALSE(b::decodeHandshake(blob.substr(0, 10), out));              // fixed part cut short
+    for (std::size_t length = 0; length < blob.size(); ++length)
+    {
+        EXPECT_FALSE(b::decodeHandshake(blob.substr(0, length), out)) << "accepted the first " << length << " bytes";
+    }
+}
+
+// A peer on another handshake format (format 1 has no token) is rejected and falls back to standard
+// NIXL.
+TEST(BounceMessageCodec, HandshakeOtherFormatRejected)
+{
+    auto const blob = b::encodeHandshake(b::BounceHandshake{});
+    b::BounceHandshake out;
+    ASSERT_TRUE(b::decodeHandshake(blob, out));
+    constexpr std::size_t kFormatOffset = sizeof(std::uint32_t);
+    auto formatOne = blob;
+    formatOne[kFormatOffset] = 1; // little-endian u16 format version 1
+    formatOne[kFormatOffset + 1] = 0;
+    EXPECT_FALSE(b::decodeHandshake(formatOne, out));
 }

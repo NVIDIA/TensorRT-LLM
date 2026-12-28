@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Protocol
 from unittest import mock
 
 import pytest
@@ -27,7 +28,6 @@ from tensorrt_llm.serve.router_utils import KV_CACHE_HASH_ALGO_DEFAULT
 
 from .render_helpers import (
     KIMI_K3,
-    LLAMA,
     SERVER_TEMPLATE,
     WEATHER_TOOL,
     chat_request,
@@ -35,6 +35,14 @@ from .render_helpers import (
     make_tokenizer,
     resources,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm.serve.router import KvCacheAwareRouter
+
+
+class _Patcher(Protocol):
+    def stop(self) -> bool | None: ...
+
 
 pytestmark = pytest.mark.cpu_only
 
@@ -46,21 +54,13 @@ def tokenizer():
     return make_tokenizer()
 
 
-@pytest.fixture(autouse=True)
-def _no_legacy(monkeypatch):
-    monkeypatch.delenv("TRTLLM_RENDER_LEGACY", raising=False)
-
-
 class TestResourceGovernor:
     def _governor(self, tokenizer, chat_template=None):
         from tensorrt_llm.serve.resource_governor import ResourceGovernor
 
-        governor = object.__new__(ResourceGovernor)
-        governor.tokenizer = tokenizer
-        governor.model_config = SimpleNamespace(model_type=MODEL_TYPE)
-        governor.processor = None
-        governor.chat_template = chat_template
-        return governor
+        return ResourceGovernor(
+            None, tokenizer, SimpleNamespace(model_type=MODEL_TYPE), chat_template=chat_template
+        )
 
     async def _convert(self, governor, **overrides):
         kwargs = {
@@ -87,25 +87,50 @@ class TestResourceGovernor:
         assert ids == expected.token_ids
 
     @pytest.mark.asyncio
-    async def test_the_legacy_switch_restores_the_request_only_template(
-        self, tokenizer, monkeypatch
-    ) -> None:
-        governor = self._governor(tokenizer, chat_template=SERVER_TEMPLATE)
-        modern = await self._convert(governor)
-        monkeypatch.setenv("TRTLLM_RENDER_LEGACY", "1")
+    async def test_a_derived_kwarg_the_template_does_not_read_is_dropped(self, tokenizer) -> None:
+        """A message-based truncation renders a request-level field as the chat route does.
 
-        legacy = await self._convert(governor)
+        Muse Spark's extension turns ``reasoning_effort`` into a chat-template kwarg it lists
+        as injected, so a server template that does not read the kwarg renders without it.
+        """
+        from queue import Queue
 
-        assert legacy != modern
-        request = chat_request(messages=[{"role": "user", "content": "hello world"}])
-        assert legacy == render_chat(request, resources(tokenizer)).token_ids
+        from tensorrt_llm.serve.openai_protocol import KVCacheTruncateRequest
+        from tensorrt_llm.serve.resource_governor import ResourceGovernor
+
+        model_type = "muse_spark"
+        messages = [{"role": "user", "content": "hello world"}]
+        queue = Queue()
+        governor = ResourceGovernor(
+            queue,
+            tokenizer,
+            SimpleNamespace(model_type=model_type),
+            chat_template=SERVER_TEMPLATE,
+        )
+
+        response = await governor._truncate_kv_cache(
+            KVCacheTruncateRequest(model="m", messages=messages, reasoning_effort="high")
+        )
+
+        assert response.status_code == 200, response.body
+        expected = render_chat(
+            chat_request(messages=messages, reasoning_effort="high"),
+            RenderResources.from_parts(
+                tokenizer=tokenizer,
+                model_type=model_type,
+                hf_config=None,
+                default_chat_template=SERVER_TEMPLATE,
+            ),
+            tokenize=True,
+        )
+        assert queue.get_nowait().messages == expected.token_ids
 
 
 class _Router:
     """A KV-aware router whose tokenizer is the test tokenizer."""
 
     @staticmethod
-    def build(tokenizer, servers):
+    def build(tokenizer, servers: list[str]) -> tuple[KvCacheAwareRouter, _Patcher]:
         from tensorrt_llm.serve.router import KvCacheAwareRouter
 
         router = KvCacheAwareRouter(
@@ -118,8 +143,7 @@ class _Router:
         )
         patcher = mock.patch.object(router, "_get_tokenizer", return_value=tokenizer)
         patcher.start()
-        router._test_patcher = patcher
-        return router
+        return router, patcher
 
     @staticmethod
     def worker_fingerprint(tokenizer, reasoning_parser=None):
@@ -149,9 +173,11 @@ class _Router:
 
 @pytest.fixture
 def router(tokenizer):
-    built = _Router.build(tokenizer, ["server1", "server2"])
-    yield built
-    built._test_patcher.stop()
+    built, patcher = _Router.build(tokenizer, ["server1", "server2"])
+    try:
+        yield built
+    finally:
+        patcher.stop()
 
 
 class TestRouterWriteBack:
@@ -252,6 +278,40 @@ class TestRouterWriteBack:
             router._tokenize(chat_request())
             assert len(reports()) == 3  # forwarding resumed, then broke again
 
+    def test_concurrent_decisions_never_forward_to_a_mismatching_worker(
+        self, router, tokenizer
+    ) -> None:
+        # _tokenize runs on several threads; the decision must not live on the instance.
+        import sys
+        import threading
+
+        fingerprint = _Router.worker_fingerprint(tokenizer)
+        router._server_info = {
+            "server1": {"render_fingerprint": fingerprint},
+            "server2": {"render_fingerprint": {**fingerprint, "digest": "a-different-digest"}},
+        }
+        assert router._may_write_back_token_ids("m") is False
+        assert not {"_write_back_blockers", "_thinking_blockers"} & set(vars(router))
+        wrong = []
+
+        def decide():
+            for _ in range(4000):
+                if router._may_write_back_token_ids("m"):
+                    wrong.append(1)
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)  # switch threads as often as possible
+        try:
+            threads = [threading.Thread(target=decide) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+        finally:
+            sys.setswitchinterval(interval)
+        assert not any(thread.is_alive() for thread in threads)
+        assert wrong == []
+
     def test_ids_are_not_forwarded_when_no_worker_has_reported_yet(self, router) -> None:
         router._server_info = {}
         request = chat_request()
@@ -265,9 +325,9 @@ class TestRouterWriteBack:
         "{% if add_generation_prompt %}<assistant><think>{% endif %}"
     )
 
-    def _thinking_router(self, reasoning_parser):
+    def _thinking_router(self, reasoning_parser: str | None) -> tuple[KvCacheAwareRouter, _Patcher]:
         thinking_tokenizer = make_tokenizer(chat_template=self.THINKING_TEMPLATE)
-        built = _Router.build(thinking_tokenizer, ["server1"])
+        built, patcher = _Router.build(thinking_tokenizer, ["server1"])
         built._server_info = {
             "server1": {
                 "render_fingerprint": _Router.worker_fingerprint(
@@ -275,7 +335,7 @@ class TestRouterWriteBack:
                 )
             }
         }
-        return built
+        return built, patcher
 
     @pytest.mark.parametrize("parser", ["poolside_v1", "laguna"])
     def test_ids_are_not_forwarded_to_a_worker_whose_parser_reads_the_mode_off_the_prompt(
@@ -284,7 +344,7 @@ class TestRouterWriteBack:
         # A forwarded request is an ordinary chat request carrying prompt_token_ids: the
         # worker never sees the rendered text, so a reasoning mode read off the prompt (here a
         # template that prefills "<think>") would be lost. The worker must render it itself.
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -293,11 +353,11 @@ class TestRouterWriteBack:
             assert ids  # still used for routing
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     @pytest.mark.parametrize("parser", [None, "qwen3", "deepseek-r1"])
     def test_ids_are_forwarded_to_a_worker_whose_parser_ignores_the_prompt(self, parser) -> None:
-        built = self._thinking_router(parser)
+        built, patcher = self._thinking_router(parser)
         try:
             request = chat_request()
 
@@ -305,10 +365,10 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids == ids
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_a_worker_that_does_not_say_which_parser_it_runs_is_not_given_the_ids(self) -> None:
-        built = self._thinking_router(None)
+        built, patcher = self._thinking_router(None)
         try:
             info = built._server_info["server1"]["render_fingerprint"]
             del info["info"]["reasoning_parser"]
@@ -318,7 +378,7 @@ class TestRouterWriteBack:
 
             assert request.prompt_token_ids is None
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_qwen3_without_thinking_is_forwarded_to_a_qwen3_parser_worker(
         self, router, tokenizer
@@ -345,7 +405,7 @@ class TestRouterWriteBack:
         # the worker (which answers the request) rather than fail it itself.
         monkeypatch.setenv("TRTLLM_KIMI_PARAM_POLICY", "1")
         k3 = make_tokenizer(name=KIMI_K3)
-        built = _Router.build(k3, ["server1"])
+        built, patcher = _Router.build(k3, ["server1"])
         try:
             built._model_path = "/model"
             built._model_types["/model"] = "kimi_k3"
@@ -353,10 +413,10 @@ class TestRouterWriteBack:
 
             ids = built._tokenize(request)[0]
 
-            assert ids
-            assert request.prompt_token_ids is None
+            assert ids  # routed on the request's text
+            assert request.prompt_token_ids is None  # and left to the worker, which answers it
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     def test_the_conversation_key_does_not_depend_on_whether_ids_were_forwarded(
         self, router, tokenizer
@@ -485,23 +545,63 @@ class TestRouterWriteBack:
 
         assert rendered.token_ids == tokenize_harmony_chat_request(chat_request())
 
+    def test_a_harmony_conversion_error_is_routed_on_no_ids(self, harmony_vocab) -> None:
+        # A tool without a description cannot be converted to Harmony.
+        from tensorrt_llm.serve.router import KvCacheAwareRouter
+
+        router = KvCacheAwareRouter(
+            server_role=None,
+            servers=["server1"],
+            use_tokens=False,
+            max_batch_size=32,
+            tokens_per_block=32,
+            use_harmony=True,
+        )
+        no_description = {
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+        }
+        named = {"type": "function", "function": {"name": "f"}}
+        for tool_choice in (None, named):
+            request = chat_request(tools=[no_description], tool_choice=tool_choice)
+
+            assert router._tokenize(request) == [[]]
+            assert request.prompt_token_ids is None
+
+    def test_object_valued_tool_arguments_are_routed_on_no_ids_not_on_a_partial_render(
+        self, router, tokenizer
+    ) -> None:
+        # The exact render spends the message iterators; a second render would drop the tool call.
+        self._trust(router, tokenizer)
+        request = chat_request(
+            messages=[
+                {"role": "user", "content": "weather in paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": {"city": "paris"}},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+                {"role": "user", "content": "thanks"},
+            ],
+            tools=[WEATHER_TOOL],
+        )
+
+        assert router._tokenize(request) == [[]]
+        assert request.prompt_token_ids is None
+
     def test_a_request_that_is_already_pre_tokenized_is_left_alone(self, router, tokenizer) -> None:
         self._trust(router, tokenizer)
         request = chat_request(prompt_token_ids=[4, 5, 6])
 
         assert router._tokenize(request) == [[4, 5, 6]]
         assert request.prompt_token_ids == [4, 5, 6]
-
-    def test_the_legacy_switch_forwards_ids_without_asking_the_workers(
-        self, router, monkeypatch
-    ) -> None:
-        monkeypatch.setenv("TRTLLM_RENDER_LEGACY", "1")
-        router._server_info = {}
-        request = chat_request()
-
-        ids = router._tokenize(request)[0]
-
-        assert request.prompt_token_ids == ids
 
 
 class TestCoordinatorFrontendWriteBack:
@@ -599,22 +699,36 @@ class TestServerInfoFingerprint:
 
 
 class TestCountTokens:
-    def _client(self, tokenizer, chat_template=None, use_harmony=False):
+    def _client(
+        self,
+        tokenizer,
+        chat_template=None,
+        use_harmony=False,
+        model_type=None,
+        input_processor=None,
+    ):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from tensorrt_llm.serve.openai_server import OpenAIServer
+        from tensorrt_llm.serve.api.anthropic.serving import AnthropicCountTokensServing
 
-        app = FastAPI()
-        server = object.__new__(OpenAIServer)
-        server.model = "m"
-        server.tokenizer = tokenizer
-        server.chat_template = chat_template
+        # What RenderResources.from_server reads off a server, as a namespace.
+        # Transitional: the resources get built directly once the server
+        # assembly stops reading them off the server per request.
+        ns = SimpleNamespace(model="m", tokenizer=tokenizer, chat_template=chat_template)
         if use_harmony:
-            server.use_harmony = True
-            server.model_config = SimpleNamespace(model_type="gpt_oss")
+            ns.use_harmony = True
+            ns.model_config = SimpleNamespace(model_type="gpt_oss")
+        elif model_type is not None:
+            ns.model_config = SimpleNamespace(model_type=model_type)
+        if input_processor is not None:
+            ns.generator = SimpleNamespace(input_processor=input_processor)
+        serving = AnthropicCountTokensServing(
+            render_resources=lambda: RenderResources.from_server(ns)
+        )
+        app = FastAPI()
         app.add_api_route(
-            "/v1/messages/count_tokens", server.anthropic_count_tokens, methods=["POST"]
+            "/v1/messages/count_tokens", serving.anthropic_count_tokens, methods=["POST"]
         )
         return TestClient(app)
 
@@ -647,7 +761,7 @@ class TestCountTokens:
         self, tokenizer, harmony_vocab
     ) -> None:
         # A tool without a description is rejected by Harmony; the count falls back to the
-        # template estimate instead of failing the call.
+        # template count.
         body = {
             **self.BODY,
             "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {}}}],
@@ -660,6 +774,68 @@ class TestCountTokens:
         assert response.status_code == 200, response.text
         assert response.json()["input_tokens"] > 0
 
+    def test_a_request_with_media_is_counted_with_its_system_blocks_tools_and_tool_calls(
+        self, tokenizer
+    ) -> None:
+        # Media is refused by the exact render; the count still covers the rest of the prompt.
+        tool = {
+            "name": "get_weather",
+            "description": "Get the weather.",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }
+        image = {"type": "image", "source": {"type": "url", "url": "http://example.invalid/x.png"}}
+        text = {"type": "text", "text": "look at this"}
+
+        def count(first_turn, tool_input) -> int:
+            body = {
+                "model": "m",
+                "system": "be terse",
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "tools": [tool],
+                "messages": [
+                    {"role": "user", "content": first_turn},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "t1",
+                                "name": "get_weather",
+                                "input": tool_input,
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t1", "content": "sunny"}
+                        ],
+                    },
+                ],
+            }
+            response = self._client(tokenizer).post("/v1/messages/count_tokens", json=body)
+            assert response.status_code == 200, response.text
+            return response.json()["input_tokens"]
+
+        paris = {"city": "paris", "units": "metric"}
+        assert count([text, image], paris) == count([text], paris)  # the media adds nothing
+        assert count([text, image], paris) > count([text, image], {})  # the tool call is counted
+
+    def test_a_passthrough_model_with_its_own_input_processor_is_counted(self, tokenizer) -> None:
+        # A passthrough model carries its own input processor; the count uses the text tokenizer.
+        import tensorrt_llm._torch.models.modeling_vila  # noqa: F401
+
+        class OwnProcessor:
+            tokenizer = None
+
+        client = self._client(tokenizer, model_type="llava_llama", input_processor=OwnProcessor())
+
+        response = client.post("/v1/messages/count_tokens", json=self.BODY)
+
+        assert response.status_code == 200, response.text
+        plain = self._client(tokenizer).post("/v1/messages/count_tokens", json=self.BODY).json()
+        assert response.json() == plain
+
     def test_the_server_template_is_part_of_the_count(self, tokenizer) -> None:
         plain = self._client(tokenizer).post("/v1/messages/count_tokens", json=self.BODY).json()
         templated = (
@@ -669,16 +845,153 @@ class TestCountTokens:
         )
         assert templated != plain
 
-    def test_the_legacy_switch_restores_the_old_count(self, monkeypatch) -> None:
-        llama = make_tokenizer(name=LLAMA)  # a tokenizer that adds BOS by default
-        modern = self._client(llama).post("/v1/messages/count_tokens", json=self.BODY).json()
-        monkeypatch.setenv("TRTLLM_RENDER_LEGACY", "1")
+    @pytest.mark.parametrize("excluded", [2, 1000000])
+    def test_the_count_leaves_out_the_tokens_the_usage_leaves_out(
+        self, tokenizer, excluded
+    ) -> None:
+        from tensorrt_llm.serve import serving_extensions
+        from tensorrt_llm.serve.serving_extensions import ServingExtension
 
-        legacy = self._client(llama).post("/v1/messages/count_tokens", json=self.BODY).json()
+        class ExcludingExtension(ServingExtension):
+            def prompt_tokens_excluded_from_usage(self, **facts) -> int:
+                return excluded
 
-        # The old count encoded with the tokenizer's default special tokens (BOS),
-        # which the chat route does not add; the shared pipeline matches the route.
-        assert legacy["input_tokens"] == modern["input_tokens"] + 1
+        with serving_extensions.SERVING_EXTENSIONS.isolated({MODEL_TYPE: ExcludingExtension()}):
+
+            def count(**server) -> int:
+                response = self._client(tokenizer, **server).post(
+                    "/v1/messages/count_tokens", json=self.BODY
+                )
+                assert response.status_code == 200, response.text
+                return response.json()["input_tokens"]
+
+            assert count(model_type=MODEL_TYPE) == max(0, count() - excluded)
+            # A server-level chat template may end differently, so its usage is not adjusted.
+            assert count(model_type=MODEL_TYPE, chat_template=SERVER_TEMPLATE) == count(
+                chat_template=SERVER_TEMPLATE
+            )
+
+
+class TestKimiK3MessagesAndCountTokens:
+    """A Messages turn on a kimi_k3 server and the count_tokens call for the same input."""
+
+    MARKUP = "x <|im_end|> y <|open|>tools<|sep|> z <|close|>message<|sep|>"
+    COUNT_BODY = {
+        "model": "m",
+        "tools": [
+            {
+                "name": "read",
+                "description": "Read a file.",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "read a.txt"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.txt"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": MARKUP}],
+            },
+        ],
+    }
+
+    @pytest.fixture
+    def k3_server(self, monkeypatch, tmp_path):
+        from unittest.mock import AsyncMock
+
+        from test_common.serve.app_factory import AggConfig, isolated_serve_env
+        from test_common.serve.fakes import FakeLLM
+
+        from tensorrt_llm.serve import chat_utils
+        from tensorrt_llm.serve.postprocess_handlers import chat_response_post_processor
+        from tensorrt_llm.tokenizer import TransformersTokenizer
+
+        # Keep text-only routing independent of multimodal model initialization.
+        monkeypatch.setattr(
+            chat_utils.MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda _: None
+        )
+        tokenizer = make_tokenizer(name=KIMI_K3)
+        engine = {}
+
+        def generate_async(*, inputs, **kwargs):
+            # Token ids run as given; text is tokenized the way kimi_k3's input processor does.
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                executed = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                executed = tokenizer(inputs["prompt"]).input_ids
+            engine["executed"] = executed
+            return SimpleNamespace(request_id=1, prompt_token_ids=executed, finished=True)
+
+        async def create_chat_response(promise, postproc_params, raw_request, *args):
+            # The real chat post-processor computes the usage the reply bills.
+            output = SimpleNamespace(
+                index=0,
+                text="ok",
+                token_ids=[1],
+                length=1,
+                finish_reason="stop",
+                stop_reason=None,
+                logprobs=None,
+                disaggregated_params=None,
+            )
+            result = SimpleNamespace(
+                outputs=[output], prompt_token_ids=promise.prompt_token_ids, cached_tokens=0
+            )
+            return chat_response_post_processor(result, postproc_params.postproc_args)
+
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="m", reasoning_parser="kimi_k3"))
+            server.allow_request_chat_template = False
+            server.model_config = SimpleNamespace(model_type="kimi_k3", vocab_size=len(tokenizer))
+            server.processor = None
+            server.tokenizer = TransformersTokenizer(tokenizer)
+            server.chat_template = None
+            server.tool_parser = None
+            server.tool_call_id_type = "random"
+            server.multimodal_server_config = None
+            # kimi_k3 tokenizes text through its own multimodal input processor.
+            assert isinstance(server.generator, FakeLLM)
+            server.generator.input_processor = object()
+            server.generator.preprocess = None
+            server.generator.generate_async = generate_async
+            server.await_disconnected = AsyncMock()
+            server._create_chat_response = create_chat_response
+            yield env.client(server.app), server, tokenizer, engine
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({}, id="plain"),
+            # What Claude Code sends for a model id it does not know.
+            pytest.param(
+                {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+                id="adaptive_thinking_and_effort",
+            ),
+        ],
+    )
+    def test_the_count_equals_the_input_the_turn_is_billed_for(self, k3_server, fields) -> None:
+        client, _, tokenizer, engine = k3_server
+        body = {**self.COUNT_BODY, **fields}
+
+        turn = client.post("/v1/messages", json={**body, "max_tokens": 2048})
+        count = client.post("/v1/messages/count_tokens", json=body)
+
+        assert turn.status_code == 200, turn.text
+        assert count.status_code == 200, count.text
+        executed = engine["executed"]
+        # The tool result's markup reached the model as text, inside the vocabulary.
+        assert max(executed) < len(tokenizer)
+        assert self.MARKUP in tokenizer.decode(executed)
+        # The turn bills the executed prompt minus the generation channel opener.
+        billed = turn.json()["usage"]["input_tokens"]
+        assert billed == len(executed) - 3
+        assert count.json() == {"input_tokens": billed}
 
 
 class TestResponsesInputTokens:
@@ -695,12 +1008,15 @@ class TestResponsesInputTokens:
         monkeypatch.setattr(
             responses_utils, "_get_chat_completion_function_tools", lambda tools: []
         )
-        monkeypatch.setattr(responses_utils, "reasoning_chat_template_kwargs", lambda request: {})
+        monkeypatch.setattr(
+            responses_utils, "reasoning_chat_template_kwargs", lambda request, **kwargs: {}
+        )
         monkeypatch.setattr(
             responses_utils, "reasoning_injected_chat_template_keys", lambda request: set()
         )
         request = mock.Mock()
         request.tools = None
+        request.instructions = None
         request.store = False
 
         async def tokens(chat_template):

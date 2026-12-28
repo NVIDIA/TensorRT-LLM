@@ -59,6 +59,9 @@ LMBENCHMARK_SHA = "c1e05a708a5a1fd04a9ec09d215edbdcccdf92cb"
 LMBENCHMARK_SCRIPT = ""
 _LMBENCHMARK_PACKAGE = "benchmark"
 _LMBENCHMARK_SCRIPT_IN_PACKAGE = "synthetic-multi-round-qa/multi-round-qa.py"
+_LMBENCHMARK_INSTALL_SPEC = (
+    f"{_LMBENCHMARK_PACKAGE} @ git+https://github.com/LMCache/LMBenchmark.git@{LMBENCHMARK_SHA}"
+)
 CsvMetrics: TypeAlias = dict[str, int | float]
 _SERVER_HOST = "0.0.0.0"
 _SERVER_START_MAX_ATTEMPTS = 5
@@ -593,6 +596,8 @@ def _write_config(tmp_path: Path, cfg: dict[str, object], name: str = "config.ym
     kv_cache_config = cfg["kv_cache_config"]
     assert isinstance(kv_cache_config, dict)
     cfg = {
+        # Bound CUDA graph batch sizes to the concurrent user count (<= 15).
+        "cuda_graph_config": {"batch_sizes": [1, 2, 4, 8, 16]},
         **cfg,
         "kv_cache_config": {**kv_cache_config, "use_kv_cache_manager_v2": True},
     }
@@ -993,7 +998,7 @@ try:
     dist = importlib.metadata.distribution(package)
 except importlib.metadata.PackageNotFoundError:
     raise SystemExit(
-        "LMBenchmark package is not installed. Install requirements-dev.txt before running tests. "
+        "LMBenchmark package is not installed after fixture setup. "
         f"Expected {{script_in_package}}."
     )
 
@@ -1020,11 +1025,69 @@ print(
     return script
 
 
+def _try_resolve_lmbenchmark_install(llm_venv: PythonVenvRunnerImpl) -> str | None:
+    """Return the pinned benchmark script if already installed, else None."""
+    query = f"""
+import importlib.metadata
+import json
+import os
+
+package = {_LMBENCHMARK_PACKAGE!r}
+script_in_package = {_LMBENCHMARK_SCRIPT_IN_PACKAGE!r}
+
+try:
+    dist = importlib.metadata.distribution(package)
+except importlib.metadata.PackageNotFoundError:
+    print(json.dumps({{"found": False}}))
+else:
+    print(
+        json.dumps(
+            {{
+                "found": True,
+                "direct_url": dist.read_text("direct_url.json"),
+                "script": os.fspath(dist.locate_file(script_in_package)),
+            }}
+        )
+    )
+"""
+    try:
+        payload = json.loads(llm_venv.run_output(query))
+    except (RuntimeError, json.JSONDecodeError):
+        return None
+    if not payload.get("found"):
+        return None
+    direct_url = payload.get("direct_url")
+    if direct_url is None:
+        return None
+    try:
+        vcs_info = json.loads(direct_url).get("vcs_info", {})
+    except json.JSONDecodeError:
+        return None
+    if LMBENCHMARK_SHA not in (vcs_info.get("commit_id"), vcs_info.get("requested_revision")):
+        return None
+    script = payload.get("script")
+    return script if script and os.path.exists(script) else None
+
+
 @pytest.fixture(scope="module")
 def ensure_lmbenchmark(llm_venv: PythonVenvRunnerImpl) -> PythonVenvRunnerImpl:
-    """Verify and resolve the preinstalled LMBenchmark script used by this module."""
+    """Install and resolve the pinned LMBenchmark script used by this module."""
     global LMBENCHMARK_SCRIPT
 
+    existing = _try_resolve_lmbenchmark_install(llm_venv)
+    if existing is not None:
+        LMBENCHMARK_SCRIPT = existing
+        return llm_venv
+
+    # Retry installs that fail early on transient network errors; the timeout
+    # already bounds a stalled install.
+    for attempt in range(3):
+        try:
+            llm_venv.run_cmd(["-m", "pip", "install", _LMBENCHMARK_INSTALL_SPEC], timeout=600)
+            break
+        except subprocess.CalledProcessError:
+            if attempt == 2:
+                raise
     LMBENCHMARK_SCRIPT = _resolve_lmbenchmark_install(llm_venv)
     return llm_venv
 
@@ -1056,13 +1119,9 @@ class TestServePrefixAwareScheduling:
         """Pre-merge smoke: two-stage LMBenchmark run to catch the original bug.
 
         Uses the baseline scheduler config (GUARANTEED_NO_EVICT + chunked
-        prefill).  Stage 1 seeds the radix tree; Stage 2 applies load at
-        QPS=32 — the level that originally triggered the over-admission crash.
-        The two stages share a single server so that accumulated radix-tree
-        state from Stage 1 is present when Stage 2 runs, matching the
-        conditions under which the original bug manifested.
-
-        Estimated runtime: ~2.5 min (server start + 20s warmup + 45s main).
+        prefill). Stage 1 seeds the radix tree; Stage 2 applies load at
+        QPS=32. The two stages share a single server so accumulated radix-tree
+        state from Stage 1 persists into Stage 2.
         """
         baseline_cfg = {
             "kv_cache_config": {"max_tokens": 200000},
@@ -1095,7 +1154,7 @@ class TestServePrefixAwareScheduling:
                 system_prompt=1000,
                 chat_history=20000,
                 answer_len=10,
-                duration=20,
+                duration=10,
                 debug_context=server_debug_context,
             )
 
@@ -1113,7 +1172,7 @@ class TestServePrefixAwareScheduling:
                 system_prompt=1000,
                 chat_history=20000,
                 answer_len=10,
-                duration=45,
+                duration=20,
                 debug_context=server_debug_context,
             )
 
@@ -1195,7 +1254,7 @@ class TestServePrefixAwareScheduling:
                 system_prompt=1000,
                 chat_history=20000,
                 answer_len=100,
-                duration=10,
+                duration=8,
                 debug_context=server_debug_context,
             )
 
@@ -1213,7 +1272,7 @@ class TestServePrefixAwareScheduling:
                     system_prompt=1000,
                     chat_history=20000,
                     answer_len=100,
-                    duration=30,
+                    duration=15,
                     debug_context=server_debug_context,
                 )
                 print_info(

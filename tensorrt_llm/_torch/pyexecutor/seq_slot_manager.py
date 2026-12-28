@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from tensorrt_llm.logger import logger
 
 from .llm_request import LlmRequest
@@ -27,8 +30,15 @@ class SeqSlotManager(BaseResourceManager):
                 llm_req.seq_slot = self.slot_manager.add_slot(
                     llm_req.request_id)
                 llm_req.py_seq_slot = llm_req.seq_slot
+                # A re-seated request may get its old index back after another
+                # request wrote that slot's M-RoPE delta, so re-seed it.
+                llm_req.py_mrope_delta_cache_slot = None
                 if llm_req.return_perf_metrics:
                     llm_req.set_first_scheduled_time()
 
     def free_resources(self, request: LlmRequest) -> None:
         self.slot_manager.remove_slot(request.request_id)
+
+    def shutdown(self) -> None:
+        """Return all slots after execution and graph users have stopped."""
+        self.slot_manager.shutdown()

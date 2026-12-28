@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# sm100_mqa_logits: balance FP32 ReLU head reduction across the FMA and ALU pipes.
+# The first 75% of heads (even-aligned: 24/32, 48/64, 12/16, 6/8) compute ReLU as (a + |a|) * (w / 2)
+# on the FMA pipe with weights pre-halved at load; the remaining heads compute fmaxf(a, 0) * w on the
+# ALU pipe. Finite accumulators below 2^127 and weights of at least 2^-125 in magnitude give logits
+# bitwise identical to both stock DeepGEMM and fmaxf ReLU. A NaN or -inf accumulator gives a NaN
+# logit on the FMA heads (as stock DeepGEMM) and contributes 0 on the ALU heads (as fmaxf ReLU).
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+index fdef46d..c36121a 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+@@ -383,6 +383,9 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+         constexpr bool kIsReduceBF16 = not cute::is_same_v<reduce_dtype_t, float>;
+         DG_STATIC_ASSERT(kNumHeads % 4 == 0, "Head count must be a multiple of 4");
+         DG_STATIC_ASSERT(8 <= UMMA_N and UMMA_N <= 256, "Invalid UMMA_N for MMA");
++        constexpr uint32_t kNumReluFmaHeads = (kNumHeads * 3 / 4) & ~1u;
++        DG_STATIC_ASSERT(kNumReluFmaHeads <= kNumHeads and kNumReluFmaHeads % 2 == 0,
++                         "FMA ReLU head count must be an even subset of kNumHeads");
+         using weights_reg_dtype_t = cute::conditional_t<kIsReduceBF16, nv_bfloat162, float>;
+         constexpr uint32_t kNumWeightsRegPerToken = kIsReduceBF16 ? (kNumHeads / 2) : kNumHeads;
+         weights_reg_dtype_t weights[BLOCK_Q][kNumWeightsRegPerToken];
+@@ -412,8 +415,10 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+                         }
+                     } else {
+                         #pragma unroll
+-                        for (uint32_t j = 0; j < kNumHeads; ++ j)
+-                            weights[i][j] = ptx::ld_shared(smem_weights_row + j);
++                        for (uint32_t j = 0; j < kNumHeads; ++ j) {
++                            const auto w = ptx::ld_shared(smem_weights_row + j);
++                            weights[i][j] = j < kNumReluFmaHeads ? w * 0.5f : w;
++                        }
+                     }
+                 }
+ 
+@@ -489,11 +494,19 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+                         } else {
+                             auto sum_0 = make_float2(0, 0);
+                             auto sum_1 = make_float2(0, 0);
++                            // Balance FMA and ALU issue pipes: heads [0, kNumReluFmaHeads) (75% of heads, e.g., 24/32
++                            // or 48/64) compute ReLU as (a + |a|) * (w / 2) on the FMA pipe with weights pre-halved at
++                            // load, and the remaining heads compute fmaxf(a, 0) * w on the ALU pipe.
+                             const auto transform = [&](const uint32_t& j, const float2& sum) {
+-                                auto a_0 = make_float2(accum[j], accum[j + 1]);
+-                                auto a_1 = make_float2(fabsf(accum[j]), fabsf(accum[j + 1]));
++                                float2 a;
++                                if (j < kNumReluFmaHeads) {
++                                    const auto x = make_float2(accum[j], accum[j + 1]);
++                                    a = __fadd2_rn(x, make_float2(fabsf(x.x), fabsf(x.y)));
++                                } else {
++                                    a = make_float2(fmaxf(accum[j], 0.0f), fmaxf(accum[j + 1], 0.0f));
++                                }
+                                 auto b = make_float2(weights[i][j], weights[i][j + 1]);
+-                                return __ffma2_rn(__fadd2_rn(a_0, a_1), b, sum);
++                                return __ffma2_rn(a, b, sum);
+                             };
+ 
+                             #pragma unroll
+@@ -503,7 +516,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+                             }
+ 
+                             auto sum = __fadd2_rn(sum_0, sum_1);
+-                            reduced = (sum.x + sum.y) / 2;
++                            reduced = sum.x + sum.y;
+                         }
+                         auto result = static_cast<logits_dtype_t>(kIsMXSF ? reduced : reduced * scale_kv);
+                         const auto q_offset = scheduler.get_logits_row(q_block_idx, i) * static_cast<uint64_t>(logits_stride);

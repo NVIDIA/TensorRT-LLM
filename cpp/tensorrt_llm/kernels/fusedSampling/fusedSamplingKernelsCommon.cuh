@@ -59,6 +59,8 @@ constexpr float kTempEpsilon = 1e-6f;
 //! build, so exhausting the budget still answers with a token inside the support -- it
 //! perturbs the distribution rather than leaving it.
 constexpr int kMaxRejectRounds = 32;
+//! Walkers the parallel walk serves; more (a rounding pathology) take the per-thread walk.
+constexpr int kMaxWalkers = 4;
 
 __device__ inline float toFloat(float v)
 {
@@ -117,6 +119,41 @@ __device__ inline void forEachLogit(T const* row, int vocabSize, Fn fn)
     }
 }
 
+//! forEachLogit with the next vector's load issued before the current one is processed: the same
+//! elements in the same per-thread order.
+template <typename T, typename Fn>
+__device__ inline void forEachLogitPipelined(T const* row, int vocabSize, Fn fn)
+{
+    constexpr int kWidth = kVecBytes / sizeof(T);
+    if ((reinterpret_cast<uintptr_t>(row) % kVecBytes) != 0)
+    {
+        forEachLogit(row, vocabSize, fn);
+        return;
+    }
+    int const vecCount = vocabSize / kWidth;
+    int4 const* vec = reinterpret_cast<int4 const*>(row);
+    int v = threadIdx.x;
+    int4 next = v < vecCount ? vec[v] : int4{};
+    for (; v < vecCount; v += blockDim.x)
+    {
+        int4 const packed = next;
+        if (v + static_cast<int>(blockDim.x) < vecCount)
+        {
+            next = vec[v + blockDim.x];
+        }
+        T const* elems = reinterpret_cast<T const*>(&packed);
+#pragma unroll
+        for (int j = 0; j < kWidth; ++j)
+        {
+            fn(v * kWidth + j, toFloat(elems[j]));
+        }
+    }
+    for (int i = vecCount * kWidth + threadIdx.x; i < vocabSize; i += blockDim.x)
+    {
+        fn(i, toFloat(row[i]));
+    }
+}
+
 //! Row-local view of one request's sampling parameters, resolved once per block.
 struct RowParams
 {
@@ -127,6 +164,8 @@ struct RowParams
     bool needTopK;
     bool needTopP;
     bool needMinP;
+    //! Temperature at or below FusedSamplingParams::greedyTemperatureThreshold.
+    bool greedy;
 };
 
 //! Seeds one row's Philox stream (see FusedSamplingParams::perRowRng).
@@ -149,8 +188,10 @@ __device__ inline RowParams loadRowParams(FusedSamplingParams const& p, int row)
 {
     RowParams r;
     float const temperature = p.temperatures != nullptr ? p.temperatures[row] : 1.0f;
-    // In-tree callers pass T > 0: a zero temperature is sampled greedily before it gets here.
-    r.tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
+    r.greedy = temperature <= p.greedyTemperatureThreshold;
+    // A greedy row ends after pass 1 and only needs its argmax, so it compares the raw logits: scaling by 1 / T could
+    // merge two close fp32 logits and break the tie rule of torch.argmax. For T <= 0 keep the scale finite.
+    r.tempInv = r.greedy ? 1.0f : (temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon);
 
     // min_p is a fraction of the row maximum, so a value above 1 keeps nothing: keptMass
     // would be 0 and the renormalized row would come back all-inf instead of raising.
@@ -216,9 +257,9 @@ static_assert(kSplitHistogramOffset + kSmallBatchSplits * kSplitHistogramStride 
 // tail in smallBatchSplitOutputKernel can overlap on a sub-float4 slice.
 static_assert(kSmallBatchSplitMinVocab / kSmallBatchSplits > kSmallBatchWorkspaceFloats);
 
-//! Merge two partial online-softmax states by rebasing the smaller max onto the larger.
-//! Associative and commutative, so a block reduce over it is order-independent -- which is
-//! what keeps two TP ranks holding identical logits in agreement.
+//! Merge two partial online-softmax states by rebasing the smaller max onto the larger. Equal
+//! maxima keep ``a``: callers fold in increasing index order, so ``b`` holds the higher indices and
+//! the argmax stays the lowest of the equal maxima.
 __device__ inline OnlineSoftmax combineOnlineSoftmax(OnlineSoftmax a, OnlineSoftmax b)
 {
     if (a.max >= b.max)
@@ -228,11 +269,21 @@ __device__ inline OnlineSoftmax combineOnlineSoftmax(OnlineSoftmax a, OnlineSoft
     return OnlineSoftmax{b.max, b.sum + a.sum * __expf(a.max - b.max), b.argmax};
 }
 
+//! ``combineOnlineSoftmax`` for operands in any order (a block reduce): equal maxima keep the lower
+//! index, so the argmax is the one torch.argmax and greedy_argmax return whatever the reduction tree,
+//! and the merge is associative and commutative, which is what keeps two TP ranks holding identical
+//! logits in agreement. The two sums of equal maxima add the same terms either way, so the mass is
+//! bit-identical to ``combineOnlineSoftmax``.
+__device__ inline OnlineSoftmax mergeOnlineSoftmax(OnlineSoftmax a, OnlineSoftmax b)
+{
+    return (a.max == b.max && b.argmax < a.argmax) ? combineOnlineSoftmax(b, a) : combineOnlineSoftmax(a, b);
+}
+
 struct OnlineSoftmaxOp
 {
     __device__ inline OnlineSoftmax operator()(OnlineSoftmax const& a, OnlineSoftmax const& b) const
     {
-        return combineOnlineSoftmax(a, b);
+        return mergeOnlineSoftmax(a, b);
     }
 };
 
@@ -249,7 +300,7 @@ struct MaxArgOp
 {
     __device__ inline MaxArg operator()(MaxArg const& a, MaxArg const& b) const
     {
-        return a.max >= b.max ? a : b;
+        return (a.max > b.max || (a.max == b.max && a.argmax <= b.argmax)) ? a : b; // lower index on ties
     }
 };
 
@@ -565,7 +616,178 @@ struct FusedSamplingShared
     float massTarget;
     int candIdx;
     curandStatePhilox4_32_10_t rejectRng;
+    int walkers;
+    int walkerTid[kMaxWalkers];
+    float walkerBase[kMaxWalkers];
 };
+
+//! Inverse-CDF walk of the rejection path: the thread whose scan interval holds ``target`` re-adds
+//! its strided weights in order until the running mass passes it. Warp 0 stages them in shared
+//! memory in parallel and one lane sums them in that order, bit-identical to the per-thread walk.
+template <typename T, int BLOCK>
+__device__ void walkSupport(T const* rowLogits, int vocabSize, float tempInv, float maxScaled, float supportFloor,
+    float pivot, float target, float base, bool walks, FusedSamplingShared<BLOCK>& shared)
+{
+    constexpr int kWidth = kVecBytes / sizeof(T);
+    constexpr int kChunk = 32;
+    static_assert(kChunk * kWidth <= kCandCap);
+    int const tid = threadIdx.x;
+    if (tid == 0)
+    {
+        shared.walkers = 0;
+    }
+    __syncthreads();
+    if (walks)
+    {
+        int const k = atomicAdd(&shared.walkers, 1);
+        if (k < kMaxWalkers)
+        {
+            shared.walkerTid[k] = tid;
+            shared.walkerBase[k] = base;
+        }
+    }
+    __syncthreads();
+    int const walkers = shared.walkers;
+    if (tid == 0 && walkers > 1 && walkers <= kMaxWalkers)
+    {
+        // Ascending thread order: a later walker that also crosses (a rounding-only overlap) wins.
+        for (int k = 1; k < walkers; ++k)
+        {
+            for (int q = k; q > 0 && shared.walkerTid[q - 1] > shared.walkerTid[q]; --q)
+            {
+                int const t = shared.walkerTid[q];
+                float const b = shared.walkerBase[q];
+                shared.walkerTid[q] = shared.walkerTid[q - 1];
+                shared.walkerBase[q] = shared.walkerBase[q - 1];
+                shared.walkerTid[q - 1] = t;
+                shared.walkerBase[q - 1] = b;
+            }
+        }
+    }
+    __syncthreads();
+    bool const aligned = (reinterpret_cast<uintptr_t>(rowLogits) % kVecBytes) == 0;
+    if (walkers > kMaxWalkers || !aligned)
+    {
+        if (walks)
+        {
+            float running = base;
+            bool found = false;
+            forEachLogit(rowLogits, vocabSize,
+                [&](int i, float logit)
+                {
+                    if (found)
+                    {
+                        return;
+                    }
+                    float const w = __expf(__fmul_rn(logit, tempInv) - maxScaled);
+                    if (!(w >= supportFloor && w > pivot))
+                    {
+                        return;
+                    }
+                    running += w;
+                    if (running > target)
+                    {
+                        shared.candIdx = i;
+                        shared.candWeight = w;
+                        found = true;
+                    }
+                });
+        }
+        return;
+    }
+    if (tid >= 32)
+    {
+        return;
+    }
+    int const lane = tid;
+    int const vecCount = vocabSize / kWidth;
+    float* const weights = shared.cand;
+    for (int w = 0; w < walkers; ++w)
+    {
+        int const walker = shared.walkerTid[w];
+        float running = shared.walkerBase[w];
+        int const count = walker < vecCount ? (vecCount - 1 - walker) / BLOCK + 1 : 0;
+        int found = -1;
+        float foundWeight = 0.0f;
+        for (int c0 = 0; c0 < count && found < 0; c0 += kChunk)
+        {
+            int const m = c0 + lane;
+            if (m < count)
+            {
+                int4 const packed = reinterpret_cast<int4 const*>(rowLogits)[walker + m * BLOCK];
+                T const* elems = reinterpret_cast<T const*>(&packed);
+#pragma unroll
+                for (int j = 0; j < kWidth; ++j)
+                {
+                    weights[lane * kWidth + j] = __expf(__fmul_rn(toFloat(elems[j]), tempInv) - maxScaled);
+                }
+            }
+            __syncwarp();
+            if (lane == 0)
+            {
+                int const n = min(kChunk, count - c0);
+                for (int mm = 0; mm < n && found < 0; ++mm)
+                {
+#pragma unroll
+                    for (int j = 0; j < kWidth; ++j)
+                    {
+                        float const wj = weights[mm * kWidth + j];
+                        if (wj >= supportFloor && wj > pivot)
+                        {
+                            running += wj;
+                            if (found < 0 && running > target)
+                            {
+                                found = (walker + (c0 + mm) * BLOCK) * kWidth + j;
+                                foundWeight = wj;
+                            }
+                        }
+                    }
+                }
+            }
+            found = __shfl_sync(0xffffffffu, found, 0);
+            __syncwarp();
+        }
+        if (lane == 0)
+        {
+            for (int i = vecCount * kWidth + walker; found < 0 && i < vocabSize; i += BLOCK)
+            {
+                float const wi = __expf(__fmul_rn(toFloat(rowLogits[i]), tempInv) - maxScaled);
+                if (wi >= supportFloor && wi > pivot)
+                {
+                    running += wi;
+                    if (running > target)
+                    {
+                        found = i;
+                        foundWeight = wi;
+                    }
+                }
+            }
+            if (found >= 0)
+            {
+                shared.candIdx = found;
+                shared.candWeight = foundWeight;
+            }
+        }
+        __syncwarp();
+    }
+}
+
+//! A greedy row's outputs: the token is the argmax and the distribution its one-hot.
+template <bool NEED_TOKENS, bool NEED_PROBS>
+__device__ inline void writeGreedyRow(FusedSamplingParams const& params, int row, int argmax, float* rowProbs)
+{
+    if (NEED_TOKENS && threadIdx.x == 0)
+    {
+        params.outputTokens[row] = argmax;
+    }
+    if (NEED_PROBS)
+    {
+        for (int i = threadIdx.x; i < params.vocabSize; i += blockDim.x)
+        {
+            rowProbs[i] = i == argmax ? 1.0f : 0.0f;
+        }
+    }
+}
 
 //! \brief The kernel body, shared by both entry points below.
 //!
@@ -649,7 +871,7 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
         {
             if (reuseThreadMass)
             {
-                forEachLogit(rowLogits, vocabSize,
+                forEachLogitPipelined(rowLogits, vocabSize,
                     [&](int i, float logit) {
                         cachedThreadStats = combineOnlineSoftmax(
                             cachedThreadStats, OnlineSoftmax{__fmul_rn(logit, rp.tempInv), 1.0f, i});
@@ -667,8 +889,11 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
             {
                 MaxArg local{-FLT_MAX, 0};
                 forEachLogit(rowLogits, vocabSize,
-                    [&](int i, float logit) {
-                        local = MaxArgOp()(local, MaxArg{__fmul_rn(logit, rp.tempInv), i});
+                    [&](int i, float logit)
+                    {
+                        // Increasing index within a thread: a tie keeps the earlier element.
+                        float const scaled = __fmul_rn(logit, rp.tempInv);
+                        local = local.max >= scaled ? local : MaxArg{scaled, i};
                     });
                 MaxArg const rowStats = BlockReduceMaxArg(temp.reduceMaxArg).Reduce(local, MaxArgOp());
                 if (tid == 0)
@@ -710,6 +935,12 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
         }
     }
     __syncthreads();
+    // Pass 1 ends a greedy row: its argmax is the answer, and no filter or draw follows.
+    if (rp.greedy)
+    {
+        writeGreedyRow<NEED_TOKENS, NEED_PROBS>(params, row, sArgMax, rowProbs);
+        return;
+    }
     float const maxScaled = sMaxScaled;
     float const cachedLocalMass
         = reuseThreadMass ? cachedThreadStats.sum * __expf(cachedThreadStats.max - maxScaled) : 0.0f;
@@ -837,33 +1068,8 @@ __device__ void fusedSamplingBody(FusedSamplingParams const& params, FusedSampli
                 __syncthreads();
 
                 float const target = sTarget;
-                if (target >= base && target < base + localMass)
-                {
-                    // Same traversal as the accumulation above, so the two float sums
-                    // agree term for term and the crossing lands on the same element.
-                    float running = base;
-                    bool found = false;
-                    forEachLogit(rowLogits, vocabSize,
-                        [&](int i, float logit)
-                        {
-                            if (found)
-                            {
-                                return;
-                            }
-                            float const w = __expf(__fmul_rn(logit, rp.tempInv) - maxScaled);
-                            if (!(w >= supportFloor && w > pivot))
-                            {
-                                return;
-                            }
-                            running += w;
-                            if (running > target)
-                            {
-                                sCandIdx = i;
-                                sCandWeight = w;
-                                found = true;
-                            }
-                        });
-                }
+                walkSupport<T, BLOCK>(rowLogits, vocabSize, rp.tempInv, maxScaled, supportFloor, pivot, target, base,
+                    target >= base && target < base + localMass, shared);
                 __syncthreads();
 
                 if (sCandIdx < 0)

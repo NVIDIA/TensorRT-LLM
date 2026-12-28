@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION &
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION &
 # AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
@@ -13,12 +13,51 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-if(NOT ENABLE_MULTI_DEVICE EQUAL 0)
-  add_gtest(allReduceKernelTest allReduce/allReduceKernelTest.cu)
-  add_gtest(allReduceFusionTest allReduce/allReduceFusionTest.cu)
-  add_gtest(gemmAllReduceTest allReduce/gemmAllReduceTest.cu)
+if(ENABLE_MULTI_DEVICE)
+  add_tllm_gtest(
+    allReduceKernelTest
+    OWNER
+    kernel
+    SOURCES
+    allReduce/allReduceKernelTest.cu
+    LINK_LIBRARIES
+    tllm::kernel_custom_all_reduce
+    tllm::runtime_ipc
+    tllm::runtime_buffers
+    tllm::runtime_distributed
+    LABELS
+    "unit;kernels;all-reduce;multi-gpu;gpu")
+  add_tllm_gtest(
+    allReduceFusionTest
+    OWNER
+    kernel
+    SOURCES
+    allReduce/allReduceFusionTest.cu
+    LINK_LIBRARIES
+    tllm::kernel_all_reduce_fusion
+    tllm::kernel_rms_norm
+    tllm::kernel_quantization
+    tllm::runtime_distributed
+    ${NCCL_LIB}
+    LABELS
+    "unit;kernels;all-reduce;multi-gpu;gpu")
+  add_tllm_gtest(
+    gemmAllReduceTest
+    OWNER
+    kernel
+    SOURCES
+    allReduce/gemmAllReduceTest.cu
+    LINK_LIBRARIES
+    tllm::kernel_gemm_all_reduce
+    tllm::kernel_cutlass_headers
+    tllm::kernel_userbuffers
+    tllm::runtime_ipc_nvls
+    tllm::runtime_distributed
+    ${NCCL_LIB}
+    LABELS
+    "unit;kernels;all-reduce;multi-gpu;gpu"
+    NO_GTEST_MAIN)
   if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
-    target_link_libraries(gemmAllReduceTest PRIVATE ar_gemm_src)
     target_compile_definitions(gemmAllReduceTest
                                PRIVATE USING_OSS_CUTLASS_ALLREDUCE_GEMM)
   endif()

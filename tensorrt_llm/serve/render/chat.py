@@ -21,7 +21,8 @@ the multimodal encoder route and the standalone renderer. The pipeline is:
 1. :func:`prepare_chat_request`: model-extension preprocessing and tool dicts;
 2. template rendering with the server template, processor and extension rules;
 3. the forced named-tool prefix, when the caller supplies one;
-4. optional tokenization through the engine's own text tokenizer.
+4. optional tokenization: the tokenizer-native renderer's own ids when they are the
+   prompt, otherwise the engine's own text tokenizer.
 
 :func:`render_conversation` is steps 2-4 for a caller that already parsed the
 conversation (the chat route overlaps media loading with rendering).
@@ -31,45 +32,40 @@ conversation (the chat route overlaps media loading with rendering).
 from __future__ import annotations
 
 import asyncio
-import os
+import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from pydantic import ValidationError
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
-    _has_python_chat_template,
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
+    renders_from_loaded_media,
+    uses_tokenizer_native_renderer,
 )
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.chat_utils import (
+    close_media_loads,
+    conversation_media,
+    parse_chat_messages_coroutines,
+)
+from tensorrt_llm.serve.prompt_embeds import has_prompt_embeds_parts
+from tensorrt_llm.serve.serving_extensions import ServingExtension
 
-from .prompt_types import RenderedPrompt, UnsupportedRenderError
+from .prompt_types import (
+    HarmonyConversionError,
+    RenderedPrompt,
+    UnrenderableMessagesError,
+    UnsupportedRenderError,
+)
 from .resources import RenderResources
 
 if TYPE_CHECKING:
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
-
-_LEGACY_ENV = "TRTLLM_RENDER_LEGACY"
-
-
-def legacy_render_enabled() -> bool:
-    """Whether callers run in the pre-merge compatibility mode.
-
-    ``TRTLLM_RENDER_LEGACY=1`` is a compatibility mode, not a bit-for-bit rollback.
-    What it restores exactly: the router and ``count_tokens`` run their previous
-    implementations, and the router writes ids back without checking the fingerprint.
-    What it only approximates: the governor, Responses and multimodal-encoder routes
-    render without the server-level chat template and the model extension's rules (as
-    before) but still go through the shared render-then-tokenize pipeline, not the
-    previous helper. For a tokenizer whose two pipelines disagreed (one that renders text
-    itself, where the previous governor returned the text's characters as ids) the previous
-    output is not restored. The recorded pre-merge outputs and every intended difference
-    are in ``tests/unittest/llmapi/apps/test_render_golden.py``.
-    """
-    return os.getenv(_LEGACY_ENV, "0") == "1"
 
 
 @dataclass
@@ -91,13 +87,11 @@ def prepare_chat_request(request: "ChatCompletionRequest", res: RenderResources)
 
     ensure_request_chat_template_allowed(request, res.allow_request_chat_template)
     extension = res.extension
-    extension.apply_chat_extensions(request)
+    extension.apply_chat_extensions_with_resources(request, res)
     if request.tool_choice == "required" and extension.required_tool_choice_mode() is None:
         # Schema-accepting "required" everywhere but enforcing it only for models
         # whose extension allows it would silently degrade to "auto" elsewhere;
-        # reject loudly for models that cannot honor it. Still a ValueError for the
-        # routes (a 400); a router or counter that only needs an estimate catches
-        # UnsupportedRenderError and leaves the rejection to the worker.
+        # reject loudly for models that cannot honor it (a 400 on the routes).
         raise UnsupportedRenderError("tool_choice='required' is not supported for this model.")
     tool_dicts = (
         None
@@ -119,8 +113,10 @@ def _template_kwargs(
     chat_template_kwargs: Optional[Dict[str, Any]],
     injected_chat_template_kwargs: Any,
     enable_tokenize: bool,
+    mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> Dict[str, Any]:
-    return dict(
+    kwargs = dict(
         model_type=res.model_type or "",
         tokenizer=res.tokenizer,
         processor=res.processor,
@@ -133,6 +129,37 @@ def _template_kwargs(
         chat_template_kwargs=chat_template_kwargs or {},
         injected_chat_template_kwargs=injected_chat_template_kwargs,
         enable_tokenize=enable_tokenize,
+    )
+    if mm_data is not None:
+        kwargs["mm_data"] = mm_data
+    if allow_i32_array:
+        kwargs["allow_i32_array"] = True
+    return kwargs
+
+
+def _prompt_is_native_ids(
+    res: RenderResources,
+    *,
+    chat_template: Optional[str],
+    forced_prefix: Optional[str],
+    add_special_tokens: bool,
+    truncate_prompt_tokens: Optional[int],
+) -> bool:
+    """Whether the prompt is the tokenizer-native renderer's own token ids.
+
+    Such a renderer (see ``uses_tokenizer_native_renderer``) tokenizes segment by segment: its
+    structural markers become control tokens and message content stays ordinary text, so a
+    control-token string inside user or tool text stays text. Encoding its rendered string
+    instead turns that string into a control token, or into an id past the vocabulary. Its ids
+    are the prompt only when nothing is appended to them, added around them or cut from them.
+    """
+    return (
+        forced_prefix is None
+        and not add_special_tokens
+        and truncate_prompt_tokens is None
+        and uses_tokenizer_native_renderer(
+            res.tokenizer, res.processor, chat_template or res.default_chat_template
+        )
     )
 
 
@@ -176,6 +203,49 @@ def tokenize_rendered(
     return ids
 
 
+_NATIVE_THINKING_TAIL_TOKENS = 16
+
+
+def prefer_native_ids_for_chat(
+    conversation: Any,
+    input_processor: Any,
+    *,
+    disaggregated_params: Any = None,
+) -> bool:
+    """Whether chat, Responses, or mm_encoder routes can request native tokenizer IDs."""
+    if (
+        disaggregated_params is not None
+        and getattr(disaggregated_params, "multimodal_embedding_handles", None) is not None
+        and getattr(disaggregated_params, "multimodal_input_layout", None) is None
+    ):
+        return False
+    if not any(message.get("media") for message in conversation):
+        return True
+    if not getattr(input_processor, "prefers_native_mm_token_ids", False):
+        return False
+    if any(
+        isinstance(item, dict) and item.get("is_embedding")
+        for message in conversation
+        for item in (message.get("media") or ())
+    ):
+        return False
+    return True
+
+
+def _decode_prompt_tail(tokenizer: Any, token_ids: List[int]) -> Optional[str]:
+    """Decode a small suffix of native token IDs for prefilled-thinking resolution."""
+    if not token_ids or tokenizer is None:
+        return None
+    decode = getattr(tokenizer, "decode", None)
+    if not callable(decode):
+        return None
+    try:
+        tail = decode(token_ids[-_NATIVE_THINKING_TAIL_TOKENS:], skip_special_tokens=False)
+    except Exception:
+        return None
+    return tail if isinstance(tail, str) else None
+
+
 def _finish(
     res: RenderResources,
     rendered: Any,
@@ -185,10 +255,33 @@ def _finish(
     add_special_tokens: bool,
     truncate_prompt_tokens: Optional[int],
     encode_rendered: Optional[Callable[[str, Any], List[int]]],
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     if not isinstance(rendered, str):
-        # A native renderer that tokenizes for itself returns ids.
-        return RenderedPrompt(token_ids=list(rendered))
+        if (
+            allow_i32_array
+            and isinstance(rendered, np.ndarray)
+            and rendered.ndim == 1
+            and np.issubdtype(rendered.dtype, np.integer)
+        ):
+            arr = np.ascontiguousarray(rendered, dtype=np.int32)
+            if truncate_prompt_tokens is not None:
+                arr = arr[-truncate_prompt_tokens:]
+            return RenderedPrompt(token_ids_i32=arr)
+        # A native renderer that tokenizes for itself returns ids; truncation keeps their
+        # last ``truncate_prompt_tokens``, as it does a text prompt's.
+        if hasattr(rendered, "tolist"):
+            token_ids = rendered.tolist()
+        elif isinstance(rendered, list):
+            token_ids = rendered
+        else:
+            token_ids = list(rendered)
+        if truncate_prompt_tokens is not None:
+            token_ids = token_ids[-truncate_prompt_tokens:]
+        return RenderedPrompt(
+            token_ids=token_ids,
+            template_text=_decode_prompt_tail(res.tokenizer, token_ids),
+        )
     template_text = rendered
     prefix_applied = False
     if forced_prefix is not None:
@@ -225,19 +318,31 @@ async def render_conversation(
     injected_chat_template_kwargs: Any = None,
     forced_prefix: Optional[str] = None,
     tokenize: bool = False,
+    prefer_native_ids: bool = False,
     add_special_tokens: bool = False,
     truncate_prompt_tokens: Optional[int] = None,
     encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
+    mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
-    """Render an already-parsed conversation without blocking the event loop."""
-    # A tokenizer-native template tokenizes segment by segment, so control-token strings inside
-    # user or tool text stay text. Encoding the finished string would turn them into special
-    # tokens, so keep the tokenizer's own ids when nothing is added after the template.
-    native_ids = (
-        tokenize
-        and forced_prefix is None
-        and truncate_prompt_tokens is None
-        and _has_python_chat_template(getattr(res.tokenizer, "tokenizer", res.tokenizer))
+    """Render an already-parsed conversation without blocking the event loop.
+
+    ``tokenize`` returns token ids. ``prefer_native_ids`` is for a caller whose engine tokenizes
+    the text itself (with ``add_special_tokens`` and ``truncate_prompt_tokens``): it returns the
+    tokenizer-native renderer's own ids when they are the prompt (see
+    :func:`_prompt_is_native_ids`), and the text otherwise.
+
+    ``mm_data`` is the loaded media, for a renderer that needs it (see
+    ``renders_from_loaded_media``); others render without it. Such a renderer returns
+    token ids, which ``truncate_prompt_tokens`` truncates even when ``tokenize`` is off; a
+    truncation that would cut the media's tokens raises ``ValueError``.
+    """
+    native_ids = (tokenize or prefer_native_ids) and _prompt_is_native_ids(
+        res,
+        chat_template=chat_template,
+        forced_prefix=forced_prefix,
+        add_special_tokens=add_special_tokens,
+        truncate_prompt_tokens=truncate_prompt_tokens,
     )
     rendered = await async_apply_chat_template(
         **_template_kwargs(
@@ -251,8 +356,20 @@ async def render_conversation(
             chat_template_kwargs=chat_template_kwargs,
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             enable_tokenize=native_ids,
+            mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
     )
+    if (
+        truncate_prompt_tokens is not None
+        and not isinstance(rendered, str)
+        and len(rendered) > truncate_prompt_tokens
+        and any(mm_data.values() if mm_data else ())
+    ):
+        raise ValueError(
+            f"truncate_prompt_tokens={truncate_prompt_tokens} would cut a prompt of "
+            f"{len(rendered)} tokens that carries media; its media tokens cannot be truncated."
+        )
     if tokenize:
         # Tokenization is CPU work that scales with the prompt; keep it off the loop.
         return await asyncio.to_thread(
@@ -264,6 +381,7 @@ async def render_conversation(
             add_special_tokens=add_special_tokens,
             truncate_prompt_tokens=truncate_prompt_tokens,
             encode_rendered=encode_rendered,
+            allow_i32_array=allow_i32_array,
         )
     return _finish(
         res,
@@ -273,7 +391,38 @@ async def render_conversation(
         add_special_tokens=add_special_tokens,
         truncate_prompt_tokens=truncate_prompt_tokens,
         encode_rendered=encode_rendered,
+        allow_i32_array=allow_i32_array,
     )
+
+
+async def render_conversation_with_media(
+    res: RenderResources, mm_coroutines: Awaitable[Tuple[Any, Any]], **render_kwargs: Any
+) -> Tuple[RenderedPrompt, Tuple[Any, Any]]:
+    """Render a parsed conversation and load its media.
+
+    Returns ``(rendered, (mm_data, mm_embeddings))``. Rendering overlaps the media
+    loading, unless the model's renderer needs the loaded media (see
+    ``renders_from_loaded_media``); it then renders afterwards, from the
+    loaded media, which rules out precomputed embeddings: a conversation with
+    embedding parts is rejected before any media is loaded. ``render_kwargs``
+    are those of :func:`render_conversation`.
+    """
+    if not renders_from_loaded_media(res.model_type):
+        # A render failure cancels the media loads still running.
+        rendered, media = await gather_or_cancel(
+            render_conversation(res, **render_kwargs), mm_coroutines
+        )
+        return rendered, media
+    conversation = render_kwargs["conversation"]
+    if any(item["is_embedding"] for item in conversation_media(conversation)):
+        close_media_loads(conversation, mm_coroutines)
+        raise ValueError(
+            "This model renders its prompt from the loaded media, so it cannot take "
+            "multimodal embeddings."
+        )
+    mm_data, mm_embeddings = await mm_coroutines
+    rendered = await render_conversation(res, mm_data=mm_data, **render_kwargs)
+    return rendered, (mm_data, mm_embeddings)
 
 
 _MEDIA_PART_MARKERS = ("image", "video", "audio")
@@ -330,7 +479,7 @@ def _parse_text_conversation(
         )
     except ValidationError as error:
         if raw_messages is None:
-            raise UnsupportedRenderError(
+            raise UnrenderableMessagesError(
                 "The messages carry fields the request model rejects; they can only be "
                 "rendered from the raw request body."
             ) from error
@@ -344,6 +493,27 @@ def _parse_text_conversation(
         )
 
 
+def _without_media(messages: Any) -> List[Any]:
+    """The messages with every non-text content part left out."""
+    result = []
+    for original in messages:
+        message = dict(original)
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            # Written back too: the router forwards this request, and the drained iterator
+            # would leave it without its tool calls.
+            message["tool_calls"] = list(tool_calls)
+            if isinstance(original, dict):
+                original["tool_calls"] = message["tool_calls"]
+        content = message.get("content")
+        if isinstance(content, list):
+            message["content"] = [
+                part for part in content if isinstance(part, dict) and part.get("type") == "text"
+            ]
+        result.append(message)
+    return result
+
+
 def render_chat(
     request: "ChatCompletionRequest",
     res: RenderResources,
@@ -354,12 +524,16 @@ def render_chat(
 ) -> RenderedPrompt:
     """Render a text-only chat request into a prompt, synchronously.
 
-    The whole pipeline for a caller that has only a request. A request that
+    The whole pipeline for a caller that has only a request. ``prompt_embeds``
+    parts raise :class:`UnsupportedRenderError`; otherwise a request that
     already carries ``prompt_token_ids`` renders to exactly those. Multimodal
     input raises :class:`UnsupportedRenderError` rather than returning ids that
     ignore the media, and so do messages the request model rejects unless the
     caller passes the raw body's ``raw_messages`` (see :func:`_parse_text_conversation`).
     """
+    if has_prompt_embeds_parts(request.messages) or has_prompt_embeds_parts(raw_messages):
+        # The parts' rows replace their marker text only on the chat route.
+        raise UnsupportedRenderError("prompt_embeds parts are not supported by prompt rendering.")
     if request.prompt_token_ids is not None:
         return RenderedPrompt(token_ids=list(request.prompt_token_ids))
     prepared = prepare_chat_request(request, res)
@@ -391,6 +565,15 @@ def render_chat(
     # Nothing here loads media; close the coroutine instead of leaving it to be reported
     # as never awaited.
     mm_coroutine.close()
+    # The chat route executes the tokenizer-native renderer's own ids when they are the prompt
+    # (see ``render_conversation``), so these are the ids to count and route on as well.
+    native_ids = tokenize and _prompt_is_native_ids(
+        res,
+        chat_template=request.chat_template,
+        forced_prefix=None,
+        add_special_tokens=request.add_special_tokens,
+        truncate_prompt_tokens=request.truncate_prompt_tokens,
+    )
     rendered = apply_chat_template(
         **_template_kwargs(
             res,
@@ -402,7 +585,7 @@ def render_chat(
             chat_template=request.chat_template,
             chat_template_kwargs=request.chat_template_kwargs,
             injected_chat_template_kwargs=request.injected_chat_template_kwargs,
-            enable_tokenize=False,
+            enable_tokenize=native_ids,
         )
     )
     result = _finish(
@@ -418,6 +601,83 @@ def render_chat(
     return result
 
 
+class _LengthExtension(ServingExtension):
+    """No extension hooks, but the model's tool serialization (kimi_k3 drops null defaults)."""
+
+    def __init__(self, model_extension: ServingExtension):
+        self._model_extension = model_extension
+
+    def serialize_tool(self, tool: Any) -> Dict[str, Any]:
+        return self._model_extension.serialize_tool(tool)
+
+
+def render_chat_for_length(
+    request: "ChatCompletionRequest",
+    res: RenderResources,
+    *,
+    encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
+) -> RenderedPrompt:
+    """Render a request ``render_chat`` refuses, for a caller that only needs its length.
+
+    Renders a copy that ``render_chat`` accepts: media left out, a forcing ``tool_choice``
+    (``required`` or a named function) cleared, and the model treated as a plain text model
+    (no extension hooks, no own input processor). System blocks, tools and the chat template
+    stay in the length; the media's own tokens do not. Harmony falls back to the tokenizer's
+    template for messages it cannot convert.
+
+    The result is not an executable prompt and must never be forwarded to a worker. Messages
+    the request model rejects raise :class:`UnrenderableMessagesError`.
+    """
+    try:
+        messages = _without_media(request.messages)
+    except ValidationError as error:
+        raise UnrenderableMessagesError(
+            "The messages carry fields the request model rejects; they can only be "
+            "rendered from the raw request body."
+        ) from error
+    update: Dict[str, Any] = {"messages": messages}
+    if request.tool_choice == "required" or getattr(request.tool_choice, "function", None):
+        # "none" and "auto" change which tools are rendered; keep them.
+        update["tool_choice"] = None
+    text_only = request.model_copy(update=update)
+    if res.use_harmony:
+        try:
+            token_ids = res.extension.render_prompt(text_only, res)
+        except HarmonyConversionError:
+            if res.tokenizer is None:
+                raise
+        else:
+            if token_ids is not None:
+                return RenderedPrompt(token_ids=list(token_ids))
+    plain = dataclasses.replace(
+        res,
+        model_type="" if _is_passthrough_model(res) else res.model_type,
+        hf_config=None,
+        input_processor=None,
+        extension=_LengthExtension(res.extension),
+        use_harmony=False,
+    )
+    return render_chat(text_only, plain, encode_rendered=encode_rendered)
+
+
+def prompt_tokens_excluded_from_usage(
+    request: "ChatCompletionRequest", res: RenderResources
+) -> int:
+    """Rendered prompt tokens the chat route leaves out of the reported prompt usage.
+
+    ``RenderResources.prompt_tokens_excluded_from_usage`` asked with how ``request`` is
+    rendered (kimi_k3: the trailing generation channel opener); the model still sees those
+    tokens. The chat route, its preparation context and count_tokens all ask here, so they
+    leave out the same tokens.
+    """
+    return res.prompt_tokens_excluded_from_usage(
+        add_generation_prompt=request.add_generation_prompt,
+        pre_tokenized=request.prompt_token_ids is not None
+        or request.prompt_token_ids_b64 is not None,
+        request_chat_template=request.chat_template,
+    )
+
+
 def preparation_context(
     request: "ChatCompletionRequest", res: RenderResources, rendered: RenderedPrompt
 ) -> Dict[str, Any]:
@@ -428,15 +688,11 @@ def preparation_context(
     with the ids (see ``PreparedContext``). ``request`` is the request as rendered, so it
     does not yet carry ``prompt_token_ids``.
     """
-    excluded = 0
-    if res.default_chat_template is None:
-        # A server-level chat template may end differently, so the route reports
-        # unadjusted usage when one is configured.
-        excluded = int(res.extension.prompt_tokens_excluded_from_usage(request) or 0)
+    excluded = prompt_tokens_excluded_from_usage(request, res)
     thinking: Dict[str, bool] = {}
     if rendered.template_text and request.add_generation_prompt:
         # Deferred: the reasoning parsers module is only needed here.
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         # For every parser that reads its mode off the prompt, not only the one this
         # renderer was configured with: that setting is not part of the compatibility

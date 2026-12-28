@@ -19,86 +19,23 @@ Test CuTe DSL fp8_paged_mqa_logits kernel against C++ DeepGEMM reference.
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import DSAVanillaIndexer
 from tensorrt_llm._utils import get_sm_version
+
+# Support both pytest package imports and the standalone benchmark entry point.
+if __package__:
+    from ._indexer_reference import paged_mqa_logits_quantized
+else:
+    from _indexer_reference import paged_mqa_logits_quantized
+
+# DeepGEMM metadata uses SPLIT_KV = block_kv * 4. Both compute kernels
+# expect 256 tokens per split (128 × 2 math warp groups), regardless of page size.
+DG_METADATA_BLOCK_KV = 64
 
 skip_not_sm100 = pytest.mark.skipif(
     get_sm_version() not in (100, 103),
     reason=f"CuTe DSL FP8 Paged MQA Logits only supports SM 100/103, got SM {get_sm_version()}",
 )
-
-
-def _ceil_to_ue8m0(x: torch.Tensor):
-    return torch.pow(2.0, torch.ceil(torch.log2(x.abs())))
-
-
-def _ref_fp8_paged_mqa_logits(
-    q_fp8,
-    kv_fp8,
-    kv_scales,
-    weights,
-    context_lens,
-    block_table,
-    max_model_len,
-    block_kv,
-    epi_dtype=torch.float32,
-):
-    """Pure PyTorch reference for fp8_paged_mqa_logits.
-
-    Args:
-        q_fp8: [B, next_n, H, D] float8_e4m3fn
-        kv_fp8: [num_blocks, block_kv, D] float8_e4m3fn
-        kv_scales: [num_blocks, block_kv] float32
-        weights: [B*next_n, H] float32
-        context_lens: [B] int32
-        block_table: [B, max_blocks] int32
-        max_model_len: int
-        block_kv: int
-        epi_dtype: epilogue dtype — GEMM stays fp32, weighted sum + scale
-            use this dtype (torch.float32 or torch.float16)
-
-    Returns:
-        logits: [B*next_n, max_model_len] epi_dtype
-    """
-    B, next_n, H, D = q_fp8.shape
-    device = q_fp8.device
-
-    logits = torch.full((B * next_n, max_model_len), float("-inf"), device=device, dtype=epi_dtype)
-
-    q_f32 = q_fp8.float()
-
-    for b in range(B):
-        ctx_len = context_lens[b].item()
-        q_positions = torch.arange(ctx_len - next_n, ctx_len, device=device)
-
-        w = weights[b * next_n : (b + 1) * next_n, :].to(epi_dtype)
-
-        for blk_idx in range((ctx_len + block_kv - 1) // block_kv):
-            phys_blk = block_table[b, blk_idx].item()
-
-            k_f32 = kv_fp8[phys_blk].float()
-            scales = kv_scales[phys_blk].to(epi_dtype)
-
-            k_positions = torch.arange(blk_idx * block_kv, (blk_idx + 1) * block_kv, device=device)
-
-            mask = (k_positions[None, :] < ctx_len) & (k_positions[None, :] <= q_positions[:, None])
-
-            # GEMM in fp32
-            qk = torch.matmul(q_f32[b].permute(1, 0, 2), k_f32.T)  # [H, next_n, block_kv]
-            qk = torch.where(mask[None, :, :], qk, torch.zeros(1, device=device))
-            qk = torch.relu(qk)
-
-            # Epilogue in epi_dtype
-            qk = qk.to(epi_dtype)
-            weighted = (w.T[:, :, None] * qk).sum(dim=0)  # [next_n, block_kv]
-            weighted = weighted * scales[None, :]
-
-            start_pos = blk_idx * block_kv
-            end_pos = start_pos + block_kv
-            logits[b * next_n : (b + 1) * next_n, start_pos:end_pos] = torch.where(
-                mask, weighted, torch.tensor(float("-inf"), device=device, dtype=epi_dtype)
-            )
-
-    return logits
 
 
 def _make_fused_kv(kv_fp8, kv_scales, block_kv, head_dim):
@@ -198,7 +135,7 @@ def _generate_test_data(
 
         kv_bf16 = torch.randn(num_phys_blocks, block_kv, head_dim, device=device)
         kv_amax = kv_bf16.abs().float().amax(dim=-1, keepdim=True).clamp(1e-4)
-        kv_scale = _ceil_to_ue8m0(kv_amax / 448.0).squeeze(-1)
+        kv_scale = DSAVanillaIndexer.ceil_to_ue8m0(kv_amax / 448.0).squeeze(-1)
         kv_fp8 = (kv_bf16 / kv_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
 
         weights = torch.randn(batch_size * next_n, num_heads, device=device, dtype=torch.float32)
@@ -217,6 +154,49 @@ def _generate_test_data(
         "block_kv": block_kv,
         "num_phys_blocks": num_phys_blocks,
     }
+
+
+@skip_not_sm100
+def test_cute_dsl_fp8_paged_mqa_logits_16_heads() -> None:
+    """Compare 16-head FP8 paged MQA logits exactly using integer inputs."""
+    from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
+
+    data = _generate_test_data(
+        batch_size=1,
+        next_n=1,
+        num_heads=16,
+        head_dim=128,
+        block_kv=128,
+        avg_context_len=128,
+        max_model_len=128,
+        use_int_data=True,
+    )
+    num_sms = torch.cuda.get_device_properties(data["q_fp8"].device).multi_processor_count
+    schedule_meta = get_paged_mqa_logits_metadata(
+        data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
+    )
+    expected = paged_mqa_logits_quantized(
+        data["q_fp8"],
+        data["kv_fp8"],
+        data["kv_scales"],
+        data["weights"],
+        data["context_lens"],
+        data["block_table"],
+        data["max_model_len"],
+        data["block_kv"],
+    )
+
+    actual = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+        data["q_fp8"],
+        data["kv_fused"],
+        data["weights"],
+        data["context_lens"],
+        data["block_table"],
+        schedule_meta,
+        data["max_model_len"],
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @skip_not_sm100
@@ -253,28 +233,12 @@ def test_cute_dsl_fp8_paged_mqa_logits(
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
 
-    # New DeepGEMM `get_paged_mqa_logits_metadata` arg conventions on SM100:
-    #
-    # 1) `context_lens` must be 2D. Passing (B, 1) makes the wrapper see
-    #    `next_n = size(1) = 1` and compute `num_next_n_atoms = 1`, which
-    #    matches DSL's 1-atom-per-q design (DSL always processes all real
-    #    next_n positions in one atom regardless of value).
-    #
-    # 2) `block_kv` arg must be 64 — independent of the physical cache page
-    #    size. The metadata kernel computes `SPLIT_KV = block_kv * 4` (the
-    #    multiplier 4 is hardcoded in DeepGEMM's JIT impl, not arch-aware
-    #    on SM100 since #304). Both DSL and DG compute kernels assume
-    #    `SPLIT_KV = 256` (DG hardcodes it at apis/attention.hpp:353; DSL
-    #    expects compute_tile=128 × kNumMathWarpGroups=2 = 256). So
-    #    metadata must give SPLIT_KV=256 → `block_kv = 256 / 4 = 64`.
-    #    Production passes `tokens_per_block` here, which equals 64 by
-    #    DSV3 indexer-cache convention.
-    DG_METADATA_BLOCK_KV = 64
+    # A 2D (B, 1) context_lens tells DeepGEMM to schedule one atom per query.
     dsl_schedule_meta = get_paged_mqa_logits_metadata(
         data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
     )
 
-    ref_logits = _ref_fp8_paged_mqa_logits(
+    ref_logits = paged_mqa_logits_quantized(
         data["q_fp8"],
         data["kv_fp8"],
         data["kv_scales"],
@@ -377,9 +341,9 @@ def test_cute_dsl_fp8_paged_mqa_logits_kernel_split(
         _atom_ctx_offsets(next_n, num_next_n_atoms), dtype=torch.int32, device="cuda"
     )
     atom_ctx = (data["context_lens"].unsqueeze(1) - offsets).reshape(-1, 1)
-    schedule_meta = get_paged_mqa_logits_metadata(atom_ctx, 64, num_sms)
+    schedule_meta = get_paged_mqa_logits_metadata(atom_ctx, DG_METADATA_BLOCK_KV, num_sms)
 
-    ref_logits = _ref_fp8_paged_mqa_logits(
+    ref_logits = paged_mqa_logits_quantized(
         data["q_fp8"],
         data["kv_fp8"],
         data["kv_scales"],
@@ -443,17 +407,11 @@ def test_cute_dsl_fp8_paged_mqa_logits_multi_block(
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
 
-    # See `test_cute_dsl_fp8_paged_mqa_logits` above for the full reasoning.
-    # Short version: DG metadata wrapper requires 2D context_lens, and
-    # `block_kv` arg must be 64 (yields SPLIT_KV = 64 * 4 = 256, matching
-    # DSL's compute-tile expectation). Independent of `phys_block_kv` /
-    # `compute_block_kv` of the test cache.
-    DG_METADATA_BLOCK_KV = 64
     dsl_schedule_meta = get_paged_mqa_logits_metadata(
         data["context_lens"].unsqueeze(-1), DG_METADATA_BLOCK_KV, num_sms
     )
 
-    ref_logits = _ref_fp8_paged_mqa_logits(
+    ref_logits = paged_mqa_logits_quantized(
         data["q_fp8"],
         data["kv_fp8"],
         data["kv_scales"],
@@ -757,12 +715,7 @@ def benchmark_fp8_paged_mqa_logits(
                 strats_diverge = (na_base, atom_base) != (na_exp, atom_exp)
                 exp_t = _split(na_exp, atom_exp) if strats_diverge else base_t
 
-                # See `test_cute_dsl_fp8_paged_mqa_logits` for full reasoning
-                # on the `block_kv = 64` choice. Short version: DG metadata
-                # SPLIT_KV = block_kv * 4; we need SPLIT_KV = 256 (DSL
-                # compute tile = 128 × kNumMathWarpGroups = 2), so pass 64.
                 # 2D `(B*na, 1)` context_lens forces num_next_n_atoms = 1.
-                DG_METADATA_BLOCK_KV = 64
                 dsl_schedule_meta_base = get_paged_mqa_logits_metadata(
                     base_t["ctx_lens"].unsqueeze(-1),
                     DG_METADATA_BLOCK_KV,
@@ -830,11 +783,6 @@ def benchmark_fp8_paged_mqa_logits(
                     # of a batch share the same KV length here (broadcast via
                     # expand) — TRT-LLM does the same in production.
                     dg_ctx_2d = data["context_lens"].unsqueeze(-1).expand(-1, next_n).contiguous()
-                    # `block_kv = 64` for the same reason as the DSL path:
-                    # metadata SPLIT_KV = block_kv * 4 must equal DG compute
-                    # kernel's hardcoded SPLIT_KV = 256 (apis/attention.hpp:353).
-                    # Independent of `compute_block_kv` of the test cache.
-                    DG_METADATA_BLOCK_KV = 64
                     dg_schedule_meta = get_paged_mqa_logits_metadata(
                         dg_ctx_2d, DG_METADATA_BLOCK_KV, num_clusters
                     )

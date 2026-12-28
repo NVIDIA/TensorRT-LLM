@@ -174,12 +174,24 @@ class TestMediaRefValidation:
                 image_reference=[MediaRef(content="a.png", format="path"), "b.png"],
             )
 
+    def test_bytes_content_is_shown_by_size_in_repr(self):
+        """The serve routes log the whole params object, so a payload must not be in it."""
+        from tensorrt_llm.visual_gen import MediaRef, VisualGenParams
+
+        params = VisualGenParams(image_reference=MediaRef(content=b"\x89PNG" * 64, format="bytes"))
+
+        shown = f"{params}"
+        assert "<256 bytes>" in shown
+        assert "PNG" not in shown
+        assert "a.png" in repr(MediaRef(content="a.png", format="path"))
+
     def test_format_is_required(self):
         from pydantic import ValidationError
 
         from tensorrt_llm.visual_gen import MediaRef
 
         with pytest.raises(ValidationError, match=r"format\s+Field required"):
+            # pyrefly: ignore [missing-argument]
             MediaRef(content="a.png")
 
     @pytest.mark.parametrize(
@@ -1568,14 +1580,14 @@ class TestDeprecatedInputReferenceStaysCompatible:
     """
 
     def test_a_bare_string_is_still_accepted(self):
-        from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest
+        from tensorrt_llm.serve.api.visual_gen.protocol import VideoGenerationRequest
 
         assert VideoGenerationRequest(prompt="x", input_reference="aGk=").input_reference == "aGk="
 
     def test_the_typed_field_still_requires_a_format(self):
         from pydantic import ValidationError
 
-        from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest
+        from tensorrt_llm.serve.api.visual_gen.protocol import VideoGenerationRequest
 
         with pytest.raises(ValidationError):
             VideoGenerationRequest(prompt="x", image_reference="aGk=")

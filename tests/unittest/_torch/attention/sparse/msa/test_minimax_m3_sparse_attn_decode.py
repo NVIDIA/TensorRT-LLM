@@ -10,10 +10,14 @@ The PyTorch oracle follows the vLLM reference linked in the file header
 truncated at the query token's own causal extent.
 """
 
+import functools
 import logging
 import os
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 import pytest
 import torch
@@ -43,7 +47,7 @@ from tensorrt_llm._utils import get_sm_version
 PAGE_SIZE = SPARSE_BLOCK_SIZE
 HEAD_DIM = 128
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 skip_not_sm100 = pytest.mark.skipif(
     get_sm_version() not in (100, 103),
@@ -137,7 +141,7 @@ def _make_inputs(
     decode_query_len=1,
     topk=MSA_REQUIRED_TOPK,
     seed=0,
-):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build (q, k_paged, v_paged, topk_idx, block_table, seq_lens), in that order.
 
     The order matches both the kernel wrapper and the oracle, so a test can
@@ -344,6 +348,83 @@ def _run(q, k_paged, v_paged, topk_idx, block_table, seq_lens, decode_query_len,
     return out
 
 
+def _msa_fmha_variants() -> list[tuple]:
+    """The fmha_sm100 kernel variants that the MSA tests in this file launch.
+
+    Each entry holds get_fmha_variant's arguments: (dtype_code, qo_tile_size,
+    single_wg, sparse_mode, page_size, split_kv, pack_factor). sparse_mode 0
+    reads top-k block indexes and 3 is dense attention without max scores.
+    fmha_sm100 packs pack_factor query heads of a KV group into the query
+    length and selects the single-warpgroup kernel when the packed length is at
+    most 64. A sparse plan gives every query its own segment of pack_factor rows.
+    """
+    from fmha_sm100 import jit
+
+    fp8 = jit._dlpack_dtype_code(torch.float8_e4m3fn)
+    variants = []
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        code = jit._dlpack_dtype_code(dtype)
+        # Paged sparse prefill with group 16 (pack 16) and group 1 (pack 1).
+        variants += [
+            (code, 128, True, 0, PAGE_SIZE, False, 16),
+            (code, 128, True, 0, PAGE_SIZE, True, 16),
+            (code, 128, True, 0, PAGE_SIZE, True, 1),
+        ]
+        # Nonpaged prefill of 6 queries: group 16 packs them into 96 rows.
+        for split_kv in (False, True):
+            variants += [
+                (code, 128, False, 3, -1, split_kv, 16),
+                (code, 128, True, 3, -1, split_kv, 1),
+            ]
+    # Paged sparse decode with group 8, used as the Triton kernel's A/B reference.
+    variants.append((fp8, 128, True, 0, PAGE_SIZE, False, 8))
+    return variants
+
+
+def _prewarm_fmha_variant(jit, variant: tuple) -> str:
+    """Build or load one fmha_sm100 variant as a kernel launch would; return its name.
+
+    The variant gets a manager of its own because the shared manager holds one
+    lock across a whole compile, which would serialize the compiles.
+    """
+    jit.FMHAVariantManager().get_variant(*variant)
+    return jit._variant_key_from_runtime(*variant)[0]
+
+
+@pytest.fixture(scope="module")
+def msa_kernels_prewarmed():
+    """Compile the fmha_sm100 kernels the MSA tests use, concurrently.
+
+    fmha_sm100 compiles a missing kernel when it is first launched, one at a
+    time, and a cold variant takes most of a minute in nvcc. Compiling them
+    together here bounds a cold run by the slowest variant rather than their
+    sum. Each compile is an nvcc subprocess, so threads are enough.
+
+    On teardown, warns about any variant the tests loaded that this fixture did
+    not compile, so that _msa_fmha_variants keeps up with the tests.
+    """
+    require_msa_module()
+    from fmha_sm100 import jit
+
+    loaded_before = set(jit._variant_manager._loaded)
+    variants = _msa_fmha_variants()
+    workers = min(len(variants) + 2, len(os.sched_getaffinity(0)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        support = [pool.submit(jit.get_plan_fn), pool.submit(jit.get_reduction_module)]
+        prewarmed = set(pool.map(functools.partial(_prewarm_fmha_variant, jit), variants))
+        for future in support:
+            future.result()
+    yield
+    missed = set(jit._variant_manager._loaded) - loaded_before - prewarmed
+    if missed:
+        warnings.warn(
+            f"fmha_sm100 variants {sorted(missed)} were not prewarmed; add them to "
+            "_msa_fmha_variants so that a cold run compiles them concurrently.",
+            stacklevel=1,
+        )
+
+
+@requires_cuda
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     ("num_kv_heads", "group", "decode_query_len"),
@@ -376,6 +457,7 @@ def test_sparse_decode_matches_reference(kv_dtype, num_kv_heads, group, decode_q
     torch.testing.assert_close(out.float(), expected, rtol=3e-2, atol=3e-2)
 
 
+@requires_cuda
 @pytest.mark.parametrize(
     ("num_kv_heads", "group", "decode_query_len"),
     [(1, 8, 1), (2, 16, 1), (4, 4, 3)],
@@ -424,6 +506,7 @@ def test_sparse_decode_fp8_q_matches_prewidened_q(num_kv_heads, group, decode_qu
     torch.testing.assert_close(run(q), run(q.to(torch.bfloat16)), rtol=0, atol=0)
 
 
+@requires_cuda
 @pytest.mark.parametrize("num_topk_chunks", [1, 2, 4, 8, 16])
 def test_sparse_decode_split_k_invariant(num_topk_chunks):
     """Flash-decoding must merge to the same answer for any split-K factor.
@@ -438,6 +521,7 @@ def test_sparse_decode_split_k_invariant(num_topk_chunks):
     torch.testing.assert_close(out.float(), reference.float(), rtol=1e-2, atol=1e-2)
 
 
+@requires_cuda
 def test_sparse_decode_ignores_padded_topk_entries():
     """Rows whose valid block count is below topk must not read the -1 tail.
 
@@ -454,6 +538,7 @@ def test_sparse_decode_ignores_padded_topk_entries():
     torch.testing.assert_close(out.float(), expected, rtol=3e-2, atol=3e-2)
 
 
+@requires_cuda
 def test_sparse_decode_zero_length_rows_are_zero_not_nan():
     """CUDA-graph padding rows attend nothing; they must emit zeros.
 
@@ -470,6 +555,7 @@ def test_sparse_decode_zero_length_rows_are_zero_not_nan():
     assert out[0].abs().sum() > 0
 
 
+@requires_cuda
 def test_sparse_decode_accepts_token_major_topk_table():
     """The kernel reads the top-k table by stride, so either backing works."""
     seq_lens = [1025, 4097]
@@ -485,6 +571,7 @@ def test_sparse_decode_accepts_token_major_topk_table():
     assert torch.equal(out_hm, out_tm)
 
 
+@requires_cuda
 @pytest.mark.parametrize("num_topk_chunks", [1, 4], ids=["direct-output", "split-merge"])
 def test_sparse_decode_cuda_graph_replay_tracks_inputs(num_topk_chunks):
     """Replay must recompute from the live buffers, not reuse captured values."""
@@ -531,7 +618,73 @@ def test_sparse_decode_cuda_graph_replay_tracks_inputs(num_topk_chunks):
     torch.testing.assert_close(out.float(), expected, rtol=3e-2, atol=3e-2)
 
 
+@requires_cuda
+def test_sparse_decode_bf16_cache_zero_length_rows_are_zero_not_nan() -> None:
+    """CUDA-graph padding rows of a BF16 cache emit zeros, not NaN."""
+    seq_lens = [1024, 0, 512, 0]
+    inputs = _make_inputs(seq_lens, kv_dtype=torch.bfloat16, seed=75)
+    for num_topk_chunks in (None, 1):
+        kwargs = {} if num_topk_chunks is None else {"num_topk_chunks": num_topk_chunks}
+        out = _run(*inputs, 1, **kwargs)
+        assert torch.isfinite(out).all()
+        assert torch.equal(out[1], torch.zeros_like(out[1]))
+        assert torch.equal(out[3], torch.zeros_like(out[3]))
+        assert out[0].abs().sum() > 0
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "num_topk_chunks", [None, 1, 4], ids=["default", "direct-output", "split-merge"]
+)
+def test_sparse_decode_bf16_cache_cuda_graph_replay_equals_eager(
+    num_topk_chunks: Optional[int],
+) -> None:
+    """A captured BF16-cache decode replays bit-identically to eager on new inputs."""
+    seq_lens = [174, 4097, 900]
+    q, k_paged, v_paged, topk_idx, block_table, seq_lens_dev = _make_inputs(
+        seq_lens, kv_dtype=torch.bfloat16, num_kv_heads=1, group=16, seed=77
+    )
+    kwargs = {}
+    if num_topk_chunks is not None:
+        kwargs["num_topk_chunks"] = num_topk_chunks
+    out = torch.empty_like(q)
+
+    def run(target: torch.Tensor) -> None:
+        minimax_m3_sparse_attn_decode(
+            q,
+            k_paged,
+            v_paged,
+            topk_idx,
+            block_table,
+            seq_lens_dev,
+            sm_scale=HEAD_DIM**-0.5,
+            output=target,
+            decode_query_len=1,
+            **kwargs,
+        )
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        run(out)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out)
+
+    generator = torch.Generator(device="cuda").manual_seed(101)
+    q.copy_(torch.randn(q.shape, device="cuda", generator=generator, dtype=torch.float32))
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = torch.empty_like(q)
+    run(eager)
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
+
+
 @skip_not_sm100
+@requires_cuda
+@pytest.mark.usefixtures("msa_kernels_prewarmed")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 def test_msa_prefill_head_major_selector_cuda_graph(dtype: torch.dtype) -> None:
     """A short context must not read a generation token's selector backing."""
@@ -589,6 +742,8 @@ def test_msa_prefill_head_major_selector_cuda_graph(dtype: torch.dtype) -> None:
 
 
 @skip_not_sm100
+@requires_cuda
+@pytest.mark.usefixtures("msa_kernels_prewarmed")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 @pytest.mark.parametrize(
     ("layout", "num_kv_splits", "group"),
@@ -655,10 +810,10 @@ def test_msa_prefill_selector_strides_cuda_graph(
     logical = torch.where(columns < valid_count, (rows + heads) % 4 + columns, -1).to(torch.int32)
     if layout == "broadcast":
         logical = logical[:1, :1].expand(num_queries, num_kv_heads, topk)
-        backing.copy_(logical[:1, :1])
+        selected[:1, :1].copy_(logical[:1, :1])
     elif layout == "column-broadcast":
         logical = (4 * ((rows + heads) % 4)).expand(num_queries, num_kv_heads, topk).to(torch.int32)
-        backing.copy_(logical[:, :, :1])
+        selected[:, :, :1].copy_(logical[:, :, :1])
     else:
         selected.copy_(logical)
 
@@ -688,9 +843,9 @@ def test_msa_prefill_selector_strides_cuda_graph(
     for shift in (0, 4):
         current = torch.where(logical >= 0, logical + shift, -1)
         if layout == "broadcast":
-            backing.copy_(current[:1, :1])
+            selected[:1, :1].copy_(current[:1, :1])
         elif layout == "column-broadcast":
-            backing.copy_(current[:, :, :1])
+            selected[:, :, :1].copy_(current[:, :, :1])
         else:
             selected.copy_(current)
         # Gather the known page values directly, independently of MSA's
@@ -708,15 +863,21 @@ def test_msa_prefill_selector_strides_cuda_graph(
 
 
 @skip_not_sm100
+@requires_cuda
+# Checks the GPU's free memory before an 8 GiB allocation; other xdist workers would change it.
+@pytest.mark.no_xdist
 @pytest.mark.skipif(
     os.environ.get("MSA_VALIDATE_LARGE_OFFSET") != "1", reason="8 GiB boundary validation is opt-in"
 )
+@pytest.mark.usefixtures("msa_kernels_prewarmed")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 def test_msa_prefill_selector_large_offset_cuda_graph(dtype: torch.dtype) -> None:
     test_msa_prefill_selector_strides_cuda_graph(dtype, "large-head-gap", 2, 16)
 
 
 @skip_not_sm100
+@requires_cuda
+@pytest.mark.usefixtures("msa_kernels_prewarmed")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 @pytest.mark.parametrize("group", [1, 16])
 @pytest.mark.parametrize("num_kv_splits", [1, 2])
@@ -786,6 +947,8 @@ def test_msa_nonpaged_original_q_metadata(
 
 
 @skip_not_sm100
+@requires_cuda
+@pytest.mark.usefixtures("msa_kernels_prewarmed")
 def test_sparse_decode_matches_msa_kernel():
     """A/B against the fmha_sm100 sparse GQA path this kernel replaces."""
     from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import run_msa_sparse_gqa
@@ -825,6 +988,7 @@ def test_sparse_decode_matches_msa_kernel():
 
 
 @skip_not_sm100
+@requires_cuda
 @pytest.mark.parametrize(
     ("num_kv_heads", "group", "decode_query_len"),
     [(1, 8, 1), (1, 8, 2), (2, 16, 1), (4, 4, 3)],
@@ -855,6 +1019,7 @@ def test_nvfp4_sparse_decode_matches_reference(num_kv_heads, group, decode_query
 
 
 @skip_not_sm100
+@requires_cuda
 @pytest.mark.parametrize("local_batch", [11, 12, 14])
 def test_nvfp4_sparse_decode_eagle_pair_matches_divergent_reference(local_batch):
     """The paired producer must remain exact when adjacent selections differ."""
@@ -884,6 +1049,7 @@ def test_nvfp4_sparse_decode_eagle_pair_matches_divergent_reference(local_batch)
 
 
 @skip_not_sm100
+@requires_cuda
 def test_nvfp4_sparse_decode_fp8_q_matches_reference():
     """Production FP8 q may use FP16 dot operands without changing the cache math."""
     case = _make_nvfp4_inputs([300, 1500, 4097], num_kv_heads=2, group=8, seed=67)
@@ -903,6 +1069,7 @@ def test_nvfp4_sparse_decode_fp8_q_matches_reference():
 
 
 @skip_not_sm100
+@requires_cuda
 def test_nvfp4_paged_scale_layouts_are_the_ones_the_kernel_reads():
     """Lock the two block-scale layouts and the nibble order.
 
@@ -936,6 +1103,7 @@ def test_nvfp4_paged_scale_layouts_are_the_ones_the_kernel_reads():
 
 
 @skip_not_sm100
+@requires_cuda
 @pytest.mark.parametrize("num_topk_chunks", [1, 2, 4, 8, 16])
 def test_nvfp4_sparse_decode_split_k_invariant(num_topk_chunks):
     """Flash-decoding over an NVFP4 cache must merge to one answer.
@@ -949,6 +1117,7 @@ def test_nvfp4_sparse_decode_split_k_invariant(num_topk_chunks):
     torch.testing.assert_close(out.float(), reference.float(), rtol=1e-2, atol=1e-2)
 
 
+@requires_cuda
 @pytest.mark.parametrize(("num_kv_heads", "group"), [(1, 8), (2, 16)], ids=["h1-g8", "h2-g16"])
 @skip_not_sm100
 def test_nvfp4_sparse_decode_matches_msa_csr_kernel(num_kv_heads, group):
@@ -1041,6 +1210,7 @@ def test_nvfp4_sparse_decode_matches_msa_csr_kernel(num_kv_heads, group):
     torch.testing.assert_close(msa_out.float(), reference, rtol=3e-2, atol=3e-2)
 
 
+@requires_cuda
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
 @pytest.mark.parametrize("pair_dequant", [False, True], ids=["scalar", "pair"])
 @pytest.mark.parametrize("kv_len", [1, 2], ids=["one-token", "k-sensitive"])
@@ -1128,6 +1298,7 @@ def test_msa_nvfp4_calibrated_staging_and_scale_replay(
     assert (k_global.data_ptr(), v_global.data_ptr()) == (k_ptr, v_ptr)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("total_q", "num_kv_heads", "max_topk"),
     [(1, 1, 16), (8, 1, 16), (64, 2, 16), (512, 4, 16), (4096, 8, 16)],
@@ -1145,6 +1316,7 @@ def test_resolve_num_topk_chunks_is_shape_only_power_of_two(total_q, num_kv_head
     assert chunks == resolve_num_topk_chunks(total_q, num_kv_heads, max_topk)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("local_batch", "expected"),
     [
@@ -1175,6 +1347,7 @@ def test_sm100f_nvfp4_launch_options(local_batch, expected, capability):
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("local_batch", "expected"),
     [
@@ -1209,6 +1382,7 @@ def test_sm100f_nvfp4_num_topk_chunks(local_batch, expected, capability):
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("local_batch", "expected"),
     [(10, 1), (11, 2), (12, 2), (14, 2), (15, 1)],
@@ -1231,6 +1405,7 @@ def test_sm100f_nvfp4_query_group_size_is_narrowly_scoped(local_batch, expected,
     )
 
 
+@pytest.mark.cpu_only
 def test_sm100f_nvfp4_launch_options_rejects_unmeasured_shapes():
     common = dict(
         total_q=32,
@@ -1246,6 +1421,7 @@ def test_sm100f_nvfp4_launch_options_rejects_unmeasured_shapes():
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("num_kv_heads", "local_batch", "expected"),
     [
@@ -1274,6 +1450,7 @@ def test_sm100f_nvfp4_linear_softmax_policy(num_kv_heads, local_batch, expected,
     assert not _sm100f_nvfp4_use_linear_softmax(**common, capability=(12, 0))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("local_batch", "expected"),
     [
@@ -1311,6 +1488,7 @@ def test_sm100f_nvfp4_merge_launch_options_is_narrowly_scoped(local_batch, expec
 
 
 @skip_not_sm100
+@requires_cuda
 def test_msa_jit_cache_tracks_sources_and_build_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1332,6 +1510,8 @@ def test_msa_jit_cache_tracks_sources_and_build_modes(
     monkeypatch.setattr(jit, "_FMHA_VARLEN_DIR", csrc)
     for name in ("GPU_TRACE", "SM_TIMING", "FMHA_GMEM_CHECK"):
         monkeypatch.delenv(name, raising=False)
+    # The OnlyScore proxy modes resolve from the device and name their own cache directories; pin the default ones.
+    monkeypatch.setattr(jit, "_proxy_modes_cache", (False, False))
     cache_root = tmp_path / "cache"
     monkeypatch.setenv("MINFER_FMHA_CACHE_DIR", str(cache_root))
     with caplog.at_level(logging.INFO, logger=jit.__name__):

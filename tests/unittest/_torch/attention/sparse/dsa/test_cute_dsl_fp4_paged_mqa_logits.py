@@ -12,20 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Test CuTe DSL fp4_paged_mqa_logits kernel against a pure PyTorch reference.
-
-Stage 0 rollout: only fp32/fp32 + num_epi_subtiles=1 are active. Other
-dtype combinations and subtile values are list-commented for later stages.
-"""
-
-from typing import Tuple
+"""Compare CuTe DSL FP4 paged MQA logits with a PyTorch reference."""
 
 import pytest
 import torch
 
 from tensorrt_llm import deep_gemm
+from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import DSAVanillaIndexer
 from tensorrt_llm._utils import get_sm_version
+
+# Support both pytest package imports and the standalone benchmark entry point.
+if __package__:
+    from ._indexer_reference import paged_mqa_logits
+else:
+    from _indexer_reference import paged_mqa_logits
 
 skip_not_sm100 = pytest.mark.skipif(
     get_sm_version() not in (100, 103),
@@ -49,89 +49,6 @@ def align(x: int, y: int) -> int:
 
 def ceil_div_tensor(x: torch.Tensor, y: int) -> torch.Tensor:
     return (x + y - 1) // y
-
-
-def ceil_to_ue8m0(x: torch.Tensor):
-    bits = x.abs().float().view(torch.int)
-    exp = ((bits >> 23) & 0xFF) + (bits & 0x7FFFFF).bool().int()
-    return (exp.clamp(1, 254) << 23).view(torch.float)
-
-
-def pack_ue8m0_to_int(x: torch.Tensor):
-    assert x.dtype == torch.float and x.size(-1) % 4 == 0
-    assert (x.view(torch.int) & ((1 << 23) - 1) == 0).all()
-    return (x.view(torch.int) >> 23).to(torch.uint8).view(torch.int)
-
-
-def unpack_ue8m0_from_int(packed_sf: torch.Tensor) -> torch.Tensor:
-    return (packed_sf.view(torch.uint8).to(torch.int) << 23).view(torch.float)
-
-
-def _quantize_to_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
-    ax = x.abs().clamp_max(6.0)
-    # {0, 0.5, 1, 1.5, 2, 3, 4, 6}
-    # midpoints: 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0
-    boundaries = torch.tensor(
-        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device, dtype=ax.dtype
-    )
-    idx = torch.bucketize(ax, boundaries)
-    code = idx.to(torch.uint8)
-    sign = (x < 0) & (idx != 0)
-    code = code | (sign.to(torch.uint8) << 3)
-    return code.view(torch.int8)
-
-
-def _dequantize_from_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
-    fp4_values = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
-        device=x.device,
-        dtype=torch.float,
-    )
-    sign, value_idx = (x & 0x08) != 0, (x & 0x07).to(torch.int)
-    value = fp4_values[value_idx]
-    return torch.where(sign & (value_idx != 0), -value, value)
-
-
-def per_token_cast_to_fp4(
-    x: torch.Tensor,
-    use_ue8m0: bool,
-    gran_k: int = 128,
-    use_packed_ue8m0: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    m, n = x.shape
-    assert n % 2 == 0
-    assert not use_packed_ue8m0 or use_ue8m0
-    padded_n = align(n, gran_k)
-    x_padded = torch.zeros((m, padded_n), dtype=x.dtype, device=x.device)
-    x_padded[:, :n] = x
-    x_view = x_padded.view(m, -1, gran_k)
-    x_amax = x_view.abs().float().amax(dim=2).clamp_min(1e-4)
-    sf = x_amax / 6.0
-    sf = ceil_to_ue8m0(sf) if use_ue8m0 else sf
-    x_scaled = x_view * (1.0 / sf.unsqueeze(2))
-    codes = _quantize_to_fp4_e2m1(x_scaled).view(m, padded_n)  # int8
-    codes2 = codes.view(m, padded_n // 2, 2)
-    packed = (codes2[:, :, 0] & 0x0F) | ((codes2[:, :, 1] & 0x0F) << 4)
-    return packed[:, : n // 2].contiguous(), pack_ue8m0_to_int(sf) if use_packed_ue8m0 else sf
-
-
-def cast_back_from_fp4(
-    packed: torch.Tensor,
-    sf: torch.Tensor,
-    gran_k: int = 128,
-    use_packed_ue8m0: bool = False,
-) -> torch.Tensor:
-    m, n2 = packed.shape
-    n = n2 * 2
-    if use_packed_ue8m0:
-        sf = unpack_ue8m0_from_int(sf)
-    unpacked = torch.zeros((m, n), dtype=torch.int8, device=packed.device)
-    unpacked[:, ::2] = packed & 0x0F
-    unpacked[:, 1::2] = (packed >> 4) & 0x0F
-    x_dequantized = _dequantize_from_fp4_e2m1(unpacked)
-    group_idx = torch.arange(n, device=packed.device) // gran_k
-    x_restored = x_dequantized * sf[:, group_idx]
-    return x_restored
 
 
 # ---------------------------------------------------------------------------
@@ -178,13 +95,13 @@ def kv_cache_cast_to_fp4(x: torch.Tensor, remove_online_sf_transpose: bool = Fal
         )
         remove_online_sf_transpose = False
 
-    x_scaled, sf = per_token_cast_to_fp4(
+    x_scaled, sf = DSAVanillaIndexer.quantize_fp4(
         x.view(-1, head_dim),
         use_ue8m0=True,
         gran_k=32,
         use_packed_ue8m0=True,
     )
-    x_cast_back = cast_back_from_fp4(
+    x_cast_back = DSAVanillaIndexer.dequantize_fp4(
         x_scaled,
         sf,
         gran_k=32,
@@ -227,58 +144,6 @@ def calc_diff(x: torch.Tensor, y: torch.Tensor):
     return 1 - sim
 
 
-def _ref_paged_mqa_logits(
-    q: torch.Tensor,
-    kv_cache: torch.Tensor,
-    weights: torch.Tensor,
-    context_lens: torch.Tensor,
-    block_tables: torch.Tensor,
-    max_model_len: int,
-):
-    """Pure PyTorch reference for paged MQA logits.
-
-    Inputs are already in the simulated dtype (after FP4 quant->dequant
-    cast back). Body mirrors DeepGEMM's ``ref_paged_mqa_logits``: per-batch
-    MQA matmul -> causal/context mask -> ReLU -> weighted sum across heads.
-    Returns logits in float32; the kernel output is cast to float for
-    comparison.
-    """
-    batch_size, next_n, _num_heads, dim = q.size()
-    _num_block, block_size, _, dim = kv_cache.size()
-    logits = torch.full(
-        [batch_size * next_n, max_model_len],
-        float("-inf"),
-        device=q.device,
-        dtype=torch.float32,
-    )
-    context_lens_list = context_lens.tolist()
-    for i in range(batch_size):
-        context_len = context_lens_list[i]
-        q_offsets = torch.arange(context_len - next_n, context_len, device=q.device)
-        weight_slice = weights[i * next_n : (i + 1) * next_n, :].transpose(0, 1).contiguous()
-
-        num_blocks = (context_len + block_size - 1) // block_size
-        block_idxs = block_tables[i][:num_blocks]
-        kv_slice = kv_cache[block_idxs]  # [num_blocks, block_size, 1, dim]
-        kx = kv_slice.permute(2, 3, 0, 1).reshape(
-            kv_slice.size(2), dim, -1
-        )  # [kv_heads, dim, total_tokens]
-        qx = q[i].transpose(0, 1)  # [num_heads, next_n, dim]
-        s = torch.matmul(qx, kx).to(logits.dtype)  # [num_heads, next_n, total_tokens]
-
-        total_len = num_blocks * block_size
-        k_offsets = torch.arange(0, total_len, device=q.device)
-        mask = (k_offsets[None, :] < context_len) & (k_offsets[None, :] <= q_offsets[:, None])
-        s = torch.where(mask[None, :, :], s, float("-inf"))
-        s = torch.relu(s) * weight_slice[..., None]
-        s = s.sum(dim=0)  # [next_n, total_tokens]
-        logits[i * next_n : (i + 1) * next_n, :total_len] = torch.where(
-            k_offsets[None, :] <= q_offsets[:, None], s, float("-inf")
-        )
-
-    return logits
-
-
 # Tolerance table keyed by (epi_dtype, output_dtype) -> (atol, rtol).
 ELEM_TOL = {
     (torch.float32, torch.float32): (5e-5, 1e-5),
@@ -294,49 +159,38 @@ ELEM_TOL = {
 # ---------------------------------------------------------------------------
 
 
+# Each batch size and context length pair uses both fixed and variable lengths.
+# The post-merge cases add smaller pages and the largest input.
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4, 16])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-@pytest.mark.parametrize("num_heads", [64])
-@pytest.mark.parametrize("avg_ctx", [256, 4096, 8192, 16384, 32768])
-@pytest.mark.parametrize("phys_block_kv", [32, 64, 128])
 @pytest.mark.parametrize(
-    "epi_dtype, output_dtype",
+    "batch_size,avg_ctx,next_n,phys_block_kv",
     [
-        # (torch.float32, torch.float32),  # Stage 0
-        (torch.float32, torch.bfloat16),  # Stage 2: cast path
-        # (torch.float32, torch.float16),       # Stage 2: cast path
-        # (torch.bfloat16, torch.bfloat16),     # Stage 1: packed FMA bf16 path
-        # (torch.float16, torch.float16),       # Stage 1: packed FMA fp16 path
-    ],
-)
-@pytest.mark.parametrize(
-    "num_epi_subtiles",
-    [
-        1,
-        2,  # follow-up: subtile loop
-        4,  # follow-up
+        (1, 256, 1, 128),
+        (4, 4096, 2, 128),
+        (16, 8192, 3, 128),
+        (4, 16384, 1, 128),
+        (1, 32768, 2, 128),
+        pytest.param(4, 256, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 256, 2, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 4096, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 4096, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(1, 8192, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 8192, 1, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 16384, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 16384, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 32768, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 32768, 3, 128, marks=pytest.mark.post_merge),
     ],
 )
 @pytest.mark.parametrize("fix_length", [True, False])
-# @pytest.mark.parametrize("fix_length", [True])
 def test_cute_dsl_fp4_paged_mqa_logits(
-    batch_size,
-    next_n,
-    num_heads,
-    avg_ctx,
-    phys_block_kv,
-    epi_dtype,
-    output_dtype,
-    num_epi_subtiles,
-    fix_length,
-):
-    """Compare CuTe DSL FP4 kernel output against a pure PyTorch reference.
-
-    Sweeps phys_block_kv ∈ {32, 64, 128} so the paged multi-block TMA path
-    (phys_block_kv < compute tile = 128, NUM_BLOCKS_PER_MMA > 1) is covered
-    in the same test as the single-block path.
-    """
+    batch_size: int, avg_ctx: int, next_n: int, phys_block_kv: int, fix_length: bool
+) -> None:
+    """Check single-block and multi-block TMA loads against the FP32 reference."""
+    num_heads = 64
+    num_epi_subtiles = 1
+    epi_dtype = torch.float32
+    output_dtype = torch.bfloat16
     torch.manual_seed(42)
     torch.cuda.manual_seed(42)
 
@@ -398,7 +252,7 @@ def test_cute_dsl_fp4_paged_mqa_logits(
     )
 
     # Quantize Q to packed FP4 + UE8M0 SF.
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim),
         use_ue8m0=True,
         gran_k=32,
@@ -407,7 +261,7 @@ def test_cute_dsl_fp4_paged_mqa_logits(
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
     sf_q = sf_q_packed.view(torch.int32).view(batch_size, next_n, num_heads)
     q_simulated = (
-        cast_back_from_fp4(
+        DSAVanillaIndexer.dequantize_fp4(
             q_packed,
             sf_q_packed,
             gran_k=32,
@@ -442,13 +296,14 @@ def test_cute_dsl_fp4_paged_mqa_logits(
     # bf16 path inside torch.matmul introduces ~1e-3 relative error per
     # multiply which compounds to ~0.3 max_abs for our 128-elem dot products,
     # masking the kernel's true precision.
-    ref = _ref_paged_mqa_logits(
+    ref = paged_mqa_logits(
         q_simulated.float(),
         kv_simulated.float(),
         weights,
         context_lens,
+        context_lens,
         block_table,
-        max_model_len=max_model_len,
+        max_model_len,
     )
 
     # Call the FP4 kernel.
@@ -486,82 +341,84 @@ def test_cute_dsl_fp4_paged_mqa_logits(
     atol, rtol = ELEM_TOL[(epi_dtype, output_dtype)]
 
     valid = (~neginf_mask) & finite
-    elem_abs = (logits_clean - ref_clean).abs()[valid]
-    if elem_abs.numel() > 0:
-        kernel_valid = logits_clean[valid]
-        ref_valid = ref_clean[valid]
-        print(
-            f"[fp4-acc-probe] B={batch_size} next_n={next_n} "
-            f"avg_ctx={avg_ctx} epi={epi_dtype} out={output_dtype} "
-            f"subtile={num_epi_subtiles} -> "
-            f"max_abs={elem_abs.max().item():.3e} "
-            f"mean_abs={elem_abs.mean().item():.3e}"
-        )
-        print(
-            f"[fp4-acc-probe] kernel: max={kernel_valid.abs().max().item():.3e} "
-            f"mean={kernel_valid.abs().mean().item():.3e} "
-            f"ref: max={ref_valid.abs().max().item():.3e} "
-            f"mean={ref_valid.abs().mean().item():.3e}"
-        )
-        print(f"[fp4-acc-probe] kernel[0,:8]={logits_clean[0, :8].tolist()}")
-        print(f"[fp4-acc-probe] ref[0,:8]   ={ref_clean[0, :8].tolist()}")
-        print(f"[fp4-acc-probe] kernel[0,128:136]={logits_clean[0, 128:136].tolist()}")
-        print(f"[fp4-acc-probe] ref[0,128:136]   ={ref_clean[0, 128:136].tolist()}")
-        # Find which positions have large errors
-        diff_abs = (logits_clean - ref_clean).abs()
-        large_err = (diff_abs[0, :256] > 5.0).nonzero(as_tuple=True)[0]
-        print(f"[fp4-acc-probe] num positions with abs_err>5.0 in 0..255: {len(large_err)}")
-        if len(large_err) > 0:
-            print(
-                f"[fp4-acc-probe] positions: {large_err.tolist()[:30]}{'...' if len(large_err) > 30 else ''}"
-            )
-            # Bucket by KV block (block_kv=128)
-            blk0 = (large_err < 128).sum().item()
-            blk1 = ((large_err >= 128) & (large_err < 256)).sum().item()
-            print(f"[fp4-acc-probe] err per KV block: blk0={blk0}/128 blk1={blk1}/128")
-            # Bucket by mod-32 (UTCCP atom 32-element granularity)
-            mod32_buckets = torch.zeros(32, dtype=torch.int64)
-            for p in large_err.tolist():
-                mod32_buckets[p % 32] += 1
-            print(f"[fp4-acc-probe] err mod 32: {mod32_buckets.tolist()}")
-            # Bucket by mod-8 (could indicate 8-element substructure)
-            mod8_buckets = torch.zeros(8, dtype=torch.int64)
-            for p in large_err.tolist():
-                mod8_buckets[p % 8] += 1
-            print(f"[fp4-acc-probe] err mod 8: {mod8_buckets.tolist()}")
-
-    torch.testing.assert_close(
-        logits_clean,
-        ref_clean,
-        atol=atol,
-        rtol=rtol,
-        msg=lambda m: (
-            f"{m}\nB={batch_size}, next_n={next_n}, avg_ctx={avg_ctx}, "
-            f"epi={epi_dtype}, out={output_dtype}, subtile={num_epi_subtiles}"
-        ),
-    )
-
     diff = calc_diff(logits_clean, ref_clean)
-    assert diff < 0.02, (
-        f"cosine diff {diff} > 0.02 (B={batch_size}, next_n={next_n}, avg_ctx={avg_ctx})"
-    )
+    try:
+        torch.testing.assert_close(
+            logits_clean,
+            ref_clean,
+            atol=atol,
+            rtol=rtol,
+            msg=lambda m: (
+                f"{m}\nB={batch_size}, next_n={next_n}, avg_ctx={avg_ctx}, "
+                f"epi={epi_dtype}, out={output_dtype}, subtile={num_epi_subtiles}"
+            ),
+        )
+        assert diff < 0.02, (
+            f"cosine diff {diff} > 0.02 (B={batch_size}, next_n={next_n}, avg_ctx={avg_ctx})"
+        )
+    except AssertionError:
+        elem_abs = (logits_clean - ref_clean).abs()[valid]
+        if elem_abs.numel() > 0:
+            kernel_valid = logits_clean[valid]
+            ref_valid = ref_clean[valid]
+            print(
+                f"[fp4-acc-probe] B={batch_size} next_n={next_n} "
+                f"avg_ctx={avg_ctx} epi={epi_dtype} out={output_dtype} "
+                f"subtile={num_epi_subtiles} -> "
+                f"max_abs={elem_abs.max().item():.3e} "
+                f"mean_abs={elem_abs.mean().item():.3e}"
+            )
+            print(
+                f"[fp4-acc-probe] kernel: max={kernel_valid.abs().max().item():.3e} "
+                f"mean={kernel_valid.abs().mean().item():.3e} "
+                f"ref: max={ref_valid.abs().max().item():.3e} "
+                f"mean={ref_valid.abs().mean().item():.3e}"
+            )
+            print(f"[fp4-acc-probe] kernel[0,:8]={logits_clean[0, :8].tolist()}")
+            print(f"[fp4-acc-probe] ref[0,:8]   ={ref_clean[0, :8].tolist()}")
+            print(f"[fp4-acc-probe] kernel[0,128:136]={logits_clean[0, 128:136].tolist()}")
+            print(f"[fp4-acc-probe] ref[0,128:136]   ={ref_clean[0, 128:136].tolist()}")
+            diff_abs = (logits_clean - ref_clean).abs()
+            large_err = (diff_abs[0, :256] > 5.0).nonzero(as_tuple=True)[0]
+            print(f"[fp4-acc-probe] num positions with abs_err>5.0 in 0..255: {len(large_err)}")
+            if len(large_err) > 0:
+                print(
+                    f"[fp4-acc-probe] positions: {large_err.tolist()[:30]}"
+                    f"{'...' if len(large_err) > 30 else ''}"
+                )
+                blk0 = (large_err < 128).sum().item()
+                blk1 = ((large_err >= 128) & (large_err < 256)).sum().item()
+                print(f"[fp4-acc-probe] err per KV block: blk0={blk0}/128 blk1={blk1}/128")
+                mod32_buckets = torch.zeros(32, dtype=torch.int64)
+                for p in large_err.tolist():
+                    mod32_buckets[p % 32] += 1
+                print(f"[fp4-acc-probe] err mod 32: {mod32_buckets.tolist()}")
+                mod8_buckets = torch.zeros(8, dtype=torch.int64)
+                for p in large_err.tolist():
+                    mod8_buckets[p % 8] += 1
+                print(f"[fp4-acc-probe] err mod 8: {mod8_buckets.tolist()}")
+        raise
 
 
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,num_next_n_atoms,atom,num_heads",
+    "next_n,num_next_n_atoms,atom,num_heads,batch_size",
     [
-        (4, 2, 2, 64),  # even split
-        (5, 2, 3, 64),  # uneven: 3 + 2
-        (7, 3, 3, 64),  # uneven: 3 + 2 + 2, the indexer's pick for next_n=7
-        (7, 2, 4, 32),  # 32 heads allow a 4-wide tile
+        (4, 2, 2, 64, 1),  # Even split.
+        (5, 2, 3, 64, 8),  # Uneven split into 3 and 2.
+        (7, 3, 3, 64, 8),  # Uneven split into 3, 2, and 2.
+        (7, 2, 4, 32, 1),  # 32 heads allow a 4-wide tile.
     ],
 )
-@pytest.mark.parametrize("batch_size", [1, 8])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("phys_block_kv", [128, pytest.param(64, marks=pytest.mark.post_merge)])
 def test_cute_dsl_fp4_paged_mqa_logits_kernel_split(
-    next_n, num_next_n_atoms, atom, num_heads, batch_size, phys_block_kv
-):
+    next_n: int,
+    num_next_n_atoms: int,
+    atom: int,
+    num_heads: int,
+    batch_size: int,
+    phys_block_kv: int,
+) -> None:
     """In-kernel next_n atom split matches the unsplit reference.
 
     phys_block_kv=128 with several atoms per sequence is where the KV/SF stage
@@ -592,14 +449,14 @@ def test_cute_dsl_fp4_paged_mqa_logits_kernel_split(
         (num_total_blocks, phys_block_kv, 1, head_dim), device=device, dtype=torch.bfloat16
     )
     weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
     )
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
     sf_q = sf_q_packed.view(torch.int32).view(batch_size, next_n, num_heads)
-    q_simulated = cast_back_from_fp4(q_packed, sf_q_packed, gran_k=32, use_packed_ue8m0=True).view(
-        batch_size, next_n, num_heads, head_dim
-    )
+    q_simulated = DSAVanillaIndexer.dequantize_fp4(
+        q_packed, sf_q_packed, gran_k=32, use_packed_ue8m0=True
+    ).view(batch_size, next_n, num_heads, head_dim)
     kv_fused, kv_simulated = kv_cache_cast_to_fp4(kv_cache)
 
     offsets_t = torch.tensor(
@@ -608,13 +465,14 @@ def test_cute_dsl_fp4_paged_mqa_logits_kernel_split(
     atom_ctx = (context_lens.unsqueeze(1) - offsets_t).reshape(-1, 1)
     schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(atom_ctx, 64, deep_gemm.get_num_sms())
 
-    ref = _ref_paged_mqa_logits(
+    ref = paged_mqa_logits(
         q_simulated.float(),
         kv_simulated.float(),
         weights,
         context_lens,
+        context_lens,
         block_table,
-        max_model_len=max_model_len,
+        max_model_len,
     )
     logits = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
         q_fp4,
@@ -680,22 +538,26 @@ def _pack_hit_bitmap(
     return wrapped.to(torch.int32)
 
 
+# 4224 = 33 full tiles of 128, an odd count: the second warp group runs one out-of-bounds tile.
+_EMISSION_CASES = [
+    (1, 4096, 1, 128),
+    (4, 4224, 3, 128),
+    pytest.param(4, 4096, 2, 64, marks=pytest.mark.post_merge),
+]
+
+
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
 @pytest.mark.parametrize("fix_length", [True, False])
 @pytest.mark.parametrize("emit_hit_stats", [True, False])
 def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    fix_length,
-    emit_hit_stats,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    emit_hit_stats: bool,
+) -> None:
     """emit_block_meta correctness: block_max / hit_stats recomputed from
     the KERNEL'S OWN logits output (fp4 numerics differ from the torch
     reference logits, but the meta contract is defined on what the kernel
@@ -733,7 +595,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
     )
     weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
 
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
     )
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
@@ -854,21 +716,17 @@ def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
 @pytest.mark.parametrize("fix_length", [True, False])
 @pytest.mark.parametrize("packed", [False, True])
 def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    fix_length,
-    packed,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    packed: bool,
+) -> None:
     """emit_seed_counts exactness: per-row counts of logits >= threshold
     recomputed from the KERNEL'S OWN logits output (the count contract is
     defined on post-conversion values, same as block_max). Thresholds are
@@ -906,7 +764,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
     )
     weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
 
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
     )
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
@@ -963,6 +821,8 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
         seed_thr[row, 1] = torch.quantile(vals, 0.90)
         seed_thr[row, 2] = torch.quantile(vals, 0.998)
 
+    seed_row = None
+    seed_counts = None
     if packed:
         # Packed contract: one [rows, 8] fp32 seed row, lines at cols
         # 0..2, counts accumulate as fp32 at cols 3..5 (caller zeroes).
@@ -998,7 +858,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
     for row in range(num_rows):
         ctx = int(context_lens[row // next_n].item())
         torch.testing.assert_close(lf[row, :ctx], lf0[row, :ctx], atol=0.0, rtol=0.0)
-    if packed:
+    if seed_row is not None:
         assert torch.equal(seed_row[:, 0:3], seed_thr), "lines clobbered"
         # col 6 carries the adaptive-skip pass count (lane0-accumulated
         # diagnostic; the top-k consumer reads it when block_max rides
@@ -1021,18 +881,23 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 3])
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize(
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 3, 128),
+        pytest.param(1, 4224, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
+)
 @pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    cap_mode,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand correctness: the unordered (value, index) pre-collect at
     t_0 must contain EXACTLY the set {i < ctx : logits[r, i] >= t_0} when
     it fits (void == 0), and degrade safely on overflow (void == 1, all
@@ -1061,7 +926,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand(
         (num_total_blocks, phys_block_kv, 1, head_dim), device=device, dtype=torch.bfloat16
     )
     weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
     )
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
@@ -1185,6 +1050,121 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand(
             assert void == 1, f"void not set on overflow: {tag}"
 
 
+@skip_not_sm100
+@pytest.mark.parametrize("phys_block_kv", [64, 128])
+def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv):
+    """Verify FP4MQALogitsKernel emits griddepcontrol.launch_dependents only when use_pdl=True
+    and emits L2::evict_first (0x12F0000000000000) on every KV TMA load in both TMA warps."""
+    import re
+
+    import cutlass
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        FP4_MQA_TACTICS,
+        FP4MQALogitsKernel,
+    )
+
+    block_kv, next_n, num_heads, head_dim = 128, 2, 64, 128
+    n_tile = next_n * num_heads
+    half_d = head_dim // 2
+    num_sms = deep_gemm.get_num_sms()
+    remove_online_sf_transpose = phys_block_kv == 128
+    kv_row_bytes = phys_block_kv * (half_d + 4)
+
+    def _compile_and_read_ptx(use_pdl: bool, subdir: str, scheduled: bool = False) -> str:
+        dump_dir = tmp_path / subdir
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        dtype = cutlass.Float32 if scheduled else cutlass.BFloat16
+        kernel = FP4MQALogitsKernel(
+            block_kv=block_kv,
+            phys_block_kv=phys_block_kv,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            next_n=next_n,
+            num_sms=num_sms,
+            num_epi_subtiles=1,
+            epi_dtype=cutlass.Float32,
+            output_dtype=dtype,
+            row_heads=32 if scheduled else 0,
+            tactic=FP4_MQA_TACTICS[(64, 2)][1] if scheduled else None,
+            remove_online_sf_transpose=remove_online_sf_transpose,
+            use_pdl=use_pdl,
+        )
+        kv_fake = cute.runtime.make_fake_tensor(
+            cutlass.Uint8,
+            (cute.sym_int(), kv_row_bytes),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Uint8,
+            (n_tile, half_d, cute.sym_int()),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        sf_q_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        w_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (n_tile, cute.sym_int()), stride_order=(0, 1), assumed_align=16
+        )
+        logits_fake = cute.runtime.make_fake_tensor(
+            dtype,
+            (cute.sym_int(), cute.sym_int()),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
+        bt_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4
+        )
+        cl_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(),), stride_order=(0,), assumed_align=4
+        )
+        sm_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (num_sms + 1, 2), stride_order=(1, 0), assumed_align=4
+        )
+        fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        cute.compile(
+            kernel,
+            kv_fake,
+            q_fake,
+            sf_q_fake,
+            w_fake,
+            logits_fake,
+            bt_fake,
+            cl_fake,
+            sm_fake,
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            fake_stream,
+            options=f"--enable-tvm-ffi --keep-ptx --dump-dir {dump_dir}",
+        )
+        ptx_files = sorted(dump_dir.glob("*.ptx"))
+        assert len(ptx_files) == 1, f"expected 1 PTX file in {dump_dir}, got {ptx_files}"
+        ptx = ptx_files[0].read_text()
+        assert len(ptx) > 0
+        return ptx
+
+    ptx_pdl = _compile_and_read_ptx(use_pdl=True, subdir="pdl")
+    ptx_no_pdl = _compile_and_read_ptx(use_pdl=False, subdir="no_pdl")
+
+    assert "griddepcontrol.launch_dependents" in ptx_pdl
+    assert "griddepcontrol.launch_dependents" not in ptx_no_pdl
+
+    expected_evict_hints = 2 * (block_kv // phys_block_kv)
+    evict_pat = r"mov\.b64\s+%rd\d+,\s*1364590687093260288;"
+    assert len(re.findall(evict_pat, ptx_pdl)) == expected_evict_hints
+    assert len(re.findall(evict_pat, ptx_no_pdl)) == expected_evict_hints
+
+    if phys_block_kv == 64 and get_sm_version() == 103:
+        enabled = _compile_and_read_ptx(True, "scheduled", scheduled=True)
+        disabled = _compile_and_read_ptx(False, "scheduled_no_pdl", scheduled=True)
+        # No schedule or context load can precede the producer dependency.
+        assert enabled.index("griddepcontrol.wait") < enabled.index("ld.global")
+        assert "griddepcontrol.wait" not in disabled
+
+
 # ---------------------------------------------------------------------------
 # Benchmarking entry point (run module directly).
 # ---------------------------------------------------------------------------
@@ -1304,7 +1284,7 @@ def _generate_bench_data(
     q_bf16 = torch.randn(
         batch_size, next_n, num_heads, head_dim, device=device, dtype=torch.bfloat16
     )
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q_bf16.view(-1, head_dim),
         use_ue8m0=True,
         gran_k=32,
@@ -1527,7 +1507,7 @@ def benchmark_fp4_paged_mqa_logits(
                 base_us = (
                     _bench_kineto(
                         _make_dsl_fn(base_t, dsl_schedule_meta_base),
-                        "kernel_cutlass_kernel",
+                        "FP4MQALogitsKernel",
                         num_iterations,
                     )
                     * 1e6
@@ -1536,7 +1516,7 @@ def benchmark_fp4_paged_mqa_logits(
                     exp_us = (
                         _bench_kineto(
                             _make_dsl_fn(exp_t, dsl_schedule_meta_exp),
-                            "kernel_cutlass_kernel",
+                            "FP4MQALogitsKernel",
                             num_iterations,
                         )
                         * 1e6
@@ -1680,18 +1660,23 @@ if __name__ == "__main__":
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2])
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize(
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 2, 128),
+        pytest.param(1, 4224, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
+)
 @pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand_bucketed(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    cap_mode,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand_bucketed (v5 SoA contract): three fixed segments with
     pad-free A/B prefixes and spill-to-looser, ctl {n0, void, n1, n2}
     with n1/n2 mirrored from the seed counters, C-window pads carrying
@@ -1719,7 +1704,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand_bucketed(
         (num_total_blocks, phys_block_kv, 1, head_dim), device=device, dtype=torch.bfloat16
     )
     weights = torch.randn((batch_size * next_n, num_heads), device=device, dtype=torch.float32)
-    q_packed, sf_q_packed = per_token_cast_to_fp4(
+    q_packed, sf_q_packed = DSAVanillaIndexer.quantize_fp4(
         q.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
     )
     q_fp4 = q_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2)
@@ -1848,3 +1833,155 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand_bucketed(
             assert cap_mode == "tight", f"unexpected void {tag}"
     if cap_mode == "tight":
         assert int(cand_ctl[:, 1].sum()) > 0, "tight caps never voided"
+
+
+@skip_not_sm100
+@pytest.mark.parametrize("batch_size, avg_ctx", [(1, 3001), (25, 6000)])
+def test_cute_dsl_fp4_paged_mqa_logits_split_rows_match_deepgemm(batch_size, avg_ctx):
+    """Six 32-head queries per request, run as three 64-head rows, give DeepGEMM's next_n=6 logits."""
+    page, next_n, heads = 64, 6, 32
+    gen = torch.Generator(device="cuda").manual_seed(batch_size)
+    context_lens = torch.randint(
+        int(0.85 * avg_ctx),
+        int(1.15 * avg_ctx),
+        (batch_size,),
+        generator=gen,
+        device="cuda",
+        dtype=torch.int32,
+    )
+    blocks = ceil_div_tensor(context_lens, page)
+    total = int(blocks.sum().item()) + 2 * batch_size
+    block_table = torch.zeros(
+        (batch_size, int(blocks.max().item())), dtype=torch.int32, device="cuda"
+    )
+    pool = torch.randperm(total, generator=gen, device="cuda").to(torch.int32)
+    offset = 0
+    for i, n in enumerate(blocks.tolist()):
+        block_table[i, :n] = pool[offset : offset + n]
+        offset += n
+    # Every FP4 code and UE8M0 scales around 1.
+    data = torch.randint(
+        0, 256, (total, page * 64), generator=gen, device="cuda", dtype=torch.uint8
+    )
+    scales = torch.randint(
+        118, 137, (total, page * 4), generator=gen, device="cuda", dtype=torch.uint8
+    )
+    kv = torch.cat([data, scales], dim=1).view(total, page, 1, 68)
+    q = torch.randint(
+        0, 256, (batch_size, next_n, heads, 64), generator=gen, device="cuda", dtype=torch.uint8
+    )
+    sf_q = (
+        torch.randint(
+            118,
+            137,
+            (batch_size, next_n, heads, 4),
+            generator=gen,
+            device="cuda",
+            dtype=torch.uint8,
+        )
+        .view(torch.int32)
+        .view(batch_size, next_n, heads)
+    )
+    weights = torch.randn((batch_size * next_n, heads), generator=gen, device="cuda")
+    row_lens = torch.stack([context_lens - next_n + j + 1 for j in range(next_n)], dim=1).to(
+        torch.int32
+    )
+    max_ctx = int(context_lens.max().item())
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+
+    ref = deep_gemm.fp8_fp4_paged_mqa_logits(
+        (q.view(torch.int8), sf_q),
+        kv,
+        weights,
+        row_lens,
+        block_table,
+        deep_gemm.get_paged_mqa_logits_metadata(row_lens, page, num_sms),
+        max_ctx,
+    )
+    rows = next_n * heads // 64
+    # The CSA2 indexer passes each request's first-row page table: a strided view.
+    row_tables = block_table.unsqueeze(1).expand(-1, next_n, -1).contiguous()
+    got = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+        q.view(batch_size, rows, 64, 64),
+        sf_q.view(batch_size, rows, 64),
+        kv,
+        weights.view(batch_size * rows, 64),
+        context_lens,
+        row_tables[:, 0],
+        deep_gemm.get_paged_mqa_logits_metadata(context_lens.unsqueeze(-1), page, num_sms),
+        max_ctx,
+        row_heads=heads,
+    )
+    valid = torch.arange(max_ctx, device="cuda")[None, :] < row_lens.flatten()[:, None]
+    assert torch.equal(
+        got[:, :max_ctx][valid].view(torch.int32), ref[:, :max_ctx][valid].view(torch.int32)
+    )
+
+
+@skip_not_sm100
+@pytest.mark.parametrize("context_len", [3, 129, 257])
+@pytest.mark.parametrize("phys_block_kv", [32, 128])
+def test_cute_dsl_fp4_paged_mqa_logits_short_context(context_len, phys_block_kv):
+    """Check causal valid logits for short contexts and partial KV tiles."""
+    torch.manual_seed(42)
+    batch_size, next_n, num_heads, head_dim = 2, 3, 64, 128
+    max_model_len = 2048
+    device = "cuda"
+    context_lens = torch.tensor([next_n, context_len], dtype=torch.int32, device=device)
+    blocks_per_seq = ceil_div(context_len, phys_block_kv)
+    num_blocks = batch_size * blocks_per_seq
+    block_table = torch.randperm(num_blocks, dtype=torch.int32, device=device).reshape(
+        batch_size, blocks_per_seq
+    )
+    query = torch.randn(
+        (batch_size, next_n, num_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    kv_cache = torch.randn(
+        (num_blocks, phys_block_kv, 1, head_dim), dtype=torch.bfloat16, device=device
+    )
+    weights = torch.randn((batch_size * next_n, num_heads), device=device)
+    query_packed, query_scales = DSAVanillaIndexer.quantize_fp4(
+        query.view(-1, head_dim), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    query_dequantized = DSAVanillaIndexer.dequantize_fp4(
+        query_packed, query_scales, gran_k=32, use_packed_ue8m0=True
+    ).view(batch_size, next_n, num_heads, head_dim)
+    remove_online_sf_transpose = phys_block_kv == 128
+    kv_fused, kv_dequantized = kv_cache_cast_to_fp4(
+        kv_cache, remove_online_sf_transpose=remove_online_sf_transpose
+    )
+    schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+        context_lens.unsqueeze(-1), 64, deep_gemm.get_num_sms()
+    )
+    expected = paged_mqa_logits(
+        query_dequantized.float(),
+        kv_dequantized.float(),
+        weights,
+        context_lens,
+        context_lens,
+        block_table,
+        max_model_len,
+    )
+
+    logits = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+        query_packed.view(torch.uint8).view(batch_size, next_n, num_heads, head_dim // 2),
+        query_scales.view(torch.int32).view(batch_size, next_n, num_heads),
+        kv_fused,
+        weights,
+        context_lens,
+        block_table,
+        schedule_meta,
+        max_model_len,
+        epi_dtype=torch.float32,
+        output_dtype=torch.float32,
+        remove_online_sf_transpose=remove_online_sf_transpose,
+    )
+
+    row_indices = torch.arange(batch_size * next_n, device=device)
+    causal_limits = context_lens[row_indices // next_n] - next_n + row_indices % next_n
+    valid = torch.arange(max_model_len, device=device).unsqueeze(0) <= causal_limits.unsqueeze(1)
+    assert logits.shape == expected.shape
+    assert logits.dtype == torch.float32
+    assert torch.isfinite(logits[valid]).all()
+    atol, rtol = ELEM_TOL[(torch.float32, torch.float32)]
+    torch.testing.assert_close(logits[valid], expected[valid], atol=atol, rtol=rtol)

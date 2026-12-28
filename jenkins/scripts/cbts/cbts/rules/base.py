@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .vendor import VendorScope
 
 
 def format_reason(reason: object) -> str:
@@ -42,19 +45,19 @@ def format_reason(reason: object) -> str:
 
 @dataclass
 class PRInputs:
-    """PR data, with executable selection diffs and verified docstring facts.
+    """PR data, with executable diffs and verified docstring/formatting facts.
 
-    ``raw_diffs`` preserves source reconstruction input. ``post_merge``
-    reflects /bot run --post-merge.
+    ``raw_diffs`` preserves source reconstruction input. Stage scheduling
+    belongs to the downstream command scope, not the selector.
     """
 
     changed_files: list[str]
     diffs: dict[str, str]
-    post_merge: bool = False
     raw_diffs: dict[str, str] = field(default_factory=dict)
     # Documentation contributions can coexist with executable edits in one file.
     docstring_files: set[str] = field(default_factory=set)
     docstring_only_files: set[str] = field(default_factory=set)
+    formatting_only_files: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -78,6 +81,8 @@ class RuleResult:
     # True (safe default) iff this rule's matched changes might affect perf
     # benchmarks. Set False when matched changes are pure test infra.
     perfsanity_relevant: bool = True
+    vendor_scopes: set[tuple[VendorScope, VendorScope]] = field(default_factory=set)
+    vendor_metadata: set[str] = field(default_factory=set)
 
 
 class Rule(ABC):
