@@ -191,8 +191,7 @@ def create_kv_cache_transceiver(
 
     if cache_transceiver_config.backend == "MPI":
         logger.warning(
-            "MPI CacheTransceiver is deprecated. Use the Python transceiver "
-            "with backend='NIXL' and KV cache manager V2.")
+            "MPI CacheTransceiver is deprecated, UCX or NIXL is recommended")
     elif cache_transceiver_config.backend == "UCX":
         logger.info(
             "Using UCX kv-cache transceiver. If your devices are not in the same domain, please consider setting "
@@ -214,25 +213,28 @@ def create_kv_cache_transceiver(
     if uses_v2_manager and not use_python_transceiver:
         raise ValueError(
             "KV cache manager V2 requires transceiver_runtime='PYTHON' "
-            "with backend='NIXL'. The deprecated C++ transceiver requires "
-            "V1 (kv_cache_config.use_kv_cache_manager_v2=False) on a model "
-            "that supports it.")
+            "with backend='NIXL'; it cannot use the C++ transceiver. "
+            "To use the C++ transceiver, set "
+            "kv_cache_config.use_kv_cache_manager_v2=False for a model "
+            "that supports V1.")
 
     if use_python_transceiver:
         if isinstance(mamba_cache_manager, CppMambaHybridCacheManager):
             raise ValueError(
                 "transceiver_runtime='PYTHON' cannot drive "
-                "CppMambaHybridCacheManager. Use backend='NIXL' and "
-                "kv_cache_config.use_kv_cache_manager_v2=True.")
+                "CppMambaHybridCacheManager (C++ pool backed). Use "
+                "transceiver_runtime='CPP' with "
+                "kv_cache_config.use_kv_cache_manager_v2=False, or select "
+                "the V2 manager "
+                "with use_kv_cache_manager_v2=True.")
         # DEFAULT has already been resolved above, so Python must see NIXL.
         if cache_transceiver_config.backend != "NIXL":
             raise ValueError(
                 f"Python transceiver currently only supports the NIXL backend, "
                 f"got {cache_transceiver_config.backend}. "
-                "Use backend='NIXL' with KV cache manager V2. "
-                "MPI, UCX, and MOONCAKE require the deprecated C++ transceiver "
-                "and V1 (transceiver_runtime='CPP', "
-                "kv_cache_config.use_kv_cache_manager_v2=False).")
+                "Please use transceiver_runtime='CPP' with "
+                "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
+                "or MOONCAKE backends, with a model that supports V1.")
         if (not isinstance(kv_cache_manager, KVCacheManagerV2) or
             (mamba_cache_manager is not None and
              not isinstance(mamba_cache_manager, MambaHybridCacheManagerV2))):
@@ -240,8 +242,12 @@ def create_kv_cache_transceiver(
                 "KvCacheTransceiverV2 does not support KV cache manager V1. "
                 f"Selected managers: KV={type(kv_cache_manager).__name__}, "
                 f"Mamba={type(mamba_cache_manager).__name__}. "
-                "Use backend='NIXL' with a model that supports V2. "
-                "Set kv_cache_config.use_kv_cache_manager_v2=True.")
+                "Use a compatible KVCacheManagerV2 configuration for "
+                "transceiver_runtime='PYTHON'; enabling "
+                "use_kv_cache_manager_v2=True does not override incompatible "
+                "model features. To use V1, select transceiver_runtime='CPP' "
+                "with use_kv_cache_manager_v2=False for a model that supports V1."
+            )
         from tensorrt_llm._torch.disaggregation.transceiver import \
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
