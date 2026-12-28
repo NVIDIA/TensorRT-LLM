@@ -1450,7 +1450,7 @@ class Indexer(nn.Module):
             return
 
         total_kv_per_request = indexer_params.kv_lens[:num_contexts]
-        total_kv_len = total_kv_per_request.sum().item()
+        total_kv_len = int(total_kv_per_request.sum().item())
         if total_kv_len == 0:
             # No chunk can gather indexer KV, so avoid zero-length allocation
             # and H2D work for short compressed contexts.
@@ -1458,12 +1458,32 @@ class Indexer(nn.Module):
             metadata.slot_mapping_scale_fullkv = metadata.slot_mapping_scale
             return
 
-        host_slot_mapping_fp8_fullkv = torch.empty(
-            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
-        )
-        host_slot_mapping_scale_fullkv = torch.empty(
-            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
-        )
+        block_offsets = getattr(metadata, "indexer_k_cache_block_offsets", None)
+        if isinstance(block_offsets, torch.Tensor) and block_offsets.is_cuda:
+            device = block_offsets.device
+            kv_lens_list = total_kv_per_request.tolist()
+            kv_pos_parts = []
+            req_idx_parts = []
+            for req_idx, kv_len in enumerate(kv_lens_list):
+                if kv_len > 0:
+                    kv_pos_parts.append(torch.arange(kv_len, dtype=torch.int64, device=device))
+                    req_idx_parts.append(
+                        torch.full((kv_len,), req_idx, dtype=torch.int64, device=device)
+                    )
+            kv_positions = kv_pos_parts[0] if len(kv_pos_parts) == 1 else torch.cat(kv_pos_parts)
+            req_indices = req_idx_parts[0] if len(req_idx_parts) == 1 else torch.cat(req_idx_parts)
+            fp8_flat_indices, scale_flat_indices = _compute_slot_mappings(
+                kv_positions,
+                block_offsets,
+                req_indices,
+                indexer_params.head_dim,
+                indexer_params.tokens_per_block,
+                indexer_params.quant_block_size,
+                data_bytes_per_token=indexer_params.data_bytes_per_token,
+            )
+            metadata.slot_mapping_fp8_fullkv = fp8_flat_indices
+            metadata.slot_mapping_scale_fullkv = scale_flat_indices
+            return
 
         req_indices = torch.repeat_interleave(
             torch.arange(num_contexts, dtype=torch.int64, device="cpu"), total_kv_per_request
@@ -1475,9 +1495,14 @@ class Indexer(nn.Module):
             :-1
         ].repeat_interleave(total_kv_per_request)
 
+        host_block_offsets = (
+            block_offsets
+            if isinstance(block_offsets, torch.Tensor)
+            else metadata.host_indexer_k_cache_block_offsets
+        )
         fp8_flat_indices, scale_flat_indices = _compute_slot_mappings(
             kv_positions,
-            metadata.host_indexer_k_cache_block_offsets,
+            host_block_offsets,
             req_indices,
             indexer_params.head_dim,
             indexer_params.tokens_per_block,
@@ -1485,6 +1510,17 @@ class Indexer(nn.Module):
             data_bytes_per_token=indexer_params.data_bytes_per_token,
         )
 
+        if isinstance(block_offsets, torch.Tensor):
+            metadata.slot_mapping_fp8_fullkv = fp8_flat_indices
+            metadata.slot_mapping_scale_fullkv = scale_flat_indices
+            return
+
+        host_slot_mapping_fp8_fullkv = torch.empty(
+            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
+        )
+        host_slot_mapping_scale_fullkv = torch.empty(
+            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
+        )
         host_slot_mapping_fp8_fullkv.copy_(fp8_flat_indices)
         host_slot_mapping_scale_fullkv.copy_(scale_flat_indices)
         metadata.slot_mapping_fp8_fullkv = host_slot_mapping_fp8_fullkv.cuda(non_blocking=True)

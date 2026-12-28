@@ -880,7 +880,7 @@ def _token_words(tokens: Sequence[TokenIdExt]) -> bytes:
         return array.array("q", (_token_word(token) for token in tokens)).tobytes()
 
 
-def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, bytes]:
+def _prefix_digests(words: bytes | memoryview, prefix_lengths: Iterable[int]) -> Dict[int, bytes]:
     """Digest ``words`` truncated to each prefix length (in tokens) in one pass."""
     hasher = hashlib.blake2b(digest_size=16)
     digests: Dict[int, bytes] = {}
@@ -890,6 +890,24 @@ def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, by
         position = length
         digests[length] = hasher.copy().digest()
     return digests
+
+
+def _has_droppable_lifecycles(init_config: KVCacheManagerConfigPy) -> bool:
+    """Return True if any non-private lifecycle can yield droppable pages."""
+    for layer in init_config.layers:
+        is_full_attn = isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+        for buf in layer.buffers:
+            effective_policy = (
+                buf.reuse_policy if buf.reuse_policy is not None else layer.reuse_policy
+            )
+            if effective_policy == ReusePolicy.PRIVATE:
+                continue
+            if not is_full_attn:
+                return True
+    for region in getattr(init_config, "regions", ()):
+        if region.reuse_policy != ReusePolicy.PRIVATE:
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -914,9 +932,16 @@ class _ConversationState:
 class ConversationManager:
     """Own conversation KV retention state."""
 
-    def __init__(self, max_num_turns: int, drop_extended_turns: bool = False) -> None:
+    def __init__(
+        self,
+        max_num_turns: int,
+        drop_extended_turns: bool = False,
+        *,
+        has_droppable_lifecycles: bool = True,
+    ) -> None:
         self._max_num_turns = max_num_turns
         self._drop_extended_turns = drop_extended_turns
+        self._has_droppable_lifecycles = has_droppable_lifecycles
         self._conversation_states: Dict[tuple[str, int | None, str | None], _ConversationState] = {}
 
     @property
@@ -935,6 +960,19 @@ class ConversationManager:
         # request, whose completion may remove the state entirely.
         state = self._conversation_states.get(conversation_key)
         if state is None or state.current_request_id != request_id:
+            return
+
+        if not self._has_droppable_lifecycles:
+            prefix_length = (
+                kv_cache.num_committed_tokens
+                // kv_cache.tokens_per_block
+                * kv_cache.tokens_per_block
+            )
+            prefix_hash = kv_cache._get_committed_prefix_key(prefix_length)
+            if prefix_hash is not None:
+                state.prefix_length = prefix_length
+                state.prefix_hash = prefix_hash
+            self.finish_request(request)
             return
 
         # The retention limit bounds every retained history under the conversation,
@@ -963,7 +1001,13 @@ class ConversationManager:
             # Plan the new turn before dropping older ones: pages the turns
             # share keep a planned drop and stay reusable.
             if self._drop_extended_turns:
-                turn = self._retain_and_drop_extended(state, drop_handle, kv_cache)
+                if (
+                    type(self)._retain_and_drop_extended
+                    is ConversationManager._retain_and_drop_extended
+                ):
+                    turn = self._retain_and_drop_extended(state, drop_handle, kv_cache, request)
+                else:
+                    turn = self._retain_and_drop_extended(state, drop_handle, kv_cache)
             else:
                 turn = _RetainedTurn(drop_handle)
             state.retained_turns.append(turn)
@@ -974,12 +1018,32 @@ class ConversationManager:
 
     @staticmethod
     def _retain_and_drop_extended(
-        state: _ConversationState, drop_handle: PlannedDropHandle, kv_cache: _KVCache
+        state: _ConversationState,
+        drop_handle: PlannedDropHandle,
+        kv_cache: _KVCache,
+        request: Optional[LlmRequest] = None,
     ) -> _RetainedTurn:
         """Drop the retained turns the new turn extends and describe the new turn."""
         num_committed_tokens = kv_cache.num_committed_tokens
         reuse_scope = kv_cache.reuse_scope
-        words = _token_words(kv_cache.committed_tokens)
+        words: bytes | memoryview | None = None
+        if (
+            request is not None
+            and getattr(request, "multimodal_hashes", None) is None
+            and getattr(request, "py_prompt_embeds", None) is None
+        ):
+            get_tokens_view = getattr(request, "get_tokens_view", None)
+            if callable(get_tokens_view):
+                view = get_tokens_view(DEFAULT_BEAM_INDEX)
+                if (
+                    (isinstance(view, np.ndarray) and view.ndim == 1)
+                    or isinstance(view, (list, tuple))
+                ) and len(view) >= num_committed_tokens:
+                    words = memoryview(
+                        np.ascontiguousarray(view[:num_committed_tokens], dtype=np.int64)
+                    ).cast("B")
+        if words is None:
+            words = _token_words(kv_cache.committed_tokens)
         candidates = [
             turn
             for turn in state.retained_turns
@@ -4522,6 +4586,7 @@ class KVCacheManagerV2(BaseResourceManager):
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
+                has_droppable_lifecycles=_has_droppable_lifecycles(self.impl.init_config),
             )
             if enable_conversation_manager
             else None
