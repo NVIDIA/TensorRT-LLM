@@ -218,14 +218,15 @@ def _scheduler_output_key(
     -> committed connector tokens and page slots per layer group, where a
     parked request's asynchronous load is written). Only what each rank decides
     on its own is compared: a request's content reaches every rank through the
-    executor's one request broadcast. Sorted by request id, because the
-    metadata is keyed by request, not by position.
+    executor's one request broadcast. Scheduled requests keep their order,
+    which is the order of the model's rows and of sampling; transfers and
+    allocations are sorted, since they are keyed by request.
     """
     if output is None:
         return None
     return (
-        tuple(sorted(_request_data_key(data) for data in output.new_requests)),
-        tuple(sorted(_request_data_key(data) for data in output.cached_requests)),
+        tuple(_request_data_key(data) for data in output.new_requests),
+        tuple(_request_data_key(data) for data in output.cached_requests),
         tuple(sorted(_prefix_load_key(load) for load in output.prefix_loads)),
         tuple(sorted((allocations or {}).items())),
     )
@@ -2115,14 +2116,17 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     allowed_context_requests.append(req)
             setattr(scheduled_requests, key, allowed_context_requests)
 
-    def handle_metadata(self) -> object:
+    def handle_metadata(self, first_in_pass: bool = True) -> object:
+        """Bind the leader's connector metadata for this pass's scheduler output.
+
+        Args:
+            first_in_pass: False for a repeat call later in the same pass,
+                after the metadata may already be bound.
+        """
         output = self._scheduler_output
         if output is None and (
-            self.enable_attention_dp
-            or mpi_world_size() <= 1
-            or self._bound_scheduler_output is not None
+            not first_in_pass or self.enable_attention_dp or mpi_world_size() <= 1
         ):
-            # Nothing to bind, or this pass already bound its metadata.
             return
         # Without attention DP the pass's first call is a broadcast on every
         # rank, also with nothing scheduled, so a rank whose batch is empty

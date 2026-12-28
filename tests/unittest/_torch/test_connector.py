@@ -324,7 +324,7 @@ def test_a_skipped_leader_call_is_reported_by_call_site(mpi_pool_executor):
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize(
     "diverge",
-    [None, "allocation", "committed", "new_block_ids", "empty_batch"])
+    [None, "allocation", "committed", "new_block_ids", "order", "empty_batch"])
 def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
         mpi_pool_executor, diverge):
     """The leader's metadata writes every rank's load into the page slots the
@@ -357,6 +357,16 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
             return
         manager.update_state_after_alloc(req, [], [[slot]])
         block = 9 if follower and diverge == "new_block_ids" else 8
+        cached = [
+            RequestData(request_id=rid,
+                        new_tokens=[],
+                        new_block_ids=[],
+                        computed_position=32,
+                        num_scheduled_tokens=1) for rid in (5, 6)
+        ]
+        if follower and diverge == "order":
+            # The same decode requests in another order: other model rows.
+            cached.reverse()
         manager.set_scheduler_output(
             SchedulerOutput(new_requests=[
                 RequestData(request_id=1,
@@ -364,7 +374,8 @@ def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
                             new_block_ids=[block],
                             computed_position=0,
                             num_scheduled_tokens=16)
-            ]))
+            ],
+                            cached_requests=cached))
 
         if diverge is None or not follower:
             manager.handle_metadata()
