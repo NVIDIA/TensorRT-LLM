@@ -15,19 +15,20 @@ index 2c0a0d18..e3f032d5 100644
      return v % kOffsetLoadAlignment == 0;
  }
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 846181a5..e7d171da 100644
+index 846181a5..caf17573 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -5783,8 +5783,85 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
+@@ -5783,8 +5783,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
          }
          return {};
      }
 +    // [SsdFuse] serial path, aligned pages: head + value in one submission.
 +    constexpr bool serial_fused = true;
 +    constexpr size_t kFuseHeadMax = 64 * 1024;
-+    // Linux moves at most 0x7ffff000 bytes in one read; a larger value takes
-+    // the unfused path below.
-+    constexpr uint64_t kFuseValueMax = 0x7ffff000;
++    // Linux moves at most INT_MAX rounded down to the page size in one read
++    // (0x7ffff000 with 4 KiB pages, 0x7fff0000 with 64 KiB pages); a larger
++    // value takes the unfused path below.
++    constexpr uint64_t kFuseValueMax = 0x7fff0000;
 +    struct FuseScratch {
 +        char* p = nullptr;
 +        ~FuseScratch() { free(p); }

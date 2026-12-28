@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index d4360e6c..e9702a23 100644
+index d4360e6c..35c0b5b0 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -305,7 +305,8 @@ class FileStorage {
@@ -12,7 +12,7 @@ index d4360e6c..e9702a23 100644
  
      tl::expected<void, ErrorCode> RegisterLocalMemory();
  
-@@ -429,6 +430,21 @@ class FileStorage {
+@@ -429,6 +430,24 @@ class FileStorage {
      // in which case the master's TTL reaper reclaims the orphaned tasks.
      std::unordered_map<std::string, OffloadTaskItem>
          deferred_task_by_storage_key_;
@@ -31,11 +31,14 @@ index d4360e6c..e9702a23 100644
 +    // transfer may still write into it, so it is never handed back to the
 +    // allocator (offload worker thread only).
 +    std::vector<std::shared_ptr<AllocatedBatch>> unsettled_remote_batches_;
++    // [ColdTier] report carried keys past their deadline that the bucket
++    // backend still holds in its ungrouped pool (offload worker thread).
++    void ExpireDeferredRemoteCarries();
  
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 42484a49..e56d1439 100644
+index 42484a49..f0c8c3d6 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -47,7 +50,25 @@ index 42484a49..e56d1439 100644
  
  #include "aligned_client_buffer.h"
  #include "transport/nvlink_transport/nvlink_host_numa_allocation.h"
-@@ -278,6 +280,29 @@ std::atomic<uint64_t> g_remote_fetch_ok{0};
+@@ -248,6 +250,17 @@ FileStorage::~FileStorage() {
+             (void)ssd_egm_owner_.release();
+         }
+     }
++    if (!unsettled_remote_batches_.empty()) {
++        // [ColdTier] a timed-out remote fetch may still write into this
++        // staging: keep the staging memory until process exit.
++        LOG(WARNING) << "[ColdTier] retaining SSD staging until process exit: "
++                     << unsettled_remote_batches_.size()
++                     << " batch(es) of uncertain remote fetches";
++        (void)new std::shared_ptr<ClientBufferAllocator>(client_buffer_allocator_);
++        (void)new std::vector<std::shared_ptr<AllocatedBatch>>(
++            std::move(unsettled_remote_batches_));
++        (void)ssd_egm_owner_.release();
++    }
+ }
+ 
+ namespace {
+@@ -278,6 +291,29 @@ std::atomic<uint64_t> g_remote_fetch_ok{0};
  std::atomic<uint64_t> g_remote_fetch_fail{0};
  std::atomic<uint64_t> g_remote_fetch_bytes{0};
  std::atomic<int64_t> g_remote_fetch_last_log_s{0};
@@ -77,7 +98,7 @@ index 42484a49..e56d1439 100644
  }  // namespace
  
  tl::expected<void, ErrorCode> FileStorage::Init() {
-@@ -515,7 +540,25 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
+@@ -515,7 +551,25 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
  }
  
  tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
@@ -104,7 +125,7 @@ index 42484a49..e56d1439 100644
      if (offloading_objects.empty()) {
          return {};
      }
-@@ -572,12 +615,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -572,12 +626,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              return allocate_res;
          }
      } else {
@@ -128,7 +149,7 @@ index 42484a49..e56d1439 100644
      }
  
      auto complete_handler =
-@@ -617,10 +669,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -617,10 +680,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
      // left waiting on the TTL reaper.
      std::optional<ErrorCode> abort_error;
  
@@ -141,7 +162,7 @@ index 42484a49..e56d1439 100644
          for (const auto& k : keys) all_bucket_keys.insert(k);
          std::unordered_map<std::string, std::vector<Slice>> batch_object;
          std::unordered_map<std::string, std::vector<std::string>>
-@@ -640,8 +691,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -640,8 +702,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              }
              std::unordered_map<std::string, std::vector<Slice>>
                  user_batch_object;
@@ -155,7 +176,7 @@ index 42484a49..e56d1439 100644
              // BatchQuerySegmentSlices is now best-effort: it always returns
              // OK. Keys present in user_batch_object go to batch_object; the
              // rest are reported as failed.
-@@ -649,8 +704,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -649,8 +715,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                  const auto& task = task_by_storage_key.at(storage_key);
                  auto it = user_batch_object.find(task.key);
                  if (it != user_batch_object.end()) {
@@ -183,16 +204,63 @@ index 42484a49..e56d1439 100644
                      failed_tasks.push_back(task);
                  }
              }
-@@ -1117,7 +1191,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -996,6 +1081,44 @@ tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
+     return enable_offloading;
+ }
+ 
++void FileStorage::ExpireDeferredRemoteCarries() {
++    // [ColdTier] a carried key the bucket backend deferred into its
++    // ungrouped pool expires at its carry deadline like any carried key:
++    // it leaves the pool and its task is reported failed, releasing the
++    // master's task and source pin.
++    if (remote_carry_since_.empty() || deferred_task_by_storage_key_.empty()) {
++        return;
++    }
++    auto bucket_backend =
++        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
++    const auto deadline = std::chrono::steady_clock::now() -
++                          std::chrono::seconds(RemoteCarrySeconds());
++    std::vector<OffloadTaskItem> expired;
++    for (auto it = deferred_task_by_storage_key_.begin();
++         it != deferred_task_by_storage_key_.end();) {
++        auto since = remote_carry_since_.find(it->first);
++        if (since == remote_carry_since_.end() || since->second > deadline) {
++            ++it;
++            continue;
++        }
++        if (bucket_backend) {
++            bucket_backend->RemoveUngroupedOffloadingObject(it->first);
++        }
++        expired.push_back(it->second);
++        remote_carry_since_.erase(since);
++        it = deferred_task_by_storage_key_.erase(it);
++        g_remote_fetch_carry_expired.fetch_add(1, std::memory_order_relaxed);
++    }
++    if (expired.empty()) return;
++    std::vector<StorageObjectMetadata> failed_metadatas(
++        expired.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
++    auto result = client_->NotifyOffloadSuccess(expired, failed_metadatas);
++    if (!result) {
++        LOG(WARNING) << "[ColdTier] reporting expired carried offloads failed: "
++                     << result.error() << " count: " << expired.size();
++    }
++}
++
+ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+     if (client_ == nullptr) {
+         LOG(ERROR) << "client is nullptr";
+@@ -1116,8 +1239,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+ 
      // Generic removal reclaims files through metadata-checked eviction, not a
      // backend-wide wipe that could remove managed objects or another tenant.
++    ExpireDeferredRemoteCarries();
      // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
 -    if (!offloading_objects.empty()) {
 +    if (!offloading_objects.empty() || !remote_carry_.empty()) {
          auto offload_result = OffloadObjects(offloading_objects);
          if (!offload_result) {
              LOG(ERROR) << "Failed to persist objects with error: "
-@@ -1685,7 +1759,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1685,7 +1809,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
      std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
@@ -202,7 +270,7 @@ index 42484a49..e56d1439 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1740,31 +1815,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1740,31 +1865,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -352,7 +420,7 @@ index 42484a49..e56d1439 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1775,7 +1946,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1775,7 +1996,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()
