@@ -345,6 +345,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
     input_requirement = descriptor.input_requirement
 
     _dispatch_options = None
+    _default_on_gb300 = False
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -840,6 +841,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     def enable_gb300_dispatch_by_default(self) -> None:
         """Apply the model's dispatch policy before warmup and graph capture."""
+        self._default_on_gb300 = True
         self._dispatch_options = _get_dispatch_options(self._dg, default_on_gb300=True)
 
     def _launch_kernel(
@@ -866,8 +868,8 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         Tile selection is not monotonic in the token count. Query the bundled
         heuristic over the supported range instead of guessing its boundaries.
         Every EP rank follows the same ladder before staging the live inputs.
-        The first layer of each geometry runs the ladder; later layers with the
-        same geometry reuse its compiled kernels and skip it.
+        The first layer of each geometry and model dispatch policy runs the ladder.
+        Later layers with the same key reuse its compiled kernels.
         """
         if not AutoTuner.get().is_tuning_mode or torch.cuda.is_current_stream_capturing():
             return
@@ -885,7 +887,8 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.act_alpha,
             self.act_beta,
             self.fast_math,
-            self._dispatch_options,
+            # All EP ranks must issue the same warmup launches, even if local overrides differ.
+            self._default_on_gb300,
             str(buf.x.device),
         )
         if key in _MEGA_MOE_PRIMED_TILES:

@@ -60,19 +60,33 @@ def _check_rollout(dg) -> None:
         assert _get_dispatch_options(dg) == dg.MegaMoEDispatchOptions(zero_skip=True)
 
 
-def _check_pdl_edge(graph: torch.cuda.CUDAGraph, expected: bool) -> None:
-    """Inspect the dependency between the two launches before the first replay."""
+def _check_graph(graph: torch.cuda.CUDAGraph, pdl: bool, zero_skip: bool) -> None:
+    """Check both kernel specializations and their dependency before replay."""
     from cuda.bindings import driver as cu
+
+    handle = cu.CUgraph(init_value=graph.raw_cuda_graph())
+    err, nodes, count = cu.cuGraphGetNodes(handle, 2)
+    assert err == cu.CUresult.CUDA_SUCCESS and count == 2
+    for node in nodes:
+        err, params = cu.cuGraphKernelNodeGetParams(node)
+        assert err == cu.CUresult.CUDA_SUCCESS
+        if int(params.func):
+            err, name = cu.cuFuncGetName(params.func)
+        else:
+            err, name = cu.cuKernelGetName(params.kern)
+        assert err == cu.CUresult.CUDA_SUCCESS
+        # The Itanium ABI encodes kZeroSkip as Lb0E or Lb1E right after the weight type.
+        assert "sm100_fp8_fp4_mega_moe_impl" in str(name)
+        assert f"float_e2m1_unpacksmem_tELb{int(zero_skip)}E" in str(name), name
 
     if not hasattr(cu, "CUgraphEdgeData"):
         return
-    handle = cu.CUgraph(init_value=graph.raw_cuda_graph())
     err, _, _, _, count = cu.cuGraphGetEdges(handle, 0)
     assert err == cu.CUresult.CUDA_SUCCESS and count == 1
     err, _, _, edges, _ = cu.cuGraphGetEdges(handle, count)
     assert err == cu.CUresult.CUDA_SUCCESS
     programmatic = cu.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
-    assert (edges[0].type == programmatic) == expected
+    assert (edges[0].type == programmatic) == pdl
 
 
 def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged: bool) -> None:
@@ -153,7 +167,7 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
         with torch.cuda.graph(graph):
             launch(first_output, dispatch_options)
             launch(y, dispatch_options)
-        _check_pdl_edge(graph, pdl)
+        _check_graph(graph, pdl, zero_skip=dispatch_options is not None)
         for replay in range(16):
             index = replay % 2
             stage(index)

@@ -4419,7 +4419,8 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
 
 
 @pytest.mark.cpu_only
-def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
+@pytest.mark.parametrize("override", [None, "0"])
+def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, override):
     """Layers that share a geometry reuse the tiles the first of them compiled."""
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
     monkeypatch.setattr(
@@ -4481,34 +4482,41 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
 
     assert "dispatch_options" not in first._dg.fp8_fp4_mega_moe.call_args.kwargs
 
-    # Changing only the dispatch options needs a separate JIT warmup.
-    opted_in = make_layer(4)
-    opted_in._dg.MegaMoEDispatchOptions = collections.namedtuple(
+    # A same-geometry draft must warm up even on a rank that disables zero-skip.
+    draft = make_layer(4)
+    draft._dg.MegaMoEDispatchOptions = collections.namedtuple(
         "MegaMoEDispatchOptions", ["zero_skip"]
     )
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
-    assert resolve(opted_in._dg) is None
+    assert resolve(draft._dg) is None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
     from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
 
     monkeypatch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA B300")
-    _enable_dspark_draft_moe(opted_in)
-    assert opted_in._dispatch_options is None
+    _enable_dspark_draft_moe(draft)
+    assert draft._dispatch_options is None
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA GB300")
-    assert resolve(opted_in._dg) is None
-    opted_in.ep_size = 4
-    _enable_dspark_draft_moe(opted_in)
-    assert opted_in._dispatch_options is None
-    opted_in.ep_size = 8
-    monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "0")
-    _enable_dspark_draft_moe(opted_in)
-    assert opted_in._dispatch_options is None
-    monkeypatch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
-    _enable_dspark_draft_moe(SimpleNamespace(backend=opted_in))
-    opted_in._prime_kernels()
-    opted_in._dg.fp8_fp4_mega_moe.assert_called_once()
-    assert opted_in._dg.fp8_fp4_mega_moe.call_args.kwargs["dispatch_options"] == (True,)
+    assert resolve(draft._dg) is None
+    draft.ep_size = 4
+    _enable_dspark_draft_moe(draft)
+    assert draft._dispatch_options is None
+    draft.ep_size = 8
+    if override is not None:
+        monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", override)
+    _enable_dspark_draft_moe(SimpleNamespace(backend=draft))
+    draft._prime_kernels()
+    draft._dg.fp8_fp4_mega_moe.assert_called_once()
+    kwargs = draft._dg.fp8_fp4_mega_moe.call_args.kwargs
+    if override is None:
+        assert kwargs["dispatch_options"] == (True,)
+    else:
+        assert "dispatch_options" not in kwargs
+    next_draft = make_layer(4)
+    next_draft._dg = draft._dg
+    _enable_dspark_draft_moe(next_draft)
+    next_draft._prime_kernels()
+    draft._dg.fp8_fp4_mega_moe.assert_called_once()
 
 
 @pytest.mark.cpu_only
