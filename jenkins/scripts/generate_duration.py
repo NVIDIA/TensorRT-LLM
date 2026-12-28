@@ -90,13 +90,20 @@ def with_pytest_split_keys(durations):
 
 
 def load_test_list_specs(test_list_dir):
-    """Collect the set of normalized test specs declared in the test-db YAMLs."""
+    """Collect normalized specs from test-db YAMLs and QA text or YAML lists."""
     import yaml
 
     specs = set()
-    yml_files = sorted(glob.glob(os.path.join(test_list_dir, "*.yml")))
-    for path in yml_files:
+    list_files = sorted(glob.glob(os.path.join(test_list_dir, "*.yml")))
+    list_files += sorted(glob.glob(os.path.join(test_list_dir, "*.txt")))
+    for path in list_files:
         with open(path) as f:
+            if path.endswith(".txt"):
+                for line in f:
+                    spec = normalize_test_spec(line.split("#", 1)[0].strip())
+                    if spec:
+                        specs.add(spec)
+                continue
             try:
                 data = yaml.safe_load(f) or {}
             except yaml.YAMLError as e:
@@ -108,10 +115,12 @@ def load_test_list_specs(test_list_dir):
             for block in value:
                 if not isinstance(block, dict):
                     continue
+                if isinstance(block.get("case"), str):
+                    specs.add(normalize_test_spec(block["case"]))
                 for test in block.get("tests", []) or []:
                     if isinstance(test, str):
                         specs.add(normalize_test_spec(test))
-    return specs, yml_files
+    return specs, list_files
 
 
 def _partial_result_reason(data, agg_name=None):
@@ -475,16 +484,14 @@ def main():
     else:
         NEW_TEST_DURATION = "new_test_duration.json"
 
-    # Only turtle names that appear in the checked-in test-db lists are kept: an
-    # aggregated name may be a stale entry or a subtest that is no longer scheduled.
-    # The lists go into the query itself, so OpenSearch returns just those names.
+    # Stage and cluster queries use test-db specs. Shared queries also include QA specs below.
     specs = None
     if args.no_filter:
         print("Filtering disabled (--no-filter); writing all turtle names.")
     else:
-        specs, yml_files = load_test_list_specs(args.test_list_dir)
+        specs, list_files = load_test_list_specs(args.test_list_dir)
         print(
-            f"Loaded {len(specs)} test specs from {len(yml_files)} list(s) in {args.test_list_dir}"
+            f"Loaded {len(specs)} test specs from {len(list_files)} list(s) in {args.test_list_dir}"
         )
         if not specs:
             print("  Warning: no test specs loaded; writing all turtle names unfiltered.")
@@ -494,7 +501,26 @@ def main():
         f"Querying OpenSearch for last {args.days} day(s)..."
         + (f" (cluster: {args.cluster})" if args.cluster else "")
     )
-    test_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    qa_durations = {}
+    query_specs = specs
+    if not args.cluster:
+        test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
+        qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
+        shared_path = os.path.join(test_lists_dir, "..", "defs", ".test_durations")
+        if os.path.isfile(shared_path):
+            with open(shared_path) as file:
+                previous = json.load(file)
+            # Keep registered QA estimates when no recent measurement is available.
+            qa_durations = {
+                name: duration for name, duration in previous.items() if name in qa_specs
+            }
+        if query_specs is not None:
+            query_specs = query_specs | qa_specs
+
+    test_durations = {
+        **qa_durations,
+        **query_opensearch_durations(args.days, cluster=args.cluster, test_names=query_specs),
+    }
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.

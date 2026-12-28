@@ -794,6 +794,16 @@ def estimate_entries_duration(
     return sum(durations[nid] for nid in matched) + unknown * avg, unknown
 
 
+def average_entry_duration(entries: Iterable[str], durations: dict[str, float]) -> float:
+    """Average registered durations, or use the shared average when none match."""
+    matched = {nid for entry in entries for nid in _match_entry_node_ids(entry, durations)}
+    return (
+        sum(durations[nid] for nid in matched) / len(matched)
+        if matched
+        else _avg_duration(durations)
+    )
+
+
 def count_runnable_tests(entries: list[str], durations: dict[str, float]) -> int | None:
     """How many test items `entries` run, from `durations`; None when an entry is not in it.
 
@@ -831,7 +841,9 @@ def compute_stage_split_counts(
     block_by_key: dict[tuple[str, int], Block] = {
         (b.yaml_stem, b.block_index): b for b in yaml_index.blocks
     }
-    avg = _avg_duration(durations)
+    avg = average_entry_duration(
+        (entry for block in yaml_index.blocks for entry in block.tests), durations
+    )
     splits: dict[str, int] = {}
     for stage_name in affected_stages:
         stage = stages.get(stage_name)

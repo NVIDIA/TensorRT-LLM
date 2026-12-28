@@ -66,9 +66,10 @@ sys.path.insert(
         'cbts'))
 from cbts.blocks import block_matches_stage  # noqa: E402
 from cbts.blocks import (TARGET_SHARD_SECONDS, Stage, YAMLIndex,
-                         count_runnable_tests, durations_for_family,
-                         estimate_entries_duration, load_durations,
-                         load_stage_durations, stage_key_for_split, stage_mako)
+                         average_entry_duration, count_runnable_tests,
+                         durations_for_family, estimate_entries_duration,
+                         load_durations, load_stage_durations,
+                         stage_key_for_split, stage_mako)
 
 # Fallback ceiling on one family's shards when its test_stage_configs.json
 # entry has no `maxSplits`. It guards against a corrupted or stale
@@ -115,7 +116,8 @@ def _dynamic_split_counts(specs, yaml_index, durations, stage_durations=None):
     """
     if not durations:
         return {}
-    avg = sum(durations.values()) / len(durations)
+    avg = average_entry_duration((entry for block in yaml_index.blocks
+                                  for entry in block.tests), durations)
     blocks_by_testdb = defaultdict(list)
     for block in yaml_index.blocks:
         blocks_by_testdb[block.yaml_stem].append(block)

@@ -40,8 +40,8 @@ Thread bodies:
 
 Component-level coverage: `test_log_scanner.py`, `test_metrics_thread.py`,
 `test_injector.py`, `test_canary.py`, `test_load_thread.py`. The
-parametrized Python/V2 DeepSeek run is registered in the QA stress test
-list as a real `log_only` guardrail.
+parametrized Python/V2 DeepSeek run is registered in the QA core list
+as a real `log_only` guardrail.
 
 ## File layout
 
@@ -116,14 +116,9 @@ The registered entry is:
 stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_disagg_cancellation_marathon[marathon_python_v2_deepseek.yaml] TIMEOUT (45)
 ```
 
-The integration test-list parser interprets `TIMEOUT (45)` in
-minutes. CI should run the list from `tests/integration/defs` with:
-
-```bash
-pytest --test-list=../test_lists/qa/functional/llm_function_core.txt \
-  --output-dir=<ci-output-dir> \
-  -s -v
-```
+The integration test-list parser interprets `TIMEOUT (45)` in minutes.
+Use the [file-scoped guardrail command](#manual-regular-guardrail-run)
+to run only the marathon from the core list.
 
 The scheduled runner must use the normal TRT-LLM integration container
 or virtual environment with GPU access, `trtllm-serve` on `PATH`, and
@@ -211,20 +206,6 @@ pytest stress_test/disagg_cancel/test_disagg_cancel_stress.py \
   --output-dir=/tmp/trtllm-disagg-cancel-stress \
   -s --co -q
 ```
-
-### Manual CI trigger
-
-On a GitHub pull request, ask the CI bot which stress stages are
-available, then trigger the QA stage that reads
-`tests/integration/test_lists/qa/functional/llm_function_core.txt`:
-
-```text
-/bot help
-/bot run --extra-stage "<QA stage that runs llm_function_core.txt>"
-```
-
-The bot stage name is owned by CI/Jenkins configuration and is not
-declared in this directory.
 
 ### Manual full cancellation/poison run
 
