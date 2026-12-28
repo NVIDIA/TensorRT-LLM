@@ -2218,6 +2218,7 @@ def test_mooncake_chain_options_need_the_chain(
 
 
 _DONOR_SSD_TIER = {"root": "/ssd", "node_capacity": "6400GiB", "dram_per_node": "896GiB"}
+_DONOR_SSD = {"startup_size_per_node": "64GiB", "protocol": "nvlink", "ssd_tier": _DONOR_SSD_TIER}
 
 _DONOR_LATE_AUTO = {
     "host_budget_per_gpu": "256GiB",
@@ -2276,28 +2277,12 @@ _DONOR_LATE_AUTO = {
             {"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO, "late_measured": {}},
             False,
         ),
-        (
-            {"startup_size_per_node": "64GiB", "protocol": "nvlink", "ssd_tier": _DONOR_SSD_TIER},
-            True,
-        ),
+        (_DONOR_SSD, True),
         # An SSD tier serves EGM owners only.
-        ({"startup_size_per_node": "64GiB", "ssd_tier": _DONOR_SSD_TIER}, False),
-        (
-            {"startup_size_per_node": "64GiB", "protocol": "rdma", "ssd_tier": _DONOR_SSD_TIER},
-            False,
-        ),
-        (
-            {
-                "startup_size_per_node": "64GiB",
-                "protocol": "nvlink",
-                "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0},
-            },
-            False,
-        ),
-        (
-            {"startup_size_per_node": "64GiB", "protocol": "nvlink", "ssd_tier": {"root": "/ssd"}},
-            False,
-        ),
+        ({k: v for k, v in _DONOR_SSD.items() if k != "protocol"}, False),
+        ({**_DONOR_SSD, "protocol": "rdma"}, False),
+        ({**_DONOR_SSD, "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0}}, False),
+        ({**_DONOR_SSD, "ssd_tier": {"root": "/ssd"}}, False),
     ],
 )
 def test_store_host_donor_rules_match_runtime(

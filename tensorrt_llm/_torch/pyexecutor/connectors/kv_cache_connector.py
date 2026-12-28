@@ -198,14 +198,8 @@ def _prefix_load_key(load: PrefixLoad) -> tuple:
 def _scheduler_output_key(
     output: Optional[SchedulerOutput], allocations: Optional[Dict[int, tuple]] = None
 ) -> Optional[tuple]:
-    """What every tensor-parallel rank's scheduler output must agree on, in a fixed order.
-
-    Every rank binds the leader's metadata, so the ranks must describe the same
-    batch (requests, positions, tokens, page slots), confirmed prefix transfers
-    and allocations reported since the last metadata (``allocations``: request
-    id -> committed connector tokens and page slots). Request content reaches
-    every rank through the executor's request broadcast and is not compared.
-    """
+    """What every TP rank's scheduler output must agree on: the batch, prefix
+    transfers and ``allocations`` (request id -> committed tokens and page slots)."""
     if output is None:
         return None
     return (
@@ -1246,12 +1240,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # Async loads the latest `get_finished` returned as finished; only these
         # may still be reported failed.
         self._last_finished_load_ids: Set[int] = set()
-        # Leader broadcasts this rank has taken part in; see `_run_on_leader`.
+        # TP agreement state (see `_run_on_leader` and `handle_metadata`).
         self._leader_bcast_seq = 0
-        # Request ids of the batch the pending scheduler output describes, in order.
         self._scheduled_order: tuple = ()
-        # Allocations reported since the last metadata, by request id; checked
-        # against the leader's by `handle_metadata` (no attention DP).
         self._reported_allocations: Dict[int, tuple] = {}
 
     @staticmethod
@@ -2066,16 +2057,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = self.scheduler_output_manager.build_scheduler_output(
             scheduled_batch, async_requests, kv_cache_manager
         )
-        # The output splits new from continuing requests; the batch order across
-        # both is the order of the model's rows, which the ranks must share.
+        # The batch order across new and continuing requests (the model's rows).
         if not self.enable_attention_dp and mpi_world_size() > 1:
-            self._scheduled_order = tuple(
-                request.request_id
-                for request in (
-                    *scheduled_batch.context_requests,
-                    *scheduled_batch.generation_requests,
-                )
-            )
+            batch = (*scheduled_batch.context_requests, *scheduled_batch.generation_requests)
+            self._scheduled_order = tuple(request.request_id for request in batch)
         # Every page of this batch is allocated by now; see
         # `KvCacheConnectorWorker.get_allocation_fence`.
         self._allocation_fence = getattr(kv_cache_manager, "wait_allocation_fences", None)
@@ -2126,12 +2111,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             setattr(scheduled_requests, key, allowed_context_requests)
 
     def handle_metadata(self, first_in_pass: bool = True) -> object:
-        """Bind the leader's connector metadata for this pass's scheduler output.
-
-        Args:
-            first_in_pass: False for a repeat call later in the same pass,
-                after the metadata may already be bound.
-        """
+        """Bind the leader's metadata for this pass; ``first_in_pass`` is False
+        for a repeat call later in the same pass."""
         output = self._scheduler_output
         if output is None and (
             not first_in_pass
