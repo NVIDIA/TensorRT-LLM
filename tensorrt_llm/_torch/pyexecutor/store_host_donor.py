@@ -83,7 +83,8 @@ again every few minutes. A context server first waits for its first request.
 * budget: per GPU in use, ``min(MemTotal / GPUs on the node, cgroup
   memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``. The
   donors of a node record their GPUs in a registry file next to the node lock,
-  so that co-located workers split one budget.
+  so that co-located workers split one budget. A donor that cannot record
+  itself there refuses to start.
 * usage: the job cgroup's memory that reclaim cannot free, or the node's
   ``/proc/meminfo`` usage when there is no cgroup limit, or when a donor of
   another cgroup shares the node.
@@ -1282,11 +1283,13 @@ class NodeRegistry:
     read needs no lock. `units` returns this job's live entries. A write keeps
     the entries of other jobs that share the file, so jobs on one node never
     erase each other's loans; it drops entries of processes in this PID
-    namespace that no longer exist, and entries not rewritten for
-    `STALE_SECONDS`, which outlive no job.
+    namespace that no longer exist, and entries not rewritten for their
+    lifetime: `STALE_SECONDS` past the longest time their owner may go
+    without a rewrite (``quiet_s``, for example a late delay), which outlive
+    no job.
     """
 
-    #: An entry not rewritten for this long belongs to a job that is gone.
+    #: An entry not rewritten for this long past its ``quiet_s`` belongs to a job that is gone.
     STALE_SECONDS = 24 * 3600.0
 
     def __init__(self, path: str, job: str) -> None:
@@ -1333,7 +1336,10 @@ class NodeRegistry:
                 # Another job's process this namespace cannot see: kept while
                 # its owner refreshes it.
                 stamp = unit.get("ts")
-                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS:
+                quiet = unit.get("quiet_s", 0)
+                if not isinstance(quiet, (int, float)) or quiet < 0:
+                    quiet = 0
+                if not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS + quiet:
                     continue
             live[key] = unit
         return live
@@ -3010,17 +3016,33 @@ class StoreHostDonor:
             # Read by every measured donor of the job on the node, whatever its
             # server: their shared cgroup reading misses this memory too.
             "egm_uncharged": self._egm_stop == "egm_uncharged",
+            # Samples refresh the entry only once the late delay and the wait
+            # for traffic are over: other jobs keep it that much longer.
+            "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
         }
         return registry.put(self._unit_key, unit)
 
     def _auto_register_unit(self) -> None:
+        """Record this donor in the node registry before any registration.
+
+        Raises:
+            RuntimeError: The registry cannot be used. Co-located donors split
+                the node through it, and an uncharged EGM segment is published
+                to the job's other servers through it, so the donor refuses to
+                start rather than lend or allocate without it.
+        """
+        registry = self._auto_registry()
+        if registry is None:
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured needs the node registry beside a shared node lock"
+            )
         try:
             with self._node_serialized():
                 self._auto_put()
         except (OSError, RuntimeError, ValueError) as error:
-            # Without the registry, co-located donors cannot split the node.
-            self._probes.registry_path = None
-            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
+            ) from error
 
     def _auto_unregister(self) -> None:
         registry = self._auto_registry()

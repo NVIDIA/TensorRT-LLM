@@ -2665,9 +2665,7 @@ class KvCacheCreator:
                 f"context-KV-only drafter's resident tensors: KV cache budget "
                 f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
             )
-        floor_active = (
-            self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
-            and self._is_context_server())
+        floor_active = self._kv_floor_active()
         if floor_active:
             # Every rank of the server takes this branch, so a floor only one
             # rank cannot keep fails every rank instead of stranding the others
@@ -4024,6 +4022,76 @@ class KvCacheCreator:
         """Whether this executor serves only the disaggregated context phase."""
         return self._is_disagg and _disagg_role(self._llm_args) == "context"
 
+    def _kv_floor_active(self) -> bool:
+        """Whether ``context_server_free_gpu_memory_bytes`` bounds this server's KV cache.
+
+        The same on every rank of the server, so steps gated on it may vote.
+        """
+        return (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+                and self._is_context_server())
+
+    def _split_gpu_budget_for_draft(
+        self, target_kv_cache_config: KvCacheConfig,
+        draft_kv_cache_config: Optional[KvCacheConfig]
+    ) -> tuple[KvCacheConfig, Optional[KvCacheConfig]]:
+        """Split the GPU byte budget between the target and draft pools.
+
+        Under the free-memory floor each rank's budget follows its own free
+        memory, so the draft pool's fixed cost can fit on one rank and not on
+        another. Every rank then fails together, before the managers' quota
+        collectives.
+        """
+        if not self._kv_floor_active():
+            return self._split_kv_cache_budget_for_draft(
+                "max_gpu_total_bytes", target_kv_cache_config,
+                draft_kv_cache_config)
+        split_error = None
+        split = None
+        try:
+            split = self._split_kv_cache_budget_for_draft(
+                "max_gpu_total_bytes", target_kv_cache_config,
+                draft_kv_cache_config)
+        except ResourceError as error:
+            split_error = error
+        if _any_rank_failed(split_error is not None, self._mapping):
+            raise split_error or ResourceError(
+                "The KV cache budget that "
+                "kv_cache_config.context_server_free_gpu_memory_bytes leaves on "
+                "another rank cannot fund the separate draft pool; see that "
+                "rank's error.")
+        return split
+
+    def _check_kv_floor_quota(self, *managers: Optional[object]) -> None:
+        """Fail every rank when the native allocator raised a KV pool above
+        the budget the free-memory floor left.
+
+        The allocator raises a GPU quota below its minimum (one allocation
+        unit per pool) to that minimum, which would take memory the floor
+        keeps free. Rounding up to the allocation granularity is allowed.
+        """
+        if not self._kv_floor_active():
+            return
+        from .kv_cache.kv_cache_manager_v2 import (GPU_LEVEL,
+                                                   _gpu_alloc_granularity)
+        overrun = None
+        for manager in managers:
+            requested = getattr(manager, "requested_gpu_quota", None)
+            if not isinstance(manager, KVCacheManagerV2) or requested is None:
+                continue
+            actual = int(manager.impl.get_quota(GPU_LEVEL))
+            granularity = max(1, _gpu_alloc_granularity(requested))
+            if actual > -(-requested // granularity) * granularity:
+                overrun = (requested, actual)
+                break
+        if _any_rank_failed(overrun is not None, self._mapping):
+            detail = ("another rank's" if overrun is None else
+                      f"this rank's {overrun[0] / GB:.2f} GiB budget raised to "
+                      f"{overrun[1] / GB:.2f} GiB")
+            raise ResourceError(
+                "kv_cache_config.context_server_free_gpu_memory_bytes leaves less "
+                "GPU memory than the KV cache pools need at minimum "
+                f"({detail}); lower the floor.")
+
     def _standalone_draft_mirror_window(self, kv_cache_config: KvCacheConfig,
                                         tokens_per_block: int) -> Optional[int]:
         """The largest attention window the standalone drafter's pool keeps,
@@ -5122,9 +5190,8 @@ class KvCacheCreator:
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
                 self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                    self._split_gpu_budget_for_draft(self_kv_cache_config,
+                                                     draft_kv_cache_config))
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -5157,6 +5224,7 @@ class KvCacheCreator:
             if early_donor is None:
                 early_donor = getattr(kv_cache_manager, "remote_donor", None)
             self._handed_remote_donor, self._remote_donor = early_donor, None
+        draft_kv_cache_manager = cross_kv_cache_manager = None
         try:
             draft_kv_cache_manager, cross_kv_cache_manager = (
                 self._build_secondary_managers(
@@ -5164,12 +5232,18 @@ class KvCacheCreator:
                     estimating_kv_cache, self_kv_cache_config,
                     draft_kv_cache_config, cross_kv_cache_config,
                     cold_page_codec_provider, early_donor))
+            if not estimating_kv_cache:
+                self._check_kv_floor_quota(kv_cache_manager,
+                                           draft_kv_cache_manager)
         except BaseException as error:
-            # Nothing holds the target manager yet: withdraw its donation with the failure marker, then shut it down.
+            # Nothing holds the managers yet: withdraw the target's donation with the failure marker, then shut
+            # them down.
             if not estimating_kv_cache:
                 self.close_remote_donor(error)
-            if kv_cache_manager is not None:
-                kv_cache_manager.shutdown()
+            for manager in (cross_kv_cache_manager, draft_kv_cache_manager,
+                            kv_cache_manager):
+                if manager is not None:
+                    manager.shutdown()
             raise
 
         # Carry the fp8 context-MLA workspace admission cap (computed in configure_kv_cache_capacity) onto
@@ -5376,6 +5450,8 @@ class KvCacheCreator:
             return False
         self._max_seq_len = kv_cache_manager.max_seq_len
         kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
+        # Fails startup on every rank together.
+        self._check_kv_floor_quota(kv_cache_manager)
         return True
 
     def teardown_managers(self, resources: Dict) -> None:

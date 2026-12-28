@@ -3243,3 +3243,69 @@ def test_context_server_floor_that_leaves_no_kv_memory_is_refused():
 def test_context_server_raises_the_torch_margin(model_margin, context_server, expected):
     config = KvCacheConfig(context_server_torch_memory_margin_bytes=4 * GB)
     assert torch_mem_safety_margin(model_margin, config, context_server) == expected
+
+
+def _floor_creator():
+    creator = object.__new__(KvCacheCreator)
+    creator._kv_cache_config = KvCacheConfig(context_server_free_gpu_memory_bytes=40 * GB)
+    creator._is_context_server = lambda: True
+    creator._mapping = None
+    return creator
+
+
+@pytest.mark.parametrize("local_fails", [True, False])
+def test_context_server_floor_fails_every_rank_on_a_draft_split_one_rank_cannot_fund(
+    monkeypatch, local_fails
+):
+    """Under the floor each rank's budget follows its own free memory: a draft
+    split only one rank cannot fund fails every rank before the managers'
+    collectives."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    from tensorrt_llm._errors import ResourceError
+
+    creator = _floor_creator()
+    target = KvCacheConfig(max_gpu_total_bytes=GB)
+
+    def split(attr, target_config, draft_config):
+        if local_fails:
+            raise ResourceError("insufficient after the combined fixed cost")
+        return target_config, draft_config
+
+    creator._split_kv_cache_budget_for_draft = split
+    votes = []
+    monkeypatch.setattr(
+        util_mod, "_any_rank_failed", lambda failed, mapping: votes.append(failed) or True
+    )
+    match = "combined fixed cost" if local_fails else "on another rank"
+    with pytest.raises(ResourceError, match=match):
+        creator._split_gpu_budget_for_draft(target, None)
+    assert votes == [local_fails]
+
+
+@pytest.mark.parametrize(
+    ("actual", "peer_failed", "refused"),
+    [(4 * GB + (2 << 20), False, False), (5 * GB, False, True), (4 * GB, True, True)],
+)
+def test_context_server_floor_refuses_a_pool_raised_to_the_allocator_minimum(
+    monkeypatch, actual, peer_failed, refused
+):
+    """The native allocator raises a quota below its minimum to that minimum;
+    under the floor that would take memory the floor keeps free."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as kvcm
+    from tensorrt_llm._errors import ResourceError
+
+    creator = _floor_creator()
+    manager = object.__new__(KVCacheManagerV2)
+    manager.requested_gpu_quota = 4 * GB + 1
+    manager.impl = SimpleNamespace(get_quota=lambda level: actual)
+    monkeypatch.setattr(kvcm, "_gpu_alloc_granularity", lambda quota: 2 << 20)
+    monkeypatch.setattr(util_mod, "_any_rank_failed", lambda failed, mapping: failed or peer_failed)
+    if refused:
+        with pytest.raises(ResourceError, match="need at minimum"):
+            creator._check_kv_floor_quota(manager, None)
+    else:
+        creator._check_kv_floor_quota(manager, None)
+    # Without the floor nothing is checked.
+    creator._is_context_server = lambda: False
+    creator._check_kv_floor_quota(manager, None)
