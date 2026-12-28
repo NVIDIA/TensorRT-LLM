@@ -20,6 +20,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from .softmax import (
     _load_m64_n128_score as _load_pair_score,
     _online_update_one_half as _online_update_pair,
@@ -450,19 +452,16 @@ def _sol_attn_sm100_bf16_kernel(
     )
 
     tmem_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS)
-    score_loaded_barrier = pipeline.NamedBarrier(
+    score_loaded_barrier = SubsetNamedBarrier(
         barrier_id=2, num_threads=4 * 32
     )
-    final_stats_ready_barrier = pipeline.NamedBarrier(
+    final_stats_ready_barrier = SubsetNamedBarrier(
         barrier_id=3, num_threads=4 * 32
     )
-    pack_score_loaded_barrier = pipeline.NamedBarrier(
+    pack_score_loaded_barrier = SubsetNamedBarrier(
         barrier_id=4, num_threads=4 * 32
     )
-    route_packet_ready_barrier = pipeline.NamedBarrier(
-        barrier_id=5, num_threads=5 * 32
-    )
-    exact_pair_p_ready_barrier = pipeline.NamedBarrier(
+    exact_pair_p_ready_barrier = SubsetNamedBarrier(
         barrier_id=6, num_threads=5 * 32
     )
     tmem = utils.TmemAllocator(
@@ -498,6 +497,7 @@ def _sol_attn_sm100_bf16_kernel(
         consumer_group=one_thread,
         tx_count=q_bytes,
         barrier_storage=storage.q_mbar_ptr.data_ptr(),
+        defer_sync=True,
     )
     pack_k_pipe = fa_pipeline.PipelineTmaUmma.create(
         num_stages=PAIR_STAGES,
@@ -505,6 +505,7 @@ def _sol_attn_sm100_bf16_kernel(
         consumer_group=one_thread,
         tx_count=pack_k_bytes,
         barrier_storage=storage.pack_k_mbar_ptr.data_ptr(),
+        defer_sync=True,
     )
     pack_v_pipe = fa_pipeline.PipelineTmaUmma.create(
         num_stages=PAIR_STAGES,
@@ -512,18 +513,21 @@ def _sol_attn_sm100_bf16_kernel(
         consumer_group=one_thread,
         tx_count=pack_v_bytes,
         barrier_storage=storage.pack_v_mbar_ptr.data_ptr(),
+        defer_sync=True,
     )
     pair_score_pipe = fa_pipeline.PipelineUmmaAsync.create(
         num_stages=1,
         producer_group=one_thread,
         consumer_group=pack_owner_threads,
         barrier_storage=storage.pair_score_mbar_ptr.data_ptr(),
+        defer_sync=True,
     )
     pair_o_pipe = fa_pipeline.PipelineUmmaAsync.create(
         num_stages=1,
         producer_group=one_thread,
         consumer_group=pack_owner_threads,
         barrier_storage=storage.pair_o_mbar_ptr.data_ptr(),
+        defer_sync=True,
     )
 
     mQ_cur = mQ_mkl[None, None, head_idx, batch_idx]
@@ -594,6 +598,8 @@ def _sol_attn_sm100_bf16_kernel(
     pack_o_shape = tiled_pack_pv.partition_shape_C(PACK_PV_TILE[:2])
     pack_o_template = tiled_pack_pv.make_fragment_C(pack_o_shape)
 
+    # All warps wait for TMEM before the first pipeline use.
+    cute.arch.mbarrier_init_fence()
     tmem.wait_for_alloc()
     tmem_ptr = tmem.retrieve_ptr(Float32)
     # The 256-column allocation leaves the second half of SM TMEM available to
@@ -690,8 +696,13 @@ def _sol_attn_sm100_bf16_kernel(
         q_producer.advance()
 
     is_owner = warp_idx >= Int32(1) and warp_idx <= Int32(4)
-    is_score_consumer = warp_idx <= Int32(4)
     owner_tidx = tidx - Int32(32)
+    # Owners 1 to 4 use logical warp indices 0 to 3. Keep the logical row order.
+    # Shift each TMEM copy by the difference in 32-lane partitions.
+    tmem_base = tmem_base + (
+        (warp_idx % Int32(4) - ((warp_idx + Int32(3)) % Int32(4)))
+        * Int32(32 << 16)
+    )
 
     # One register-resident online state and one TMEM-O initialization bit span
     # every route/exact transaction in every runtime group.
@@ -1132,11 +1143,8 @@ def _sol_attn_sm100_bf16_kernel(
                         owner_tidx,
                     )
                     owner_o_initialized = Int32(1)
-            # Publish the mask/P decision to warp 0.  The route PV is deliberately
-            # drained before exact work so all-exact, all-approx, odd, and
-            # partial-tail paths share one phase boundary.
-            if is_score_consumer:
-                route_packet_ready_barrier.arrive_and_wait()
+            # Publish P to warp 0 and the exact block list to the TMA warp.
+            cute.arch.barrier()
             if warp_idx == Int32(0):
                 route_exact_count = Int32(route_packet[4])
                 route_has_approx = route_exact_count < valid_route_count
@@ -1175,10 +1183,6 @@ def _sol_attn_sm100_bf16_kernel(
             # next-half QK; owner-warp 0 cannot overwrite the packet until
             # that QK's pair-score completion has released all owners.
 
-        # Both route halves have published their packet/index data and drained
-        # approximate PV.  This is the only CTA-wide pre-exact join in the
-        # logical G256 group; it publishes the combined list to warp 5.
-        cute.arch.barrier()
         # The cumulative count covers half 0 followed by half 1.  Pairing this
         # one ordered stream removes cross-half odd padding without retaining
         # either physical score fragment.
@@ -1447,6 +1451,11 @@ def _sol_attn_sm100_bf16_kernel(
     if warp_idx == Int32(0):
         q_pipe.consumer_release(q_consumer)
         q_consumer.advance()
+    if warp_idx == Int32(5):
+        # Wait for the last asynchronous MMA releases before the CTA exits.
+        q_pipe.sync_object_empty.wait(q_producer.index, q_producer.phase)
+        pack_k_pipe.producer_tail(pack_k_producer)
+        pack_v_pipe.producer_tail(pack_v_producer)
 
     if is_owner:
         lane = owner_tidx % Int32(32)
