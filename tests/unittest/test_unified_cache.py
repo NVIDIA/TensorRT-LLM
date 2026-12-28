@@ -25,6 +25,7 @@ pytestmark = pytest.mark.cpu_only
 def _clear_cache_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, raising=False)
     monkeypatch.delenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, raising=False)
+    monkeypatch.delenv("TRTLLM_KERNEL_CACHE_DIR", raising=False)
     monkeypatch.delenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, raising=False)
     monkeypatch.delenv("TRTLLM_DEEP_GEMM_CACHE_PER_PROCESS", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", raising=False)

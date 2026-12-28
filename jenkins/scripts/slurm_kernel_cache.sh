@@ -64,7 +64,8 @@ kernel_cache_load() {
     [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${jobWorkspace:-}" ] || return 0
     [ "${SLURM_LOCALID:-0}" = "0" ] || return 0
     local state_dir node start_ms module state=cold
-    state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}"
+    # A requeued job keeps its id: the directory names the restart too.
+    state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}_restart_${SLURM_RESTART_COUNT:-0}"
     node="${SLURM_NODEID:-0}"
     mkdir -p "$state_dir" || return 0
     start_ms=$(_kernel_cache_now_ms)
@@ -98,7 +99,7 @@ kernel_cache_init() {
         # spans all of them.
         _kc_nnodes="${SLURM_JOB_NUM_NODES:-1}"
     fi
-    _kc_state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}"
+    _kc_state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}_restart_${SLURM_RESTART_COUNT:-0}"
     # The exit code of the tests of each task of the step, by SLURM_PROCID (kernel_cache_finish).
     _kc_exits_dir="$_kc_state_dir/exits_step${SLURM_STEP_ID:-0}"
     if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ]; then
