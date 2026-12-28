@@ -4027,7 +4027,9 @@ class KvCacheCreator:
 
         The same on every rank of the server, so steps gated on it may vote.
         """
-        return (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+        floor = getattr(self._kv_cache_config,
+                        "context_server_free_gpu_memory_bytes", 0)
+        return (isinstance(floor, int) and floor > 0
                 and self._is_context_server())
 
     def _split_gpu_budget_for_draft(
@@ -4051,7 +4053,20 @@ class KvCacheCreator:
             split = self._split_kv_cache_budget_for_draft(
                 "max_gpu_total_bytes", target_kv_cache_config,
                 draft_kv_cache_config)
-        except ResourceError as error:
+            # A zero share is no byte limit at all: the pool would size itself
+            # from max_tokens, or not at all.
+            shares = [split[0].max_gpu_total_bytes]
+            if split[1] is not None:
+                shares.append(split[1].max_gpu_total_bytes)
+            if (target_kv_cache_config.max_gpu_total_bytes or 0) > 0 and any(
+                    share is not None and share <= 0 for share in shares):
+                raise ResourceError(
+                    "The KV cache budget that "
+                    "kv_cache_config.context_server_free_gpu_memory_bytes leaves "
+                    f"splits into a zero-byte pool (shares {shares}).")
+        except (ResourceError, ValueError) as error:
+            # Every rank reads the same settings, but a budget-dependent
+            # branch can reach a settings check on some ranks only.
             split_error = error
         if _any_rank_failed(split_error is not None, self._mapping):
             raise split_error or ResourceError(
@@ -5234,7 +5249,8 @@ class KvCacheCreator:
                     cold_page_codec_provider, early_donor))
             if not estimating_kv_cache:
                 self._check_kv_floor_quota(kv_cache_manager,
-                                           draft_kv_cache_manager)
+                                           draft_kv_cache_manager,
+                                           cross_kv_cache_manager)
         except BaseException as error:
             # Nothing holds the managers yet: withdraw the target's donation with the failure marker, then shut
             # them down.

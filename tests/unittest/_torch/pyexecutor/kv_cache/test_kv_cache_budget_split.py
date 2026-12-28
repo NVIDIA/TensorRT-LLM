@@ -3282,6 +3282,36 @@ def test_context_server_floor_fails_every_rank_on_a_draft_split_one_rank_cannot_
     assert votes == [local_fails]
 
 
+@pytest.mark.parametrize("outcome", ["zero_target", "zero_draft", "bad_setting"])
+def test_context_server_floor_votes_on_a_zero_share_and_a_settings_error(monkeypatch, outcome):
+    """A zero-byte share is no byte limit at all, and a settings check that a
+    budget-dependent branch reaches on some ranks only must vote too."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    from tensorrt_llm._errors import ResourceError
+
+    creator = _floor_creator()
+    target = KvCacheConfig(max_gpu_total_bytes=GB)
+
+    def split(attr, target_config, draft_config):
+        if outcome == "bad_setting":
+            raise ValueError("TLLM_DRAFT_KV_GPU_BUDGET_GIB must be positive")
+        shares = (0, GB) if outcome == "zero_target" else (GB, 0)
+        return (
+            target_config.model_copy(update={"max_gpu_total_bytes": shares[0]}),
+            target_config.model_copy(update={"max_gpu_total_bytes": shares[1]}),
+        )
+
+    creator._split_kv_cache_budget_for_draft = split
+    votes = []
+    monkeypatch.setattr(
+        util_mod, "_any_rank_failed", lambda failed, mapping: votes.append(failed) or failed
+    )
+    error = ValueError if outcome == "bad_setting" else ResourceError
+    with pytest.raises(error):
+        creator._split_gpu_budget_for_draft(target, None)
+    assert votes == [True]
+
+
 @pytest.mark.parametrize(
     ("actual", "peer_failed", "refused"),
     [(4 * GB + (2 << 20), False, False), (5 * GB, False, True), (4 * GB, True, True)],

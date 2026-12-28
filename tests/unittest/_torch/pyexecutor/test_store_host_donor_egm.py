@@ -471,6 +471,33 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     assert donor.close()
 
 
+def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(
+    logs, tmp_path, monkeypatch
+):
+    # The job's other servers would lend into memory their cgroup misses.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15}, charge=0.25)
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    put, calls = shd.NodeRegistry.put, []
+
+    def failing_put(registry, key, unit):
+        calls.append(key)
+        if len(calls) > 1:
+            raise OSError("read-only file system")
+        return put(registry, key, unit)
+
+    monkeypatch.setattr(shd.NodeRegistry, "put", failing_put)
+    donor.start_startup()
+    with pytest.raises(RuntimeError, match="startup registration failed") as error:
+        donor.wait_startup()
+    assert "cannot publish an uncharged EGM segment" in str(error.value.__cause__)
+    assert donor._egm_stop == "egm_uncharged"
+    donor.close()
+
+
 def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(logs, tmp_path):
     # The ranks of one server share the node lock and the scope they agreed
     # on; one finds its segment uncharged under an AUTO late size, so the

@@ -307,6 +307,39 @@ def test_an_unusable_registry_refuses_startup(tmp_path, logs):
         donor.start_startup()
 
 
+def test_a_rank_without_a_share_checks_the_registry_and_each_account_has_its_own(tmp_path, logs):
+    # Ranks 0 and 2 own the two NUMA shares; rank 1 can still adopt its
+    # connector's EGM segment, so it checks the registry too.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    (tmp_path / "registry.json").write_text("{not json")
+    donor = donor_on(node, tmp_path, clock, rank=1, start=False)
+    assert donor.shares == []
+    with pytest.raises(RuntimeError, match="cannot use the node registry"):
+        donor.start_startup()
+    # The lock directory is shared with other accounts: one registry per account.
+    default = dataclasses.replace(donor._probes, registry_path="")
+    other = shd.StoreHostDonor(
+        master="10.0.0.1:8700",
+        shares=[],
+        rank=1,
+        local_rank=1,
+        local_size=4,
+        device_name="mlx5_0",
+        local_hostname="10.0.0.2",
+        numa_nodes=[0, 1],
+        measured=shd.MeasuredAuto(),
+        probes=default,
+        head_role=lambda master, hosts: (False, "test"),
+        job_memory=node.job_memory,
+        node_lock=str(tmp_path / "node.lock"),
+        store_factory=lambda: ChargingStore(node),
+        bind_thread=lambda numa: None,
+        meminfo=node.numa,
+    )
+    assert other._probes.registry_path == str(tmp_path / f"measured-registry-{os.getuid()}.json")
+
+
 def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
     # A donor refreshes its entry only once its late delay and its wait for
     # traffic are over; another job keeps the entry that much longer.
