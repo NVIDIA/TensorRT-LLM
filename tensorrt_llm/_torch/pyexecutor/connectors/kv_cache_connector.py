@@ -2067,10 +2067,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         )
         # The output splits new from continuing requests; the batch order across
         # both is the order of the model's rows, which the ranks must share.
-        self._scheduled_order = tuple(
-            request.request_id
-            for request in (*scheduled_batch.context_requests, *scheduled_batch.generation_requests)
-        )
+        if not self.enable_attention_dp and mpi_world_size() > 1:
+            self._scheduled_order = tuple(
+                request.request_id
+                for request in (
+                    *scheduled_batch.context_requests,
+                    *scheduled_batch.generation_requests,
+                )
+            )
         # Every page of this batch is allocated by now; see
         # `KvCacheConnectorWorker.get_allocation_fence`.
         self._allocation_fence = getattr(kv_cache_manager, "wait_allocation_fences", None)
