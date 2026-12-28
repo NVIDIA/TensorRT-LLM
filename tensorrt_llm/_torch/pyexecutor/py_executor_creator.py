@@ -51,7 +51,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (KvCacheConnectorAdmissionConfig,
                                               StoreHostDonorConfig)
 
-    from ..model_config import ModelConfig
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
 from ..attention.backends.fp4_mla.config import \
@@ -985,7 +984,7 @@ def _load_guided_decoding_tokenizer(llm_args: TorchLlmArgs,
 def _load_config_and_create_checkpoint_loader(
     llm_args: TorchLlmArgs,
     checkpoint_dir: Optional[str] = None
-) -> tuple[TorchLlmArgs, "BaseCheckpointLoader", "ModelConfig"]:
+) -> tuple[TorchLlmArgs, "BaseCheckpointLoader", bool]:
     torch.cuda.set_per_process_memory_fraction(1.0)
     checkpoint_loader = construct_checkpoint_loader(
         llm_args.checkpoint_loader,
@@ -997,7 +996,7 @@ def _load_config_and_create_checkpoint_loader(
     )
     llm_args, config = ModelLoader.load_config_with_defaults(
         checkpoint_dir, llm_args, checkpoint_loader)
-    return llm_args, checkpoint_loader, config
+    return llm_args, checkpoint_loader, config.is_generation
 
 
 def create_encoder_executor(
@@ -1166,10 +1165,10 @@ def _create_py_executor(
     skip_est = os.environ.get("TRTLLM_SKIP_KV_CACHE_ESTIMATION", '0') == '1'
     with timing_metric("config_and_checkpoint_loader_initialization_seconds",
                        creation_metrics):
-        llm_args, checkpoint_loader, loaded_config = _load_config_and_create_checkpoint_loader(
+        llm_args, checkpoint_loader, is_generation = _load_config_and_create_checkpoint_loader(
             llm_args, checkpoint_dir)
 
-    if not loaded_config.is_generation:
+    if not is_generation:
         return _create_scheduled_encoder_executor(llm_args,
                                                   checkpoint_dir,
                                                   checkpoint_loader,
@@ -1423,11 +1422,9 @@ def _create_py_executor(
     _startup_timer.mark_initialization("configuration_and_distributed_init")
     mem_monitor = _ExecutorMemoryMonitor()
 
-    if not loaded_config.is_encoder_decoder:
-        # The first step of the decoder warmup needs flashinfer's sampling
-        # kernels. Their nvcc build does not use the model, so it runs while
-        # the model loads.
-        start_sampling_module_build()
+    # The first step of the decoder warmup needs flashinfer's sampling kernels.
+    # Their nvcc build does not use the model, so it runs while the model loads.
+    start_sampling_module_build()
 
     @contextmanager
     def allocation_scope(current_stage: ExecutorMemoryType):

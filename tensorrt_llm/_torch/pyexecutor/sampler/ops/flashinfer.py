@@ -32,6 +32,7 @@ probabilities (except ``top_k_mask_logits_op``, which preserves
 """
 
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
@@ -469,6 +470,7 @@ def _build_sampling_module() -> None:
 
 
 def _build_sampling_module_in_background(device: int) -> None:
+    start = time.perf_counter()
     try:
         torch.cuda.set_device(device)
         flashinfer.sampling.get_sampling_module()
@@ -477,6 +479,10 @@ def _build_sampling_module_in_background(device: int) -> None:
             "flashinfer sampling module background build failed; the warmup "
             f"builds it again. {type(e).__name__}: {e}"
         )
+        return
+    logger.info(
+        f"flashinfer sampling module background build done in {time.perf_counter() - start:.1f}s"
+    )
 
 
 def start_sampling_module_build() -> None:
@@ -485,6 +491,8 @@ def start_sampling_module_build() -> None:
     The build does not use the model, so it can run while the model loads.
     ``warmup_sampling_module`` waits for it. After a thread starts, later calls
     do nothing. If the thread cannot start, the warmup builds the module.
+    If the executor creation fails, the build continues. Its nvcc jobs can
+    continue after the process exits.
     """
     global _sampling_module_build
     if (
@@ -496,6 +504,8 @@ def start_sampling_module_build() -> None:
     try:
         build = threading.Thread(
             target=_build_sampling_module_in_background,
+            # A new thread starts on CUDA device 0. Thus the thread gets the
+            # current device of the caller.
             args=(torch.cuda.current_device(),),
             name="flashinfer-sampling-build",
             daemon=True,

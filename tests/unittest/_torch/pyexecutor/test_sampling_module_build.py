@@ -44,12 +44,20 @@ class _FakeSamplingModule:
 
 @pytest.fixture
 def fake_cuda_devices(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """CUDA device 3 is current. Returns the devices that ``torch.cuda.set_device`` was called with."""
+    """CUDA device 3 is current on the test's thread, and device 0 on other threads.
+
+    Returns the devices that the code passes to ``torch.cuda.set_device``.
+    """
     devices: list[int] = []
+    test_thread = threading.current_thread()
     monkeypatch.setattr(flashinfer_ops, "IS_FLASHINFER_AVAILABLE", True)
     monkeypatch.setattr(flashinfer_ops, "_sampling_module_build", None)
     monkeypatch.setattr(flashinfer_ops.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(flashinfer_ops.torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(
+        flashinfer_ops.torch.cuda,
+        "current_device",
+        lambda: 3 if threading.current_thread() is test_thread else 0,
+    )
     monkeypatch.setattr(flashinfer_ops.torch.cuda, "set_device", devices.append)
     return devices
 
@@ -64,7 +72,7 @@ def module(
     ``monkeypatch`` restores the real bindings.
     """
     fake = _FakeSamplingModule()
-    monkeypatch.setattr(flashinfer_ops, "flashinfer", SimpleNamespace(sampling=fake), raising=False)
+    monkeypatch.setattr(flashinfer_ops, "flashinfer", SimpleNamespace(sampling=fake))
     yield fake
     fake.release.set()
     build = flashinfer_ops._sampling_module_build
@@ -107,8 +115,10 @@ def test_warmup_waits_for_the_background_build(
 
 
 def test_warmup_builds_again_after_a_failed_background_build(
-    module: _FakeSamplingModule,
+    monkeypatch: pytest.MonkeyPatch, module: _FakeSamplingModule
 ) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(flashinfer_ops.logger, "warning", warnings.append)
     module.fail_first = True
     module.release.set()
 
@@ -118,6 +128,7 @@ def test_warmup_builds_again_after_a_failed_background_build(
     build = flashinfer_ops._sampling_module_build
     assert build is not None and not build.is_alive()
     assert module.calls == ["flashinfer-sampling-build", threading.current_thread().name]
+    assert len(warnings) == 1 and "background build failed" in warnings[0]
 
 
 def test_warmup_builds_the_module_if_the_background_build_cannot_start(

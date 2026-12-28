@@ -52,9 +52,6 @@ from tensorrt_llm.quantization import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
-# The loaded config of a decoder-only generation model.
-_GENERATION_CONFIG = SimpleNamespace(is_generation=True, is_encoder_decoder=False)
-
 
 def test_executor_creation_stage_metric_names_are_descriptive():
     """Verify executor creation stages use the expected public metric names."""
@@ -339,7 +336,6 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
-    loaded_config: SimpleNamespace = _GENERATION_CONFIG,
     call_log: list[str] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
@@ -362,7 +358,6 @@ def _run_create_py_executor(
         ctx_chunk_configs: Optional list that receives the executor chunk config.
         kv_cache_creator_cls: Mock cache creator, including optional capacity estimation.
         is_mla_model: Whether the model uses MLA.
-        loaded_config: Model config that the mocked config loader returns.
         call_log: Optional list that receives the calls of
             ``start_sampling_module_build`` and ``ModelEngine``, in order.
 
@@ -392,7 +387,7 @@ def _run_create_py_executor(
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda llm_args, checkpoint_dir: (llm_args, None, loaded_config),
+        lambda llm_args, checkpoint_dir: (llm_args, None, True),
     )
     monkeypatch.setattr(
         py_executor_creator,
@@ -531,28 +526,20 @@ def test_encoder_reuse_override_syncs_config_and_runtime(
     assert runtime_reuse is expected_reuse
 
 
-@pytest.mark.parametrize("is_encoder_decoder", [False, True])
 def test_sampling_module_build_starts_before_the_model_engine(
-    monkeypatch: pytest.MonkeyPatch, is_encoder_decoder: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A decoder-only model starts the sampling module build before its model engine.
-
-    An encoder-decoder model does not start the build.
-    """
+    """A generation model starts the sampling module build before its model engine."""
     calls: list[str] = []
     _run_create_py_executor(
         monkeypatch,
         sm_version=90,
         kv_cache_quant_algo=QuantAlgo.NO_QUANT,
         is_mla_model=False,
-        loaded_config=SimpleNamespace(is_generation=True, is_encoder_decoder=is_encoder_decoder),
         call_log=calls,
     )
 
-    if is_encoder_decoder:
-        assert calls == ["ModelEngine"]
-    else:
-        assert calls == ["start_sampling_module_build", "ModelEngine"]
+    assert calls == ["start_sampling_module_build", "ModelEngine"]
 
 
 def test_non_generation_model_starts_no_sampling_module_build(
@@ -564,11 +551,7 @@ def test_non_generation_model_starts_no_sampling_module_build(
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda llm_args, checkpoint_dir: (
-            llm_args,
-            None,
-            SimpleNamespace(is_generation=False, is_encoder_decoder=False),
-        ),
+        lambda llm_args, checkpoint_dir: (llm_args, None, False),
     )
     monkeypatch.setattr(
         py_executor_creator,
@@ -791,7 +774,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
-        lambda args, checkpoint_dir: (args, None, _GENERATION_CONFIG),
+        lambda args, checkpoint_dir: (args, None, True),
     )
     monkeypatch.setattr(py_executor_creator, "start_sampling_module_build", lambda: None)
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
