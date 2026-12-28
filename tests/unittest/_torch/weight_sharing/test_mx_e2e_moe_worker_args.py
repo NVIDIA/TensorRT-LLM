@@ -228,26 +228,30 @@ def _moe_row(tp_size: int, moe_ep_size: int = 1) -> MxE2ECase:
 
 
 def _final_manifests(
-    tp_size: int, expert_shapes: tuple[tuple[int, ...], ...] | None
+    tp_size: int,
+    expert_shapes: tuple[tuple[int, ...], ...] | None,
+    expert_dtype: str = "torch.bfloat16",
 ) -> dict[tuple[str, str, int], WeightManifest]:
     """Final manifests of every role and rank: a dense tensor plus two layers of routed experts."""
     layers = () if expert_shapes is None else (0, 1)
-    shapes = {"model.embed_tokens.weight": (16, 32)}
+    tensors = {"model.embed_tokens.weight": ((16, 32), "torch.bfloat16")}
     for layer in layers:
         prefix = f"model.layers.{layer}.mlp.experts.backend."
-        shapes[prefix + "w3_w1_weight"], shapes[prefix + "w2_weight"] = expert_shapes
+        w3_w1_shape, w2_shape = expert_shapes
+        tensors[prefix + "w3_w1_weight"] = (w3_w1_shape, expert_dtype)
+        tensors[prefix + "w2_weight"] = (w2_shape, expert_dtype)
     entries = tuple(
         WeightManifestEntry(
             fqn=fqn,
             kind="param",
-            dtype="torch.bfloat16",
+            dtype=dtype,
             shape=shape,
             stride=(),
             storage_offset=0,
             nbytes=0,
             sha256="0",
         )
-        for fqn, shape in sorted(shapes.items())
+        for fqn, (shape, dtype) in sorted(tensors.items())
     )
     manifest = WeightManifest(
         manifest_format_version=1,
@@ -307,6 +311,42 @@ def test_moe_partition_rejects_a_partition_the_row_did_not_name(
             _moe_row(2, moe_ep_size),
             _final_manifests(2, realized_shapes),
             _checkpoint(tmp_path, config),
+        )
+
+
+def _packed_mxfp4(shapes: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, ...], ...]:
+    """The uint8 shapes of MXFP4 expert weights, which hold two FP4 values per byte."""
+    return tuple((*shape[:-1], shape[-1] // 2) for shape in shapes)
+
+
+@pytest.mark.parametrize(
+    "tp_size, moe_ep_size, expert_shapes",
+    [
+        pytest.param(1, 1, _TP1_SHAPES, id="tp1"),
+        pytest.param(2, 1, _MOE_TP2_SHAPES, id="moe-tp2"),
+        pytest.param(2, 2, _MOE_EP2_SHAPES, id="moe-ep2"),
+    ],
+)
+def test_moe_partition_counts_two_values_per_byte_of_mxfp4_experts(
+    tmp_path: Path,
+    tp_size: int,
+    moe_ep_size: int,
+    expert_shapes: tuple[tuple[int, ...], ...],
+) -> None:
+    """An MXFP4 expert weight, as DeepSeek-V4 realizes on SM90, holds half of its columns."""
+    assert_moe_partition(
+        _moe_row(tp_size, moe_ep_size),
+        _final_manifests(tp_size, _packed_mxfp4(expert_shapes), expert_dtype="torch.uint8"),
+        _checkpoint(tmp_path, _MOE_CONFIGS["deepseek"]),
+    )
+
+
+def test_moe_partition_rejects_mxfp4_experts_with_unpacked_columns(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="did not realize MoE EP 1 x MoE TP 1"):
+        assert_moe_partition(
+            _moe_row(1),
+            _final_manifests(1, _TP1_SHAPES, expert_dtype="torch.uint8"),
+            _checkpoint(tmp_path, _MOE_CONFIGS["deepseek"]),
         )
 
 

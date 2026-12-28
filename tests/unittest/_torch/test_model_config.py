@@ -502,6 +502,172 @@ def test_deepseek_v4_mtp_layers_take_the_routed_moe_layout_of_their_mtp_block(
         assert (experts.quant_algo, experts.group_size) == layout, layer_idx
 
 
+# The inline quantization config of DeepSeek-V4-Flash.
+_DEEPSEEK_V4_INLINE_FP8 = {
+    "activation_scheme": "dynamic",
+    "fmt": "e4m3",
+    "quant_method": "fp8",
+    "scale_fmt": "ue8m0",
+    "weight_block_size": [128, 128],
+}
+
+
+@pytest.mark.parametrize(
+    "quantization_config, expert_dtype, expected",
+    [
+        pytest.param(_DEEPSEEK_V4_INLINE_FP8, "fp4", "mxfp4", id="fp8-fp4-experts"),
+        pytest.param(_DEEPSEEK_V4_INLINE_FP8, "fp8", None, id="fp8-fp8-experts"),
+        pytest.param(_DEEPSEEK_V4_INLINE_FP8, None, None, id="fp8-no-expert-dtype"),
+        pytest.param(
+            {**_DEEPSEEK_V4_INLINE_FP8, "producer": {"name": "modelopt"}},
+            "fp4",
+            None,
+            id="modelopt",
+        ),
+    ],
+)
+def test_deepseek_v4_config_json_declares_mxfp4_experts_only_in_deepseeks_fp8_format(
+    quantization_config: dict, expert_dtype: str | None, expected: str | None
+) -> None:
+    pretrained_config = types.SimpleNamespace()
+    if expert_dtype is not None:
+        pretrained_config.expert_dtype = expert_dtype
+
+    assert (
+        ModelConfig._declared_deepseek_v4_routed_moe_layout(pretrained_config, quantization_config)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "first_expert_dtype, declared_layout, expected",
+    [
+        pytest.param(None, "mxfp4", (QuantAlgo.W4A16_MXFP4, 32), id="no-shard-declared-mxfp4"),
+        pytest.param(None, None, None, id="no-shard-nothing-declared"),
+        # A shard header decides, also against the declared format.
+        pytest.param("F8_E4M3", "mxfp4", None, id="fp8-header-declared-mxfp4"),
+        pytest.param("I8", None, (QuantAlgo.W4A16_MXFP4, 32), id="mxfp4-header"),
+    ],
+)
+def test_deepseek_v4_declared_routed_moe_layout_applies_only_without_a_shard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_expert_dtype: str | None,
+    declared_layout: str | None,
+    expected: tuple[QuantAlgo, int] | None,
+) -> None:
+    """A checkpoint directory without weight shards, as on a ModelExpress receiver, takes
+    the declared routed-expert format; a shard header overrides it."""
+    from tensorrt_llm._torch import model_config as model_config_module
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: 90)
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    _write_routed_expert_blocks(tmp_path, {"layers.0": first_expert_dtype or "I8"}, [2048, 2048])
+    if first_expert_dtype is None:
+        # The index still names the shard.
+        for shard in tmp_path.glob("*.safetensors"):
+            shard.unlink()
+
+    layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
+        types.SimpleNamespace(num_hidden_layers=2),
+        str(tmp_path),
+        moe_impl_request("CUTLASS"),
+        None,
+        declared_layout=declared_layout,
+    )
+
+    if expected is None:
+        assert layer_quant_config is None
+    else:
+        assert sorted(layer_quant_config) == [f"model.layers.{i}.mlp.experts" for i in range(2)]
+        for experts in layer_quant_config.values():
+            assert (experts.quant_algo, experts.group_size) == expected
+
+
+_DEEPSEEK_V4_MIXED_PRECISION_FILE = {
+    "producer": {"name": "modelopt"},
+    "quantization": {
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {
+            "layers.0.ffn.experts.0.w1": {"quant_algo": "NVFP4", "group_size": 16}
+        },
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "quantization_config, hf_quant_config, expert_dtype, expected",
+    [
+        pytest.param(
+            _DEEPSEEK_V4_INLINE_FP8,
+            None,
+            "fp4",
+            {(QuantAlgo.W4A16_MXFP4, 32)},
+            id="fp8-fp4-experts",
+        ),
+        pytest.param(_DEEPSEEK_V4_INLINE_FP8, None, "fp8", None, id="fp8-fp8-experts"),
+        pytest.param(_DEEPSEEK_V4_INLINE_FP8, None, None, None, id="fp8-no-expert-dtype"),
+        pytest.param(
+            _DEEPSEEK_V4_INLINE_FP8,
+            _DEEPSEEK_V4_MIXED_PRECISION_FILE,
+            "fp4",
+            {(QuantAlgo.NVFP4, 16)},
+            id="modelopt-mixed-precision-file",
+        ),
+        pytest.param(
+            {"producer": {"name": "modelopt"}, "quant_algo": "FP8_BLOCK_SCALES"},
+            None,
+            "fp4",
+            None,
+            id="inline-modelopt",
+        ),
+    ],
+)
+def test_deepseek_v4_checkpoint_without_shards_takes_the_expert_format_of_its_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quantization_config: dict,
+    hf_quant_config: dict | None,
+    expert_dtype: str | None,
+    expected: set[tuple[QuantAlgo, int]] | None,
+) -> None:
+    """A checkpoint directory with only its metadata, as on a ModelExpress receiver, builds
+    MXFP4 experts only when DeepSeek's own FP8 config declares `expert_dtype: fp4`."""
+    from tensorrt_llm._torch import model_config as model_config_module
+    from tensorrt_llm._torch.configs.deepseekv4 import DeepseekV4Config
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: 90)
+    monkeypatch.setattr(model_config_module, "is_sm_100f", lambda sm_version=None: False)
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    fields = {} if expert_dtype is None else {"expert_dtype": expert_dtype}
+    pretrained_config = DeepseekV4Config(
+        architectures=["DeepseekV4ForCausalLM"],
+        num_hidden_layers=2,
+        compress_ratios=[0, 4],
+        quantization_config=deepcopy(quantization_config),
+        **fields,
+    )
+    monkeypatch.setattr(
+        model_config_module, "load_pretrained_config", lambda *args, **kwargs: pretrained_config
+    )
+    if hf_quant_config is not None:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps(hf_quant_config))
+    _write_routed_expert_blocks(tmp_path, {"layers.0": "I8"})
+    for shard in tmp_path.glob("*.safetensors"):
+        shard.unlink()
+
+    model_config = ModelConfig.from_pretrained(str(tmp_path))
+
+    assert model_config.moe_backend == "CUTLASS"
+    layer_quant_config = model_config.quant_config_dict
+    if expected is None:
+        assert layer_quant_config is None
+    else:
+        assert {
+            (config.quant_algo, config.group_size) for config in layer_quant_config.values()
+        } == (expected)
+
+
 @pytest.mark.parametrize("sidecar", [True, False], ids=["modelopt-file", "modelopt-inline"])
 def test_deepseek_v41_nvfp4_checkpoint_quantization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: bool
