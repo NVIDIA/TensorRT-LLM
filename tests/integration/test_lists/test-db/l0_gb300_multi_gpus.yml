@@ -322,4 +322,4 @@ l0_gb300_multi_gpus:
       stage: post_merge
       backend: cpp
   tests:
-  - cpp/test_unit_tests.py::test_kvcm_v1_fabric[103]
+  - cpp/test_unit_tests.py::test_unit_tests[kvcm_v1_fabric-103]

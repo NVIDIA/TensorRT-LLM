@@ -20,7 +20,7 @@ These tests validate the pure-Python scheduler logic using real LlmRequest
 objects (from C++ bindings) and mock KV cache managers, without requiring
 GPU. They are aligned with the C++ scheduler unit tests in:
   - cpp/tests/unit_tests/batch_manager/microBatchSchedulerTest.cpp
-  - cpp/tests/unit_tests/batch_manager/capacitySchedulerTest.cpp
+  - cpp/tests/unit_tests/kvcm_v1/capacitySchedulerTest.cpp
 """
 
 from dataclasses import dataclass, field

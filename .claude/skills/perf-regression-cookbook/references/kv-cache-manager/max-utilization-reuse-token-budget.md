@@ -70,7 +70,7 @@ failed_prs: []
   `reusableBlocksAllocated`.
 - **Prevention/guard:** PR #15066 added
   `TEST(KVCacheManagerReuseAccountingTest, NeededBlocksOneStepCreditsFreeCachedReuseInTokenBudget)`
-  in `cpp/tests/unit_tests/batch_manager/kvCacheManagerTest.cpp`, pinning
+  in `cpp/tests/unit_tests/kvcm_v1/kvCacheManagerTest.cpp`, pinning
   that free cached blocks count toward the token budget. Gap: no perf-CI
   bar compares admitted context batch size across scheduler policies for a
   reuse-heavy workload, which would have caught the serialization directly.
