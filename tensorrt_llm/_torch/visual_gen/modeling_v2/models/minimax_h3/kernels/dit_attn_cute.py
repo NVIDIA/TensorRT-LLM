@@ -65,6 +65,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             make_fake_tensor,
         )
         from cutlass.cutlass_dsl import T, dsl_user_op
+        from cutlass.experimental import primitives as prims
         from cutlass.pipeline import NamedBarrier
         from cutlass.utils import SmemAllocator, TmemAllocator
         from cutlass.utils import blackwell_helpers as bw
@@ -794,7 +795,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
                 )
             drain_ring(v_empty, n_tiles)
 
-            NamedBarrier(1, 288).arrive_and_wait()
+            prims.barrier_cta_sync(1, thread_count=288)
             if cutlass.const_expr(fixed_anchor):
                 with cute.arch.elect_one():
                     retry = Int32(0)
@@ -970,7 +971,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             retry_warp = cute.arch.vote_any_sync(row_bad)
             with cute.arch.elect_one():
                 warp_flags[warp] = Int32(retry_warp)
-        NamedBarrier(1, 288).arrive()
+        prims.barrier_cta_arrive(1, 288)
 
     @cute.jit
     def pass1_body(
