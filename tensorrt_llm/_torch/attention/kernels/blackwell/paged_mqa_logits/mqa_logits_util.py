@@ -15,7 +15,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.memory import SmemAllocator
-from cutlass.pipeline import NamedBarrier
+from cutlass.pipeline import NamedBarrier, PipelineState
 
 
 @dsl_user_op
@@ -29,6 +29,34 @@ def fence_tma_readers(*, loc=None, ip=None) -> None:
     """Order every lane's shared loads before the signaling lane releases a TMA slot."""
     cute.arch.fence_view_async_shared(loc=loc, ip=ip)
     cute.arch.sync_warp(loc=loc, ip=ip)
+
+
+class KVScaleRing:
+    """Batch the reader fences for scales without delaying the release of the larger KV tiles."""
+
+    def __init__(self, kv_stages: int, block_kv: int, head_dim: int, tile_n: int):
+        # These three-stage layouts fit 15 extra 512-byte scale tiles per group.
+        # Other layouts keep one scale tile and one fence per KV stage.
+        self.fence_interval = (
+            16 if kv_stages == 3 and block_kv == head_dim == 128 and 64 <= tile_n <= 256 else 1
+        )
+        # Releasing tile i lets TMA load tile i + kv_stages. For a batch starting at j,
+        # TMA must wait for the release of j + fence_interval - 1 before overwriting scale j.
+        # All lanes fence their reads before that release, which protects the entire batch.
+        self.num_stages = kv_stages + self.fence_interval - 1
+
+    @dsl_user_op
+    def index(self, state: PipelineState, *, loc=None, ip=None) -> Int32:
+        if self.fence_interval == 1:
+            return state.index
+        return state.count % self.num_stages
+
+    @cute.jit
+    def fence_readers(self, count: Int32):
+        if cutlass.const_expr(self.fence_interval == 1):
+            fence_tma_readers()
+        elif count % self.fence_interval == self.fence_interval - 1:
+            fence_tma_readers()
 
 
 @dataclass(frozen=True)
