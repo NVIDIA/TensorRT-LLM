@@ -262,44 +262,52 @@ def test_prefetch_reserves_pages_and_waits_for_more_free_blocks() -> None:
         make_gen_request(0),
         make_gen_request(1),
         _gen(2, DISAGG_GEN_TRANS_IN_PROGRESS),
-        make_disagg_request(3),
+        make_disagg_request(3, prompt_len=512),
+        make_disagg_request(4, prompt_len=128),
     ]
-    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 6, 2]
-    for _ in range(2):
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 6, 4, 4, 2]
+    for expected_reads in (2, 3):
         out = sched.schedule_request(requests, set())
         assert ids(out.generation_requests) == [0, 1]
         assert not out.fitting_disagg_gen_init_requests
+        assert manager.num_free_gpu_blocks.call_count == expected_reads
     manager.prepare_disagg_gen_init.assert_called_once_with(requests[3])
     requests[3].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
     out = sched.schedule_request(requests, set())
-    assert ids(out.fitting_disagg_gen_init_requests) == [3]
+    assert ids(out.fitting_disagg_gen_init_requests) == [3, 4]
 
 
 def test_prefetch_retries_growth_without_more_free_blocks() -> None:
     manager = make_kv_cache_manager()
-    manager.prefetch_growth_fits.side_effect = [False, True]
-    sched = make_scheduler(manager, max_batch_size=1)
-    sched.set_prefetch_batch_size(1)
-    requests = [make_gen_request(0), make_disagg_request(1)]
-    for _ in range(_OOP_GATE_MAX_SKIP):
-        assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
-    manager.prepare_disagg_gen_init.assert_called_once_with(requests[1])
-    assert ids(sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests) == [1]
+    manager.prefetch_growth_fits.side_effect = [False, False, True]
+    sched = make_scheduler(manager, max_batch_size=4)
+    sched.set_prefetch_batch_size(4)
+    running = [make_gen_request(i) for i in range(4)]
+    waiting = [make_disagg_request(i) for i in range(4, 8)]
+    requests = [*running, *waiting]
+    for step in range(_OOP_GATE_MAX_SKIP + 1):
+        out = sched.schedule_request(requests, set())
+        assert not out.fitting_disagg_gen_init_requests
+        attempts = 1 if step < _OOP_GATE_MAX_SKIP else 2
+        assert manager.prepare_disagg_gen_init.call_count == attempts
+        assert manager.num_free_gpu_blocks.call_count == step + 1 + attempts
+    assert manager.prepare_disagg_gen_init.call_args.args[0] is waiting[0]
+    # The next request can start immediately when the head leaves.
+    out = sched.schedule_request([*running, waiting[1]], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [5]
 
 
-def test_gpu_rejection_does_not_block_a_smaller_prefetch() -> None:
+def test_prefetch_skip_preserves_earlier_admissions_and_later_decodes() -> None:
     manager = make_kv_cache_manager()
     sched = make_scheduler(manager, max_batch_size=2)
     sched.set_prefetch_batch_size(2)
-    large, small = make_disagg_request(2, prompt_len=512), make_disagg_request(3, prompt_len=128)
-    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 4, 4]
-    requests = [make_gen_request(0), make_gen_request(1), large, small]
-    first = sched.schedule_request(requests, set())
-    assert ids(first.fitting_disagg_gen_init_requests) == [3]
-    large.set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
-    small.state_value = DISAGG_GEN_TRANS_IN_PROGRESS
-    assert not sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests
+    manager.num_free_gpu_blocks.side_effect = [8, 5, 5, 1]
+    waiting = [make_disagg_request(i) for i in range(2, 5)]
+    out = sched.schedule_request([make_gen_request(0), *waiting, make_gen_request(1)], set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [2]
+    assert ids(out.generation_requests) == [0, 1]
     assert manager.prepare_disagg_gen_init.call_count == 2
+    waiting[1].set_prepopulated_prompt_len.assert_called_once_with(0, manager.tokens_per_block)
 
 
 def test_prefetch_stops_after_failed_preparation_for_this_pass_only() -> None:
@@ -316,7 +324,7 @@ def test_prefetch_stops_after_failed_preparation_for_this_pass_only() -> None:
     assert ids(sched.schedule_request(requests, set()).fitting_disagg_gen_init_requests) == [2, 3]
 
 
-def test_prefetch_bounds_bypass_under_continuous_arrivals() -> None:
+def test_oldest_receive_takes_the_next_regular_seat_under_continuous_arrivals() -> None:
     # Three decodes, a landed receive and a retiring request leave 106 blocks.
     # The oldest needs 104. Only the younger receives leave four blocks free.
     free = 106
@@ -345,48 +353,13 @@ def test_prefetch_bounds_bypass_under_continuous_arrivals() -> None:
     first, second = make_disagg_request(6), make_disagg_request(7)
     full = [*running, retiring, _gen(4, landed), oldest]
     out = sched.schedule_request([*full, first, second], set())
-    assert ids(out.fitting_disagg_gen_init_requests) == [6]
-    # One decode retires and the smaller receive fills its place.
-    free += 100
-    full = [*running, retiring, _gen(6, landed), oldest]
-    followers = [second, make_disagg_request(8)]
-    out = sched.schedule_request([*full, *followers], set())
     assert not out.fitting_disagg_gen_init_requests
-    assert manager.prepare_disagg_gen_init.call_count == 2
-    # The next vacancy belongs to the oldest request, regardless of its retry threshold.
-    free += 100
-    out = sched.schedule_request([*running, retiring, oldest, *followers], set())
+    manager.prepare_disagg_gen_init.assert_called_once_with(oldest)
+    # A regular seat does not require the prefetch reserve or a higher free block count.
+    out = sched.schedule_request(
+        [*running, retiring, oldest, first, second, make_disagg_request(8)], set()
+    )
     assert ids(out.fitting_disagg_gen_init_requests) == [5]
-
-
-def test_bypass_survives_retries_and_clears_when_requests_leave() -> None:
-    manager = make_kv_cache_manager()
-    sched = make_scheduler(manager, max_batch_size=3)
-    sched.set_prefetch_batch_size(3)
-    running = [make_gen_request(i) for i in range(3)]
-    first, second = make_disagg_request(3), make_disagg_request(4)
-    later = make_disagg_request(6)
-    # Both older requests lose a turn to the same smaller receive.
-    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 1, 5, 4]
-    out = sched.schedule_request([*running, first, second, make_disagg_request(5)], set())
-    assert ids(out.fitting_disagg_gen_init_requests) == [5]
-    # Cancel the first. A new growth rejection must not reset the second's priority.
-    manager.num_free_gpu_blocks.side_effect = [6, 4]
-    manager.prefetch_growth_fits.return_value = False
-    out = sched.schedule_request([*running, second, later], set())
-    assert not out.fitting_disagg_gen_init_requests
-    # A failed prepare clears the GPU floor. The next GPU rejection still cannot allow a bypass.
-    manager.num_free_gpu_blocks.side_effect = [7, 7, 1]
-    manager.prepare_disagg_gen_init.side_effect = [False, True]
-    for _ in range(2):
-        out = sched.schedule_request([*running, second, later], set())
-        assert not out.fitting_disagg_gen_init_requests
-    sched.schedule_request(running, set())
-    manager.prepare_disagg_gen_init.side_effect = [True, True]
-    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 4]
-    manager.prefetch_growth_fits.return_value = True
-    out = sched.schedule_request([*running, make_disagg_request(4), later], set())
-    assert ids(out.fitting_disagg_gen_init_requests) == [6]
 
 
 def test_adp_padding_keeps_the_last_regular_receive_seat() -> None:

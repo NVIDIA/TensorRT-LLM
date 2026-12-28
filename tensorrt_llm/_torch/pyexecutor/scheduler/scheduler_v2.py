@@ -955,8 +955,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prefetch_batch_size = min(batch_size, self.max_num_requests)
         # Map each rejected request to its free block count and next retry iteration.
         self._prefetch_floors: dict[int, tuple[int, int]] = {}
-        # A retry can change the capacity limit without ending the wait.
-        self._bypassed_prefetch_ids: set[int] = set()
 
     def _free_prefetch_seats(self, active_requests: RequestList) -> int:
         """Count regular receive seats and discard retry limits for requests that left GEN_INIT."""
@@ -967,13 +965,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._context_init_state_value,
             self._encoder_init_state_value,
         )
-        if self._prefetch_floors or self._bypassed_prefetch_ids:
+        if self._prefetch_floors:
             waiting = {
                 req.py_request_id
                 for req in active_requests
                 if req.state_value == self._disagg_gen_init_state_value
             }
-            self._bypassed_prefetch_ids.intersection_update(waiting)
             for rid in self._prefetch_floors.keys() - waiting:
                 del self._prefetch_floors[rid]
         # Padding consumes KV and forward budget but has its own reserved slot.
@@ -1526,7 +1523,6 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         seats = None
         prefetch_closed = False
-        skipped_prefetch_ids: list[int] | None = None
         if self._prefetch_batch_size:
             # Running decodes keep their seats. A stable sort preserves arrival order.
             received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
@@ -1709,19 +1705,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                         req_it += 1
                         continue
                     action = self._try_prefetch(req, budget, active_requests)
-                    if action is ScheduleAction.SKIP:
-                        rid = req.py_request_id
-                        if rid not in self._prefetch_floors or rid in self._bypassed_prefetch_ids:
-                            prefetch_closed = True
-                        else:
-                            if skipped_prefetch_ids is None:
-                                skipped_prefetch_ids = []
-                            skipped_prefetch_ids.append(rid)
-                    elif action is ScheduleAction.SCHEDULED and skipped_prefetch_ids:
-                        # Allow one smaller receive past each GPU rejection. More could
-                        # keep every regular seat occupied and starve the waiting requests.
-                        self._bypassed_prefetch_ids.update(skipped_prefetch_ids)
-                        prefetch_closed = True
+                    # Stop at the first blocked prefetch so later requests cannot repeat
+                    # the same capacity check or consume the next free seat.
+                    prefetch_closed = action is ScheduleAction.SKIP
                 else:
                     action, _ = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:
