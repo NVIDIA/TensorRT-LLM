@@ -8630,6 +8630,7 @@ def _make_overlap_logits_executor(
     *,
     world_size: int = 1,
     enable_batch_waiting: bool = False,
+    stage_responses: bool = False,
 ) -> PyExecutor:
     """Build a minimal overlap PyExecutor on top of make_partial_executor,
     keeping retirement, error/group teardown, response/logits building,
@@ -8690,7 +8691,6 @@ def _make_overlap_logits_executor(
                 "_resource_governor_enabled",
                 "_packed_sync_enabled",
                 "_stage_timing",
-                "_stage_responses_enabled",
                 "client_io_during_gpu_wait",
                 "_fetch_may_block",
                 "_event_loop_completed",
@@ -8700,6 +8700,7 @@ def _make_overlap_logits_executor(
                 "has_previous_draft_tokens",
             )
         },
+        _stage_responses_enabled=stage_responses,
         _staged_responses=[],
         _staged_retirements=[],
         _loop_iteration=0,
@@ -8819,25 +8820,41 @@ def _run_single_overlap_step(
 
 
 @pytest.mark.parametrize(
-    ("req1_end_id", "expected_req1_tokens"),
-    [(31, [11, 12, 13]), (11, [11])],
-    ids=["multi_token", "unexpected_end_id_stop"],
+    ("streaming", "req1_max_tokens", "req1_end_id", "expected_req1_tokens"),
+    [
+        (True, 3, 31, [11, 12, 13]),
+        (True, 3, 11, [11]),
+        (False, 1, 31, [11]),
+    ],
+    ids=["multi_token", "unexpected_end_id_stop", "non_streaming_final_snapshot"],
 )
 def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
     monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    req1_max_tokens: int,
     req1_end_id: int,
     expected_req1_tokens: list[int],
 ) -> None:
-    """Retiring a ready context batch before a back-to-back prefill delivers its first token
-    before the second forward, drops an unexpectedly ended request from the scheduled decode
-    list, and keeps every streamed token paired with its generation logits."""
+    """Retiring a ready context batch before a back-to-back prefill flushes staged
+    first-token responses before the second forward, drops an unexpectedly ended request
+    from the scheduled decode list, and keeps every token paired with its generation logits
+    for both streaming chunks and final non-streaming snapshots."""
     from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
 
     TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
-    ex = _make_overlap_logits_executor()
-    req1 = _make_logits_request(1, max_new_tokens=3, streaming=True, end_id=req1_end_id)
-    req2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
-    token_plan = {1: expected_req1_tokens, 2: [21, 22, 23]}
+    ex = _make_overlap_logits_executor(stage_responses=True)
+    req1 = _make_logits_request(
+        1, max_new_tokens=req1_max_tokens, streaming=streaming, end_id=req1_end_id
+    )
+    # In the non-streaming case, stop req2 early via end_id=22 (max_new_tokens=5) so
+    # exclude_last_generation_logits stays True until _process_previous_batch(current_batch=None).
+    req2 = _make_logits_request(
+        2,
+        max_new_tokens=3 if streaming else 5,
+        streaming=streaming,
+        end_id=31 if streaming else 22,
+    )
+    token_plan = {1: expected_req1_tokens, 2: [21, 22, 23] if streaming else [21, 22]}
     next_idx = {1: 0, 2: 0}
     step_no = 0
     forward_calls = 0
@@ -8853,17 +8870,19 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
             ex.active_requests = [req1]
             batch.append_context_request(req1)
         elif step_no == 2:
-            # req1 has max_new_tokens=3, so after prefill it is GENERATION_IN_PROGRESS
-            # and legitimately scheduled for generation alongside req2's prefill.
+            # Only requests still in GENERATION_IN_PROGRESS are scheduled for decode;
+            # a length-limited max_new_tokens=1 request is already GENERATION_TO_COMPLETE.
             ex.active_requests.append(req2)
             batch.append_context_request(req2)
-            batch.append_generation_request(req1)
+            if req1.state == LlmRequestState.GENERATION_IN_PROGRESS:
+                batch.append_generation_request(req1)
         elif step_no == 3:
             if not req1.is_finished:
                 batch.append_generation_request(req1)
             batch.append_generation_request(req2)
         elif step_no == 4:
-            batch.append_generation_request(req2)
+            if streaming:
+                batch.append_generation_request(req2)
         elif step_no == 5:
             return batch, None
         else:
@@ -8917,22 +8936,32 @@ def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
 
     PyExecutor._executor_loop_overlap(ex)
 
-    stopped_on_first = req1_end_id == 11
+    stopped_on_first = req1_end_id == 11 or req1_max_tokens == 1
     assert req1_delivered_before_step2_fwd is True
     assert req1_terminated_before_step2_fwd is stopped_on_first
     assert step2_gen_ids_at_fwd == ([] if stopped_on_first else [1])
     for rid, expected_tokens in token_plan.items():
         responses = ex._response_channel.responses[rid]
-        assert len(responses) == len(expected_tokens)
-        emitted: list[int] = []
-        for i, resp in enumerate(responses):
-            chunk_tokens = list(resp.result.get_result().output_token_ids[0])
+        if streaming:
+            assert len(responses) == len(expected_tokens)
+            emitted: list[int] = []
+            for i, resp in enumerate(responses):
+                chunk_tokens = list(resp.result.get_result().output_token_ids[0])
+                logits = resp.result.generation_logits
+                assert logits is not None and logits.shape == (1, 1, 32)
+                assert torch.argmax(logits[0], dim=-1).tolist() == chunk_tokens
+                emitted.extend(chunk_tokens)
+                assert resp.result.is_final is (i == len(expected_tokens) - 1)
+            assert emitted == expected_tokens
+        else:
+            assert len(responses) == 1
+            resp = responses[0]
+            assert resp.result.is_final is True
+            out_tokens = list(resp.result.get_result().output_token_ids[0])
+            assert out_tokens == [1, 2, 3, 4] + expected_tokens
             logits = resp.result.generation_logits
-            assert logits is not None and logits.shape == (1, 1, 32)
-            assert torch.argmax(logits[0], dim=-1).tolist() == chunk_tokens
-            emitted.extend(chunk_tokens)
-            assert resp.result.is_final is (i == len(expected_tokens) - 1)
-        assert emitted == expected_tokens
+            assert logits is not None and logits.shape == (1, len(expected_tokens), 32)
+            assert torch.argmax(logits[0], dim=-1).tolist() == expected_tokens
 
 
 @pytest.mark.parametrize(
