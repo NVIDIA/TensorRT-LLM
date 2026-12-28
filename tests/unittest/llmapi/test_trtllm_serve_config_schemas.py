@@ -2276,12 +2276,28 @@ _DONOR_LATE_AUTO = {
             {"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO, "late_measured": {}},
             False,
         ),
-        ({"startup_size_per_node": "64GiB", "ssd_tier": _DONOR_SSD_TIER}, True),
         (
-            {"startup_size_per_node": "64GiB", "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0}},
+            {"startup_size_per_node": "64GiB", "protocol": "nvlink", "ssd_tier": _DONOR_SSD_TIER},
+            True,
+        ),
+        # An SSD tier serves EGM owners only.
+        ({"startup_size_per_node": "64GiB", "ssd_tier": _DONOR_SSD_TIER}, False),
+        (
+            {"startup_size_per_node": "64GiB", "protocol": "rdma", "ssd_tier": _DONOR_SSD_TIER},
             False,
         ),
-        ({"startup_size_per_node": "64GiB", "ssd_tier": {"root": "/ssd"}}, False),
+        (
+            {
+                "startup_size_per_node": "64GiB",
+                "protocol": "nvlink",
+                "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0},
+            },
+            False,
+        ),
+        (
+            {"startup_size_per_node": "64GiB", "protocol": "nvlink", "ssd_tier": {"root": "/ssd"}},
+            False,
+        ),
     ],
 )
 def test_store_host_donor_rules_match_runtime(

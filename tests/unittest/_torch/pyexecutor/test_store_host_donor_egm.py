@@ -101,7 +101,8 @@ class Driver:
                 driver.stores.append(self)
 
             def setup(self, config):
-                """setup(config) -> int; keys include enable_egm_store_pool and egm_numa_nodes."""
+                """setup(config) -> int; keys include enable_egm_store_pool, egm_numa_nodes and
+                ssd_egm_capacity_bytes."""
                 self.config = config
                 return driver.allocate(
                     int(config["egm_numa_nodes"]), int(config["global_segment_size"])
@@ -304,6 +305,33 @@ def test_owner_without_ssd_room_fails_startup_and_skips_a_late_lend(ssd_root, lo
     assert late not in donor._registrations and driver.calls == []
     missing = records(logs, f"{shd.EGM_TAG}_SSD_OWNER_MISSING")
     assert [m["action"] for m in missing] == ["fail", "skip"] and missing[0]["available"] == 4 * GIB
+
+
+def test_ssd_tier_sizes_a_late_segment_around_its_staging(ssd_root):
+    # 105 GiB free, 1 GiB headroom and 4 GiB staging: a 100 GiB segment is the
+    # largest the room check accepts, so the late sizing asks for it.
+    node = Node(numa_free=105 * GIB)
+    donor = make_donor([], node, Driver(node, {0: 10**15, 1: 10**15}), ssd_tier=ssd_root)
+    assert donor._egm_room(0, auto=False) == 100 * GIB
+
+
+def test_ssd_staging_defaults_to_mooncake_s_buffer(monkeypatch):
+    monkeypatch.delenv(shd.SSD_STAGING_ENV, raising=False)
+    assert shd.ssd_staging_bytes() == 1280 * 1024**2
+    assert shd.ssd_staging_bytes({shd.SSD_STAGING_ENV: str(GIB)}) == GIB
+
+
+def test_ssd_tier_needs_a_wheel_that_takes_the_reservation():
+    class Store:
+        def setup(self, config):
+            """setup(config); keys include enable_egm_store_pool and egm_numa_nodes."""
+
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes, grouped=False):
+            """batch_get_into_multi_buffers(self: S, k: list, p: list, s: list, g: bool) -> list"""
+
+    shd.egm_wheel_check(Store)
+    with pytest.raises(RuntimeError, match="ssd_egm_capacity_bytes"):
+        shd.egm_wheel_check(Store, ssd_tier=True)
 
 
 def test_ssd_tier_needs_egm():

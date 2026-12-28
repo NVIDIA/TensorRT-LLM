@@ -1005,11 +1005,13 @@ def _max_positional_args(method: Any) -> Optional[int]:
     return max(counts) if counts and name else None
 
 
-def egm_wheel_check(store_type: Any = None) -> None:
+def egm_wheel_check(store_type: Any = None, ssd_tier: bool = False) -> None:
     """Raise unless the Mooncake binding can allocate EGM segments and group loads.
 
     ``setup`` ignores dictionary keys it does not know, so only its docstring
-    tells a wheel with the EGM store pool from one without. An EGM load passes
+    tells a wheel with the EGM store pool from one without. With ``ssd_tier``
+    the wheel must also take ``ssd_egm_capacity_bytes``, or an owner would
+    ignore its SSD reservation. An EGM load passes
     ``batch_get_into_multi_buffers`` a fourth argument that groups its copies
     by segment, which a binding without it rejects only at the first load.
     """
@@ -1021,7 +1023,10 @@ def egm_wheel_check(store_type: Any = None) -> None:
                 f"{EGM_TAG}: protocol {EGM_PROTOCOL!r} needs the Mooncake Python bindings"
             ) from error
     doc = getattr(getattr(store_type, "setup", None), "__doc__", None) or ""
-    missing = [key for key in ("enable_egm_store_pool", "egm_numa_nodes") if key not in doc]
+    keys = ("enable_egm_store_pool", "egm_numa_nodes") + (
+        ("ssd_egm_capacity_bytes",) if ssd_tier else ()
+    )
+    missing = [key for key in keys if key not in doc]
     if missing:
         raise RuntimeError(
             f"{EGM_TAG}: protocol {EGM_PROTOCOL!r}, but this Mooncake wheel cannot allocate EGM "
@@ -1085,10 +1090,15 @@ class SsdTier:
     dram_per_node: int
 
 
+#: Mooncake's staging buffer per SSD owner when SSD_STAGING_ENV is unset
+#: (FileStorageConfig::local_buffer_size, 1280 MiB).
+SSD_STAGING_DEFAULT_BYTES = 1280 << 20
+
+
 def ssd_staging_bytes(environ: Optional[Mapping[str, str]] = None) -> int:
     """The staging bytes an SSD-tier owner allocates outside its segment."""
     text = ((os.environ if environ is None else environ).get(SSD_STAGING_ENV) or "").strip()
-    return int(text) if text.isdigit() else 0
+    return int(text) if text.isdigit() else SSD_STAGING_DEFAULT_BYTES
 
 
 def reserve_ssd_capacity(
@@ -1791,7 +1801,7 @@ class StoreHostDonor:
             # The latch sets MOONCAKE_STORE_BACKEND, which mooncake.store
             # reads when the wheel check first imports it.
             env = latch_egm_environment()
-            egm_wheel_check(_store_type(store_factory))
+            egm_wheel_check(_store_type(store_factory), ssd_tier=ssd_tier is not None)
             record = {
                 "rank": rank,
                 "local_rank": local_rank,
@@ -1916,7 +1926,9 @@ class StoreHostDonor:
                 # AUTO sizing lends nothing without a readable job bound.
                 return 0
             room = min(room, bound.room - self._late_process_reserve())
-        return max(0, room - self.local_buffer_size)
+        # An SSD-tier owner also allocates its staging buffer beside the segment.
+        staging = ssd_staging_bytes() if self.ssd_tier is not None else 0
+        return max(0, room - self.local_buffer_size - staging)
 
     def _late_process_reserve(self) -> int:
         """Host memory an AUTO late share leaves for this server's processes."""

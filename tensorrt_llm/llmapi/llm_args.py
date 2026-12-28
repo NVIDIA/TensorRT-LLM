@@ -4559,6 +4559,10 @@ class StoreHostDonorConfig(StrictBaseModel):
     def _check_lends_something(self) -> "StoreHostDonorConfig":
         from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
             parse_size
+        if self.ssd_tier is not None and self.protocol != "nvlink":
+            raise ValueError(
+                "store_host_donor.ssd_tier gives EGM owners an SSD tier and "
+                "needs protocol 'nvlink'.")
         auto = self.late_size_per_node == "auto"
         sizers = (self.late_auto is not None) + (self.late_measured is not None)
         if sizers != (1 if auto else 0):

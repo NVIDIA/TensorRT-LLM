@@ -398,7 +398,8 @@ def _cross_field_rules(definitions: dict) -> None:
             when(_is_set_to("exclusive_pool", {"const": True}), chain),
         ]
     )
-    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    # StoreHostDonorConfig._check_lends_something() (incl. ssd_tier needs nvlink) and
+    # _check_numa_nodes().
     donor = definitions["StoreHostDonorConfig"]
     late_auto, late_measured = (
         _is_set_to(name, {"type": "object"}) for name in ("late_auto", "late_measured")
@@ -409,6 +410,10 @@ def _cross_field_rules(definitions: dict) -> None:
             when(auto, {"oneOf": [late_auto, late_measured]}),
             when(late_auto, auto),
             when(late_measured, auto),
+            when(
+                _is_set_to("ssd_tier", {"type": "object"}),
+                _is_set_to("protocol", {"const": "nvlink"}),
+            ),
         ]
     )
     for branch in donor["properties"]["numa_nodes"]["anyOf"]:
