@@ -47,7 +47,7 @@ hardware:
   num_gen_servers: 1
   # Two ctx servers share each ctx node, and the last ctx node has one. The job uses 12 nodes and
   # keeps 2 of its 48 GPUs idle.
-  compact_packing: true
+  share_nodes: true
 environment:
   container_mount: <container_mount>
   container_image: <container_image>

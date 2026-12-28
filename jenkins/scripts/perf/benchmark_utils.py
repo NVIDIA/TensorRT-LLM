@@ -174,12 +174,12 @@ def gen_only_no_context_server_counts():
     return 0, 1
 
 
-def compact_packing_layout(
+def share_nodes_layout(
     gpus_per_node, num_gen_servers, gpus_per_gen_server, num_ctx_servers, gpus_per_ctx_server
 ):
-    """Node layout of a disaggregated case that sets ``hardware.compact_packing``.
+    """Node layout of a disaggregated case that sets ``hardware.share_nodes``.
 
-    Without compact packing, each server gets whole nodes, so a 2-GPU server on
+    Without ``share_nodes``, each server gets whole nodes, so a 2-GPU server on
     a 4-GPU node leaves 2 GPUs idle for the full job. With it, the servers get
     GPUs in launch order (gen servers, then ctx servers) from one cursor that
     goes across the nodes of the job. A server that is smaller than a node
@@ -220,7 +220,7 @@ def compact_packing_layout(
                 placements.append((first_node, gpus))
             else:
                 raise ValueError(
-                    f"hardware.compact_packing would put {role} server {server} "
+                    f"hardware.share_nodes would put {role} server {server} "
                     f"({gpus_per_server} GPUs) across a node boundary at GPU {first_gpu} of "
                     f"node {first_node}; each server must fit in one node or get whole nodes"
                 )
@@ -229,14 +229,14 @@ def compact_packing_layout(
     layout["total_nodes"] = -(-cursor // gpus_per_node)
     if layout["total_nodes"] < 2:
         raise ValueError(
-            "hardware.compact_packing would put all servers on one node; the CI worker "
-            "entrypoint clears the Slurm environment of a one-node job; remove compact_packing"
+            "hardware.share_nodes would put all servers on one node; the CI worker "
+            "entrypoint clears the Slurm environment of a one-node job; remove share_nodes"
         )
     return layout
 
 
-def compact_packing_exports(layout):
-    """Launch-script exports that give the draft script a compact packing layout.
+def share_nodes_exports(layout):
+    """Launch-script exports that give the draft script a shared-node layout.
 
     ``slurm_launch_draft.sh`` starts each server on the nodes from
     ``{gen,ctx}ServerFirstNodes``. A server whose entry in
@@ -244,7 +244,7 @@ def compact_packing_exports(layout):
     servers, so it runs as an overlapping step with only those GPUs visible.
 
     Args:
-        layout: The ``compact_packing_layout`` result, or None.
+        layout: The ``share_nodes_layout`` result, or None.
 
     Returns:
         list: The export lines, or an empty list when ``layout`` is None.
@@ -258,6 +258,31 @@ def compact_packing_exports(layout):
         lines.append(f'export {role}ServerFirstNodes="{first_nodes}"')
         lines.append(f'export {role}ServerGpus="{gpus}"')
     return lines
+
+
+def reject_share_nodes_device_mask(layout, worker_envs):
+    """Reject a device mask in the worker env of a shared-node layout.
+
+    A server that shares a node gets ``export CUDA_VISIBLE_DEVICES=<its GPUs>``
+    before its command. An assignment in the env prefix of the command comes
+    later and wins, so two servers on one node could select the same GPUs.
+
+    Args:
+        layout: The ``share_nodes_layout`` result, or None.
+        worker_envs: dict of source name to the env assignments that go before
+            a worker command.
+
+    Raises:
+        ValueError: If ``layout`` is not None and an env assigns ``CUDA_VISIBLE_DEVICES``.
+    """
+    if layout is None:
+        return
+    for source, env in worker_envs.items():
+        if any(item.startswith("CUDA_VISIBLE_DEVICES=") for item in (env or "").split()):
+            raise ValueError(
+                "hardware.share_nodes sets CUDA_VISIBLE_DEVICES for each server; "
+                f"remove CUDA_VISIBLE_DEVICES from {source}"
+            )
 
 
 def parse_positive_concurrency(value: object) -> int:

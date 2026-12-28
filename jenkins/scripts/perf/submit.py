@@ -54,8 +54,6 @@ from benchmark_utils import (
     DISAGG_BENCHMARK_MODES,
     GEN_ONLY_NO_CONTEXT_MODE,
     add_eplb_shm_mount,
-    compact_packing_exports,
-    compact_packing_layout,
     ctx_only_world_size,
     dwdp_ctx_layout,
     dwdp_ctx_size,
@@ -63,6 +61,9 @@ from benchmark_utils import (
     gen_only_no_context_world_size,
     is_gen_only_no_context,
     parse_positive_concurrency,
+    reject_share_nodes_device_mask,
+    share_nodes_exports,
+    share_nodes_layout,
 )
 from cluster_env import get_ucx_tls_cmd, gpu_type_from_stage_name
 
@@ -471,11 +472,11 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
         gpus_per_ctx_server, gpus_per_gen_server,
         nodes_per_ctx_server, nodes_per_gen_server,
         gpus_per_node_per_ctx_server, gpus_per_node_per_gen_server,
-        dwdp_size, ctx_nodes, total_nodes, total_gpus, compact_layout
+        dwdp_size, ctx_nodes, total_nodes, total_gpus, shared_layout
     where dwdp_size is 0 unless the ctx side is a DWDP group, in which case
     every ctx server is one rank of a single MPI step spanning ctx_nodes.
-    compact_layout is the compact_packing_layout result when
-    hardware.compact_packing is set, else None.
+    shared_layout is the share_nodes_layout result when
+    hardware.share_nodes is set, else None.
     """
     hardware = config.get("hardware", {}) or {}
     gpus_per_node = hardware.get("gpus_per_node")
@@ -538,18 +539,18 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
             # One MPI step hosts every single-GPU ctx server, packed per node.
             _, ctx_nodes, _ = dwdp_ctx_layout(config)
         total_nodes = ctx_nodes + num_gen_servers * nodes_per_gen_server
-        compact_layout = None
-        if hardware.get("compact_packing", False):
+        shared_layout = None
+        if hardware.get("share_nodes", False):
             if dwdp_size:
-                raise ValueError("hardware.compact_packing does not support a DWDP ctx group")
-            compact_layout = compact_packing_layout(
+                raise ValueError("hardware.share_nodes does not support a DWDP ctx group")
+            shared_layout = share_nodes_layout(
                 gpus_per_node,
                 num_gen_servers,
                 gpus_per_gen_server,
                 num_ctx_servers,
                 gpus_per_ctx_server,
             )
-            total_nodes = compact_layout["total_nodes"]
+            total_nodes = shared_layout["total_nodes"]
         total_gpus = total_nodes * gpus_per_node
 
         return {
@@ -566,7 +567,7 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
             "ctx_nodes": ctx_nodes,
             "total_nodes": total_nodes,
             "total_gpus": total_gpus,
-            "compact_layout": compact_layout,
+            "shared_layout": shared_layout,
         }
 
     # Aggregated (regular or ctx_only) shared layout.
@@ -955,6 +956,13 @@ def main():
 
     hardware_config = get_hardware_config(config, runtime_mode, benchmark_mode, server_name)
     env_config = get_env_config(config, runtime_mode, benchmark_mode, server_name)
+    reject_share_nodes_device_mask(
+        hardware_config.get("shared_layout"),
+        {
+            "environment.worker_env_var or ctx_worker_env_var": env_config["ctx_worker_env_var"],
+            "environment.worker_env_var or gen_worker_env_var": env_config["gen_worker_env_var"],
+        },
+    )
     benchmark_config = get_benchmark_config(config)
 
     print(f"runtime_mode: {runtime_mode!r}")
@@ -1106,7 +1114,7 @@ def main():
                 f"export dwdpCtxNodes={hardware_config['ctx_nodes']}",
                 f"export totalNodes={hardware_config['total_nodes']}",
                 f"export totalGpus={hardware_config['total_gpus']}",
-                *compact_packing_exports(hardware_config["compact_layout"]),
+                *share_nodes_exports(hardware_config["shared_layout"]),
                 f"export testOutputDir={test_output_dir}",
             ]
         )

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 cleanup_on_failure() {
     echo "Error: $1"
@@ -28,7 +30,7 @@ echo "Installation completed on all nodes"
 # `srun -w`, so the precheck exercises exactly the node pairs / NICs the
 # real disaggregated test will use.
 # By default, each server gets the next whole nodes. With
-# hardware.compact_packing, submit.py exports the first node of each server
+# hardware.share_nodes, submit.py exports the first node of each server
 # ({gen,ctx}ServerFirstNodes) and the GPUs of each server ({gen,ctx}ServerGpus).
 # A server with a GPU list instead of "all" can share its node with other servers.
 mapfile -t allNodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
