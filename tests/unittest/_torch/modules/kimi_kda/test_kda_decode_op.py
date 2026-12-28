@@ -630,3 +630,72 @@ def test_kda_decode_is_cuda_graph_safe(
     assert captured_output is args["out"]
     torch.testing.assert_close(captured_output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(args["state"], expected_args["state"], rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_kda_decode_shares_batch_sized_o_dense_across_layers(monkeypatch) -> None:
+    """Multiple KDA layers share one max_batch_size-sized decode buffer via mamba_metadata
+    instead of each allocating a conv_pool.shape[0]-sized tensor."""
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+
+    torch.manual_seed(7)
+    layer0, _ = _make_attention_pair(num_heads=NUM_HEADS, use_full_rank_gate=True)
+    layer1, _ = _make_attention_pair(num_heads=NUM_HEADS, use_full_rank_gate=True)
+
+    max_batch_size = 4
+    pool_slots = 128
+    batch_size = 2
+    metadata = KimiK3MambaMetadata(max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=64)
+
+    # First touch under stream capture must return None without caching a graph-private buffer.
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert (
+            metadata.get_kda_decode_output_buffer(
+                batch_size, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=torch.device("cuda")
+            )
+            is None
+        )
+        assert not metadata._kda_decode_out_buffers
+
+    hidden = torch.randn(batch_size, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda") * 0.05
+    conv_pool = torch.zeros(
+        pool_slots,
+        3 * NUM_HEADS * HEAD_DIM,
+        CONV_KERNEL_SIZE - 1,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    state_pool = torch.zeros(
+        pool_slots,
+        NUM_HEADS,
+        HEAD_DIM,
+        HEAD_DIM,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    slots = torch.tensor([100, 17], dtype=torch.int32, device="cuda")
+
+    out0 = layer0.forward_decode(
+        hidden, conv_pool, state_pool, slots.long(), metadata, ssm_state_indices=slots
+    )
+    out1 = layer1.forward_decode(
+        hidden, conv_pool, state_pool, slots.long(), metadata, ssm_state_indices=slots
+    )
+    assert out0.shape == (batch_size, NUM_HEADS, HEAD_DIM)
+    assert out1.shape == (batch_size, NUM_HEADS, HEAD_DIM)
+    assert layer0._o_dense is not None
+    assert layer0._o_dense is layer1._o_dense, "KDA layers must share one decode output buffer"
+    assert layer0._o_dense.shape == (max_batch_size, 1, NUM_HEADS, HEAD_DIM), (
+        f"Expected max_batch_size={max_batch_size} rows, not pool_slots={pool_slots}: "
+        f"got {layer0._o_dense.shape}"
+    )
+
+    with pytest.raises(AssertionError, match="reallocating would corrupt"):
+        metadata.get_kda_decode_output_buffer(
+            max_batch_size + 1,
+            NUM_HEADS,
+            HEAD_DIM,
+            dtype=torch.bfloat16,
+            device=torch.device("cuda"),
+        )

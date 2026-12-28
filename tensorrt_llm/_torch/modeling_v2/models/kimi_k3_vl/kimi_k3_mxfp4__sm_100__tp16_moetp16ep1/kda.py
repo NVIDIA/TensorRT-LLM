@@ -390,7 +390,9 @@ class K3DecodeKDA(nn.Module):
                 f"{rows} tokens for {num_decodes} generation requests: a verify step, and this target serves no "
                 "speculative decoding"
             )
-            core = self._decode(x, generation_slots, layer_cache, out)
+            core = self._decode(
+                x, generation_slots, layer_cache, out, mamba_metadata=mamba_metadata
+            )
             cores.append(core)
         if output is not None:
             return output
@@ -488,6 +490,7 @@ class K3DecodeKDA(nn.Module):
         slots: torch.Tensor,
         layer_cache,
         output: Optional[torch.Tensor],
+        mamba_metadata=None,
     ) -> torch.Tensor:
         """``ssm/kda_decode`` of one token of each of the step's generation requests after the fused projection
         (the ``[f_a | b] -> f_b`` chain on the auxiliary stream); each slot's conv window and state advance in place."""
@@ -497,24 +500,39 @@ class K3DecodeKDA(nn.Module):
         if output is not None:
             kda_out = output.view(rows, 1, heads, hd)
         else:
-            if self._o_dense is None and not torch.cuda.is_current_stream_capturing():
-                self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], rows),
-                    1,
-                    heads,
-                    hd,
-                    dtype=torch.bfloat16,
-                    device=x2d.device,
-                )
-            if self._o_dense is None:
-                # A capture before any eager decode of this layer: a buffer of the graph's own.
-                kda_out = x2d.new_empty((rows, 1, heads, hd))
+            get_shared = getattr(mamba_metadata, "get_kda_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(rows, heads, hd, dtype=torch.bfloat16, device=x2d.device)
+                if shared is None:
+                    kda_out = x2d.new_empty((rows, 1, heads, hd))
+                else:
+                    self._o_dense = shared
+                    kda_out = shared[:rows]
             else:
-                assert self._o_dense.shape[0] >= rows, (
-                    f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {rows}; "
-                    "reallocating would corrupt previously captured CUDA graphs"
-                )
-                kda_out = self._o_dense[:rows]
+                if self._o_dense is None and not torch.cuda.is_current_stream_capturing():
+                    meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                    buf_rows = (
+                        max(meta_rows, rows)
+                        if isinstance(meta_rows, int) and meta_rows > 0
+                        else max(conv_pool.shape[0], rows)
+                    )
+                    self._o_dense = torch.empty(
+                        buf_rows,
+                        1,
+                        heads,
+                        hd,
+                        dtype=torch.bfloat16,
+                        device=x2d.device,
+                    )
+                if self._o_dense is None:
+                    # A capture before any eager decode of this layer: a buffer of the graph's own.
+                    kda_out = x2d.new_empty((rows, 1, heads, hd))
+                else:
+                    assert self._o_dense.shape[0] >= rows, (
+                        f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {rows}; "
+                        "reallocating would corrupt previously captured CUDA graphs"
+                    )
+                    kda_out = self._o_dense[:rows]
         aux_stream = self._projection_aux_stream if rows <= _MULTISTREAM_MAX_ROWS else None
         qkvg, (beta, g) = run_in_parallel(
             lambda: F.linear(x2d, self._qkvg_proj_weight),

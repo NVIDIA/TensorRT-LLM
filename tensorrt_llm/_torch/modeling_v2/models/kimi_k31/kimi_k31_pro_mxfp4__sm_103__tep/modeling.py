@@ -1125,17 +1125,29 @@ class K31KDALinearAttention(nn.Module):
         if output is not None:
             kda_out = output.view(B, 1, H, hd)
         else:
-            if self._o_dense is None:
+            get_shared = getattr(mamba_metadata, "get_kda_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(B, H, hd, dtype=torch.bfloat16, device=x2d.device)
+                assert shared is not None, (
+                    "KDA decode captured before an eager decode allocated its output buffer"
+                )
+                self._o_dense = shared
+            elif self._o_dense is None:
                 assert not torch.cuda.is_current_stream_capturing(), (
                     "KDA decode captured before an eager decode allocated its output buffer"
                 )
-                self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], B), 1, H, hd, dtype=torch.bfloat16, device=x2d.device
+                meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                rows = (
+                    max(meta_rows, B)
+                    if isinstance(meta_rows, int) and meta_rows > 0
+                    else max(conv_pool.shape[0], B)
                 )
-            assert self._o_dense.shape[0] >= B, (
-                f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {B}; "
-                f"reallocating would corrupt previously captured CUDA graphs"
-            )
+                self._o_dense = torch.empty(rows, 1, H, hd, dtype=torch.bfloat16, device=x2d.device)
+            else:
+                assert self._o_dense.shape[0] >= B, (
+                    f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {B}; "
+                    f"reallocating would corrupt previously captured CUDA graphs"
+                )
             kda_out = self._o_dense[:B]
         if self._kda_zero_bias is None:
             # The layer has no q / k / v convolution bias; the kernel reads a zero one.

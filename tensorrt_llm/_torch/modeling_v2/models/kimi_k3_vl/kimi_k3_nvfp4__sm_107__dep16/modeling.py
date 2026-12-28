@@ -1430,6 +1430,7 @@ class K3KDALinearAttention(nn.Module):
                     generation_state_indices,
                     layer_cache,
                     output=output[num_ctx_tokens:num_tokens] if output is not None else None,
+                    mamba_metadata=mamba_metadata,
                 )
                 if output is None:
                     cores.append(decode_core)
@@ -1732,6 +1733,7 @@ class K3KDALinearAttention(nn.Module):
         slot_indices,
         layer_cache=None,
         output: Optional[torch.Tensor] = None,
+        mamba_metadata=None,
     ) -> torch.Tensor:
         """One token per request: the QKVG GEMM (next to ``[f_a | b]`` -> ``f_b`` on the
         projection aux stream up to 128 rows in CUDA graphs), then the fused decode kernel, which
@@ -1759,14 +1761,29 @@ class K3KDALinearAttention(nn.Module):
         if output is not None:
             kda_out = output.view(B, 1, H, hd)
         else:
-            if self._o_dense is None:
+            get_shared = getattr(mamba_metadata, "get_kda_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(B, H, hd, dtype=torch.bfloat16, device=x2d.device)
+                if shared is None:
+                    raise RuntimeError(
+                        "Kimi K3 KDA decode: its output buffer is allocated by the eager forward "
+                        "that precedes CUDA graph capture"
+                    )
+                self._o_dense = shared
+            elif self._o_dense is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError(
                         "Kimi K3 KDA decode: its output buffer is allocated by the eager forward "
                         "that precedes CUDA graph capture"
                     )
+                meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                rows = (
+                    max(meta_rows, B)
+                    if isinstance(meta_rows, int) and meta_rows > 0
+                    else max(conv_pool.shape[0], B)
+                )
                 self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], B),
+                    rows,
                     1,
                     H,
                     hd,
