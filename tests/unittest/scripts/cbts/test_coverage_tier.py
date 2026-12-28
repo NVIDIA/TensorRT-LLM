@@ -122,13 +122,13 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     test_db = tmp_path / "test-db"
     test_db.mkdir()
     (test_db / "sample.yml").write_text("sample: []\n")
-    groovy = tmp_path / "test.groovy"
-    groovy.touch()
+    stage_config = tmp_path / "stage_configs.json"
+    stage_config.touch()
     input_path = tmp_path / "input.json"
     input_path.write_text(json.dumps({"changed_files": ["tensorrt_llm/example.py"]}))
     meta = tmp_path / "meta.json"
     meta.write_text('{"drift": 0}')
-    monkeypatch.setattr(main_module, "parse_stages_from_groovy", lambda *a, **kw: stages)
+    monkeypatch.setattr(main_module, "parse_stages", lambda *a, **kw: stages)
     monkeypatch.setattr(main_module, "build_rules", lambda *a: [])
     monkeypatch.setattr(main_module, "open_db", lambda *a: None)
     monkeypatch.setattr(
@@ -142,7 +142,7 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
                 input_json=str(input_path),
                 repo_root=str(tmp_path),
                 test_db=str(test_db),
-                groovy_file=str(groovy),
+                stage_config_file=str(stage_config),
                 coverage_db="unused.sqlite",
                 coverage_db_meta=str(meta),
                 list_needed_diffs=False,

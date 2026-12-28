@@ -2019,7 +2019,7 @@ def test_accepted_state_promotion_preserves_algorithm_boundary(monkeypatch, stat
     if not replay:
         state.intermediate_ssm.fill_(7)
     batch = MambaAcceptanceBatch(
-        attention_metadata=None,
+        attention_metadata=SimpleNamespace(mamba_metadata=SimpleNamespace(replay_active_width=3)),
         num_contexts=0,
         num_generations=2,
         num_accepted_tokens=torch.tensor([1, 3]),
@@ -2080,7 +2080,7 @@ def test_replay_acceptance_advances_the_given_replay_slots(
     state._stacked_conv = stacked_conv
     state.prev_num_accepted_tokens.fill_(2)
     batch = MambaAcceptanceBatch(
-        attention_metadata=None,
+        attention_metadata=SimpleNamespace(mamba_metadata=SimpleNamespace(replay_active_width=3)),
         num_contexts=0,
         num_generations=2,
         num_accepted_tokens=torch.tensor([1, 3], dtype=torch.int32),

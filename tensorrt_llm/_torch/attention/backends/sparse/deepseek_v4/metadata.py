@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
+    kv_cache_manager: DeepseekV4CacheManager | None
+    _footer_scale_pools: dict[tuple[int, DeepseekV4AttentionType, int, int], torch.Tensor]
     # The set of compress ratios for the layers
     compress_ratio_set: Set[int]
     # The set of (compress ratio, attention type) for the layers
@@ -753,12 +755,13 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # its block offsets, and populate the dedicated DSv4 draft sparse table.
         draft_mgr = self.draft_kv_cache_manager
         if draft_mgr is not None and hasattr(draft_mgr, "compute_sliding_block_tables"):
-            draft_mgr.compute_sliding_block_tables(
+            sliding_manager: DeepseekV4CacheManager = draft_mgr
+            sliding_manager.compute_sliding_block_tables(
                 self.request_ids,
                 self.num_contexts,
             )
             if self.draft_sliding_block_tables is not None:
-                draft_mgr.copy_batch_sliding_block_tables(
+                sliding_manager.copy_batch_sliding_block_tables(
                     self.draft_sliding_block_tables,
                     self.request_ids,
                     self.num_contexts,

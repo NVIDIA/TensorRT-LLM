@@ -45,7 +45,11 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    DisaggDraftLayout,
+    MapperKind,
+    RoleLayout,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
@@ -140,6 +144,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
+from ...host_completion import host_completion_event, host_completion_policy, synchronize_stream
 from ..config_utils import (
     get_layer_attention_window,
     kv_cache_head_widths,
@@ -689,6 +694,17 @@ class Role:
     MLA_V_PACKED = DataRole("mla_v_packed")
     MLA_HP_TAIL = DataRole("mla_hp_tail")
     ALL = DataRole("all")
+
+
+def kv_cache_buffer_roles(dtype: DataType, *, k_only: bool) -> tuple[DataRole, ...]:
+    roles = [Role.KEY]
+    if not k_only:
+        roles.append(Role.VALUE)
+    if dtype == DataType.NVFP4:
+        roles.append(Role.KEY_BLOCK_SCALE)
+        if not k_only:
+            roles.append(Role.VALUE_BLOCK_SCALE)
+    return tuple(roles)
 
 
 # The roles the base manager splits by KV head (page_table_spec).
@@ -1463,6 +1479,10 @@ def _estimate_swa_cache_size(
 DRAFT_KV_OPT_IN_KWARGS = ("draft_kv_reserve_guard", "draft_pool_fixes")
 
 
+def _has_draft_layers(layer_specs: Optional[Sequence[KVCacheLayerSpec]]) -> bool:
+    return any(layer.owner is KVCacheLayerOwner.DRAFT for layer in layer_specs or ())
+
+
 def _get_shared_draft_block_width(
     spec_config, layer_specs, shared_draft_block_width: Optional[int] = None
 ) -> int:
@@ -1472,9 +1492,7 @@ def _get_shared_draft_block_width(
     """
     from tensorrt_llm._torch.speculative import get_draft_block_width
 
-    if layer_specs is not None and any(
-        layer.owner is KVCacheLayerOwner.DRAFT for layer in layer_specs
-    ):
+    if _has_draft_layers(layer_specs):
         if shared_draft_block_width is not None:
             return shared_draft_block_width
         return get_draft_block_width(spec_config)
@@ -2862,6 +2880,14 @@ def resolve_fork_join_attn(
     )
 
 
+@dataclass(slots=True)
+class _BlockOffsetPatch:
+    staging: torch.Tensor
+    image: np.ndarray
+    event: torch.cuda.Event
+    pending: bool = False
+
+
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
@@ -3132,7 +3158,7 @@ class KVCacheManagerV2(BaseResourceManager):
     patch_unchanged_draft_block_offsets: bool = False
     BLOCK_OFFSET_PATCH_MAX = 64
     BLOCK_OFFSET_PATCH_SLOTS = 8
-    _block_offset_patch_ring: Optional[list] = None
+    _block_offset_patch_ring: Optional[list[_BlockOffsetPatch | None]] = None
     _block_offset_images: Optional[dict] = None
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
@@ -3377,7 +3403,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.enable_swa_scratch_reuse = (
             kv_cache_config.enable_swa_scratch_reuse
             and not self.is_draft
-            and not any(layer.owner is KVCacheLayerOwner.DRAFT for layer in draft_layer_specs or ())
+            and not _has_draft_layers(draft_layer_specs)
         )
         block_reuse_config = kv_cache_config.block_reuse_config
         self.block_reuse_policy = BlockReusePolicy(block_reuse_config.policy)
@@ -4185,10 +4211,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
         candidate: Optional[KVCacheManagerPy] = None
+        event_manager = self.event_manager
         event_sink = (
-            self.event_manager.event_sink
-            if isinstance(self.event_manager, StreamingKVCacheEventManager)
-            else self.event_manager
+            event_manager.event_sink
+            if isinstance(event_manager, StreamingKVCacheEventManager)
+            else event_manager
         )
         # All pipeline stages must enter the same collective. Only some stages
         # may have independent draft layers to validate.
@@ -4361,7 +4388,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # See `wait_allocation_fences`.
         self._allocation_stream: torch.cuda.Stream | None = None
         self._on_allocation_stream: set[int] = set()
-        self._allocation_ready: dict[int, torch.cuda.Event] = {}
+        # Each adopted request's ready events, by the kind of wait made on them.
+        self._allocation_ready: dict[int, dict[str, torch.cuda.Event]] = {}
         self._request_stats_enabled_ids: set[int] = set()
 
         # Lazily built map of layer-group id -> sliding window size, restricted
@@ -4571,8 +4599,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # above has passed. Constructing the manager is side-effect free, so a failure
         # anywhere earlier -- including the rank-coordinated aborts, where this rank
         # raises because a peer failed -- leaves nothing bound to clean up.
-        if isinstance(self.event_manager, StreamingKVCacheEventManager):
-            self.event_manager.start()
+        if isinstance(event_manager, StreamingKVCacheEventManager):
+            event_manager.start()
             logger.info("Streaming KV event fast path reuses V2 radix block hashes")
 
     def _measure_disagg_completion_capacity(self) -> None:
@@ -5943,19 +5971,15 @@ class KVCacheManagerV2(BaseResourceManager):
         layer = self._explicit_layer_spec(local_layer_idx)
         if layer is not None:
             return list(layer.buffer_roles)
-        roles = [Role.KEY]
-        if self.kv_cache_type != CacheTypeCpp.SELFKONLY:
-            roles.append(Role.VALUE)
         if self.dtype == DataType.NVFP4:
             head_dim = self.head_dim_per_layer[local_layer_idx]
             assert head_dim % 2 == 0, (
                 f"head_dim must be divisible by 2 for nvfp4 kv cache, "
                 f"but layer {local_layer_idx} has head_dim={head_dim}"
             )
-            roles.append(Role.KEY_BLOCK_SCALE)
-            if self.kv_cache_type != CacheTypeCpp.SELFKONLY:
-                roles.append(Role.VALUE_BLOCK_SCALE)
-        return roles
+        return list(
+            kv_cache_buffer_roles(self.dtype, k_only=self.kv_cache_type == CacheTypeCpp.SELFKONLY)
+        )
 
     def _explicit_layer_config(
         self,
@@ -6081,90 +6105,73 @@ class KVCacheManagerV2(BaseResourceManager):
                             )
                         )
 
-        initial_pool_ratio = kv_cache_config.pool_ratio
-        if self.layer_specs is not None:
-            # Subclass buffers beyond K/V/scales (e.g. MiniMax-M3's index-K) follow the spec-built ones.
-            extra_buffers_per_layer = (
-                self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
-            )
-            layer_configs = [
-                self._explicit_layer_config(
-                    local_layer_id,
-                    layer,
-                    tokens_per_block,
-                    extra_buffers=extra_buffers_per_layer.get(local_layer_id, ()),
+        extra_buffers_per_layer = (
+            self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
+        )
+        layer_configs: List[AttentionLayerConfig] = []
+        for layer_id in typed_range(LayerId(self.num_local_layers)):
+            spec = self._explicit_layer_spec(int(layer_id))
+            if spec is not None:
+                # A hybrid manager's auxiliary target buffers do not belong to appended draft layers.
+                extras = (
+                    extra_buffers_per_layer.get(int(layer_id), ())
+                    if self.layer_specs is not None
+                    else ()
                 )
-                for local_layer_id, layer in enumerate(self.layer_specs)
+                layer_configs.append(
+                    self._explicit_layer_config(int(layer_id), spec, tokens_per_block, extras)
+                )
+                continue
+            buffer_type = self._get_buffer_roles_for_layer(layer_id)
+            buffers = [
+                BufferConfig(
+                    role=role,
+                    size=self.get_layer_bytes_per_token(local_layer_idx=layer_id, data_role=role)
+                    * tokens_per_block,
+                )
+                for role in buffer_type
             ]
-            # Only a manager hosting draft layers sizes their windowed lifecycle itself; other
-            # layer-spec managers keep the backend's split.
-            if (
-                self.hosts_unified_draft_layers
-                and initial_pool_ratio is None
-                and typical_step is None
-            ):
-                initial_pool_ratio = self._windowed_draft_pool_ratio(
-                    layer_configs,
-                    cache_tiers[0].quota,
-                    tokens_per_block,
-                    kv_cache_config.max_util_for_resume,
+            for extra in extra_buffers_per_layer.get(int(layer_id), ()):
+                assert extra.role not in buffer_type, (
+                    f"extra buffer role {extra.role!r} for layer "
+                    f"{int(layer_id)} duplicates a standard K/V/scale role"
                 )
-                if initial_pool_ratio is not None:
-                    # Allocation rounds the ratio's byte target; this floor keeps one fresh
-                    # context chunk admissible in every lifecycle.
-                    constraints.append(
-                        BatchDesc(
-                            [
-                                KVCacheDesc(
-                                    capacity=self.max_num_tokens + self._kv_alloc_extra_tokens,
-                                    history_length=0,
-                                )
-                            ]
-                        )
-                    )
-        else:
-            # Subclasses (e.g. MiniMax-M3 sparse cache) can register additional
-            # per-layer BufferConfig entries — for example a sparse index-K
-            # buffer — without overriding the K/V/NVFP4 scale wiring above.
-            # The dict maps local layer id -> list of extra BufferConfig. Each
-            # extra buffer's role must be unique within the layer (asserted by
-            # AttentionLayerConfig.__post_init__) and its size must be in bytes
-            # per block (= bytes_per_token * tokens_per_block).
-            extra_buffers_per_layer = (
-                self._extra_buffers_per_layer(tokens_per_block=tokens_per_block) or {}
+                buffers.append(extra)
+            layer_configs.append(
+                AttentionLayerConfig(
+                    layer_id=layer_id,
+                    buffers=buffers,
+                    sliding_window_size=self.max_attention_window_vec[layer_id],
+                    num_sink_tokens=None,
+                )
             )
 
-            layer_configs: List[AttentionLayerConfig] = []
-            for layer_id in typed_range(LayerId(self.num_local_layers)):
-                appended_layer = self._appended_draft_layer_specs.get(int(layer_id))
-                if appended_layer is not None:
-                    layer_configs.append(
-                        self._explicit_layer_config(int(layer_id), appended_layer, tokens_per_block)
-                    )
-                    continue
-                buffer_type = self._get_buffer_roles_for_layer(layer_id)
-                buffers = [
-                    BufferConfig(
-                        role=role,
-                        size=self.get_layer_bytes_per_token(
-                            local_layer_idx=layer_id, data_role=role
-                        )
-                        * tokens_per_block,
-                    )
-                    for role in buffer_type
-                ]
-                for extra in extra_buffers_per_layer.get(int(layer_id), ()):
-                    assert extra.role not in buffer_type, (
-                        f"extra buffer role {extra.role!r} for layer "
-                        f"{int(layer_id)} duplicates a standard K/V/scale role"
-                    )
-                    buffers.append(extra)
-                layer_configs.append(
-                    AttentionLayerConfig(
-                        layer_id=layer_id,
-                        buffers=buffers,
-                        sliding_window_size=self.max_attention_window_vec[layer_id],
-                        num_sink_tokens=None,
+        initial_pool_ratio = kv_cache_config.pool_ratio
+        # Only a manager hosting draft layers sizes their windowed lifecycle itself; other
+        # layer-spec managers keep the backend's split.
+        if (
+            self.layer_specs is not None
+            and self.hosts_unified_draft_layers
+            and initial_pool_ratio is None
+            and typical_step is None
+        ):
+            initial_pool_ratio = self._windowed_draft_pool_ratio(
+                layer_configs,
+                cache_tiers[0].quota,
+                tokens_per_block,
+                kv_cache_config.max_util_for_resume,
+            )
+            if initial_pool_ratio is not None:
+                # Allocation rounds the ratio's byte target; this floor keeps one fresh
+                # context chunk admissible in every lifecycle.
+                constraints.append(
+                    BatchDesc(
+                        [
+                            KVCacheDesc(
+                                capacity=self.max_num_tokens + self._kv_alloc_extra_tokens,
+                                history_length=0,
+                            )
+                        ]
                     )
                 )
 
@@ -7580,6 +7587,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
 
+    def get_disagg_head_tp(self) -> tuple[int, int] | None:
+        """Return the size and rank of the request group that owns draft heads."""
+        return None
+
+    def get_disagg_draft_layout(self) -> DisaggDraftLayout | None:
+        """Describe standalone draft KV. Shared draft layers follow the target layout."""
+        return None
+
+    # Map a local draft layer and its ledger slots to physical page indices. Preserve holes.
+    get_draft_page_indices: Callable[[int, list[int]], list[int]] | None = None
+
     def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
         """Map native cache roles to disaggregation mapper kinds.
 
@@ -7736,13 +7754,14 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.get_layer_owner(layer_id) is KVCacheLayerOwner.DRAFT
         )
 
+    @cached_property
+    def holds_draft_layers(self) -> bool:
+        """Whether explicit draft layers share this manager's request timeline."""
+        return bool(self._appended_draft_layer_specs) or _has_draft_layers(self.layer_specs)
+
     def get_draft_kv_cache_view(self) -> Optional["KVCacheManagerV2"]:
-        """Return this manager when explicit draft layers share its request timeline."""
-        if self._appended_draft_layer_specs:
-            return self
-        if self.layer_specs is None or not self.draft_layer_ids:
-            return None
-        return self
+        """Cache access for the draft forward, which may be a backend-specific view."""
+        return self if self.holds_draft_layers else None
 
     @property
     def draft_prompt_lookahead(self) -> int:
@@ -7761,7 +7780,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return self.impl.get_page_index_upper_bound(0, Role.KEY)
 
-    def wait_allocation_fences(self, request_ids: Iterable[int]) -> None:
+    def wait_allocation_fences(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None:
         """Block until the pages given to these requests are free of earlier GPU work.
 
         For writers no CUDA stream orders, such as the NIC. Caches the connector
@@ -7771,6 +7792,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Args:
             request_ids: Requests whose pages are about to be written.
+            wait_kind: The host-completion kind of the wait: "result" on the
+                executor's synchronous loads, "background" on a connector's
+                load thread.
         """
         if self._fresh_page_fill is not None:
             # The diagnostic fill writes fresh pages on the stream, after the
@@ -7781,9 +7805,9 @@ class KVCacheManagerV2(BaseResourceManager):
         for request_id in request_ids:
             ready = self._allocation_ready.get(request_id)
             if ready is not None:
-                events.append(ready)
+                events.append(ready[wait_kind])
             elif request_id in self.kv_cache_map:
-                self._stream.synchronize()
+                synchronize_stream(self._stream, wait_kind)
                 return
         for ready in events:
             ready.synchronize()
@@ -7821,8 +7845,19 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         if not adopted:
             return
-        ready = torch.cuda.Event()
-        ready.record(self._allocation_stream)
+        # Loads wait for this point (wait_allocation_fences) while the allocation stream may still
+        # wait on a forward in flight: the executor's own loads in a result wait, as the fallback's
+        # stream wait is, and a connector's load thread in a background wait. Each waiting thread
+        # sleeps or spins on the event as it decides, so one event serves both unless the mode
+        # blocks the two kinds differently; then the background waits get their own event, recorded
+        # at the same point.
+        result = host_completion_event("result")
+        result.record(self._allocation_stream)
+        background = result
+        if host_completion_policy()["background"] != host_completion_policy()["result"]:
+            background = host_completion_event("background")
+            background.record(self._allocation_stream)
+        ready = {"result": result, "background": background}
         for request_id in adopted:
             self._on_allocation_stream.discard(request_id)
             self._allocation_ready[request_id] = ready
@@ -8949,6 +8984,56 @@ class KVCacheManagerV2(BaseResourceManager):
             req.py_helix_decode_group_index += 1
         self._record_gen_draft_slots(request_id, draft_slots)
         return True
+
+    def reserve_generation_tokens(self, req: LlmRequest, extra_tokens: int) -> bool:
+        """Extend the ordinary allocation for follow-up steps of a single-request batch."""
+        request_id = req.py_request_id
+        cache = self.kv_cache_map.get(request_id)
+        if (
+            extra_tokens <= 0
+            or self.is_draft
+            or self._has_cp_helix
+            or self._sharing is not None
+            or self.kv_compression_manages_history
+            or self._keep_growth_block
+            or cache is None
+            or not cache.is_active
+            or not self._inflight_draft_lens.get(request_id)
+            or request_id in self._retained_generation_allocations
+        ):
+            return False
+        capacity = cache.capacity
+        try:
+            if not cache.resize(capacity + extra_tokens):
+                return False
+            self._fill_fresh_kv_pages(request_id)
+        except RuntimeError:
+            try:
+                if cache.capacity != capacity:
+                    if not cache.resize(capacity):
+                        raise RuntimeError("The cache rejected its previous capacity")
+                    self._after_shrink(request_id, cache)
+            except RuntimeError as error:
+                raise AssertionError(
+                    f"Could not restore multi-step KV capacity after reservation for request {request_id}"
+                ) from error
+            raise
+        return True
+
+    def release_generation_tokens(self, req: LlmRequest, unused_tokens: int) -> None:
+        """Reclaim unused prefix slots for one request. update_resources handles the last step."""
+        if unused_tokens == 0:
+            return
+        cache = self.kv_cache_map.get(req.py_request_id)
+        if cache is None:
+            return
+        if unused_tokens < 0 or not cache.resize(cache.capacity - unused_tokens):
+            raise RuntimeError(
+                f"Failed to release {unused_tokens} of the generation graph's KV slots "
+                f"for request {req.py_request_id}"
+            )
+
+        self._after_shrink(req.py_request_id, cache)
 
     def _undo_generation_step(self, req: LlmRequest) -> None:
         """Unwind per-step state a subclass keeps for `req`'s skipped generation step.
@@ -10735,7 +10820,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
-        ready = torch.cuda.Event()
+        ready = host_completion_event("result")
         ready.record(self._stream)
         self._disagg_receive_ready[req.py_request_id] = ready
         return True
@@ -13478,6 +13563,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        if isinstance(self._deferred_closes, tuple):
+            self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
         return True
 
@@ -15131,25 +15218,25 @@ class KVCacheManagerV2(BaseResourceManager):
         if ring is None:
             ring = self._block_offset_patch_ring = [None] * self.BLOCK_OFFSET_PATCH_SLOTS
         entry = ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS]
-        if entry is None or entry[0].shape != (pools, rows, 2, width):
+        if entry is None or entry.staging.shape != (pools, rows, 2, width):
             staging = torch.empty(
                 (pools, rows, 2, width), dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            entry = [staging, staging.numpy(), torch.cuda.Event(), False]
+            entry = _BlockOffsetPatch(staging, staging.numpy(), host_completion_event("fence"))
             ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS] = entry
-        elif entry[3]:
-            entry[2].synchronize()
-        np.copyto(entry[1], image)
+        elif entry.pending:
+            entry.event.synchronize()
+        np.copyto(entry.image, image)
         stream = self._stream
         if stream == torch.cuda.current_stream():
             for p in range(pools):
-                dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
+                dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
         else:
             with torch.cuda.stream(stream):
                 for p in range(pools):
-                    dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
-        entry[2].record(stream)
-        entry[3] = True
+                    dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
+        entry.event.record(stream)
+        entry.pending = True
         return True
 
     # Trailing blocks of a request that a decode step can change at an unchanged block count: a step appends at
