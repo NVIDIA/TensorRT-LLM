@@ -1447,6 +1447,71 @@ def test_packed_prefill_matches_per_request_path(candidate_source, monkeypatch):
     _assert_selection(output, scores, valid)
 
 
+@pytest.mark.cpu_only
+def test_metadata_v2_indexer_caches_follow_owner_plans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep query geometry fixed while the CSA2 owner replaces its groups and prefixes."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as indexer_module
+    from tensorrt_llm._torch.attention.metadata.base import _Registry
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(CSA2Metadata, "indexer_sm", 100)
+    monkeypatch.setattr(indexer_module, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(indexer_module, "_HAS_SPARSE_MQA_LOGITS", True)
+    monkeypatch.setattr(indexer_module, "maybe_pin_memory", lambda tensor: tensor)
+    monkeypatch.setattr(
+        indexer_module,
+        "get_mqa_logits_metadata",
+        lambda starts, ends, keys, heads: torch.tensor([keys]),
+        raising=False,
+    )
+    registry = _Registry()
+    root = object.__new__(TrtllmCoreMetadata)
+    owner = object.__new__(CSA2Metadata)
+    for metadata in (root, owner):
+        metadata._registry = registry
+        registry.add(metadata)
+    registry.sealed = True
+    layout = CSA2Layout((1, 1), (0,), (0, 1), candidate_source_layer_id=0, index_topk=32)
+    root.kv_cache_manager = SimpleNamespace(layout=layout)
+    root.mapping = Mapping()
+    root.is_cuda_graph = False
+    owner.csa2_num_context_requests = 2
+    owner.csa2_request_query_ranges = [(0, 1), (1, 2)]
+    owner.csa2_global_max_positions = {0: 256}
+    owner.indexer_q_split_threshold = -1
+    owner.indexer_max_chunk_size = 2
+    indexer = CSA2Indexer(layout, 0, 32, 128)
+    visible = torch.tensor([128, 1], dtype=torch.int32)
+    starts = torch.zeros_like(visible)
+
+    def schedule() -> torch.Tensor:
+        group = owner.csa2_indexer_groups[0][0]
+        result = indexer._packed_group_schedule(root, 0, group, visible, starts, visible, 32)
+        assert result is not None
+        return result
+
+    owner.csa2_request_start_positions = [127, 0]
+    owner._prepare_indexer_plans(lambda name, rows: torch.from_numpy(rows))
+    first = schedule()
+    assert first.item() == 129
+    assert schedule() is first
+    plan = indexer._batched_candidate_plan(root, 0, visible.device)
+    assert indexer._batched_candidate_plan(root, 0, visible.device) is plan
+    assert plan[0][4].tolist() == [0, 128 // indexer.sparse_block]
+
+    # The first prefix crosses the 128-key alignment boundary for the second request.
+    owner.csa2_request_start_positions = [128, 0]
+    visible[0] = 129
+    owner._prepare_indexer_plans(lambda name, rows: torch.from_numpy(rows))
+    assert schedule().item() == 130
+    updated = indexer._batched_candidate_plan(root, 0, visible.device)
+    assert updated[0][4].tolist() == [0, 256 // indexer.sparse_block]
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()

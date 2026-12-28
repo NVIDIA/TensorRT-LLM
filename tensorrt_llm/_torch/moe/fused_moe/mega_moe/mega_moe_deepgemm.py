@@ -23,12 +23,12 @@ weight transform. The backend owns SymmBuffer allocation and reuse.
 from __future__ import annotations
 
 from types import ModuleType
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import env_switch, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -58,6 +58,9 @@ from ..moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from ..quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod, _import_deep_gemm
 from ..routing import BaseMoeRoutingMethod
 
+if TYPE_CHECKING:
+    from tensorrt_llm.deep_gemm.mega import MegaMoEDispatchOptions
+
 __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 
 # Process-global DG SymmBuffer cache. The cached object is mutable
@@ -82,11 +85,29 @@ __all__ = ["DeepgemmCudaW4a8Mxfp4Mxfp8Impl", "MegaMoEDeepGemm"]
 # ``release_symm_buffer_cache`` bounds the lifetime.
 _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
 
-# Geometries whose reachable token tiles ``_prime_kernels`` has already compiled
-# in this process. DeepGEMM specializes a MegaMoE kernel on this geometry, the
-# activation constants and the tile, never on a layer's weights, so later
-# layers with the same key would only repeat the same ladder.
+# Collective warmup must use the same model policy on every rank. Local options
+# select the JIT specialization but must never decide which ranks skip warmup.
 _MEGA_MOE_PRIMED_TILES: set = set()
+_ZERO_SKIP_ENV = "TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT"
+_ZERO_SKIP_DEFAULT_EP = (8,)
+
+
+def _get_dispatch_options(
+    dg: ModuleType, *, default_on: bool = False
+) -> MegaMoEDispatchOptions | None:
+    override = env_switch(_ZERO_SKIP_ENV)
+    if override is False or (override is None and not default_on):
+        return None
+    if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
+        # B300 shares SM103, but only GB300 has default-on performance coverage.
+        if override or "GB300" in torch.cuda.get_device_name():
+            return dg.MegaMoEDispatchOptions(zero_skip=True)
+    if override:
+        logger.info_once(
+            "MegaMoE zero-skip requires SM103 and patched DeepGEMM. Using standard dispatch.",
+            key=_ZERO_SKIP_ENV,
+        )
+    return None
 
 
 class _DeepGemmTimeoutProxy:
@@ -331,6 +352,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     input_requirement = descriptor.input_requirement
 
+    _zero_skip_default = False
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -569,6 +591,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         # paying that on every forward (``run_moe`` path) shows up in host-side
         # CPU overhead even though the underlying ``import`` is cached by Python.
         self._dg = _import_deep_gemm()
+        self._dispatch_options = _get_dispatch_options(self._dg)
         _register_timeout_proxy(self._dg)
 
         # NVLink SymmBuffer activation workspace. Allocation is a
@@ -823,6 +846,11 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
 
+    def enable_dspark_draft_zero_skip(self) -> None:
+        """Apply the model's dispatch policy before warmup and graph capture."""
+        self._zero_skip_default = self.ep_size in _ZERO_SKIP_DEFAULT_EP
+        self._dispatch_options = _get_dispatch_options(self._dg, default_on=self._zero_skip_default)
+
     def _launch_kernel(
         self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None
     ) -> None:
@@ -833,6 +861,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             fc1=self._t_l1,
             fc2=self._t_l2,
             deep_gemm=self._dg,
+            dispatch_options=self._dispatch_options,
             activation=self.dg_activation,
             activation_clamp=self.act_clamp,
             fast_math=self.fast_math,
@@ -846,8 +875,8 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         Tile selection is not monotonic in the token count. Query the bundled
         heuristic over the supported range instead of guessing its boundaries.
         Every EP rank follows the same ladder before staging the live inputs.
-        The first layer of each geometry runs the ladder; later layers with the
-        same geometry reuse its compiled kernels and skip it.
+        The first layer of each geometry and model dispatch policy runs the ladder.
+        Later layers with the same key reuse its compiled kernels.
         """
         if not AutoTuner.get().is_tuning_mode or torch.cuda.is_current_stream_capturing():
             return
@@ -865,6 +894,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.act_alpha,
             self.act_beta,
             self.fast_math,
+            self._zero_skip_default,
             str(buf.x.device),
         )
         if key in _MEGA_MOE_PRIMED_TILES:

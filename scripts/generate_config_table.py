@@ -195,7 +195,8 @@ def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
     curated_list = CuratedRecipeList.from_yaml(Path(yaml_path))
     rows: list[CuratedRow] = []
     for entry in curated_list:
-        if entry.disagg:
+        # These recipes need setup beyond the selector's one-line command.
+        if entry.disagg or entry.recipe_page:
             continue
         model_display_name, model_url = _model_display_and_url(entry.model)
         config_path = entry.config_path

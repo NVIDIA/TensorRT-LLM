@@ -49,6 +49,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
 from ...blackwell.blockwise_gemm.blockwise_gemm import Sm100BlockwiseGemmKernel
+from ...blackwell.utils import wait_for_tmem_alloc
 
 
 @dsl_user_op
@@ -1444,7 +1445,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
                     # load scaleA/scaleB
                     cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
+                    # SFB broadcasts one scale across the tile, so all lanes share a destination.
+                    with cute.arch.elect_one():
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
 
                     scale_pipeline.producer_commit(scale_producer_state)
 
@@ -1483,7 +1486,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1698,7 +1701,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Bar sync for retrieve tensor memory ptr from shared memory
                 #
-                tmem.wait_for_alloc()
+                wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
                 #
                 # Retrieving tensor memory ptr and make accumulator tensor
@@ -1940,7 +1943,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Bar sync for retrieve tensor memory ptr from shared memory
                 #
-                tmem.wait_for_alloc()
+                wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
                 #
                 # Retrieving tensor memory ptr and make accumulator tensor
@@ -2200,7 +2203,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
         # The allocator warp (epilog_warp_id[0]) belongs to warp group 1.
         tmem.allocate(self.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
+        wait_for_tmem_alloc(self.tmem_alloc_barrier)
         tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
         # (MMA, MMA_M, MMA_N, STAGE)
         tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -2927,3 +2930,10 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             can_impl = False
 
         return can_impl
+
+
+SM107BlockwiseGemmKernel.kernel.set_name_prefix(
+    SM107BlockwiseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

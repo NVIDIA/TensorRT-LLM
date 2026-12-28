@@ -1231,8 +1231,8 @@ def load_pretrained_config(model_name_or_path: str,
                 for key in ("vision_config", "vision_feature_layer",
                             "image_token_id", "multimodal_projector_bias",
                             "projector_hidden_act", "projector_norm_eps",
-                            "spatial_merge_size", "video_temporal_patch_size")
-                if key in config_dict
+                            "spatial_merge_size", "video_temporal_patch_size",
+                            "separate_video_embedder") if key in config_dict
             }
         model_config.architectures = [
             NemotronShortcutTextConfig.causal_lm_architecture

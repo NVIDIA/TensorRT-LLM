@@ -15,9 +15,10 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
     msa_package_available,
 )
 
-pytestmark = pytest.mark.skipif(
-    not msa_package_available(), reason="fmha_sm100 (MSA submodule) required"
-)
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.skipif(not msa_package_available(), reason="fmha_sm100 (MSA submodule) required"),
+]
 
 ARCH_ENV = "MINFER_FMHA_CUDA_ARCH"
 
