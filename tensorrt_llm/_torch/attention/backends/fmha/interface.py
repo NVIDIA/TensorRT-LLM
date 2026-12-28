@@ -40,6 +40,8 @@ class FmhaPhase(str, Enum):
 class Fmha(ABC):
     """Common runtime contract for TRT-LLM attention FMHA libraries."""
 
+    # Include this library's support result when the common key omits a request constraint.
+    key_request_support: ClassVar[bool] = False
     supports_skip_correction: ClassVar[bool] = False
     supports_block_sparse_inputs: ClassVar[bool] = False
     supports_per_tensor_fp8: ClassVar[bool] = False
@@ -152,8 +154,9 @@ class Fmha(ABC):
         request-specific restrictions.
 
         Forward-varying selection conditions must be represented in
-        ``FmhaManager._make_cache_key``. Conditions omitted from that key must
-        remain invariant for the attention instance. Size-based conditions
+        ``FmhaManager._make_cache_key``. A whole-batch library can set
+        ``key_request_support`` to key its decision for each request.
+        Other conditions must stay fixed for the attention instance. Size-based conditions
         must also preserve the same result throughout each FMHA cache grid
         cell or add the relevant boundary to the grid's candidate list.
         """

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention-4 (CuTe DSL) generation kernels on SM90 and SM100, shared by the FA4 FMHA libraries.
+"""FlashAttention-4 (CuTe DSL) loading and SM90/SM100 generation kernels for FA4 FMHA libraries.
 
 ``flash_attn4_generation`` (decode and linear speculative verification) and the shared-prefix
 attention of ``shared_prefix_fa4`` / ``sampling_shared_prefix`` both use:
@@ -55,21 +55,30 @@ FA4_TILE_MN = (64, 128)
 query rows, usually far fewer than 128, so a 64-row tile pads less than the default 128-row one."""
 
 FA4_SUPPORTED_SMS = (90, 100)
-"""Compute capabilities (major * 10 + minor) the FA4 libraries run on: Hopper and Blackwell."""
+"""Compute capabilities (major * 10 + minor) for FA4 generation and shared prefix."""
 
 
 @functools.lru_cache(maxsize=8)
-def _fa4_sm(device_index: Optional[int]) -> int:
+def _fa4_sm_for_index(device_index: int) -> int:
     major, minor = torch.cuda.get_device_capability(device_index)
     return major * 10 + minor
 
 
-def fa4_arch_supported(device=None) -> bool:
-    """Whether the GPU is one the FA4 libraries run on (``FA4_SUPPORTED_SMS``)."""
+def _fa4_sm(device_index: int | None) -> int:
+    # Resolve an implicit device before the cache lookup when one worker switches GPUs.
+    return _fa4_sm_for_index(torch.cuda.current_device() if device_index is None else device_index)
+
+
+def fa4_arch_supported(
+    device: torch.device | str | int | None = None,
+    *,
+    supported_sms: tuple[int, ...] = FA4_SUPPORTED_SMS,
+) -> bool:
+    """Check the architecture coverage of the requested FA4 path."""
     if not torch.cuda.is_available():
         return False
     index = torch.device(device).index if device is not None else None
-    return _fa4_sm(index) in FA4_SUPPORTED_SMS
+    return _fa4_sm(index) in supported_sms
 
 
 def fa4_generation_options(device=None) -> dict:

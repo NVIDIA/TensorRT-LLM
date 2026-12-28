@@ -62,6 +62,7 @@ def _make_metadata(
     num_ctx_tokens: int = 0,
     use_spec_decoding: bool = False,
     num_sparse_topk: int = 0,
+    is_cuda_graph: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         num_contexts=num_contexts,
@@ -69,6 +70,7 @@ def _make_metadata(
         num_ctx_tokens=num_ctx_tokens,
         use_spec_decoding=use_spec_decoding,
         num_sparse_topk=num_sparse_topk,
+        is_cuda_graph=is_cuda_graph,
         fmha_plan_caches={},
     )
 
@@ -809,6 +811,76 @@ def test_fmha_cache_separates_compacted_mla_phases(generation_first: bool) -> No
     assert events.count(("support", "context", FmhaPhase.CONTEXT)) == 1
     assert events.count(("support", "context", FmhaPhase.GENERATION)) == 1
     assert events.count(("support", "generation", FmhaPhase.GENERATION)) == 1
+
+
+@pytest.mark.parametrize("graph_first", [False, True])
+def test_fmha_cache_tracks_cuda_graph_mode(graph_first: bool) -> None:
+    attn, manager = _make_manager()
+    events: list[tuple] = []
+    eager_only = FakeFmha(
+        attn,
+        "eager-only",
+        events,
+        request_support_predicate=lambda q, meta: not cast(SimpleNamespace, meta).is_cuda_graph,
+    )
+    fallback = FakeFmha(attn, "fallback", events)
+    manager.fmha_libs = [eager_only, fallback]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        for graph in (graph_first, not graph_first, graph_first, not graph_first):
+            metadata.is_cuda_graph = graph
+            assert manager.select(attn, q, None, None, metadata, args) is (
+                fallback if graph else eager_only
+            )
+
+    assert len(manager._cache) == 2
+    assert events.count(("support", "eager-only", None)) == 2
+    assert events.count(("support", "fallback", None)) == 1
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_fmha_cache_keys_request_dependent_library(
+    monkeypatch: pytest.MonkeyPatch, cache: bool
+) -> None:
+    """Recheck optional outputs, including after the manager cached a fallback."""
+    events: list[tuple] = []
+
+    class Dynamic(FakeFmha):
+        key_request_support = True
+
+        def __init__(self, attn: FakeAttention) -> None:
+            super().__init__(
+                attn, "dynamic", events, support_predicate=lambda a: a.softmax_stats_tensor is None
+            )
+
+    class Fallback(FakeFmha):
+        def __init__(self, attn: FakeAttention) -> None:
+            super().__init__(attn, "fallback", events)
+
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    attn = FakeAttention()
+    manager = FmhaManager(attn, [Dynamic, Fallback], use_fmha_libs_env=False)
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty(1, 4)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    stats = torch.empty(1)
+    with (
+        patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=cache),
+        patch.object(fmha_manager.logger, "info_once") as announce,
+    ):
+        for output in (stats, None, stats, None):
+            args.softmax_stats_tensor = output
+            selected = manager.select(attn, q, None, None, metadata, args)
+            assert isinstance(selected, Dynamic if output is None else Fallback)
+    assert len(manager._cache) == (2 if cache else 0)
+    assert events.count(("support", "fallback", None)) == (1 if cache else 2)
+    assert [call.kwargs["key"] for call in announce.call_args_list] == [
+        "fmha_serves:None:Fallback",
+        "fmha_serves:None:Dynamic",
+    ] * (1 if cache else 2)
 
 
 def test_fmha_cache_tracks_attention_mask_data() -> None:

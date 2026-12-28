@@ -169,6 +169,8 @@ class _FmhaCacheKey(NamedTuple):
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
     use_spec_decoding: bool
+    is_cuda_graph: bool
+    request_support: tuple[bool, ...]
     has_block_sparse_inputs: bool
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
@@ -412,6 +414,9 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
+        self._request_key_libs = tuple(
+            lib for lib in self.fmha_libs if getattr(lib, "key_request_support", False)
+        )
         self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
@@ -421,18 +426,19 @@ class FmhaManager:
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
 
-    def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
-        # One line per library per layer is enough to tell which kernel
-        # serves a model; the logger dedups on the key.
-        logger.info_once(
-            f"FMHA layer {self._layer_idx}: {type(fmha).__name__} serves "
-            f"{cache_key.attention_mask_type.name} requests "
-            f"(context_batch<={cache_key.context_batch_size}, "
-            f"generation_batch<={cache_key.generation_batch_size}, "
-            f"generation_seq_len_q<={cache_key.generation_seq_len_q}, "
-            f"output_dtype={cache_key.output_dtype}).",
-            key=f"fmha_serves:{self._layer_idx}:{type(fmha).__name__}",
-        )
+    def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey | None) -> None:
+        message = f"FMHA layer {self._layer_idx}: {type(fmha).__name__} serves"
+        if cache_key is None:
+            message += " uncached requests."
+        else:
+            message += (
+                f" {cache_key.attention_mask_type.name} requests "
+                f"(context_batch<={cache_key.context_batch_size}, "
+                f"generation_batch<={cache_key.generation_batch_size}, "
+                f"generation_seq_len_q<={cache_key.generation_seq_len_q}, "
+                f"output_dtype={cache_key.output_dtype})."
+            )
+        logger.info_once(message, key=f"fmha_serves:{self._layer_idx}:{type(fmha).__name__}")
 
     def _make_cache_key(
         self,
@@ -527,6 +533,16 @@ class FmhaManager:
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
+            is_cuda_graph=getattr(metadata, "is_cuda_graph", False),
+            # A cached fallback must not hide an eligible higher-priority library.
+            request_support=(
+                tuple(
+                    lib.is_supported(q, k, v, metadata, forward_args)
+                    for lib in self._request_key_libs
+                )
+                if self._request_key_libs
+                else ()
+            ),
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
@@ -561,7 +577,10 @@ class FmhaManager:
     ) -> Fmha | None:
         """Select an FMHA library for one forward request."""
         if not _is_fmha_cache_enabled():
-            return self._select_uncached(attn, q, k, v, metadata, forward_args)
+            fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
+            if fmha is not None:
+                self._announce(fmha, None)
+            return fmha
 
         cache_key = self._make_cache_key(q, metadata, forward_args, k=k, v=v)
         fmha = self._cache.get(cache_key)

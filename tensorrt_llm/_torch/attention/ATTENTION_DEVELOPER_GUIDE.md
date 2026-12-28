@@ -716,6 +716,11 @@ six members.
 
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
+`TLLM_FMHA_LIBS=+flash_attn4_context` prioritizes BF16 FlashAttention-4
+for eager full vision attention on SM103. It requires 16 query and KV heads,
+head dimension 72 and no KV cache. Generation and shared-prefix FA4 keep
+their own SM90 and SM100 architecture checks.
+
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
 because compiling decode kernels for a new configuration can take minutes on a
 cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
@@ -789,8 +794,14 @@ is needed. Parent-hook delegation must use `super()._is_available()` or
 
 Availability requirements must be finalized before manager construction and
 remain invariant for its lifetime. Request-varying capability requirements
-must be represented in `FmhaManager._make_cache_key`, because a cache hit
-reuses the selected library without rechecking support.
+must be represented in `FmhaManager._make_cache_key`. The common key
+distinguishes eager execution from CUDA graphs. A whole-batch library with
+additional layout or output constraints can set `key_request_support = True`.
+The manager then keys that library's `is_supported()` result on every call,
+including calls that can reuse a cached fallback. Keep this check cheap
+and free of side effects. For example, alternating regular vision requests
+with requests for softmax statistics selects `flash_attn4_context` and a
+fallback under separate keys.
 
 For a configuration a library would serve *incorrectly* rather than not at
 all -- a failure inside the library's own kernels that selection cannot see

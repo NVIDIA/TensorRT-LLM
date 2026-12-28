@@ -138,6 +138,17 @@ def test_fa4_dependency_imports_and_launch_options() -> None:
         from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4
         from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4 as prefix
 
+        # Implicit devices can change between layers in the same process.
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", side_effect=[0, 1, 1, 0]),
+            patch.object(torch.cuda, "get_device_capability", side_effect=[(10, 0), (10, 3)]),
+        ):
+            assert fa4.fa4_arch_supported()
+            assert fa4.fa4_arch_supported(supported_sms=(103,))
+            assert not fa4.fa4_arch_supported()
+            assert not fa4.fa4_arch_supported(supported_sms=(103,))
+
         # Bind actual calls to the installed signature without launching kernels.
         bind = inspect.signature(_flash_attn_fwd).bind
         pool = torch.empty(1, 2, 1, 128, 64, dtype=torch.bfloat16)

@@ -34,6 +34,28 @@ The TRT-LLM backend, `TrtllmAttention`, serves as the default backend and suppor
 1. **Fused QKV Input**: It can accept a single QKV tensor as input, which is more efficient compared to using separate Q, K, and V tensors.
 2. **FP8 Output**: It supports outputting the attention result in FP8 format, fusing quantization into the attention computation process.
 
+### BF16 FlashAttention-4 for vision context
+
+TensorRT LLM can use FlashAttention-4 (FA4) for eager, full attention in
+a vision encoder on B300 (SM103). Use the `TRTLLM` attention backend and
+the FA4, QuACK and CUTLASS DSL versions in [requirements.txt](source:requirements.txt).
+Set these variables before you start the process.
+
+```bash
+export TLLM_FMHA_LIBS=+flash_attn4_context
+export TLLM_LOG_LEVEL=INFO
+```
+
+The `+` gives FA4 priority and keeps the other configured libraries as fallbacks.
+The layer must have 16 query heads, 16 KV heads and a head dimension of 72.
+FA4 accepts packed or separate BF16 Q, K and V and writes BF16 output.
+It groups consecutive segments of the same length into one dense batch.
+
+KV caching, generation, CUDA graphs, a local attention window and requests
+for softmax statistics use other libraries. Check the INFO log for
+`FMHA layer <index>: FlashAttn4ContextFmha serves`. Each library logs once
+per layer when selected, so a layer can also report a fallback.
+
 ## Implement a New Attention Backend
 
 You can implement a new attention backend to integrate other attention libraries.
