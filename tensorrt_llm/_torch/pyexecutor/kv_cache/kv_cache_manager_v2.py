@@ -2344,13 +2344,14 @@ def _resolve_host_memory_budget(
             and all(cg_entries[idx][1] for idx in same_host_idx)
         )
         hard_cap = None
-        if any_unreadable:
+        # Only write-behind requires readable ancestor limits. Ordinary sizing
+        # still applies visible limits and deducts outstanding reservations.
+        if host_has_wb and any_unreadable:
             avail = 0.0
             host_has_res = True
             if out_shortfall is not None:
                 out_shortfall.append(True)
-            if host_has_wb:
-                hard_cap = cur_host
+            hard_cap = cur_host
         elif all_cg_verified:
             host_credit = sum(entries[idx][2] for idx in same_host_idx)
             host_raw_rem = float(cg_snap.host_available) + host_credit - host_debt
@@ -2426,13 +2427,12 @@ def _resolve_host_memory_budget(
     any_unreadable = any(cg[2] for cg in cg_entries)
     avail_hard = use_hard_avail_when_wb and fleet_has_wb
     hard_cap = None
-    if any_unreadable:
+    if fleet_has_wb and any_unreadable:
         avail = 0.0
         any_has_res = True
         if out_shortfall is not None:
             out_shortfall.append(True)
-        if fleet_has_wb:
-            hard_cap = cur_host
+        hard_cap = cur_host
     else:
         base_avail = _visible_cgroup_cap(cg_snap, limits.mem_available, hard=avail_hard)
         if base_avail == float("inf"):

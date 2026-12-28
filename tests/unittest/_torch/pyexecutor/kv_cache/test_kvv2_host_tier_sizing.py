@@ -2037,6 +2037,15 @@ class TestDiskWriteBehindHostBudget:
                 == 512 * MiB
             )
 
+        # An unreadable parent blocks write-behind, but ordinary sizing still uses
+        # each visible leaf limit minus both ranks' reservations.
+        for host_id in ("host-1", None):
+            monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda host=host_id: host)
+            (a, _), (b, _) = _run_sizing(
+                [snaps["a_bad"], snaps["b"]], [20 * GiB] * 2, [GiB, 2 * GiB], [0, 0]
+            )
+            assert (a.mem_available, b.mem_available) == (GiB, 15 * GiB)
+
     def test_sparse_host_history_donor_multi_rank_and_growth_registration(
         self, monkeypatch, tmp_path
     ):
