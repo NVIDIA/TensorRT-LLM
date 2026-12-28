@@ -117,13 +117,26 @@ def _dequant_nvfp4_rows(
     return values * scales
 
 
+# These arguments change 16-byte alignment or divisibility across eager mixed steps.
+# Keep total_q out of do_not_specialize so single-token decode keeps equal_to_1 folding.
+_DECODE_DYNAMIC_ALIGN_ARGS = [
+    "block_table_ptr",
+    "seq_lens",
+    "total_q",
+    "stride_l_c",
+]
+
+
 @triton.heuristics(
     {
         "BLOCK_SIZE_H": lambda args: max(16, triton.next_power_of_2(args["gqa_group_size"])),
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+@triton.jit(
+    do_not_specialize=["decode_query_len"],
+    do_not_specialize_on_alignment=_DECODE_DYNAMIC_ALIGN_ARGS,
+)
 def _gqa_sparse_decode_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -397,7 +410,10 @@ def _gqa_sparse_decode_kernel(
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
     }
 )
-@triton.jit(do_not_specialize=["decode_query_len"])
+@triton.jit(
+    do_not_specialize=["decode_query_len"],
+    do_not_specialize_on_alignment=_DECODE_DYNAMIC_ALIGN_ARGS,
+)
 def _gqa_sparse_decode_pair_kernel(
     q_ptr,  # [total_q, num_heads, head_dim]
     k_ptr,  # paged K: [num_pages, num_kv_heads, page_size, head_dim (or /2 packed)]
@@ -735,7 +751,7 @@ def _gqa_sparse_decode_pair_kernel(
 
 
 @triton.heuristics({"BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"])})
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["stride_l_c"])
 def _merge_topk_attn_out_kernel(
     o_ptr,  # partials: [NUM_TOPK_CHUNKS, total_q, num_heads, head_dim]
     lse_ptr,  # partials (log2): [NUM_TOPK_CHUNKS, total_q, num_heads]
