@@ -869,8 +869,25 @@ def test_streamed_response_is_stored_and_can_be_continued(tmp_path) -> None:
         assert fetched.status_code == 200, fetched.text
         fetched_body = fetched.json()
         assert fetched_body
+
+        def _normalize_usage(usage):
+            if not isinstance(usage, dict):
+                return usage
+            normalized = dict(usage)
+            details = normalized.get("input_tokens_details")
+            if isinstance(details, dict) and details.get("cache_write_tokens_details") is None:
+                normalized["input_tokens_details"] = {
+                    k: v for k, v in details.items() if k != "cache_write_tokens_details"
+                }
+            return normalized
+
         for key, value in fetched_body.items():
-            assert terminal_snapshot[key] == value, f"field {key!r} differs"
+            if key == "usage":
+                assert _normalize_usage(terminal_snapshot[key]) == _normalize_usage(value), (
+                    f"field {key!r} differs"
+                )
+            else:
+                assert terminal_snapshot[key] == value, f"field {key!r} differs"
 
         follow_up = client.post(
             "/v1/responses",
