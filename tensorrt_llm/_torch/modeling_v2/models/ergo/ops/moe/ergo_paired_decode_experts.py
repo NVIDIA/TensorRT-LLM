@@ -29,6 +29,12 @@ _DEP32_PAIR_ROWS = {
     12: "the pair's 216 rows fill more than half of a second shared M block",
     16: "the pair's 288 rows take three shared M blocks",
 }
+# What the replica slots hold, as `_ergo_decode_replicas_rank_job.py` fills them.
+_DEP32_COPIES = {
+    "skewed": "copies of hot experts",
+    "padded": "one copy each of 32 experts",
+    "concentrated": "three copies of each of rank 3's experts",
+}
 
 
 class ErgoPairedDecodeExperts(OpWrapper):
@@ -70,6 +76,17 @@ class ErgoPairedDecodeExperts(OpWrapper):
             for name, routes in _DEP32_ROUTES.items()
             for requests, pair_rows in _DEP32_PAIR_ROWS.items()
         ),
+        # Its launch with one replica slot per rank: routes name slots, and a copy takes part of
+        # its expert's routes.
+        *(
+            Cell(
+                why=f"32 ranks and a replica slot per rank, {requests} requests per rank, "
+                f"{routes}: the slots hold {_DEP32_COPIES[name]}",
+                spec=dict(ranks=32, replicas=1, requests=requests, routes=name),
+            )
+            for name, routes in _DEP32_ROUTES.items()
+            for requests in _DEP32_PAIR_ROWS
+        ),
     )
 
     note = """
@@ -92,7 +109,8 @@ class ErgoPairedDecodeExperts(OpWrapper):
     With replica slots the routes name slots and the expert weights hold every slot of this rank.
     `_ergo_dep32_decode_experts_rank_job.py` runs the 32-rank cells without replica slots on eight
     trays. It compares the op with its reference, and bit for bit with the 16-rank launch on the
-    same tokens.
+    same tokens. `_ergo_decode_replicas_rank_job.py` runs the cells with replica slots. It compares
+    the op with its reference, and bit for bit with the plain launch on the same tokens.
     """
 
     def __call__(
