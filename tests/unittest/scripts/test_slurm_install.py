@@ -1186,8 +1186,18 @@ def test_both_slurm_finalizers_keep_deferred_cleanup_registered() -> None:
         )
         body = _groovy_function_body(lines, cleanup)
         assert "cleanUpEnrootConfig(" in body and "fat-artifactory-netrc" not in body
+        if cleanup == "cleanUpNodeResources":
+            # Only a successful Agent run can ignore its own finishing GPU job.
+            run = caller.index("executeLLMTestOnSlurm(")
+            assert "agentFinished = false" in caller[:run]
+            assert "agentFinished = true" in caller[run : caller.index("catch", run)]
+            assert re.search(r"cleanUpNodeResources\([^)]*,\s*agentFinished\s*\)", caller)
+            assert re.search(r"cleanUpEnrootConfig\([^)]*,\s*agentFinished\s*\)", body)
+            assert "agentFinished = false" in body
     assert "ENROOT_CLEANUP_DEFERRED" in _groovy_function_body(lines, "cleanUpSlurmWorkspace")
-    assert "return cleaned" in _groovy_function_body(lines, "reconcileSlurmResource")
+    recovery = _groovy_function_body(lines, "reconcileSlurmResource")
+    assert re.search(r"cleanUpNodeResources\([^)]*entry\.slurmJobId\s*\)", recovery)
+    assert "return cleaned" in recovery
 
 
 def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_settings() -> None:
