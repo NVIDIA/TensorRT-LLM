@@ -35,7 +35,7 @@ index 2a7dc04a..6f5e3f71 100644
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 7e2eeef2..1856ad63 100644
+index 7e2eeef2..e70f8a46 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -95,7 +95,7 @@ index 7e2eeef2..1856ad63 100644
  }  // namespace
  
  tl::expected<void, ErrorCode> FileStorage::Init() {
-@@ -473,7 +509,25 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
+@@ -473,7 +509,28 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
  }
  
  tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
@@ -110,19 +110,31 @@ index 7e2eeef2..1856ad63 100644
 +    remote_carry_.clear();
 +    {
 +        // A first deferral older than twice the carry window belongs to a
-+        // task the master has since reclaimed.
++        // task the master has since reclaimed, unless the key still waits in
++        // the bucket backend's ungrouped pool under that same task.
 +        const auto stale = std::chrono::steady_clock::now() -
 +                           2 * std::chrono::seconds(RemoteCarrySeconds());
 +        for (auto it = remote_carry_since_.begin();
 +             it != remote_carry_since_.end();) {
-+            it = it->second < stale ? remote_carry_since_.erase(it)
-+                                    : std::next(it);
++            it = it->second < stale &&
++                         !deferred_task_by_storage_key_.count(it->first)
++                     ? remote_carry_since_.erase(it)
++                     : std::next(it);
 +        }
 +    }
      if (offloading_objects.empty()) {
          return {};
      }
-@@ -530,12 +584,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -510,6 +567,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+             if (bucket_backend) {
+                 bucket_backend->RemoveUngroupedOffloadingObject(storage_key);
+             }
++            // The fresh task starts its own carry window.
++            remote_carry_since_.erase(storage_key);
+             redrained_carried_keys.insert(storage_key);
+             VLOG(1) << "Deferred offload key re-drained before re-emission; "
+                        "fresh task and size supersede the pooled copy: "
+@@ -530,12 +589,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              return allocate_res;
          }
      } else {
@@ -146,7 +158,7 @@ index 7e2eeef2..1856ad63 100644
      }
  
      auto complete_handler =
-@@ -575,10 +638,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -575,10 +643,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
      // left waiting on the TTL reaper.
      std::optional<ErrorCode> abort_error;
  
@@ -159,7 +171,7 @@ index 7e2eeef2..1856ad63 100644
          for (const auto& k : keys) all_bucket_keys.insert(k);
          std::unordered_map<std::string, std::vector<Slice>> batch_object;
          std::unordered_map<std::string, std::vector<std::string>>
-@@ -598,8 +660,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -598,8 +665,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
              }
              std::unordered_map<std::string, std::vector<Slice>>
                  user_batch_object;
@@ -173,7 +185,7 @@ index 7e2eeef2..1856ad63 100644
              // BatchQuerySegmentSlices is now best-effort: it always returns
              // OK. Keys present in user_batch_object go to batch_object; the
              // rest are reported as failed.
-@@ -607,8 +673,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -607,8 +678,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                  const auto& task = task_by_storage_key.at(storage_key);
                  auto it = user_batch_object.find(task.key);
                  if (it != user_batch_object.end()) {
@@ -201,7 +213,7 @@ index 7e2eeef2..1856ad63 100644
                      failed_tasks.push_back(task);
                  }
              }
-@@ -1075,7 +1160,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -1075,7 +1165,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
      // Generic removal reclaims files through metadata-checked eviction, not a
      // backend-wide wipe that could remove managed objects or another tenant.
      // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
@@ -210,7 +222,7 @@ index 7e2eeef2..1856ad63 100644
          auto offload_result = OffloadObjects(offloading_objects);
          if (!offload_result) {
              LOG(ERROR) << "Failed to persist objects with error: "
-@@ -1626,7 +1711,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1626,7 +1716,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
      std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
@@ -220,7 +232,7 @@ index 7e2eeef2..1856ad63 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1681,31 +1767,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1681,31 +1772,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -370,7 +382,7 @@ index 7e2eeef2..1856ad63 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1716,7 +1898,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1716,7 +1903,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()

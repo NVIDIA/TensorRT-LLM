@@ -1,5 +1,5 @@
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
-index 6f5e3f71..7ba1c1e9 100644
+index 6f5e3f71..e9fc1063 100644
 --- a/mooncake-store/include/file_storage.h
 +++ b/mooncake-store/include/file_storage.h
 @@ -1,6 +1,9 @@
@@ -12,14 +12,28 @@ index 6f5e3f71..7ba1c1e9 100644
  #include <optional>
  #include <unordered_set>
  #include "ssd_restore_cache.h"
-@@ -336,6 +339,46 @@ class FileStorage {
+@@ -88,6 +91,12 @@ class FileStorage {
+         return pinned_restore_arena_allocator_ != nullptr;
+     }
+ 
++    // [PAR] The segment promotions at restore prefer (this client's DRAM
++    // segment); set by RealClient after construction.
++    void SetPromotionPreferredSegment(const std::string& segment) {
++        par_preferred_segment_ = segment;
++    }
++
+     // Allocate request-scoped staging from the fixed-capacity accelerator-
+     // pinned restore arena. The returned handle releases its sub-allocation
+     // back to the arena; FileStorage retains ownership of the backing memory.
+@@ -336,6 +345,49 @@ class FileStorage {
      std::atomic<bool> promotion_running_{false};
      std::thread promotion_thread_;
  
 +    // [PAR] Promote at restore. ReleaseBuffer (the reader's transfer from
 +    // this owner's staging is done) hands the just-served SSD pages to a
 +    // small worker that copies them, from the staging bytes it already
-+    // holds, into a DRAM replica on this client's own segment:
++    // holds, into a DRAM replica, preferably on this client's own segment
++    // (the master places it elsewhere when that segment has no room):
 +    // RegisterPrefetchTask + PromotionAllocStart + PromotionWrite +
 +    // NotifyPromotionSuccess. No second SSD read, no promotion mailbox, no
 +    // offload-path work. Bounded: a full queue or an item older than
@@ -37,6 +51,8 @@ index 6f5e3f71..7ba1c1e9 100644
 +        std::chrono::steady_clock::time_point t;
 +    };
 +    bool par_enabled_ = false;
++    // This client's DRAM segment, the segment promotions at restore prefer.
++    std::string par_preferred_segment_;
 +    size_t par_max_queue_ = 4096;
 +    int par_threads_n_ = 2;
 +    std::chrono::milliseconds par_max_age_{1000};
@@ -60,7 +76,7 @@ index 6f5e3f71..7ba1c1e9 100644
       * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
       * carries (pure function; extracted for direct unit testing).
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 1856ad63..a51724bb 100644
+index e70f8a46..ad09d554 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -143,6 +143,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
@@ -116,7 +132,7 @@ index 1856ad63..a51724bb 100644
      client_buffer_gc_running_.store(true);
      client_buffer_gc_thread_ =
          std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-@@ -1372,6 +1404,54 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+@@ -1377,6 +1409,58 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
      return {};
  }
  
@@ -137,8 +153,12 @@ index 1856ad63..a51724bb 100644
 +        }
 +        return false;
 +    }
++    std::vector<std::string> preferred;
++    if (!par_preferred_segment_.empty()) {
++        preferred.push_back(par_preferred_segment_);
++    }
 +    auto alloc = client_->PromotionAllocStart(
-+        key, tenant_id, static_cast<uint64_t>(item.size), {});
++        key, tenant_id, static_cast<uint64_t>(item.size), preferred);
 +    if (!alloc) {
 +        par_alloc_fail_.fetch_add(1, std::memory_order_relaxed);
 +        if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -171,7 +191,7 @@ index 1856ad63..a51724bb 100644
  tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
      const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
      bool* dram_pressure, PrefetchKeyCallback on_key_done,
-@@ -1983,6 +2063,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+@@ -1988,6 +2072,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
              restore_cache_->Clear();
              alloc_result = allocator.allocate(alloc_size);
          }
@@ -183,7 +203,7 @@ index 1856ad63..a51724bb 100644
          if (!alloc_result) {
              return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
          }
-@@ -2069,9 +2154,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+@@ -2074,9 +2163,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
                                     held);
          }
      }
@@ -269,3 +289,15 @@ index 1856ad63..a51724bb 100644
  tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
      LOG(INFO) << "ReRegisterOffloadedObjects: starting ScanMeta to re-register "
                << "offloaded objects with master";
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 3b1c266c..2b64c29c 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -1632,6 +1632,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+         file_storage_ = std::make_shared<FileStorage>(
+             file_storage_config, client_, this->local_rpc_addr,
+             client_->GetSsdMetricPtr(), ssd_numa_node);
++        file_storage_->SetPromotionPreferredSegment(this->local_hostname);
+         auto init_result = file_storage_->Init();
+         if (!init_result) {
+             LOG(ERROR) << "file storage init failed with error: "
