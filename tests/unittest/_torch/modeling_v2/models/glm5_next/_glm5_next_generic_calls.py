@@ -41,6 +41,7 @@ def is_entry_module(module: str, target: str) -> bool:
     family_package = f"{PACKAGE}.models.{FAMILY}"
     roots = (
         f"{PACKAGE}.catalog",
+        f"{PACKAGE}._fmha_selection",
         f"{PACKAGE}._native",
         f"{family_package}.ops",
         f"{family_package}.{target}.ops",
