@@ -569,20 +569,24 @@ def test_replica_projection_uses_operand_device_and_opt_out(monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("refit", [True, False])
-def test_replica_v1_admission_and_refit(monkeypatch, refit):
+@pytest.mark.parametrize("case", ["refit", "disabled", "scale_failure", "cold"])
+def test_replica_v1_admission_and_refit(monkeypatch, case):
     from types import SimpleNamespace
 
+    from tensorrt_llm._torch import utils as torch_utils
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.models import modeling_deepseekv41 as v1
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     monkeypatch.setattr(v1.DeepseekV4ForCausalLM, "post_load_weights", lambda self: None)
     monkeypatch.setattr(mhc_lowm, "validate_replica_transport", Mock())
+    monkeypatch.setattr(mhc_lowm, "force_mhc_deterministic", lambda: False)
     monkeypatch.setattr(v1, "_shared_expert_takes_fp8_1x128", lambda mlp: False)
     monkeypatch.setattr(v1, "is_in_breakable_cuda_graph", lambda: False)
-    create = Mock(side_effect=AssertionError("unexpected multicast allocation"))
-    monkeypatch.setattr(v1, "ReplicaLamportWorkspace", create)
+    monkeypatch.setattr(sm103_support, "sm103_ob_supported", lambda device: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    refit = case == "refit"
     for rank in range(24):
         model = v1.DeepseekV41ForCausalLM.__new__(v1.DeepseekV41ForCausalLM)
         torch.nn.Module.__init__(model)
@@ -593,23 +597,60 @@ def test_replica_v1_admission_and_refit(monkeypatch, refit):
         workspace = object() if refit else None
         layer = Mock(hidden_size=5120, _replica_workspace=workspace, _v41_defer_post_mapping=True)
         layer.mlp.experts.backend.fc31_act_scale = None
-        layer.self_attn.o_b_proj.weight.dtype = torch.bfloat16
+        layer._mhc_fused_allreduce.return_value.mnnvl = True
+        linear = SimpleNamespace(
+            weight=torch.empty(5120, 1024, dtype=torch.float8_e4m3fn, device="meta"),
+            weight_scale=torch.empty(5120 * 32, dtype=torch.uint8, device="meta"),
+        )
+        layer.self_attn.o_b_proj = linear
         model._post_load_decoder_layers = lambda layer=layer: [layer]
         model._prepare_engram_ep2_p2p = Mock()
         model._prepare_engram_adp_exchange = Mock()
         model._prepare_engram_ll_allgather = Mock()
-        monkeypatch.setenv("TRTLLM_V41_MHC_DEFER", "0" if refit or rank // 8 == 1 else "1")
+        disabled = case == "disabled" and rank // 8 == 1
+        monkeypatch.setenv("TRTLLM_V41_MHC_DEFER", "0" if refit or disabled else "1")
+        create = Mock(return_value=object())
+        monkeypatch.setattr(v1, "ReplicaLamportWorkspace", create)
+        convert = Mock(return_value=linear.weight_scale.view(5120, 32))
+        if case == "scale_failure" and rank == 8:
+            convert.side_effect = RuntimeError("O-B conversion failed")
+        monkeypatch.setattr(torch_utils, "unswizzle_sf", convert)
         dist = Mock()
-        dist.allgather.side_effect = [[None] * 24, [None] * 8 + ["disabled"] * 8 + [None] * 8]
+        prerequisites = [None] * 24
+        scales = [None] * 24
+        if case == "disabled":
+            prerequisites[8:16] = ["disabled"] * 8
+        if case == "scale_failure":
+            scales[8] = "RuntimeError: O-B conversion failed"
+        dist.allgather.side_effect = [[None] * 24, prerequisites, scales]
         monkeypatch.setattr(Distributed, "get", staticmethod(lambda _, dist=dist: dist))
-        if refit:
-            model.post_load_weights()
-            assert layer._replica_workspace is workspace and layer._v41_defer_post_mapping
-            dist.allgather.assert_not_called()
-        else:
+        if case in ("disabled", "scale_failure"):
             with pytest.raises(RuntimeError, match="rank 8"):
                 model.post_load_weights()
             local = dist.allgather.call_args.args[0]
-            assert (local is not None) == (rank // 8 == 1)
-        layer._mhc_fused_allreduce.assert_not_called()
-    create.assert_not_called()
+            if case == "scale_failure":
+                assert dist.allgather.call_count == 3
+                assert local == scales[rank]
+            else:
+                assert (local is not None) == disabled
+            create.assert_not_called()
+            assert layer._replica_workspace is None
+            model._prepare_engram_ll_allgather.assert_not_called()
+        else:
+            model.post_load_weights()
+            model._prepare_engram_ll_allgather.assert_called_once()
+            if refit:
+                assert layer._replica_workspace is workspace and layer._v41_defer_post_mapping
+                dist.allgather.assert_not_called()
+                create.assert_not_called()
+            else:
+                assert dist.allgather.call_count == 3
+                create.assert_called_once_with(model.model_config.mapping)
+                assert layer._replica_workspace is create.return_value
+                assert linear._lowm_scale_lin.shape == (5120, 32)
+        if refit or case == "disabled":
+            layer._mhc_fused_allreduce.assert_not_called()
+            convert.assert_not_called()
+        else:
+            layer._mhc_fused_allreduce.assert_called_once()
+            convert.assert_called_once_with(linear.weight_scale, 5120, 1024, 32)

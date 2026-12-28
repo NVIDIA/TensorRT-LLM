@@ -4924,24 +4924,25 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 for layer in layers:
                     if not getattr(layer._mhc_fused_allreduce(), "mnnvl", False):
                         raise ValueError("MoE replicas require a TP8 MNNVL workspace")
-        if replicated:
-            from ..attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
-            from ..modules.low_m_gemm import mxfp8_linear_scale
 
-            workspace = layers[0]._replica_workspace
-            if workspace is None:
-                workspace = ReplicaLamportWorkspace(self.model_config.mapping)
+                # Finish all TP probes before the local scale allocations. A failed
+                # conversion must reach the session vote before multicast or Engram.
+                # On refit the scale writer refreshes existing tables in place.
+                from ..attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
+                from ..modules.low_m_gemm import mxfp8_linear_scale
+
+                for layer in layers:
+                    linear = layer.self_attn.o_b_proj
+                    if (
+                        linear.weight.dtype == torch.float8_e4m3fn
+                        and linear.weight.shape == (5120, 1024)
+                        and linear.weight_scale.dim() == 1
+                        and sm103_ob_supported(linear.weight.device)
+                    ):
+                        mxfp8_linear_scale(linear)
+            workspace = ReplicaLamportWorkspace(mapping)
             for layer in layers:
                 layer._replica_workspace = workspace
-                linear = layer.self_attn.o_b_proj
-                # Prime before capture. The scale writer refreshes an existing table.
-                if (
-                    linear.weight.dtype == torch.float8_e4m3fn
-                    and linear.weight.shape == (5120, 1024)
-                    and linear.weight_scale.dim() == 1
-                    and sm103_ob_supported(linear.weight.device)
-                ):
-                    mxfp8_linear_scale(linear)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ep2_p2p()
         self._prepare_engram_ll_allgather()
