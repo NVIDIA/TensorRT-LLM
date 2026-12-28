@@ -30,7 +30,8 @@ moves more than its manifest holds.
 Probe arguments: the probe tests check how a row's probe becomes
 `mx_e2e_worker.py` arguments, including missing probe images, and that the
 worker rejects inconsistent probe arguments and sizes every role of an
-image-probe row alike.
+image-probe row alike. A row's long prompt adds one token-ID prompt, and the
+engine limits of every role fit it.
 
 Donor snapshot: a row that loads only the first decoder layers of a sharded
 checkpoint links only the shards those layers need, and its snapshot is named
@@ -612,6 +613,48 @@ def test_image_probe_without_test_images_skips_or_fails(
         probe_worker_args(_image_probe_case())
 
 
+def test_long_prompt_case_builds_worker_args() -> None:
+    """A text row with a long prompt passes its length to every role."""
+    case = dataclasses.replace(_case(), long_prompt_tokens=129)
+
+    assert probe_worker_args(case) == ("--long-prompt-tokens", "129")
+
+
+def test_mx_e2e_case_rejects_a_long_prompt_without_the_text_probe() -> None:
+    with pytest.raises(ValueError, match="long prompt needs the text probe"):
+        dataclasses.replace(_image_probe_case(), long_prompt_tokens=129)
+
+
+# The second length exceeds the worker's default token budget, so only a budget that grows
+# with the long prompt admits it.
+@pytest.mark.parametrize("long_tokens", [129, mx_e2e_worker._MAX_NUM_TOKENS + 1])
+def test_worker_long_prompt_extends_the_text_probe_and_its_limits(long_tokens: int) -> None:
+    """The long prompt joins the fixed prompts, and every role sizes its engine for it alike."""
+    kwargs = {}
+    for role, role_args in (
+        ("baseline", []),
+        ("donor", ["--mx-url", "http://mx"]),
+        ("receiver", ["--mx-url", "http://mx"]),
+    ):
+        args = mx_e2e_worker._parse_args(
+            ["--role", role, "--model", "m", "--tp-size", "1", "--output", "o.json"]
+            + role_args
+            + ["--long-prompt-tokens", str(long_tokens)]
+        )
+        kwargs[role] = mx_e2e_worker._llm_kwargs(args)
+        prompts = mx_e2e_worker._probe_prompts(None, args)
+        assert prompts[:-1] == [list(prompt) for prompt in mx_e2e_worker._PROMPT_TOKEN_IDS]
+        assert len(prompts[-1]) == long_tokens
+        assert all(0 < token_id < 30000 for token_id in prompts[-1])
+
+    for role_kwargs in kwargs.values():
+        assert role_kwargs["max_batch_size"] == len(mx_e2e_worker._PROMPT_TOKEN_IDS) + 1
+        assert role_kwargs["max_seq_len"] >= long_tokens + mx_e2e_worker._MAX_NEW_TOKENS
+        assert role_kwargs["max_num_tokens"] >= long_tokens
+        for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
+            assert role_kwargs[key] == kwargs["baseline"][key]
+
+
 def test_mx_e2e_case_rejects_unknown_probe() -> None:
     """A row cannot request a probe that the worker does not implement."""
     with pytest.raises(ValueError, match="Unknown MX E2E probe"):
@@ -650,6 +693,28 @@ _WORKER_ARGS = ["--role", "baseline", "--model", "m", "--tp-size", "1", "--outpu
                 "1",
             ],
             id="image-probe-with-eval",
+        ),
+        pytest.param(
+            ["--probe", "image", "--image", "a.png", "--long-prompt-tokens", "129"],
+            id="long-prompt-with-image-probe",
+        ),
+        pytest.param(["--long-prompt-tokens", "12"], id="long-prompt-not-longer"),
+        pytest.param(
+            [
+                "--long-prompt-tokens",
+                "129",
+                "--eval-task",
+                "GSM8K",
+                "--eval-num-samples",
+                "1",
+                "--eval-dataset-path",
+                "d",
+                "--eval-max-input-len",
+                "1",
+                "--eval-max-output-len",
+                "1",
+            ],
+            id="long-prompt-with-eval",
         ),
     ],
 )
@@ -748,14 +813,43 @@ _SHARDED_WEIGHT_MAP = {
 }
 
 
-def _sharded_checkpoint(root: Path) -> Path:
+# The same layout in DeepSeek's own tensor names. The decoder layers sit at the
+# root as `layers.N.`, and the MTP layer under `mtp.0.` has its own shard.
+_DEEPSEEK_SHARDED_WEIGHT_MAP = {
+    "embed.weight": "model-00001-of-00004.safetensors",
+    "layers.0.attn.wq_a.weight": "model-00001-of-00004.safetensors",
+    "layers.1.attn.wq_a.weight": "model-00002-of-00004.safetensors",
+    "layers.1.ffn.gate.weight": "model-00002-of-00004.safetensors",
+    "layers.2.attn.wq_a.weight": "model-00003-of-00004.safetensors",
+    "norm.weight": "model-00003-of-00004.safetensors",
+    "head.weight": "model-00003-of-00004.safetensors",
+    "mtp.0.attn.wq_a.weight": "model-00004-of-00004.safetensors",
+}
+
+
+# The same layout in a composite vision-language checkpoint, such as a Qwen4Exp one. The
+# text model sits under `model.language_model.`, the vision tower under `model.visual.`, and
+# the MTP tensors under `mtp.` have their own shard.
+_COMPOSITE_SHARDED_WEIGHT_MAP = {
+    "model.language_model.embed_tokens.weight": "model-00001-of-00004.safetensors",
+    "model.visual.blocks.0.attn.qkv.weight": "model-00001-of-00004.safetensors",
+    "model.language_model.layers.0.mlp.gate.weight": "model-00001-of-00004.safetensors",
+    "model.language_model.layers.1.mlp.gate.weight": "model-00002-of-00004.safetensors",
+    "model.language_model.layers.2.mlp.gate.weight": "model-00003-of-00004.safetensors",
+    "lm_head.weight": "model-00003-of-00004.safetensors",
+    "mtp.layers.0.mlp.gate.weight": "model-00004-of-00004.safetensors",
+    "mtp.fc_embedding.weight": "model-00004-of-00004.safetensors",
+}
+
+
+def _sharded_checkpoint(root: Path, weight_map: dict[str, str] = _SHARDED_WEIGHT_MAP) -> Path:
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"num_hidden_layers": 3}), encoding="utf-8")
     (root / SAFETENSORS_INDEX).write_text(
-        json.dumps({"metadata": {"total_size": 8}, "weight_map": _SHARDED_WEIGHT_MAP}),
+        json.dumps({"metadata": {"total_size": 8}, "weight_map": weight_map}),
         encoding="utf-8",
     )
-    for shard in sorted(set(_SHARDED_WEIGHT_MAP.values())):
+    for shard in sorted(set(weight_map.values())):
         (root / shard).write_bytes(shard.encode())
     return root
 
@@ -786,6 +880,36 @@ def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> 
     }
 
 
+@pytest.mark.parametrize(
+    "weight_map",
+    [
+        pytest.param(_DEEPSEEK_SHARDED_WEIGHT_MAP, id="deepseek"),
+        pytest.param(_COMPOSITE_SHARDED_WEIGHT_MAP, id="composite-vision-language"),
+    ],
+)
+def test_first_layers_read_other_layouts_and_leave_out_their_mtp_layers(
+    tmp_path: Path, weight_map: dict[str, str]
+) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model", weight_map)
+
+    kept_files, index = first_layers_checkpoint_files(
+        model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
+    )
+
+    # Layer 0 and the embedding share shard 1, and shard 3 holds the LM head. A
+    # target-only load builds no MTP layer, so shard 4 is left out.
+    assert {path.name for path in kept_files} == {
+        "config.json",
+        "model-00001-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+    }
+    assert set(json.loads(index)["weight_map"]) == {
+        name
+        for name, shard in weight_map.items()
+        if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
+    }
+
+
 def test_first_layers_reject_a_layer_stack_outside_the_decoder(tmp_path: Path) -> None:
     model_path = _sharded_checkpoint(tmp_path / "model")
     index_path = model_path / SAFETENSORS_INDEX
@@ -803,14 +927,27 @@ def test_first_layers_reject_a_layer_stack_outside_the_decoder(tmp_path: Path) -
         )
 
 
-def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "model_kwargs",
+    [
+        pytest.param({"num_hidden_layers": 2}, id="top-level"),
+        pytest.param(
+            {"text_config": {"num_hidden_layers": 2, "layer_types": ["linear_attention"] * 2}},
+            id="text-config",
+        ),
+    ],
+)
+def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(
+    tmp_path: Path, model_kwargs: dict[str, object]
+) -> None:
+    """A vision-language row sets the layer count under `text_config`."""
     model_path = _sharded_checkpoint(tmp_path / "model")
     case = MxE2ECase(
         model_env="TRTLLM_MX_UNIT_MODEL",
         default_model_subdir="tiny",
         repository_cache_prefix="models--trtllm-mx-unit--first-layers-tp1",
         tp_size=1,
-        model_kwargs={"num_hidden_layers": 2},
+        model_kwargs=model_kwargs,
     )
 
     snapshot = build_canonical_snapshot(case, model_path, tmp_path / "run")

@@ -710,6 +710,32 @@ def _call_child_load_weights(
     module.load_weights(weights=weight_groups)
 
 
+def _named_modules_by_canonical_path(model: nn.Module) -> dict[str, nn.Module]:
+    """Map each module of `model` to its first path that does not pass through a layer alias.
+
+    `DeepseekV4ForCausalLM.setup_aliases()` sets each decoder layer's
+    `next_layer_layernorm` to the next layer's `input_layernorm`.
+    `nn.Module.named_modules()` gives a shared module only under its first path,
+    so after the wiring it gives each of these norms only under the alias. A load
+    can run after the wiring: a ModelExpress receiver wires its layers before its
+    transfer and keeps the model for a native load if the transfer fails.
+    """
+    modules: dict[str, nn.Module] = {}
+    seen: set[int] = set()
+
+    def visit(module: nn.Module, path: str) -> None:
+        if id(module) in seen:
+            return
+        seen.add(id(module))
+        modules[path] = module
+        for name, child in module._modules.items():
+            if child is not None and name != "next_layer_layernorm":
+                visit(child, f"{path}.{name}" if path else name)
+
+    visit(model, "")
+    return modules
+
+
 class DeepseekV4WeightLoader:
     # Subclass hook: rewrites raw checkpoint keys to the model's parameter names.
     # V4.1 renames a different set of modules and has to dequantize its block-32
@@ -1114,7 +1140,7 @@ class DeepseekV4WeightLoader:
         cp_size = self.model_config.mapping.cp_size
 
         params_map = {"gate_up_proj": ["gate_proj", "up_proj"]}
-        all_named_modules = dict(self.model.named_modules())
+        all_named_modules = _named_modules_by_canonical_path(self.model)
 
         can_mark_consumed = isinstance(weights, ConsumableWeightsDict)
         ckpt_num_nextn_predict_layers = getattr(
@@ -1580,8 +1606,6 @@ class DeepseekV4WeightLoader:
                                 )
                             sink_loaded_attns.add(id(module))
                     continue
-                elif names[-1] == "next_layer_layernorm":
-                    continue
                 elif isinstance(module, (mHC, HCHead)) and load_flat_hc_weights(module, names):
                     continue
                 elif names[-1] in ("engram",):
@@ -1652,9 +1676,13 @@ class DeepseekV4WeightLoader:
 
         if not allow_partial_loading:
             # Clear pre-allocated attn_sink on layers whose checkpoint carries no sink.
+            # The attention module drops its reference too, so the layer has no
+            # sink parameter. A ModelExpress receiver, whose layers all have a
+            # sink, then cannot match the tensor list of this model.
             for _, attn_mod in sink_candidate_attns:
                 if id(attn_mod) not in sink_loaded_attns:
                     attn_mod.mqa.attn_sink = None
+                    attn_mod.attn_sink = None
 
 
 @torch.compile(options={"max-autotune": True})
@@ -1895,8 +1923,9 @@ class DeepseekV4Attention(MLA):
             enable_locality_domain_bf16_linear=True,
         )
         # Pre-allocate the local per-head sink buffer before CUDA graph capture so
-        # refit updates it in place without changing its device pointer. Full
-        # loads clear mqa.attn_sink back to None when a layer has no sink key.
+        # refit updates it in place without changing its device pointer. A full
+        # load detaches it from this module and from mqa when a layer has no
+        # sink key.
         self.attn_sink = nn.Parameter(
             torch.zeros(self.num_heads_tp, dtype=torch.float32), requires_grad=False
         )
@@ -3173,7 +3202,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         # config attr (set to "0" to force-disable for validation/rollback).
         self.enable_fused_hc = _resolve_enable_fused_hc(config)
         self.next_layer_layernorm: RMSNorm = None
-        # Finalized in DeepseekV4ForCausalLM.post_load_weights once the full layer
+        # Finalized in DeepseekV4ForCausalLM.setup_aliases once the full layer
         # list is visible: a layer may defer its hc_ffn.post_mapping only if
         # the next layer is able to absorb it via fused_hc (i.e. the next
         # layer has fused_hc enabled and no engram at its entry). Last layer
@@ -3351,7 +3380,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         )
 
         # Defer this layer's hc_ffn.post_mapping only when the NEXT layer can
-        # absorb it via fused_hc (see post_load_weights). Otherwise resolve it
+        # absorb it via fused_hc (see setup_aliases). Otherwise resolve it
         # here and hand the next layer a fully post-mapped residual.
         if self.defer_post_mapping:
             return HCState.deferred(
@@ -3382,14 +3411,14 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         Two code paths:
           1. fused: previous layer deferred its post_mapping; fold it into this
              layer's pre_mapping via hc_attn.fused_hc. The prev layer only
-             defers when post_load_weights has proved we can absorb it here
+             defers when setup_aliases has proved we can absorb it here
              (no engram, fused_hc enabled), so a deferred state at entry is
              guaranteed fusable.
           2. unfused: previous layer already resolved its post_mapping (or
              this is layer 0); run pre_mapping on the residual directly.
         """
         # Fused entry: prev layer deferred its post_mapping; fold it into
-        # hc_attn.fused_hc. By construction (post_load_weights), a deferred
+        # hc_attn.fused_hc. By construction (setup_aliases), a deferred
         # state at entry is guaranteed fusable. Layer 0 receives the raw
         # residual tensor and has no HCState, so short-circuit on it.
         # input_layernorm is folded into fused_hc's layer_input epilogue, so
@@ -4474,16 +4503,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     def abort_update_weights(self) -> None:
         self._clear_partial_staging()
 
-    def post_load_weights(self):
-        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
-        if moe_staged:
-            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
-            self._clear_partial_staging()
-            raise ValueError(
-                "DeepSeek-V4 partial weight update finished with incomplete staged "
-                f"weights: {leftover[:8]}"
-            )
-        super().post_load_weights()
+    def setup_aliases(self) -> None:
+        """Wire each decoder layer to the next layer's input norm and hyper-connection.
+
+        The wiring reads no tensor values. A staged ModelExpress receiver
+        therefore runs it before its weights arrive, and every load path gets
+        the same module tree. Repeated calls assign the same references.
+        """
+        super().setup_aliases()
         layers = self._post_load_decoder_layers()
         last_idx = len(layers) - 1
         for idx, layer in enumerate(layers):
@@ -4506,6 +4533,18 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
+
+    def post_load_weights(self) -> None:
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        if moe_staged:
+            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
+            self._clear_partial_staging()
+            raise ValueError(
+                "DeepSeek-V4 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
+        super().post_load_weights()
+        layers = self._post_load_decoder_layers()
         # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
         # decided for its stages at its own load, which comes first; the target follows it.
         draft = getattr(self, "draft_model", None)

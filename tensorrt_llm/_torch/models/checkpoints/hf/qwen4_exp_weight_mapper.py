@@ -26,6 +26,8 @@ What differs from the stock HF loader (why a bespoke mapper is required):
 
 * **Namespace** — strip `model.language_model.` -> `model.`; the text core is
   the model's `model.*` subtree with an untied top-level `lm_head.weight`.
+  A model with fewer decoder layers than the checkpoint, such as one built with
+  a smaller `num_hidden_layers`, skips the tensors of the other layers.
 * **Optional modules** — `model.visual.*` is loaded by the composite wrapper.
   The checkpoint's single `mtp.*` layer is mapped onto the appended runtime
   decoder layer only when one-model MTP is enabled; otherwise it is skipped.
@@ -277,6 +279,13 @@ class Qwen4ExpHfWeightMapper(Qwen2MoeHfWeightMapper):
                             break
             if key.startswith(_LM_PREFIX):
                 key = "model." + key[len(_LM_PREFIX) :]
+                # A model built with fewer decoder layers than the checkpoint skips the other
+                # layers. The appended MTP layers take the indices of the skipped layers.
+                if (
+                    key.startswith("model.layers.")
+                    and int(key.split(".", 3)[2]) >= mtp_layer_offset
+                ):
+                    continue
 
             if owned_layer_ids is not None and key.startswith("model.layers."):
                 layer_index = int(key.split(".", 3)[2])

@@ -126,6 +126,35 @@ DEEPSEEK_V3_MLA_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = (
 GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1 = (
     "trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1"
 )
+# Stable contract for the DeepSeek-V4 sparse-attention + MoE root on SM90, with
+# MXFP4 routed experts and FP8 block-scale (128x128) weights elsewhere. Every
+# FP8 Linear holds E4M3 weights [N, K], FP32 [ceil(N/128), ceil(K/128)] block
+# scales that the loader converted from UE8M0, and 0-dim FP32 `input_scale` and
+# `inv_input_scale`. These Linears are the fused `kv_a_proj_with_mqa` (the
+# `wq_a` rows before the `wkv` rows), `q_b_proj`, `o_b_proj`, each indexer's
+# `wq_b`, and the fused gate-up shared-expert MLP. `o_a_proj` holds this rank's
+# output groups as BF16 [local_groups, o_lora_rank, num_heads * head_dim /
+# o_groups], dequantized while loading. Here `local_groups` is this rank's share
+# of the `o_groups` groups, and `num_heads` counts the heads of all ranks.
+# `o_a_proj_scale` keeps the FP32 block scales of those groups. Every layer
+# holds an `attn_sink` with this rank's heads in fp32. A compressed layer's
+# compressor holds the BF16 `wkv` and `wgate` rows in one `wkv_gate` weight, a
+# norm, and an fp32 `ape`. A layer with compression ratio 4 also holds an
+# indexer. The indexer holds a BF16 `weights_proj`, its own compressor, and a
+# `wk` and `k_norm` that V4 does not read. `wk` is fp32, or BF16 when
+# `TRTLLM_DSA_INDEXER_BF16=1` is set, and the transfer rejects a donor and a
+# receiver with different `wk` dtypes. Each layer holds fp32 hyper-connection
+# parameters for attention and MoE, and the model holds those of its `hc_head`.
+# The routers of the first `num_hash_layers` layers hold an int32 `tid2eid` hash
+# table; the others hold an fp32 `e_score_correction_bias`. The routed experts
+# are CUTLASS W4A16 MXFP4 tensors, partitioned by MoE TP or EP. `w3_w1_weight`
+# (up rows before gate rows) and `w2_weight` hold two FP4 values per uint8, with
+# interleaved UE8M0 `fc31_weight_scale` and `fc2_weight_scale`. The receiver's
+# `setup_aliases()` wires each decoder layer to the next layer's input norm and
+# hyper-connection, and no hook rebuilds a tensor.
+DEEPSEEK_V4_MXFP4_SM90_POST_TRANSFORM_LAYOUT_ABI_V1 = (
+    "trtllm-deepseek-v4-mxfp4-sm90-target-layout-v1"
+)
 _MISSING = object()
 
 
@@ -232,6 +261,45 @@ def _realized_dsa_indexer_projection_dtype(model: nn.Module) -> str | None:
                 return None
             dtypes.add(_canonical_string(getattr(projection, "dtype", None)))
     return dtypes.pop() if len(dtypes) == 1 else None
+
+
+def _realized_sparse_attention_algorithm(model: nn.Module) -> str | None:
+    """Return the sparse-attention algorithm of a constructed model's attention modules.
+
+    A sparse attention module carries `sparse_params` with an `algorithm`, such
+    as `dsa` or `deepseek_v4`. The result is `None` when no module carries
+    sparse parameters, or when the modules do not share one algorithm.
+    """
+    algorithms = {
+        _canonical_string(getattr(module.sparse_params, "algorithm", None))
+        for module in model.modules()
+        if getattr(module, "sparse_params", None) is not None
+    }
+    return algorithms.pop() if len(algorithms) == 1 else None
+
+
+def _declared_layerwise_quant_algorithm(quant_config_dict: object) -> str | None:
+    """Summarize the quantization algorithms of a model's per-layer quant configs.
+
+    DeepSeek-V4, for example, gives each routed-expert layer an MXFP4 config
+    beside the global FP8 config. The result is `none` without per-layer
+    configs, the algorithm when every per-layer config shares one, and `mixed`
+    when they differ. It is `None` when the configs are unknown or a config
+    has no `quant_algo`.
+    """
+    if quant_config_dict is None:
+        return "none"
+    if not isinstance(quant_config_dict, dict):
+        return None
+    if not quant_config_dict:
+        return "none"
+    algorithms = {
+        _canonical_optional_string(layer_quant_config, "quant_algo")
+        for layer_quant_config in quant_config_dict.values()
+    }
+    if None in algorithms:
+        return None
+    return algorithms.pop() if len(algorithms) == 1 else "mixed"
 
 
 def _same_weight_memory(first: object, second: object) -> bool | None:
@@ -411,6 +479,14 @@ class PostTransformRuntimeConfig:
     # not share one.
     dsa_indexer_sharing: bool | None = None
     dsa_indexer_projection_dtype: str | None = None
+    # Sparse-attention algorithm that the constructed model's attention modules
+    # share, such as `dsa` or `deepseek_v4`. It is `None` for dense attention,
+    # or when the modules use different algorithms.
+    sparse_attention_algorithm: str | None = None
+    # Quantization algorithm of the per-layer quant configs: `none` without
+    # them, their shared algorithm, `mixed` when they differ, or `None` when
+    # they are unknown.
+    layerwise_quant_algorithm: str | None = None
 
     @classmethod
     def from_model_config(
@@ -518,6 +594,14 @@ class PostTransformRuntimeConfig:
             dsa_indexer_projection_dtype=(
                 _realized_dsa_indexer_projection_dtype(model) if model is not None else None
             ),
+            sparse_attention_algorithm=(
+                _realized_sparse_attention_algorithm(model) if model is not None else None
+            ),
+            layerwise_quant_algorithm=(
+                None
+                if quant_config_dict is _MISSING
+                else _declared_layerwise_quant_algorithm(quant_config_dict)
+            ),
         )
 
 
@@ -555,6 +639,8 @@ class PostTransformRuntimeConstraints:
         ("moe_layer_freqs", "moe_layer_freq"),
         ("dsa_indexer_sharing", "dsa_indexer_sharing"),
         ("dsa_indexer_projection_dtypes", "dsa_indexer_projection_dtype"),
+        ("sparse_attention_algorithms", "sparse_attention_algorithm"),
+        ("layerwise_quant_algorithms", "layerwise_quant_algorithm"),
     )
 
     dtypes: frozenset[str | None] | None = None
@@ -586,6 +672,8 @@ class PostTransformRuntimeConstraints:
     moe_layer_freqs: frozenset[int | None] | None = None
     dsa_indexer_sharing: frozenset[bool | None] | None = None
     dsa_indexer_projection_dtypes: frozenset[str | None] | None = None
+    sparse_attention_algorithms: frozenset[str | None] | None = None
+    layerwise_quant_algorithms: frozenset[str | None] | None = None
 
     def __post_init__(self) -> None:
         for constraint_name, _runtime_name in self._DIMENSIONS:
@@ -1019,3 +1107,26 @@ class PostTransformProfileRegistry:
 QWEN3_5_MOE_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = (
     "trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1"
 )
+# Stable contract for the unquantized Qwen4Exp vision-language root, as the
+# Qwen3.8-Flash-Next and Qwen4-35B-A3B checkpoints load it:
+# - the fused-QKV tensors of the Qwen3-VL vision tower;
+# - in each Gated DeltaNet layer, the input projections in their dense per-rank
+#   `[Q|K|V|Z]` and `[b|a]` row order, a rank-interleaved `conv1d` weight, and
+#   fp32 `A_log` and `dt_bias`;
+# - in each full-attention layer, an output-gated fused `qkv_proj` with Q/K norm
+#   state, and the replicated QSA indexer (`index_qk_proj`, `q_layernorm` and
+#   `k_layernorm`);
+# - in each layer, the replicated router and `shared_expert_gate` weights, a
+#   fused `gate_up_proj` shared expert, and CUTLASS routed-expert tensors
+#   (`w3_w1_weight` with the up projection before the gate projection, and
+#   `w2_weight`) partitioned by MoE TP, MoE EP, or both at TP 4;
+# - in each layer, two hyper-connection blocks. Each holds its down rows, its
+#   injection rows and zero padding in `input_mix_weight_down_block_inject`,
+#   aligned to 16 rows. The final mixer keeps `input_mix_weight_down`;
+# - the PLE side path: its projections, norms and `conv1d`, and the n-gram table
+#   split by rows over the TP ranks. The config sets its hash buffers, which
+#   are not transferred.
+# Complete-model receiver finalization rebuilds only the fused Gated DeltaNet
+# in-projection. Routed expert layouts differ per MoE implementation, so
+# another implementation needs its own ID.
+QWEN4_EXP_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = "trtllm-qwen4-exp-vl-cutlass-complete-layout-v1"

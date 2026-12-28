@@ -42,6 +42,7 @@ from tensorrt_llm._torch import distributed as distributed_mod
 from tensorrt_llm._torch import model_config as model_config_mod
 from tensorrt_llm._torch.attention import mla as mla_mod
 from tensorrt_llm._torch.attention.mla import MLA
+from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv3 as modeling_deepseekv3_mod
@@ -62,7 +63,10 @@ from tensorrt_llm._torch.models.modeling_utils import MetaInitMode, get_register
 from tensorrt_llm._torch.modules import linear as linear_mod
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
-from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassUnquantizedImpl
+from tensorrt_llm._torch.moe.fused_moe.cutlass import (
+    TrtllmCutlassUnquantizedImpl,
+    TrtllmCutlassW4a16Mxfp4Impl,
+)
 from tensorrt_llm._torch.moe.fused_moe.cutlass.fp8_block_scales_hopper import (
     DeepgemmCudaHopperFp8BlockScalesImpl,
 )
@@ -777,6 +781,23 @@ def _qwen3_5_35b_a3b_expert_config() -> PretrainedConfig:
     )
 
 
+_QWEN4_EXP_PROFILE_ID = "qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1"
+
+
+def _qwen3_8_flash_next_expert_config() -> PretrainedConfig:
+    # The Qwen3.8-Flash-Next language-model expert shapes: 512 experts, top-10,
+    # MoE and shared-expert intermediate size 640. Qwen4-35B-A3B has the same
+    # profile with 256 experts, top-8, at hidden size 2048.
+    return Qwen4ExpTextConfig(
+        hidden_size=2560,
+        moe_intermediate_size=640,
+        shared_expert_intermediate_size=640,
+        num_experts=512,
+        num_experts_per_tok=10,
+        torch_dtype=torch.bfloat16,
+    )
+
+
 _GLM5_PROFILE_ID = "glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1"
 
 
@@ -797,6 +818,24 @@ def _glm5_fp8_expert_config() -> PretrainedConfig:
     )
 
 
+_DEEPSEEK_V4_PROFILE_ID = "deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1"
+
+
+def _deepseek_v4_flash_expert_config() -> PretrainedConfig:
+    # The DeepSeek-V4-Flash expert shapes: 256 routed experts, top-6, MoE intermediate size 2048.
+    return PretrainedConfig(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        hidden_size=4096,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        n_shared_experts=1,
+        num_experts_per_tok=6,
+        num_hidden_layers=43,
+        torch_dtype=torch.bfloat16,
+    )
+
+
 # The language-model config, at its canary's expert shapes, that each qualified
 # MoE profile resolves its pinned MoE backend literal with. Every MoE profile
 # needs an entry.
@@ -805,6 +844,8 @@ _MOE_PROFILE_CANARY_CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     _DEEPSEEK_V3_PROFILE_ID: _deepseek_v3_lite_expert_config,
     _QWEN3_5_MOE_PROFILE_ID: _qwen3_5_35b_a3b_expert_config,
     _GLM5_PROFILE_ID: _glm5_fp8_expert_config,
+    _DEEPSEEK_V4_PROFILE_ID: _deepseek_v4_flash_expert_config,
+    _QWEN4_EXP_PROFILE_ID: _qwen3_8_flash_next_expert_config,
 }
 
 
@@ -1036,6 +1077,7 @@ def _bf16_dense_runtime_config(**overrides: object) -> PostTransformRuntimeConfi
         # Llama, Qwen, and Phi3 attention modules expose no window state, so their
         # real tiny models realize `None`; Mistral tests override this to `"none"`.
         "sliding_window": None,
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
@@ -1290,6 +1332,7 @@ _DOCUMENTED_ROPE = {
     (frozenset({"default"}), frozenset({True})): "default fused RoPE",
     (frozenset({"default"}), frozenset({False})): "default fused QK-norm/RoPE",
     (frozenset({"mrope"}), frozenset({False})): "fused QK-norm/M-RoPE",
+    (frozenset({"yarn"}), frozenset({True})): "YaRN fused RoPE",
 }
 _DOCUMENTED_SLIDING_WINDOWS = {
     None: "",
@@ -1301,27 +1344,51 @@ _DOCUMENTED_MOE_LAYER_LAYOUTS = {
     (frozenset({1}), frozenset({1})): "a dense first layer and MoE in every later layer, ",
     (frozenset({3}), frozenset({1})): "dense first three layers and MoE in every later layer, ",
 }
-# Keyed by the profile's (`sparse_attention_enabled`, `dsa_indexer_sharing`,
-# `dsa_indexer_projection_dtypes`) constraints: the attention description that
-# follows the attention backend, and whether sparse attention is excluded.
+# Keyed by the profile's (`sparse_attention_enabled`, `sparse_attention_algorithms`,
+# `dsa_indexer_sharing`, `dsa_indexer_projection_dtypes`) constraints: the
+# attention description that follows the attention backend, and whether sparse
+# attention is excluded.
 _DOCUMENTED_SPARSE_ATTENTION = {
-    (frozenset({False}), None, None): (" attention", True),
-    (frozenset({True}), frozenset({False}), frozenset({"float32"})): (
+    (frozenset({False}), None, None, None): (" attention", True),
+    (frozenset({True}), None, frozenset({False}), frozenset({"float32"})): (
         " DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and"
         " `weights_proj` projections",
         False,
     ),
+    (frozenset({True}), frozenset({"deepseek_v4"}), None, None): (
+        " DeepSeek-V4 sparse attention with its compressors and indexers",
+        False,
+    ),
+    (frozenset({True}), frozenset({"qsa"}), None, None): (
+        " QSA sparse attention with a compressed indexer in every full-attention layer",
+        False,
+    ),
 }
-# Documented weight-quantization envelopes, keyed by the quant_algorithms,
-# sm_versions, and weight_block_sizes constraints of a row. A row with any
-# other combination needs its own description here and in the support table.
+# Documented weight and KV-cache quantization envelopes, keyed by the
+# quant_algorithms, layerwise_quant_algorithms, kv_cache_quant_algorithms,
+# sm_versions, and weight_block_sizes constraints of a row. A row with any other
+# combination needs its own description here and in the support table.
 _DOCUMENTED_QUANTIZATION = {
-    (frozenset({"none"}), None, None): "unquantized weights and KV cache",
+    (frozenset({"none"}), None, frozenset({"none"}), None, None): (
+        "unquantized weights and KV cache"
+    ),
     (
         frozenset({QuantAlgo.FP8_BLOCK_SCALES.value}),
+        None,
+        frozenset({"none"}),
         frozenset({90}),
         frozenset({(128, 128)}),
     ): "FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only",
+    (
+        frozenset({QuantAlgo.FP8_BLOCK_SCALES.value}),
+        frozenset({QuantAlgo.W4A16_MXFP4.value}),
+        frozenset({QuantAlgo.FP8.value}),
+        frozenset({90}),
+        frozenset({(128, 128)}),
+    ): (
+        "FP8 block-scale (128x128) weights with W4A16 MXFP4 routed experts and an FP8"
+        " (`fp8_ds_mla`) KV cache, SM90 only"
+    ),
 }
 
 
@@ -1330,22 +1397,31 @@ def _documented_constraints(profile: PostTransformProfile) -> str:
 
     A MoE profile also names its pinned MoE backend, MoE layer layout, and
     admitted routed-expert partitions, and adds the MoE load balancer and DWDP
-    to the exclusions. A profile that admits DSA sparse attention names its
-    indexer layout instead of excluding sparse attention.
+    to the exclusions. A profile that admits sparse attention describes it
+    instead of excluding it.
     """
     constraints = profile.runtime_constraints
     quantization = _DOCUMENTED_QUANTIZATION[
-        (constraints.quant_algorithms, constraints.sm_versions, constraints.weight_block_sizes)
+        (
+            constraints.quant_algorithms,
+            constraints.layerwise_quant_algorithms,
+            constraints.kv_cache_quant_algorithms,
+            constraints.sm_versions,
+            constraints.weight_block_sizes,
+        )
     ]
     attention_description, sparse_attention_excluded = _DOCUMENTED_SPARSE_ATTENTION[
         (
             constraints.sparse_attention_enabled,
+            constraints.sparse_attention_algorithms,
             constraints.dsa_indexer_sharing,
             constraints.dsa_indexer_projection_dtypes,
         )
     ]
-    assert constraints.kv_cache_quant_algorithms == frozenset({"none"})
-    assert constraints.layerwise_quantization == frozenset({False})
+    # A row admits per-layer quant configs only together with their algorithm.
+    assert constraints.layerwise_quantization == frozenset(
+        {constraints.layerwise_quant_algorithms is not None}
+    )
     assert constraints.force_dynamic_quantization == frozenset({False})
     assert constraints.lora_enabled == frozenset({False})
     assert constraints.attention_dp == frozenset({False})
@@ -1570,6 +1646,7 @@ _MX_FAMILY_DISPLAY_NAMES = {
     "DeepseekV3ForCausalLM": "DeepSeek-V3",
     "Qwen3_5MoeForConditionalGeneration": "Qwen3.5 MoE",
     "GlmMoeDsaForCausalLM": "GLM-5",
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
 }
 
 
@@ -1604,8 +1681,9 @@ def _moe_ep_row_partitions(profile: PostTransformProfile) -> list[tuple[int, int
 # for each TP size N that the profile admits. A MoE profile also has
 # `<case-ID stem>-tp<N>-ep<M>` for each MoE EP size M above 1 that it admits at
 # TP N. A family can have several profiles, so a profile ID does not name its
-# rows.
-_MX_E2E_ROWS = {
+# rows. A profile whose checkpoints fit different TP sizes maps each tuple of
+# TP sizes to the rows of one checkpoint.
+_MX_E2E_ROWS: dict[str, tuple[str, str, str] | dict[tuple[int, ...], tuple[str, str, str]]] = {
     "llama-for-causal-lm-target-v1": ("llama-bf16", "llama", "TRTLLM_MX_LLAMA_MODEL"),
     "qwen2-for-causal-lm-bf16-target-v1": ("qwen2-bf16", "qwen2", "TRTLLM_MX_QWEN2_MODEL"),
     "qwen3-for-causal-lm-bf16-target-v1": ("qwen3-bf16", "qwen3", "TRTLLM_MX_QWEN3_MODEL"),
@@ -1636,6 +1714,11 @@ _MX_E2E_ROWS = {
         "glm5-fp8-block",
         "TRTLLM_MX_GLM5_MODEL",
     ),
+    "deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1": (
+        "deepseek-v4-mxfp4",
+        "deepseek-v4-mxfp4",
+        "TRTLLM_MX_DEEPSEEK_V4_MODEL",
+    ),
     "qwen3-for-causal-lm-fp8-block-sm90-target-v1": (
         "qwen3-fp8-block",
         "qwen3-fp8-block",
@@ -1646,7 +1729,29 @@ _MX_E2E_ROWS = {
         "qwen3-tied",
         "TRTLLM_MX_QWEN3_TIED_MODEL",
     ),
+    # Qwen4-35B-A3B fits one H100 GPU when cut to four layers. Qwen3.8-Flash-Next
+    # needs four H200 GPUs for its PLE table alone.
+    "qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1": {
+        (1, 2): ("qwen4-35b-bf16", "qwen4-35b", "TRTLLM_MX_QWEN4_35B_MODEL"),
+        (4,): (
+            "qwen3_8-flash-next-bf16",
+            "qwen3_8-flash-next",
+            "TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL",
+        ),
+    },
 }
+
+
+def _mx_e2e_row_groups(profile: PostTransformProfile) -> dict[int, tuple[str, str, str]]:
+    """Map each TP size that `profile` admits to the `_MX_E2E_ROWS` stems of its rows."""
+    rows = _MX_E2E_ROWS[profile.profile_id]
+    if isinstance(rows, tuple):
+        return {tp_size: rows for tp_size in profile.runtime_constraints.tp_sizes}
+    groups = {tp_size: stems for tp_sizes, stems in rows.items() for tp_size in tp_sizes}
+    assert set(groups) == set(profile.runtime_constraints.tp_sizes), (
+        f"The `_MX_E2E_ROWS` groups of {profile.profile_id} must cover its TP sizes exactly"
+    )
+    return groups
 
 
 # The SM version of the GPU of each `l0_model_express.yml` block outside the home blocks.
@@ -1665,8 +1770,9 @@ def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
     cases = _mx_e2e_cases()
     home_case_ids = _l0_model_express_case_ids()
     sm_versions_by_stem = {
-        _MX_E2E_ROWS[profile.profile_id][0]: profile.runtime_constraints.sm_versions
+        stems[0]: profile.runtime_constraints.sm_versions
         for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+        for stems in _mx_e2e_row_groups(profile).values()
     }
     for gpus, gpu_count, case_ids in _l0_model_express_blocks():
         if gpus == _L0_MODEL_EXPRESS_HOME_GPUS.get(gpu_count):
@@ -1695,27 +1801,36 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
     qualified profile. The `_MX_CASES` rows must follow the shared naming
     scheme, and `l0_model_express.yml` must list each row exactly once, in a
     block whose GPU count matches the row's two TP groups. All rows of a
-    profile load the same checkpoint with the same `model_kwargs`, if any.
+    profile load the same checkpoint with the same `model_kwargs`, if any, and
+    send the same `long_prompt_tokens` prompt, if any. A profile with one
+    checkpoint per group of TP sizes applies this to the rows of each group.
     """
     profiles = mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
     assert set(_MX_E2E_ROWS) == {profile.profile_id for profile in profiles}, (
         "Every qualified profile needs exactly one `_MX_E2E_ROWS` entry"
     )
-    for column in zip(*_MX_E2E_ROWS.values(), strict=True):
+    all_stems = [
+        stems for profile in profiles for stems in set(_mx_e2e_row_groups(profile).values())
+    ]
+    for column in zip(*all_stems, strict=True):
         assert len(set(column)) == len(column), (
-            f"Two profiles share the `_MX_E2E_ROWS` value of one column: {column}"
+            f"Two checkpoints share the `_MX_E2E_ROWS` value of one column: {column}"
         )
     cases = _mx_e2e_cases()
     ci_case_ids = _l0_model_express_case_ids()
     expected_case_ids = set()
     for profile in profiles:
-        case_stem, cache_stem, model_env = _MX_E2E_ROWS[profile.profile_id]
+        row_groups = _mx_e2e_row_groups(profile)
         for tp_size in sorted(profile.runtime_constraints.tp_sizes):
+            case_stem, cache_stem, model_env = row_groups[tp_size]
+            # The first row of the checkpoint holds the values that all its rows share.
+            first_tp_size = min(size for size, stems in row_groups.items() if stems[0] == case_stem)
+            first_row = cases[f"{case_stem}-tp{first_tp_size}"]
             case_id = f"{case_stem}-tp{tp_size}"
             expected_case_ids.add(case_id)
             expected_row = {
                 "model_env": model_env,
-                "default_model_subdir": cases[f"{case_stem}-tp1"]["default_model_subdir"],
+                "default_model_subdir": first_row["default_model_subdir"],
                 "repository_cache_prefix": f"models--trtllm-mx-e2e--{cache_stem}-tp{tp_size}",
                 "tp_size": tp_size,
                 # The donor and the receiver each hold one TP group.
@@ -1728,13 +1843,17 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
                 # MoE rows disable the CUTLASS FC2+finalize fusion, which is not
                 # deterministic for top-k greater than 2.
                 expected_row["moe_disable_finalize_fusion"] = True
-            if "model_kwargs" in cases[f"{case_stem}-tp1"]:
-                expected_row["model_kwargs"] = cases[f"{case_stem}-tp1"]["model_kwargs"]
+            # A checkpoint config override or a long probe prompt applies to all rows of a
+            # checkpoint.
+            for option in ("model_kwargs", "long_prompt_tokens"):
+                if option in first_row:
+                    expected_row[option] = first_row[option]
             assert cases[case_id] == expected_row
             assert case_id in ci_case_ids[2 * tp_size]
         # A MoE profile has one more row for each admitted MoE EP size above 1. It
         # repeats the row of its TP size with its own repository cache and MoE EP size.
         for tp_size, moe_ep_size in _moe_ep_row_partitions(profile):
+            case_stem, cache_stem, _ = row_groups[tp_size]
             case_id = f"{case_stem}-tp{tp_size}-ep{moe_ep_size}"
             expected_case_ids.add(case_id)
             assert cases[case_id] == {
@@ -1785,7 +1904,7 @@ def test_documentation_prose_matches_qualified_profile_registry() -> None:
         _documented_names(
             text,
             "pins its qualified RoPE realization: ",
-            " require the default fused RoPE path",
+            " require RoPE fused into the attention op",
             families,
         )
         == fused_rope_families
@@ -1801,7 +1920,9 @@ def test_documentation_prose_matches_qualified_profile_registry() -> None:
         )
     ]
     cases = _mx_e2e_cases()
-    case_id_pattern = r"\b[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*?-(?:bf16|fp8-block)-tp\d+(?:-ep\d+)?\b"
+    case_id_pattern = (
+        r"\b[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*?-(?:bf16|fp8-block|mxfp4)-tp\d+(?:-ep\d+)?\b"
+    )
     assert set(re.findall(case_id_pattern, qualification_test)) == set(cases)
     assert set(re.findall(r"\bTRTLLM_MX_[A-Z0-9_]+_MODEL\b", qualification_test)) == {
         row["model_env"] for row in cases.values()
@@ -3515,18 +3636,24 @@ def test_qwen3_moe_auto_backend_resolves_to_qualified_cutlass(
     assert _qwen3_moe_profile().runtime_constraints.moe_backends == frozenset({resolved})
 
 
-# The routed-expert implementation that a MoE profile's pinned quantization
-# realizes under its pinned `CUTLASS` literal on the SMs the profile admits.
+# The routed-expert implementation that a MoE profile's pinned expert
+# quantization realizes under its pinned `CUTLASS` literal on the SMs the
+# profile admits.
 _PINNED_MOE_IMPLEMENTATIONS = {
     "none": TrtllmCutlassUnquantizedImpl.__name__,
     QuantAlgo.FP8_BLOCK_SCALES.value: DeepgemmCudaHopperFp8BlockScalesImpl.__name__,
+    QuantAlgo.W4A16_MXFP4.value: TrtllmCutlassW4a16Mxfp4Impl.__name__,
 }
+# MXFP4 weights share one UE8M0 scale per 32 values.
+_MXFP4_GROUP_SIZE = 32
 
 
 def _moe_profile_quant_config(quant_algorithm: str) -> QuantConfig:
-    """The model quantization of a MoE profile's pinned quantization algorithm."""
+    """The quantization of a MoE profile's pinned quantization algorithm."""
     if quant_algorithm == "none":
         return QuantConfig()
+    if quant_algorithm == QuantAlgo.W4A16_MXFP4.value:
+        return QuantConfig(quant_algo=QuantAlgo(quant_algorithm), group_size=_MXFP4_GROUP_SIZE)
     return QuantConfig(quant_algo=QuantAlgo(quant_algorithm), group_size=_FP8_BLOCK_SIZE)
 
 
@@ -3543,6 +3670,8 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
     second implementation for that format needs a realized-implementation
     dimension first. A profile that pins its SM versions is checked on those
     SMs only. The test checks each profile at every partition that it admits.
+    A profile that pins per-layer quant configs, as DeepSeek-V4 does for its
+    routed experts, resolves the experts with that algorithm.
     """
     moe_profiles = [
         profile
@@ -3560,7 +3689,12 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
         if constraints.sm_versions is not None and sm not in constraints.sm_versions:
             continue
         (quant_algorithm,) = constraints.quant_algorithms
-        expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[quant_algorithm]
+        expert_quant_config = None
+        expert_quant_algorithm = quant_algorithm
+        if constraints.layerwise_quant_algorithms is not None:
+            (expert_quant_algorithm,) = constraints.layerwise_quant_algorithms
+            expert_quant_config = _moe_profile_quant_config(expert_quant_algorithm)
+        expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[expert_quant_algorithm]
         # The admitted partitions as `(TP size, MoE EP size)`: the pure MoE-TP
         # partition of each admitted TP size, and the MoE EP partitions.
         partitions = [
@@ -3581,7 +3715,9 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
                     moe_backend=moe_backend,
                 )
                 with override_moe_environment(environment):
-                    report = resolve_moe_impl(model_config)
+                    report = resolve_moe_impl(
+                        model_config, override_quant_config=expert_quant_config
+                    )
 
                 assert report.eligible == (expected_implementation,), partition
                 assert report.winner == expected_implementation, partition
