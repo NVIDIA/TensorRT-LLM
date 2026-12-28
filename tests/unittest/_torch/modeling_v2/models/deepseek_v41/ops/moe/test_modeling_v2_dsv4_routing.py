@@ -26,9 +26,6 @@ __extra_import_path__ = [
 ]  # the modeling_v2 test helpers, the family test directory
 from _validating import certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots import (
-    megamoe_slot_table,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (  # noqa: E501
     _sum_partials,
     dsv4_route,
@@ -36,6 +33,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_router_logits import (  # noqa: E501
     dsv4_router_logits,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (
+    megamoe_slot_table,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (  # noqa: E501
     nvfp4_fp8_quantize,

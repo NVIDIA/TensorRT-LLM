@@ -216,7 +216,9 @@ def test_piece_is_stocks_forward(experts, m):
         assert torch.equal(se(x), theirs), rank
 
 
-_lowm = importlib.import_module(f"{_TARGET}.ops.moe.shared_expert_lowm")
+_lowm = importlib.import_module(
+    "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_lowm"
+)
 
 
 @pytest.mark.parametrize(

@@ -25,7 +25,7 @@ hardware:
 server_configs:
 - name: glm53_flash_nvfp4_tp4_mtp3_8k1k
   model_name: glm_5.3_flash_nvfp4
-  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   tensor_parallel_size: 4
   moe_expert_parallel_size: 4
   pipeline_parallel_size: 1
@@ -74,7 +74,7 @@ server_configs:
 - name: glm53_flash_nvfp4_tp4_mtp3_isl13312_osl33
   model_name: glm_5.3_flash_nvfp4
   server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384
-    TRTLLM_LOW_M_GEMM_BACKEND=auto
+    TRTLLM_LOW_M_GEMM_BACKEND=auto TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   tensor_parallel_size: 4
   moe_expert_parallel_size: 4
   pipeline_parallel_size: 1

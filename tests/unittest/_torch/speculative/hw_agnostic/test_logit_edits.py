@@ -20,16 +20,21 @@ the result with a sequential decode that applies the same edits one token at a t
 """
 
 import types
-from typing import Optional
+from typing import Callable, Optional
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.sampler import penalties as penalty_ops
 from tensorrt_llm._torch.speculative import logit_edits
-from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import OneModelSamplingParams, SpecWorkerBase
 from tensorrt_llm._torch.speculative.logit_edits import LogitEditState
 from tensorrt_llm._torch.speculative.mtp import MTPWorker
+from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -45,11 +50,15 @@ class _Request:
         slot: Optional[int],
         tokens: list[int],
         *,
-        bias: Optional[torch.Tensor] = None,
+        bias: Optional[torch.Tensor | tuple[tuple[int, float], ...]] = None,
         bad_words: Optional[list[list[int]]] = None,
         last_chunk: bool = True,
+        temperature: Optional[float] = None,
     ):
         self.py_seq_slot = slot
+        if temperature is not None:
+            # Normalized as OneModelSamplingParams caches it.
+            self.py_spec_sampling_params = types.SimpleNamespace(temperature=temperature)
         self.py_embedding_bias = bias
         self.py_bad_words = bad_words
         self.is_context_init_state = True
@@ -88,6 +97,16 @@ def _bias(entries: dict[int, float], size: int = VOCAB) -> torch.Tensor:
     return bias
 
 
+def _sparse(entries: dict[int, float]) -> tuple[tuple[int, float], ...]:
+    """The sparse form LlmRequest.py_embedding_bias holds on the executor."""
+    return tuple(sorted(entries.items()))
+
+
+def _dense_half(entries: dict[int, float]) -> torch.Tensor:
+    """A dense bias as a float16 tensor, a dtype a caller may hand over."""
+    return _bias(entries).half()
+
+
 def _no_drafts(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         torch.zeros((rows, 0), dtype=torch.int64),
@@ -99,10 +118,16 @@ def _banned(logits: torch.Tensor) -> list[list[int]]:
     return [torch.nonzero(torch.isneginf(row)).reshape(-1).tolist() for row in logits]
 
 
-def test_embedding_bias_is_added_to_the_rows_of_its_slot():
+@pytest.mark.parametrize(
+    "form", [_bias, _dense_half, _sparse], ids=["dense", "dense_half", "sparse"]
+)
+def test_embedding_bias_is_added_to_the_rows_of_its_slot(
+    form: Callable[[dict[int, float]], torch.Tensor | tuple[tuple[int, float], ...]],
+) -> None:
     state = _state()
-    bias = _bias({0: 1.5, 5: -2.0, VOCAB - 1: 4.0})
-    state.observe([_Request(2, [1], bias=bias), _Request(0, [1])])
+    entries = {0: 1.5, 5: -2.0, VOCAB - 1: 4.0}
+    bias = _bias(entries)
+    state.observe([_Request(2, [1], bias=form(entries)), _Request(0, [1])])
 
     logits = torch.arange(4 * VOCAB, dtype=torch.float32).reshape(4, VOCAB)
     expected = logits.clone()
@@ -115,14 +140,305 @@ def test_embedding_bias_is_added_to_the_rows_of_its_slot():
     assert torch.equal(logits, expected)
 
 
-def test_embedding_bias_past_the_vocabulary_is_ignored():
+@pytest.mark.parametrize(
+    "bias, outside",
+    [
+        (_bias({3: 1.0, VOCAB + 2: 9.0}, size=VOCAB + 4), True),
+        # Negative and past-vocabulary ids drop out.
+        (((3, 1.0), (-1, 2.0), (VOCAB + 2, 9.0)), True),
+        # A repeated token keeps its last value; zero entries drop out.
+        (((3, 0.5), (4, 0.0), (5, 2.0), (3, 1.0), (5, 0.0)), False),
+    ],
+    ids=["dense_outside", "sparse_outside", "sparse_repeated"],
+)
+def test_embedding_bias_keeps_the_entries_that_address_the_vocabulary(
+    bias: torch.Tensor | tuple[tuple[int, float], ...],
+    outside: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings = []
+    monkeypatch.setattr(
+        logit_edits.logger, "warning_once", lambda message, key: warnings.append(key)
+    )
     state = _state()
-    state.observe([_Request(1, [1], bias=_bias({3: 1.0, VOCAB + 2: 9.0}, size=VOCAB + 4))])
+    state.observe([_Request(1, [1], bias=bias)])
 
     logits = torch.zeros((1, VOCAB))
     logit_edits.apply_embedding_bias(logits, state, torch.tensor([1]))
 
     assert logits[0].tolist() == _bias({3: 1.0}).tolist()
+    assert warnings == (["spec_embedding_bias_past_vocab"] if outside else [])
+
+
+_FLOAT32_MAX = torch.finfo(torch.float32).max
+
+
+@pytest.mark.parametrize("temperature", [1e-20, 1e-5, 0.5, 1.0])
+@pytest.mark.parametrize(
+    "entries, expected",
+    [
+        # A forced and a banned token.
+        ({3: _FLOAT32_MAX, 7: -_FLOAT32_MAX}, [3]),
+        # Two forced tokens keep their order, down to adjacent float32 values.
+        ({3: _FLOAT32_MAX, 7: _FLOAT32_MAX / 2}, [3]),
+        ({3: 1.0000000150474662e30, 7: 1.00000009060533e30}, [7]),
+        # Every token banned: the row stays finite and uniform.
+        ({token: -_FLOAT32_MAX for token in range(VOCAB)}, list(range(VOCAB))),
+    ],
+    ids=["force_and_ban", "float32_max_over_half", "adjacent", "all_banned"],
+)
+def test_worker_edits_stay_finite_and_ordered_after_temperature_scaling(
+    entries: dict[int, float],
+    expected: list[int],
+    temperature: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Admission accepts any finite float32 bias; the samplers divide the edited logits by the
+    # temperature before normalizing. No request here has an occurrence penalty.
+    monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
+    state = _state()
+    state.observe([_Request(1, [1], bias=_sparse(entries))])
+
+    edited = _make_worker()._edit_target_logits(
+        torch.zeros((1, VOCAB)),
+        torch.empty((0, 2), dtype=torch.int32),
+        num_contexts=1,
+        batch_size=1,
+        spec_metadata=_spec_metadata(state, [1]),
+    )
+    probs = torch.softmax(edited / temperature, dim=-1)[0]
+
+    reference = torch.zeros(VOCAB)
+    reference[expected] = 1.0 / len(expected)
+    torch.testing.assert_close(probs, reference)
+
+
+# Rows per request (slots 1, 2, 3): three context requests, or a context request and two
+# generation requests verifying uniform or ragged (packed ``verify_lens``) rows.
+_LAYOUTS = {"context": (1, 1, 1), "uniform": (1, 2, 2), "ragged": (1, 1, 3)}
+
+
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+@pytest.mark.parametrize(
+    "temperatures",
+    [
+        (3e38, 1e-20, 0.5),
+        (1e-20, 3e38, 1e-5),
+        (0.5, 2.0, 1e-20),
+        (2.0, 1.0, 2.0),
+        (1.0, 0.5, 1.0),
+    ],
+)
+def test_worker_edits_keep_each_rows_softmax_at_its_temperature(
+    temperatures: tuple[float, float, float], layout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
+    state = _state()
+    slots = (1, 2, 3)
+    # A sibling in slot 0 bans every token, so its row has no finite maximum to shift by. It
+    # samples below 1, as the forced rows its state must not stop from shifting do.
+    banned = _Request(0, [1], bad_words=[[token] for token in range(VOCAB)], temperature=0.5)
+    # The slots' previous occupants sampled on the other side of 1.
+    state.observe(
+        [_Request(0, [1], temperature=2.0)]
+        + [
+            _Request(slot, [1], temperature=0.5 if temperature >= 1.0 else 2.0)
+            for slot, temperature in zip(slots, temperatures)
+        ]
+    )
+    # Two requests each with a forced and a banned token, and one with a small bias.
+    entries = [{3: _FLOAT32_MAX, 7: -_FLOAT32_MAX}, {4: _FLOAT32_MAX, 8: -_FLOAT32_MAX}, {5: 2.0}]
+    state.observe(
+        [banned]
+        + [
+            _Request(slot, [1], bias=_sparse(row), temperature=temperature)
+            for slot, row, temperature in zip(slots, entries, temperatures)
+        ]
+    )
+    # The banned sibling is a context request, first in the batch.
+    counts = torch.tensor((1, *_LAYOUTS[layout]))
+    rows = int(counts.sum())
+    metadata = _spec_metadata(state, [0, *slots])
+    if layout == "context":
+        num_contexts, draft_tokens = 4, torch.empty((0, 2), dtype=torch.int32)
+    else:
+        num_contexts = 2
+        draft_tokens = torch.zeros((2, int(counts[2:].max()) - 1), dtype=torch.int32)
+    if layout == "ragged":
+        metadata.is_ragged_verify = True
+        metadata.verify_lens = counts[2:]
+        metadata.qo_indptr = torch.tensor([0, int(counts[2]), int(counts[2:].sum())])
+    logits = torch.linspace(-1.0, 1.0, rows * VOCAB).reshape(rows, VOCAB)
+    column = torch.tensor((0.5, *temperatures)).repeat_interleave(counts).reshape(-1, 1)
+
+    edited = _make_worker()._edit_target_logits(
+        logits,
+        draft_tokens,
+        num_contexts=num_contexts,
+        batch_size=4,
+        spec_metadata=metadata,
+    )
+    assert torch.isneginf(edited[0]).all()
+    probs = torch.softmax(edited[1:] / column[1:], dim=-1)
+
+    bias = torch.stack([_bias(row).double() for row in entries]).repeat_interleave(
+        counts[1:], dim=0
+    )
+    reference = torch.softmax((logits[1:].double() + bias) / column[1:].double(), dim=-1).float()
+    assert torch.isfinite(probs).all()
+    torch.testing.assert_close(probs, reference)
+
+
+@pytest.mark.parametrize(
+    "sampling, shift",
+    [
+        ({}, True),
+        ({"temperature": 0.0}, True),
+        ({"temperature": 0.5}, True),
+        ({"temperature": 1.0}, False),
+        ({"temperature": 2.0, "top_k": 5}, False),
+        # Greedy whatever the temperature.
+        ({"temperature": 2.0, "top_k": 1}, True),
+    ],
+    ids=["default_greedy", "zero", "below_one", "one", "above_one_top_k", "above_one_top_k_1"],
+)
+def test_slot_shift_follows_the_normalized_temperature(sampling: dict, shift: bool) -> None:
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=4,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(SamplingParams(**sampling)._get_sampling_config()),
+        is_streaming=False,
+    )
+    request.py_seq_slot = 2
+    request.context_chunk_size = request.prompt_len
+    # Cached on the request when the step's sampling parameters are gathered, before observe.
+    OneModelSamplingParams.of_request(request)
+    state = _state()
+
+    state.observe([request])
+
+    assert state.shift_rows[:, 0].tolist() == [True, True, shift, True, True]
+
+
+def test_slot_shifts_are_uploaded_only_when_a_slot_changes_occupant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _state()
+    copy = device_copy.copy
+    sites = []
+
+    def recording_copy(site: CopySite, *args: object, **kwargs: object) -> bool:
+        sites.append(site)
+        return copy(site, *args, **kwargs)
+
+    monkeypatch.setattr(device_copy, "copy", recording_copy)
+    # Through a copier, as the executor runs it: the site's declared direction is checked.
+    with device_copy.active(DeviceCopier(CopyPlan(), torch.device("cpu"))):
+        request = _Request(1, [1], temperature=2.0)
+        state.observe([])
+        assert sites == []
+        state.observe([request])
+        assert sites == [CopySite.SPEC_LOGIT_SHIFT_ROWS]
+        # The same occupant, sampling.
+        request.is_context_init_state = False
+        state.observe([request])
+        assert sites == [CopySite.SPEC_LOGIT_SHIFT_ROWS]
+        # A new occupant, even on the same side of 1; several in one step share one copy.
+        state.observe([_Request(1, [1], temperature=3.0)])
+        assert sites == [CopySite.SPEC_LOGIT_SHIFT_ROWS] * 2
+        state.observe([_Request(2, [1], temperature=2.0), _Request(3, [1], temperature=0.5)])
+        assert sites == [CopySite.SPEC_LOGIT_SHIFT_ROWS] * 3
+        assert state.shift_rows[:, 0].tolist() == [True, False, False, True, True]
+
+
+def test_slot_shifts_are_uploaded_again_after_a_failed_or_dropped_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _state()
+    copy = device_copy.copy
+    dropped = []
+
+    def failing_copy(*args: object, **kwargs: object) -> bool:
+        raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(device_copy, "copy", failing_copy)
+    with pytest.raises(RuntimeError, match="upload failed"):
+        state.observe([_Request(1, [1], temperature=2.0)])
+    monkeypatch.setattr(device_copy, "copy", copy)
+    # The next step admits no one, and the flags still reach the device.
+    state.observe([])
+    assert state.shift_rows[:, 0].tolist() == [True, False, True, True, True]
+
+    # A copy that is staged and then discarded, reported through its drop callback.
+    def dropped_copy(
+        site: CopySite,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        *,
+        on_drop: Optional[Callable[[], None]] = None,
+        **kwargs: object,
+    ) -> bool:
+        assert site is CopySite.SPEC_LOGIT_SHIFT_ROWS
+        dropped.append(on_drop)
+        return True
+
+    monkeypatch.setattr(device_copy, "copy", dropped_copy)
+    state.observe([_Request(3, [1], temperature=2.0)])
+    dropped[0]()
+    monkeypatch.setattr(device_copy, "copy", copy)
+    state.observe([])
+    assert state.shift_rows[:, 0].tolist() == [True, False, True, False, True]
+
+    # And without the callback: the discarded step's request fails, and the next occupant of
+    # its slot samples on the same side of 1.
+    monkeypatch.setattr(device_copy, "copy", dropped_copy)
+    state.observe([_Request(0, [1], temperature=2.0)])
+    monkeypatch.setattr(device_copy, "copy", copy)
+    state.observe([_Request(0, [1], temperature=2.0)])
+    assert state.shift_rows[:, 0].tolist() == [False, False, True, False, True]
+
+
+def test_worker_shifts_every_row_without_edit_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    def force_token(
+        logits: torch.Tensor,
+        spec_metadata: object,
+        row_slots: torch.Tensor,
+        intra_tokens: torch.Tensor,
+        intra_valid: torch.Tensor,
+    ) -> None:
+        logits[:, 3] = _FLOAT32_MAX
+
+    monkeypatch.setattr(penalty_ops, "apply_penalties", force_token)
+    metadata = _spec_metadata(_state(), [1])
+    metadata.logit_edit_state = None
+
+    edited = _make_worker()._edit_target_logits(
+        torch.zeros((1, VOCAB)),
+        torch.empty((0, 2), dtype=torch.int32),
+        num_contexts=1,
+        batch_size=1,
+        spec_metadata=metadata,
+    )
+
+    probs = torch.softmax(edited / 1e-5, dim=-1)[0]
+    assert probs.tolist() == [1.0 if token == 3 else 0.0 for token in range(VOCAB)]
+
+
+def test_worker_leaves_a_fully_banned_row_without_nan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
+    state = _state()
+    state.observe([_Request(1, [1], bad_words=[[token] for token in range(VOCAB)])])
+
+    edited = _make_worker()._edit_target_logits(
+        torch.zeros((1, VOCAB)),
+        torch.empty((0, 2), dtype=torch.int32),
+        num_contexts=1,
+        batch_size=1,
+        spec_metadata=_spec_metadata(state, [1]),
+    )
+
+    assert torch.isneginf(edited).all()
 
 
 def test_single_token_bad_words_are_banned_on_every_row():
@@ -279,11 +595,16 @@ def test_failed_upload_does_not_leave_the_previous_edits_to_the_next_occupant():
 def test_partly_uploaded_edits_do_not_reach_the_next_occupant():
     """The bias rows of a request are on the device when its bad-words upload raises."""
     state = _state()
-    _fail_next_ban_upload(state, _Request(1, [3], bias=_bias({2: 5.0}), bad_words=[[7]]))
+    state.observe([_Request(1, [3], temperature=2.0)])
+    # Its shift flag is not: the upload raises before it.
+    _fail_next_ban_upload(
+        state, _Request(1, [3], bias=_bias({2: 5.0}), bad_words=[[7]], temperature=0.5)
+    )
 
-    state.observe([_Request(1, [3])])
+    state.observe([_Request(1, [3], temperature=0.5)])
 
     assert torch.equal(_edited_row(state, 1), torch.zeros((1, VOCAB)))
+    assert state.shift_rows[1].item()
 
 
 def test_request_is_reloaded_after_its_upload_failed():
@@ -341,6 +662,7 @@ def test_padding_requests_are_not_loaded():
     logit_edits.apply_bad_words(logits, state, torch.tensor([state.dummy_row]), *_no_drafts(1))
 
     assert _banned(logits) == [[]]
+    assert state.shift_rows[state.dummy_row].item()
 
 
 def _spec_metadata(state: LogitEditState, slots: list[int]) -> types.SimpleNamespace:
@@ -359,8 +681,9 @@ def _spec_metadata(state: LogitEditState, slots: list[int]) -> types.SimpleNames
 
 def test_worker_edits_a_copy_in_bias_penalty_ban_order(monkeypatch):
     state = _state()
-    # An infinite bias on a banned token must not bring it back: the ban comes last.
-    state.observe([_Request(1, [3], bias=_bias({7: float("inf"), 2: 1.0}), bad_words=[[7]])])
+    # The largest bias on a banned token must not bring it back, nor set the row's maximum:
+    # the ban comes last, then the shift.
+    state.observe([_Request(1, [3], bias=_bias({7: _FLOAT32_MAX, 2: 1.0}), bad_words=[[7]])])
     metadata = _spec_metadata(state, [1])
     logits = torch.zeros((1, VOCAB), dtype=torch.bfloat16)
     seen = []
@@ -385,7 +708,7 @@ def test_worker_edits_a_copy_in_bias_penalty_ban_order(monkeypatch):
     assert seen[0][0, 2].item() == 1.0
     assert not torch.isneginf(seen[0][0, 7])
     assert _banned(edited) == [[7]]
-    assert edited[0, 2].item() == 1.0
+    assert edited[0, 2].item() - edited[0, 0].item() == 1.0
 
 
 @pytest.mark.parametrize("width", [VOCAB // 2, VOCAB + 3], ids=["narrower", "wider"])
@@ -422,7 +745,9 @@ def test_no_draft_step_applies_the_edits_and_advances_the_tail():
             position_ids=None,
             hidden_states=None,
             logits=logits,
-            attn_metadata=types.SimpleNamespace(num_seqs=1, num_contexts=num_contexts),
+            attn_metadata=types.SimpleNamespace(
+                num_seqs=1, num_contexts=num_contexts, kv_cache_manager=None
+            ),
             spec_metadata=metadata,
             draft_model=None,
         )

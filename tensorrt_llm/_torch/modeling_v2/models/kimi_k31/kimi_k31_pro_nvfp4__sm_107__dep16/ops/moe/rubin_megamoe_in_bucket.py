@@ -75,12 +75,14 @@ class RubinMegamoeInBucket(OpWrapper):
         fc1_norm_const: torch.Tensor,
         ws: MegaMoeWorkspace,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         return _launch(
             ws,
             bucket,
             (fc1_w, fc1_s, fc2_w, fc2_s, fc31_alpha, fc2_alpha, fc1_norm_const),
             num_tokens,
+            adaptive_kwargs,
         )
 
     def reference(
@@ -95,9 +97,11 @@ class RubinMegamoeInBucket(OpWrapper):
         fc1_norm_const: Sequence[torch.Tensor],
         ws: MegaMoeWorkspace,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         """This rank's rows, FP32: ``rubin_megamoe``'s reference over the rows ``bucket`` holds (a
-        collective: ``bucket`` is this rank's, the experts every rank's in rank order)."""
+        collective: ``bucket`` is this rank's, the experts every rank's in rank order), with
+        ``adaptive_kwargs`` as ``rubin_megamoe``'s reference takes them (expert ids, not slot ids)."""
         r, n = ws.ep_rank, num_tokens
         return rubin_megamoe.reference(
             {r: bucket.activation[:n]},
@@ -114,6 +118,7 @@ class RubinMegamoeInBucket(OpWrapper):
             ws,
             n,
             n,
+            adaptive_kwargs,
         )
 
     def is_valid(
@@ -128,9 +133,11 @@ class RubinMegamoeInBucket(OpWrapper):
         fc1_norm_const: torch.Tensor,
         ws: MegaMoeWorkspace,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> None:
         """The kernel reads the bucket as it is: a bucket of another workspace, more rows than it
-        holds, or a routing tail that still routes somewhere is read wrong."""
+        holds, or a routing tail that still routes somewhere is read wrong. ``adaptive_kwargs`` is
+        not checked here."""
         assert any(b is bucket for b in ws.buckets), "a bucket of this workspace (megamoe_bucket)"
         assert 0 <= num_tokens <= bucket.max_tokens, (num_tokens, bucket.max_tokens)
         assert bool((bucket.topk_idx[num_tokens:] == -1).all()), "ids past the rows must be -1"

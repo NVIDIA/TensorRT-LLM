@@ -71,6 +71,14 @@ class _BenchmarkContext:
 def _resolve_benchmark_context(args: argparse.Namespace) -> _BenchmarkContext:
     analysis = _parse_analysis(args.analysis)
     model = _resolve_model_from_args(args)
+    if (
+        model.routing_method == "MISTRAL_5_FLASH"
+        and args.routing_mode == "native"
+        and args.enable_perfect_router
+    ):
+        raise ValueError(
+            "Mistral 5 Flash does not support --enable_perfect_router with --routing_mode native."
+        )
     workloads = _resolve_workloads_from_args(args)
     base_config = _resolve_base_config_from_args(args)
     search = _resolve_search_from_args(args, base_config)
@@ -259,8 +267,9 @@ def parse_args() -> argparse.Namespace:
         default="AUTO",
         choices=sorted(_ROUTING_METHODS) + ["AUTO"],
         help=(
-            "Routing method. Defaults to AUTO: built-in models use the spec "
-            "default; custom shapes must specify an explicit method."
+            "AUTO uses the built-in model's default routing method. "
+            "Custom shapes require an explicit routing method. "
+            "Use MISTRAL_5_FLASH only with --model mistral_5_flash."
         ),
     )
     model_group.add_argument(
@@ -565,6 +574,9 @@ def _resolve_model_from_args(args: argparse.Namespace) -> ModelSpec:
     base = BUILT_IN_MODELS.get(args.model) if args.model is not None else None
 
     routing = args.routing_method
+    if routing == "MISTRAL_5_FLASH" and args.model != "mistral_5_flash":
+        raise ValueError("MISTRAL_5_FLASH routing requires --model mistral_5_flash.")
+
     if base is None:
         # Custom shape requires explicit fields.
         missing = [

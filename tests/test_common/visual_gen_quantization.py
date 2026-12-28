@@ -335,6 +335,7 @@ class _ToyAttention(Attention):
     def __init__(self, config: DiffusionModelConfig, index: int) -> None:
         nn.Module.__init__(self)
         self.attn_backend = config.attention.backend
+        self.is_cross_attention = False
         self.layer_idx = index
         self.head_dim = 128
         self.quant_config = config.quant_config

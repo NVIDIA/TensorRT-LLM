@@ -13,6 +13,7 @@ for the overall CBTS architecture.
 |---|---|---|---|
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `vendor.py` | `VendorRule` | `noop` / `coverage` | Scoped vendor lock and patch changes |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
@@ -23,6 +24,28 @@ for the overall CBTS architecture.
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
 
+## VendorRule
+
+Read `destination`, `include`, and `patch` relative to the scope of each
+`3rdparty/vendor_sources.lock.yaml`. A patch-only change uses the unchanged lock.
+The `**` pattern matches zero or more path components.
+
+When both digests change and all other fields stay fixed, check for the named patch
+and at least one matching source edit. If both are present, claim only the metadata.
+Normal selection handles the source edits. The vendor tool checks content integrity.
+
+For other mapped updates, retain the metadata in the compatibility check and request
+Tier 2 even when no Python file changed. Combine all tests that touched either the
+old or new managed paths with the tests from other rules and Python changes.
+Include module imports and single-node multi-GPU tests. Keep registered tests that
+directly import a changed managed module, even if it has no attributed rows.
+Each vendor needs at least
+one test-attributed row across its two scopes. Unknown patches, missing lock images,
+changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
+
+A missing changed Python module requires the baseline pipeline, including a missing managed source.
+Tier 2 analyzes residual imports with runtime changes. See the [selection policy](../coverage/selection/SELECTION.md#4-import-and-definition-time-sanity-policy).
+
 ## PythonFormattingRule
 
 Claims Python files only after the raw patch matches the checked-out source
@@ -32,8 +55,7 @@ directives. Missing or mismatched patches, syntax errors, empty pre-images,
 and explicit rename/mode changes retain their normal impact. Repeated patches
 for old/new rename paths are not classified as formatting.
 
-Verified files are excluded from source rules and contribute `scope=noop`;
-the entry point still retains the always-run CPU stages. A mixed PR continues
+Verified files are excluded from source rules and contribute `scope=noop` without adding CPU tests. A mixed PR continues
 through the normal rules for every remaining changed file.
 
 ## DocsRule
@@ -80,10 +102,10 @@ it does not infer a complete graph of runtime docstring consumers.
 ## WaivesRule
 
 Reads `+`/`-` lines from the diff, normalizes each to a test id, then for
-each id calls `YAMLIndex.find_match_for_waive` to walk the pytest parent
-chain (function → class → file → dir) until a YAML entry matches. The
-matched level becomes that block's Layer 3 filter prefix; stages whose
-`mako` matches the block's `condition` go into `affected_stages`.
+each id walks the pytest parent chain (function → class → file → dir).
+The first matching level in each test-db context becomes the Layer 3 filter
+prefix for that context's matching blocks. Stages whose `mako` matches a
+selected block's `condition` go into `affected_stages`.
 
 Outcomes:
 
@@ -126,6 +148,9 @@ For each file under `tests/` in the diff:
    A complete set of direct `test_*.py` importers becomes the anchors; an
    ambiguous, dynamic, transitive, or non-test importer retains the directory
    fallback.
+   For a changed `test_*.py` module, directly importing L0 test modules add
+   file-level anchors alongside the changed file's own anchors. This covers
+   tests that also provide shared code to separately registered tests.
    ModelingV2 tests also have explicit groups spanning component directories.
    For the named test and helper inputs, a whole-file fallback adds their
    group to the ordinary anchors. Function/class anchors retain precise
@@ -278,7 +303,8 @@ Outcomes:
 
 Claims source files under `examples/visual_gen/`,
 `scripts/visualgen_eval/`, `tensorrt_llm/_torch/visual_gen/`,
-`tensorrt_llm/media/`, and `tensorrt_llm/visual_gen/` (excluding documentation,
+`tensorrt_llm/media/`, `tensorrt_llm/serve/api/visual_gen/`, and
+`tensorrt_llm/visual_gen/` (excluding documentation,
 which `DocsRule` handles). It also claims the exact generated schema
 `tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json`.
 Fused-DiT paths stay unclaimed:
@@ -295,6 +321,8 @@ A family in `_torch/visual_gen/modeling_v2/models/<family>/` with a `pipeline_re
 VisualGen native libraries build with `cpp/cmake/modules/modeling_v2.cmake` and link `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`. A change to either selects the native CMake test and the consumers of every VisualGen native source, together with `ModelingV2Rule`'s selection under `testsonly`. A VisualGen V2 native source in a family without `pipeline_registry.py` selects every VG entry.
 
 Changes under `_torch/visual_gen/modeling_v2/catalog/` select the mirrored operation tests, the routed targets that import the operation directly or through helpers, and the CPU operation-contract checks. Changes to a routed family or target’s `ops/` also run the CPU contract checks. Changes to the shared `OpWrapper` base select every routed VisualGen family and its catalog consumers.
+
+The wheel attribution scan ignores the headers under `_torch/visual_gen/modeling_v2/` as TensorRT-LLM files. A change to such a header also keeps `unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py`, the only CPU check of these headers for code of a different project. `scripts/attribution/scan/metadata/README.md` ("Limits of the check") lists the headers that this check does not find. If no pre-merge CPU stage runs that check, the rule keeps the baseline fallback.
 
 VisualGen has no `condition.terms.backend` of its own; VG entries
 live in `backend: pytorch` and `backend: tensorrt` blocks. A block
@@ -325,11 +353,22 @@ scope downstream. Missing, unmapped or filtered required validation keeps
 `scope=None`. Public changes therefore get a wider
 test set than internal VG changes without requiring all unrelated GPU tests.
 
+Changes under the VisualGen HTTP serving package
+(`tensorrt_llm/serve/api/visual_gen/`) select VisualGen tests. Its references
+from outside the package are limited to the VisualGen composition root and
+launcher, the routing table, the lazy re-export in
+`tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client.
+`tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py`
+asserts this (the static import graph, a runtime check per serving role and
+CLI entry point, and the placement of VisualGen tests under `visual_gen/`
+paths); if it fails, the prefix can no longer be treated as internal.
+
 Outcomes:
 
 - No VG source, imported catalog or shared native build changes → rule returns `None`.
 - VG source touched, all internal (`examples/visual_gen/**`,
-  `scripts/visualgen_eval/**`, or `tensorrt_llm/_torch/visual_gen/**`)
+  `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, or
+  `tensorrt_llm/serve/api/visual_gen/**`)
   → `scope=visualgenonly`;
   sanity off (VG changes don't affect wheel sanity); perfsanity on iff
   a matched block lives in `*perf_sanity*`.
@@ -531,9 +570,8 @@ source-plus-test changes combine through the `testsonly` scope family.
 Claims changes outside product-test selection, including reviewed metadata, issue
 templates, developer-assistant configuration, QA/dev lists, timing caches,
 microbenchmarks, and verified static-check-only pyproject edits. These contribute
-`scope=noop` without CPU stages. Every rule owns its test contributions; the
-entry point never appends a generic CPU suite. Coverage Tier 2 retains its
-separate policy of preserving CPU tests; fallback uses the baseline pipeline.
+`scope=noop` without CPU stages. A noop contribution does not change another rule's CPU selection.
+Coverage selection preserves all eligible CPU tests. Fallback uses the baseline pipeline.
 
 CBTS infrastructure changes contribute `scope=testsonly` with the registered
 `unittest/scripts` CPU suite, including CBTS regression tests. Missing CPU scripts
@@ -610,6 +648,7 @@ The existing subtree exemptions also remain:
 - `tests/integration/test_lists/dev/` — developer-side artifacts, no L0
   consumer.
 - `tests/integration/defs/.test_durations` — pytest-split timing cache.
+- `tests/integration/defs/test_durations/` — per-cluster timing files.
 - `tests/integration/defs/agg_unit_mem_df.csv` — worker parallelism metadata.
 - `tests/microbenchmarks/` — benchmarking scripts, no L0 stage.
 - `jenkins/scripts/cbts/` — selection infrastructure.
@@ -633,10 +672,10 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `iter_diff_post_line_numbers(diff)` | testdef | Yields post-image line numbers for AST scope mapping; `-` lines anchor to the next surviving line. |
 | `iter_diff_added_post_line_numbers(diff)` | testdef | Same, but `+` lines only — for callers reading meaning off the post-image. |
 | `iter_diff_pre_image(diff)` | testdef | Yields `(sign, body)` reconstructing each hunk's pre-image (`-` + context); `("@", "")` marks a hunk boundary. |
-| `lookup_ids_into_block_filters` | waives, testlist | Runs `find_match_for_waive` over a set of test ids; returns block_filters and miss set. |
+| `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
-| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |
+| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the stages parsed from `test_stage_configs.json`. |
 
 
 ModelingV2 test-side cross-directory associations are declared in the

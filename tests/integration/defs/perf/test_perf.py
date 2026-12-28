@@ -31,7 +31,7 @@ import yaml
 from defs.trt_test_alternative import (is_linux, is_windows, print_info,
                                        print_warning)
 
-from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size
+from tensorrt_llm.executor.mpi_session import get_mpi_world_size
 
 from ..conftest import get_device_count, get_gpu_device_list, llm_models_root
 from ._model_paths import HF_MODEL_PATH, LORA_MODEL_PATH, MODEL_PATH_DICT
@@ -113,7 +113,6 @@ TRUST_REMOTE_CODE_MODELS = {  # these models require explicit trust_remote_code=
     *GLM53_FLASH_NVFP4_MODELS,
     *DEEPSEEK_V41_MODELS,
     *QWEN38_MTP_MODELS,
-    "kimi_k2.5_fp4",
     "kimi_k3",
     "minimax_m3_fp4",
     "nemotron_3_super_120b_nvfp4",
@@ -164,7 +163,6 @@ SPEC_DEC_REAL_DATASET_MODELS = {
     "nemotron_3_super_120b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_bf16_mtp": "cnn_dailymail",
-    "gpt_oss_120b_eagle3": "cnn_dailymail",
     "qwen3.6_35b_a3b_fp4_mtp": "cnn_dailymail",
 }
 
@@ -178,8 +176,6 @@ SPEC_DEC_MODELS = {
     *QWEN38_MTP_MODELS,
     "qwen3_4b_eagle3",
     "qwen3_235b_a22b_fp4_eagle3",
-    "gpt_oss_120b_eagle3",
-    "gpt_oss_120b_eagle3_throughput",
     "qwen3.6_35b_a3b_fp4_mtp",
     *SPEC_DEC_REAL_DATASET_MODELS,
 }
@@ -850,6 +846,19 @@ class PerfTestConfig:
         elif 'tp' not in supplied and self.pp_size > 0:
             self.tp_size = self.num_gpus // self.pp_size
 
+    @property
+    def uses_real_dataset(self) -> bool:
+        """Use real text for the two-Spark Eagle3 cases and their controls."""
+        lengths = self.input_lens, self.output_lens
+        single_request = self.max_batch_size == self.num_reqs == self.concurrency == 1
+        return (self.model_name
+                in {"qwen3_235b_a22b_fp4", "qwen3_235b_a22b_fp4_eagle3"}
+                and self.runtime == "bench" and self.streaming == "streaming"
+                and self.data_type == "float4" and self.kv_cache_dtype == "fp8"
+                and self.tp_size == self.num_gpus == 2 and self.ep_size is None
+                and single_request and not self.num_loras
+                and lengths in (([128], [2048]), ([2048], [128])))
+
     def validate(self):
         """
         Validate if the config makes sense.
@@ -1021,6 +1030,9 @@ class PerfTestConfig:
             return None
 
         if len(self.input_lens) != len(self.output_lens):
+            return None
+
+        if self.uses_real_dataset:
             return None
 
         # LoRA data is generated with nonzero input/output length deviations.
@@ -1209,8 +1221,16 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         kv_cache_config.setdefault('avg_seq_len', fixed_sequence_length)
         return config
 
+    def _bench_dataset_path(self, engine_dir: str) -> str:
+        name = ("cnn_dailymail.jsonl"
+                if self._config.uses_real_dataset else "synthetic_data.json")
+        return os.path.join(engine_dir, name)
+
     def get_prepare_data_command(self, engine_dir, input_len,
                                  output_len) -> list:
+        if self._config.uses_real_dataset:
+            return ["test", "-s", self._bench_dataset_path(engine_dir)]
+
         data_cmd = []
 
         if self._config.model_name in MODEL_PATH_DICT.keys():
@@ -1329,7 +1349,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
     def get_trtllm_bench_command(self, engine_dir):
         model_dir = self.get_trtllm_bench_model()
         model_name = self._config.model_name
-        dataset_path = os.path.join(engine_dir, "synthetic_data.json")
+        dataset_path = self._bench_dataset_path(engine_dir)
         report_path = os.path.join(engine_dir, "report.json")
         # Legacy "<name>_hf" label; weights load from --model_path.
         if not model_name.endswith("_hf"):
@@ -1389,6 +1409,15 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         if not os.path.exists(sampler_options_path):
             os.makedirs(os.path.dirname(sampler_options_path), exist_ok=True)
         sampler_config = get_sampler_options_config(self._config.to_string())
+        if self._config.uses_real_dataset:
+            # Use the checkpoint's EOS tokens for the real-text requests.
+            if "--no_skip_tokenizer_init" not in benchmark_cmd:
+                benchmark_cmd.append("--no_skip_tokenizer_init")
+            sampler_config.update(end_id=None,
+                                  pad_id=None,
+                                  temperature=0.0,
+                                  top_k=1,
+                                  seed=420)
         if sampler_config:
             print_info(f"sampler options config: {sampler_config}")
             with open(sampler_options_path, 'w') as f:
@@ -1485,6 +1514,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             os.makedirs(os.path.dirname(dst_dataset_path), exist_ok=True)
 
         num_reqs = self._config.num_reqs if num_requests is None else num_requests
+        bench = self._config.runtime == "bench"
         req_count = 0
         num_skipped = 0
         with open(dst_dataset_path, "w", encoding="utf-8") as f:
@@ -1499,6 +1529,8 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     if not prompt_ids:
                         continue
                     if len(prompt_ids) < input_len:
+                        if bench:
+                            continue
                         # Extend short articles to the target token-ID length.
                         repeats = (input_len + len(prompt_ids) -
                                    1) // len(prompt_ids)
@@ -1507,6 +1539,15 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                         prompt_ids = prompt_ids[:input_len]
                 if num_skipped < skip_requests:
                     num_skipped += 1
+                    continue
+                if bench:
+                    sample = dict(task_id=req_count,
+                                  input_ids=prompt_ids,
+                                  output_tokens=output_len)
+                    f.write(json.dumps(sample) + "\n")
+                    req_count += 1
+                    if req_count >= num_reqs:
+                        break
                     continue
                 prompt_text = tokenizer.decode(prompt_ids,
                                                skip_special_tokens=False)
@@ -1973,6 +2014,11 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         """
         self._current_cmd_idx = 0
         metrics = self._get_metrics()
+        if self._config.uses_real_dataset:
+            self.generate_trtllm_custom_dataset(
+                self._bench_dataset_path(self._get_engine_dir()),
+                self._config.input_lens[0], self._config.output_lens[0],
+                "cnn_dailymail")
         commands = self.get_commands()
         outputs = {}
         result_states = {}

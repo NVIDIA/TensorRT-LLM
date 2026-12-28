@@ -9,7 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from diffusers import FluxTransformer2DModel, WanTransformer3DModel
+from diffusers.models.transformers.transformer_flux import FluxTransformer2DModel
+from diffusers.models.transformers.transformer_wan import WanTransformer3DModel
 
 from tensorrt_llm import VisualGenArgs
 from tensorrt_llm._torch.visual_gen.models.flux import FluxPipeline

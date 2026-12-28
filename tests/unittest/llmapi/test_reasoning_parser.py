@@ -23,11 +23,16 @@ from pathlib import Path
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    MODEL_TYPE_TO_REASONING_PARSER, AutoReasoningParserResult,
-    DeepSeekV41ReasoningParser, MuseSparkReasoningParser,
-    NemotronV3ReasoningParser, ReasoningParserFactory,
-    detect_auto_reasoning_parser, resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning import (AutoReasoningParserResult,
+                                           ReasoningParserFactory,
+                                           detect_auto_reasoning_parser,
+                                           resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning.deepseek_v41 import \
+    DeepSeekV41ReasoningParser
+from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
+from tensorrt_llm.llmapi.reasoning.nemotron_v3 import NemotronV3ReasoningParser
+from tensorrt_llm.llmapi.reasoning.registry import \
+    MODEL_TYPE_TO_REASONING_PARSER
 
 pytestmark = pytest.mark.cpu_only
 
@@ -617,8 +622,8 @@ def test_resolved_mode_overrides_whatever_the_caller_sent(
 
 
 @pytest.mark.parametrize("parser", [
-    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "qwen3_5",
-    "minimax_m2", "gemma4", "kimi_k2", "kimi_k25"
+    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "minimax_m2",
+    "gemma4", "kimi_k2", "kimi_k25"
 ])
 def test_resolve_prefilled_thinking_requires_opt_in(parser: str) -> None:
     """Parsers that have not opted in must never be resolved from the prompt.
@@ -1387,6 +1392,27 @@ def test_auto_detect_glm(tmp_path, model_type, expected):
     assert resolve_auto_reasoning_parser(model_dir) == expected
 
 
+def test_auto_detect_minimax_m2(tmp_path):
+    from tensorrt_llm.llmapi.reasoning.deepseek_r1 import DeepSeekR1Parser
+
+    _write_config(str(tmp_path), "minimax_m2")
+    name = resolve_auto_reasoning_parser(str(tmp_path))
+    assert name == "minimax_m2"
+    parser = ReasoningParserFactory.create_reasoning_parser(name)
+    assert isinstance(parser, DeepSeekR1Parser)
+    assert parser.reasoning_at_start is True
+
+
+def test_auto_detect_deepseek_v31_has_no_reasoning_parser(tmp_path):
+    model = tmp_path / "DeepSeek-V3.1"
+    model.mkdir()
+    _write_config(str(model), "deepseek_v3")
+    _write_tokenizer_config(str(model),
+                            "{{ name + '<｜tool▁sep｜>' + arguments }}")
+    assert detect_auto_reasoning_parser(
+        str(model)) == AutoReasoningParserResult(None)
+
+
 def test_auto_detect_deepseek_r1(tmp_path):
     """DeepSeek R1 model → 'deepseek-r1' parser."""
     model_dir = str(tmp_path / "DeepSeek-R1")
@@ -1471,21 +1497,22 @@ def test_auto_detect_exaone_moe(tmp_path: Path) -> None:
     assert isinstance(reasoning_parser, NemotronV3ReasoningParser)
 
 
-@pytest.mark.parametrize("model_type",
-                         ["nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"])
+@pytest.mark.parametrize("model_type", ["nemotron_h", "nemotron_h_puzzle"])
 def test_auto_detect_nemotron_h(tmp_path, model_type):
-    """Nemotron-H models → 'nemotron-v3' parser (preferred over 'nano-v3').
-
-    `nemotron_h_omni` (Nemotron 3.5 Super VL) has a `model_type` that diverges
-    from its architecture string, and the lookup is exact-match, so without its
-    own row `--reasoning_parser auto` resolves to None.
-    """
     model_dir = str(tmp_path / model_type)
     os.makedirs(model_dir)
     _write_config(model_dir, model_type)
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "nemotron-v3"
+
+
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
+
+    assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
 
 
 @pytest.mark.parametrize("name", ["nemotron-v3", "nano-v3", "k-exaone"])
@@ -1591,6 +1618,52 @@ def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     assert result.reasoning_content == "<chan"
 
 
+def test_gemma4_needs_raw_special_tokens():
+    """Gemma 4 channel delimiters are special tokens and must stay in decoded text."""
+    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.serve.openai_server import \
+        _configure_parser_special_token_decoding
+
+    assert ReasoningParserFactory.needs_raw_special_tokens("gemma4") is True
+    assert ReasoningParserFactory.needs_raw_special_tokens("GEMMA4") is True
+    assert ReasoningParserFactory.omits_chat_eos("gemma4") is True
+    assert ReasoningParserFactory.omits_chat_eos("GEMMA4") is True
+    assert ReasoningParserFactory.omits_chat_eos("deepseek-r1") is False
+
+    params = SamplingParams()
+    assert params.skip_special_tokens is True
+    assert params._omit_chat_eos is False
+    _configure_parser_special_token_decoding(
+        params,
+        reasoning_parser_name="gemma4",
+        tool_parser_name=None,
+        has_tools=False,
+    )
+    assert params.skip_special_tokens is False
+    assert params._omit_chat_eos is True
+    assert params.spaces_between_special_tokens is True
+
+    # Preserved delimiters keep thought text out of structured JSON content
+    # in both non-streaming and streaming paths.
+    sample = f'{G4_OPEN}thought\nplan{G4_CLOSE}{{"a": 1}}'
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    parsed = parser.parse(sample)
+    assert parsed.reasoning_content == "thought\nplan"
+    assert parsed.content == '{"a": 1}'
+
+    stream_parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    content_chunks, reasoning_chunks = [], []
+    for ch in sample:
+        delta = stream_parser.parse_delta(ch)
+        content_chunks.append(delta.content)
+        reasoning_chunks.append(delta.reasoning_content)
+    tail = stream_parser.finish()
+    content_chunks.append(tail.content)
+    reasoning_chunks.append(tail.reasoning_content)
+    assert "".join(reasoning_chunks) == "thought\nplan"
+    assert "".join(content_chunks) == '{"a": 1}'
+
+
 # --- Inkling typed-content reasoning parser -----------------------------------
 INK_MM = "<|message_model|>"
 INK_CT = "<|content_text|>"
@@ -1693,10 +1766,6 @@ def test_inkling_reasoning_parser_registered_needs_raw_special_tokens():
     delimiters in the decoded text.
     """
     from tensorrt_llm.llmapi.reasoning.inkling import InklingReasoningParser
-    from tensorrt_llm.llmapi.reasoning_parser import \
-        InklingReasoningParser as reexported
-
-    assert reexported is InklingReasoningParser
     parser = ReasoningParserFactory.create_reasoning_parser("inkling")
     assert isinstance(parser, InklingReasoningParser)
     assert ReasoningParserFactory.needs_raw_special_tokens("inkling")
@@ -1710,7 +1779,9 @@ def test_inkling_structured_output_constrains_the_answer_block():
         ResponseFormat, _response_format_to_guided_decoding_params)
 
     params = _response_format_to_guided_decoding_params(
-        ResponseFormat(type="json_object"), reasoning_parser="inkling")
+        ResponseFormat(type="json_object"),
+        structured_output_format=ReasoningParserFactory.
+        structured_output_format('inkling'))
     assert params is not None
     reasoning, answer = json.loads(params.structural_tag)["format"]["elements"]
     assert (reasoning["begin"],
@@ -2342,6 +2413,9 @@ def _m3_parser(kwargs: dict | None):
         ({
             "thinking": True
         }, f"{M3_START}a{M3_END}b", "b", "a"),
+        # Multiple reasoning blocks in one response agree between parse and streaming.
+        (M3_ADAPTIVE, f"{M3_START}a{M3_END}x{M3_START}b{M3_END}y", "xy", "ab"),
+        (M3_ENABLED, f"a{M3_END}x{M3_START}b{M3_END}y", "xy", "ab"),
         # The mode resolved from the rendered prompt wins over `thinking_mode`.
         ({
             "thinking_mode": "enabled",
@@ -2414,6 +2488,8 @@ def _m3_stream(kwargs: dict | None, chunks: list[str]) -> tuple[str, str]:
     "a",
     f"x{M3_START}a{M3_END}b",
     f"x{M3_END}b",
+    f"{M3_START}a{M3_END}x{M3_START}b{M3_END}y",
+    f"a{M3_END}x{M3_START}b{M3_END}y",
 ])
 def test_minimax_m3_reasoning_parser_stream_matches_non_stream(
         kwargs: dict | None, text: str) -> None:

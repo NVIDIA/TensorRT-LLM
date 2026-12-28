@@ -28,7 +28,7 @@ The memory monitor is a prototype and its report format may change.
 
 | Value | Mode | What it does |
 |---|---|---|
-| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. PyTorch allocator failures capture a snapshot by default. |
+| unset or `oom` | out-of-memory reports (default) | A report for an out-of-memory error the executor's own error handling sees -- a failed request, a crashed executor loop, a failed wakeup -- and a matching PyTorch allocator failure escaping executor startup. The executor samples startup steps for its own failure diagnostics, and PyTorch allocator failures capture a snapshot by default. |
 | `1` (or `full`) | full | Also records startup and reports when it finishes, compares later reports with that point, installs process-wide hooks so that errors from background threads and logged errors are reported too (see [Hooks](#hooks-installed-by-the-monitor)), and enables periodic reports and, with a runtime-control key, `GET /memory_report`. |
 | `0` (or `off`) | off | No reports are produced on their own. |
 
@@ -76,6 +76,17 @@ never reported as a GPU out-of-memory error. A failure that does not say
 which memory ran out -- CUDA's generic `out of memory`, NCCL's
 `unhandled cuda error`, the KV cache manager's `CuOOMError` -- counts as one
 only when the device is nearly full.
+
+During PyTorch executor creation, `oom` and `full` modes sample GPU memory at
+the boundaries of each creation step via NVML (`off` mode skips NVML and uses
+device-wide free memory only). The executor's startup out-of-memory error lists
+completed steps with their net change in GPU memory for this process (NVML). If
+either process reading is unavailable (for example in `off` mode or in a
+container without `--pid=host`; see [Limitations](#limitations)), that step shows
+the change in device-wide usage, which includes other processes. The failed step
+shows device memory available on entry and, when available, process growth up to
+exception handling. Temporary allocations can be freed before either boundary is
+sampled.
 
 In the default `oom` mode, a captured OOM report shows GPU memory usage by
 component. Full mode also records startup, so it can break down usage by
@@ -147,10 +158,10 @@ cannot detach an observer, so it stays attached and is made inert.
 
 ## Asking for a report
 
-`LLM.get_memory_report()` (also on `AsyncLLM`) returns one JSON-compatible dictionary per rank,
+`LLM.get_memory_report()` (also on `AsyncLLM` and `VisualGen`) returns one JSON-compatible dictionary per rank,
 rank 0 first, in every mode. Under the default MPI executor the other ranks
 send their reports only in full mode; otherwise their entries say that they
-were not gathered.
+were not gathered. VisualGen gathers every worker rank in every mode.
 
 ```python
 from tensorrt_llm import LLM
@@ -223,7 +234,8 @@ TLLM_MEM_MONITOR=1 trtllm-serve <model>
 ```
 
 The route also needs `memory_monitor_config.mode: full` (or
-`TLLM_MEM_MONITOR=1`) and a single serving frontend. Requests must be signed
+`TLLM_MEM_MONITOR=1`; VisualGen servers read only `TLLM_MEM_MONITOR=1`) and a
+single serving frontend. Requests must be signed
 with that key like the runtime-control routes; see
 [Control-plane HTTP endpoints](sleep-wakeup.md#control-plane-http-endpoints)
 for the headers and the signature. A report shows process IDs, other
@@ -242,10 +254,14 @@ Reports come from the processes that run a model:
   `LLM.get_memory_report()` and `GET /memory_report`.
 * **VisualGen (`VisualGen`, `trtllm-serve --visual_gen_args`):** each
   diffusion worker. Out-of-memory reports for failed requests in `oom` and
-  `full` mode; in full mode also a startup report, with the pipeline load and
-  warmup as the `model` step, and periodic reports. VisualGen has no
-  on-demand report. Configure it with the `TLLM_MEM_MONITOR*` environment
-  variables; `memory_monitor_config` is an LLM API setting.
+  `full` mode; on-demand reports through `VisualGen.get_memory_report()` in
+  every mode (each worker keeps one background ZMQ listener thread connected to
+  the coordinator's report port, including in `oom` and `off` mode; and
+  `GET /memory_report` in full mode with `TLLM_MEM_MONITOR=1` and
+  `TRTLLM_RUNTIME_CONTROL_API_KEY` set); in full mode also a startup report,
+  with the pipeline load and warmup as the `model` step, and periodic reports.
+  Configure it with the `TLLM_MEM_MONITOR*` environment variables;
+  `memory_monitor_config` is an LLM API setting.
 
 Reports are logged by the process that builds them and, with `report_dir`
 (`TLLM_MEM_MONITOR_DIR`), also written there.
@@ -299,13 +315,26 @@ pool, followed by consistency checks between independent readings.
     total.
   * *Model weights* follows the loaded model, including weights that were
     replaced or moved after loading.
-  * *Runtime buffers* are named by the startup step that allocated them.
+  * *Runtime buffers* are named by the startup step that allocated them, or at
+    report time as `reusable memory buffers` (cached `Buffers` pools),
+    `dsa_mqa_logits` (private DSA compressed MQA-logits `MemPool` segments), and
+    `attention workspace` (attention-backend workspaces, including eager and
+    CUDA-graph workspaces, locality-domain workspaces, FlashInfer XQA caches,
+    CSA2 tile/family/arena/indexer/scratch workspaces, QSA PrimTS workspace,
+    graph references, and route offsets, FMHA plan and shared-prefix caches,
+    beam shared-prefix, GQA split-KV/replica, and mixed-precision overlay
+    caches). Report-time claims supersede frozen
+    startup labels (and work in default `oom` mode as well as `full` mode) so
+    reusable pools and workspaces grown or replaced after startup stay
+    explicitly named; blocks physically inside a private CUDA graph pool remain
+    under *CUDA graphs*.
   * *Communication buffers* name NCCL communicators, NCCL window buffers,
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
-    multicast workspaces (including the fused GEMM+allreduce one),
-    symmetric-memory buffers (allreduce workspaces and MegaMoE symmetric
-    staging/profiling buffers), MNNVL buffers, DeepEP buffers,
+    multicast workspaces (including the fused GEMM+allreduce and fused
+    residual-RMSNorm slot workspaces), symmetric-memory buffers (allreduce
+    workspaces, all-gather workspaces, and MegaMoE symmetric staging/profiling
+    buffers), MNNVL buffers, DeepEP buffers,
     userbuffers (the torch.compile allreduce buffers, at their registered,
     multicast-rounded size) and Ulysses all-to-all slots.
   * *CUDA and library overhead* is what no component accounts for: the CUDA
@@ -315,8 +344,12 @@ pool, followed by consistency checks between independent readings.
   row that grew is usually the one to look at. The warmup report is taken at
   rest, while an out-of-memory report is taken inside a forward pass, so
   growth in *PyTorch, unattributed* up to what the profiled forward pass
-  allocated is that step's activations; only growth beyond it is called held
-  memory, which `TLLM_MEM_MONITOR_STACKS=1` attributes to code.
+  allocated is that step's activations; when reusable buffers or attention
+  workspaces regrow after warmup and move out of *PyTorch, unattributed* into
+  *Runtime buffers*, the OOM summary deducts that claimed growth (excluding any
+  separately budgeted FP8 context-MLA staging reserve) from the profiled
+  activation allowance before flagging remaining growth as held memory, which
+  `TLLM_MEM_MONITOR_STACKS=1` attributes to code.
 * **Startup plan** compares the memory in use with what KV cache sizing
   planned for when the engine started: the peak it profiled outside the KV
   cache, workspace reserves included, plus the KV cache pools. It appears
@@ -408,7 +441,10 @@ failure, while unmatched startup OOMs produce no monitor report in default mode
   unwinds, the startup snapshot is withheld to avoid misattribution. Recovered
   failures produce no OOM report. With a large
   `TLLM_RANK_CRASH_HARD_KILL_GRACE` (about 60 s or more), the symmetric-crash
-  probe can outlast the 30 s startup match window.
+  probe can outlast the 30 s startup match window. The executor's own startup
+  out-of-memory `RuntimeError` still lists completed steps in every mode (using
+  per-process NVML deltas in `oom`/`full` modes and device-wide deltas in `off`
+  mode).
 * **The process total needs NVML to see this process.** In a container
   without the host PID namespace (for example `docker run` without
   `--pid=host`) NVML lists host PIDs, and the report falls back to the whole
@@ -442,8 +478,11 @@ failure, while unmatched startup OOMs produce no monitor report in default mode
 ## Cost
 
 In the default `oom` mode, only a failed PyTorch allocation triggers the OOM
-observer. At the end of startup, the monitor classifies the process's memory
-pools once. This walks the Python heap (about 100 ms per million objects)
+observer. VisualGen also binds one coordinator report port (on `0.0.0.0:*`
+under `torchrun`/`srun`) and runs one idle ZMQ listener thread per worker in
+every mode (including `off`) so `VisualGen.get_memory_report()` can query every
+rank at any time. At the end of startup, the monitor classifies the process's
+memory pools once. This walks the Python heap (about 100 ms per million objects)
 so later reports can reuse the classification. With `TLLM_MEM_MONITOR=1`,
 allocation history and live-block Python stacks are recorded during startup
 only and stop after warmup; this adds Python stack capture overhead to startup

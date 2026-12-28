@@ -18,12 +18,15 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ZmqControlChannel.h"
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceNvtx.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceToken.h"
 
+#include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/tllmException.h"
 
 #include <array>
 #include <chrono>
+#include <string_view>
 #include <utility>
 
 namespace tensorrt_llm::executor::kv_cache::bounce
@@ -36,6 +39,39 @@ namespace
 // bytes), so this bounds a stalled peer's queue to a few MB while sitting far above any legitimate
 // in-flight burst (per-request chunk cap times concurrent flows), so drops indicate peer stall.
 constexpr int kSendHwm = 1 << 16;
+
+// Ends the agent name in a DEALER's routing id; the hex suffix after it never contains it.
+constexpr char kRoutingIdSeparator = '\x1e';
+
+// What dealerRoutingId appends to the agent name: the separator and two hex digits per random byte.
+constexpr std::size_t kRoutingIdSuffixBytes = 1 + 2 * std::tuple_size_v<TokenBytes>;
+
+// ZMQ refuses a longer routing id.
+constexpr std::size_t kMaxRoutingIdBytes = 255;
+
+// `selfName`, the separator and 32 random hex digits. A ROUTER gives a routing id that is already
+// connected to the newest connection presenting it (router_handover), so the suffix keeps anyone who
+// cannot observe a DEALER's connection from taking it over. Each DEALER draws its own suffix, because
+// the peer it connects to learns it.
+std::string dealerRoutingId(std::string const& selfName)
+{
+    TokenBytes suffix;
+    fillRandom(suffix);
+    constexpr std::string_view kHexDigits = "0123456789abcdef";
+    std::string routingId = selfName + kRoutingIdSeparator;
+    for (auto const byte : suffix)
+    {
+        routingId += kHexDigits[byte >> 4];
+        routingId += kHexDigits[byte & 0xF];
+    }
+    return routingId;
+}
+
+// The agent name in a routing id: everything before its last separator, or all of it when it has none.
+std::string_view peerName(std::string_view routingId)
+{
+    return routingId.substr(0, routingId.rfind(kRoutingIdSeparator));
+}
 } // namespace
 
 ZmqControlChannel::ZmqControlChannel(std::string selfName, std::string const& bindAddr, std::size_t maxMsgBytes)
@@ -43,20 +79,22 @@ ZmqControlChannel::ZmqControlChannel(std::string selfName, std::string const& bi
     , mCtx(/*io_threads=*/1)
     , mRouter(mCtx, zmq::socket_type::router)
 {
+    TLLM_CHECK_WITH_INFO(mSelfName.size() <= kMaxRoutingIdBytes - kRoutingIdSuffixBytes,
+        "ZmqControlChannel: the agent name has %zu bytes, but a DEALER routing id, the name plus %zu bytes, "
+        "must fit in %zu bytes",
+        mSelfName.size(), kRoutingIdSuffixBytes, kMaxRoutingIdBytes);
     // Identify ourselves to peers' ROUTERs and fail fast rather than queue forever if a peer
     // is unreachable (ROUTER drops messages to unknown/again-full peers by default).
     mRouter.set(zmq::sockopt::routing_id, mSelfName);
     mRouter.set(zmq::sockopt::linger, 0);
-    // Accept a reconnecting peer that reuses an existing routing id. Our peers' DEALERs identify by a
-    // fixed agent name, so when a peer is forgotten (removePeer drops its DEALER) and later comes back
-    // — same agent name = same identity — it reconnects with the SAME routing id. Without handover the
-    // ROUTER REJECTS the new connection while the old one is still being reaped and SILENTLY DROPS its
-    // messages (a forgotten-then-readded peer's WANTs vanish until request timeout). HANDOVER hands the
-    // identity to the new connection instead. (Loopback reconnect makes this race easy to hit.)
+    // A DEALER that reconnects after its connection dropped presents the same routing id while this
+    // ROUTER may still hold the old connection. Without handover the ROUTER rejects the new connection
+    // and silently drops its messages until request timeout; with it, the new connection takes over.
+    // Others cannot guess a DEALER's routing id (see dealerRoutingId).
     mRouter.set(zmq::sockopt::router_handover, 1);
-    // Defensive range check against a buggy or mis-configured peer (not an adversary model, see the
-    // trust model above): the ROUTER never buffers a frame larger than the owner's cap, which is
-    // sized above the largest legitimate DATA message.
+    // Bounds what anyone who can connect can make the ROUTER buffer (the channel authenticates
+    // nothing, see the trust model in the header): it never buffers a frame larger than the owner's
+    // cap, which is sized above the largest legitimate DATA message.
     mRouter.set(zmq::sockopt::maxmsgsize, static_cast<int64_t>(maxMsgBytes));
     // zmq disables IPv6 on a socket by default, so binding an IPv6 address would fail. Enable it when
     // the bind address is IPv6 (brackets, e.g. "tcp://[::1]:*"). Mirrors ucx_utils. (Default ctor arg
@@ -90,9 +128,9 @@ bool ZmqControlChannel::addPeer(std::string const& peer, std::string const& endp
     try
     {
         zmq::socket_t dealer(mCtx, zmq::socket_type::dealer);
-        dealer.set(zmq::sockopt::routing_id, mSelfName); // so peer's ROUTER sees us by name
+        dealer.set(zmq::sockopt::routing_id, dealerRoutingId(mSelfName)); // the peer's recv() reports our name
         dealer.set(zmq::sockopt::linger, 0);
-        dealer.set(zmq::sockopt::sndhwm, kSendHwm);      // bound the queue; full -> sendTo drops (never blocks)
+        dealer.set(zmq::sockopt::sndhwm, kSendHwm); // bound the queue; full -> sendTo drops (never blocks)
         // Enable IPv6 unconditionally (off by default in zmq) so a DEALER can connect to an IPv6 peer
         // endpoint; harmless when the endpoint is IPv4. Mirrors ucx_utils' connect socket.
         dealer.set(zmq::sockopt::ipv6, 1);
@@ -174,7 +212,7 @@ bool ZmqControlChannel::recv(std::string& outPeer, std::string& outBlob, int tim
     {
         return false;
     }
-    outPeer.assign(static_cast<char const*>(idFrame.data()), idFrame.size());
+    outPeer = peerName(std::string_view(static_cast<char const*>(idFrame.data()), idFrame.size()));
     outBlob.assign(static_cast<char const*>(bodyFrame.data()), bodyFrame.size());
     // A well-formed message is exactly [identity, body]. If a malformed peer sent extra frames,
     // drain them so they don't desync the NEXT recv() (which would then read this message's leftover

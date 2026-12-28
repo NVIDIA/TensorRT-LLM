@@ -14,7 +14,7 @@ _TILE = 4096
 class HcPost(OpWrapper):
     """`-> [n, hc, d]`: `post[t, i] * x[t] + sum_j comb[t, j, i] * residual[t, j]` (fp32, cast to `x.dtype`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="decode token at the model's width",

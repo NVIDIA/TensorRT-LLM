@@ -111,6 +111,15 @@ class Csa2QueryGemmRope(OpWrapper):
 csa2_query_gemm_rope = Csa2QueryGemmRope()
 
 
+def csa2_query_gemm_rope_prewarm(device: torch.device) -> int:
+    """Compile the 256x256 BF16-only ``query_gemm_rope`` variant once per device."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        prewarm_query_gemm_rope,
+    )
+
+    return prewarm_query_gemm_rope(device, quantize=False)
+
+
 class Csa2QueryGemmFp8(OpWrapper):
     """`csa2_query_gemm_rope` emitting only its unit-scale E4M3 Q (stock's `fp8_query_gemm`: the fused context path's
     query when the context kernel reads only the E4M3 Q, `_unit_scale_context_query`): `q [M, N] E4M3 =

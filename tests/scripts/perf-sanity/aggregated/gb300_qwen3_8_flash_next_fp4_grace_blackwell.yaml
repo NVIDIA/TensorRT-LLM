@@ -14,6 +14,10 @@
 # throughput does not depend on the random prompts' acceptance rate.
 # enable_block_reuse is kept from the recipe; main disables reuse for this
 # hybrid model until kv_cache_config.mamba_state_config sets a snapshot policy.
+# Two server configs that differ only in the vision tower: ..._8k1k serves
+# text only (disable_mm_encoder: true), ..._8k1k_tower builds and loads the
+# tower as the curated qwen3.8-flash-next.yaml recipe does. The prompts are
+# text in both, so the pair shows what loading the tower costs text serving.
 metadata:
   model_name: qwen3.8_flash_next_fp4
   supported_gpus:
@@ -22,6 +26,54 @@ hardware:
   gpus_per_node: 1
 server_configs:
 - name: qwen3_8_flash_next_fp4_mv2_tp1_mtp3_8k1k
+  server_env_var: >-
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
+    TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
+    TRTLLM_MODELING_V2_DENSE_FP8=1
+    TRTLLM_MODELING_V2_GDN_INPROJ_NVFP4=1
+    TRTLLM_MODELING_V2_MTP_MOE_NVFP4=1
+    TRTLLM_MODELING_V2_MTP_HEAD_NVFP4=1
+  model_name: qwen3.8_flash_next_fp4
+  tensor_parallel_size: 1
+  moe_expert_parallel_size: 1
+  pipeline_parallel_size: 1
+  trust_remote_code: true
+  modeling_v2: require
+  disable_mm_encoder: true
+  max_batch_size: 256
+  max_seq_len: 10240
+  max_num_tokens: 16384
+  enable_chunked_prefill: true
+  kv_cache_config:
+    free_gpu_memory_fraction: 0.6
+    enable_block_reuse: true
+    mamba_ssm_cache_dtype: bfloat16
+    dtype: nvfp4
+  cuda_graph_config:
+    max_batch_size: 256
+    enable_padding: true
+  prefill_cuda_graph_backend: breakable
+  prefill_capture_num_tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048,
+    2304, 2560, 2816, 3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
+  speculative_config:
+    decoding_type: MTP
+    max_draft_len: 3
+  moe_config:
+    backend: TRTLLM
+  client_configs:
+  - name: con1_iter10_8k1k
+    concurrency: 1
+    iterations: 10
+    isl: 8192
+    osl: 1024
+    backend: openai
+  - name: con256_iter10_8k1k
+    concurrency: 256
+    iterations: 10
+    isl: 8192
+    osl: 1024
+    backend: openai
+- name: qwen3_8_flash_next_fp4_mv2_tp1_mtp3_8k1k_tower
   server_env_var: >-
     TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
     TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1

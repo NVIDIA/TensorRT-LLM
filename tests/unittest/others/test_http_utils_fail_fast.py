@@ -262,6 +262,28 @@ def test_autotuner_marker_does_not_hide_real_errors(tmp_path):
     assert "Error line 2" in str(e.value)
 
 
+# The server's tokenizer warning for GLM-5.2 under transformers 5.x (directory and list shortened).
+TOKENIZER_FALLBACK_WARNING = (
+    "[12/05/2026-09:16:43] [TRT-LLM] [W] [tokenizr] AutoTokenizer.from_pretrained(/models/GLM-5.2) "
+    "raised StrictDataclassClassValidationError: Class validation error for validator "
+    "'validate_layer_type':\n"
+    "    ValueError: The `layer_types` entries must be in ('full_attention', 'sliding_attention', "
+    "'chunked_attention', 'linear_attention', 'conv', 'mamba', 'attention', 'sparse', 'dense', "
+    "'hybrid', 'moe') but got ['deepseek_sparse_attention', 'deepseek_sparse_attention']. "
+    "Falling back to PreTrainedTokenizerFast to bypass HF dataclass regression (model_type likely "
+    "not registered in CONFIG_MAPPING_NAMES). Inherited from tokenizer_config.json: "
+    "['clean_up_tokenization_spaces', 'model_max_length', 'padding_side']\n"
+)
+
+
+def test_tokenizer_fallback_warning_does_not_fail_the_server_log_scan(tmp_path: Path) -> None:
+    log = _server_log(tmp_path, TOKENIZER_FALLBACK_WARNING + "Application startup complete.\n")
+    assert check_error(log) == []
+    # The same exception without the fallback is a failed load.
+    log2 = _server_log(tmp_path, TOKENIZER_FALLBACK_WARNING.split(". Falling back")[0] + "\n")
+    assert [idx for idx, _ in check_error(log2)] == [2]
+
+
 PIP_READ_TIMEOUT_RETRY = (
     "WARNING: Retrying (Retry(total=9, connect=None, read=None, redirect=None, status=None)) "
     "after connection broken by 'ReadTimeoutError(\"HTTPSConnectionPool(host='pypi.nvidia.com', "

@@ -14,7 +14,7 @@ hardware:
 server_configs:
 - name: mistral_large_4_nvfp4_tp4_dspark3_8k1k
   model_name: mistral_large_4_nvfp4
-  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772
+  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   gpus: 4
   checkpoint_format: mistral
   modeling_v2: require

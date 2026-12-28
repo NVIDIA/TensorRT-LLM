@@ -42,7 +42,7 @@ cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
 # Only the first process will set the git config
-if [ $SLURM_PROCID -eq 0 ]; then
+if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
     # Update HOME/.gitconfig
     if ! git config --global --get-all safe.directory | grep -Fxq "*"; then
         git config --global --add safe.directory "*"
@@ -55,6 +55,15 @@ if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_run\.sh/slurm_install.sh/')"
     source "$installScriptPath"
     slurm_install_setup
+fi
+
+# Canonicalize llmSrcNode so pytest's --rootdir and working dir agree when
+# fat_sqsh links /tmp/TensorRT-LLM -> /opt/trtllm-fat/TensorRT-LLM; otherwise
+# pytest emits ../../../ node IDs that break --test-list matching.
+realLlmSrcNode="$(realpath "$llmSrcNode")"
+if [ "$realLlmSrcNode" != "$llmSrcNode" ]; then
+    pytestCommand="${pytestCommand//$llmSrcNode/$realLlmSrcNode}"
+    llmSrcNode="$realLlmSrcNode"
 fi
 
 if [[ "$stageName" == *GB200* ]]; then
@@ -121,6 +130,14 @@ if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
     done
 fi
 
+if [[ -n "${SANITY_MODE:-}" ]]; then
+    export OMPI_ALLOW_RUN_AS_ROOT=1
+    export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PRTE_ALLOW_RUN_AS_ROOT=1
+    export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PMIX_HOSTNAME=mpi-node0
+fi
+
 # The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it
 # is node-local: its wait loop only fences $SLURM_LOCALID peers on the same node,
 # and a node can never observe another node's lock. Nothing else stops one node
@@ -180,6 +197,12 @@ if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
 fi
 
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
+fi
+
 # Turn off "exit on error" so the following lines always run
 set +e
 
@@ -199,25 +222,30 @@ if [ "${useRunTests:-false}" = "true" ]; then
         --working-dir "$llmSrcNode/tests/integration/defs"
         --fail-signatures "${failSignaturesList:-}"
     )
-    if [ -n "${testDurationsPath:-}" ]; then
-        runTestsArgs+=(--durations-path "$testDurationsPath")
-    fi
     for target in ${pytestTargets:-}; do
         runTestsArgs+=(--pytest-target "$target")
     done
-    "${runTestsArgs[@]}"
+    "${runTestsArgs[@]}" || pytest_exit_code=$?
 else
     # Multi-node and perf-sanity launches: pytestCommand carries the test list,
     # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
-    eval $pytestCommand
+    eval "$pytestCommand || pytest_exit_code=\$?"
 fi
-pytest_exit_code=$?
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     _drain_start_ms=$(_run_phase_now_ms)
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
+fi
+
+# Only single-task pytest failures are eligible for a TOT waive check. The refresh
+# also verifies report completeness; this file carries the compute-node GPU SM.
+if [ "${SLURM_PROCID:-0}" -eq 0 ] && [ "${SLURM_NTASKS:-1}" -eq 1 ] && \
+        { [ "$pytest_exit_code" -eq 1 ] || \
+          { [ "${useRunTests:-false}" = "true" ] && [ "$pytest_exit_code" -eq 4 ]; }; }; then
+    timeout 10s nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 \
+        > "$jobWorkspace/tot_waive_eligible.txt" || true
 fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"

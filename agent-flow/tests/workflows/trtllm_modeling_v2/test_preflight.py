@@ -7,23 +7,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import subprocess
-import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agent_flow.workflows.trtllm_modeling_v2.checks import e2e
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
 from agent_flow.workflows.trtllm_modeling_v2.operators import tree_anchors
 from agent_flow.workflows.trtllm_modeling_v2.operators.coverage import MODELING_V2_PACKAGE
-from agent_flow.workflows.trtllm_modeling_v2.operators.inventory import (
-    PROBE_SOURCE,
-    RECEIPT_PASSED,
-    format_surface,
-    parse_inventory,
-)
 from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets, preflight
 from agent_flow.workflows.trtllm_modeling_v2.run.startup.preflight import PreflightError
 
@@ -62,6 +55,10 @@ def _task(tmp_path, **overrides):
     checkpoint = tmp_path / "ckpt"
     checkpoint.mkdir(exist_ok=True)
     (checkpoint / "config.json").write_text(json.dumps({"architectures": ["Qwen3MoeForCausalLM"]}))
+    # The tree's runner of the target's e2e test, which every test of datasets runs through.
+    runner = tmp_path / e2e.RUNNER_MODULE
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_text("", encoding="utf-8")
     task = {
         "checkpoint_path": str(checkpoint),
         "arch": "sm_103",
@@ -90,6 +87,39 @@ def test_run_preflight_resolves_identity(tmp_path):
     assert result.checkpoint_config["architectures"] == ["Qwen3MoeForCausalLM"]
 
 
+def test_only_runs_that_start_agents_need_the_agent_scratch_directory(tmp_path):
+    task = _task(tmp_path, parallel="tp1")
+    del task["environment"]["env"]["CLAUDE_CODE_TMPDIR"]
+    runner = make_runner(smi=_smi_rows(_healthy_row(0)))
+    with pytest.raises(PreflightError, match="CLAUDE_CODE_TMPDIR is not set"):
+        preflight.run_preflight(task, runner=runner)
+    assert preflight.run_preflight(task, runner=runner, tmpdirs=("TMPDIR",)).world_size == 1
+    task["environment"]["env"]["TMPDIR"] = "/tmp/run"
+    with pytest.raises(PreflightError, match="TMPDIR=/tmp/run points into /tmp"):
+        preflight.run_preflight(task, runner=runner, tmpdirs=("TMPDIR",))
+
+
+def test_target_directory_can_cover_multiple_chips_and_layouts(tmp_path):
+    task = _task(
+        tmp_path, parallel="dep4", target={"arch_segment": "sm_10x", "parallel_segment": "default"}
+    )
+    config = preflight.check_checkpoint(task["checkpoint_path"])
+    _, target = preflight.resolve_target_identity(task, config)
+    assert target.endswith("/ckpt__sm_10x__default") and task["arch"] == "sm_103"
+    for arch in ("sm_90", "sm_1030"):
+        with pytest.raises(preflight.PreflightError, match="does not include"):
+            preflight.resolve_target_identity({**task, "arch": arch}, config)
+    with pytest.raises(preflight.PreflightError, match="does not include"):
+        preflight.resolve_target_identity({**task, "target": {"arch_segment": "sm_100"}}, config)
+    # A declared family resolves on a host that does not mount the checkpoint.
+    unmounted = {**task, "checkpoint_path": str(tmp_path / "absent")}
+    with pytest.raises(preflight.PreflightError):
+        preflight.target_identity_from_spec(unmounted)
+    declared = {**unmounted, "target": {**task["target"], "family": "gpt_oss"}}
+    family, target = preflight.target_identity_from_spec(declared)
+    assert family == "gpt_oss" and target.endswith("/gpt_oss/absent__sm_10x__default")
+
+
 def test_a_routed_architecture_takes_the_directory_of_the_family_that_routes_it(tmp_path):
     family = tmp_path / MODELING_V2_PACKAGE / "models" / "kimi_k3_vl"
     family.mkdir(parents=True)
@@ -114,16 +144,19 @@ def test_a_relative_variant_needs_its_units_benchmark_and_disagg_one_node(tmp_pa
         tmp_path,
         parallel="unified",
         members=["tp4", "dep4"],
-        accuracy={"benchmark": "gsm8k", "reference_yaml": "x.yaml", "benchmark_members": "tp4"},
+        accuracy={"reference_yaml": "x.yaml"},
+        verification={"core": {"e2e": {"members": ["tp4"]}}},
         variants={"kv_fp8": {**fp8, "gates": ["accuracy"]}},
     )
     with pytest.raises(PreflightError, match="`core`'s benchmark at none of dep4"):
         preflight.check_variant_anchors(task, 4)
-    del task["accuracy"]["benchmark_members"]
+    del task["verification"]
     assert "relative, core's own score at dep4" in preflight.check_variant_anchors(task, 4)[0]
     task["features"] = ["disagg"]
     task["environment"]["gpus_per_node"] = 4
-    task["accuracy"]["disagg"] = {"test": "tests/test_d.py::TestM::test_auto_dtype", "devices": 8}
+    task["verification"] = {
+        "disagg": {"e2e": {"pytest": "tests/test_d.py::TestM::test_auto_dtype", "devices": 8}}
+    }
     with pytest.raises(PreflightError, match="more than the 4 devices one node holds"):
         preflight.check_disagg_placement(task)
 
@@ -139,31 +172,86 @@ def test_a_gate_longer_than_one_gates_allocation_is_refused_before_it_waits_for_
         },
         "accuracy": {},
     }
-    with pytest.raises(preflight.PreflightError, match="accuracy.timeout is 14400s"):
+    task["environment"]["sessions"][0]["time_limit"] = "01:00:00"
+    with pytest.raises(preflight.PreflightError, match="verification.core.e2e.timeout is 7200s"):
         preflight.check_gate_budgets(task)
-    task["accuracy"]["timeout"] = 5400
+    # The default fits a common allocation of a few hours.
+    task["environment"]["sessions"][0]["time_limit"] = "03:00:00"
+    assert "verification.core.e2e.timeout 7200s" in preflight.check_gate_budgets(task)[0]
+    task["environment"]["sessions"][0]["time_limit"] = "02:00:00"
+    task["verification"] = {"core": {"e2e": {"timeout": 5400}}}
     (note,) = preflight.check_gate_budgets(task)
-    assert "accuracy.timeout 5400s" in note and "7200s" in note
-    # A slow load gets a longer boot or acceptance leg; the longest one declared counts.
-    task["accuracy"]["boot"] = {"timeout": 3600, "core": {"timeout": 9000}}
-    with pytest.raises(preflight.PreflightError, match="accuracy.boot.timeout is 9000s"):
+    assert "verification.core.e2e.timeout 5400s" in note and "7080s" in note
+    # The flow's own e2e limit equal to the allocation can never be admitted either: the spool
+    # admits a job only with a margin left before the allocation ends.
+    task["verification"] = {}
+    with pytest.raises(preflight.PreflightError, match="e2e.timeout is 7200s.*7080s"):
+        preflight.check_gate_budgets(task)
+    # A test the spec gives a timeout of its own is held to the same bound.
+    task["verification"] = {
+        "core": {
+            "e2e": {"timeout": 3600},
+            "long": {"purpose": "long", "pytest": "tests/x.py::test_a", "timeout": 9000},
+        }
+    }
+    with pytest.raises(preflight.PreflightError, match="verification.core.long.timeout is 9000s"):
         preflight.check_gate_budgets(task)
     assert preflight.check_gate_budgets({"environment": {"kind": "local"}}) == []
+    task.update(parallel="tep8", verification={"core": {"e2e": {"timeout": 5400}}})
+    task["environment"].update(
+        gpus_per_node=4,
+        sessions=[
+            {"name": "wide", "nodes": 2, "spool": "/wide", "time_limit": "1h"},
+            {"name": "long", "nodes": 1, "spool": "/long", "time_limit": "8h"},
+        ],
+    )
+    with pytest.raises(PreflightError, match="3480s"):
+        preflight.check_gate_budgets(task)
+    task["environment"]["sessions"][1].update(nodes=2, gpus_per_node=0)
+    with pytest.raises(PreflightError, match="3480s"):
+        preflight.check_gate_budgets(task)
 
 
-def test_one_check_of_any_kind_covers_a_feature_and_a_bare_one_is_named():
+def test_metrics_distinguish_uncovered_features_from_unproven_cells(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.run.records import metrics
     from agent_flow.workflows.trtllm_modeling_v2.run.validation import contract as c
     from agent_flow.workflows.trtllm_modeling_v2.run.validation import requirements
 
     task = {"features": ["mtp"], "variants": {"kv_fp8": {"llm_api_options": {}}}}
     contract = c.Contract(
         checks=(
-            c.Check("core", "accuracy[gsm8k]", "tp4", c.TIER_INNER),
-            c.Check("mtp", "boot", "tp1", c.TIER_INNER),
+            c.Check("core", "e2e", "tp4", c.STAGE_LANDING),
+            c.Check("mtp", "boot", "tp1", c.STAGE_LANDING),
+            c.Check("mtp", "acceptance", "tp1", c.STAGE_DELIVERY, inputs="current"),
         )
     )
+    (tmp_path / "task.yaml").write_text(json.dumps(task))
+    status = c.ContractStatus.load(tmp_path)
+
+    def record(unit: str, gate: str, member: str, passed: bool, inputs: str = "") -> None:
+        result = SimpleNamespace(name=gate, member=member, detail="", passed=passed)
+        status.record(unit, result, inputs=inputs)
+
+    record("core", "e2e", "tp4", True)
+    record("mtp", "boot", "tp1", True)
+    record("mtp", "acceptance", "tp1", True, inputs="previous")
+    # Without the compiled contract, even a ledger full of passes cannot prove a cell.
+    assert metrics.collect(tmp_path)["cells"] == {"states": None, "holding": []}
+    c.write_contract(tmp_path, contract)
+    report = metrics.collect(tmp_path)
+    assert report["uncovered_features"] == ["kv_fp8"]
+    assert report["cells"] == {
+        "states": {"core@tp4": "holding", "mtp@tp1": "missing"},
+        "holding": ["core@tp4"],
+    }
+    record("core", "e2e", "tp4", False)
+    assert metrics.collect(tmp_path)["cells"]["states"]["core@tp4"] == "failed"
     coverage = requirements.feature_checks(task, contract)
-    assert coverage == {"core": ["core:accuracy[gsm8k]@tp4"], "mtp": ["mtp:boot@tp1"], "kv_fp8": []}
+    assert coverage == {
+        "core": ["core:e2e@tp4"],
+        "mtp": ["mtp:boot@tp1", "mtp:acceptance@tp1"],
+        "kv_fp8": [],
+    }
     assert requirements.uncovered(coverage) == ["kv_fp8"]
     assert "| kv_fp8 | **no check** |" in requirements.render(coverage)
 
@@ -216,97 +304,40 @@ def test_the_tree_tests_read_a_models_root_that_holds_the_staged_copy(tmp_path):
     assert (overlay / "datasets/openai/gsm8k/main").is_dir()
     # A root that holds it already is used as it is.
     assert datasets.models_root(tmp_path / "ws", str(overlay), "gsm8k", str(staged)) == str(overlay)
-
-
-def _entry_source(impl, archs):
-    arch_set = ", ".join(f"Arch.{a}" for a in archs)
-    cell_list = "".join(f"Cell(why='c{i}', spec={{}}), " for i in range(2))
-    return (
-        "from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper\n\n\n"
-        "class Entry(OpWrapper):\n"
-        '    """Mentions torch.ops.trtllm.neighbour in prose, which is not the op."""\n\n'
-        f"    ARCHS = frozenset({{{arch_set}}})\n"
-        f"    CELLS = ({cell_list})\n\n"
-        "    def __call__(self, x):\n"
-        f"        return {impl}(x)\n\n"
-        "    def reference(self, x):\n"
-        "        return x\n"
-    )
-
-
-def _fake_repo(tmp_path, entries, model_ops=()):
-    """A repo tree with catalog entries, and nothing else.
-
-    ``entries`` are ``(category/name.py, impl, archs)`` written under
-    ``catalog/``; ``model_ops`` are ``(family/target, category/name.py, impl,
-    archs)`` kept in a target's ``ops/``.
-    """
-    catalog = tmp_path / "tensorrt_llm/_torch/modeling_v2/catalog"
-    catalog.mkdir(parents=True)
-    (catalog / "_op.py").write_text("class OpWrapper:\n    pass\n", encoding="utf-8")
-    for path, impl, archs in entries:
-        py = catalog / path
-        py.parent.mkdir(parents=True, exist_ok=True)
-        (py.parent / "__init__.py").write_text("", encoding="utf-8")
-        py.write_text(_entry_source(impl, archs), encoding="utf-8")
-    models = tmp_path / "tensorrt_llm/_torch/modeling_v2/models"
-    for scope, path, impl, archs in model_ops:
-        py = models / scope / "ops" / path
-        py.parent.mkdir(parents=True, exist_ok=True)
-        py.write_text(_entry_source(impl, archs), encoding="utf-8")
-        (py.parent / "__init__.py").write_text("", encoding="utf-8")
-    return tmp_path
-
-
-def _run_probe(repo, arch="sm_103", prelude=""):
-    proc = subprocess.run(
-        [sys.executable, "-c", prelude + PROBE_SOURCE, str(repo), arch],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    return parse_inventory(proc.stdout + proc.stderr, arch=arch)
-
-
-_INLINE_PASS = ("SM_103",)
-
-
-def test_another_targets_ops_are_listed_not_spendable(tmp_path):
-    repo = _fake_repo(
-        tmp_path,
-        [("norm/x.py", "torch.ops.trtllm.x", _INLINE_PASS)],
-        model_ops=[
-            ("fam/ckpt__sm_103__tp1", "moe/router.py", "torch.ops.trtllm.router", _INLINE_PASS)
-        ],
-    )
-    inventory = _run_probe(repo)
-    (op,) = inventory.other_targets
-    assert (op.scope, op.path, op.impl) == (
-        "fam/ckpt__sm_103__tp1",
-        "moe/router.py",
-        "torch.ops.trtllm.router",
-    )
-    assert op.receipt == RECEIPT_PASSED
-    assert op not in inventory.spendable and op not in inventory.uncertified
-    assert "router" not in inventory.unwrapped_ops
-    assert "`fam/ckpt__sm_103__tp1/ops/moe/router`" in format_surface(inventory)
-
-
-def test_family_shared_ops_are_discovered_alongside_target_ops(tmp_path):
-    repo = _fake_repo(
-        tmp_path,
-        [],
-        model_ops=[
-            ("fam", "norm/shared.py", "torch.ops.trtllm.shared", _INLINE_PASS),
-        ],
-    )
-    inventory = _run_probe(repo)
-    assert any(
-        entry.scope == "fam" and entry.path == "norm/shared.py" for entry in inventory.other_targets
-    )
+    # An explicit staged path overrides an incomplete copy under root/datasets/.
+    incomplete = root / "datasets" / "openai" / "gsm8k"
+    incomplete.mkdir(parents=True)
+    (incomplete / "README.md").write_text("partial\n", encoding="utf-8")
+    rebuilt = Path(datasets.models_root(tmp_path / "ws2", str(root), "gsm8k", str(staged)))
+    assert rebuilt != root and (rebuilt / "datasets/openai/gsm8k").resolve() == staged.resolve()
+    other = _files(tmp_path / "another")
+    replacement = Path(datasets.models_root(tmp_path / "ws2", str(root), "gsm8k", str(other)))
+    assert (replacement / "datasets/openai/gsm8k").resolve() == other.resolve()
+    assert (rebuilt / "datasets/openai/gsm8k").resolve() == staged.resolve()
+    # An unwritable overlay cannot silently select the partial original copy.
+    with pytest.raises(OSError):
+        datasets.models_root(incomplete / "README.md", str(root), "gsm8k", str(staged))
 
 
 ANCHORS = tree_anchors.ANCHORS
+
+
+def test_derive_tree_anchors_resolve_at_hint_and_after_move(tmp_path):
+    assert set(ANCHORS) == {"accuracy_references", "disagg_launcher"}
+    refs = tmp_path / ANCHORS["accuracy_references"].hint
+    refs.mkdir(parents=True)
+    (refs / "gsm8k.yaml").write_text("{}\n", encoding="utf-8")
+    launcher = tmp_path / ANCHORS["disagg_launcher"].hint
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("def launch_disaggregated_llm():\n    pass\n", encoding="utf-8")
+
+    for key in ANCHORS:
+        direct = tree_anchors.resolve(tmp_path, key)
+        assert direct.found and direct.via == "hint"
+        moved = dataclasses.replace(ANCHORS[key], hint=f"{ANCHORS[key].hint}.moved")
+        fallback = tree_anchors.resolve(tmp_path, moved)
+        assert fallback.found and fallback.via == "search"
+        assert fallback.paths == direct.paths
 
 
 def test_every_anchor_is_found_by_what_identifies_it_in_this_checkout():

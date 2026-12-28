@@ -49,6 +49,7 @@ from _pytest.mark import ParameterSet
 # is harmless.
 from test_common import disagg_timeout as _disagg_timeout
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import split_by_model as _split_by_model
 
 from .perf.gpu_clock_lock import GPUClockLock
 from .perf.session_data_writer import SessionDataWriter
@@ -625,7 +626,7 @@ def skip_by_device_count(request):
 
 def get_mpi_world_size() -> int:
     """Lazy wrapper so conftest import does not load MPI bindings."""
-    from tensorrt_llm.llmapi.mpi_session import \
+    from tensorrt_llm.executor.mpi_session import \
         get_mpi_world_size as _get_mpi_world_size
     return _get_mpi_world_size()
 
@@ -686,6 +687,42 @@ def is_sm_120f(sm_version=None):
     return sm_version >= 120 and sm_version < 130
 
 
+def get_driver_version():
+    """Return the NVIDIA kernel driver version, e.g. '620.70.10', or None."""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        try:
+            version = pynvml.nvmlSystemGetDriverVersion()
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return None
+    if isinstance(version, bytes):
+        version = version.decode()
+    return version if re.fullmatch(r"\d+(\.\d+)*", version) else None
+
+
+@pytest.fixture(autouse=True)
+def skip_by_driver_version(request):
+    """Skip when the driver is older than the marker's, on its SM if given."""
+    for marker in request.node.iter_markers("skip_less_driver_version"):
+        sm_version = marker.kwargs.get("sm_version")
+        if sm_version is not None and get_sm_version() != sm_version:
+            continue
+        driver_version = get_driver_version()
+        if driver_version is None:
+            continue
+        expected_version = str(marker.args[0])
+        if tuple(map(int, driver_version.split("."))) < tuple(
+                map(int, expected_version.split("."))):
+            on_sm = f" on SM{sm_version}" if sm_version is not None else ""
+            reason = marker.kwargs.get("reason")
+            pytest.skip(
+                f"Driver {driver_version} is less than {expected_version}"
+                f"{on_sm}" + (f" ({reason})" if reason else ""))
+
+
 def get_gpu_device_list():
     "get device list"
     with tempfile.TemporaryDirectory() as temp_dirname:
@@ -706,14 +743,12 @@ def check_device_contain(keyword_list):
     return any(keyword in device for keyword in keyword_list)
 
 
-def is_ipc_nvls_supported():
-    if not torch.cuda.is_available():
-        return False
-    try:
-        from tensorrt_llm.bindings import ipc_nvls_supported
-        return ipc_nvls_supported()
-    except (RuntimeError, ImportError):
-        return False
+@pytest.fixture
+def require_nvls() -> None:
+    """Check NVLS hardware during setup, after pytest selects a dependent test."""
+    from test_common.multicast import check_multicast
+
+    check_multicast(None)
 
 
 skip_pre_ada = pytest.mark.skipif(
@@ -760,8 +795,7 @@ skip_device_contain_gb200 = pytest.mark.skipif(
     reason="This test is not supported on GB200 or GB100",
 )
 
-skip_no_nvls = pytest.mark.skipif(not is_ipc_nvls_supported(),
-                                  reason="NVLS is not supported")
+skip_no_nvls = pytest.mark.usefixtures("require_nvls")
 skip_no_hopper = pytest.mark.skipif(
     get_sm_version() != 90,
     reason="This test is only  supported in Hopper architecture")
@@ -851,6 +885,7 @@ def get_device_memory():
 
 def pytest_addoption(parser):
     _get_s3_output().add_options(parser)
+    _split_by_model.add_option(parser)
     parser.addoption(
         "--test-list",
         "-F",
@@ -1022,10 +1057,10 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt when a test overruns its "
-        "timeout or the process is signalled (default: False). This turns an empty "
-        "'Test terminated unexpectedly' record into a diagnosable hang stack. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "when a test overruns its timeout or the process receives a signal "
+        "(default: False). This turns an empty 'Test terminated unexpectedly' "
+        "record into a diagnosable hang stack. Only used with --periodic-junit.",
     )
 
 
@@ -1152,7 +1187,9 @@ def pytest_collection_modifyitems(session, config, items):
 
 def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
+    _split_by_model.register_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # avoid thread leak of tqdm's TMonitor
     tqdm.tqdm.monitor_interval = 0

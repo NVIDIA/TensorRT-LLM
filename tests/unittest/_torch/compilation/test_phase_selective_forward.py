@@ -21,6 +21,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm.llmapi import CudaGraphConfig, PrefillCudaGraphBackend, TorchCompileConfig
+from tensorrt_llm.mapping import Mapping
 
 
 def _create_prefill_compiled_model() -> tuple[PrefillCompiledModel, Mock, Mock]:
@@ -223,8 +224,12 @@ def test_decoder_runner_nested_bypass_restores_after_exception() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("enabled", [False, True])
-def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabled: bool) -> None:
+@pytest.mark.parametrize(
+    "enabled,cp_type", [(False, None), (True, None), (True, "ULYSSES"), (True, "RING")]
+)
+def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
+    monkeypatch, enabled: bool, cp_type: str | None
+) -> None:
     """Exercise the relocated warmup orchestration with eager/compiled routing."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import graphs as graphs_module
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup as warmup_module
@@ -241,9 +246,18 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
         reset_padding_dummies=Mock(),
     )
     graphs.preallocate_padding_dummies = Mock()
+    graphs._config = SimpleNamespace(enable_autotuner=False)
+    graphs._lora = SimpleNamespace(cuda_graph_manager=None)
+    graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
-    warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
+    if cp_type:
+        warmup.mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type})
+    elif enabled:
+        warmup.mapping = Mapping(world_size=4, pp_size=2, tp_size=2)
+    else:
+        warmup.mapping = Mapping()
+    warmup.dist = Mock()
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
@@ -266,6 +280,8 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
 
     def observe(phase):
         def forward(*args, **kwargs):
+            if phase == "_run_attention_warmup":
+                warmup.dist.tp_allgather.assert_not_called()
             if phase == "_run_autotuner_warmup":
                 assert kwargs == {"mode": AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION}
             observed.append((phase, model.use_compiled_forward()))
@@ -275,7 +291,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     for method in (
         "_prewarm_engram_kernels",
         "_prewarm_csa2_sparse_indexer",
+        "_prewarm_minimax_m3_msa_indexer",
         "_prewarm_cute_dsl_indexer_q",
+        "_prewarm_throwaway_topk",
         "_prewarm_model_decode_kernels",
         "_prewarm_fp8_low_m_gemms",
         "_ensure_dsa_attn_metadata_for_warmup",
@@ -286,11 +304,6 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
         monkeypatch.setattr(warmup, method, Mock())
     monkeypatch.setattr(
         warmup, "_prewarm_prims_ts_sparse_mla", lambda *args: observed.append(("prims_ts", None))
-    )
-    monkeypatch.setattr(
-        warmup,
-        "_prewarm_fmha_libraries",
-        lambda _: observed.append(("_prewarm_fmha_libraries", None)),
     )
     for method in (
         "_run_attention_warmup",
@@ -319,10 +332,14 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
             return_value=True,
         ),
     ):
-        warmup._warmup_scheduled(Mock(), SimpleNamespace(context_swa_layer_limit=None))
+        warmup._warmup_scheduled(
+            Mock(), SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=False)
+        )
 
+    if cp_type == "RING":
+        assert observed == []
+        return
     assert observed == [
-        ("_prewarm_fmha_libraries", None),
         ("prims_ts", None),
         ("_run_attention_warmup", not enabled),
         ("_general_warmup", True),

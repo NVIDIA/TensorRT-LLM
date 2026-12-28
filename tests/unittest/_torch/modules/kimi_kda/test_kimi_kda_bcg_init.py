@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""KDA BCG initialization requirements."""
+"""Shared KDA breakable-graph initialization and output contracts."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -56,3 +56,29 @@ def test_engine_validates_kda_bcg_before_capture(unsupported, use_qkvg_module, m
     for backend in (PrefillCudaGraphBackend.DISABLED, PrefillCudaGraphBackend.PIECEWISE):
         engine.llm_args.prefill_cuda_graph_backend = backend
         engine._validate_breakable_cuda_graph_compatibility()
+
+
+class _PaddingLayer:
+    def _forward_impl(
+        self, hidden_states: torch.Tensor, metadata: SimpleNamespace, output: torch.Tensor
+    ) -> torch.Tensor:
+        output[: metadata.num_tokens].fill_(1.0)
+        return output
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_tokens", [5, 8], ids=["padded", "exact"])
+def test_shared_core_break_zeroes_only_padding_rows(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer
+
+    metadata = SimpleNamespace(num_tokens=num_tokens)
+    layer = _PaddingLayer()
+    monkeypatch.setattr(
+        kimi_kda_mixer, "_extract_kda_extra_attrs", lambda layer_idx: (metadata, layer)
+    )
+    output = torch.full((8, 2, 4), float("nan"))
+    kimi_kda_mixer.kda_core_inplace(torch.zeros(8, 16), "0", output)
+    assert torch.equal(output[:num_tokens], torch.ones(num_tokens, 2, 4))
+    assert torch.equal(output[num_tokens:], torch.zeros(8 - num_tokens, 2, 4))

@@ -223,11 +223,17 @@ def _kda_kernel(
     dtb = gDt[h, tid]
     alraw = gAl[h]
 
-    # A rejected row produces no checked output and is forbidden from mutating
-    # any cache, so the whole CTA leaves before it touches the checkpoint,
-    # history or candidate traffic.  `dummy` is CTA-uniform, so the predicated
-    # PTX `exit` retires every warp together and keeps the remainder of the
-    # kernel out of a dynamic branch region.
+    # Dummy outputs can still reach normalization and projection, so write
+    # zeros without touching checkpoints, histories or candidates. `dummy`
+    # is CTA-uniform: the predicated exit retires every warp together and
+    # keeps the remaining cache traffic out of a dynamic branch region.
+    if dummy.to(cutlass.Int32) != 0:
+        dummy_output = cute.make_tensor(
+            pOut + cutlass.Int64(b) * (T * H * KD) + h * KD,
+            cute.make_layout((T, KD), stride=(H * KD, 1)),
+        )
+        for token_index in cutlass.range_constexpr(T):
+            dummy_output[token_index, tid] = bf16(0.0)
     cute.arch.inline_ptx("exit;", predicate=(dummy.to(cutlass.Int32) != 0))
 
     if cutlass.const_expr(I64):
@@ -751,7 +757,8 @@ def kda_mtp_replay(
     ``state_indices``). Replay slots may be strided, e.g. views of KV-cache pool
     pages, but each slot's payload must be dense and 16-byte aligned. New rows
     are appended after the accepted history, and raw Conv candidates are
-    retained for the all-layer post-sampling commit.
+    retained for the all-layer post-sampling commit. Dummy rows produce zero
+    outputs without reading or changing their checkpoints, histories or candidates.
     """
     if replay_indices is None:
         replay_indices = state_indices

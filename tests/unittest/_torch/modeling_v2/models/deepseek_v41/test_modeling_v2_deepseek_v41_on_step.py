@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="imports the target (CUDA build)"
 )
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
-ALL = ["dep", "tep8_moe_tp4_ep2", "dep2"]
+ALL = ["dep", "tep8_moe_tp4_ep2", "dep2", "cep2"]
 SKIPPING = ["dep", "tep8_moe_tp4_ep2"]  # the targets whose on_step skips an unchanged step
 DEV = "cuda"
 
