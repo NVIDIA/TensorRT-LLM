@@ -5981,6 +5981,64 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
         ]
         assert params == [{"location": "NYC"}, {"query": "AI"}]
 
+    def test_poolside_v1_resolves_local_json_schema_refs(self, parser):
+        tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="configure",
+                    description="Configure options",
+                    parameters={
+                        "type": "object",
+                        "$defs": {
+                            "Mode": {
+                                "enum": ["1", "2"]
+                            },
+                            "Flag": {
+                                "type": "boolean"
+                            },
+                            "Count": {
+                                "type": "integer"
+                            },
+                        },
+                        "definitions": {
+                            "Code": {
+                                "type": "string"
+                            },
+                        },
+                        "properties": {
+                            "mode": {
+                                "$ref": "#/$defs/Mode"
+                            },
+                            "flag": {
+                                "$ref": "#/$defs/Flag"
+                            },
+                            "count": {
+                                "$ref": "#/$defs/Count"
+                            },
+                            "code": {
+                                "$ref": "#/definitions/Code"
+                            },
+                        },
+                    },
+                ),
+            ),
+        ]
+        text = ("<tool_call>configure\n"
+                "<arg_key>mode</arg_key>\n<arg_value>1</arg_value>\n"
+                "<arg_key>flag</arg_key>\n<arg_value>True</arg_value>\n"
+                "<arg_key>count</arg_key>\n<arg_value>3.0</arg_value>\n"
+                "<arg_key>code</arg_key>\n<arg_value>true</arg_value>\n"
+                "</tool_call>")
+        expected = {"mode": "1", "flag": True, "count": 3, "code": "true"}
+
+        result = parser.detect_and_parse(text, tools)
+        assert len(result.calls) == 1
+        assert json.loads(result.calls[0].parameters) == expected
+
+        streamed = _streamed_calls(PoolsideV1ToolParser(), [text], tools)
+        assert streamed == [("configure", expected)]
+
 
 class TestPoolsideV1ToolParserFactory:
     """Test that Poolside v1 parser is registered in the factory."""
@@ -10657,3 +10715,59 @@ def test_minimax_streaming_reports_each_call_of_a_reply_in_one_increment(
 
     assert len(streamed) == (1 if calls == "one_call" else 2)
     assert streamed == _whole_calls(parser_cls(), text, sample_tools)
+
+
+def test_minimax_m3_resolves_local_json_schema_refs():
+    """MiniMax-M3 passes the root parameters schema when resolving $ref types."""
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function=FunctionDefinition(
+                name="configure",
+                description="Configure options",
+                parameters={
+                    "type": "object",
+                    "$defs": {
+                        "Mode": {
+                            "enum": ["1", "2"]
+                        },
+                        "Flag": {
+                            "type": "boolean"
+                        },
+                    },
+                    "definitions": {
+                        "CodeStr": {
+                            "type": "string"
+                        },
+                    },
+                    "properties": {
+                        "mode": {
+                            "$ref": "#/$defs/Mode"
+                        },
+                        "flag": {
+                            "$ref": "#/$defs/Flag"
+                        },
+                        "code": {
+                            "$ref": "#/definitions/CodeStr"
+                        },
+                    },
+                },
+            ),
+        ),
+    ]
+    ns = "]<]minimax[>["
+    text = (f"{ns}<tool_call>"
+            f'{ns}<invoke name="configure">'
+            f"{ns}<mode>1{ns}</mode>"
+            f"{ns}<flag>True{ns}</flag>"
+            f"{ns}<code>true{ns}</code>"
+            f"{ns}</invoke>"
+            f"{ns}</tool_call>")
+    expected = {"mode": "1", "flag": True, "code": "true"}
+
+    one_shot = MiniMaxM3ToolParser().detect_and_parse(text, tools)
+    assert len(one_shot.calls) == 1
+    assert json.loads(one_shot.calls[0].parameters) == expected
+
+    streamed = _streamed_calls(MiniMaxM3ToolParser(), [text], tools)
+    assert streamed == [("configure", expected)]

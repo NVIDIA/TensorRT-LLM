@@ -9,10 +9,11 @@ deliberate deviation from it has a case in
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -23,7 +24,11 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.parsers.tool.utils import (
+    _MAX_REFS_FOLLOWED,
+    _resolve_local_ref,
+    infer_type_from_json_schema,
+)
 
 from .registry import register_tool_parser
 
@@ -43,8 +48,10 @@ _PARAM_OPEN = "<atem:parameter"
 _PARAM_END = "</atem:parameter>"
 
 
-def _declared_schema(param_name: str, func_name: str, tools: List[Tool]) -> Optional[dict]:
-    """JSON schema declared for `param_name` of `func_name`, if any."""
+def _declared_schema(
+    param_name: str, func_name: str, tools: List[Tool]
+) -> Tuple[Optional[dict], Optional[dict]]:
+    """JSON schema and root parameters schema declared for `param_name` of `func_name`, if any."""
     for tool in tools or ():
         if tool.function.name != func_name:
             continue
@@ -54,34 +61,45 @@ def _declared_schema(param_name: str, func_name: str, tools: List[Tool]) -> Opti
         properties = parameters.get("properties")
         if isinstance(properties, dict) and param_name in properties:
             schema = properties[param_name]
-            return schema if isinstance(schema, dict) else None
-    return None
+            if isinstance(schema, dict):
+                return schema, parameters
+            return None, None
+    return None, None
 
 
-def _admits_null(schema: Any) -> bool:
+def _admits_null(
+    schema: Any,
+    root: Optional[dict] = None,
+    _refs_followed: Optional[Iterator[int]] = None,
+) -> bool:
     """Whether a JSON schema accepts `null`: `Optional[str]` and its kin.
 
-    Covers a `null` type or type-list member, an `anyOf`/`oneOf` branch that
-    admits it (pydantic writes `Optional[str]` as `anyOf[string, null]`), and
-    a `null` enum value.
+    Covers a `null` type or type-list member, a local `$ref`, an
+    `anyOf`/`oneOf` branch that admits it (pydantic writes `Optional[str]`
+    as `anyOf[string, null]`), and a `null` enum value.
     """
     if not isinstance(schema, dict):
         return False
+    if _refs_followed is None:
+        _refs_followed = itertools.count()
     declared = schema.get("type")
     if declared == "null" or (isinstance(declared, list) and "null" in declared):
         return True
+    if "$ref" in schema and next(_refs_followed) < _MAX_REFS_FOLLOWED:
+        if _admits_null(_resolve_local_ref(schema["$ref"], root), root, _refs_followed):
+            return True
     enum = schema.get("enum")
     if isinstance(enum, list) and None in enum:
         return True
     return any(
-        _admits_null(branch)
+        _admits_null(branch, root, _refs_followed)
         for key in ("anyOf", "oneOf")
         if isinstance(schema.get(key), list)
         for branch in schema[key]
     )
 
 
-def _parse_param_value(raw: str, schema: Optional[dict]) -> Any:
+def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict] = None) -> Any:
     """Type a parameter value the way the reference does.
 
     `json.loads` on the raw text, else keep the raw string (no trimming).
@@ -96,8 +114,8 @@ def _parse_param_value(raw: str, schema: Optional[dict]) -> Any:
     as `None`: the chat template writes a `None` argument that way, so it is
     how the model says "no value".
     """
-    if schema is not None and infer_type_from_json_schema(schema) == "string":
-        if raw.strip() == "null" and _admits_null(schema):
+    if schema is not None and infer_type_from_json_schema(schema, root=root) == "string":
+        if raw.strip() == "null" and _admits_null(schema, root=root):
             return None
         return raw
     try:
@@ -547,7 +565,8 @@ class MuseSparkToolParser(BaseToolParser):
                 # The first value wins: streamed arguments only ever extend, so a
                 # repeated name cannot replace a value a client already has.
                 continue
-            params[name] = _parse_param_value(m.group(4), _declared_schema(name, func_name, tools))
+            schema, root = _declared_schema(name, func_name, tools)
+            params[name] = _parse_param_value(m.group(4), schema, root=root)
         return params
 
     def _parse_invoke_content(

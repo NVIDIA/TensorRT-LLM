@@ -43,7 +43,11 @@ def _get_argument_type(func_name: str, arg_key: str, tools: list[Tool]) -> str |
     if tool is None:
         return None
 
-    properties = (tool.function.parameters or {}).get("properties", {})
+    parameters = tool.function.parameters
+    if not isinstance(parameters, dict):
+        return None
+
+    properties = parameters.get("properties", {})
     if not isinstance(properties, dict):
         return None
 
@@ -51,7 +55,7 @@ def _get_argument_type(func_name: str, arg_key: str, tools: list[Tool]) -> str |
     if not isinstance(schema, dict):
         return None
 
-    return infer_type_from_json_schema(schema)
+    return infer_type_from_json_schema(schema, root=parameters)
 
 
 def _convert_number(value: str) -> Any:

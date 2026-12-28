@@ -436,6 +436,48 @@ def test_musespark_nullable_string_reads_bare_null_as_none(cursor_schema):
         assert [(i, n, json.loads(a)) for i, n, a in streamed] == [(0, "page", arguments)]
 
 
+def test_musespark_resolves_local_json_schema_refs():
+    """Local `$ref` schemas resolve against the tool's root parameters schema."""
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function=FunctionDefinition(
+                name="page",
+                description="Fetch a page.",
+                parameters={
+                    "type": "object",
+                    "$defs": {
+                        "Mode": {"enum": ["1", "2"]},
+                        "NullableCursor": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "Loop": {"$ref": "#/$defs/Loop"},
+                    },
+                    "definitions": {
+                        "Label": {"type": "string"},
+                    },
+                    "properties": {
+                        "mode": {"$ref": "#/$defs/Mode"},
+                        "label": {"$ref": "#/definitions/Label"},
+                        "cursor": {"$ref": "#/$defs/NullableCursor"},
+                        "cyclic": {"$ref": "#/$defs/Loop"},
+                    },
+                },
+            ),
+        )
+    ]
+    text = musespark_block(
+        musespark_invoke("page", mode="1", label="true", cursor="null", cyclic="123")
+    )
+    expected = [(0, "page", {"mode": "1", "label": "true", "cursor": None, "cyclic": 123})]
+
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+
+    _, streamed = musespark_stream_chunks(
+        MuseSparkToolParser(), tools, text, [5] * (len(text) // 5)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
+
+
 def test_musespark_parameter_value_not_trimmed(musespark_parser):
     text = musespark_block(
         '<atem:invoke name="f"><atem:parameter name="a"> x \n</atem:parameter></atem:invoke>'
