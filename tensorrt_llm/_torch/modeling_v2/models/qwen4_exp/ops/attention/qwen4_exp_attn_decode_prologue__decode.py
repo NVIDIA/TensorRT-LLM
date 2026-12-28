@@ -493,6 +493,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         mrope_section2: int,
         rows_per_request: int = 1,
         index_q_rows: torch.Tensor | None = None,
+        *,
         with_index: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor | None]:
         num_tokens = proj.shape[0]

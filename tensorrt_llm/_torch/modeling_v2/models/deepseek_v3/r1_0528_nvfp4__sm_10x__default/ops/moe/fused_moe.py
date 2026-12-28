@@ -130,6 +130,7 @@ class FusedMoe(OpWrapper):
         fc2_expert_biases: Optional[torch.Tensor],
         output_dtype: torch.dtype,
         quant_scales: List[torch.Tensor],
+        *,
         input_sf: Optional[torch.Tensor] = None,
         swizzled_input_sf: bool = True,
         swiglu_alpha: Optional[torch.Tensor] = None,
@@ -172,7 +173,6 @@ class FusedMoe(OpWrapper):
         gated_slot_lora_ranks: Optional[torch.Tensor] = None,
         gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
         token_to_slot: Optional[torch.Tensor] = None,
-        *,
         weights: Optional[CutlassUnquantizedMoEWeights] = None,
     ) -> List[torch.Tensor]:
         """Run one MoE layer over pre-routed tokens.
