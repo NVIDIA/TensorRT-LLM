@@ -689,7 +689,7 @@ class TestResolveCtxAddr:
             get_local_ip_fn=lambda: pytest.fail(
                 "get_local_ip must not run when fallback_host resolves to a local IP"
             ),
-            local_ipv4s=["127.0.1.1", "192.0.2.7"],
+            local_ipv4s=["127.0.1.1", "192.0.2.7", "198.51.100.7"],
             verify_fn=lambda ip: ip if ip == "192.0.2.7" else None,
             getaddrinfo_fn=lambda *_args, **_kwargs: [
                 (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.1.1", 0)),
@@ -697,7 +697,9 @@ class TestResolveCtxAddr:
                 (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.7", 0)),
             ],
         )
-        assert report.resolve_ctx_addr("ctx-peer-nic") == "192.0.2.7"
+        addr, candidates = report.resolve_ctx_addr_info("ctx-peer-nic")
+        assert addr == "192.0.2.7"
+        assert candidates == ["192.0.2.7", "198.51.100.7"]
 
     def test_main_prints_verified_ip_on_rc7_module_surface(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
@@ -727,11 +729,71 @@ class TestResolveCtxAddr:
         report.main()
         assert capfd.readouterr().out == "CTT_CTX_ADDR=192.0.2.7\n"
 
+    @pytest.mark.parametrize(
+        ("ctx_dns_ip", "probe_ip", "gen_dns_ip", "expected_host", "expected_dial_ip"),
+        [
+            ("192.0.2.7", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("192.0.2.7", "192.0.2.7", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+            ("127.0.1.1", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("127.0.1.1", "198.51.100.7", "203.0.113.90", "198.51.100.7", "198.51.100.7"),
+            ("127.0.1.1", "127.0.0.1", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+            ("127.0.1.1", "127.0.0.1", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+        ],
+        ids=[
+            "ctx_mgmt_gen_fabric",
+            "ctx_mgmt_gen_stale",
+            "ctx_loopback_probe_mgmt_gen_fabric",
+            "ctx_loopback_probe_second_nic_gen_stale",
+            "ctx_loopback_probe_loopback_gen_fabric",
+            "ctx_loopback_probe_loopback_gen_stale",
+        ],
+    )
+    def test_multi_nic_dns_views_and_loopback_probe(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+        ctx_dns_ip: str,
+        probe_ip: str,
+        gen_dns_ip: str,
+        expected_host: str,
+        expected_dial_ip: str,
+    ) -> None:
+        _patch_ctx_addr_resolvers(
+            monkeypatch,
+            get_local_ip_fn=lambda: probe_ip,
+            local_ipv4s=["192.0.2.7", "198.51.100.7"],
+            getaddrinfo_fn=lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ctx_dns_ip, 0)),
+            ],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["report.py", str(tmp_path / "config.json"), "--resolve-ctx-addr", "ctx01"],
+        )
+        report.main()
+        assert (
+            capfd.readouterr().out
+            == f"CTT_CTX_ADDR={expected_host}\nCTT_CTX_CANDIDATES=192.0.2.7,198.51.100.7\n"
+        )
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))
+            ],
+        )
+        assert (
+            report.select_ctx_addr(expected_host, "ctx01", ["192.0.2.7", "198.51.100.7"])
+            == expected_dial_ip
+        )
+
     def test_falls_back_when_unverified(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_ctx_addr_resolvers(
             monkeypatch,
             get_local_ip_fn=lambda: "203.0.113.77",
-            local_ipv4s=["10.20.30.40"],
+            local_ipv4s=[],
             verify_fn=lambda ip: None,
             getaddrinfo_fn=lambda *_args, **_kwargs: [
                 (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
@@ -773,6 +835,7 @@ class TestLaunchSlurmCtxAddr:
         *,
         fail_resolve: bool = False,
         empty_resolve: bool = False,
+        ctx_candidates: Optional[str] = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], str]:
         work_dir = tmp_path / "work"
         work_dir.mkdir()
@@ -850,13 +913,22 @@ if any(a == "--resolve-ctx-addr" or a.startswith("--resolve-ctx-addr=") for a in
         sys.exit(1)
     print(f"{{label}}== container entrypoint banner ==", file=out_f)
     if not {empty_resolve!r}:
-        print(f"{{label}}CTT_CTX_ADDR=10.20.30.40", file=out_f)
+        print(f"{{label}}CTT_CTX_ADDR={"192.0.2.7" if ctx_candidates else "10.20.30.40"}", file=out_f)
+        if {ctx_candidates!r}:
+            print(f"{{label}}CTT_CTX_CANDIDATES={ctx_candidates}", file=out_f)
     sys.exit(0)
 
 if cmd and cmd[0] == "bash" and len(cmd) >= 3 and "--role" in cmd[2]:
     role = "ctx" if "--role ctx" in cmd[2] else "gen"
     with open({str(record_file)!r}, "a") as f:
-        f.write(json.dumps({{"step": role, "nodelist": nodelist, "ctx_node": eff_env.get("CTX_NODE")}}) + "\\n")
+        f.write(json.dumps({{
+            "step": role,
+            "nodelist": nodelist,
+            "ctx_node": eff_env.get("CTX_NODE"),
+            "ctt_ctx_host": eff_env.get("CTT_CTX_HOST"),
+            "ctt_ctx_candidates": eff_env.get("CTT_CTX_CANDIDATES"),
+            "script": cmd[2],
+        }}) + "\\n")
     sys.exit(0)
 
 sys.exit(0)
@@ -909,6 +981,74 @@ sys.exit(0)
         assert by_step["gen"]["ctx_node"] == "10.20.30.40"
         assert "== container entrypoint banner ==" in res.stderr
         assert list((tmp_path / "work" / "logs").glob("ctx_addr_*")) == []
+
+    @pytest.mark.parametrize(
+        ("gen_dns_ip", "expected_ctx_node"),
+        [
+            ("198.51.100.7", "198.51.100.7"),
+            ("203.0.113.90", "192.0.2.7"),
+        ],
+        ids=["gen_sees_peer_fabric", "gen_sees_stale_hosts"],
+    )
+    def test_multi_nic_exports_candidates_and_selects_at_gen_leader(
+        self,
+        tmp_path: Path,
+        sample_cfg: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        gen_dns_ip: str,
+        expected_ctx_node: str,
+    ) -> None:
+        res, records, _ = self._run_launcher(
+            tmp_path,
+            sample_cfg,
+            ctx_candidates="192.0.2.7,198.51.100.7",
+        )
+        assert res.returncode == 0, f"launch.slurm failed:\n{res.stdout}\n{res.stderr}"
+        by_step = {r["step"]: r for r in records}
+        gen_step = by_step["gen"]
+        # Selection runs in the gen leader driver, not as a per-rank prelude command.
+        assert "python3 -c" not in gen_step["script"]
+        assert gen_step["ctx_node"] == "192.0.2.7"
+        assert gen_step["ctt_ctx_host"] == "ctx-sched-node"
+        assert gen_step["ctt_ctx_candidates"] == "192.0.2.7,198.51.100.7"
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))
+            ],
+        )
+        selected = report.select_ctx_addr(
+            gen_step["ctx_node"],
+            gen_step["ctt_ctx_host"],
+            [c for c in gen_step["ctt_ctx_candidates"].split(",") if c],
+        )
+        assert selected == expected_ctx_node
+
+        pytest.importorskip("zmq")
+        monkeypatch.syspath_prepend(os.path.dirname(os.path.abspath(__file__)))
+        from test_cache_transceiver_harness import _load_driver_subset
+
+        driver = _load_driver_subset(
+            "cache_transceiver_harness_gen_sock",
+            {"_open_gen_leader_sock"},
+            {"os": os, "select_ctx_addr": report.select_ctx_addr},
+        )
+        monkeypatch.setenv("CTT_CTX_HOST", gen_step["ctt_ctx_host"])
+        monkeypatch.setenv("CTT_CTX_CANDIDATES", gen_step["ctt_ctx_candidates"])
+        dialed: list[str] = []
+
+        class _RecSock:
+            def setsockopt(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def connect(self, endpoint: str) -> None:
+                dialed.append(endpoint)
+
+        fake_ctx = types.SimpleNamespace(socket=lambda kind: _RecSock())
+        driver._open_gen_leader_sock(fake_ctx, gen_step["ctx_node"], 18888, 5000)
+        assert dialed == [f"tcp://{expected_ctx_node}:18888"]
 
     @pytest.mark.parametrize("mode", ["nonzero_exit", "empty_output"])
     def test_fails_fast_when_ctx_addr_resolution_fails(

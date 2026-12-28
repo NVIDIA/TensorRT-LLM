@@ -36,9 +36,11 @@ import errno
 import ipaddress
 import json
 import os
+import socket
 import sys
 import types
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -1624,7 +1626,38 @@ class TestInternalApiContract:
         ip = api.get_local_ip()
         assert isinstance(ip, str)
         assert isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
-        assert api.resolve_verified_local_unicast_addr("255.255.255.255") is None
+        local_addrs = rp._local_unicast_ipv4s()
+        assert ipaddress.IPv4Address("255.255.255.255") not in local_addrs
+        assert ipaddress.IPv4Address("127.0.0.1") not in local_addrs
+
+    def test_load_internal_apis_and_watchdog_setup_on_rc7_surface(
+        self, api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real loader + _install_watchdog must succeed without rc9-only init symbols."""
+        import tensorrt_llm._torch.distributed.initialization as dist_init
+
+        monkeypatch.setattr(rp, "_INTERNAL_APIS", None)
+        monkeypatch.delattr(dist_init, "_resolve_verified_local_unicast_addr", raising=False)
+        runner = types.SimpleNamespace(
+            role="gen",
+            is_leader=False,
+            server_idx=0,
+            side={"num_peers": 1},
+            recorder=types.SimpleNamespace(record=lambda *args: None, finalize=lambda: None),
+        )
+        previous_alarm_handler = rp.signal.getsignal(rp.signal.SIGALRM)
+        disarm = stop = None
+        try:
+            arm, disarm, stop, _ = rp._install_watchdog(runner, _plan(), rank=0)
+            arm("setup", seconds=600)
+            assert rp._INTERNAL_APIS is not None
+            assert callable(rp._INTERNAL_APIS.get_local_ip)
+        finally:
+            if disarm is not None:
+                disarm()
+            if stop is not None:
+                stop()
+            rp.signal.signal(rp.signal.SIGALRM, previous_alarm_handler)
 
     def test_params_wire_roundtrip_through_real_bindings(self, api):
         # opaque_state must DESERIALIZE in the ContextPhaseParams ctor
@@ -1877,14 +1910,19 @@ def test_setup_rejects_invalid_manager_runtime_before_construction(
 
 
 def _make_ctx_leader_runner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, num_peers: int = 1
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    role: str = "ctx",
+    num_peers: int = 1,
+    plan: Optional[dict] = None,
 ) -> rp.PrecheckRunner:
-    """Construct an initialized rank-0 ctx PrecheckRunner with a stub MPI communicator."""
+    """Construct an initialized rank-0 PrecheckRunner with a stub MPI communicator."""
     monkeypatch.setitem(sys.modules, "mpi4py", types.SimpleNamespace(MPI=None))
     args = rp.parse_args(
         [
             "--role",
-            "ctx",
+            role,
             "--server-idx",
             "0",
             "--config",
@@ -1895,9 +1933,51 @@ def _make_ctx_leader_runner(
     )
     return rp.PrecheckRunner(
         args,
-        {},
-        {"role": "ctx", "num_peers": num_peers},
-        types.SimpleNamespace(Get_rank=lambda: 0),
+        {} if plan is None else plan,
+        {"role": role, "num_peers": num_peers},
+        types.SimpleNamespace(Get_rank=lambda: 0, bcast=lambda val, root=0: val),
+    )
+
+
+def _patch_precheck_net(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_ipv4s: list[str],
+    get_local_ip_fn,
+    getaddrinfo_fn=None,
+) -> None:
+    """Stub psutil, socket.getaddrinfo, and load_internal_apis().get_local_ip."""
+    psutil_mod = types.ModuleType("psutil")
+    addrs = [types.SimpleNamespace(family=socket.AF_INET, address=a) for a in local_ipv4s]
+    psutil_mod.net_if_addrs = lambda: {"eth0": addrs}
+    monkeypatch.setitem(sys.modules, "psutil", psutil_mod)
+    if getaddrinfo_fn is None:
+
+        def _no_dns(*_args: object, **_kwargs: object) -> list:
+            raise OSError("stubbed getaddrinfo")
+
+        getaddrinfo_fn = _no_dns
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo_fn)
+    verified_set = {
+        str(ip)
+        for a in local_ipv4s
+        for ip in (ipaddress.ip_address(a),)
+        if isinstance(ip, ipaddress.IPv4Address)
+        and not (
+            ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+        )
+    }
+    monkeypatch.setattr(
+        rp,
+        "load_internal_apis",
+        lambda: types.SimpleNamespace(
+            get_local_ip=get_local_ip_fn,
+            resolve_verified_local_unicast_addr=lambda ip: ip if ip in verified_set else None,
+        ),
     )
 
 
@@ -1933,32 +2013,149 @@ def test_serve_gen_peers_publishes_verified_routable_ip_over_slurm_nodename(
 ) -> None:
     """Publish the verified local IPv4 address instead of SLURMD_NODENAME."""
     monkeypatch.setenv("SLURMD_NODENAME", "compute-node-stale")
-    monkeypatch.setattr(
-        rp,
-        "load_internal_apis",
-        lambda: types.SimpleNamespace(
-            get_local_ip=lambda: "10.20.30.40",
-            resolve_verified_local_unicast_addr=lambda ip: ip if ip == "10.20.30.40" else None,
-        ),
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=lambda: "10.20.30.40",
     )
     addr = _run_serve_gen_peers(tmp_path, monkeypatch)
     assert addr["host"] == "10.20.30.40"
     assert isinstance(addr["port"], int) and addr["port"] > 0
 
 
+def test_serve_gen_peers_prefers_hostname_fabric_on_multi_nic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve SLURMD_NODENAME on ctx first so multi-NIC keeps the peer fabric IP."""
+    monkeypatch.setenv("SLURMD_NODENAME", "ctx01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["127.0.1.1", "10.200.1.23", "192.168.80.23"],
+        get_local_ip_fn=lambda: pytest.fail(
+            "get_local_ip must not run when SLURMD_NODENAME resolves to a local NIC"
+        ),
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.1.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.80.23", 0)),
+        ],
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    assert addr["host"] == "192.168.80.23"
+    assert addr["nodename"] == "ctx01"
+    assert addr["local_addrs"] == ["10.200.1.23", "192.168.80.23"]
+
+
+@pytest.mark.parametrize(
+    ("ctx_dns_ip", "probe_ip", "gen_dns_ip", "expected_host", "expected_dial_ip"),
+    [
+        ("192.0.2.7", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("192.0.2.7", "192.0.2.7", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+        ("127.0.1.1", "192.0.2.7", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("127.0.1.1", "198.51.100.7", "203.0.113.90", "198.51.100.7", "198.51.100.7"),
+        ("127.0.1.1", "127.0.0.1", "198.51.100.7", "192.0.2.7", "198.51.100.7"),
+        ("127.0.1.1", "127.0.0.1", "203.0.113.90", "192.0.2.7", "192.0.2.7"),
+    ],
+    ids=[
+        "ctx_mgmt_gen_fabric",
+        "ctx_mgmt_gen_stale",
+        "ctx_loopback_probe_mgmt_gen_fabric",
+        "ctx_loopback_probe_second_nic_gen_stale",
+        "ctx_loopback_probe_loopback_gen_fabric",
+        "ctx_loopback_probe_loopback_gen_stale",
+    ],
+)
+def test_gen_open_session_multi_nic_dns_views(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ctx_dns_ip: str,
+    probe_ip: str,
+    gen_dns_ip: str,
+    expected_host: str,
+    expected_dial_ip: str,
+) -> None:
+    """Gen honors its DNS match for multi-NIC ctx iff ctx owns that address."""
+    zmq = pytest.importorskip("zmq")
+    monkeypatch.setenv("SLURM_JOB_ID", "4244")
+    monkeypatch.setenv("SLURMD_NODENAME", "ctx01")
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["192.0.2.7", "198.51.100.7"],
+        get_local_ip_fn=lambda: probe_ip,
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ctx_dns_ip, 0)),
+        ],
+    )
+    addr = _run_serve_gen_peers(tmp_path, monkeypatch)
+    port = addr["port"]
+    key = bytes.fromhex(addr["key"])
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (gen_dns_ip, 0))],
+    )
+    dialed: list[str] = []
+
+    class _RecordingReq:
+        def setsockopt(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def connect(self, endpoint: str) -> None:
+            dialed.append(endpoint)
+
+        def send(self, data: bytes) -> None:
+            msg = rp.unpack_msg(data, key)
+            assert msg[0] == "hello"
+
+        def recv(self) -> bytes:
+            return rp.pack_msg(
+                ("welcome", {"fingerprint": "fp", "transfer_contract": {}}),
+                key,
+            )
+
+        def close(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    gen_runner = _make_ctx_leader_runner(
+        tmp_path,
+        monkeypatch,
+        role="gen",
+        num_peers=1,
+        plan={"fingerprint": "fp", "rendezvous_timeout_s": 5, "peer_progress_timeout_s": 5},
+    )
+    monkeypatch.setattr(
+        zmq.Context,
+        "instance",
+        classmethod(lambda cls: types.SimpleNamespace(socket=lambda kind: _RecordingReq())),
+    )
+    sock = None
+    try:
+        sock, _ = rp._gen_open_session(
+            gen_runner,
+            0,
+            lambda *a, **k: None,
+        )
+    finally:
+        if sock is not None:
+            sock.close(linger=0)
+    assert dialed == [f"tcp://{expected_dial_ip}:{port}"]
+    assert addr["host"] == expected_host
+
+
 def test_serve_gen_peers_falls_back_when_local_ip_is_unverified(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep SLURMD_NODENAME when the verifier rejects the candidate IP."""
+    """Keep SLURMD_NODENAME when no local unicast IPv4 interface exists."""
     monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
-    monkeypatch.setattr(
-        rp,
-        "load_internal_apis",
-        lambda: types.SimpleNamespace(
-            get_local_ip=lambda: "255.255.255.255",
-            resolve_verified_local_unicast_addr=lambda ip: None,
-        ),
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=[],
+        get_local_ip_fn=lambda: "203.0.113.77",
+        getaddrinfo_fn=lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.51.100.9", 0)),
+        ],
     )
     addr = _run_serve_gen_peers(tmp_path, monkeypatch)
     assert addr["host"] == "compute-node-01"
@@ -1990,13 +2187,10 @@ def test_serve_gen_peers_propagates_unexpected_resolver_error(
     def _boom() -> str:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(
-        rp,
-        "load_internal_apis",
-        lambda: types.SimpleNamespace(
-            get_local_ip=_boom,
-            resolve_verified_local_unicast_addr=lambda ip: ip,
-        ),
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=_boom,
     )
     with pytest.raises(RuntimeError, match="boom"):
         _run_serve_gen_peers(tmp_path, monkeypatch)
@@ -2010,13 +2204,10 @@ def test_serve_gen_peers_propagates_zmq_bind_error_without_retry(
     zmq = pytest.importorskip("zmq")
     monkeypatch.setenv("SLURM_JOB_ID", "4243")
     monkeypatch.setenv("SLURMD_NODENAME", "compute-node-01")
-    monkeypatch.setattr(
-        rp,
-        "load_internal_apis",
-        lambda: types.SimpleNamespace(
-            get_local_ip=lambda: "10.20.30.40",
-            resolve_verified_local_unicast_addr=lambda ip: ip,
-        ),
+    _patch_precheck_net(
+        monkeypatch,
+        local_ipv4s=["10.20.30.40"],
+        get_local_ip_fn=lambda: "10.20.30.40",
     )
     runner = _make_ctx_leader_runner(tmp_path, monkeypatch, num_peers=2)
     bind_calls = []

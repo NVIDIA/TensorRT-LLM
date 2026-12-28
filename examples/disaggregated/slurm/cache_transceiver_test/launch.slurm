@@ -85,18 +85,21 @@ CTX_ADDR_OUT="$(env -u SLURM_LABELIO -u SRUN_OUTPUT -u SRUN_ERROR \
         --container-mounts="${MOUNTS}" --mpi=pmix --nodelist="${CTX_HOST}" -N1 --ntasks=1 \
         python3 "${HERE}/report.py" "${CONFIG}" --resolve-ctx-addr "${CTX_HOST}")" || CTX_ADDR_RC=$?
 if [ -n "${CTX_ADDR_OUT}" ]; then
-    printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 != "CTT_CTX_ADDR"' >&2
+    printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 != "CTT_CTX_ADDR" && $1 != "CTT_CTX_CANDIDATES"' >&2
 fi
 if [ "${CTX_ADDR_RC}" -ne 0 ]; then
     echo "ERROR: failed to resolve ctx address on ${CTX_HOST}" >&2
     exit 1
 fi
 CTX_ADDR="$(printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 == "CTT_CTX_ADDR" {val = substr($0, index($0, "=") + 1)} END {print val}' | tr -d '[:space:]')"
+CTX_CANDIDATES="$(printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 == "CTT_CTX_CANDIDATES" {val = substr($0, index($0, "=") + 1)} END {print val}' | tr -d '[:space:]')"
 if [ -z "${CTX_ADDR}" ]; then
     echo "ERROR: resolved ctx address is empty" >&2
     exit 1
 fi
 export CTX_NODE="${CTX_ADDR}"
+export CTT_CTX_HOST="${CTX_HOST}"
+export CTT_CTX_CANDIDATES="${CTX_CANDIDATES}"
 echo "ctx_addr=${CTX_ADDR}"
 
 # ---------------------------------------------------------------------------

@@ -243,7 +243,6 @@ def load_internal_apis():
     from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import create_kv_cache_transceiver
     from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
     from tensorrt_llm._torch.distributed import Distributed
-    from tensorrt_llm._torch.distributed.initialization import _resolve_verified_local_unicast_addr
     from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_cache_transceiver_config
     from tensorrt_llm._torch.pyexecutor.hang_detector import HangDetector
@@ -277,7 +276,6 @@ def load_internal_apis():
         DisaggregatedParams=DisaggregatedParams,
         Distributed=Distributed,
         get_local_ip=get_local_ip,
-        resolve_verified_local_unicast_addr=_resolve_verified_local_unicast_addr,
         get_registered_model_class=get_registered_model_class,
         HangDetector=HangDetector,
         KVCacheManager=KVCacheManager,
@@ -1731,7 +1729,7 @@ def _gen_open_session(runner, peer_idx, arm):
             # Poll while queued behind another gen session so ctx progress can
             # refresh the no-progress deadline.
             sock.setsockopt(zmq.RCVTIMEO, CONTROL_POLL_INTERVAL_MS)
-            sock.connect(f"tcp://{addr['host']}:{addr['port']}")
+            sock.connect(f"tcp://{_select_peer_host(addr)}:{addr['port']}")
         except Exception as e:  # noqa: BLE001 - shared via bcast below
             err = repr(e)
     err = comm.bcast(err, root=0)
@@ -2102,29 +2100,110 @@ def _is_ipv4_literal(value: Optional[str]) -> bool:
         return False
 
 
-def _rendezvous_host() -> str:
-    """Return a verified local unicast IPv4 literal for peer rendezvous, else node name.
+def _parse_local_unicast_ipv4(value: Optional[str]) -> Optional[ipaddress.IPv4Address]:
+    if not isinstance(value, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if not isinstance(ip, ipaddress.IPv4Address):
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    return ip
 
-    Preserves an explicit IPv4 literal in SLURMD_NODENAME as-is. Otherwise
-    verifies get_local_ip() against assigned local unicast interfaces so stale
-    compute-node /etc/hosts entries do not misroute peer connections.
+
+def _local_unicast_ipv4s() -> set:
+    """Return assigned local routable unicast IPv4 addresses on this host."""
+    import psutil
+
+    try:
+        if_addrs = psutil.net_if_addrs()
+    except OSError:
+        return set()
+    local_addrs = set()
+    for nic_addrs in if_addrs.values():
+        for nic_addr in nic_addrs:
+            if nic_addr.family != socket.AF_INET:
+                continue
+            ip = _parse_local_unicast_ipv4(nic_addr.address)
+            if ip is not None:
+                local_addrs.add(ip)
+    return local_addrs
+
+
+def _rendezvous_endpoint() -> tuple:
+    """Return (host, peer_nodename, local_addrs) for ctx peer rendezvous.
+
+    Preserves an explicit IPv4 literal in SLURMD_NODENAME as-is. Otherwise,
+    resolves the node name on ctx first against a psutil local-unicast IPv4
+    snapshot so multi-NIC clusters keep the Slurm hostname's peer fabric, and
+    falls back to get_local_ip() (or the first verified local unicast IPv4)
+    against that same snapshot. Whenever ctx owns multiple local unicast NICs,
+    also returns (nodename, local_addrs) so gen can select its own DNS match
+    for ctx iff ctx actually owns that address.
     """
     nodename = os.environ.get("SLURMD_NODENAME") or ""
     if _is_ipv4_literal(nodename):
-        return nodename
+        return nodename, None, []
+    lookup_name = nodename or socket.gethostname()
+    local_addrs = _local_unicast_ipv4s()
+    candidates = sorted(str(a) for a in local_addrs)
+    extra_addrs = candidates if len(candidates) > 1 else []
+    peer_nodename = lookup_name if extra_addrs else None
+    host_candidates = []
+    try:
+        infos = socket.getaddrinfo(lookup_name, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        infos = []
+    for info in infos:
+        cand = info[4][0]
+        if _is_ipv4_literal(cand) and cand not in host_candidates:
+            host_candidates.append(cand)
+            parsed = _parse_local_unicast_ipv4(cand)
+            if parsed is not None and parsed in local_addrs:
+                return str(parsed), peer_nodename, extra_addrs
+
     api = load_internal_apis()
     ip = api.get_local_ip()
-    if _is_ipv4_literal(ip):
-        verified = api.resolve_verified_local_unicast_addr(ip)
-        if _is_ipv4_literal(verified):
-            return verified
-    fallback = nodename or socket.gethostname()
+    parsed_ip = _parse_local_unicast_ipv4(ip)
+    if parsed_ip is not None and parsed_ip in local_addrs:
+        return str(parsed_ip), peer_nodename, extra_addrs
+    if candidates:
+        print(
+            f"[precheck] WARNING: host lookup {host_candidates!r} and local IP {ip!r} "
+            f"failed local unicast check; using verified local IP {candidates[0]!r}",
+            flush=True,
+        )
+        return candidates[0], peer_nodename, extra_addrs
     print(
-        f"[precheck] WARNING: local IP {ip!r} failed local unicast check; "
-        f"falling back to {fallback!r}",
+        f"[precheck] WARNING: host lookup {host_candidates!r} and local IP {ip!r} "
+        f"failed local unicast check; falling back to {lookup_name!r}",
         flush=True,
     )
-    return fallback
+    return lookup_name, None, []
+
+
+def _select_peer_host(addr: dict) -> str:
+    """Pick the ctx IPv4 for gen to dial, honoring gen's DNS view iff ctx owns it."""
+    host = addr["host"]
+    nodename = addr.get("nodename")
+    local_addrs = addr.get("local_addrs")
+    if nodename and local_addrs:
+        allowed = {
+            str(ip) for a in local_addrs for ip in (_parse_local_unicast_ipv4(a),) if ip is not None
+        }
+        if allowed:
+            try:
+                infos = socket.getaddrinfo(nodename, None, socket.AF_INET, socket.SOCK_STREAM)
+            except (OSError, UnicodeError):
+                infos = []
+            for info in infos:
+                cand = info[4][0]
+                if cand in allowed:
+                    return cand
+    return host
 
 
 def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
@@ -2138,7 +2217,7 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
     socks, keys = {}, {}
     if runner.is_leader:
         zmq, zctx = runner._zmq()
-        host = _rendezvous_host()
+        host, peer_nodename, local_addrs = _rendezvous_endpoint()
         print(f"[precheck ctx_{runner.server_idx}] rendezvous host={host}", flush=True)
         for gj in range(num_peers):
             s = zctx.socket(zmq.REP)
@@ -2148,10 +2227,11 @@ def _serve_gen_peers(runner, plan, arm, disarm, record_peer_failure):
             s.setsockopt(zmq.RCVTIMEO, CONTROL_POLL_INTERVAL_MS)
             port = s.bind_to_random_port("tcp://*")
             keys[gj] = secrets.token_bytes(32)
-            write_addr(
-                addr_path(runner.work_dir, runner.server_idx, gj),
-                {"host": host, "port": port, "key": keys[gj].hex()},
-            )
+            record = {"host": host, "port": port, "key": keys[gj].hex()}
+            if peer_nodename and local_addrs:
+                record["nodename"] = peer_nodename
+                record["local_addrs"] = local_addrs
+            write_addr(addr_path(runner.work_dir, runner.server_idx, gj), record)
             socks[gj] = s
     for gj in range(num_peers):
         try:

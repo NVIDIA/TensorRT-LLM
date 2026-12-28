@@ -41,7 +41,7 @@ import shlex
 import socket
 import statistics
 import sys
-from typing import Optional
+from typing import Optional, Sequence
 
 import yaml
 
@@ -242,20 +242,24 @@ def _local_unicast_ipv4s() -> set:
     return local_addrs
 
 
-def resolve_ctx_addr(fallback_host: str) -> str:
-    """Return a verified local unicast IPv4 address for ctx rendezvous, else fallback_host.
+def resolve_ctx_addr_info(fallback_host: str) -> tuple:
+    """Return (addr, local_candidates) for ctx rendezvous.
 
     An explicit IPv4 literal in fallback_host is preserved as-is. Otherwise,
     resolve fallback_host on ctx first so multi-NIC clusters keep the fabric
-    selected by the Slurm node name, and fall back to get_local_ip() only when
-    none of those IPv4 addresses is assigned to this host. Uses psutil directly
-    so both current and older preinstalled TensorRT-LLM wheels (e.g. v1.4.0rc7)
-    share one local-interface verification path without importing private
-    distributed-init internals.
+    selected by the Slurm node name, and fall back to get_local_ip() (or the
+    first verified local unicast IPv4) when none of those IPv4 addresses is
+    assigned to this host. Uses psutil directly so both current and older
+    preinstalled TensorRT-LLM wheels (e.g. v1.4.0rc7) share one local-interface
+    verification path without importing private distributed-init internals.
+    Whenever ctx owns multiple local unicast NICs, local_candidates lists them
+    so gen can pick its own DNS match iff ctx owns that address.
     """
     if _is_ipv4_literal(fallback_host):
-        return fallback_host
+        return fallback_host, []
     local_addrs = _local_unicast_ipv4s()
+    candidates = sorted(str(a) for a in local_addrs)
+    extra_addrs = candidates if len(candidates) > 1 else []
 
     host_candidates = []
     try:
@@ -268,20 +272,53 @@ def resolve_ctx_addr(fallback_host: str) -> str:
             host_candidates.append(cand)
             parsed = _parse_local_unicast_ipv4(cand)
             if parsed is not None and parsed in local_addrs:
-                return str(parsed)
+                return str(parsed), extra_addrs
 
     from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 
     ip = get_local_ip()
     parsed_ip = _parse_local_unicast_ipv4(ip)
     if parsed_ip is not None and parsed_ip in local_addrs:
-        return str(parsed_ip)
+        return str(parsed_ip), extra_addrs
+    if candidates:
+        print(
+            f"WARNING: host lookup {host_candidates!r} and local IP {ip!r} failed "
+            f"local unicast check; using verified local IP {candidates[0]!r}",
+            file=sys.stderr,
+        )
+        return candidates[0], extra_addrs
     print(
         f"WARNING: host lookup {host_candidates!r} and local IP {ip!r} failed "
         f"local unicast check; falling back to {fallback_host!r}",
         file=sys.stderr,
     )
-    return fallback_host
+    return fallback_host, []
+
+
+def resolve_ctx_addr(fallback_host: str) -> str:
+    """Return a verified local unicast IPv4 address for ctx rendezvous, else fallback_host."""
+    return resolve_ctx_addr_info(fallback_host)[0]
+
+
+def select_ctx_addr(
+    default_addr: str,
+    ctx_host: str = "",
+    candidates: Sequence[str] = (),
+) -> str:
+    """Pick the ctx IPv4 for gen to dial, honoring gen's DNS view iff ctx owns it."""
+    allowed = {
+        str(ip) for c in candidates for ip in (_parse_local_unicast_ipv4(c),) if ip is not None
+    }
+    if ctx_host and allowed:
+        try:
+            infos = socket.getaddrinfo(ctx_host, None, socket.AF_INET, socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            infos = []
+        for info in infos:
+            cand = info[4][0]
+            if cand in allowed:
+                return cand
+    return default_addr
 
 
 # --------------------------------------------------------------------------- #
@@ -855,8 +892,10 @@ def main():
         # Keep TensorRT-LLM import banners and logger output off stdout (send to
         # stderr / batch log) so launch.slurm captures a clean tagged result line.
         with contextlib.redirect_stdout(sys.stderr):
-            addr = resolve_ctx_addr(args.resolve_ctx_addr)
+            addr, candidates = resolve_ctx_addr_info(args.resolve_ctx_addr)
         print(f"CTT_CTX_ADDR={addr}")
+        if candidates:
+            print(f"CTT_CTX_CANDIDATES={','.join(candidates)}")
         return
 
     cfg = load_config(args.config)
