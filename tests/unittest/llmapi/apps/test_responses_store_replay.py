@@ -25,7 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openai.types.responses import ResponseFunctionToolCall
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
-from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.executor import RequestError
 from tensorrt_llm.serve.openai_protocol import DisaggregatedParams, ResponsesRequest
@@ -350,7 +350,10 @@ async def _preprocess(
     monkeypatch.setattr(
         ru,
         "_create_response",
-        lambda **kw: (SimpleNamespace(id=kw["request"].request_id), [answer(kw["request"])]),
+        lambda **kw: (
+            SimpleNamespace(id=kw["request"].request_id, status="completed"),
+            [answer(kw["request"])],
+        ),
     )
 
     async def generation_fails() -> None:
@@ -575,7 +578,9 @@ def test_a_stored_harmony_turn_keeps_its_history_without_reasoning(
     # create_response stores the Harmony turn with its answer.
     answer = Message.from_role_and_content(Role.ASSISTANT, "answer").with_channel("final")
     monkeypatch.setattr(
-        ru, "_create_response", lambda **kw: (SimpleNamespace(id="resp_new"), [answer])
+        ru,
+        "_create_response",
+        lambda **kw: (SimpleNamespace(id="resp_new", status="completed"), [answer]),
     )
     persisted = ConversationHistoryStore()
     asyncio.run(
@@ -699,7 +704,7 @@ async def _chain_turns(
         ru,
         "_create_response",
         lambda **kw: (
-            SimpleNamespace(id=kw["request"].request_id),
+            SimpleNamespace(id=kw["request"].request_id, status="completed"),
             [
                 {
                     "role": "assistant",
@@ -837,6 +842,7 @@ def _parse_sse_events(body: str) -> list[dict]:
 def test_streamed_response_is_stored_and_can_be_continued(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(
@@ -897,6 +903,7 @@ def test_streamed_response_is_stored_and_can_be_continued(tmp_path) -> None:
 def test_streamed_tool_call_pairs_with_follow_up_output(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(tool_parser="qwen3"))
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(
@@ -933,11 +940,26 @@ def test_streamed_tool_call_pairs_with_follow_up_output(tmp_path) -> None:
         )
         assert first.status_code == 200
         events = _parse_sse_events(first.text)
+        emitted_calls = [
+            e["item"]
+            for e in events
+            if e.get("type") == "response.output_item.done"
+            and e.get("item", {}).get("type") == "function_call"
+        ]
+        assert len(emitted_calls) == 1
         completed = [e for e in events if e.get("type") == "response.completed"][0]["response"]
         resp_id = completed["id"]
         call_items = [item for item in completed["output"] if item["type"] == "function_call"]
         assert len(call_items) == 1
-        streamed_call_id = call_items[0]["call_id"]
+        fetched = client.get(f"/v1/responses/{resp_id}")
+        assert fetched.status_code == 200, fetched.text
+        fetched_calls = [
+            item for item in fetched.json()["output"] if item["type"] == "function_call"
+        ]
+        assert len(fetched_calls) == 1
+        for field in ("id", "call_id", "name", "arguments"):
+            assert emitted_calls[0][field] == call_items[0][field] == fetched_calls[0][field]
+        streamed_call_id = emitted_calls[0]["call_id"]
 
         follow_up = client.post(
             "/v1/responses",
@@ -953,14 +975,16 @@ def test_streamed_tool_call_pairs_with_follow_up_output(tmp_path) -> None:
         history = asyncio.run(
             server.conversation_store.get_conversation_history(follow_up.json()["id"])
         )
+        dict_history = [m for m in history if isinstance(m, dict)]
+        assert len(dict_history) == len(history)
         call_pos = [
             i
-            for i, m in enumerate(history)
+            for i, m in enumerate(dict_history)
             if any(c.get("id") == streamed_call_id for c in (m.get("tool_calls") or []))
         ]
         result_pos = [
             i
-            for i, m in enumerate(history)
+            for i, m in enumerate(dict_history)
             if m.get("role") == "tool" and m.get("tool_call_id") == streamed_call_id
         ]
         assert call_pos and result_pos and call_pos[0] < result_pos[0]
@@ -969,6 +993,7 @@ def test_streamed_tool_call_pairs_with_follow_up_output(tmp_path) -> None:
 def test_streamed_store_false_and_disabled_store_persist_nothing(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="stop"),)
@@ -1018,6 +1043,7 @@ def test_streamed_store_false_and_disabled_store_persist_nothing(tmp_path) -> No
         server = env.build_openai_server(
             AggConfig(env=(("TRTLLM_RESPONSES_API_DISABLE_STORE", "1"),))
         )
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="stop"),)
@@ -1029,6 +1055,18 @@ def test_streamed_store_false_and_disabled_store_persist_nothing(tmp_path) -> No
             json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
         )
         assert resp.status_code == 200
+        disabled_events = _parse_sse_events(resp.text)
+        assert not [e for e in disabled_events if e.get("type") in ("error", "response.failed")]
+        disabled_completed = [e for e in disabled_events if e.get("type") == "response.completed"]
+        assert len(disabled_completed) == 1
+        output_texts = [
+            part["text"]
+            for item in disabled_completed[0]["response"]["output"]
+            if item.get("type") == "message"
+            for part in item.get("content", [])
+            if part.get("type") == "output_text"
+        ]
+        assert output_texts == ["hello"]
         assert not server.conversation_store.responses
         assert not server.conversation_store.response_to_conversation
 
@@ -1036,9 +1074,16 @@ def test_streamed_store_false_and_disabled_store_persist_nothing(tmp_path) -> No
 def test_streamed_incomplete_response_is_stored_and_failed_stream_is_not(tmp_path) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
+        assert isinstance(server.generator, FakeLLM)
         server.generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="length"),)
+            ),
+            ScriptedOutput(
+                steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="timeout"),)
+            ),
+            ScriptedOutput(
+                steps=(ScriptedStep(text="hello", token_ids=(6,), finish_reason="cancelled"),)
             ),
             ScriptedOutput(
                 steps=(),
@@ -1059,16 +1104,44 @@ def test_streamed_incomplete_response_is_stored_and_failed_stream_is_not(tmp_pat
         assert fetched.json()["status"] == "incomplete"
         assert fetched.json()["incomplete_details"] == {"reason": "max_output_tokens"}
 
+        timed_out = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        assert timed_out.status_code == 200
+        timeout_events = _parse_sse_events(timed_out.text)
+        timeout_resp = [e for e in timeout_events if e.get("type") == "response.failed"][0][
+            "response"
+        ]
+        assert timeout_resp["status"] == "failed"
+        assert client.get(f"/v1/responses/{timeout_resp['id']}").status_code == 404
+        assert timeout_resp["id"] not in server.conversation_store.response_to_conversation
+
+        cancelled = client.post(
+            "/v1/responses",
+            json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
+        )
+        assert cancelled.status_code == 200
+        cancelled_events = _parse_sse_events(cancelled.text)
+        cancelled_resp = [e for e in cancelled_events if e.get("type") == "response.completed"][0][
+            "response"
+        ]
+        assert cancelled_resp["status"] == "cancelled"
+        assert client.get(f"/v1/responses/{cancelled_resp['id']}").status_code == 404
+        assert cancelled_resp["id"] not in server.conversation_store.response_to_conversation
+
         with TestClient(server.app, raise_server_exceptions=False) as no_raise_client:
             failed = no_raise_client.post(
                 "/v1/responses",
                 json={"model": "fake-model", "input": "hi", "stream": True, "store": True},
             )
-        assert failed.status_code == 200
-        fail_events = _parse_sse_events(failed.text)
-        fail_resp = [e for e in fail_events if e.get("type") == "response.failed"][0]["response"]
-        assert client.get(f"/v1/responses/{fail_resp['id']}").status_code == 404
-        assert fail_resp["id"] not in server.conversation_store.response_to_conversation
+            assert failed.status_code == 200
+            fail_events = _parse_sse_events(failed.text)
+            fail_resp = [e for e in fail_events if e.get("type") == "response.failed"][0][
+                "response"
+            ]
+            assert no_raise_client.get(f"/v1/responses/{fail_resp['id']}").status_code == 404
+            assert fail_resp["id"] not in server.conversation_store.response_to_conversation
 
 
 def test_streaming_processor_without_store_is_picklable() -> None:

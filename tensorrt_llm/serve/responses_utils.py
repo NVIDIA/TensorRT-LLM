@@ -2559,10 +2559,12 @@ async def create_response(
         tokenizer=tokenizer,
     )
 
-    if enable_store and request.store and conversation_store is not None:
-        # Store the turn only after generation returns, so a refused request
-        # stores nothing. The turn gets its own copy of the history. Only a
-        # request that reuses a response id replaces that id's history.
+    if (enable_store and request.store and conversation_store is not None
+            and response.status not in ("failed", "cancelled")):
+        # Store the turn only after generation returns, so a refused, failed,
+        # or cancelled request stores nothing. The turn gets its own copy of
+        # the history. Only a request that reuses a response id replaces that
+        # id's history.
         await conversation_store.store_messages(
             request.request_id, request._messages_to_store or [], None)
         await conversation_store.store_response(resp=response,

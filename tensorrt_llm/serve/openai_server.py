@@ -4028,9 +4028,8 @@ class OpenAIServer:
             return response
 
         async def create_streaming_generator(
-                promise: RequestOutput, postproc_params: PostprocParams,
+                promise: RequestOutput, args: ResponsesAPIPostprocArgs,
                 streaming_processor: ResponsesStreamingProcessor):
-            args = postproc_params.postproc_args
 
             async def _step(step_res: RequestOutput) -> List[str]:
                 outputs = streaming_processor.process_single_output(step_res)
@@ -4292,7 +4291,7 @@ class OpenAIServer:
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise, postproc_params,
+                            create_streaming_generator(promise, postproc_args,
                                                        streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
