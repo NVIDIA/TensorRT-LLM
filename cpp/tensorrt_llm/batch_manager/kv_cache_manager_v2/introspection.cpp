@@ -120,6 +120,20 @@ KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBy
     return result;
 }
 
+HostMemBackingConfig KvCacheIntrospection::hostPoolBackingConfig(
+    KvCacheManager& manager, CacheLevel level, PoolGroupIndex pgIdx, PoolIndex poolIdx)
+{
+    auto const lock = manager.lockShared();
+    auto const& pool = manager.storage().poolGroup(level, pgIdx).mPools.at(poolIdx);
+    TLLM_CHECK_WITH_INFO(pool->medium() == CacheTier::HOST_MEM,
+        "KvCacheIntrospection::hostPoolBackingConfig requires a HOST_MEM slot pool");
+    auto const& backing = static_cast<HostSlotPool const&>(*pool).mHostMem.mBacking;
+    return HostMemBackingConfig{
+        .numaNode = backing.numaNode(),
+        .allowRemoteNumaFallback = backing.allowRemoteNumaFallback(),
+    };
+}
+
 KvCacheIntrospection::ActivePageStats KvCacheIntrospection::activePageStats(KvCache const& kvCache)
 {
     auto& storageMgr = kvCache.manager().storage();

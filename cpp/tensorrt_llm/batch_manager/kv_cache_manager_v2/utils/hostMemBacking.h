@@ -226,6 +226,18 @@ public:
     //! itself when no registration spans it.
     [[nodiscard]] size_t nextRegistrationBoundary(size_t target) const noexcept;
 
+    //! Return whether remote NUMA fallback is allowed for this backing's memory policy.
+    [[nodiscard]] bool allowRemoteNumaFallback() const noexcept
+    {
+        return mAllowRemoteNumaFallback;
+    }
+
+    //! Return the explicit NUMA node requested in the backing options, if any.
+    [[nodiscard]] std::optional<int> numaNode() const noexcept
+    {
+        return mNumaNode;
+    }
+
 private:
     //! Populate up to `end`, which must be at or above mCommitted.
     void commitUpTo(size_t end, bool populated = false);
@@ -263,6 +275,7 @@ private:
     //! chunk size, or one register unit when that is the larger.
     size_t mRegChunk = 0;
     bool mAllowRemoteNumaFallback = true;
+    std::optional<int> mNumaNode;
     MemAddress mAddr = 0;
 
     size_t mSize = 0;

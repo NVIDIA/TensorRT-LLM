@@ -69,6 +69,10 @@ public:
     //! Only valid after completed discard release, when host fill workers have joined.
     static DiscardBackingBytes discardBackingBytes(KvCacheManager& manager);
 
+    //! Return the NUMA backing configuration of a host-backed slot pool.
+    [[nodiscard]] static HostMemBackingConfig hostPoolBackingConfig(
+        KvCacheManager& manager, CacheLevel level, PoolGroupIndex pgIdx, PoolIndex poolIdx);
+
     //! Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).
     static size_t gpuPhysicalBytes(KvCacheManager& manager);
 

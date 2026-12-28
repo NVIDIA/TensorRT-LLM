@@ -15,7 +15,10 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/exceptions.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/core.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/hostMem.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/poison.h"
@@ -29,10 +32,12 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -483,6 +488,145 @@ TEST(KvCacheManagerV2HostMemTest, ParallelInitialFillThenGrow)
         }
         unsigned int flags = 0;
         ASSERT_EQ(cudaHostGetFlags(&flags, bytes + offset), cudaSuccess) << "unit at " << offset << " not registered";
+    }
+}
+
+KVCacheManagerConfig makeSparseHostBackingTestConfig(
+    size_t gpuQuota = size_t{16} << 20, bool includeColdHostTier = true)
+{
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = 32;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{.quota = gpuQuota});
+    if (includeColdHostTier)
+    {
+        config.cacheTiers.emplace_back(HostCacheTierConfig{.quota = size_t{16} << 20});
+    }
+    config.hostSparsePoolQuota = size_t{64} << 20;
+
+    AttentionLayerConfig layer;
+    layer.layerId = 0;
+    layer.buffers.push_back(BufferConfig{.role = "indexer", .size = 128 * 1024, .isSparse = false});
+    layer.buffers.push_back(BufferConfig{.role = "key", .size = 388 * 1024, .isSparse = true});
+    config.layers.emplace_back(std::move(layer));
+    return config;
+}
+
+TEST(KvCacheManagerV2HostMemTest, StorageManagerPropagatesHostMemBackingToHotSparseHostSlotPool)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+
+    auto findHotSparsePoolIndex = [](KvCacheManager const& manager) -> PoolIndex
+    {
+        auto const descs = manager.poolGroupDescs();
+        EXPECT_EQ(descs.size(), PoolGroupIndex{1});
+        for (auto const& pool : descs[PoolGroupIndex{0}].pools)
+        {
+            if (pool.storageMedium == CacheTier::HOST_MEM)
+            {
+                return pool.poolIndex;
+            }
+        }
+        return PoolIndex{-1};
+    };
+
+    // Default HostMemBackingConfig: allowRemoteNumaFallback=true and numaNode=nullopt.
+    {
+        auto config = makeSparseHostBackingTestConfig();
+        auto manager = std::make_shared<KvCacheManager>(config);
+        PoolIndex const sparsePoolIdx = findHotSparsePoolIndex(*manager);
+        ASSERT_GE(sparsePoolIdx.value(), 0);
+        auto const hotSparseBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, kHotLevel, PoolGroupIndex{0}, sparsePoolIdx);
+        auto const coldHostBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, CacheLevel{1}, PoolGroupIndex{0}, PoolIndex{0});
+        EXPECT_TRUE(hotSparseBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(hotSparseBacking.numaNode, std::nullopt);
+        EXPECT_TRUE(coldHostBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(coldHostBacking.numaNode, std::nullopt);
+        manager->shutdown();
+    }
+
+    // Explicit numaNode with allowRemoteNumaFallback=true works on all hosts and containers.
+    // Both the hot sparse pool and the cold host tier receive the same numaNode.
+    {
+        auto config = makeSparseHostBackingTestConfig();
+        config.hostMemBacking.numaNode = 0;
+        config.hostMemBacking.allowRemoteNumaFallback = true;
+        auto manager = std::make_shared<KvCacheManager>(config);
+        PoolIndex const sparsePoolIdx = findHotSparsePoolIndex(*manager);
+        ASSERT_GE(sparsePoolIdx.value(), 0);
+        auto const hotSparseBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, kHotLevel, PoolGroupIndex{0}, sparsePoolIdx);
+        auto const coldHostBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, CacheLevel{1}, PoolGroupIndex{0}, PoolIndex{0});
+        EXPECT_TRUE(hotSparseBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(hotSparseBacking.numaNode, std::optional<int>{0});
+        EXPECT_TRUE(coldHostBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(coldHostBacking.numaNode, std::optional<int>{0});
+        manager->shutdown();
+    }
+
+    // Probe whether strict MPOL_BIND construction works in this host or container.
+    // Single-NUMA hosts skip mbind, and multi-NUMA hosts with CAP_SYS_NICE succeed.
+    // Multi-NUMA containers without CAP_SYS_NICE throw LogicError.
+    bool strictSupported = false;
+    {
+        HostMemBackingOptions probeOptions;
+        probeOptions.allowRemoteNumaFallback = false;
+        probeOptions.numaNode = 0;
+        try
+        {
+            HostMemBacking probe(HostMem::sizeGranularity(), probeOptions);
+            strictSupported = true;
+        }
+        catch (LogicError const&)
+        {
+            strictSupported = false;
+        }
+    }
+
+    {
+        auto config = makeSparseHostBackingTestConfig(/*gpuQuota=*/size_t{16} << 20, /*includeColdHostTier=*/false);
+        config.hostMemBacking.numaNode = 0;
+        config.hostMemBacking.allowRemoteNumaFallback = false;
+        if (strictSupported)
+        {
+            auto manager = std::make_shared<KvCacheManager>(config);
+            PoolIndex const sparsePoolIdx = findHotSparsePoolIndex(*manager);
+            ASSERT_GE(sparsePoolIdx.value(), 0);
+            auto const hotSparseBacking
+                = KvCacheIntrospection::hostPoolBackingConfig(*manager, kHotLevel, PoolGroupIndex{0}, sparsePoolIdx);
+            EXPECT_FALSE(hotSparseBacking.allowRemoteNumaFallback);
+            EXPECT_EQ(hotSparseBacking.numaNode, std::optional<int>{0});
+            manager->shutdown();
+        }
+        else
+        {
+            // Without a cold host tier, strict backing still propagates to the hot sparse pool.
+            // StorageManager rejects strict binding with LogicError instead of dropping the option.
+            EXPECT_THROW((void) std::make_shared<KvCacheManager>(config), LogicError);
+        }
+    }
+
+    // When strict binding works, both hot sparse and cold host pools receive it.
+    if (strictSupported)
+    {
+        auto config = makeSparseHostBackingTestConfig(/*gpuQuota=*/size_t{16} << 20, /*includeColdHostTier=*/true);
+        config.hostMemBacking.numaNode = 0;
+        config.hostMemBacking.allowRemoteNumaFallback = false;
+        auto manager = std::make_shared<KvCacheManager>(config);
+        PoolIndex const sparsePoolIdx = findHotSparsePoolIndex(*manager);
+        ASSERT_GE(sparsePoolIdx.value(), 0);
+        auto const hotSparseBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, kHotLevel, PoolGroupIndex{0}, sparsePoolIdx);
+        auto const coldHostBacking
+            = KvCacheIntrospection::hostPoolBackingConfig(*manager, CacheLevel{1}, PoolGroupIndex{0}, PoolIndex{0});
+        EXPECT_FALSE(hotSparseBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(hotSparseBacking.numaNode, std::optional<int>{0});
+        EXPECT_FALSE(coldHostBacking.allowRemoteNumaFallback);
+        EXPECT_EQ(coldHostBacking.numaNode, std::optional<int>{0});
+        manager->shutdown();
     }
 }
 

@@ -289,6 +289,7 @@ HostMemBacking::HostMemBacking(size_t vmSize, HostMemBackingOptions const& optio
     // Whole register units, so no bound falls inside one.
     , mRegChunk(std::max(kRegisterChunkTarget / mRegUnit * mRegUnit, mRegUnit))
     , mAllowRemoteNumaFallback(options.allowRemoteNumaFallback)
+    , mNumaNode(options.numaNode)
 {
     if (vmSize == 0)
     {
