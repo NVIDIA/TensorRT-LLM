@@ -1082,7 +1082,7 @@ class MeasuredAuto:
     buffer_per_gpu: int = 36 * _GIB
     #: The same on the head node (frontend, client and pool master).
     head_buffer_per_gpu: int = 64 * _GIB
-    #: Most that all measured donors of a node lend together.
+    #: Most that all measured donors of this job on a node lend together.
     max_lent_per_node: Optional[int] = None
     #: Optional cap on the per-GPU budget.
     budget_per_gpu: Optional[int] = None
@@ -3075,7 +3075,9 @@ class StoreHostDonor:
 
     def _auto_unregister(self) -> None:
         registry = self._auto_registry()
-        if registry is None:
+        if registry is None or self._egm_stop == "egm_uncharged":
+            # An uncharged EGM segment is retained until the process exits: its
+            # notice stays until then, and readers drop it once the process is gone.
             return
         try:
             # Runs at close, after the stop is set: wait for the lock on an

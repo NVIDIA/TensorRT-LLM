@@ -469,6 +469,9 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
     assert any(unit.get("egm_uncharged") is True for unit in units)
     assert donor.close()
+    # The segment stays allocated until the process exits, and so does its notice.
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
 
 
 def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(

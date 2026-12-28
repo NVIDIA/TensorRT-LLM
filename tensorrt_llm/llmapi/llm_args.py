@@ -4308,8 +4308,8 @@ class StoreHostDonorLateMeasuredConfig(StrictBaseModel):
         None,
         status="prototype",
         telemetry=False,
-        description="Optional cap on what all measured donors of a node lend "
-        "together.")
+        description="Optional cap on what all measured donors of this job on "
+        "a node lend together.")
     head_hosts: Optional[List[str]] = Field(
         None,
         status="prototype",

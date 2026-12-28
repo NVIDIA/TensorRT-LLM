@@ -636,8 +636,12 @@ class _GpuMemUsageSampler:
         self._used_bytes = 0
         self._next_refresh_time = -math.inf
 
+    @property
+    def disabled(self) -> bool:
+        return self._refresh_iters < 0
+
     def get(self, iteration: Optional[int] = None) -> int:
-        if self._refresh_iters < 0:
+        if self.disabled:
             return self._used_bytes
         now = time.monotonic()
         if self._refresh_iters > 0 and iteration is not None:
@@ -9253,9 +9257,11 @@ class PyExecutor:
         Kubernetes Inference Gateway EPP) before any inference request."""
         if not self.enable_iter_perf_stats:
             return
-        # Zero-duration records report this value until the first measured one.
-        free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
-        self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
+        # Zero-duration records report this value until the first measured
+        # one; with sampling off it stays 0, as every later record.
+        if not self._gpu_mem_usage_sampler.disabled:
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
+            self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
         stats = self._get_init_iter_stats(0, 0)
         kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.KV_CACHE_MANAGER)

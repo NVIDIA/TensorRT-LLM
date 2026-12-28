@@ -5340,9 +5340,15 @@ class KvCacheCreator:
                 # does not own it (it gets no remote config) but sizes its automatic host tier from free host
                 # memory, so measure with the donation placed.
                 early_donor.wait_started()
-            cross_kv_cache_manager = self._create_cross_kv_cache_manager(
-                cross_kv_cache_config, estimating_kv_cache,
-                original_max_seq_len)
+            try:
+                cross_kv_cache_manager = self._create_cross_kv_cache_manager(
+                    cross_kv_cache_config, estimating_kv_cache,
+                    original_max_seq_len)
+            except BaseException:
+                # The caller never receives the draft manager then.
+                if draft_kv_cache_manager is not None:
+                    draft_kv_cache_manager.shutdown()
+                raise
         return draft_kv_cache_manager, cross_kv_cache_manager
 
     def _start_remote_donation(self) -> None:
