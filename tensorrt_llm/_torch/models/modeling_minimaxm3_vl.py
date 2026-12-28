@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import typing
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -33,6 +34,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
+
+if typing.TYPE_CHECKING:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
 # ---------------------------------------------------------------------------
 # MiniMax-M3 VL special tokens.
@@ -1737,6 +1745,41 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
+class _MiniMaxMediaTokenizer(MediaTokenizer):
+    _markers = ("]~b]", MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN)
+    _media_markers = _markers[1:]
+    # Only the message token can consume the first bracket of another marker.
+    # Both the tokenizer and the cache match that message token first.
+    _added_vocab_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        from transformers import PreTrainedTokenizerFast
+
+        cls = type(processor)
+        return (
+            cls.__name__ == "MiniMaxVLProcessor"
+            and cls.__module__.endswith(".processing_minimax")
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+    @staticmethod
+    def _supports_output(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        post = tokenizer.backend_tokenizer.post_processor
+        # Reject templates that duplicate the input without adding special tokens.
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return post is None or post.__getstate__() == identity.__getstate__()
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if kwargs or len(prompt) < self._min_chars:
+            return None
+        from transformers import BatchEncoding
+
+        return BatchEncoding(self._encode(prompt))
+
+
 if TYPE_CHECKING:
     from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor as _InputProcessorBase
 else:
@@ -1762,6 +1805,7 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _MiniMaxMediaTokenizer
 
     # Opt into ``BaseMultimodalInputProcessor.call_with_token_ids`` for
     # ``prompt_token_ids`` + ``multi_modal_data`` requests (a pre-templated,
@@ -1789,6 +1833,7 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
 
@@ -1804,12 +1849,10 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
         # Loaded on the first image/video request; text requests need only
         # the tokenizer (see ``processor``).
         self._processor = None
-        # The HF processor tokenizes with add_special_tokens=True and the cache with False,
-        # so their ids match only if the tokenizer adds no special tokens.
+        # Text-only requests can add special tokens. The cache encodes without them.
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the MiniMax-M3 tokenizer adds "
-                "special tokens, so cached ids would differ from the HF processor's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -1895,6 +1938,8 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
                             "model directory whose processor loads with AutoProcessor (for "
                             "example, processor code registered through an auto_map entry)."
                         )
+                    owner = typing.cast("BaseMultimodalInputProcessor", self)
+                    owner._init_media_tokenization_cache(processor)
                     self._processor = processor
         return self._processor
 

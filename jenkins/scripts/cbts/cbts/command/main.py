@@ -163,6 +163,7 @@ class SelectionResult:
     coverage_decline_category: str = ""
     # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
     def to_json(self) -> str:
         data = {
@@ -189,6 +190,7 @@ class SelectionResult:
             "coverage_decline_reason": self.coverage_decline_reason,
             "coverage_decline_category": self.coverage_decline_category,
             "coverage_no_diff_files": self.coverage_no_diff_files,
+            "coverage_dedup": self.coverage_dedup,
         }
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -460,7 +462,7 @@ def _load_dynamic_split_counts(input_json_path: Path) -> dict[str, int]:
     type=click.Choice(NO_DATA_POLICIES),
     default=DEFAULT_NO_DATA_POLICY,
     help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' force-runs every test entering that file, 'importers' only the "
+    "'file' keeps all tests that touched the file. 'importers' uses only the "
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )
@@ -619,6 +621,7 @@ def _run(args: _Args) -> int:
                         repo_root / "tests/integration/defs/.test_durations_by_stage"
                     ),
                 )
+            result.coverage_dedup = tier.coverage_dedup
             cov_reason = dict(tier.detail)
             cov_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
             result.reasons = [x for x in result.reasons if x.get("source") != "fallback"] + [
@@ -676,6 +679,8 @@ def _log_decision_to_stderr(
     print("CBTS decision (diagnostic; stderr only):", file=out)
     print(f"  scope: {result.scope}", file=out)
     print(f"  test_db_dir_override: {result.test_db_dir_override}", file=out)
+    if result.coverage_dedup:
+        print("  coverage_dedup:", json.dumps(result.coverage_dedup), file=out)
     if result.reasons:
         print("  reasons:", file=out)
         for r in result.reasons:
