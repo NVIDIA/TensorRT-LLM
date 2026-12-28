@@ -64,12 +64,14 @@ from .penalties import PenaltyHandler, has_occurrence_penalty
 from .sampler_common import (
     DEFAULT_BEAM_IDX,
     DEFAULT_STEP_IDX,
+    SUPPORTED_LOGIT_DTYPES,
     FinishReasonsList,
     SampleType,
     _BatchedSamplingResult,
     _get_beam_width_out,
     add_token,
     int_tensor,
+    validate_logits_dtype,
 )
 from .sampler_features import (
     AsyncWorkerMixin,
@@ -403,6 +405,17 @@ class SampleStateTorch(SampleState[SampleStateTensorsHostTorch, SampleStateTenso
 
 
 class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
+    """PyTorch-backed token sampler for ``PyExecutor``.
+
+    Dtype contract:
+        * Input ``logits`` must use one of :data:`SUPPORTED_LOGIT_DTYPES`
+          (``float32``, ``bfloat16``, or ``float16``).
+        * In-place logit modifiers (embedding bias, occurrence penalties,
+          token bans) compute in ``float32`` and store back in the input dtype.
+        * All sampling math, probabilities, logprobs, and beam-search state
+          are computed and stored in ``float32``.
+    """
+
     SampleState = SampleStateTorch
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
@@ -1077,6 +1090,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             return
 
         logits_cuda = model_outputs["logits"]
+        if logits_cuda.dtype not in SUPPORTED_LOGIT_DTYPES:
+            self.invalidate_in_graph_sampling()
+            validate_logits_dtype(logits_cuda)
 
         # Staging runs after the batch is settled, so the staged width has to
         # equal the rows the forward produced. A mismatch means an unexpected
@@ -2153,17 +2169,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             if group.needs_probs:
                 assert batch_processed_logprobs_cuda is not None
                 assert group_softmax_cuda is not None
-                if logits_cuda.dtype != batch_processed_logprobs_cuda.dtype:
-                    # NB: tensorrt_llm._torch.modules.logits_processor.LogitsProcessor forces logits
-                    #     to float32, so this warning is not expected to get triggered. To support, e.g.,
-                    #     bfloat16, unittest/_torch/sampler/test_logits_logprobs.py::TestLogsprobsInBatchedSampling
-                    #     should be parametrized accordingly and dtype handling in TorchSampler needs
-                    #     to be cleaned up to ensure consistent dtypes for logits, temperature, softmax, etc.
-                    logger.warning_once(
-                        "Processed logprobs calculation is only tested with float32 logits. Results for lower "
-                        "precision logits may be inaccurate.",
-                        key="WARN_INACCURATE_PROCESSED_LOGPROBS",
-                    )
+                assert group_softmax_cuda.dtype == torch.float32
                 reqs_indices_needing_processed_logprobs += group.req_indices
 
                 # Beam-search requests get theirs from the beam history instead,
@@ -2210,12 +2216,17 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                             group_temperature_cuda, proc_lp_step_mask_cuda.squeeze(-1)
                         ).unsqueeze(-1)
 
-                # Apply temperature
+                # Apply temperature and compute reconstruction in float32.
                 if proc_lp_temperature_cuda is not None:
-                    if proc_lp_logits_cuda is group_logits_cuda:
+                    if (
+                        proc_lp_logits_cuda is group_logits_cuda
+                        or proc_lp_logits_cuda.dtype != torch.float32
+                    ):
                         proc_lp_logits_cuda = proc_lp_logits_cuda / proc_lp_temperature_cuda
                     else:
                         proc_lp_logits_cuda /= proc_lp_temperature_cuda
+                elif proc_lp_logits_cuda.dtype != torch.float32:
+                    proc_lp_logits_cuda = proc_lp_logits_cuda.to(torch.float32)
 
                 # Reconstruct processed logprobs from softmax and logits
                 proc_lp_max_logits_cuda, proc_lp_max_logit_indices = proc_lp_logits_cuda.max(dim=-1)
@@ -2718,6 +2729,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             else:
                 # Without greedy tokens, rows_cuda is the logits.
                 assert raw_logits_cuda is not None
+                validate_logits_dtype(raw_logits_cuda)
                 next_tokens, nonfinite_flags = fast_greedy_sample_kernel(
                     raw_logits_cuda[: len(generation_requests)],
                     new_tokens_cuda,
@@ -2744,6 +2756,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             raise RuntimeError(
                 "the forward returned greedy tokens without logits for a batch that needs logits"
             )
+        validate_logits_dtype(raw_logits_cuda)
         sampling_requests, sampling_requests_metadata, logits_cuda = self._select_generated_logits(
             scheduled_requests,
             raw_logits_cuda,

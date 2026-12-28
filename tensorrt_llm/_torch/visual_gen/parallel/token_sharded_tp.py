@@ -39,16 +39,16 @@ Its forward routes the residual stream through ``sharder.shard`` / ``gather``, p
 through ``shard(..., expected_seq_len=S)`` and per-sample tables through ``shard_per_sample``,
 while ``shard_rope`` leaves RoPE whole. Code between projections must be row-local.
 
-Gather modes (``parallel_config.gather_mode``, default ``"nccl"``): ``"nccl"``
+Gather modes (``parallel_config.tp_gather_mode``, default ``"nccl"``): ``"nccl"``
 all-gathers a column projection's input with NCCL and runs the GEMM on the gathered rows;
 ``"copy_engine"`` moves an FP8 block-scale input with copy engines through the TP group's
 symmetric-memory pool and runs the consumer's GEMM per source as each rank's rows arrive
 (``token_sharded_ce_gather``, the fused op ``trtllm::token_sharded_fp8_ce_gather_gemm``). The
-copy-engine mode is probed once, rank-agreed, at the first :meth:`TokenShardedTP.begin`; where
-it is unavailable the helper keeps the NCCL gather and warns once. Its result is bitwise the
+copy-engine backend is probed once, rank-agreed, at the first :meth:`TokenShardedTP.begin`.
+Where unavailable, ``"auto"`` uses NCCL and ``"copy_engine"`` raises. The CE result is bitwise the
 NCCL path's (same quantized bytes, same DeepGEMM kernel per row block, bias added once).
 
-Reduce-scatter modes (``parallel_config.reduce_scatter_mode``, default ``"nccl"``): ``"nccl"``
+Reduce-scatter modes (``parallel_config.tp_reduce_scatter_mode``, default ``"nccl"``): ``"nccl"``
 runs a row projection's GEMM on all tokens and reduce-scatters the
 bf16 partial with NCCL; ``"copy_engine"`` fuses the two for an FP8 block-scale row Linear: the
 GEMM runs per destination rank, each destination's block is pushed with copy engines into its
@@ -56,10 +56,10 @@ region of the TP group's symmetric-memory pool while the next block is multiplie
 destination reduces the ``tp`` landed partials in fp32 in source-rank order
 (``token_sharded_ce_reduce_scatter``, the fused op
 ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter``). It is probed once, rank-agreed, at the
-first :meth:`TokenShardedTP.begin` (its state owns a pool separate from the gather's) and falls
-back to NCCL with one warning where unavailable; the bias stays rank 0's, added to source 0's
-partial in bf16 before the fp32 chain. This accumulation comparison assumes identical bf16
-partials and does not guarantee bitwise parity for the full projection: the CE row path pins
+first :meth:`TokenShardedTP.begin` and uses a separate pool from the gather. Where unavailable
+or below the row threshold, ``"auto"`` uses NCCL and ``"copy_engine"`` raises. The bias stays
+rank 0's, added to source 0's partial in bf16 before the fp32 chain. This accumulation
+comparison assumes identical bf16 partials. The CE row path pins
 :func:`quantize_fp8_block`, while stock DeepGEMM may use a different quantizer that produces
 different bytes. The fused path is taken only where the row Linear's own GEMM is DeepGEMM: the
 low-M shapes main routes to its FP8 block-scale low-M GEMM
@@ -69,7 +69,7 @@ NCCL reduce-scatter (:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
 
 import math
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from ..config import DiffusionModelConfig
     from .token_sharded_ce_gather import CeGatherState
     from .token_sharded_ce_reduce_scatter import CeReduceScatterState
+    from .token_sharded_ce_workspace import CeWorkspace
     from .token_sharded_shared_input import SharedTokenShardedInput
 
 __all__ = [
@@ -125,6 +126,7 @@ __all__ = [
 ]
 
 FP8_BLOCK_SIZE = 128
+_CE_ROW_ALIGN = 64
 
 MIN_CE_REDUCE_SCATTER_ROWS = 8192
 """Minimum rows per destination GEMM for biased FP8 row projections.
@@ -134,7 +136,7 @@ This internal cutoff is rank-independent and shape-only, so dispatch stays ident
 every rank and under capture.
 """
 
-GatherMode = Literal["nccl", "copy_engine"]
+GatherMode = Literal["nccl", "auto", "copy_engine"]
 """The column-projection input gathers a :class:`TokenShardedTP` can run."""
 
 GATHER_MODES: tuple[GatherMode, ...] = get_args(GatherMode)
@@ -144,7 +146,7 @@ DEFAULT_GATHER_MODE: GatherMode = "nccl"
 """The gather mode a :class:`TokenShardedTP` built without an explicit ``gather_mode`` uses
 (read at construction, so a process may flip it before the model is built)."""
 
-ReduceScatterMode = Literal["nccl", "copy_engine"]
+ReduceScatterMode = Literal["nccl", "auto", "copy_engine"]
 """The row-projection output reduce-scatters a :class:`TokenShardedTP` can run."""
 
 REDUCE_SCATTER_MODES: tuple[ReduceScatterMode, ...] = get_args(ReduceScatterMode)
@@ -488,17 +490,21 @@ def _ce_consumer_k(consumer: nn.Module) -> int | None:
     return k if k > 0 and k % FP8_BLOCK_SIZE == 0 else None
 
 
+def _ce_reduce_scatter_consumer_ok(consumer: nn.Module | None) -> bool:
+    """Check whether a row projection can use the fused FP8 reduce-scatter."""
+    return getattr(consumer, "bias", None) is not None and fp8_block_scale_prequant_ok(consumer)
+
+
 def _note_row_consumer(state: "CeReduceScatterState", consumer: nn.Module) -> None:
-    """Hand a row projection's ``K_local`` to the reduce-scatter state, and its ``N`` when the
-    fused op can take it (:func:`fp8_block_scale_prequant_ok`: ``N`` sizes the state's pool
-    eagerly at ``prepare``, so a bf16 or NVFP4 row projection must not inflate it); skipped
-    when ``K_local`` is not a multiple of the FP8 block. The rule is decided when the state
-    exists -- at the first ``begin()``, after the weights are loaded, for the consumers noted
-    at conversion -- and the op's first eager call sizes the pool for any consumer missed."""
+    """Record block-aligned ``K_local`` and size the pool only for eligible output widths.
+
+    For projections noted at conversion, eligibility is checked after weight loading.
+    The fused op can size the pool on its first eager call for a consumer missed here.
+    """
     k = _ce_consumer_k(consumer)
     if k is None:
         return
-    if fp8_block_scale_prequant_ok(consumer):
+    if _ce_reduce_scatter_consumer_ok(consumer):
         state.note_row_consumer(k, out_features=int(consumer.out_features))
     else:
         state.note_row_consumer(k)
@@ -575,17 +581,12 @@ class TokenShardedTP:
         tp_rank: Expected rank of this process in ``group``; a mismatch raises.
         row_align: Row alignment of every plan (see :meth:`TokenShardPlan.build`); the
             default 1 pads only what the rank count requires.
-        gather_mode: ``"nccl"`` or ``"copy_engine"`` (see the module docstring); None
-            selects :data:`DEFAULT_GATHER_MODE` at construction. The copy-engine mode
-            engages only for consumers that take a pre-quantized FP8 block-scale input
-            (:meth:`uses_ce_gather`); it is probed at the first :meth:`begin` and falls back
-            to ``"nccl"`` with one warning where unavailable (:attr:`effective_gather_mode`).
-        reduce_scatter_mode: ``"nccl"`` or ``"copy_engine"`` (see the module docstring);
-            None selects :data:`DEFAULT_REDUCE_SCATTER_MODE` at construction. The copy-engine
-            mode engages only for FP8 block-scale row projections on a bf16 input with no
-            active LoRA (:meth:`uses_ce_reduce_scatter`); it is probed at the first
-            :meth:`begin` and falls back to ``"nccl"`` with one warning where unavailable
-            (:attr:`effective_reduce_scatter_mode`). Independent of ``gather_mode``.
+        gather_mode: ``"nccl"``, ``"auto"``, or ``"copy_engine"``. None selects
+            :data:`DEFAULT_GATHER_MODE`. Copy engines serve eligible FP8 block-scale
+            projections. Only ``"auto"`` falls back when the backend is unavailable.
+        reduce_scatter_mode: ``"nccl"``, ``"auto"``, or ``"copy_engine"``. None selects
+            :data:`DEFAULT_REDUCE_SCATTER_MODE`. Only ``"auto"`` falls back when the backend
+            is unavailable or the shard is below the row threshold.
         control_group: Borrowed Gloo group created before unequal subgroup memberships.
             Its owner must keep it alive until all CE workspaces close.
     """
@@ -649,7 +650,7 @@ class TokenShardedTP:
 
     @classmethod
     def from_model_config(cls, model_config: "DiffusionModelConfig") -> "TokenShardedTP":
-        """Build the TP helper using the modes and row alignment in ``parallel_config``."""
+        """Build the TP helper using the modes in ``parallel_config``."""
         vgm = model_config.visual_gen_mapping
         if vgm is None:
             raise ValueError(
@@ -661,10 +662,19 @@ class TokenShardedTP:
             vgm.tp_group_pg,
             tp_rank=vgm.tp_rank,
             control_group=vgm.tp_control_group,
-            row_align=parallel.row_align,
-            gather_mode=parallel.gather_mode,
-            reduce_scatter_mode=parallel.reduce_scatter_mode,
+            row_align=(
+                _CE_ROW_ALIGN
+                if parallel.tp_gather_mode != "nccl" or parallel.tp_reduce_scatter_mode != "nccl"
+                else 1
+            ),
+            gather_mode=parallel.tp_gather_mode,
+            reduce_scatter_mode=parallel.tp_reduce_scatter_mode,
         )
+
+    @property
+    def copy_engine_requested(self) -> bool:
+        """Whether either collective may use copy engines."""
+        return self.gather_mode != "nccl" or self.reduce_scatter_mode != "nccl"
 
     # --- plan -----------------------------------------------------------------------
 
@@ -680,6 +690,15 @@ class TokenShardedTP:
         sequence; the copy-engine reduce-scatter mode does the same for its own state, after
         the gather's.
         """
+        plan = self._plan_for_shape(batch_size, seq_len)
+        self._plan = plan
+        if self.gather_mode != "nccl":
+            self._ce_begin(plan)
+        if self.reduce_scatter_mode != "nccl":
+            self._rs_begin(plan)
+        return plan
+
+    def _plan_for_shape(self, batch_size: int, seq_len: int) -> TokenShardPlan:
         key = (batch_size, seq_len)
         plan = self._plans.get(key)
         if plan is None:
@@ -698,11 +717,6 @@ class TokenShardedTP:
                     key=("token_sharded_tp_padding", batch_size, seq_len, self.tp_size),
                 )
             self._plans[key] = plan
-        self._plan = plan
-        if self.gather_mode == "copy_engine":
-            self._ce_begin(plan)
-        if self.reduce_scatter_mode == "copy_engine":
-            self._rs_begin(plan)
         return plan
 
     def _check_rank_agreement(self, batch_size: int, seq_len: int) -> None:
@@ -1045,7 +1059,7 @@ class TokenShardedTP:
         :meth:`begin` (the weights are final only after loading, so not here). A no-op in
         the NCCL mode.
         """
-        if self.gather_mode != "copy_engine":
+        if self.gather_mode == "nccl":
             return
         self._ce_consumers.append(consumer)
         if self._ce_state is not None:
@@ -1056,7 +1070,7 @@ class TokenShardedTP:
         """``"copy_engine"`` once the probe at the first :meth:`begin` accepted it, else
         ``"nccl"`` (the configured mode is :attr:`gather_mode`)."""
         state = self._ce_state
-        if self.gather_mode == "copy_engine" and state is not None and state.effective:
+        if self.gather_mode != "nccl" and state is not None and state.effective:
             return "copy_engine"
         return "nccl"
 
@@ -1139,36 +1153,46 @@ class TokenShardedTP:
             self._rs_state = None
 
     def before_forward(self, _module: nn.Module, _args: tuple) -> None:
-        """Agree on CE recovery before model execution, including cached CUDA graph replay.
+        """Check shared CE readiness before model execution or graph replay.
 
-        Registered as a model pre-hook outside its graph-wrapped forward. The shared states
-        are resolved on every call so another transformer using the group cannot bypass an
-        interrupted boundary. Unavailable initial probes still keep their NCCL fallback.
+        Resolve the shared states so each transformer checks the group's active workspaces.
         """
-        if self.gather_mode == "copy_engine":
+        if self.gather_mode != "nccl":
             state = self._ensure_ce_state()
             state.require_open()
             if state.transport is not None:
-                state.transport.drain()
-        if self.reduce_scatter_mode == "copy_engine":
+                state.transport.require_ready()
+        if self.reduce_scatter_mode != "nccl":
             rs_state = self._ensure_rs_state()
             rs_state.require_open()
             if rs_state.transport is not None:
-                rs_state.transport.drain()
+                rs_state.transport.require_ready()
 
     @contextmanager
-    def graph_capture(self) -> Iterator[None]:
-        """Contain capture setup and first submission failures for both CE protocols."""
+    def graph_capture(self, *, plan: TokenShardPlan | None = None) -> Iterator[None]:
+        """Contain capture failures using the agreed shard plan, if available."""
+        rs_mode = self.reduce_scatter_mode
+        if rs_mode == "auto" and plan is not None and plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
+            # Every rank uses NCCL for this shape. A later shape can still probe CE.
+            rs_mode = "nccl"
         try:
             yield
         except BaseException as exc:
-            if self.gather_mode != "copy_engine" and self.reduce_scatter_mode != "copy_engine":
+            # Warmup can initialize CE before capture fails. Inspect the states on exit.
+            states = tuple(
+                state
+                for mode, state in (
+                    (self.gather_mode, self._ce_state),
+                    (rs_mode, self._rs_state),
+                )
+                if mode != "nccl"
+            )
+            if not any(state is None or state.may_have_live_transport for state in states):
                 raise
             from .token_sharded_ce_workspace import CeRestartRequiredError
 
-            # Warmup may create the workspaces, so resolve them when unwinding.
             with ExitStack() as stack:
-                for state in (self._ce_state, self._rs_state):
+                for state in states:
                     if state is not None and state.transport is not None:
                         stack.enter_context(state.transport.graph_capture())
                 raise CeRestartRequiredError(
@@ -1201,14 +1225,18 @@ class TokenShardedTP:
         return self._ce_state
 
     def _ce_begin(self, plan: TokenShardPlan) -> None:
-        # Eager, every rank, same order: the state probes the mode once (rank-agreed; on
-        # failure it warns once and stays off, so the NCCL path below is kept), starts the
+        # Eager, every rank, same order: the state probes the backend once, starts the
         # forward's slot sequence and sizes the pool for the plan (grow-only; raises if it
         # must allocate under capture or after a CUDA graph captured it).
         state = self._ensure_ce_state()
         state.prepare(plan)
         if state.effective:
             self._validate_ce_consumers()
+        elif self.gather_mode == "copy_engine":
+            raise RuntimeError(
+                f"tp_gather_mode='copy_engine' cannot run: {state.reason}. "
+                "Use tp_gather_mode='auto' to allow NCCL fallback."
+            )
 
     def _validate_ce_consumers(self) -> None:
         # Once, after the weights are loaded: every consumer the fused op will run must carry
@@ -1226,13 +1254,13 @@ class TokenShardedTP:
     def note_row_consumer(self, consumer: nn.Module) -> None:
         """Record a row projection converted for this TP (the adapters' ``prepare()``).
 
-        In the copy-engine reduce-scatter mode its ``in_features`` (``K_local``) and, for an
-        FP8 block-scale row projection (the only kind the fused op takes), its ``out_features``
-        (``N``, which sizes the group's symmetric pool) are handed to the group's state, and
-        its FP8 operands are validated once at the first effective :meth:`begin` (the weights
-        are final only after loading, so not here). A no-op in the NCCL mode.
+        The copy-engine state records ``in_features`` (``K_local``).
+        Only biased FP8 block-scale projections on the DeepGEMM path contribute their
+        ``out_features`` (``N``) to pool sizing.
+        The first effective :meth:`begin` validates their loaded operands.
+        A no-op in the NCCL mode.
         """
-        if self.reduce_scatter_mode != "copy_engine":
+        if self.reduce_scatter_mode == "nccl":
             return
         self._rs_consumers.append(consumer)
         if self._rs_state is not None:
@@ -1243,7 +1271,7 @@ class TokenShardedTP:
         """``"copy_engine"`` once the probe at the first :meth:`begin` accepted it, else
         ``"nccl"`` (the configured mode is :attr:`reduce_scatter_mode`)."""
         state = self._rs_state
-        if self.reduce_scatter_mode == "copy_engine" and state is not None and state.effective:
+        if self.reduce_scatter_mode != "nccl" and state is not None and state.effective:
             return "copy_engine"
         return "nccl"
 
@@ -1252,7 +1280,7 @@ class TokenShardedTP:
     ) -> bool:
         """Whether a row projection's call runs the fused copy-engine GEMM + reduce-scatter.
 
-        True iff the effective mode is ``"copy_engine"``, ``consumer`` is an FP8 block-scale
+        True iff the effective mode is ``"copy_engine"``, ``consumer`` is a biased FP8 block-scale
         row Linear on the DeepGEMM path (:func:`fp8_block_scale_prequant_ok`, over its
         ``K_local``), no LoRA is active (``lora_params`` falsy; an active LoRA needs the
         module's own forward), ``act`` is a bf16 tensor (the fused op quantizes it with the
@@ -1274,9 +1302,7 @@ class TokenShardedTP:
             return False
         if self.plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
             return False
-        if not fp8_block_scale_prequant_ok(consumer):
-            return False
-        if consumer.bias is None:
+        if not _ce_reduce_scatter_consumer_ok(consumer):
             return False
         if not (isinstance(act, torch.Tensor) and act.dtype == torch.bfloat16):
             return False
@@ -1285,12 +1311,15 @@ class TokenShardedTP:
             return True
         return not low_m.serves(act.reshape(-1, act.shape[-1]) if act.dim() > 2 else act)
 
-    def ce_gemm_reduce_scatter(self, consumer: Linear, act: torch.Tensor) -> torch.Tensor:
+    def ce_gemm_reduce_scatter(
+        self, consumer: Linear, act: torch.Tensor, *, input_is_padded: bool = False
+    ) -> torch.Tensor:
         """``consumer`` applied to all tokens and reduce-scattered to this rank's rows, fused.
 
         ``act`` is the row projection's bf16 input for all tokens (``[B, S, K_local]`` or
-        ``[B * S, K_local]``), zero-padded per sample (:meth:`pad_row_input`) and quantized
-        here with :func:`quantize_fp8_block`; the fused op
+        ``[B * S, K_local]``). Set ``input_is_padded=True`` to reuse the output of
+        :meth:`pad_row_input` (``[B * S_pad, K_local]``). The padded input is quantized
+        with :func:`quantize_fp8_block`. The fused op
         ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter`` runs the GEMM per destination
         rank, pushes each block with copy engines and reduces the landed partials in fp32 in
         source-rank order. Returns this rank's reduced ``[m, N]`` bf16 rows (the
@@ -1300,7 +1329,8 @@ class TokenShardedTP:
         :meth:`uses_ce_reduce_scatter`.
         """
         p = self.plan
-        x = quantize_fp8_block(self.pad_row_input(act))
+        padded = act if input_is_padded else self.pad_row_input(act)
+        x = quantize_fp8_block(padded)
         fp8, scale = self._check_fp8(x, "ce_gemm_reduce_scatter", rows=p.padded_rows)
         # Every destination adds the bias once, to source 0's block, inside its reduce: the
         # NCCL path folds it into rank 0's partial before the collective, which reaches every
@@ -1341,10 +1371,23 @@ class TokenShardedTP:
         # order; the state probes once (rank-agreed; on failure it warns once and stays off,
         # so the NCCL reduce-scatter is kept), starts the forward's slot sequence and sizes
         # its pool for the plan.
+        if plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
+            if self.reduce_scatter_mode == "copy_engine":
+                raise RuntimeError(
+                    f"tp_reduce_scatter_mode='copy_engine' requires at least "
+                    f"{MIN_CE_REDUCE_SCATTER_ROWS} rows per TP rank, got {plan.local_rows}. "
+                    "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
+                )
+            return
         state = self._ensure_rs_state()
         state.prepare(plan)
         if state.effective:
             self._validate_rs_consumers()
+        elif self.reduce_scatter_mode == "copy_engine":
+            raise RuntimeError(
+                f"tp_reduce_scatter_mode='copy_engine' cannot run: {state.reason}. "
+                "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
+            )
 
     def _validate_rs_consumers(self) -> None:
         # Once, after the weights are loaded: every row consumer the fused op will run must
@@ -1353,7 +1396,7 @@ class TokenShardedTP:
             return
         validate = _ce_rs_module().validate_fp8_block_row_consumer
         for consumer in self._rs_consumers:
-            if fp8_block_scale_prequant_ok(consumer):
+            if _ce_reduce_scatter_consumer_ok(consumer):
                 validate(consumer)
         self._rs_validated = True
 
@@ -1413,17 +1456,39 @@ class TokenShardedSequenceSharder(SequenceSharder):
         """Whether the pipeline must run every warm-up shape eagerly before it captures CUDA
         graphs: the copy-engine gather's and reduce-scatter's symmetric pools are sized by the
         forwards, grow-only, and cannot move once a graph holds their buffers."""
-        return (
-            self._tp.gather_mode == "copy_engine" or self._tp.reduce_scatter_mode == "copy_engine"
+        return self._tp.copy_engine_requested
+
+    @property
+    def ce_workspaces(self) -> tuple["CeWorkspace", ...]:
+        """Return the live gather and reduce-scatter workspaces."""
+        return tuple(
+            state.transport
+            for state in (self._tp._ce_state, self._tp._rs_state)
+            if state is not None and state.transport is not None
         )
 
     def close(self) -> None:
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
 
-    def graph_capture(self):
-        """Guard capture and first submission through the owning TP helper."""
+    def graph_capture(self, *_args: object, **_kwargs: object) -> AbstractContextManager[None]:
+        """Guard capture when the input shard plan is unknown."""
         return self._tp.graph_capture()
+
+    def graph_capture_for_block(
+        self, *_args: object, **_kwargs: object
+    ) -> AbstractContextManager[None]:
+        """Guard block capture with the plan already selected by the forward."""
+        return self._tp.graph_capture(plan=self._tp._plan)
+
+    def graph_capture_for_shape(
+        self, batch_size: int, seq_len: int
+    ) -> AbstractContextManager[None]:
+        """Resolve auto reduce-scatter eligibility before whole-model capture setup."""
+        plan = None
+        if self._tp.reduce_scatter_mode == "auto":
+            plan = self._tp._plan_for_shape(batch_size, seq_len)
+        return self._tp.graph_capture(plan=plan)
 
     def graph_replay(self):
         """Guard graph input copies and submission through the owning TP helper."""

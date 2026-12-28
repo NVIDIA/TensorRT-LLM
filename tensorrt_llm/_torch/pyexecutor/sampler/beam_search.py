@@ -411,13 +411,15 @@ def _beam_step_preprocess(
         # Drop the padding rows; the live beams are the leading ones.
         logits = logits[:, :beam_width_in, :]
     if temperature is not None and temperature != 0:
+        if logits.dtype != torch.float32:
+            logits = logits.to(torch.float32)
         logits = logits / max(temperature, 1e-5)
     softmax: Optional[torch.Tensor] = None
     if return_probs:
-        softmax = torch.softmax(logits, dim=-1)
+        softmax = torch.softmax(logits, dim=-1, dtype=torch.float32)
     assert batch_size == args.seq_slots.size(0)
 
-    return torch.log_softmax(logits, dim=-1), softmax, batch_size
+    return torch.log_softmax(logits, dim=-1, dtype=torch.float32), softmax, batch_size
 
 
 def _pad_next_tokens(next_tokens: torch.Tensor, store_width: int) -> torch.Tensor:
@@ -478,7 +480,7 @@ def _beam_candidate_stage2(
         # Candidate lengths are >= 1 by construction (active beams:
         # generated + 1; finished beams froze after generating at least one
         # token), so the power is always well-defined.
-        penalty_factor = cand_gen_lengths.to(per_beam_vals.dtype).pow(exponent)
+        penalty_factor = cand_gen_lengths.to(torch.float32).pow(exponent)
         keys = keys / penalty_factor.unsqueeze(-1)
     _, selected = _beam_topk(keys.view(batch_size, -1), beam_width_out)
     sorted_logprobs = per_beam_vals.view(batch_size, -1).gather(1, selected)
@@ -1258,7 +1260,8 @@ class BeamSearchStep:
         """Sample the group's logits rows, ``row_stride`` per request."""
         if self.temperature is not None:
             # Temperature is applied before the op slices the padding rows off,
-            # so it must cover every row the forward laid out.
+            # so it must cover every row the forward laid out. Dividing by
+            # float32 temperature promotes bf16/fp16 logits to float32 directly.
             temperature = self.temperature.repeat_interleave(self._row_stride).unsqueeze(-1)
             logits = logits / temperature
         return beam_search_sampling_batch_cba(

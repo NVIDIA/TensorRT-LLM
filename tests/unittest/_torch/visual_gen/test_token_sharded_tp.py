@@ -681,7 +681,7 @@ def test_gather_mode_plumbing(monkeypatch):
     """gather_mode defaults to the module constant (flippable before construction) and is
     validated; the NCCL mode never touches the copy-engine state."""
     assert token_sharded_tp.DEFAULT_GATHER_MODE == "nccl"
-    assert token_sharded_tp.GATHER_MODES == ("nccl", "copy_engine")
+    assert token_sharded_tp.GATHER_MODES == ("nccl", "auto", "copy_engine")
     tp = _fake_group_tp(monkeypatch)
     assert tp.gather_mode == "nccl" and tp.effective_gather_mode == "nccl"
     tp = _fake_group_tp(monkeypatch, gather_mode="copy_engine")
@@ -700,27 +700,24 @@ def test_gather_mode_plumbing(monkeypatch):
     assert warnings == []
 
 
-@pytest.mark.parametrize("gather_mode", ["nccl", "copy_engine"])
-@pytest.mark.parametrize("reduce_scatter_mode", ["nccl", "copy_engine"])
-@pytest.mark.parametrize("row_align", [1, 128])
-def test_from_model_config_reads_parallel_controls(
-    gather_mode, reduce_scatter_mode, row_align, monkeypatch
-):
+@pytest.mark.parametrize("gather_mode", ["nccl", "auto", "copy_engine"])
+@pytest.mark.parametrize("reduce_scatter_mode", ["nccl", "auto", "copy_engine"])
+def test_from_model_config_reads_parallel_controls(gather_mode, reduce_scatter_mode, monkeypatch):
     monkeypatch.setattr(token_sharded_tp.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(token_sharded_tp.dist, "get_rank", lambda group: 0)
     vgm = SimpleNamespace(tp_group_pg=_FAKE_GROUP, tp_rank=0, tp_control_group=object())
     parallel = ParallelConfig(
         tp_size=2,
         tp_layout="token_sharded",
-        gather_mode=gather_mode,
-        reduce_scatter_mode=reduce_scatter_mode,
-        row_align=row_align,
+        tp_gather_mode=gather_mode,
+        tp_reduce_scatter_mode=reduce_scatter_mode,
     )
     cfg = DiffusionModelConfig(parallel=parallel)
     cfg.visual_gen_mapping = vgm
     tp = TokenShardedTP.from_model_config(cfg)
     assert tp.gather_mode == gather_mode
     assert tp.reduce_scatter_mode == reduce_scatter_mode
+    row_align = 1 if gather_mode == reduce_scatter_mode == "nccl" else 64
     assert tp.row_align == row_align
     assert tp._control_group is vgm.tp_control_group
     # Exercise begin()'s plan creation while keeping the collective/probes out of this CPU test.
@@ -793,7 +790,7 @@ def test_copy_engine_lifecycle_probe_fallback(monkeypatch):
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     mod, warnings, validated = _fake_ce_module(monkeypatch, probe_ok=False)
     plan = TokenShardPlan.build(2, 8, 2, 0)
-    ts = simulated_helper(plan, gather_mode="copy_engine")
+    ts = simulated_helper(plan, gather_mode="auto")
     consumer = _fp8_block_linear()
     ts.note_consumer(consumer)  # at conversion, before any state exists
     ts.note_consumer(Linear(192, 128, bias=False, dtype=torch.bfloat16))  # K % 128 != 0
@@ -808,7 +805,7 @@ def test_copy_engine_lifecycle_probe_fallback(monkeypatch):
     ts.begin(2, 8)  # the next forward
     assert state.calls[1:] == [("prepare", 2, 8)]
     # A second helper of the same group (Wan2.2's second transformer) shares the state.
-    other = simulated_helper(plan, gather_mode="copy_engine")
+    other = simulated_helper(plan, gather_mode="auto")
     other.note_consumer(_fp8_block_linear(k=512))
     other.begin(2, 8)
     assert other._ce_state is state and state.ks == {256, 512}
@@ -820,6 +817,26 @@ def test_copy_engine_lifecycle_probe_fallback(monkeypatch):
     other.close()
     ts.close()
     assert state.calls.count(("close",)) == 1
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_explicit_copy_engine_rejects_unavailable_transport(monkeypatch, protocol):
+    _fake_ce_module(monkeypatch, probe_ok=False)
+    _fake_rs_module(monkeypatch, probe_ok=False)
+    plan = TokenShardPlan.build(2, 8, 2, 0)
+    helper = simulated_helper(plan, **{f"{protocol}_mode": "copy_engine"})
+
+    with pytest.raises(RuntimeError, match=f"tp_{protocol}_mode.*no symmetric memory"):
+        helper.begin(2, 8)
+
+
+def test_explicit_copy_engine_reduce_scatter_rejects_small_shards(monkeypatch):
+    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
+    plan = TokenShardPlan.build(2, 8, 2, 0)
+    helper = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+
+    with pytest.raises(RuntimeError, match="requires at least 8192 rows"):
+        helper.begin(2, 8)
 
 
 def test_copy_engine_lifecycle_effective(monkeypatch):
@@ -887,8 +904,8 @@ def test_copy_engine_probe_falls_back_on_gloo(monkeypatch):
     monkeypatch.setattr(token_sharded_tp.logger, "warning", lambda *msg: warnings.append(msg[0]))
     with _single_rank_gloo_group() as group:
         plan = TokenShardPlan.build(2, 8, 2, 0)
-        ts = simulated_helper(plan, gather_mode="copy_engine")
-        other = simulated_helper(plan, gather_mode="copy_engine")
+        ts = simulated_helper(plan, gather_mode="auto")
+        other = simulated_helper(plan, gather_mode="auto")
         ts.group, ts.group_name = group, group.group_name
         other.group, other.group_name = group, group.group_name
         try:
@@ -988,7 +1005,7 @@ def test_reduce_scatter_mode_plumbing(monkeypatch):
     """reduce_scatter_mode defaults to the module constant (flippable before construction), is
     validated and independent of gather_mode; the NCCL mode never touches the state."""
     assert token_sharded_tp.DEFAULT_REDUCE_SCATTER_MODE == "nccl"
-    assert token_sharded_tp.REDUCE_SCATTER_MODES == ("nccl", "copy_engine")
+    assert token_sharded_tp.REDUCE_SCATTER_MODES == ("nccl", "auto", "copy_engine")
     tp = _fake_group_tp(monkeypatch)
     assert tp.reduce_scatter_mode == "nccl" and tp.effective_reduce_scatter_mode == "nccl"
     tp = _fake_group_tp(monkeypatch, reduce_scatter_mode="copy_engine")
@@ -1107,7 +1124,7 @@ def test_ce_reduce_scatter_lifecycle_probe_fallback(monkeypatch):
     rs_mod, _, rs_validated = _fake_rs_module(monkeypatch, probe_ok=False, warnings=warnings)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     plan = TokenShardPlan.build(2, 8, 2, 0)
-    ts = simulated_helper(plan, gather_mode="copy_engine", reduce_scatter_mode="copy_engine")
+    ts = simulated_helper(plan, gather_mode="copy_engine", reduce_scatter_mode="auto")
     col, row = _fp8_block_linear(k=512), _fp8_row_linear()
     ts.note_consumer(col)
     ts.note_row_consumer(row)  # at conversion, before any state exists
@@ -1125,7 +1142,7 @@ def test_ce_reduce_scatter_lifecycle_probe_fallback(monkeypatch):
     ts.begin(2, 8)  # the next forward
     assert state.calls[1:] == [("prepare", 2, 8)]
     # A second helper of the same group (Wan2.2's second transformer) shares the state.
-    other = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+    other = simulated_helper(plan, reduce_scatter_mode="auto")
     other.note_row_consumer(_fp8_row_linear(k_local=512))
     other.begin(2, 8)
     assert other._rs_state is state and state.ks == {256, 512} and state.ns == {128}
@@ -1142,27 +1159,29 @@ def test_ce_reduce_scatter_lifecycle_probe_fallback(monkeypatch):
 
 
 def test_ce_reduce_scatter_lifecycle_effective(monkeypatch):
-    """An accepted probe validates the FP8 row consumers once (not the others) and engages the
-    rule; a rejected operand surfaces at begin()."""
+    """Validate eligible FP8 row consumers once and size the pool for their outputs."""
     rs_mod, warnings, validated = _fake_rs_module(monkeypatch, probe_ok=True)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     plan = TokenShardPlan.build(2, 8, 2, 0)
     ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
     fp8 = _fp8_row_linear()
+    bias_free_fp8 = _fp8_row_linear(n=512, bias=False)
     bf16 = _as_tp(Linear(256, 64, bias=False, dtype=torch.bfloat16), TensorParallelMode.ROW)
     ts.note_row_consumer(fp8)
+    ts.note_row_consumer(bias_free_fp8)
     ts.note_row_consumer(bf16)
     ts.begin(2, 8)
     assert ts.effective_reduce_scatter_mode == "copy_engine" and warnings == []
     assert validated == [fp8]
-    # Only the FP8 block-scale row consumer's N sizes the pool; the bf16 one hands over its
-    # K_local alone (it can never engage, so its N must not inflate the symmetric slot).
+    # Only the biased FP8 row consumer's output width sizes the pool.
     state = rs_mod.registry["simulated"]
     assert state.ks == {256} and state.ns == {128}
     ts.begin(2, 8)
     assert validated == [fp8]  # once
     x = torch.zeros(16, 256, dtype=torch.bfloat16)
-    assert ts.uses_ce_reduce_scatter(fp8, x) and not ts.uses_ce_reduce_scatter(bf16, x)
+    assert ts.uses_ce_reduce_scatter(fp8, x)
+    assert not ts.uses_ce_reduce_scatter(bias_free_fp8, x)
+    assert not ts.uses_ce_reduce_scatter(bf16, x)
     ts.close()
     assert rs_mod.registry == {}
 
@@ -1357,10 +1376,12 @@ def test_needs_eager_warmup_covers_both_copy_engine_modes():
     """The pipeline's eager warm-up pass runs when either copy-engine mode is configured (both
     pools are sized by the forwards), not in the NCCL modes."""
     plan = TokenShardPlan.build(2, 8, 2, 0)
-    for gather_mode, reduce_scatter_mode in itertools.product(("nccl", "copy_engine"), repeat=2):
+    for gather_mode, reduce_scatter_mode in itertools.product(
+        ("nccl", "auto", "copy_engine"), repeat=2
+    ):
         ts = simulated_helper(plan, gather_mode, reduce_scatter_mode)
         sharder = TokenShardedSequenceSharder(ts)
-        expected = "copy_engine" in (gather_mode, reduce_scatter_mode)
+        expected = gather_mode != "nccl" or reduce_scatter_mode != "nccl"
         assert sharder.needs_eager_warmup is expected, (gather_mode, reduce_scatter_mode)
 
 
@@ -1372,8 +1393,8 @@ def test_ce_reduce_scatter_probe_falls_back_on_gloo(monkeypatch):
     monkeypatch.setattr(token_sharded_tp.logger, "warning", lambda *msg: warnings.append(msg[0]))
     with _single_rank_gloo_group() as group:
         plan = TokenShardPlan.build(2, 8, 2, 0)
-        ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
-        other = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+        ts = simulated_helper(plan, reduce_scatter_mode="auto")
+        other = simulated_helper(plan, reduce_scatter_mode="auto")
         ts.group, ts.group_name = group, group.group_name
         other.group, other.group_name = group, group.group_name
         try:

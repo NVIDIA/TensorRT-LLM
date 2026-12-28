@@ -4879,8 +4879,17 @@ class KvCacheCreator:
             # configured cold-page provider against the unstripped config so estimation's
             # stripped offload budgets do not suppress a tier-dependent codec factory.
             if not self._cold_page_codec_provider_built:
-                self._cold_page_codec_provider = model_codec(
+                provider = model_codec(
                     getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                if (isinstance(provider, KVCacheCompressionManager) and
+                        not provider.cold_page_codec_supports_disagg_generation
+                        and self._is_disagg
+                        and _disagg_role(self._llm_args) == "generation"):
+                    logger.warning(
+                        f"Skipping {provider.config.algorithm} cold-page codec on a "
+                        "disaggregated generation worker")
+                    provider = None
+                self._cold_page_codec_provider = provider
                 self._cold_page_codec_provider_built = True
             return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":

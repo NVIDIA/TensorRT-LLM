@@ -3087,6 +3087,9 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    #: Model codecs that need metadata from local writes can opt out of pages
+    #: received by a disaggregated generation worker.
+    cold_page_codec_supports_disagg_generation = True
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
     #: settings start producing different bytes, so a store shared across

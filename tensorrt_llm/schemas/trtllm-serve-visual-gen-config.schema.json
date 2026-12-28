@@ -677,14 +677,11 @@
         {
           "else": {
             "properties": {
-              "gather_mode": {
+              "tp_gather_mode": {
                 "const": "nccl"
               },
-              "reduce_scatter_mode": {
+              "tp_reduce_scatter_mode": {
                 "const": "nccl"
-              },
-              "row_align": {
-                "const": 1
               }
             }
           },
@@ -818,17 +815,6 @@
           "title": "Cfg Size",
           "type": "integer"
         },
-        "gather_mode": {
-          "default": "nccl",
-          "description": "Token-sharded TP input gather backend: 'nccl' or 'copy_engine'. The copy-engine path overlaps FP8 block-scale projection GEMMs with gathers and falls back to NCCL when unavailable. Non-default values require tp_layout='token_sharded'.",
-          "enum": [
-            "nccl",
-            "copy_engine"
-          ],
-          "status": "prototype",
-          "title": "Gather Mode",
-          "type": "string"
-        },
         "parallel_vae_size": {
           "default": 1,
           "description": "Number of ranks used for VAE parallelism. 1 disables parallel VAE.",
@@ -847,31 +833,12 @@
           "title": "Parallel Vae Split Dim",
           "type": "string"
         },
-        "reduce_scatter_mode": {
-          "default": "nccl",
-          "description": "Token-sharded TP output reduction backend: 'nccl' or 'copy_engine', independent of gather_mode. The copy-engine path overlaps eligible FP8 row GEMMs with transfers and falls back to NCCL when unavailable or below its crossover threshold. Non-default values require tp_layout='token_sharded'.",
-          "enum": [
-            "nccl",
-            "copy_engine"
-          ],
-          "status": "prototype",
-          "title": "Reduce Scatter Mode",
-          "type": "string"
-        },
         "ring_size": {
           "default": 1,
           "description": "Ring Attention sequence-parallel degree. The sequence is sharded across ring_size GPUs and K/V blocks stream around the ring. Mutually exclusive with attn2d_size > (1, 1); combinable with ulysses_size.",
           "minimum": 1,
           "status": "prototype",
           "title": "Ring Size",
-          "type": "integer"
-        },
-        "row_align": {
-          "default": 1,
-          "description": "Token-sharded TP row alignment: pad each sample so every rank's row count is a multiple of this positive integer. Larger values can increase padding and workspace use. Values other than 1 require tp_layout='token_sharded'.",
-          "minimum": 1,
-          "status": "prototype",
-          "title": "Row Align",
           "type": "integer"
         },
         "text_encoder_tp_size": {
@@ -881,6 +848,18 @@
           "status": "prototype",
           "title": "Text Encoder Tp Size",
           "type": "integer"
+        },
+        "tp_gather_mode": {
+          "default": "nccl",
+          "description": "Token-sharded TP input gather backend for eligible FP8 block-scale projections. 'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, and 'copy_engine' raises if the copy-engine backend is unavailable. Non-default values require tp_layout='token_sharded'.",
+          "enum": [
+            "nccl",
+            "auto",
+            "copy_engine"
+          ],
+          "status": "prototype",
+          "title": "Tp Gather Mode",
+          "type": "string"
         },
         "tp_layout": {
           "anyOf": [
@@ -899,6 +878,18 @@
           "description": "Activation layout between TP projections: 'replicated' (all-reduce TP; the default when unset) or 'token_sharded' (each TP rank holds 1/tp_size of the tokens; each all-reduce becomes a reduce-scatter plus an all-gather). 'token_sharded' requires tp_size > 1 and no ulysses/ring/attn2d.",
           "status": "prototype",
           "title": "Tp Layout"
+        },
+        "tp_reduce_scatter_mode": {
+          "default": "nccl",
+          "description": "Token-sharded TP output reduction backend for eligible FP8 block-scale projections. 'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, and 'copy_engine' raises if the backend is unavailable or the shard is below the row threshold. Non-default values require tp_layout='token_sharded'.",
+          "enum": [
+            "nccl",
+            "auto",
+            "copy_engine"
+          ],
+          "status": "prototype",
+          "title": "Tp Reduce Scatter Mode",
+          "type": "string"
         },
         "tp_size": {
           "default": 1,

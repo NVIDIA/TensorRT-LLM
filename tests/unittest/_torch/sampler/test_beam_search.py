@@ -1764,6 +1764,105 @@ def test_beam_search_cba_insert_and_slots() -> None:
                                    rtol=1e-5,
                                    atol=1e-5)
 
+    # Non-fp32 logits (bf16/fp16) must promote to float32 inside beam search so
+    # cum_log_probs, CBA scores, and returned softmax stay float32 and match fp32.
+    for lowp_dtype in (torch.bfloat16, torch.float16):
+        m_low = _make_cba_metadata(max_batch=1,
+                                   K=K,
+                                   attn_len=10,
+                                   snap_len=6,
+                                   seq_len=seq_len,
+                                   prompt_len=prompt,
+                                   end_id=end_id,
+                                   batch=1)
+        for b in range(K):
+            m_low.cache_indirection[0, b, :] = b
+            m_low.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        m_low.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+        low_logits = logits.to(lowp_dtype)
+        low_tokens, low_softmax = beam_search_sampling_batch_cba(
+            logits=low_logits,
+            beam_width_in=K,
+            beam_width_out=K,
+            beam_search_args=m_low,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=1.0,
+            return_probs=True,
+        )
+        assert low_softmax is not None and low_softmax.dtype == torch.float32
+        assert m_low.cum_log_probs.dtype == torch.float32
+        assert m_low.cba.cba_cum_log_probs.dtype == torch.float32
+        assert low_tokens[0].tolist() == tokens[0].tolist()
+        torch.testing.assert_close(m_low.cum_log_probs[0],
+                                   m.cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(m_low.cba.cba_cum_log_probs[0],
+                                   m.cba.cba_cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+    # Verify float16 logits promote to float32 before non-unit temperature division
+    # (dividing [60000, 59968] by 0.5 in float16 would overflow to inf/NaN).
+    fp16_overflow_logits = torch.full((K, vocab), -100.0, dtype=torch.float16)
+    fp16_overflow_logits[0, end_id] = 60000.0
+    fp16_overflow_logits[0, 1] = 59968.0
+    fp16_overflow_logits[1, 2] = 60000.0
+    m_fp16_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    m_fp32_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    for meta_t in (m_fp16_t, m_fp32_t):
+        for b in range(K):
+            meta_t.cache_indirection[0, b, :] = b
+            meta_t.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        meta_t.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+    tok_fp16_t, prob_fp16_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits,
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp16_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    tok_fp32_t, prob_fp32_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits.float(),
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp32_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    assert prob_fp16_t is not None and torch.isfinite(prob_fp16_t).all()
+    assert torch.isfinite(m_fp16_t.cum_log_probs[0]).all()
+    assert tok_fp16_t[0].tolist() == tok_fp32_t[0].tolist()
+    torch.testing.assert_close(m_fp16_t.cum_log_probs[0],
+                               m_fp32_t.cum_log_probs[0],
+                               atol=1e-4,
+                               rtol=1e-4)
+    torch.testing.assert_close(prob_fp16_t, prob_fp32_t, atol=1e-4, rtol=1e-4)
+
 
 @_kernel_test
 @pytest.mark.parametrize("early_stopping, expect_done", [(0, True), (2, False)])

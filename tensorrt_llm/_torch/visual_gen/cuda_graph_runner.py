@@ -111,6 +111,11 @@ KeyPart: TypeAlias = Tuple[str | _TensorKeyName, Hashable]
 # Full CUDA graph cache key, stored as a tuple so it can be used as a dict key.
 KeyType: TypeAlias = Tuple[KeyPart, ...]
 ReplayGuard: TypeAlias = Callable[[], contextlib.AbstractContextManager[None]]
+CaptureGuard: TypeAlias = Callable[..., contextlib.AbstractContextManager[None]]
+
+
+def _no_capture_guard(*_args: object, **_kwargs: object) -> contextlib.AbstractContextManager[None]:
+    return contextlib.nullcontext()
 
 
 class ExtraKeyFn(Protocol):
@@ -189,7 +194,7 @@ class CUDAGraphRunner:
         self._extra_key_fns: Dict[str, ExtraKeyFn] = {}
         self._extra_key_capture_limits: Dict[str, int] = {}
         self._replay_guard: ReplayGuard = contextlib.nullcontext
-        self._capture_guard: ReplayGuard = contextlib.nullcontext
+        self._capture_guard: CaptureGuard = _no_capture_guard
         self._warned_max_graphs: bool = False
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
@@ -427,7 +432,7 @@ class CUDAGraphRunner:
         fn,
         *,
         replay_guard: Optional[ReplayGuard] = None,
-        capture_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[CaptureGuard] = None,
     ):
         """Wrap a callable with CUDA graph capture/replay.
 
@@ -439,7 +444,7 @@ class CUDAGraphRunner:
         """
 
         self._replay_guard = replay_guard or contextlib.nullcontext
-        self._capture_guard = capture_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or _no_capture_guard
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -451,7 +456,7 @@ class CUDAGraphRunner:
             if key not in self.graphs:
                 if not self.allow_capture or not self._within_capture_limits(key):
                     return fn(*args, **kwargs)
-                with self._capture_guard():
+                with self._capture_guard(*args, **kwargs):
                     self.capture(key, fn, args, kwargs)
                     return self.replay(key, args, kwargs)
             else:
@@ -709,10 +714,10 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         fn,
         *,
         replay_guard: Optional[ReplayGuard] = None,
-        capture_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[CaptureGuard] = None,
     ):
         self._replay_guard = replay_guard or contextlib.nullcontext
-        self._capture_guard = capture_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or _no_capture_guard
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -789,7 +794,7 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
                     bound = inspect.BoundArguments(self._signature, tree_unflatten(rebuilt, spec))
                     return fn(*bound.args, **bound.kwargs)
 
-                with self._capture_guard():
+                with self._capture_guard(*args, **kwargs):
                     return self.capture(key, call_with_tensors, tensors, {})
             call = self._forward_context.current()
             if call is not None:
@@ -819,6 +824,10 @@ def wrap_blocks_with_cuda_graphs(
         shared_pool = SharedGraphPool()
     # Weak, so clearing the runners releases the buffers.
     block_outputs: "weakref.WeakValueDictionary[int, torch.Tensor]" = weakref.WeakValueDictionary()
+    sharder = getattr(model, "sharder", None)
+    capture_guard = getattr(sharder, "graph_capture_for_block", None) or getattr(
+        sharder, "graph_capture", None
+    )
 
     runners: Dict[str, BlockCUDAGraphRunner] = {}
     for block_attr in block_attrs:
@@ -836,8 +845,8 @@ def wrap_blocks_with_cuda_graphs(
             )
             block.forward = runner.wrap(
                 block.forward,
-                replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
-                capture_guard=getattr(getattr(model, "sharder", None), "graph_capture", None),
+                replay_guard=getattr(sharder, "graph_replay", None),
+                capture_guard=capture_guard,
             )
             runners[runner_name] = runner
     return runners

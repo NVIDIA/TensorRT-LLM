@@ -349,9 +349,31 @@ if TYPE_CHECKING:
     from .cache import CacheAccelerator
     from .config import DiffusionModelConfig, DiffusionPipelineConfig
     from .executor import DiffusionRequest
+    from .parallel.token_sharded_ce_workspace import CeWorkspace
     from .sleep import SleepRestoreMode
     from .slot_pool import DeliverySlot
     from .ulysses_ce_context import HeadChunkedUlysses
+
+
+def token_sharded_ce_workspaces(pipeline: "BasePipeline") -> tuple["CeWorkspace", ...]:
+    """Visit each live TP workspace once in transformer order."""
+    parallel = getattr(getattr(pipeline, "pipeline_config", None), "parallel", None)
+    if not getattr(parallel, "token_sharded_tp", False):
+        return ()
+    return tuple(
+        dict.fromkeys(
+            workspace
+            for _, model in pipeline.transformer_quant_models()
+            for workspace in getattr(getattr(model, "sharder", None), "ce_workspaces", ())
+        )
+    )
+
+
+def request_ce_use_count(pipeline: "BasePipeline") -> int:
+    """Return the number of CE submissions used for request failure agreement."""
+    return getattr(pipeline, "ulysses_ce_use_count", 0) + getattr(
+        pipeline, "token_sharded_ce_use_count", 0
+    )
 
 
 class _PipelineUlyssesCEContext:
@@ -504,6 +526,11 @@ class BasePipeline(nn.Module):
         context = getattr(self, "_ulysses_ce_context", None)
         return context.ce_use_count if isinstance(context, _PipelineUlyssesCEContext) else 0
 
+    @property
+    def token_sharded_ce_use_count(self) -> int:
+        """Count submissions across the shared TP workspaces and quant variants."""
+        return sum(workspace.ce_use_count for workspace in token_sharded_ce_workspaces(self))
+
     def run_session_call(
         self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool
     ) -> Any:
@@ -522,7 +549,7 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         held = []
-        ce_uses_before = getattr(self, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(self)
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
                 held.append((runner, runner.allow_capture))
@@ -539,12 +566,12 @@ class BasePipeline(nn.Module):
                         scope.escape(keep)
                     return result
         except Exception as exc:
-            if getattr(self, "ulysses_ce_use_count", 0) != ce_uses_before:
+            if request_ce_use_count(self) != ce_uses_before:
                 from .parallel.ce_transport import CeTransportUnrecoverableError
 
                 if not isinstance(exc, CeTransportUnrecoverableError):
                     raise CeTransportUnrecoverableError(
-                        "A pipeline call failed after Ulysses CE began; restart the process group."
+                        "A pipeline call failed after copy-engine communication began; restart the process group."
                     ) from exc
             raise
         finally:
@@ -898,10 +925,12 @@ class BasePipeline(nn.Module):
             )
             model.register_cuda_graph_extra_key_fns(runner)
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
+            sharder = getattr(model, "sharder", None)
             model.forward = runner.wrap(
                 model.forward,
-                replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
-                capture_guard=getattr(getattr(model, "sharder", None), "graph_capture", None),
+                replay_guard=getattr(sharder, "graph_replay", None),
+                capture_guard=getattr(model, "cuda_graph_capture_guard", None)
+                or getattr(sharder, "graph_capture", None),
             )
             self._cuda_graph_runners[name] = runner
 
@@ -2491,10 +2520,9 @@ class BasePipeline(nn.Module):
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
         self._clear_attention_metadata_caches()
-        # Token-sharded TP: release the group's copy-engine gather state (after the graphs
-        # that captured its buffers) through the model's sharder.
-        for name in self.transformer_components:
-            sharder = getattr(getattr(self, name, None), "sharder", None)
+        # Release copy-engine state for each quant variant after clearing its graphs.
+        for _, model in self.transformer_quant_models():
+            sharder = getattr(model, "sharder", None)
             close = getattr(sharder, "close", None)
             if close is not None:
                 close()

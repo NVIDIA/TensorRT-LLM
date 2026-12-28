@@ -117,6 +117,7 @@ def test_workspace_completion_precedes_slot_reuse():
     workspace.done(0)
     workspace.open(1, [(1, 1)])
     workspace.done(1)
+    assert workspace.ce_use_count == 2
     assert ce.events == [
         ("open", ((1, 0),)),
         "completion fence",
@@ -128,19 +129,20 @@ def test_workspace_completion_precedes_slot_reuse():
 
 
 @pytest.mark.parametrize("recoverable", [False, True])
-def test_workspace_recovers_before_next_boundary(recoverable):
+def test_workspace_recovers_at_collective_checkpoint(recoverable):
     workspace, ce = _workspace()
     ce.recoverable = recoverable
     workspace.open(0, [(1, 0)])
     workspace.reset()
     assert ce.events == [("open", ((1, 0),)), "interrupted"]
     if recoverable:
+        workspace.drain()
         workspace.open(1, [(1, 1)])
         workspace.done(1)
         assert ce.events[-3:] == ["recover", ("open", ((1, 1),)), "completion fence"]
     else:
         with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
-            workspace.open(1, [(1, 1)])
+            workspace.drain()
         assert ce.events[-1] == "recover"
         assert not any(workspace._in_flight)
 
@@ -215,7 +217,8 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     state_type = CeGatherState if protocol == "gather" else CeReduceScatterState
     state = state_type(object(), "workspace-test")
     state.transport, state.ce, state.pool = workspace, workspace.ce, workspace.pool
-    state._probed = state._available = state.effective = True
+    state._probe_status = "complete"
+    state._available = state.effective = True
     monkeypatch.setattr(state_type, "_registry", {state.group_name: state})
     tp = tp_module.TokenShardedTP.__new__(tp_module.TokenShardedTP)
     tp.group_name = state.group_name
@@ -227,6 +230,43 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     return tp, state
 
 
+def test_pipeline_visits_shared_workspaces_once(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, token_sharded_ce_workspaces
+
+    workspace, _ = _workspace()
+    tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
+    models = [
+        (name, SimpleNamespace(sharder=TokenShardedSequenceSharder(tp)))
+        for name in ("transformer_quantized", "transformer_bf16")
+    ]
+    pipeline = SimpleNamespace(
+        pipeline_config=SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True)),
+        transformer_quant_models=lambda: iter(models),
+    )
+    assert token_sharded_ce_workspaces(pipeline) == (workspace,)
+    count = BasePipeline.token_sharded_ce_use_count.fget
+    assert count(pipeline) == 0
+    phases = []
+
+    def agree(states, local, group):
+        phases.append(local.phase)
+        states[:] = [local] * len(states)
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", agree)
+
+    for current in token_sharded_ce_workspaces(pipeline):
+        current.drain()
+    tp.before_forward(None, ())
+    for slot in (0, 1):
+        with workspace.boundary(slot):
+            workspace.open(slot, [])
+    with workspace.graph_replay():
+        pass
+    assert phases == ["drain"]
+    assert count(pipeline) == 2
+
+
 @pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
 def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch, protocol: str):
     workspace, ce = _workspace()
@@ -234,11 +274,11 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     workspace.open(0, [])
     workspace.reset()
     ce.recoverable = False
-    # prepare() drains before the fused op's fallback handlers run.
+    # The old forward must be recovered at a collective checkpoint before reuse.
     with pytest.raises(ws.CeRestartRequiredError, match="restart the process group") as caught:
         state.prepare(SimpleNamespace(local_rows=4))
-    assert not isinstance(caught.value, Exception)
-    assert ce.events.count("recover") == 1
+    assert isinstance(caught.value, ws.CeTransportUnrecoverableError)
+    assert "recover" not in ce.events
 
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("fatal workspaces must not enter another collective or release their pool")
@@ -248,7 +288,7 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     for retry in (lambda: state.prepare(None), lambda: tp.before_forward(None, ()), tp.close):
         with pytest.raises(ws.CeRestartRequiredError, match="restart the process group"):
             retry()
-    assert not ce.pool.released and ce.events.count("recover") == 1
+    assert not ce.pool.released and "recover" not in ce.events
 
 
 @pytest.mark.parametrize(
@@ -379,7 +419,15 @@ def test_model_checks_recovery_before_cached_graph_replay(
     runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
     runner.static_inputs[key] = ([static], {})
     runner.graph_outputs[key] = static
+    state_agreements = []
+
+    def agree(states, local, group):
+        state_agreements.append(local.phase)
+        states[:] = [local] * len(states)
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", agree)
     assert model(tensor) is static
+    assert state_agreements == []
     assert ce.events[-1] == "replay" and torch.equal(static, tensor)
     assert workspace._replays == 1
 
@@ -395,11 +443,15 @@ def test_model_checks_recovery_before_cached_graph_replay(
         monkeypatch.setattr(ws.dist, "all_gather_object", mixed)
     tensor.fill_(2)
     if outcome == "recover":
+        workspace.drain()
         model(tensor)
+        assert state_agreements == ["drain"]
         assert ce.events[-2:] == ["recover", "replay"]
         assert torch.equal(static, tensor)
         tp.close()
     else:
+        with pytest.raises(ws.CeRestartRequiredError):
+            workspace.drain()
         with pytest.raises(ws.CeRestartRequiredError):
             model(tensor)
         assert ce.events.count("replay") == 1
@@ -432,23 +484,29 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
     rs_workspace, _ = _workspace()
     rs_tp, _ = _tp_with_workspace(monkeypatch, "reduce_scatter", rs_workspace)
+    tp.reduce_scatter_mode = rs_tp.reduce_scatter_mode
     tp._rs_state = rs_tp._rs_state
+
+    def capture_guard(*_args: object, **_kwargs: object):
+        return tp.graph_capture()
+
     if blockwise:
         model = torch.nn.Module()
         model.blocks = torch.nn.ModuleList([torch.nn.Identity()])
-        model.sharder = SimpleNamespace(
-            graph_replay=tp.graph_replay, graph_capture=tp.graph_capture
-        )
+        model.sharder = SimpleNamespace(graph_replay=tp.graph_replay, graph_capture=capture_guard)
         runner = wrap_blocks_with_cuda_graphs(model, ["blocks"])["transformer.blocks.0"]
         forward = model.blocks[0]
     else:
         runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
         forward = runner.wrap(
-            lambda x: x, replay_guard=tp.graph_replay, capture_guard=tp.graph_capture
+            lambda x: x, replay_guard=tp.graph_replay, capture_guard=capture_guard
         )
     first_capture = failure_at.startswith("capture_") or failure_at == "first_submit"
     if failure_at in ("capture_init", "capture_uninitialized"):
-        tp._ce_state.transport = tp._rs_state.transport = None
+        for state in (tp._ce_state, tp._rs_state):
+            state.transport = None
+            state._probe_status = "pending"
+            state._available = state.effective = False
     failing = first_capture
     error = (
         KeyboardInterrupt("submission interrupted")
@@ -498,6 +556,7 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     forward(torch.ones(4))
     submitted = workspace._replays
     assert submitted == rs_workspace._replays == ce.events.count("replay") > 0
+    assert workspace.ce_use_count == rs_workspace.ce_use_count == submitted
     assert not workspace._needs_recovery  # replay does not execute the captured Python body
     failing = True
     if failure_at == "copy":
@@ -514,6 +573,127 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
         with pytest.raises(ws.CeRestartRequiredError):
             current.drain()
     assert workspace._replays == submitted
+
+
+@pytest.mark.parametrize(
+    "gather,reduce_scatter",
+    [
+        ("declined", "nccl"),
+        ("nccl", "declined"),
+        ("declined", "declined"),
+        ("pending", "declined"),
+        ("declined", "pending"),
+    ],
+)
+def test_graph_capture_failure_after_ce_probe_declines(
+    monkeypatch: pytest.MonkeyPatch, gather: str, reduce_scatter: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(ws.CeTransport, "create", lambda *args: None)
+    group = SimpleNamespace(group_name="capture-fallback-test")
+    tp = TokenShardedTP(
+        group,
+        gather_mode="nccl" if gather == "nccl" else "auto",
+        reduce_scatter_mode="nccl" if reduce_scatter == "nccl" else "auto",
+    )
+    error = RuntimeError("injected capture failure")
+    try:
+        for outcome, ensure_state in (
+            (gather, tp._ensure_ce_state),
+            (reduce_scatter, tp._ensure_rs_state),
+        ):
+            if outcome == "declined":
+                assert not ensure_state().probe_once(min_channels=3, what="test")
+        if "pending" in (gather, reduce_scatter):
+            with pytest.raises(ws.CeRestartRequiredError) as caught, tp.graph_capture():
+                raise error
+            assert caught.value.__cause__ is error
+        else:
+            with pytest.raises(RuntimeError) as caught, tp.graph_capture():
+                raise error
+            assert caught.value is error
+    finally:
+        tp.close()
+
+
+@pytest.mark.parametrize(
+    "below_threshold,gather_mode,restart_required",
+    [(True, "nccl", False), (False, "nccl", True), (True, "auto", True)],
+)
+def test_auto_reduce_scatter_capture_oom_before_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+    below_threshold: bool,
+    gather_mode: str,
+    restart_required: bool,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
+        MIN_CE_REDUCE_SCATTER_ROWS,
+        TokenShardedSequenceSharder,
+        TokenShardedTP,
+    )
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        ws.dist,
+        "all_gather_object",
+        lambda out, obj, group: out.__setitem__(slice(None), [obj, obj]),
+    )
+    probes = []
+
+    def decline_transport(*args: object) -> None:
+        probes.append(args)
+
+    monkeypatch.setattr(ws.CeTransport, "create", decline_transport)
+    group = SimpleNamespace(group_name="auto-rs-capture-test")
+    tp = TokenShardedTP(group, gather_mode=gather_mode, reduce_scatter_mode="auto")
+    model = WanTransformer3DModel.__new__(WanTransformer3DModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(patch_size=(1, 2, 2))
+    model.sharder = TokenShardedSequenceSharder(tp)
+    model.register_forward_pre_hook(tp.before_forward)
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    model.forward = runner.wrap(model.forward, capture_guard=model.cuda_graph_capture_guard)
+
+    rows = MIN_CE_REDUCE_SCATTER_ROWS - int(below_threshold)
+    # Pad the odd token count across two TP ranks. At the threshold, CE can run.
+    seq_len = 2 * rows - 1
+    latent = torch.empty(1, 1, 1, 2, seq_len * 2)
+    error = torch.OutOfMemoryError("injected capture input clone failure")
+    original_clone = torch.Tensor.clone
+
+    def clone(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if tensor is latent:
+            raise error
+        return original_clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", clone)
+    try:
+        with pytest.raises(
+            ws.CeRestartRequiredError if restart_required else type(error)
+        ) as caught:
+            model(hidden_states=latent)
+        assert (caught.value.__cause__ if restart_required else caught.value) is error
+        assert tp._rs_state is not None and tp._rs_state.transport is None
+        assert not probes
+
+        if not restart_required:
+            tp.begin(1, seq_len)
+            assert not probes
+            tp.begin(1, 2 * MIN_CE_REDUCE_SCATTER_ROWS)
+            assert len(probes) == 1
+    finally:
+        tp.close()
 
 
 @pytest.mark.parametrize("state_exists", [False, True])
@@ -720,6 +900,7 @@ def test_fused_paths_preserve_interrupt_and_clear_slots(
     assert workspace._boundary is None and workspace._needs_recovery
     assert "completion fence" not in ce.events
     failing = False
+    workspace.drain()
     run()
     assert ce.events[-3:] == ["recover", ("open", ((1, 0),)), "completion fence"]
     assert not any(workspace._in_flight) and not workspace._needs_recovery
@@ -858,13 +1039,15 @@ def test_workspace_growth_discards_views():
     assert new is not old
 
 
-@pytest.mark.parametrize("interruption", [None, "eager", "capture"])
-def test_state_uses_collective_transport_factory(monkeypatch, interruption):
+@pytest.mark.parametrize("case", ["normal", "eager", "capture", "unsupported_peer", "setup_failed"])
+def test_state_uses_collective_transport_factory(monkeypatch, case):
     ce = _Transport()
     calls = []
 
     class State(ws.CeState):
         def _make_transport(self):
+            if case == "setup_failed":
+                raise RuntimeError("injected local setup failure")
             self.transport = ws.CeWorkspace(self.ce, 2, 0, torch.device("cpu"), slots=2)
 
     def create(group, device, min_channels):
@@ -875,28 +1058,50 @@ def test_state_uses_collective_transport_factory(monkeypatch, interruption):
     monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(ws.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(ws.CeTransport, "create", create)
+    monkeypatch.setattr(ws.torch.cuda, "get_device_capability", lambda device: (10, 0))
+
+    def agree_capability(results, local_supported, *, group):
+        assert local_supported
+        results[:] = [local_supported, case != "unsupported_peer"]
+
     group = SimpleNamespace(group_name="test")
     state = State(group, "test")
-    assert state.probe_once(min_channels=3, what="gather")
-    assert state.probe_once(min_channels=3, what="gather")
+    supported = case != "unsupported_peer"
+    with monkeypatch.context() as probe:
+        probe.setattr(ws.dist, "all_gather_object", agree_capability)
+        if case == "setup_failed":
+            with pytest.raises(RuntimeError, match="injected local setup failure"):
+                state.probe_once(min_channels=3, what="gather")
+            assert state.may_have_live_transport
+            assert not state.probe_once(min_channels=3, what="gather")
+            assert ce.pool.released and state.transport is state.ce is state.pool is None
+            assert len(calls) == 1
+            return
+        assert state.probe_once(min_channels=3, what="gather") is supported
+        assert state.probe_once(min_channels=3, what="gather") is supported
     assert calls == [(group, torch.device("cpu"), 3)]
+    assert state.may_have_live_transport is supported
+    if not supported:
+        assert "SM100-family GPUs" in state.reason
+        assert ce.pool.released and state.transport is state.ce is state.pool is None
+        return
     assert state.transport.ce is ce and state.pool is ce.pool
     State.register(state)
     workspace = state.transport
     workspace._reserve(512, 2, 3)
     workspace.view((0, "payload"), lambda: torch.ones(8))
-    if interruption is not None:
-        monkeypatch.setattr(ws, "_is_capturing", lambda: interruption == "capture")
+    if case != "normal":
+        monkeypatch.setattr(ws, "_is_capturing", lambda: case == "capture")
         workspace.open(0, [(1, 0)])
         workspace.reset()
         monkeypatch.setattr(ws, "_is_capturing", lambda: False)
-        ce.recoverable = interruption == "eager"
+        ce.recoverable = case == "eager"
     State.release("test")
     assert ce.pool.released and not workspace._views
     assert state._closed and state.transport is state.ce is state.pool is None
     with pytest.raises(KeyError):
         State.get("test")
-    assert ("recover" in ce.events) == (interruption == "eager")
+    assert ("recover" in ce.events) == (case == "eager")
     state.close()
     State.release("test")
 

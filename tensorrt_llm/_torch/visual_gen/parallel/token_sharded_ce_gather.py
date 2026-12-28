@@ -405,9 +405,8 @@ class CeAllGather(CeWorkspace):
         """Push this rank's rows into every peer's slot ``slot`` and raise the ready flags.
 
         ``x_fp8`` is ``[m, K]`` float8_e4m3fn, ``x_sf`` its ``(m, P)`` int32 packed scales in any
-        stride layout (re-strided with one small copy when not MN-major). Eager calls agree on
-        workspace state before enqueueing; capture only enqueues. The host checks come first,
-        so a refusal leaves the slot idle; the boundary is open (the
+        stride layout (re-strided with one small copy when not MN-major). Local checks come
+        before device submissions. The boundary is open (the
         ready flags owed, a capture noted) before the first copy is enqueued.
         """
         self._check_slot(slot)
@@ -545,7 +544,7 @@ class CeGatherState(CeState):
             return
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
-            self.reason = "shape exceeds captured CE gather capacity; using NCCL for this shape"
+            self.reason = "shape exceeds captured CE gather capacity"
             return
         if _is_capturing():
             raise RuntimeError(
@@ -562,7 +561,7 @@ class CeGatherState(CeState):
     def begin_forward(self) -> None:
         """Start a forward: the previous boundary chain must be complete; slots restart at 0."""
         if self.transport is not None:
-            self.transport.drain()
+            self.transport.require_ready()
         self._counter = 0
 
     def next_slot(self) -> int:

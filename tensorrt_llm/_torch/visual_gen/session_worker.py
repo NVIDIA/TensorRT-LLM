@@ -20,7 +20,11 @@ import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
-from tensorrt_llm._torch.visual_gen.pipeline import AdvanceResult, SessionCapabilities
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    AdvanceResult,
+    SessionCapabilities,
+    request_ce_use_count,
+)
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
     ControlType,
@@ -136,7 +140,7 @@ class SessionWorker:
         what = f"session {req.request_id} open"
         pipeline_state, outcome, error = None, None, None
         pipeline = self.executor.pipeline
-        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(pipeline)
         try:
             with torch.inference_mode():
                 pipeline_state, outcome = pipeline.run_session_call(
@@ -154,7 +158,7 @@ class SessionWorker:
             outcome,
             error,
             what,
-            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+            ce_used=request_ce_use_count(pipeline) != ce_uses_before,
         )
         if error is None:
             return pipeline_state, outcome
@@ -177,7 +181,7 @@ class SessionWorker:
         before the completion barrier."""
         outcome, error = None, None
         pipeline = self.executor.pipeline
-        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(pipeline)
         try:
             with torch.inference_mode():
                 outcome = pipeline.run_session_call(
@@ -200,7 +204,7 @@ class SessionWorker:
             outcome,
             error,
             what,
-            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+            ce_used=request_ce_use_count(pipeline) != ce_uses_before,
         )
         if error is None:
             return outcome
@@ -214,7 +218,7 @@ class SessionWorker:
         communication became unrecoverable."""
         error = None
         pipeline = self.executor.pipeline
-        ce_uses_before = getattr(pipeline, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(pipeline)
         if pipeline_state is not None:
             try:
                 with torch.inference_mode():
@@ -231,7 +235,7 @@ class SessionWorker:
             None,
             error,
             f"{what} close",
-            ce_used=getattr(pipeline, "ulysses_ce_use_count", 0) != ce_uses_before,
+            ce_used=request_ce_use_count(pipeline) != ce_uses_before,
         )
         if agreed is not None and agreed is not error:
             logger.error(f"Worker {self.executor.device_id}: {agreed}")
@@ -264,7 +268,7 @@ class SessionWorker:
             except Exception as e:
                 if ce_used:
                     fatal = CeTransportUnrecoverableError(
-                        f"{what}: device work failed after Ulysses CE; restart the process group."
+                        f"{what}: device work failed after copy-engine communication; restart the process group."
                     )
                     self._fail_rank(what, fatal)
                     raise fatal from e
@@ -295,9 +299,9 @@ class SessionWorker:
         return error
 
     def _fail_if_ce_used(self, what: str, exc: Exception, ce_uses_before: int) -> None:
-        if getattr(self.executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+        if request_ce_use_count(self.executor.pipeline) != ce_uses_before:
             fatal = CeTransportUnrecoverableError(
-                f"{what} failed after Ulysses CE began; restart the process group."
+                f"{what} failed after copy-engine communication began; restart the process group."
             )
             self._fail_rank(what, fatal)
             raise fatal from exc

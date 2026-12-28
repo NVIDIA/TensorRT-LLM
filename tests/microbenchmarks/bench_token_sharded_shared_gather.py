@@ -3,10 +3,10 @@
 """Compare independent and shared FP8 CE gathers for three sibling projections.
 
 Run in a built SM100 TRT-LLM environment:
-  torchrun --standalone --nproc-per-node=4 scripts/bench_token_sharded_shared_gather.py
+  torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_sharded_shared_gather.py
 
 Times include local quantization, transport and GEMMs through CUDA-graph replay.
-Widths are local output widths; these defaults are representative, not gen45 measurements.
+The default widths are representative per-rank output widths.
 """
 
 import argparse

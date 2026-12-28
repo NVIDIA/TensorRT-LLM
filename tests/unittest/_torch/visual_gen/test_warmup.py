@@ -27,6 +27,10 @@ from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+)
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import CompilationConfig, VisualGenArgs
 
@@ -237,7 +241,14 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
 
     pipeline = object.__new__(BasePipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.transformer = SimpleNamespace(sharder=MagicMock())
+    schedule = TransformerQuantSchedule(linear=frozenset({1}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    for ignored in (False, True):
+        model = torch.nn.Module()
+        model.sharder = MagicMock()
+        dispatcher.add(ignored, model)
+    pipeline.transformer = dispatcher.select(1)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
     pipeline._profiler = MagicMock()
     pipeline.offloader = MagicMock()
     pipeline._cuda_graph_runners = runners
@@ -255,7 +266,8 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
         pipeline._clear_attention_metadata_caches.assert_called_once_with()
 
     pipeline._ulysses_ce_context.close.side_effect = close_ce_after_metadata
-    pipeline.transformer.sharder.close.side_effect = close_ce_after_metadata
+    for _, model in dispatcher.models():
+        model.sharder.close.side_effect = close_ce_after_metadata
 
     def release_graph_pool(graph_pool):
         assert all(graph.was_reset for graph in graphs)
@@ -276,7 +288,8 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
     assert len(released_pools) == 2
     assert all(runner.memory_pool is None for runner in runners.values())
     pipeline._ulysses_ce_context.close.assert_called_once_with()
-    pipeline.transformer.sharder.close.assert_called_once_with()
+    for _, model in dispatcher.models():
+        model.sharder.close.assert_called_once_with()
 
 
 @pytest.mark.cpu_only

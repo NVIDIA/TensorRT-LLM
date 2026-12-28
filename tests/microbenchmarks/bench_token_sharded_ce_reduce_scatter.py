@@ -4,7 +4,7 @@
 
 Run in a built TRT-LLM environment, once per K_local (1280 and 3456 for Wan):
 
-    torchrun --standalone --nproc-per-node=4 scripts/bench_token_sharded_ce_reduce_scatter.py
+    torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_sharded_ce_reduce_scatter.py
 
 Both paths consume the same prequantized operands. Timings cover GEMM, communication
 and bias through CUDA graph replay, excluding the shared input quantizer and host allocation.

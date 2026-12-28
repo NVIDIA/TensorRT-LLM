@@ -70,6 +70,7 @@ def simulated_helper(
     """
     ts = TokenShardedTP.__new__(TokenShardedTP)
     ts.group, ts.group_name = None, "simulated"
+    ts._control_group = None
     ts.tp_size, ts.tp_rank = plan.tp_size, plan.tp_rank
     ts.row_align = plan.row_align
     ts.gather_mode = gather_mode

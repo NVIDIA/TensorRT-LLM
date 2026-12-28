@@ -17,14 +17,15 @@
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
-from typing import NamedTuple, NoReturn, TypeVar, cast
+from typing import Literal, NamedTuple, NoReturn, TypeVar, cast
 
 import torch
 import torch.distributed as dist
 
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
-from .ce_transport import CeTransport
+from .ce_transport import CeTransport, CeTransportUnrecoverableError
 from .symm_mem_pool import DEFAULT_TIMEOUT_MS, PoolLayout, SymmMemPool
 
 _View = TypeVar("_View", torch.Tensor, tuple[torch.Tensor, torch.Tensor])
@@ -38,12 +39,8 @@ class CeUnavailableError(RuntimeError):
     """CE is unavailable before a boundary opens; recovery failures require worker exit."""
 
 
-class CeRestartRequiredError(SystemExit):
-    """Fatal CE failure: exit the worker instead of accepting another request on this group.
-
-    This must bypass request handlers catching Exception: pending CUDA work may make even
-    NCCL fallback unsafe. The worker supervisor must restart the entire process group.
-    """
+class CeRestartRequiredError(CeTransportUnrecoverableError):
+    """Token-sharded CE failure that requires a process-group restart."""
 
 
 class _WorkspaceState(NamedTuple):
@@ -61,9 +58,9 @@ class CeWorkspace:
 
     Slots select payload storage; boundaries are serialized on the compute stream. The
     transport owns copy streams, ready flags, completion fencing and interrupted recovery.
-    Construction and eager drain points are collective on the TP ranks. A Gloo control
-    group keeps host agreement independent of pending CUDA waits; capture uses no host
-    collectives. All ranks must enter eager drain points in the same order.
+    Normal boundaries and graph replays check local readiness. Request entry, pool
+    allocation, and shutdown agree on workspace state over Gloo. All TP ranks must enter
+    these collective points in the same order.
     """
 
     def __init__(
@@ -93,6 +90,7 @@ class CeWorkspace:
         self._closed = False
         self._restart_reason: str | None = None
         self._replays = 0
+        self.ce_use_count = 0
         self._replay_pending = False
         self._boundary: AbstractContextManager[None] | None = None
         self._owns_control_group = (
@@ -205,7 +203,8 @@ class CeWorkspace:
 
     def open(self, slot: int, expected: Iterable[tuple[int, int]]) -> None:
         self._check_slot(slot)
-        self.drain()
+        self.require_ready()
+        self.ce_use_count += 1
         boundary = self.ce.boundary(expected)
         boundary.__enter__()
         self._boundary = boundary
@@ -227,7 +226,7 @@ class CeWorkspace:
             self._in_flight[slot] = False
 
     def reset(self) -> None:
-        """Mark the active boundary interrupted; recover collectively on the next eager use."""
+        """Mark the active boundary interrupted until the ranks agree on recovery."""
         boundary, self._boundary = self._boundary, None
         try:
             if boundary is not None:
@@ -286,10 +285,10 @@ class CeWorkspace:
         A peer may already be waiting in its graph even if local input copying fails.
         Successful submissions are counted for the next host agreement, not synchronized.
         """
-        self.require_usable()
-        if self._replay_pending:
-            self._fail_group("CE graph replay submission is already pending")
+        self.require_ready()
         self._replay_pending = True
+        if self._captured:
+            self.ce_use_count += 1
         try:
             yield
             self._replays += 1
@@ -303,26 +302,34 @@ class CeWorkspace:
         raise CeRestartRequiredError(f"{reason}; restart the process group.")
 
     def require_usable(self) -> None:
-        """Refuse further work after fatal recovery, even if a caller caught SystemExit."""
+        """Refuse further work after an unrecoverable CE failure."""
         if self._restart_reason is not None:
             self._fail_group(self._restart_reason)
         if self._closed:
             raise RuntimeError("CE workspace is closed.")
 
+    def require_ready(self) -> None:
+        """Check that this rank can start a boundary or submit a graph."""
+        self.require_usable()
+        if any(self._in_flight):
+            raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
+        if self._replay_pending:
+            self._fail_group("CE graph replay submission is already pending")
+        if self._needs_recovery:
+            if _is_capturing():
+                raise RuntimeError("Recover CE eagerly before capturing another boundary.")
+            self._fail_group("CE workspace was reused before collective recovery")
+
     @torch.inference_mode(False)
     def drain(self) -> None:
-        """Collectively agree before eager reuse or recovery; perform local checks in capture.
+        """Agree at a collective checkpoint and recover interrupted eager work.
 
         Every rank participates even when its own previous boundary completed. Mixed
-        completion and interrupted captures are refused before entering transport recovery.
-        A lost peer still requires restarting the group at its control-group deadline.
+        completion and interrupted captures require the group to restart.
         """
         self.require_usable()
         if _is_capturing():
-            if any(self._in_flight):
-                raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
-            if self._needs_recovery:
-                raise RuntimeError("Recover CE eagerly before capturing another boundary.")
+            self.require_ready()
             return
         states = self._agree_state("drain")
         if any(state.in_flight for state in states):
@@ -439,7 +446,7 @@ class CeState:
         self.pool: SymmMemPool | None = None
         self.ce: CeTransport | None = None
         self.transport: CeWorkspace | None = None
-        self._probed = False
+        self._probe_status: Literal["pending", "failed", "complete"] = "pending"
         self._available = False
         self._closed = False
         self._warned = False  # the one fallback warning of this state
@@ -474,6 +481,14 @@ class CeState:
 
     # --- probe --------------------------------------------------------------------------------
 
+    @property
+    def may_have_live_transport(self) -> bool:
+        """Return whether any rank could hold a CE transport.
+
+        A local probe failure can leave a live transport on a peer.
+        """
+        return self.transport is not None or self._probe_status != "complete"
+
     def probe_once(self, *, min_channels: int, what: str) -> bool:
         """Probe availability once; shape-specific fallback does not change this verdict.
 
@@ -481,7 +496,7 @@ class CeState:
         and prepares optional fused waits. Every rank must call eagerly in matching order.
         """
         self.require_open()
-        if self._probed:
+        if self._probe_status != "pending":
             return self._available
         self._what = what
         if _is_capturing():
@@ -490,25 +505,35 @@ class CeState:
                 "capture; run an eager warm-up call first."
             )
         self.ce = CeTransport.create(self.group, self._device, min_channels)
-        ok = self.ce is not None
-        reason = "" if ok else "CE transport unavailable"
-        if self.ce is not None:
-            self.pool = self.ce.pool
-            self.pool.timeout_ms = self.timeout_ms
+        self.reason = ""
+        if self.ce is None:
+            self.reason = "CE transport unavailable"
+            self._warned = True  # The shared factory already logged its detailed verdict.
+        else:
             try:
-                self._make_transport()
+                major, minor = torch.cuda.get_device_capability(self._device)
+                supported = [False] * self.world_size
+                dist.all_gather_object(supported, is_sm_100f(major * 10 + minor), group=self.group)
+                if all(supported):
+                    self.pool = self.ce.pool
+                    self.pool.timeout_ms = self.timeout_ms
+                    self._make_transport()
+                else:
+                    self.reason = "FP8 block-scale copy engines require SM100-family GPUs"
+                    self.ce.close()
+                    self.ce = None
+                    self._warn(f"{what} unavailable for group {self.group_name!r}: {self.reason}.")
             except Exception as exc:
-                self._probed = True
+                self._probe_status = "failed"
                 self.reason = f"{what} setup failed: {type(exc).__name__}: {exc}"
-                self.ce.close()
-                self.ce = None
+                if self.ce is not None:
+                    self.ce.close()
+                    self.ce = None
                 self.pool = None
                 raise
-        else:
-            self._warned = True  # The shared factory already logged its detailed verdict.
+        ok = self.ce is not None
         self._available = self.effective = ok
-        self.reason = reason
-        self._probed = True
+        self._probe_status = "complete"
         return ok
 
     def _make_transport(self) -> None:

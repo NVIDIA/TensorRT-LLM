@@ -63,7 +63,7 @@ class BaseDiffusionModel(nn.Module):
         tp = TokenShardedTP.from_model_config(self.model_config)
         self.sharder = TokenShardedSequenceSharder(tp)
         convert_to_token_sharded_tp(self, tp)
-        if tp.gather_mode == "copy_engine" or tp.reduce_scatter_mode == "copy_engine":
+        if tp.copy_engine_requested:
             # Module hooks run outside forward's CUDA graph wrapper, including cache hits.
             self.register_forward_pre_hook(tp.before_forward)
 

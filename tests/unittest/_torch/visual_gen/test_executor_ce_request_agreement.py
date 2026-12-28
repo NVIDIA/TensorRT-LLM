@@ -22,6 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -32,6 +33,10 @@ from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_workspace import (
+    CeRestartRequiredError,
+)
+from tensorrt_llm.visual_gen.args import ParallelConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -50,8 +55,9 @@ def test_discarded_local_output_releases_its_handle() -> None:
 
 
 @pytest.mark.parametrize("failure_stage", ["none", "before_ce", "before_ce_fatal", "after_ce"])
+@pytest.mark.parametrize("protocol", ["ulysses", "token_sharded"])
 def test_request_waits_for_peer_completion_before_publishing(
-    monkeypatch: pytest.MonkeyPatch, failure_stage: str
+    monkeypatch: pytest.MonkeyPatch, failure_stage: str, protocol: str
 ) -> None:
     """Rank 0 cannot publish an IPC handle while rank 1 may still fail."""
     rank_one_may_finish = threading.Event()
@@ -64,6 +70,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     status_group = object()
     group_creations = []
     set_timeouts = []
+    request_entry_checks = set()
 
     def new_group(**kwargs: object) -> object:
         group_creations.append(kwargs)
@@ -99,9 +106,19 @@ def test_request_waits_for_peer_completion_before_publishing(
         executor._request_status_group = None
         executor.response_queue = queue.Queue()
         executor.memory_monitor = SimpleNamespace(report_error=lambda _: None)
+        executor.visual_gen_args = SimpleNamespace(
+            parallel_config=(
+                ParallelConfig(tp_size=2, tp_layout="token_sharded", tp_gather_mode="auto")
+                if protocol == "token_sharded"
+                else ParallelConfig(ulysses_size=2, ulysses_head_plan="auto")
+            )
+        )
         pipeline = SimpleNamespace(
-            _ulysses_ce_context=SimpleNamespace(has_live_transport=True),
+            _ulysses_ce_context=(
+                SimpleNamespace(has_live_transport=True) if protocol == "ulysses" else None
+            ),
             ulysses_ce_use_count=0,
+            token_sharded_ce_use_count=0,
             default_generation_params={},
             extra_param_specs={},
             prepare_request=lambda _: None,
@@ -114,10 +131,18 @@ def test_request_waits_for_peer_completion_before_publishing(
             if rank == 1:
                 assert rank_one_may_finish.wait(timeout=10)
             if failure_stage not in ("before_ce", "before_ce_fatal"):
-                pipeline.ulysses_ce_use_count += 1
+                if protocol == "ulysses":
+                    pipeline.ulysses_ce_use_count += 1
+                else:
+                    pipeline.token_sharded_ce_use_count += 1
             if rank == 1 and failure_stage != "none":
                 if failure_stage == "before_ce_fatal":
-                    raise CeTransportUnrecoverableError("peer transport failed")
+                    error_type = (
+                        CeRestartRequiredError
+                        if protocol == "token_sharded"
+                        else CeTransportUnrecoverableError
+                    )
+                    raise error_type("peer transport failed")
                 raise RuntimeError("peer inference failed")
 
             def to_handle(*, local: bool) -> None:
@@ -127,6 +152,18 @@ def test_request_waits_for_peer_completion_before_publishing(
             return SimpleNamespace(to_handle=to_handle, release_handles=handoff_released.set)
 
         pipeline.run_inference = run_inference
+        if protocol == "token_sharded":
+            workspace = Mock(drain=lambda: request_entry_checks.add(rank))
+            model = SimpleNamespace(sharder=SimpleNamespace(ce_workspaces=(workspace,)))
+            pipeline.pipeline_config = SimpleNamespace(
+                parallel=executor.visual_gen_args.parallel_config
+            )
+            pipeline.transformer_quant_models = lambda: iter([("transformer", model)])
+
+            def check_request_preparation(_: object) -> None:
+                assert rank in request_entry_checks
+
+            pipeline.prepare_request = check_request_preparation
         executor.pipeline = pipeline
         return executor
 
@@ -181,6 +218,9 @@ def test_request_waits_for_peer_completion_before_publishing(
         assert "another rank" in response.error_msg
         if failure_stage in ("after_ce", "before_ce_fatal"):
             assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
+            if protocol == "token_sharded" and failure_stage == "before_ce_fatal":
+                assert isinstance(errors[1], CeRestartRequiredError)
+                assert str(errors[1]) == "peer transport failed"
         else:
             assert errors == {}
             assert response.error_type == "server"

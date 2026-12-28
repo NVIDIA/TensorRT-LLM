@@ -675,9 +675,7 @@ class CeReduceScatterState(CeState):
             return
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
-            self.reason = (
-                "shape exceeds captured CE reduce-scatter capacity; using NCCL for this shape"
-            )
+            self.reason = "shape exceeds captured CE reduce-scatter capacity"
             return
         if _is_capturing():
             raise RuntimeError(
@@ -694,7 +692,7 @@ class CeReduceScatterState(CeState):
     def begin_forward(self) -> None:
         """Start a forward: the previous boundary chain must be complete; slots restart at 0."""
         if self.transport is not None:
-            self.transport.drain()
+            self.transport.require_ready()
         self._counter = 0
 
     def next_slot(self) -> int:

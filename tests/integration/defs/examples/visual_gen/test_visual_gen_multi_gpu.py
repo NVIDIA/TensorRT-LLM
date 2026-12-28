@@ -541,9 +541,8 @@ def _wan22_fp8_ce_quality_worker(rank, world_size, model_path, output_dir):
         parallel_config={
             "tp_size": world_size,
             "tp_layout": "token_sharded",
-            "gather_mode": "copy_engine",
-            "reduce_scatter_mode": "copy_engine",
-            "row_align": 64,
+            "tp_gather_mode": "copy_engine",
+            "tp_reduce_scatter_mode": "copy_engine",
         },
         attention_config={"backend": "VANILLA"},
         torch_compile_config={"enable": False},
