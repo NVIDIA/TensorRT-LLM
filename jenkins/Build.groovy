@@ -512,37 +512,25 @@ def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
     }
 }
 
-// Copy or upload the required files first. A failed cache reuse must not leave an
-// old dispatcher archive next to a newly built worker package.
-def transferBuildArtifacts(artifacts, String operation, Closure transfer)
+def copyBuildArtifact(sourceRoot, targetRoot, name, netrcPath)
 {
-    def optional = []
-    for (name in artifacts.keySet().toList()) {
-        if (name.startsWith("dispatcher-")) {
-            optional.add(name)
-        } else {
-            transfer(name)
-        }
-    }
-    for (name in optional) {
-        try {
-            transfer(name)
-        } catch (Exception e) {
-            if (FailureClassifier.hasInterruption(e)) {
-                throw e
-            }
-            echo "WARNING: Could not ${operation} ${name}. Dispatchers can use the full package."
-        }
-    }
+    def sourcePath = "${sourceRoot}/${name}"
+    def targetPath = "${targetRoot}/${name}"
+    def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
+    echo "Copying cached artifact ${sourcePath} to ${targetPath}"
+    return artifactoryRequestStatus(
+        "POST",
+        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
+        netrcPath)
 }
 
 // Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com.
-// Only required artifacts need to pass the cache checks.
-def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
+def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts, String dispatcherArchive)
 {
     def reused = false
     stage(stageName) {
         def sourceRoot = reuseArtifactPath
+        def targetRoot
         def netrcPath = ""
         try {
             catchError(
@@ -550,15 +538,13 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 stageResult: 'UNSTABLE',
                 catchInterruptions: false) {
                 sourceRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", reuseArtifactPath)
-                def targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
+                targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
                 // The publishing credential copies.
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
                 def absent = []
-                for (artifactKey in artifacts.keySet().toList()) {
-                    if (artifactKey.startsWith("dispatcher-")) {
-                        continue
-                    }
+                def artifactKeys = artifacts.keySet().toList()
+                for (artifactKey in artifactKeys) {
                     def legacyPath = "${reuseArtifactPath}/${artifactKey}"
                     if (!cachedArtifactExists(legacyPath, netrcPath)) {
                         absent.add(legacyPath)
@@ -575,24 +561,26 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 if (absent) {
                     error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
                 }
-                def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
-                transferBuildArtifacts(artifacts, "copy") { artifactKey ->
-                    def sourcePath = "${sourceRoot}/${artifactKey}"
-                    def targetPath = "${targetRoot}/${artifactKey}"
-                    echo "Copying cached artifact ${sourcePath} to ${targetPath}"
-                    def status = artifactoryRequestStatus(
-                        "POST",
-                        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
-                        netrcPath)
+                for (artifactKey in artifactKeys) {
+                    def status = copyBuildArtifact(sourceRoot, targetRoot, artifactKey, netrcPath)
                     if (!(status ==~ /2\d\d/)) {
-                        if (artifactKey.startsWith("dispatcher-")) {
-                            echo "WARNING: Could not copy ${sourcePath} (HTTP ${status}). Dispatchers can use the full package."
-                        } else {
-                            error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
-                        }
+                        error(artifactoryFailureMessage("aws", "${targetRoot}/${artifactKey}", status, "deploy"))
                     }
                 }
                 reused = true
+            }
+            // Never leave an old dispatcher archive next to a rebuilt worker package.
+            if (reused && dispatcherArchive) {
+                def status
+                try {
+                    status = copyBuildArtifact(sourceRoot, targetRoot, dispatcherArchive, netrcPath)
+                } catch (Exception e) {
+                    if (FailureClassifier.hasInterruption(e)) throw e
+                    status = "000"
+                }
+                if (!(status ==~ /2\d\d/)) {
+                    echo "WARNING: Could not copy ${dispatcherArchive} (HTTP ${status}). Dispatchers can use the full package."
+                }
             }
         } finally {
             if (netrcPath) {
@@ -612,12 +600,12 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 // upload, so metadata and bytes cannot disagree.
 def uploadArtifacts(artifacts, prefix, retryTimes, serverId)
 {
-    transferBuildArtifacts(artifacts, "upload") { uploadpath ->
-        def artifact = artifacts[uploadpath]
-        def filepath = artifact instanceof Map ? artifact.path : artifact
-        def props = artifact instanceof Map ? artifact.props : null
+    for (it in artifacts) {
+        def uploadpath = it.key
+        def filepath = it.value instanceof Map ? it.value.path : it.value
+        def props = it.value instanceof Map ? it.value.props : null
         def propsField = props ? ",\n                        \"props\": \"${props}\"" : ""
-        def flatField = artifact instanceof Map && artifact.flat ? ",\n                        \"flat\": \"true\"" : ""
+        def flatField = it.value instanceof Map && it.value.flat ? ",\n                        \"flat\": \"true\"" : ""
         def spec = """{
                     "files": [
                         {
@@ -638,10 +626,11 @@ def uploadArtifacts(artifacts, prefix, retryTimes, serverId)
 
 // Publishes the packaged builds to artifactory.nvidia.com: the layout path of UPLOAD_PATH in
 // sw-tensorrt-llm-generic-local, through server 'ArtifactoryAws', which must be defined first.
-def uploadPackagedBuilds(artifacts)
+def uploadPackagedBuilds(artifacts, String dispatcherArchive)
 {
+    def prefix = trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH)
     try {
-        uploadArtifacts(artifacts, trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH), 2, 'ArtifactoryAws')
+        uploadArtifacts(artifacts, prefix, 2, 'ArtifactoryAws')
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -649,13 +638,21 @@ def uploadPackagedBuilds(artifacts)
         echo "Upload to artifactory.nvidia.com failed using credential 'aws-artifactory-credentials'. If the upload log above reports HTTP 401 or 403, the Artifactory access token in that credential needs renewal or lacks deploy permission on sw-tensorrt-llm-generic-local."
         throw e
     }
+    if (dispatcherArchive) {
+        try {
+            uploadArtifacts([(dispatcherArchive): dispatcherArchive], prefix, 2, 'ArtifactoryAws')
+        } catch (Exception e) {
+            if (FailureClassifier.hasInterruption(e)) throw e
+            echo "WARNING: Could not upload ${dispatcherArchive}. Dispatchers can use the full package."
+        }
+    }
 }
 
-def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, runner)
+def buildOrCache(pipeline, key, reuseArtifactPath, outputs, image, k8s_cpu, runner)
 {
-    if (reuseArtifactPath && artifacts) {
+    if (reuseArtifactPath && outputs.required) {
         stage(key) {
-            if (!copyCachedArtifacts("[${key}] Reuse", reuseArtifactPath, artifacts)) {
+            if (!copyCachedArtifacts("[${key}] Reuse", reuseArtifactPath, outputs.required, outputs.dispatcher)) {
                 reuseArtifactPath = null
             }
         }
@@ -681,7 +678,7 @@ def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, ru
                     // The default value (if not configured) is 300 seconds:
                     timeout: 300
                 )
-                uploadPackagedBuilds(artifacts)
+                uploadPackagedBuilds(outputs.required, outputs.dispatcher)
             }
         }
     })
@@ -702,7 +699,6 @@ def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
     def artifacts = [:]
     if (tarName) {
         artifacts[tarName] = tarName
-        artifacts["dispatcher-${tarName}"] = "dispatcher-${tarName}"
         if (!BOLT_PUBLISH_VARIANT && requiresBoltedArtifact) {
             artifacts["unbolted-${tarName}"] = "unbolted-${tarName}"
         }
@@ -714,15 +710,16 @@ def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
         def wheelName = "tensorrt_llm-${wheelVersion}-${buildFlags.pythonTag}-${buildFlags.pythonTag}-${buildFlags.platformTag}.whl"
         artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = requiresBoltedArtifact ? [requireBolt: true] : null
     }
+    def outputs = [required: artifacts, dispatcher: tarName ? "dispatcher-${tarName}" : null]
     def runner = {
         artifacts.clear()
         def wheelEnv = !tarName ? ["CMAKE_POLICY_VERSION_MINIMUM=3.5"] : []
         withEnv(wheelEnv) {
-            runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
+            outputs.dispatcher = runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         }
     }
 
-    return [artifacts, runner]
+    return [outputs, runner]
 }
 
 // Returns the id of the BUILD_RETRY_QUERY_IDS signature the failed build attempt
@@ -749,6 +746,7 @@ def checkoutSourceWithLfs()
     trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
 }
 
+// Record the required artifacts and return the dispatcher archive name if packaging succeeded.
 def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
 {
     def tarName = buildFlags[TARNAME]
@@ -864,6 +862,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         wheelPath = "${LLM_ROOT}/build/${wheelName}"
     }
 
+    String dispatcherName
     if (tarName) {
         // Step 3: packaging wheels into tarfile
         sh "cp ${LLM_ROOT}/build/tensorrt_llm-*.whl TensorRT-LLM/"
@@ -877,7 +876,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
 
         // Use the packaged source, not the test job's checkout. BOLT only changes the binaries.
         // A failed tar can leave a partial archive. Only return its name on success.
-        String dispatcherName = "dispatcher-${tarName}"
+        dispatcherName = "dispatcher-${tarName}"
         def packaged = sh(label: "Package worker and dispatcher files", returnStdout: true, script: """
             mkdir -p TensorRT-LLM/attribution
             for file in missing_files.json import_payload.json file_mappings.json; do
@@ -903,10 +902,9 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
             fi
         """).trim()
         artifacts[tarName] = tarName
-        if (packaged == dispatcherName) {
-            artifacts[dispatcherName] = dispatcherName
-        } else {
+        if (packaged != dispatcherName) {
             echo "WARNING: Could not create ${dispatcherName}. Dispatchers can use ${tarName}."
+            dispatcherName = null
         }
     }
 
@@ -943,6 +941,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     } else if (publishWheel) {
         echo "[bolt-consume] withholding unoptimized release wheel ${wheelName}; BOLT profiles are unavailable"
     }
+    return dispatcherName
 }
 
 // Optimize an artifact before publication. Tarballs retain their canonical and
