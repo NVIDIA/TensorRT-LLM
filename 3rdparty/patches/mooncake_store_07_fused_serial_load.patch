@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/src/offset_parallel_load.h b/mooncake-store/src/offset_parallel_load.h
-index 2c0a0d18..aa276ab6 100644
+index 2c0a0d18..e3f032d5 100644
 --- a/mooncake-store/src/offset_parallel_load.h
 +++ b/mooncake-store/src/offset_parallel_load.h
-@@ -33,6 +33,19 @@ inline bool offset_serial_batchload_requested() {
+@@ -33,6 +33,11 @@ inline bool offset_serial_batchload_requested() {
      return !(v && std::strcmp(v, "0") == 0);
  }
  
@@ -10,34 +10,20 @@ index 2c0a0d18..aa276ab6 100644
 +// two reads, the aligned record head (header + key) into a thread-local scratch
 +// and the value straight into the destination, instead of three reads one
 +// after another (header bounce, key bounce, value). Same bytes, same checks.
-+// Kill switch: MOONCAKE_OFFSET_SERIAL_FUSED=0. Read once per process.
-+inline bool offset_serial_fused_enabled() {
-+    static const bool on = [] {
-+        const char* v = std::getenv("MOONCAKE_OFFSET_SERIAL_FUSED");
-+        return !(v && std::strcmp(v, "0") == 0);
-+    }();
-+    return on;
-+}
 +
  inline bool offset_load_aligned(uint64_t v) {
      return v % kOffsetLoadAlignment == 0;
  }
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 846181a5..edefd81b 100644
+index 846181a5..b9bbcdcb 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -5783,8 +5783,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
+@@ -5783,8 +5783,80 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
          }
          return {};
      }
 +    // [SsdFuse] serial path, aligned pages: head + value in one submission.
-+    static const bool serial_fused = [] {
-+        const bool on = detail::offset_serial_fused_enabled();
-+        LOG(WARNING) << "[SsdFuse] serial BatchLoad head+value per page in one "
-+                        "submission: "
-+                     << (on ? "ON" : "OFF (MOONCAKE_OFFSET_SERIAL_FUSED=0)");
-+        return on;
-+    }();
++    constexpr bool serial_fused = true;
 +    constexpr size_t kFuseHeadMax = 64 * 1024;
 +    struct FuseScratch {
 +        char* p = nullptr;

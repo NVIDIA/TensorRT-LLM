@@ -42,7 +42,7 @@ index 71752f84..63792dd5 100644
      // Dummy Client manage related members
      void dummy_client_monitor_func();
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index b1cf8ad6..10d4abaa 100644
+index b1cf8ad6..9d071af5 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
 @@ -66,6 +66,9 @@
@@ -59,21 +59,21 @@ index b1cf8ad6..10d4abaa 100644
  namespace {
  constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
  
-+// Default-ON feature flag: only "0", "false", "off" or "no" disable it. Read
-+// per call so a process (or a test) can flip the kill switch at runtime.
-+bool EnvFlagDefaultOn(const char *name) {
++// Opt-in feature flag: only "1", "true", "on" or "yes" enable it. Read per
++// call so a process (or a test) can flip it at runtime.
++bool EnvFlagOptIn(const char *name) {
 +    const char *v = std::getenv(name);
-+    if (v == nullptr || *v == '\0') return true;
++    if (v == nullptr || *v == '\0') return false;
 +    std::string s(v);
 +    std::transform(s.begin(), s.end(), s.begin(),
 +                   [](unsigned char c) { return std::tolower(c); });
-+    return !(s == "0" || s == "false" || s == "off" || s == "no");
++    return s == "1" || s == "true" || s == "on" || s == "yes";
 +}
 +
  size_t DivideRoundUp(size_t value, size_t divisor) {
      return value / divisor + (value % divisor != 0);
  }
-@@ -8537,6 +8551,123 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8537,6 +8551,124 @@ RealClient::batch_get_into_multi_buffers_internal(
          return results;
      }
  
@@ -152,12 +152,13 @@ index b1cf8ad6..10d4abaa 100644
 +    // and overlap them with the memory BatchGet below, instead of memory
 +    // first and then one owner after another. Same keys, bytes, owners and
 +    // destinations; only the order of the transfers changes.
-+    // Kill switch: MOONCAKE_GET_PARALLEL_OWNERS=0 (serial walk as before).
++    // Off by default: a thread per owner pays only when owners are slow
++    // enough to overlap. MOONCAKE_GET_PARALLEL_OWNERS=1 turns it on.
 +    std::vector<std::future<void>> owner_tasks;
 +    const bool parallel_owners =
 +        !offload_objects.empty() &&
 +        (offload_objects.size() > 1 || !valid_operations.empty()) &&
-+        EnvFlagDefaultOn("MOONCAKE_GET_PARALLEL_OWNERS");
++        EnvFlagOptIn("MOONCAKE_GET_PARALLEL_OWNERS");
 +    if (parallel_owners) {
 +        static std::once_flag parallel_owners_logged;
 +        std::call_once(parallel_owners_logged, [] {
@@ -197,7 +198,7 @@ index b1cf8ad6..10d4abaa 100644
      // ---- Memory/NOF replica: existing BatchGet path ----
      if (!valid_operations.empty()) {
          std::vector<std::string> batch_keys;
-@@ -8589,76 +8720,12 @@ RealClient::batch_get_into_multi_buffers_internal(
+@@ -8589,76 +8721,12 @@ RealClient::batch_get_into_multi_buffers_internal(
  
      // ---- LOCAL_DISK / file-backed replica read paths ----
      if (!valid_local_disk_ops.empty()) {
@@ -279,7 +280,7 @@ index b1cf8ad6..10d4abaa 100644
                  }
              }
  
-@@ -9035,7 +9102,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
+@@ -9035,7 +9103,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
  
  std::map<std::string, std::vector<Replica::Descriptor>>
  RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {

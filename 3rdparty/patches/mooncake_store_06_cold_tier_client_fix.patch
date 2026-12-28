@@ -35,7 +35,7 @@ index d4360e6c..e9702a23 100644
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 6d26cde8..5212e5c1 100644
+index 6d26cde8..b283568b 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -199,7 +199,7 @@ index 6d26cde8..5212e5c1 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1737,31 +1810,109 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1737,31 +1810,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -273,6 +273,8 @@ index 6d26cde8..5212e5c1 100644
 +            // The local hot cache is keyed by the bare user key, which other
 +            // tenants share; BatchGet could hand back its bytes for another
 +            // tenant's object. Read the replica itself.
++            // As BatchGet does, a read is good only within the query's
++            // lease: after it the source may be removed and its memory reused.
 +            std::vector<Replica::Descriptor> replicas;
 +            std::vector<std::vector<Slice>> read_slices;
 +            std::vector<std::vector<uint64_t>> offsets;
@@ -281,10 +283,20 @@ index 6d26cde8..5212e5c1 100644
 +                read_slices.push_back(remote_slices[ck[i]]);
 +                offsets.push_back({0});
 +            }
-+            auto reads =
-+                client_->BatchTransferReadRanges(replicas, read_slices, offsets);
++            const bool leased_before = std::all_of(
++                cq.begin(), cq.end(), [](const QueryResult& q) {
++                    return std::chrono::steady_clock::now() < q.lease_timeout;
++                });
++            auto reads = leased_before ? client_->BatchTransferReadRanges(
++                                             replicas, read_slices, offsets)
++                                       : decltype(client_->BatchTransferReadRanges(
++                                             replicas, read_slices, offsets)){};
++            const auto done = std::chrono::steady_clock::now();
 +            for (size_t i = 0; i < ck.size(); ++i) {
-+                if (i >= reads.size()) {
++                if (!leased_before || done >= cq[i].lease_timeout) {
++                    results.push_back(
++                        tl::make_unexpected(ErrorCode::LEASE_EXPIRED));
++                } else if (i >= reads.size()) {
 +                    results.push_back(
 +                        tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
 +                } else if (!reads[i]) {
@@ -300,6 +312,9 @@ index 6d26cde8..5212e5c1 100644
 -            g_remote_fetch_fail.fetch_add(1, std::memory_order_relaxed);
 +            results = client_->BatchGet(ck, cq, remote_slices);
 +        }
++        // A read that failed after its transfer completed (an expired lease,
++        // a checksum mismatch) leaves nothing writing into staging; any
++        // other failure may.
 +        bool settled = results.size() == ck.size();
 +        for (size_t i = 0; i < ck.size() && i < results.size(); ++i) {
 +            if (results[i]) {
@@ -308,7 +323,10 @@ index 6d26cde8..5212e5c1 100644
 +                                               std::memory_order_relaxed);
 +                batched_slices.insert({ck[i], std::move(remote_slices[ck[i]])});
 +            } else {
-+                settled = false;
++                if (results[i].error() != ErrorCode::LEASE_EXPIRED &&
++                    results[i].error() != ErrorCode::CHECKSUM_MISMATCH) {
++                    settled = false;
++                }
 +                g_remote_fetch_fail.fetch_add(1, std::memory_order_relaxed);
 +            }
          }
@@ -331,7 +349,7 @@ index 6d26cde8..5212e5c1 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1772,7 +1923,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1772,7 +1941,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()

@@ -106,10 +106,10 @@ index 305b4f30..335f893a 100644
      void SetSecondChanceForTest(bool on) { second_chance_ = on; }
      bool SecondChanceEnabled() const { return second_chance_; }
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
-index 40e424c7..06efa1f7 100644
+index 40e424c7..3eeeffc8 100644
 --- a/mooncake-store/src/offset_parallel_write.h
 +++ b/mooncake-store/src/offset_parallel_write.h
-@@ -41,6 +41,32 @@ inline bool offset_serial_offload_requested() {
+@@ -41,6 +41,33 @@ inline bool offset_serial_offload_requested() {
      return !(v && std::strcmp(v, "0") == 0);
  }
  
@@ -119,10 +119,11 @@ index 40e424c7..06efa1f7 100644
 +// owner. N lanes run the parallel path above with N threads (caller + N-1)
 +// instead of kOffsetWriters: same allocation/eviction/commit order, same
 +// bytes at the same offsets, keys reported only after their write returned.
-+// MOONCAKE_OFFLOAD_WRITERS=1 restores the serial loop exactly. Unset or
-+// unparsable -> kOffloadWritersDefault. With SERIAL_OFFLOAD=0 the
-+// backend keeps kOffsetWriters lanes as before (this knob is not read).
-+inline constexpr size_t kOffloadWritersDefault = 2;
++// Unset or unparsable -> kOffloadWritersDefault, the serial loop; a
++// deployment opts into lanes with MOONCAKE_OFFLOAD_WRITERS=N. With
++// SERIAL_OFFLOAD=0 the backend keeps kOffsetWriters lanes as before (this
++// knob is not read).
++inline constexpr size_t kOffloadWritersDefault = 1;
 +inline constexpr size_t kOffloadWritersMax = 16;
 +
 +inline size_t offload_writers_from_value(const char* v) {
@@ -143,7 +144,7 @@ index 40e424c7..06efa1f7 100644
  // runs jobs, so RunAll never waits on an idle pool.
  class OffsetWriterPool {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index edefd81b..f4cc3396 100644
+index b9bbcdcb..37db545c 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
