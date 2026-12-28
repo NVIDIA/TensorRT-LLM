@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import ast
 import importlib.metadata
 import importlib.util
-import inspect
 import os
 import sys
 import threading
@@ -460,7 +458,7 @@ def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
 
 
 def _fake_fa4_utils(monkeypatch, disabled, cuda12_veto=False, hooks=True, version="4.0.0b19"):
-    """A stand-in for flash_attn.cute.utils shaped like FA4 4.0.0b19's 2-CTA policy."""
+    """A stand-in for flash_attn.cute.utils shaped like the FA4 2-CTA policy."""
     utils = types.ModuleType("flash_attn.cute.utils")
     utils._fa_disable_2cta_enabled = disabled
     utils._fa_disable_2cta_cuda12 = cuda12_veto
@@ -496,8 +494,11 @@ def _policy_seen(two_cta: bool) -> bool:
 
 
 @pytest.mark.cpu_only
-def test_two_cta_call_lifts_trtllm_default_for_itself_only(monkeypatch):
-    utils = _fake_fa4_utils(monkeypatch, disabled=True)
+@pytest.mark.parametrize("version", ["4.0.0b19", "4.0.0b43"])
+def test_two_cta_call_lifts_trtllm_default_for_itself_only(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    utils = _fake_fa4_utils(monkeypatch, disabled=True, version=version)
     _policy(monkeypatch, operator=None)
     assert _policy_seen(two_cta=True) is True
     # FA4's own flag is never written; after the block every caller sees the process default.
@@ -820,22 +821,11 @@ class _KeysLooked:
         return getattr(self._cache, name)
 
 
-def _two_cta_key_index(interface) -> int | None:
-    """Where ``use_2cta_instrs`` sits in ``_flash_attn_fwd``'s compile key, read from the installed source."""
-    found = set()
-    for function in ast.walk(ast.parse(inspect.getsource(interface))):
-        if not (isinstance(function, ast.FunctionDef) and function.name == "_flash_attn_fwd"):
-            continue
-        for node in ast.walk(function):
-            if (
-                isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "compile_key" for t in node.targets)
-                and isinstance(node.value, ast.Tuple)
-            ):
-                names = [e.id if isinstance(e, ast.Name) else None for e in node.value.elts]
-                if "use_2cta_instrs" in names:
-                    found.add(names.index("use_2cta_instrs"))
-    return found.pop() if len(found) == 1 else None
+def _uses_two_cta(key: tuple) -> bool:
+    """Read the forward configuration from a pinned FA4 compile key."""
+    configs = [item for item in key if hasattr(item, "use_2cta_instrs")]
+    assert len(configs) == 1, f"Expected one forward configuration in {key!r}"
+    return configs[0].use_2cta_instrs
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
@@ -849,8 +839,6 @@ def test_two_cta_forward_runs_a_2cta_kernel_and_matches(monkeypatch, padded):
     assert op.two_cta_forward_available(), "the installed FA4 cannot lift its 2-CTA forward"
     if importlib.import_module("flash_attn.cute.utils")._fa_disable_2cta_cuda12:
         pytest.skip("FA4 keeps its 2-CTA forward off on CUDA 12")
-    index = _two_cta_key_index(importlib.import_module("flash_attn.cute.interface"))
-    assert index is not None, "the installed FA4's forward compile key shows no use_2cta_instrs"
     cache = _KeysLooked(fa4._flash_attn_fwd.compile_cache)
     monkeypatch.setattr(fa4._flash_attn_fwd, "compile_cache", cache)
     generator = torch.Generator(device=device).manual_seed(53)
@@ -869,7 +857,7 @@ def test_two_cta_forward_runs_a_2cta_kernel_and_matches(monkeypatch, padded):
         torch.cuda.synchronize(device)
         keys = set(cache.keys)
         assert keys, "the call looked up no FA4 forward kernel"
-        assert {key[index] for key in keys} == {two_cta}, sorted(map(repr, keys))
+        assert {_uses_two_cta(key) for key in keys} == {two_cta}, sorted(map(repr, keys))
         torch.testing.assert_close(out, reference, rtol=1e-2, atol=5e-3)
         torch.testing.assert_close(lse, reference_lse, rtol=1e-3, atol=1e-3)
 

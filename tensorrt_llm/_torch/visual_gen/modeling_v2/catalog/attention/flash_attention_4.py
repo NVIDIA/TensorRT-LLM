@@ -31,7 +31,7 @@ except (AttributeError, ImportError, OSError) as e:
 
 # FA4 releases whose forward reads its 2-CTA default only through
 # ``utils._get_disable_2cta_default(is_fwd=True)``, which the hook below wraps.
-_FA4_2CTA_HOOK_VERSIONS = frozenset({"4.0.0b19"})
+_FA4_2CTA_HOOK_VERSIONS = frozenset({"4.0.0b19", "4.0.0b43"})
 
 # True only inside ``_fa4_forward_policy(True)``. A ContextVar is per thread and per task, so the
 # forward default it lifts is seen by the calls in that block and by no other caller of FA4.

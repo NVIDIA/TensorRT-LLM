@@ -108,3 +108,47 @@ def test_import_tensorrt_llm_is_gpu_free():
         f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
     )
     assert _SENTINEL in result.stdout
+
+
+def test_fa4_dependency_imports_and_launch_options() -> None:
+    """Check FA4, QuACK and the SM90 and SM100 call signatures without a GPU."""
+    result = _run_gpu_free("""\
+        import inspect
+        from unittest.mock import patch
+
+        from cutlass import cute
+        before = (hasattr(cute.core, "ThrMma"), hasattr(cute.core, "ThrCopy"),
+                  hasattr(cute, "make_fragment"))
+        from flash_attn.cute.interface import _flash_attn_fwd
+        from quack import copy_utils, layout_utils
+        from quack.compile_utils import make_fake_tensor
+        from quack.cute_dsl_utils import ParamsBase
+        from quack.gemm_config import GemmConfig
+        from quack.gemm_interface import gemm_act, gemm_tuned
+        after = (hasattr(cute.core, "ThrMma"), hasattr(cute.core, "ThrCopy"),
+                 hasattr(cute, "make_fragment"))
+        assert before == after, (before, after)
+        assert all(callable(fn) for fn in (
+            cute.arch.sub_packed_f32x2, copy_utils.tma_get_copy_fn,
+            copy_utils.partition_D_position_independent, copy_utils.cvt_copy,
+            copy_utils.offset_ragged_tensor, layout_utils.select, layout_utils.reshape_acc_to_mn,
+            make_fake_tensor, ParamsBase, GemmConfig, gemm_act, gemm_tuned,
+        ))
+
+        from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4
+        from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4 as prefix
+
+        # Bind actual calls to the installed signature without launching kernels.
+        bind = inspect.signature(_flash_attn_fwd).bind
+        pool = torch.empty(1, 2, 1, 128, 64, dtype=torch.bfloat16)
+        q = torch.empty(1, 1, 64, dtype=torch.bfloat16)
+        pages = torch.zeros(1, 1, dtype=torch.int32)
+        lens = torch.ones(1, dtype=torch.int32)
+        for sm in (90, 100):
+            with patch.object(fa4, "_fa4_sm", return_value=sm), patch.object(fa4, "fa4_forward", return_value=bind):
+                fa4.fa4_paged_generation(pool, q, None, None, q.clone(), pages, lens, 1, 1.0)
+        with patch.object(prefix, "fa4_forward", return_value=bind):
+            prefix.Fa4Prefix(1, 1, 64, 1, 1, 1, torch.bfloat16, "cpu", 128).run(pool, 1.0)
+        """)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _SENTINEL in result.stdout

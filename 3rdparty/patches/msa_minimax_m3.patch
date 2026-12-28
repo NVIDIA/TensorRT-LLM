@@ -3860,7 +3860,7 @@ index 5bdc19a..dd390a3 100644
      )
      desc_ptr = cute_ir.inttoptr(ptr_ty, ptr_i64_align, loc=loc, ip=ip)
 diff --git a/python/fmha_sm100/cute/src/common/utils.py b/python/fmha_sm100/cute/src/common/utils.py
-index 10b2b1f..f12aed3 100644
+index 10b2b1f..1f9e43a 100644
 --- a/python/fmha_sm100/cute/src/common/utils.py
 +++ b/python/fmha_sm100/cute/src/common/utils.py
 @@ -1,4 +1,5 @@
@@ -3869,12 +3869,13 @@ index 10b2b1f..f12aed3 100644
  # SPDX-License-Identifier: MIT
  
  import math
-@@ -17,8 +18,42 @@ from cutlass.cute.runtime import from_dlpack
+@@ -15,10 +16,42 @@ from cutlass._mlir.dialects import nvvm, llvm
+ from cutlass.cute.runtime import from_dlpack
  
- import quack.activation
  
+-import quack.activation
 +from . import cuda_toolchain
-+
+ 
  _MIXER_ATTRS = ("__vec_size__",)
  
 +# Inline-PTX capability gates.
@@ -3912,7 +3913,7 @@ index 10b2b1f..f12aed3 100644
  # Obtained from sollya:
  # fpminimax(exp(x * log(2.0)), 1, [|1,24...|],[0;1],relative);
  POLY_EX2 = {
-@@ -153,7 +188,7 @@ def make_tiled_copy_B(
+@@ -153,7 +186,7 @@ def make_tiled_copy_B(
  
  
  def mma_make_fragment_A(
@@ -3921,7 +3922,7 @@ index 10b2b1f..f12aed3 100644
  ) -> cute.Tensor:
      if const_expr(swapAB):
          return mma_make_fragment_B(smem, thr_mma)
-@@ -162,7 +197,7 @@ def mma_make_fragment_A(
+@@ -162,7 +195,7 @@ def mma_make_fragment_A(
  
  
  def mma_make_fragment_B(
@@ -3930,7 +3931,7 @@ index 10b2b1f..f12aed3 100644
  ) -> cute.Tensor:
      if const_expr(swapAB):
          return mma_make_fragment_A(smem, thr_mma)
-@@ -625,6 +660,59 @@ def cvt_fp4x8_e2m1_f16x8(
+@@ -625,6 +658,59 @@ def cvt_fp4x8_e2m1_f16x8(
  ) -> Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32]:
      """Convert four packed E2M1 bytes into four packed f16x2 registers."""
  
@@ -3990,7 +3991,7 @@ index 10b2b1f..f12aed3 100644
      out = llvm.inline_asm(
          llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
          [cutlass.Int32(src).ir_value(loc=loc, ip=ip)],
-@@ -657,9 +745,7 @@ def cvt_fp4x8_e2m1_bf16x8(
+@@ -657,9 +743,7 @@ def cvt_fp4x8_e2m1_bf16x8(
  ) -> Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32]:
      """Convert four packed E2M1 bytes into four packed bf16x2 registers."""
  
@@ -4001,7 +4002,7 @@ index 10b2b1f..f12aed3 100644
          out = llvm.inline_asm(
              llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
              [cutlass.Int32(src).ir_value(loc=loc, ip=ip)],
-@@ -697,15 +783,18 @@ def cvt_fp4x8_e2m1_bf16x8(
+@@ -697,15 +781,18 @@ def cvt_fp4x8_e2m1_bf16x8(
  def cvt_fp4x8_e2m1_scaled_e4m3x8(
      src: cutlass.Int32,
      scale_e4m3: cutlass.Int32,
@@ -4023,7 +4024,7 @@ index 10b2b1f..f12aed3 100644
          out = llvm.inline_asm(
              llvm.StructType.get_literal([T.i32(), T.i32()]),
              [
-@@ -731,44 +820,91 @@ def cvt_fp4x8_e2m1_scaled_e4m3x8(
+@@ -731,44 +818,91 @@ def cvt_fp4x8_e2m1_scaled_e4m3x8(
          out1 = cutlass.Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip))
          return out0, out1
  
@@ -4135,6 +4136,19 @@ index 10b2b1f..f12aed3 100644
  
  
  @dsl_user_op
+@@ -995,10 +1129,10 @@ def ex2_emulation_2(
+     xy_rounded = cute.arch.add_packed_f32x2(xy_clamped, (fp32_round_int, fp32_round_int), rnd="rm")
+     # The integer floor of x & y are now in the last 8 bits of xy_rounded
+     # We want the next 2 ops to round to nearest even. The rounding mode is important.
+-    xy_rounded_back = quack.activation.sub_packed_f32x2(
++    xy_rounded_back = cute.arch.sub_packed_f32x2(
+         xy_rounded, (fp32_round_int, fp32_round_int)
+     )
+-    xy_frac = quack.activation.sub_packed_f32x2(xy_clamped, xy_rounded_back)
++    xy_frac = cute.arch.sub_packed_f32x2(xy_clamped, xy_rounded_back)
+     xy_frac_ex2 = evaluate_polynomial_2(*xy_frac, POLY_EX2[poly_degree], loc=loc, ip=ip)
+     x_out = combine_int_frac_ex2(xy_rounded[0], xy_frac_ex2[0], loc=loc, ip=ip)
+     y_out = combine_int_frac_ex2(xy_rounded[1], xy_frac_ex2[1], loc=loc, ip=ip)
 diff --git a/python/fmha_sm100/cute/src/sm100/build_k2q_csr/__init__.py b/python/fmha_sm100/cute/src/sm100/build_k2q_csr/__init__.py
 index 830343e..cf49dc2 100644
 --- a/python/fmha_sm100/cute/src/sm100/build_k2q_csr/__init__.py
