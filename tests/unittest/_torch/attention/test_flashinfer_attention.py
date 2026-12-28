@@ -1174,6 +1174,7 @@ def test_helix_v1_unmodified_warmup_window(
                         enable_attention_dp=False,
                         is_encoder_decoder=False,
                         batch_size=batch_size,
+                        num_seq_slots=config.num_seq_slots,
                         mapping=mapping,
                         dist=None,
                         short_long_seq_len_threshold=config.max_seq_len))

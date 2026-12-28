@@ -15,7 +15,11 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
-from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_graphs
+from _torch.pyexecutor.engine.runners.decoder.utils import (
+    decoder_config,
+    decoder_graphs,
+    generation_graph_runner,
+)
 from _torch.pyexecutor.engine_test_utils import _create_request_with_tokens, _make_request_stub
 
 import tensorrt_llm._torch.pyexecutor.cuda_graph_runner as cuda_graph_runner_module
@@ -26,11 +30,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     packed_split_variant,
 )
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
-    CUDAGraphRunner,
-    CUDAGraphRunnerConfig,
-    KeyType,
-)
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     DecoderCudaGraphs,
     _make_single_token_context_graph_batch,
@@ -51,31 +51,6 @@ from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.mapping import CpType, Mapping
-
-
-def _generation_graph_runner(mapping: Mapping, threshold: int | None) -> CUDAGraphRunner:
-    runner = CUDAGraphRunner(
-        CUDAGraphRunnerConfig(
-            use_cuda_graph=False,
-            cuda_graph_padding_enabled=False,
-            cuda_graph_batch_sizes=[1],
-            max_cuda_graph_batch_size=1,
-            max_beam_width=1,
-            max_num_tokens=1,
-            spec_config=None,
-            use_mrope=False,
-            original_max_total_draft_tokens=0,
-            enable_attention_dp=False,
-            is_encoder_decoder=False,
-            batch_size=1,
-            num_seq_slots=1,
-            mapping=mapping,
-            dist=None,
-            short_long_seq_len_threshold=threshold,
-        )
-    )
-    runner.enabled = True
-    return runner
 
 
 @pytest.mark.cpu_only
@@ -542,7 +517,7 @@ def test_generation_capture_agrees_on_sequence_family(
             rank=rank,
             cp_config={"cp_type": CpType.HELIX},
         )
-        cuda_runner = _generation_graph_runner(mapping, threshold)
+        cuda_runner = generation_graph_runner(mapping, threshold)
         captured_modes = []
 
         def create_request(
@@ -682,7 +657,7 @@ def test_generation_capture_agrees_on_backend_readiness(
             rank=rank,
             cp_config={"cp_type": CpType.HELIX},
         )
-        cuda_runner = _generation_graph_runner(mapping, None)
+        cuda_runner = generation_graph_runner(mapping, None)
         cuda_runner.is_warmup_only = warmup_only
         cuda_runner.shared_static_tensors = {
             "input_ids": torch.ones(1, dtype=torch.int32),

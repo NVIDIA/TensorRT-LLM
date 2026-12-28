@@ -15,6 +15,7 @@ import torch
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.pyexecutor.engine.lora import LoraParamBuilder
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.config import DecoderRunnerConfig
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
-    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
     from tensorrt_llm._torch.pyexecutor.engine.multimodal import MultimodalItemScheduler
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import ForwardWarmup
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
@@ -102,6 +102,31 @@ def decoder_config(**changes: Any) -> DecoderRunnerConfig:
             }
         )
     return replace(config, **changes)
+
+
+def generation_graph_runner(mapping: Mapping, threshold: int | None) -> CUDAGraphRunner:
+    runner = CUDAGraphRunner(
+        CUDAGraphRunnerConfig(
+            use_cuda_graph=False,
+            cuda_graph_padding_enabled=False,
+            cuda_graph_batch_sizes=[1],
+            max_cuda_graph_batch_size=1,
+            max_beam_width=1,
+            max_num_tokens=1,
+            spec_config=None,
+            use_mrope=False,
+            original_max_total_draft_tokens=0,
+            enable_attention_dp=False,
+            is_encoder_decoder=False,
+            batch_size=1,
+            num_seq_slots=1,
+            mapping=mapping,
+            dist=None,
+            short_long_seq_len_threshold=threshold,
+        )
+    )
+    runner.enabled = True
+    return runner
 
 
 def cpu_decoder_runner(

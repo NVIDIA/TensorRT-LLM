@@ -31,6 +31,7 @@ from typing import Optional
 
 import pytest
 import torch
+from _torch.pyexecutor.engine.runners.decoder.utils import generation_graph_runner
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -476,10 +477,6 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates real KV cache pools")
 @pytest.mark.parametrize("rank", [0, 1])
 def test_helix_generation_dummy_fields_match_allocated_cache(rank: int) -> None:
-    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
-        CUDAGraphRunner,
-        CUDAGraphRunnerConfig,
-    )
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import CpType, Mapping
@@ -499,26 +496,7 @@ def test_helix_generation_dummy_fields_match_allocated_cache(rank: int) -> None:
     )
     requests = []
     try:
-        graph_runner = CUDAGraphRunner(
-            CUDAGraphRunnerConfig(
-                use_cuda_graph=False,
-                cuda_graph_padding_enabled=False,
-                cuda_graph_batch_sizes=[1],
-                max_cuda_graph_batch_size=1,
-                max_beam_width=1,
-                max_num_tokens=1,
-                spec_config=None,
-                use_mrope=False,
-                original_max_total_draft_tokens=0,
-                enable_attention_dp=False,
-                is_encoder_decoder=False,
-                batch_size=1,
-                mapping=mapping,
-                dist=None,
-                short_long_seq_len_threshold=32,
-            )
-        )
-        graph_runner.enabled = True
+        graph_runner = generation_graph_runner(mapping, 32)
         token_counts = [2, 63, 65]
         request_ids = [2, 0, 1]
         allocated_requests = manager.add_dummy_requests(request_ids, token_counts, is_gen=True)
