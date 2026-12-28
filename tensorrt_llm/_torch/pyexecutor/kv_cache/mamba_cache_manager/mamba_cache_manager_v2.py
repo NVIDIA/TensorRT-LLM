@@ -1240,10 +1240,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         )
         return live_quota + self._fixed_region_quota()
 
-    @override
-    def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
-        kv_cache_config = self.kv_cache_config
-        gpu_quota = config.cache_tiers[0].quota
+    def _validate_minimum_live_gpu_quota(self, gpu_quota: int) -> None:
+        """Validate that ``gpu_quota`` covers live states, one attention page, and fixed regions."""
         minimum_live_quota = self._minimum_live_gpu_quota()
         if minimum_live_quota > gpu_quota:
             raise ValueError(
@@ -1255,6 +1253,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     self._largest_max_batch_size_for_gpu_quota(gpu_quota),
                 )
             )
+
+    @override
+    def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
+        kv_cache_config = self.kv_cache_config
+        gpu_quota = config.cache_tiers[0].quota
+        self._validate_minimum_live_gpu_quota(gpu_quota)
         # _build_base_config already constructed every attention layer,
         # including dtype-specific scale and subclass-provided side buffers.
         # Preserve those configs and replace only the local Mamba layers.

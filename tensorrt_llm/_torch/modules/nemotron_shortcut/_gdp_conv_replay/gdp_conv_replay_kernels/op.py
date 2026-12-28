@@ -1283,7 +1283,7 @@ def gdp_conv_replay(
     launcher.hist_layout = hist_layout
     launcher.fused = launch_plan.fused
     launcher.diagnostic_u = diagnostic_u
-    launcher.seed = seed
+    launcher.seed = seed if rand_seed is None else None
     launcher.out_shape = tuple(out.shape)
     launcher.int_dtypes = tuple(t.dtype for t in metadata_words)
     launcher.ab_bytes = 2 * (NU + 1) * heads  # ab's BF16 width: it must end within x's row pitch

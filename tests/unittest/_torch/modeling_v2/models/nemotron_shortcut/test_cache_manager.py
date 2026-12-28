@@ -990,7 +990,9 @@ def test_build_managers_syncs_separate_draft_gpu_split_errors_across_ranks(
             creator._should_create_separate_draft_kv_cache = lambda: True
             creator._joint_reuse_supported = lambda: False
             creator._warn_if_admitted_concurrency_outruns_graph_capture = lambda: None
-            creator._create_kv_cache_compression_manager = lambda cfg: None
+            creator._create_kv_cache_compression_manager = (
+                lambda cfg, has_separate_one_model_draft=False: None
+            )
             creator._get_target_and_draft_cache_costs = lambda cfg, include_request_cost=True: (
                 CacheCost(slope=80, intercept=64 * mib),
                 CacheCost(slope=20, intercept=0),
@@ -1062,3 +1064,132 @@ def test_build_managers_syncs_separate_draft_gpu_split_errors_across_ranks(
     outcomes, offload_splits, created_target = _run_four_ranks([128, 128, 128, 128])
     assert all(isinstance(outcome, dict) for outcome in outcomes)
     assert sorted(created_target) == [0, 1, 2, 3]
+
+
+@pytest.mark.cpu_only
+def test_shortcut_sync_gpu_quota_votes_minimum_live_floor_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify _sync_gpu_quota_across_ranks votes on mixed live-floor failures across all ranks."""
+    import threading
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import ReduceOp
+
+    world_size = 4
+    live_floor = 64 << 20
+    # Mirrors the SM103 TP4/MTP2 probe: one short rank (-3,291 B) and three funded peers (+10,533 B)
+    # when every rank offers 0 tokens and min(quota, synced_quota) preserves unequal local limits.
+    short_quota = live_floor - 3_291
+    funded_quota = live_floor + 10_533
+
+    def _make_manager(rank: int, ws: int, with_replay_spec: bool) -> NemotronShortcutCacheManager:
+        mgr = NemotronShortcutCacheManager.__new__(NemotronShortcutCacheManager)
+        mgr.mapping = Mapping(world_size=ws, tp_size=ws, rank=rank)
+        mgr.max_batch_size = 255
+        mgr.spec_config = None
+        mgr._min_reserved_dummy_slots = 1
+        mgr._num_reserved_dummy_slots = 1
+        mgr.local_num_mamba_layers = 22 if with_replay_spec else 0
+        mgr._gdp_replay_spec = (
+            GdpReplaySpec(
+                tokens=3,
+                heads=16,
+                value_dim=64,
+                key_dim=128,
+                householder=3,
+                conv_channels=704 * 16,
+                ring_slots=11,
+                conv_rows=8,
+                base_modulus=8,
+                own_slots=False,
+                checkpoint_dtype=torch.float32,
+            )
+            if with_replay_spec
+            else None
+        )
+        mgr._state_layout = SimpleNamespace(state_index_capacity=256)
+        mgr._minimum_live_gpu_quota = lambda: live_floor
+        mgr._max_tokens_for_gpu_quota = lambda q, util: 0
+        # 0-token quota inflated by 1 / 0.95 stays above funded_quota, preserving local limits.
+        mgr._gpu_quota_for_max_tokens = lambda tokens, util: int(live_floor / util)
+        mgr._largest_max_batch_size_for_gpu_quota = lambda q: 254
+        return mgr
+
+    def _run_ranks(raw_quotas: list[int], *, with_replay_spec: bool):
+        barrier = threading.Barrier(world_size)
+        lock = threading.Lock()
+        values: list[float] = []
+
+        class _FakeDist:
+            def allreduce(self, value, op=None):
+                with lock:
+                    values.append(value)
+                barrier.wait(timeout=5.0)
+                with lock:
+                    result = min(values) if op == ReduceOp.MIN else max(values)
+                barrier.wait(timeout=5.0)
+                with lock:
+                    values.clear()
+                barrier.wait(timeout=5.0)
+                return result
+
+        fake_dist = _FakeDist()
+        monkeypatch.setattr(Distributed, "get", lambda mapping: fake_dist)
+        outcomes: list[object] = [None] * world_size
+
+        def _worker(rank: int):
+            mgr = _make_manager(rank, world_size, with_replay_spec=with_replay_spec)
+            reserved = mgr._get_reserved_device_bytes()
+            if with_replay_spec:
+                assert reserved == 9_216
+            else:
+                assert reserved == 0
+            try:
+                outcomes[rank] = mgr._sync_gpu_quota_across_ranks(raw_quotas[rank] - reserved, 0.95)
+            except Exception as exc:  # noqa: BLE001
+                outcomes[rank] = exc
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "rank deadlocked on mixed minimum live GPU quota floor"
+        return outcomes
+
+    # 1. Mixed floor with nonzero replay metadata reservation (9,216 B for 22 GDP layers and 256
+    # slots, matching both separate-draft and unified disaggregated GEN FP32 MTP2): all four raw
+    # quotas pass the floor before deduction, but after deducting 9,216 B rank 0 is -3,291 B short
+    # while peers stay +10,533 B funded. Rank 0 keeps its ValueError and every peer exits cleanly.
+    outcomes = _run_ranks(
+        [short_quota + 9_216, funded_quota + 9_216, funded_quota + 9_216, funded_quota + 9_216],
+        with_replay_spec=True,
+    )
+    assert isinstance(outcomes[0], ValueError)
+    assert "max_batch_size" in str(outcomes[0])
+    for rank in (1, 2, 3):
+        assert isinstance(outcomes[rank], RuntimeError)
+        assert "another rank" in str(outcomes[rank])
+
+    # 2. Multi-rank workers with zero reservation still join the floor vote.
+    outcomes = _run_ranks(
+        [short_quota, funded_quota, funded_quota, funded_quota], with_replay_spec=False
+    )
+    assert isinstance(outcomes[0], ValueError)
+    for rank in (1, 2, 3):
+        assert isinstance(outcomes[rank], RuntimeError)
+        assert "another rank" in str(outcomes[rank])
+
+    # 3. All-funded control passes and returns each rank's synced byte limit.
+    outcomes = _run_ranks([funded_quota + 9_216] * world_size, with_replay_spec=True)
+    assert outcomes == [funded_quota] * world_size
+
+    # 4. Single-rank behavior is unchanged: _sync_gpu_quota_across_ranks does not raise early,
+    # leaving _validate_minimum_live_gpu_quota (called in _build_cache_config) to raise.
+    single = _make_manager(0, 1, with_replay_spec=True)
+    assert single._get_reserved_device_bytes() == 9_216
+    assert single._sync_gpu_quota_across_ranks(short_quota, 0.95) == short_quota
+    with pytest.raises(ValueError, match="max_batch_size"):
+        single._validate_minimum_live_gpu_quota(short_quota)

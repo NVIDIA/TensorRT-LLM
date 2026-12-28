@@ -29,7 +29,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     get_nemotron_shortcut_layer_masks,
     mamba_effective_tp_size,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _raise_on_every_rank
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
@@ -539,6 +539,21 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 spec, self.local_num_mamba_layers, self._state_layout.state_index_capacity
             )
         return reserved
+
+    def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:
+        synced_quota = super()._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
+        if self.mapping.world_size > 1:
+            floor_error: ValueError | None = None
+            try:
+                self._validate_minimum_live_gpu_quota(synced_quota)
+            except ValueError as error:
+                floor_error = error
+            _raise_on_every_rank(
+                floor_error,
+                self.mapping,
+                "Validating the minimum live GPU KV cache quota",
+            )
+        return synced_quota
 
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config: Any, mapping: Any, **kwargs: Any) -> int:

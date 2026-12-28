@@ -1450,3 +1450,157 @@ def test_gdp_replay_extreme_negative_softplus_and_fp16_t1_padding(mode: str):
     # P-09: padding row slot=-1 with valid_len=1 outputs exact zero and leaves slot 1 untouched.
     assert (out[1] == 0).all()
     assert torch.equal(checkpoint[1], ckpt_slot1_orig)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+def test_gdp_replay_launcher_releases_caller_seed_storage():
+    """Verify cached stochastic replay launchers do not pin caller-owned seed storage."""
+    import gc
+    import importlib
+    import weakref
+
+    dev = torch.device("cuda")
+    gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    op_mod = importlib.import_module(f"{gdp_op.__name__}.op")
+    heads, dv, dk, m = 4, geom.DV, geom.DK, geom.NU
+    conv_ch = geom.C_HEAD * heads
+    tokens = 3
+    batch = 1
+    ring_s = gdp_op.hist_slots(tokens)
+    conv_rows = gdp_op.conv_state_rows(tokens)
+    pool = 2
+
+    ab_cols = (m + 1) * heads
+    proj_stride = conv_ch + ab_cols
+    gen = torch.Generator(device=dev).manual_seed(7)
+    proj = (
+        torch.randn((batch * tokens, proj_stride), generator=gen, dtype=torch.bfloat16, device=dev)
+        * 0.25
+    )
+    conv_in = proj[:, :conv_ch]
+    ab = proj[:, conv_ch : conv_ch + ab_cols]
+    conv_w = torch.randn((conv_ch, 4), generator=gen, dtype=torch.bfloat16, device=dev) * 0.25
+    gate_params = torch.zeros((2, heads), dtype=torch.float32, device=dev)
+    gate_params[0].fill_(-1.0)
+    gate_params[1].fill_(0.0)
+    conv_ring = torch.zeros((pool, conv_rows, conv_ch), dtype=torch.bfloat16, device=dev)
+    k_ring_base = (
+        torch.randn((pool, heads, 2, ring_s, m, dk), generator=gen, dtype=torch.float16, device=dev)
+        * 0.1
+    )
+    u_ring_base = (
+        torch.randn((pool, heads, 2, ring_s, m, dv), generator=gen, dtype=torch.float16, device=dev)
+        * 0.1
+    )
+    g_ring_base = torch.full((pool, heads, 2, ring_s), -0.3, dtype=torch.float32, device=dev)
+    k_ring = k_ring_base.clone()
+    u_ring = u_ring_base.clone()
+    g_ring = g_ring_base.clone()
+    slots = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    zeros = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    hist_len = torch.ones((batch,), dtype=torch.int32, device=dev)
+    valid = torch.full((batch,), tokens, dtype=torch.int32, device=dev)
+    out = torch.empty((batch, tokens, heads, dv), dtype=torch.bfloat16, device=dev)
+
+    # Clear cached launchers to force a cold compile/cache entry for this stochastic route.
+    op_mod._clear_launchers()
+    torch.cuda.synchronize()
+    base_ckpt = (
+        torch.randn((pool, heads, dv, dk), generator=gen, dtype=torch.float16, device=dev) * 0.1
+    )
+    ckpt = base_ckpt.clone()
+
+    # Simulate a 22-layer sizing cache manager's 512-byte seeds tensor and its layer-0 view.
+    alloc_before_seed = torch.cuda.memory_allocated(dev)
+    seeds_a = torch.full((22, 2), 11, dtype=torch.int64, device=dev)
+    seed_bytes = torch.cuda.memory_allocated(dev) - alloc_before_seed
+    assert seed_bytes == 512
+    seeds_a_ref = weakref.ref(seeds_a)
+    seed_view_a = seeds_a[0, :1]
+
+    gdp_op.gdp_conv_replay(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        slots,
+        gate_params,
+        ckpt,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        zeros,
+        hist_len,
+        valid,
+        seed_view_a,
+        scale=dk**-0.5,
+        flush_min=1,
+        stochastic_rounding=None,
+        out=out,
+        workspace=None,
+        hist_layout="banked",
+        hist_bank=zeros,
+        zero_inactive_out=True,
+    )
+    torch.cuda.synchronize()
+    assert len(op_mod._LAUNCHERS) == 1
+    route, cached_launcher = next(iter(op_mod._LAUNCHERS.items()))
+    assert cached_launcher.seed is None
+
+    # Drop the sizing manager's seeds view and backing tensor; CUDA storage must be freed while
+    # the launcher remains cached.
+    alloc_with_seed = torch.cuda.memory_allocated(dev)
+    del seed_view_a, seeds_a
+    gc.collect()
+    assert seeds_a_ref() is None
+    assert alloc_with_seed - torch.cuda.memory_allocated(dev) == seed_bytes
+    assert op_mod._LAUNCHERS.get(route) is cached_launcher
+
+    # A new manager's seed reuses the cached launcher and drives stochastic rounding on flush.
+    def _run_with_seed(seed_val: int) -> torch.Tensor:
+        conv_ring.zero_()
+        k_ring.copy_(k_ring_base)
+        u_ring.copy_(u_ring_base)
+        g_ring.copy_(g_ring_base)
+        state_copy = base_ckpt.clone()
+        new_seeds = torch.tensor([[seed_val, seed_val ^ 0x5A5A5A5A]], dtype=torch.int64, device=dev)
+        gdp_op.gdp_conv_replay(
+            conv_in,
+            ab,
+            conv_w,
+            conv_ring,
+            slots,
+            gate_params,
+            state_copy,
+            k_ring,
+            u_ring,
+            g_ring,
+            slots,
+            zeros,
+            hist_len,
+            valid,
+            new_seeds[0, :1],
+            scale=dk**-0.5,
+            flush_min=1,
+            stochastic_rounding=None,
+            out=out,
+            workspace=None,
+            hist_layout="banked",
+            hist_bank=zeros,
+            zero_inactive_out=True,
+        )
+        torch.cuda.synchronize()
+        return state_copy[0].clone()
+
+    state_b1 = _run_with_seed(0x00000000)
+    assert op_mod._LAUNCHERS.get(route) is cached_launcher
+    assert cached_launcher.seed is None
+    state_b2 = _run_with_seed(0x00000000)
+    state_c = _run_with_seed(0xFFFFFFFF)
+    assert torch.isfinite(state_b1).all()
+    assert torch.equal(state_b1, state_b2)
+    assert not torch.equal(state_b1, state_c)
