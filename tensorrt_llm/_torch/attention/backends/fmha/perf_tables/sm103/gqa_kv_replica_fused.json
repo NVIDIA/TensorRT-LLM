@@ -1,0 +1,504 @@
+{
+  "schema_version": 2,
+  "backend": "gqa_kv_replica_fused",
+  "env_fingerprint": "",
+  "profiles": [
+    {
+      "static_signature": {
+        "sm_version": 103,
+        "is_mla": false,
+        "num_heads": 8,
+        "num_kv_heads": 1,
+        "head_dim": 256,
+        "v_head_dim": 256,
+        "has_fp8_kv_cache": true,
+        "has_fp4_kv_cache": false,
+        "q_dtype": "bfloat16",
+        "output_dtype": "bfloat16",
+        "tokens_per_block": 64,
+        "sparse_algorithm": "",
+        "phase": "generation",
+        "seq_len_q": 1,
+        "kv_replicas": 4
+      },
+      "samples": [
+        {
+          "batch_size": 2,
+          "kv_len": 1024,
+          "latency_us": 18.112000077962875
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 2048,
+          "latency_us": 18.20800080895424
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 4096,
+          "latency_us": 19.071999937295914
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 8192,
+          "latency_us": 19.039999693632126
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 16384,
+          "latency_us": 19.071999937295914
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 32768,
+          "latency_us": 19.487999379634857
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 65536,
+          "latency_us": 20.160000771284103
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 1024,
+          "latency_us": 24.927999824285507
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 2048,
+          "latency_us": 25.280000641942024
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 4096,
+          "latency_us": 25.280000641942024
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 8192,
+          "latency_us": 25.760000571608543
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 16384,
+          "latency_us": 24.927999824285507
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 32768,
+          "latency_us": 25.087999179959297
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 65536,
+          "latency_us": 26.27200074493885
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 1024,
+          "latency_us": 19.168000668287277
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 2048,
+          "latency_us": 26.27200074493885
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 4096,
+          "latency_us": 25.280000641942024
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 8192,
+          "latency_us": 25.248000398278236
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 16384,
+          "latency_us": 24.89599958062172
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 32768,
+          "latency_us": 25.248000398278236
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 65536,
+          "latency_us": 27.008000761270523
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 1024,
+          "latency_us": 20.160000771284103
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 2048,
+          "latency_us": 19.58400011062622
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 4096,
+          "latency_us": 20.255999639630318
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 8192,
+          "latency_us": 21.088000386953354
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 16384,
+          "latency_us": 22.304000332951546
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 32768,
+          "latency_us": 26.335999369621277
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 65536,
+          "latency_us": 39.20000046491623
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 1024,
+          "latency_us": 24.351999163627625
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 2048,
+          "latency_us": 25.280000641942024
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 4096,
+          "latency_us": 25.248000398278236
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 8192,
+          "latency_us": 26.240000501275063
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 16384,
+          "latency_us": 26.27200074493885
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 32768,
+          "latency_us": 40.64000025391579
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 65536,
+          "latency_us": 62.65600025653839
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 1024,
+          "latency_us": 21.183999255299568
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 2048,
+          "latency_us": 24.191999807953835
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 4096,
+          "latency_us": 25.21600015461445
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 8192,
+          "latency_us": 29.152000322937965
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 16384,
+          "latency_us": 42.688000947237015
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 32768,
+          "latency_us": 63.19999694824219
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 65536,
+          "latency_us": 103.32799702882767
+        }
+      ]
+    },
+    {
+      "static_signature": {
+        "sm_version": 103,
+        "is_mla": false,
+        "num_heads": 8,
+        "num_kv_heads": 1,
+        "head_dim": 256,
+        "v_head_dim": 256,
+        "has_fp8_kv_cache": true,
+        "has_fp4_kv_cache": false,
+        "q_dtype": "bfloat16",
+        "output_dtype": "bfloat16",
+        "tokens_per_block": 64,
+        "sparse_algorithm": "",
+        "phase": "generation",
+        "seq_len_q": 4,
+        "kv_replicas": 4
+      },
+      "samples": [
+        {
+          "batch_size": 2,
+          "kv_len": 1024,
+          "latency_us": 23.16799946129322
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 2048,
+          "latency_us": 20.70399932563305
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 4096,
+          "latency_us": 21.12000063061714
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 8192,
+          "latency_us": 21.023999899625778
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 16384,
+          "latency_us": 21.183999255299568
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 32768,
+          "latency_us": 22.23999984562397
+        },
+        {
+          "batch_size": 2,
+          "kv_len": 65536,
+          "latency_us": 23.16799946129322
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 1024,
+          "latency_us": 23.32800067961216
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 2048,
+          "latency_us": 22.175999358296394
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 4096,
+          "latency_us": 21.15200087428093
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 8192,
+          "latency_us": 21.15200087428093
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 16384,
+          "latency_us": 22.207999601960182
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 32768,
+          "latency_us": 24.25600029528141
+        },
+        {
+          "batch_size": 4,
+          "kv_len": 65536,
+          "latency_us": 24.288000538945198
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 1024,
+          "latency_us": 25.248000398278236
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 2048,
+          "latency_us": 25.536000728607178
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 4096,
+          "latency_us": 25.280000641942024
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 8192,
+          "latency_us": 25.37599951028824
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 16384,
+          "latency_us": 25.760000571608543
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 32768,
+          "latency_us": 26.30399912595749
+        },
+        {
+          "batch_size": 8,
+          "kv_len": 65536,
+          "latency_us": 29.279999434947968
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 1024,
+          "latency_us": 24.25600029528141
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 2048,
+          "latency_us": 23.80800060927868
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 4096,
+          "latency_us": 22.495999932289124
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 8192,
+          "latency_us": 24.191999807953835
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 16384,
+          "latency_us": 25.34399926662445
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 32768,
+          "latency_us": 30.432000756263733
+        },
+        {
+          "batch_size": 16,
+          "kv_len": 65536,
+          "latency_us": 44.096000492572784
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 1024,
+          "latency_us": 26.944000273942947
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 2048,
+          "latency_us": 27.295999228954315
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 4096,
+          "latency_us": 27.871999889612198
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 8192,
+          "latency_us": 29.055999591946602
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 16384,
+          "latency_us": 33.47200155258179
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 32768,
+          "latency_us": 44.76799815893173
+        },
+        {
+          "batch_size": 32,
+          "kv_len": 65536,
+          "latency_us": 66.78400188684464
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 1024,
+          "latency_us": 33.376000821590424
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 2048,
+          "latency_us": 34.52799841761589
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 4096,
+          "latency_us": 36.031998693943024
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 8192,
+          "latency_us": 40.672000497579575
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 16384,
+          "latency_us": 50.36799982190132
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 32768,
+          "latency_us": 73.31199944019318
+        },
+        {
+          "batch_size": 64,
+          "kv_len": 65536,
+          "latency_us": 112.38399893045425
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 1024,
+          "latency_us": 46.78399860858917
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 2048,
+          "latency_us": 48.287998884916306
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 4096,
+          "latency_us": 55.36000058054924
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 8192,
+          "latency_us": 65.24799764156342
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 16384,
+          "latency_us": 86.7839977145195
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 32768,
+          "latency_us": 124.60800260305405
+        },
+        {
+          "batch_size": 128,
+          "kv_len": 65536,
+          "latency_us": 204.12799715995789
+        }
+      ]
+    }
+  ]
+}

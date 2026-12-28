@@ -244,6 +244,8 @@ package_data += [
     'evaluate/lm_eval_tasks/**/*',
     'schemas/*.json',
     'usage/schemas/*.json',
+    '_torch/attention/backends/fmha/perf_tables/**/*.json',
+    '_torch/modeling_v2/models/**/fmha_rules.json',
     '_torch/modeling_v2/models/minimax_m3/m31_tuning/**/*.json',
     # Compiled at run time by the Qwen3.6-27B FP8 SM120 TP4 host mailbox allreduce.
     '_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/csrc/*.h',
@@ -381,8 +383,12 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
         return True
     if filename.startswith(
         ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
+         "tensorrt_llm/_torch/attention/backends/fmha/perf_tables/",
          "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/")):
         return filename.endswith(".json")
+    if (filename.startswith("tensorrt_llm/_torch/modeling_v2/models/")
+            and filename.endswith("/fmha_rules.json")):
+        return True
     if filename.startswith("tensorrt_llm/_torch/modeling_v2/models/qwen3_5/"
                            "qwen3_5_27b_fp8__sm_120__tp4/csrc/"):
         return filename.endswith((".h", ".cu"))
