@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from tensorrt_llm._torch.modeling_v2.models.ergo.cache_manager import ErgoKVCacheManager
-from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__dep16.modeling import (
+from tensorrt_llm._torch.modeling_v2.models.ergo.dp_generation import (
     _ROW_TOKENS,
     _GenerationAdmission,
 )

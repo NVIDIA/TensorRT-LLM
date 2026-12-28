@@ -41,6 +41,7 @@ ergo/
 ├── paged_attention.py         # E4M3 global pages and BF16 attention
 ├── prefill_attention.py       # attention bindings for breakable prefill
 ├── placement.py               # expert replica assignments
+├── dp_generation.py           # the attention-DP generation worker of DEP16
 ├── comm_timeout.py            # communication timeouts for warmup and serving
 ├── speculative/               # ErgoDSparkWorker, draft projections, sampling and verification
 ├── kernels/                   # kernels and launch plans

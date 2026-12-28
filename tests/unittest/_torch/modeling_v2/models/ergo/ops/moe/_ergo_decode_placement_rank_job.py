@@ -26,6 +26,7 @@ import torch
 from safetensors import safe_open
 
 from tensorrt_llm._torch.modeling_v2.models.ergo import core as m
+from tensorrt_llm._torch.modeling_v2.models.ergo import dp_generation as dpg
 from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__dep16 import modeling as dep
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.decode_placement import (
     _INTERVAL,
@@ -69,7 +70,7 @@ BIAS = 0.3
 EXCHANGE_REL_L2 = 2e-2
 
 
-def _decoder(model: Path, rank: int) -> tuple[dep.GenerationDecoder, dep.DecodeTarget]:
+def _decoder(model: Path, rank: int) -> tuple[dpg.GenerationDecoder, dep.DecodeTarget]:
     """The DEP16 generation decoder on two layers, its targets prepared as the worker does."""
     cfg = NS(**json.loads((model / "config.json").read_bytes()))
     mapping = Mapping(
@@ -95,7 +96,7 @@ def _decoder(model: Path, rank: int) -> tuple[dep.GenerationDecoder, dep.DecodeT
         extra_attrs={"ergo_chunked_prefill": False, "ergo_overlap_scheduler": True},
         torch_dtype=torch.bfloat16,
     )
-    core = dep.GenerationDecoder.__new__(dep.GenerationDecoder)
+    core = dpg.GenerationDecoder.__new__(dpg.GenerationDecoder)
     torch.nn.Module.__init__(core)
     core.__dict__.update(
         model_config=meta,
@@ -119,7 +120,7 @@ def _decoder(model: Path, rank: int) -> tuple[dep.GenerationDecoder, dep.DecodeT
         _share_heads=False,
         _targets=dep.ModelingV2ErgoPagedAttentionDP.step_targets,
     )
-    core._shared_group = dep._shared_expert_group(meta)
+    core._shared_group = dpg._shared_expert_group(meta)
     core.dp_reduce_scatter = partial(m.ergo_reduce_scatter, rank=rank)
     d = core.dims = MODEL_WEIGHTS.dims(core, core._shared_group)
     index = json.loads((model / "model.safetensors.index.json").read_bytes())["weight_map"]
