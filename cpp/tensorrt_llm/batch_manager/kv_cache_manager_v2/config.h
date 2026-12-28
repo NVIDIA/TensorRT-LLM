@@ -347,12 +347,12 @@ struct BufferConfig
 // ---------------------------------------------------------------------------
 struct SparseCacheConfig
 {
-    //! The 32-bit probe word packs a cache slot beside a unit ordinal. Both fields
-    //! reserve their all-ones value, so the largest ordinal is two below 2^18.
-    static constexpr uint32_t kProbeSlotBits = 14;
-    static constexpr int32_t kMaxUnitOrdinal = static_cast<int32_t>((1U << (32 - kProbeSlotBits)) - 2U);
-    //! Maximum cache entries per selection supported by the sparse resolve probe.
-    static constexpr int32_t kMaxCacheEntries = static_cast<int32_t>((1U << kProbeSlotBits) - 2U);
+    //! SparseEntry reserves the all-ones 24-bit ordinal for a free entry. The
+    //! probe stores a full ordinal separately from its 16-bit slot.
+    static constexpr int32_t kMaxUnitOrdinal = (1 << 24) - 2;
+    static constexpr int32_t kMaxCacheEntries = (1 << 16) - 2;
+    //! Preserve the shared-memory-only single-token admission limit.
+    static constexpr int32_t kSingleTokenMaxEntries = (1 << 14) - 2;
 
     //! Selection width: units a sparse-attention step selects for this layer.
     int numSelectedBlocks;
@@ -360,10 +360,7 @@ struct SparseCacheConfig
     //! Cells one buffer gets in a request's GPU cache, counting both populations: the
     //! history it caches and every unit still in flight.
     //!
-    //! Two to four times numSelectedBlocks is the usual choice: a cache only as wide as the
-    //! selection retains nothing between steps, so what it holds above the selection is
-    //! what survives to be hit next step. Only one unit of it is ever in flight, because a
-    //! sparse request contributes one query token per step, so the rest is all reuse.
+    //! Entries beyond the selection and the in-flight span are available for reuse.
     int maxCachedUnits;
 
     //! Original tokens one selection unit spans. A whole page is `tokensPerBlock`.
@@ -389,6 +386,17 @@ struct SparseCacheConfig
     //! appended since the previous one, in the buffer's sparseWriteBackGranularity groups.
     //! False for compressed representations whose unit is produced only when complete.
     bool includePartialUnits = false;
+
+    //! Maximum capacity minus committed history, including overlapping inputs.
+    int maxInputTokens = 1;
+
+    //! Worst case starts at the last token of a unit. Whole-unit writers only
+    //! cross completed boundaries. Partial writers also own the trailing unit.
+    [[nodiscard]] int maxInFlightUnits() const noexcept
+    {
+        int64_t const span = static_cast<int64_t>(maxInputTokens) + unitTokens - 1;
+        return static_cast<int>(span / unitTokens + (includePartialUnits && span % unitTokens != 0));
+    }
 
     //! The id this layer's selection goes by, which is its own when it named none.
     [[nodiscard]] int effectiveSelectionId(LayerId layerId) const noexcept

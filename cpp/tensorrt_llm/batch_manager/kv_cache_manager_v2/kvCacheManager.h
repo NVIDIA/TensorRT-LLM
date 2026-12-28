@@ -109,6 +109,8 @@ struct SparseCacheShape
     //! Selections those layers resolve between them. One where each selects for itself,
     //! fewer where several share one, and what the metadata's first dimension counts.
     int groups = 0;
+    int maxInputTokens = 1;
+    int maxInFlightUnits = 0;
 };
 
 //! One sparse buffer of a life cycle, with everything the cache derives from it.
@@ -273,6 +275,13 @@ public:
     std::vector<AggregatedPageDesc> getAggregatedPages(std::vector<BufferId> const& buffers) const;
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+
+    //! Registration-only readiness fence for hot-level single-domain sparse HostSlotPools.
+    //!
+    //! Checks that every (base_address, size_bytes) range lies inside a current hot-level sparse
+    //! HostSlotPool extent (overflow-safe, Release-checked) and waits until the backing HostMem
+    //! is usable through the commit-unit-rounded tail, propagating fill exceptions verbatim.
+    void waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const;
 
     // ---- Cold-page codec for external storage --------------------------------
     //
@@ -533,7 +542,17 @@ public:
     //! whether max_input_length is required.
     [[nodiscard]] bool hasSparseCache() const noexcept
     {
-        return std::ranges::any_of(mSparseCacheShape, [](SparseCacheShape const& shape) { return shape.maxUnits > 0; });
+        return mMaxSparseInputLength.has_value();
+    }
+
+    [[nodiscard]] std::optional<int> maxSparseInputLength() const noexcept
+    {
+        return mMaxSparseInputLength;
+    }
+
+    [[nodiscard]] int maxSparseCapacity() const noexcept
+    {
+        return mMaxSparseCapacity;
     }
 
     //! Selection units carried by one buffer of this life cycle, i.e. tokens_per_block
@@ -863,6 +882,8 @@ private:
 
     // All indexed by life cycle; see the sparseCache* accessors.
     TypedVec<LifeCycleId, SparseCacheShape> mSparseCacheShape;
+    std::optional<int> mMaxSparseInputLength;
+    int mMaxSparseCapacity = INT32_MAX;
 
     //! Each sparse layer's slot in its life cycle's selection metadata, dense from zero.
     std::unordered_map<LayerId, int> mSelectionSlot;

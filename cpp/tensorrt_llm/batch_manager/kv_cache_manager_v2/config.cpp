@@ -110,22 +110,21 @@ void SparseCacheConfig::validate(int tokensPerBlock) const
     TLLM_CHECK_WITH_INFO(numSelectedBlocks > 0 && maxCachedUnits > 0,
         "SparseCacheConfig: numSelectedBlocks and maxCachedUnits must be positive; omit sparse_cache "
         "entirely for a layer with no fetch path");
-    // Equality leaves no cell for the unit being written, so the request could not take a
-    // single token. The cache holds a full selection plus everything in flight, and those
-    // populations are disjoint: selection is below the watermark, in flight is above it.
-    TLLM_CHECK_WITH_INFO(maxCachedUnits > numSelectedBlocks,
-        "SparseCacheConfig: maxCachedUnits must exceed numSelectedBlocks, to leave room for units in "
-        "flight");
+    TLLM_CHECK_WITH_INFO(maxInputTokens > 0, "SparseCacheConfig: maxInputTokens must be positive");
     TLLM_CHECK_WITH_INFO(unitTokens > 0 && tokensPerBlock > 0 && tokensPerBlock % unitTokens == 0,
         "SparseCacheConfig: unitTokens must be a divisor of positive tokensPerBlock");
+    TLLM_CHECK_WITH_INFO(maxCachedUnits - numSelectedBlocks >= maxInFlightUnits(),
+        "SparseCacheConfig: maxCachedUnits must exceed numSelectedBlocks by at least %d units in flight",
+        maxInFlightUnits());
     // The arena rounds capacity up to whole pages. Bound it by the largest whole-page
     // capacity the probe supports, without rounding an arbitrarily large input upward.
     int const units = unitsPerPage(tokensPerBlock);
-    int const maxSupportedUnits = (kMaxCacheEntries / units) * units;
+    int const limit = maxInputTokens == 1 ? kSingleTokenMaxEntries : kMaxCacheEntries;
+    int const maxSupportedUnits = (limit / units) * units;
     TLLM_CHECK_WITH_INFO(maxCachedUnits <= maxSupportedUnits,
         "SparseCacheConfig: maxCachedUnits=%d exceeds the supported capacity of %d units for %d units per page "
         "(sparse probe limit %d); reduce gpu_cache_factor or max_cached_units",
-        maxCachedUnits, maxSupportedUnits, units, kMaxCacheEntries);
+        maxCachedUnits, maxSupportedUnits, units, limit);
 }
 
 void AttentionLayerConfig::validate() const
@@ -248,11 +247,12 @@ void _validateSelectionIds(std::vector<LayerConfig> const& layers)
         }
         auto const& first = *it->second;
         if (first.numSelectedBlocks != cache->numSelectedBlocks || first.maxCachedUnits != cache->maxCachedUnits
-            || first.unitTokens != cache->unitTokens || first.includePartialUnits != cache->includePartialUnits)
+            || first.unitTokens != cache->unitTokens || first.includePartialUnits != cache->includePartialUnits
+            || first.maxInputTokens != cache->maxInputTokens)
         {
             throw AssertionError(
                 "KVCacheManagerConfig: layers sharing a selection_id must agree on "
-                "num_selected_blocks, max_cached_units, unit_tokens and include_partial_units");
+                "num_selected_blocks, max_cached_units, unit_tokens, include_partial_units and max_input_tokens");
         }
     }
 

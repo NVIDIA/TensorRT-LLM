@@ -186,10 +186,10 @@ struct SparseResolveArgs
     int32_t* outSlot;
 
     //! [numRows][maxInFlightUnits] entry index per in-flight unit, in ordinal order from
-    //! historyUnits. Entries past the live count are left untouched. The model writes new
+    //! historyUnits. Entries past the live count receive kNoSparseSlot. The model writes new
     //! KV through these, so they are resolved before the selection takes any victim.
     int32_t* inFlightSlot;
-    //! Array stride, bounding capacityUnits - historyUnits. Follows from the cache width,
+    //! Array stride, bounding capacityUnits - historyUnits. Follows from maxInputTokens,
     //! so the shape stays static while the live count varies.
     int32_t maxInFlightUnits;
 
@@ -227,19 +227,23 @@ struct SparseResolveArgs
     //! step's counters are cleared once per publish, not per fetch, so a reader downstream
     //! would count two fetches of one layer twice.
     SparseHitMiss* hitMiss = nullptr;
+
+    //! Optional 16-byte-aligned device workspace, one stride per row when
+    //! the layout does not fit in the current device's dynamic shared memory.
+    unsigned char* workspace = nullptr;
+    size_t workspaceStride = 0;
+    int resolveThreads = 0;
 };
 
-//! Shared memory one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
-//! the staged entry words and their classification grow linearly with entriesPerSelection.
+//! Bytes per row of the probe, eviction and miss arrays including alignment.
 [[nodiscard]] size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk);
 
-//! Return the resolve's shared-memory requirement after checking it against the current
-//! device's opt-in limit less the kernel's static shared memory. Used when constructing
-//! a Batch and before launching the kernel; also opts the kernel in to that limit.
-[[nodiscard]] size_t checkedSparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+//! Current context's dynamic shared-memory allowance after static allocations.
+[[nodiscard]] size_t sparseResolveSharedLimitBytes();
+
+//! Choose the CTA width for the actual dynamic shared allocation during Batch setup.
+[[nodiscard]] int sparseResolveThreads(size_t sharedBytes);
 
 //! Multiprocessors `device` has, which is the one part of the grid sizing below that costs
 //! a driver call and so the one part worth holding on to.
@@ -521,5 +525,87 @@ void launchSparseFlushList(SparseFlushListArgs const& args, CUstream stream);
 //!
 //! Rejects shapes that are inconsistent or need more shared memory than the device allows.
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream);
+
+//! Linear O(Q * K) SMEM open-addressed Fibonacci-hash deduplication of speculative verify
+//! selections `[batch, qLen, topkWidth]` into a per-request union `[batch, qLen * topkWidth]`
+//! (retaining each valid unit ordinal at its earliest flat index, with duplicates/invalid set
+//! to -1) and canonical remap `[batch, qLen, topkWidth]`.
+struct MergeVerifySelectionsArgs
+{
+    int32_t const* topk = nullptr;
+    int32_t const* lengths = nullptr;
+    int32_t* selected = nullptr;
+    int32_t* units = nullptr;
+    int32_t* remap = nullptr;
+
+    int32_t batch = 0;
+    int32_t qLen = 0;
+    int32_t topkWidth = 0;
+    int32_t unitTokens = 1;
+
+    int64_t strideB = 0;
+    int64_t strideQ = 0;
+    int64_t strideK = 0;
+    int64_t strideL = 1;
+    int64_t strideSB = 0;
+    int64_t strideSK = 0;
+    int64_t strideU = 1;
+    int64_t strideRB = 0;
+    int64_t strideRQ = 0;
+    int64_t strideRK = 0;
+};
+
+//! Dynamic shared memory bytes required per CTA by mergeVerifySelectionsKernel for `width = qLen * topkWidth`.
+[[nodiscard]] size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept;
+
+//! Current context's dynamic shared-memory allowance for mergeVerifySelectionsKernel.
+[[nodiscard]] size_t mergeVerifySelectionsSmemLimitBytes();
+
+//! Launch mergeVerifySelectionsKernel (one CTA per request; PDL-enabled, CUDA-graph capture safe).
+void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream);
+
+//! Fused speculative verify deduplication and Batch-row history-unit scatter.
+//!
+//! Deduplicates `[batch, qLen, topkWidth]` into `remap [batch, qLen, topkWidth]` and directly
+//! writes each live request's history-masked union (`0 <= val < min(maxUnits, historyUnits)`)
+//! into `selectedHistory[batchRow, :selectedWidth]`, clearing inactive/unmapped Batch rows and
+//! any unused tail `[qLen * topkWidth, selectedWidth)` with `-1` in a single PDL-enabled launch.
+struct MergeAndSelectVerifyHistoryArgs
+{
+    int32_t const* topk = nullptr;
+    int32_t const* lengths = nullptr;
+    int32_t const* batchRows = nullptr;
+    int32_t const* activeCount = nullptr;
+    int32_t const* historyLengths = nullptr;
+    int32_t* selectedHistory = nullptr;
+    int32_t* units = nullptr;
+    int32_t* remap = nullptr;
+
+    int32_t batch = 0;
+    int32_t numRows = 0;
+    int32_t qLen = 0;
+    int32_t topkWidth = 0;
+    int32_t selectedWidth = 0;
+    int32_t unitTokens = 1;
+
+    int64_t strideB = 0;
+    int64_t strideQ = 0;
+    int64_t strideK = 0;
+    int64_t strideL = 1;
+    int64_t strideBR = 1;
+    int64_t strideH = 1;
+    int64_t strideSB = 0;
+    int64_t strideSK = 0;
+    int64_t strideU = 1;
+    int64_t strideRB = 0;
+    int64_t strideRQ = 0;
+    int64_t strideRK = 0;
+};
+
+//! Current context's dynamic shared-memory allowance for mergeAndSelectVerifyHistoryKernel.
+[[nodiscard]] size_t mergeAndSelectVerifyHistorySmemLimitBytes();
+
+//! Launch mergeAndSelectVerifyHistoryKernel (one CTA per Batch row; PDL-enabled, CUDA-graph safe).
+void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& args, CUstream stream);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

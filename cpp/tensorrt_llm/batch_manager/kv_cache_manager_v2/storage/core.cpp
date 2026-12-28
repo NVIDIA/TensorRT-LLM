@@ -527,6 +527,59 @@ void HostSlotPool::waitSlotUsable(SlotId slot) const
     mHostMem.waitUsable(mSlotSize * (toSizeT(slot) + 1));
 }
 
+bool HostSlotPool::containsRegistrationRange(
+    MemAddress baseAddress, size_t sizeBytes, SlotCount activeSlots) const noexcept
+{
+    MemAddress const poolBase = mHostMem.address();
+    size_t const backingSize = mHostMem.size();
+    if (poolBase == 0 || backingSize == 0 || mSlotSize == 0 || baseAddress == 0 || sizeBytes == 0 || activeSlots <= 0)
+    {
+        return false;
+    }
+    if (baseAddress < poolBase)
+    {
+        return false;
+    }
+    // Check activeSlots * mSlotSize without overflow against both pool capacity and backingSize.
+    size_t const maxSlotsByBacking = backingSize / mSlotSize;
+    size_t const requestedSlots = slotCountToSizeT(activeSlots);
+    if (requestedSlots == 0 || requestedSlots > maxSlotsByBacking)
+    {
+        return false;
+    }
+    size_t const logicalExtent = requestedSlots * mSlotSize;
+    size_t const offset = static_cast<size_t>(baseAddress - poolBase);
+    return offset <= logicalExtent && sizeBytes <= logicalExtent - offset;
+}
+
+void HostSlotPool::waitRegistrationRangeUsable(MemAddress baseAddress, size_t sizeBytes, SlotCount activeSlots) const
+{
+    TLLM_CHECK_WITH_INFO(containsRegistrationRange(baseAddress, sizeBytes, activeSlots),
+        "HostSlotPool::waitRegistrationRangeUsable: range [0x%zx, +%zu) is outside current pool extent",
+        static_cast<size_t>(baseAddress), sizeBytes);
+
+    MemAddress const poolBase = mHostMem.address();
+    size_t const backingSize = mHostMem.size();
+    TLLM_CHECK_WITH_INFO(poolBase != 0 && backingSize > 0,
+        "HostSlotPool::waitRegistrationRangeUsable: host memory is not mapped or empty");
+
+    size_t const offset = static_cast<size_t>(baseAddress - poolBase);
+    TLLM_CHECK_WITH_INFO(offset <= backingSize && sizeBytes <= backingSize - offset,
+        "HostSlotPool::waitRegistrationRangeUsable: range [%zu, +%zu) exceeds committed size %zu", offset, sizeBytes,
+        backingSize);
+    TLLM_CHECK_WITH_INFO(mCommitUnit > 0 && backingSize % mCommitUnit == 0,
+        "HostSlotPool::waitRegistrationRangeUsable: committed size %zu is not aligned to commit granularity %zu",
+        backingSize, mCommitUnit);
+
+    size_t const endOffset = offset + sizeBytes;
+    size_t const remainder = endOffset % mCommitUnit;
+    size_t const waitEnd = remainder == 0 ? endOffset : endOffset + (mCommitUnit - remainder);
+    TLLM_CHECK_WITH_INFO(waitEnd > 0 && waitEnd <= backingSize,
+        "HostSlotPool::waitRegistrationRangeUsable: rounded wait bound %zu exceeds committed size %zu", waitEnd,
+        backingSize);
+    mHostMem.waitUsable(waitEnd);
+}
+
 SlotCount HostSlotPool::safeLiveShrinkSlots(SlotCount minNumSlots)
 {
     size_t const minBytes = alignedSize(minNumSlots);
@@ -1212,6 +1265,33 @@ std::vector<HalfOpenRange<SlotCount>> GpuPoolGroup::slotRanges() const
         }
     }
     return merged;
+}
+
+bool GpuPoolGroup::tryWaitSparseRegistrationRange(MemAddress baseAddress, size_t sizeBytes) const
+{
+    if (mDestroyed || !mSlotMaps.empty() || numLocalityDomains() != 1 || baseAddress == 0 || sizeBytes == 0)
+    {
+        return false;
+    }
+    SlotCount const activeSlots = numSlots(LocalityDomainId{0});
+    if (activeSlots <= 0)
+    {
+        return false;
+    }
+    for (auto const& pool : mPools)
+    {
+        if (pool->medium() != CacheTier::HOST_MEM)
+        {
+            continue;
+        }
+        auto const& hostPool = static_cast<HostSlotPool const&>(*pool);
+        if (hostPool.containsRegistrationRange(baseAddress, sizeBytes, activeSlots))
+        {
+            hostPool.waitRegistrationRangeUsable(baseAddress, sizeBytes, activeSlots);
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

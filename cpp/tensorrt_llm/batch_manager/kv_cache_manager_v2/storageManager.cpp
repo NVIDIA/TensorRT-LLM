@@ -4857,6 +4857,42 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> StorageManager::poolGroupDescs() const
     return result;
 }
 
+void StorageManager::waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const
+{
+    TLLM_CHECK_WITH_INFO(
+        !mLevels.empty() && mLevels[kHotLevel].cacheTier == CacheTier::GPU_MEM && mLevels[kHotLevel].storage != nullptr,
+        "wait_for_sparse_registration requires an active GPU hot level");
+    auto const& gpuStorage = static_cast<GpuCacheLevelStorage const&>(*mLevels[kHotLevel].storage);
+    TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1 && gpuStorage.numLocalityDomains() == 1,
+        "wait_for_sparse_registration requires a single locality domain (got %d)", numLocalityDomains());
+
+    for (size_t idx = 0; idx < ranges.size(); ++idx)
+    {
+        auto const [baseAddress, sizeBytes] = ranges[idx];
+        TLLM_CHECK_WITH_INFO(baseAddress != 0 && sizeBytes > 0,
+            "wait_for_sparse_registration: range[%zu] has invalid address 0x%zx or non-positive size %zu", idx,
+            static_cast<size_t>(baseAddress), sizeBytes);
+        TLLM_CHECK_WITH_INFO(sizeBytes <= std::numeric_limits<MemAddress>::max() - baseAddress,
+            "wait_for_sparse_registration: range[%zu] [0x%zx, +%zu) overflows address space", idx,
+            static_cast<size_t>(baseAddress), sizeBytes);
+
+        bool matched = false;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < gpuStorage.numPoolGroups(); ++pgIdx)
+        {
+            auto const& pg = static_cast<GpuPoolGroup const&>(gpuStorage.poolGroup(pgIdx));
+            if (pg.tryWaitSparseRegistrationRange(baseAddress, sizeBytes))
+            {
+                matched = true;
+                break;
+            }
+        }
+        TLLM_CHECK_WITH_INFO(matched,
+            "wait_for_sparse_registration: range[%zu] [0x%zx, +%zu) does not lie within any current hot-level sparse "
+            "HostSlotPool extent",
+            idx, static_cast<size_t>(baseAddress), sizeBytes);
+    }
+}
+
 SlotCount StorageManager::numSlots(PoolGroupIndex pgIdx, CacheLevel level) const
 {
     return mLevels.at(level).storage->numSlots(pgIdx);

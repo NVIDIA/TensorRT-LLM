@@ -226,6 +226,8 @@ void KvCacheManager::_computeSparseCacheShape()
 {
     LifeCycleId const numLc = mStorage->numLifeCycles();
     mSparseCacheShape = TypedVec<LifeCycleId, SparseCacheShape>(numLc, SparseCacheShape{});
+    mMaxSparseInputLength.reset();
+    mMaxSparseCapacity = INT32_MAX;
     mSelectionSlot.clear();
     mSparseLayerSelection = TypedVec<LifeCycleId, std::vector<int32_t>>(numLc);
 
@@ -241,7 +243,8 @@ void KvCacheManager::_computeSparseCacheShape()
         {
             continue;
         }
-        if (!attn->sparseCache.has_value())
+        if (!attn->sparseCache.has_value()
+            || std::ranges::none_of(attn->buffers, [](auto const& buf) { return buf.isSparse && buf.size != 0; }))
         {
             continue;
         }
@@ -258,34 +261,28 @@ void KvCacheManager::_computeSparseCacheShape()
         if (shape.layers > 0)
         {
             TLLM_CHECK_WITH_INFO(shape.maxUnits == cache.maxCachedUnits && shape.selection == cache.numSelectedBlocks
-                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits,
+                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits
+                    && shape.maxInputTokens == cache.maxInputTokens,
                 "Layers sharing a life cycle must declare the same sparse_cache; they share one arena");
         }
         shape.maxUnits = cache.maxCachedUnits;
         shape.selection = cache.numSelectedBlocks;
         shape.unitsPerPage = unitsPerPage;
         shape.includePartialUnits = cache.includePartialUnits;
+        shape.maxInputTokens = cache.maxInputTokens;
+        shape.maxInFlightUnits = cache.maxInFlightUnits();
+        mMaxSparseInputLength = std::min(mMaxSparseInputLength.value_or(cache.maxInputTokens), cache.maxInputTokens);
 
-        bool layerCounted = false;
+        int64_t const capacity = static_cast<int64_t>(SparseCacheConfig::kMaxUnitOrdinal + 1) * cache.unitTokens;
+        mMaxSparseCapacity = static_cast<int>(std::min<int64_t>(mMaxSparseCapacity, capacity));
+
+        ++shape.layers;
         for (auto const& buf : attn->buffers)
         {
-            // A zero-size buffer has no layout and never reaches storage, so the plan below
-            // has no entry for it. Counting it here would size this metadata for a buffer
-            // nothing writes.
-            if (!buf.isSparse || buf.size == 0)
+            if (buf.isSparse && buf.size != 0)
             {
-                continue;
+                ++shape.buffers;
             }
-            ++shape.buffers;
-            if (!layerCounted)
-            {
-                ++shape.layers;
-                layerCounted = true;
-            }
-        }
-        if (!layerCounted)
-        {
-            continue;
         }
 
         // A selection is a life cycle's, because the metadata it indexes is. Layers that
@@ -338,15 +335,7 @@ int KvCacheManager::_sparseCacheSubSlotsPerBuffer(LifeCycleId lifeCycle) const n
 
 int KvCacheManager::_sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept
 {
-    int const cells = _sparseCacheSubSlotsPerBuffer(lifeCycle) * sparseCacheUnitsPerPage(lifeCycle);
-    if (cells <= 0)
-    {
-        return 0;
-    }
-    // A step advances capacity one token past history, and one token straddles at most one
-    // unit boundary, so at most one unit is ever in flight. That is the whole of the
-    // headroom: everything else the reservation holds is available to the selection.
-    return 1;
+    return _sparseCacheShape(lifeCycle).maxInFlightUnits;
 }
 
 std::vector<SparseBufferPlan> KvCacheManager::_sparseBufferPlan(LifeCycleId lifeCycle) const
@@ -1326,6 +1315,18 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> KvCacheManager::poolGroupDescs() const
     // Shared: PoolGroupDesc carries numSlots, which _adjustLevel changes on a pool resize.
     auto const apiLock = lockShared();
     return mStorage->poolGroupDescs();
+}
+
+void KvCacheManager::waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const
+{
+    auto const apiLock = lockShared();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "wait_for_sparse_registration: KV cache manager is shut down");
+    TLLM_CHECK_WITH_INFO(
+        mMemoryState == MemoryState::kActive, "wait_for_sparse_registration: cache memory is not active");
+    TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1,
+        "wait_for_sparse_registration requires a single locality domain (got %d)", numLocalityDomains());
+    mStorage->waitForSparseRegistration(ranges);
 }
 
 // ---- Cold-page codec for external storage ----------------------------------

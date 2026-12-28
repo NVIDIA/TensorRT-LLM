@@ -561,12 +561,7 @@ SharedPtr<Page> KvCache::_page(BlockOrdinal ordinal, BeamIndex beamIdx, LifeCycl
 
 std::optional<int> KvCache::maxInputLength() const
 {
-    // One token, not the reservation's spare width. A sparse request contributes exactly one
-    // query token per step, because the fetch resolves one selection per request while an
-    // attention kernel indexes its selection per query token; the two agree only at one
-    // token each. Prefill and speculative decoding break that and are out of scope, so the
-    // bound is a property of the supported shape rather than of how wide a cache is.
-    return mManager->hasSparseCache() ? std::optional<int>{1} : std::nullopt;
+    return mManager->maxSparseInputLength();
 }
 
 void KvCache::activate()
@@ -2069,11 +2064,12 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     // Blocks above the watermark are in flight: their data lives only in sparse cache cells,
     // so the gap cannot exceed what the reservation can pin. The host-side counterpart of
     // the resolve kernel's in-flight overflow report.
-    if (newCap != newHist)
+    if (auto const bound = maxInputLength(); bound.has_value())
     {
-        auto const bound = maxInputLength();
-        TLLM_CHECK_WITH_INFO(!bound.has_value() || newCap - newHist <= *bound,
-            "capacity - history_length exceeds what the sparse cache can hold in flight");
+        TLLM_CHECK_WITH_INFO(
+            newCap <= mManager->maxSparseCapacity(), "capacity exceeds the sparse cache's addressable unit ordinals");
+        TLLM_CHECK_WITH_INFO(
+            newCap - newHist <= *bound, "capacity - history_length exceeds what the sparse cache can hold in flight");
     }
 
     bool const advanceGroupHistory = !mGroupHistoryLengths.empty() && completeOptionalRecovery;

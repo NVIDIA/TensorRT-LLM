@@ -18,6 +18,7 @@
 #include "kvCacheManagerV2TestUtils.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/storage/config.h"
 
 #include <gtest/gtest.h>
@@ -79,6 +80,88 @@ TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityRespectsProbeLimitAfterPageR
         ++cache.maxCachedUnits;
         EXPECT_THROW(cache.validate(kTokensPerBlock), std::runtime_error);
     }
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseVerifyBoundsIncludeAllOutstandingWrites)
+{
+    SparseCacheConfig cache{.numSelectedBlocks = 8192, .maxCachedUnits = 12'320, .unitTokens = 1, .maxInputTokens = 10};
+    EXPECT_EQ(cache.maxInFlightUnits(), 10);
+    EXPECT_NO_THROW(cache.validate(32));
+    cache.maxCachedUnits = 8192 + 9;
+    EXPECT_THROW(cache.validate(32), std::runtime_error);
+    cache.maxCachedUnits = 65'504;
+    EXPECT_NO_THROW(cache.validate(32));
+    ++cache.maxCachedUnits;
+    EXPECT_THROW(cache.validate(32), std::runtime_error);
+    cache.maxCachedUnits = 12'320;
+    cache.maxInputTokens = std::numeric_limits<int>::max();
+    EXPECT_THROW(cache.validate(32), std::runtime_error);
+    cache.maxInputTokens = 0;
+    EXPECT_THROW(cache.validate(32), std::runtime_error);
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseInFlightUnitsAtUnalignedWatermarks)
+{
+    SparseCacheConfig cache{.numSelectedBlocks = 2, .maxCachedUnits = 3, .unitTokens = 4};
+    EXPECT_EQ(cache.maxInFlightUnits(), 1);
+    cache.includePartialUnits = true;
+    EXPECT_EQ(cache.maxInFlightUnits(), 1);
+    cache.maxInputTokens = 4;
+    EXPECT_EQ(cache.maxInFlightUnits(), 2);
+    EXPECT_THROW(cache.validate(32), std::runtime_error);
+    cache.includePartialUnits = false;
+    EXPECT_EQ(cache.maxInFlightUnits(), 1);
+    EXPECT_NO_THROW(cache.validate(32));
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseProbeSupports24BitOrdinalsAndSharedSelectionInputMatch)
+{
+    EXPECT_EQ(SparseCacheConfig::kMaxUnitOrdinal, (1 << 24) - 2);
+    EXPECT_EQ(SparseCacheConfig::kMaxCacheEntries, (1 << 16) - 2);
+    EXPECT_EQ(SparseCacheConfig::kSingleTokenMaxEntries, (1 << 14) - 2);
+
+    auto config = makeTieredConfig();
+    config.tokensPerBlock = 32;
+    auto layer0 = makeAttentionLayer(0, true);
+    auto layer1 = makeAttentionLayer(1, true);
+    layer0.sparseCache = SparseCacheConfig{
+        .numSelectedBlocks = 8, .maxCachedUnits = 32, .unitTokens = 1, .selectionId = 0, .maxInputTokens = 4};
+    layer1.sparseCache = SparseCacheConfig{
+        .numSelectedBlocks = 8, .maxCachedUnits = 32, .unitTokens = 1, .selectionId = 0, .maxInputTokens = 6};
+    config.layers = {layer0, layer1};
+    EXPECT_THROW(config.validate(), AssertionError);
+
+    layer1.sparseCache->maxInputTokens = 4;
+    config.layers = {layer0, layer1};
+    EXPECT_NO_THROW(config.validate());
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseResolveAndVerifyMergeSmemSizing)
+{
+    // Single-chunk multi-token verify layout fits within 227 KiB dynamic SMEM.
+    size_t const singleChunkBytes = sparseResolveSharedBytes(
+        /*entriesPerSelection=*/12'320, /*selectionWidth=*/8192, /*maxInFlightUnits=*/10, /*multiChunk=*/false);
+    size_t const multiChunkBytes = sparseResolveSharedBytes(
+        /*entriesPerSelection=*/12'320, /*selectionWidth=*/8192, /*maxInFlightUnits=*/10, /*multiChunk=*/true);
+    EXPECT_EQ(singleChunkBytes % 16, 0U);
+    EXPECT_EQ(multiChunkBytes % 16, 0U);
+    EXPECT_LE(singleChunkBytes, 227U * 1024U);
+    EXPECT_LT(singleChunkBytes, multiChunkBytes);
+
+    // Bounds exceeding 16-bit slot/miss indices are rejected.
+    EXPECT_THROW(static_cast<void>(sparseResolveSharedBytes(SparseCacheConfig::kMaxCacheEntries + 1, 8, 1, false)),
+        std::runtime_error);
+    EXPECT_THROW(static_cast<void>(sparseResolveSharedBytes(32, SparseCacheConfig::kMaxCacheEntries, 1, false)),
+        std::runtime_error);
+
+    // Verify selection merge SMEM sizing: 0 for non-positive width, power-of-2 probe table for valid width,
+    // SIZE_MAX sentinel when width exceeds the probe capacity limit.
+    EXPECT_EQ(mergeVerifySelectionsSmemBytes(0), 0U);
+    EXPECT_EQ(mergeVerifySelectionsSmemBytes(-1), 0U);
+    // width = 8192 -> probeCapacity(8192) = 16384 -> 2 * 16384 * 4 = 131072 bytes (128 KiB).
+    EXPECT_EQ(mergeVerifySelectionsSmemBytes(8192), 131'072U);
+    EXPECT_EQ(
+        mergeVerifySelectionsSmemBytes(SparseCacheConfig::kMaxCacheEntries + 1), std::numeric_limits<size_t>::max());
 }
 
 TEST(KvCacheManagerV2ConfigTest, OversizedSparseCacheFailsManagerConfigValidation)

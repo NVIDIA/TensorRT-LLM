@@ -145,6 +145,11 @@ struct SparseStepScratch
     //! chunks reach kSparseCtaCopyMinChunkBytes calls for. Set with the descriptors; sizes
     //! the grids of the fetch and of the partial-prefix restore.
     bool fetchCopiesByCta = false;
+
+    //! Optional global scratch belongs to the same stream-ordered resolve as outSlot.
+    unsigned char* resolveWorkspace = nullptr;
+    size_t workspaceStride = 0;
+    int resolveThreads = 0;
 };
 
 //! Per-row watermarks, in tokens. Everything a step needs about how far a request has got
@@ -219,10 +224,7 @@ public:
     //! advancing `t` tokens crosses at most `t / unitTokens + 1` units, so the batch
     //! crosses at most `maxTotalInputTokens / unitTokens + maxBatchSize` of them.
     //!
-    //! Left unset it falls back to `maxBatchSize * maxInFlightUnits`, which is
-    //! `maxBatchSize` -- a decode step advances capacity one token per row, so one row
-    //! crosses at most one unit boundary. Pass it once a step can ingest more than that,
-    //! which is what chunked prefill under in-flight batching does.
+    //! Left unset it reserves maxBatchSize * maxInFlightUnits for each life cycle.
     explicit Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpec> indexTables,
         std::optional<int> maxBatchSize = std::nullopt, std::optional<int> maxBlocksPerSeq = std::nullopt,
         std::optional<PageIndexMode> mode = std::nullopt, std::optional<int> maxTotalInputTokens = std::nullopt);
@@ -494,17 +496,18 @@ public:
     void resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 
-    //! Copy one layer's share of a resolved selection into its cells, and write its indices.
+    //! Copy one layer's share of a resolved selection into its cells, and optionally write its indices.
     //!
     //! The second half of fetchSparsePages. `selected` must be the array the matching
     //! resolveSparseSelection() read, since the indices written are those units'; `out` is
-    //! as fetchSparsePages describes it, for this layer's buffers alone.
+    //! as fetchSparsePages describes it, for this layer's buffers alone. Pass
+    //! `writeOutIndices = false` for group followers that derive their attention slots from
+    //! the owner's indices by constant arena displacement, skipping `sparseOutIndexKernel`.
     void fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-        int32_t* out, std::optional<CUstream> stream = std::nullopt);
+        int32_t* out, std::optional<CUstream> stream = std::nullopt, bool writeOutIndices = true);
 
-    //! Give the in-flight unit of each request a cell, and report where to write it.
+    //! Reserve every in-flight unit and report the cells in ordinal order.
     //!
-    //! The unit between the watermarks is the one the model is about to produce.
     //! With includePartialUnits, a newly reserved cell restores its host prefix before
     //! exposing the write index. A resident cell is left intact. Other units have no
     //! host contents until complete, so they only reserve a cell.
@@ -518,12 +521,12 @@ public:
     //!
     //! `buffers` is one layer's sparse buffers, exactly as for fetchSparsePages.
     //!
-    //! `out` is [maxBatchSize][buffers.size()], written in full, in the same expanded index
+    //! `out` is [maxBatchSize][buffers.size()][writeWidth], in the same expanded index
     //! space fetchSparsePages produces and relative to the same per-pool arena region:
     //! kBadPageIndex where the row holds no reservation or has nothing in flight.
     //! `stream` defaults to the Batch's own, on the same terms as fetchSparsePages.
-    void prepareSparseWriteIndices(
-        std::vector<BufferId> const& buffers, int32_t* out, std::optional<CUstream> stream = std::nullopt);
+    void prepareSparseWriteIndices(std::vector<BufferId> const& buffers, int32_t* out,
+        std::optional<CUstream> stream = std::nullopt, size_t writeWidth = 1);
 
     //! The history each row has been written back to. A row that has never needed a flush
     //! reads its own history, so a caller may always compare against it.
