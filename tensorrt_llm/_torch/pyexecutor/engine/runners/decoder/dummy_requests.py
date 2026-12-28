@@ -19,7 +19,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     is_context_only_kv_cache,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager, get_num_extra_kv_tokens
+from tensorrt_llm._torch.speculative import get_draft_request_manager, get_num_extra_kv_tokens
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
@@ -138,7 +138,7 @@ class DummyRequestFactory:
             # state (KDA draft-verify buffers, FP4 MLA V scales), so
             # generation shapes cannot run there.
             return None
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -340,7 +340,7 @@ class DummyRequestFactory:
             kv_cache_manager, "context_swa_layer_limit", None
         ) is not None or is_context_only_kv_cache(kv_cache_manager):
             return None
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -499,7 +499,7 @@ class DummyRequestFactory:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -614,7 +614,7 @@ class DummyRequestFactory:
         )
         if kv_cache_manager is None:
             return
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
         spec_resource_manager = resource_manager.get_resource_manager(

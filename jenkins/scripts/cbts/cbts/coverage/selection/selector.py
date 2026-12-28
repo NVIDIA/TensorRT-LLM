@@ -19,6 +19,7 @@ import ast
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 
 from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
@@ -36,8 +37,7 @@ from cbts.coverage.selection.touch_db import (
     _WORKER_SENTINEL,
     TouchDB,
     canon,
-    split_stage,
-    stage_family,
+    tests_by_family,
     unwrap_unittest,
 )
 from cbts.repository_reference import RepositoryReferenceIndex
@@ -64,9 +64,23 @@ class CoverageResult:
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
+    # Direct runtime rows for changed production functions and binding consumers.
+    changed_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    consumer_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    declaration_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # Declaration-only hits and protected bounds, including overlaps with runtime hits.
+    dependency_impacted: dict[str, set[str]] = field(default_factory=dict)
 
 
-# Fallback for a changed function with no DB rows: whole file / its importers / nothing.
+@dataclass
+class _ImpactEvidence:
+    direct_functions: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    consumer_functions: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    declarations: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    dependency_tests: set[str] = field(default_factory=set)
+
+
+# The default fallback includes every test that touched the file.
 NO_DATA_POLICIES = ("file", "importers", "ignore")
 DEFAULT_NO_DATA_POLICY = "file"
 
@@ -118,18 +132,19 @@ class CoverageSelector:
 
     def untrusted_families(self) -> set[str]:
         """`untrusted_tests()` re-keyed to `<stage family>/<nodeid>`; any shard taints the family."""
-        out: set[str] = set()
-        for test in self.untrusted_tests():
-            stage, nodeid = split_stage(test)
-            if stage:
-                out.add(f"{stage_family(stage)}/{nodeid}")
-        return out
+        return {
+            f"{family}/{node}"
+            for family, nodes in tests_by_family(self.untrusted_tests()).items()
+            for node in nodes
+        }
 
     def _impacted_tests(
         self,
         residual_files: list[str],
         diffs: dict[str, str],
         selection_diffs: dict[str, str] | None = None,
+        *,
+        evidence: _ImpactEvidence,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
         """Return impacted tests, diagnostics, and an optional decline reason."""
         impacted: set[str] = set()
@@ -221,6 +236,7 @@ class CoverageSelector:
                                 why,
                             )
                         impacted |= target_tests
+                        evidence.dependency_tests.update(target_tests)
                         # Bound new imports and functions through their targets
                         # and consumers. New class names also retain the external
                         # reference check, including reflective module consumers.
@@ -256,10 +272,20 @@ class CoverageSelector:
                                     why,
                                 )
                             impacted |= external_tests
+                            evidence.dependency_tests.update(external_tests)
                         for consumer in sorted(dependencies.binding_consumers):
+                            direct = self.db.tests_touching_func(cf, consumer)
+                            if direct:
+                                impacted |= direct
+                                if not path.startswith("tensorrt_llm/"):
+                                    evidence.dependency_tests.update(direct)
+                                elif consumer in import_executed:
+                                    evidence.declarations[(cf, consumer)] = direct
+                                else:
+                                    evidence.consumer_functions[(cf, consumer)] = direct
+                                continue
                             if (
-                                not self.db.tests_touching_func(cf, consumer)
-                                and "." not in consumer
+                                "." not in consumer
                                 and consumer not in dependencies.new_declaration_bindings
                             ):
                                 consumer_paths: dict[str, set[str]] = {}
@@ -288,8 +314,12 @@ class CoverageSelector:
                                             why,
                                         )
                                     impacted |= external_tests
-                            tests, bounded, limitation = self._qualname_impact(
-                                cf, consumer, dependencies, allow_caller_bound=True
+                                    evidence.dependency_tests.update(external_tests)
+                            tests, bounded, limitation = self._uncovered_impact(
+                                cf,
+                                consumer,
+                                dependencies,
+                                allow_caller_bound=True,
                             )
                             if limitation:
                                 return (
@@ -300,13 +330,21 @@ class CoverageSelector:
                                     limitation,
                                 )
                             impacted |= tests
-                            if not self.db.tests_touching_func(cf, consumer):
-                                no_data.add(f"{cf}::{consumer}")
-                                if bounded:
-                                    caller_bounded.add(f"{cf}::{consumer}")
+                            evidence.dependency_tests.update(tests)
+                            no_data.add(f"{cf}::{consumer}")
+                            if bounded:
+                                caller_bounded.add(f"{cf}::{consumer}")
                         import_resolved = True
                     continue
-                tests, bounded, limitation = self._qualname_impact(
+                direct = self.db.tests_touching_func(cf, qualname)
+                if direct:
+                    impacted |= direct
+                    if path.startswith("tensorrt_llm/"):
+                        evidence.direct_functions[(cf, qualname)] = direct
+                    else:
+                        evidence.dependency_tests.update(direct)
+                    continue
+                tests, bounded, limitation = self._uncovered_impact(
                     cf,
                     qualname,
                     dependencies,
@@ -315,10 +353,10 @@ class CoverageSelector:
                 if limitation:
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, limitation
                 impacted |= tests
-                if not self.db.tests_touching_func(cf, qualname):
-                    no_data.add(f"{cf}::{qualname}")
-                    if bounded:
-                        caller_bounded.add(f"{cf}::{qualname}")
+                evidence.dependency_tests.update(tests)
+                no_data.add(f"{cf}::{qualname}")
+                if bounded:
+                    caller_bounded.add(f"{cf}::{qualname}")
         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, None
 
     def _external_reference_names(self, path: str, names: set[str]) -> set[str]:
@@ -479,7 +517,7 @@ class CoverageSelector:
             return None, f"import target is not a static function: {target_path}::{target.name}"
         return (canon(target_path), target.name), None
 
-    def _qualname_impact(
+    def _uncovered_impact(
         self,
         cf: str,
         qualname: str,
@@ -487,10 +525,7 @@ class CoverageSelector:
         *,
         allow_caller_bound: bool = False,
     ) -> tuple[set[str], bool, str | None]:
-        """Return tests, whether local callers bounded them, and any decline reason."""
-        tests = self.db.tests_touching_func(cf, qualname)
-        if tests:
-            return tests, False, None
+        """Return tests for an uncovered symbol, the caller bound status and any decline reason."""
         if allow_caller_bound:
             caller_tests, limitation = self._caller_bound(
                 cf,
@@ -564,17 +599,24 @@ class CoverageSelector:
                     ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
                 )
 
+        evidence = _ImpactEvidence()
         impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
+            self._impacted_tests(residual_files, diffs, selection_diffs, evidence=evidence)
         )
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
 
-        impacted: dict[str, set[str]] = {}
-        for test in impacted_tests:
-            stage, nodeid = split_stage(test)
-            if stage:
-                impacted.setdefault(stage_family(stage), set()).add(nodeid)
+        impacted = tests_by_family(impacted_tests)
+        dependency_impacted = tests_by_family(evidence.dependency_tests)
+        if evidence.declarations:
+            # A class body may be observed on a different shard from the method.
+            # Only declaration protection can be lifted by a runtime hit.
+            functions = evidence.direct_functions | evidence.consumer_functions
+            runtime = tests_by_family(chain.from_iterable(functions.values()))
+            declarations = tests_by_family(chain.from_iterable(evidence.declarations.values()))
+            for family, nodes in declarations.items():
+                if declaration_only := nodes - runtime.get(family, set()):
+                    dependency_impacted.setdefault(family, set()).update(declaration_only)
 
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
@@ -597,4 +639,8 @@ class CoverageSelector:
             n_untrusted=n_untrusted,
             no_data_funcs=no_data_funcs,
             caller_bounded_funcs=caller_bounded_funcs,
+            changed_function_tests=evidence.direct_functions,
+            consumer_function_tests=evidence.consumer_functions,
+            declaration_function_tests=evidence.declarations,
+            dependency_impacted=dependency_impacted,
         )

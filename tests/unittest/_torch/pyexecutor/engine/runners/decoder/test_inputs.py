@@ -647,6 +647,99 @@ def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() ->
     assert decoder.setup_attention(manager) is metadata
 
 
+@pytest.mark.cpu_only
+def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends import interface as interface_module
+    from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import MetadataConfig
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
+
+    orig_empty = torch.empty
+
+    def cpu_empty(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=False: torch.zeros(
+                tensor_shape, dtype=dtype
+            )
+        ),
+    )
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(inputs_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(fmha_registry, "step_planning_fmha_lib_classes", lambda: ())
+
+    kv_mgr = SimpleNamespace(
+        num_pools=1,
+        max_blocks_per_seq=4,
+        max_seq_len=64,
+        tokens_per_block=16,
+        host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4), dtype=torch.int32),
+        copy_batch_block_offsets=lambda *args, **kwargs: None,
+    )
+    cfg = MetadataConfig(
+        max_num_requests=4,
+        max_num_tokens=16,
+        max_num_sequences=4,
+        kv_cache_manager=kv_mgr,
+    )
+    attn_metadata = build_metadata([TrtllmCoreMetadata], cfg)
+    assert isinstance(attn_metadata, TrtllmCoreMetadata)
+
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._backend_step_inputs = lambda *args, **kwargs: None
+    preparer._buffers = SimpleNamespace(
+        previous_pos_id_offsets_cuda=torch.tensor([-2, -1], dtype=torch.int32),
+        previous_kv_lens_offsets_cuda=torch.tensor([-2, -1], dtype=torch.int32),
+    )
+
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    host.lists.sequence_lengths.extend([1, 1])
+    host.lists.request_ids.extend([10, 20])
+    host.lists.prompt_lengths.extend([5, 8])
+    host.lists.num_cached_tokens_per_seq.extend([10, 20])
+    scheduled = ScheduledRequests()
+
+    for jit_warmup in (True, False):
+        preparer._prepare_metadata_v2(
+            host,
+            scheduled,
+            attn_metadata,
+            spec_config=None,
+            enable_spec_decode=False,
+            trtllm_gen_jit_warmup=jit_warmup,
+        )
+        assert attn_metadata.trtllm_gen_jit_warmup is jit_warmup
+        assert attn_metadata.kv_lens_cuda_runtime.tolist() == [11, 21]
+
+    for _ in range(2):
+        step_inputs_dict = {
+            "input_ids": torch.zeros(2, dtype=torch.int32),
+            "position_ids": torch.tensor([[10, 20]], dtype=torch.int32),
+        }
+        preparer._preprocess_metadata_v2(
+            step_inputs_dict, attn_metadata, has_kv_lens_correction=True
+        )
+        assert step_inputs_dict["position_ids"][0].tolist() == [8, 19]
+        assert attn_metadata.kv_lens_cuda_runtime.tolist() == [9, 20]
+
+
 class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
@@ -1250,7 +1343,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             requests.append(request)
         host = HostInputs(
             use_mrope=True,
-            mrope_dummy_seq_slot=config.max_num_tokens,
+            mrope_dummy_seq_slot=config.num_seq_slots,
             extra_inputs=preparer._new_extra_inputs(),
             context_prompt_lookahead=None,
         )
@@ -1316,7 +1409,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 requests.append(request)
             host = HostInputs(
                 use_mrope=True,
-                mrope_dummy_seq_slot=config.max_num_tokens,
+                mrope_dummy_seq_slot=config.num_seq_slots,
                 extra_inputs=preparer._new_extra_inputs(),
                 context_prompt_lookahead=None,
             )
@@ -1356,6 +1449,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         config = decoder_config(
             **{
                 "max_num_tokens": max_num_tokens,
+                "num_seq_slots": 40,
                 "spec_config": spec_config,
                 "use_mrope": True,
                 **config_changes,
@@ -1463,8 +1557,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             [[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda"
         )
         torch.testing.assert_close(position_ids, expected, atol=0, rtol=0)
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size).
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        # Text-only and padding requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
         self.assertEqual(
             [request.py_mrope_delta_cache_slot for request in multimodal_requests], [0, 2]
@@ -1502,7 +1596,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # The host packs positions from the stale base (past_seen + delta).
         stale = torch.tensor([[[13, 14, 4, 5, 25, 26, 1, 2]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(inputs["position_ids"], stale, atol=0, rtol=0)
-        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 32, 2, 32])
+        self.assertEqual(inputs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, 40, 2, 40])
         # The delta cache already holds both multimodal requests' deltas.
         self.assertNotIn("mrope_delta_write_seq_slots", inputs)
 
@@ -1602,9 +1696,8 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # Packed order: verify_mm, verify_text, plain_mm, plain_text. The
         # verify groups hold two rows each, the plain requests one.
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        # Slot 32 is the reserved zero slot (max_num_tokens * pp_size) read by
-        # the text-only requests.
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 32, 0, 32])
+        # The text-only requests read the reserved zero slot.
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 40, 0, 40])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [1, 0])
 
     def test_prepare_inputs_spec_decode_mrope_context_takes_no_read_slot(self) -> None:
@@ -1957,7 +2050,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
 
         self._assert_mrope_positions(result, [13, 14, 2, 3, 25, 4])
-        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 32])
+        self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [2, 40])
         # The verify group still seeds the delta cache for the plain steps
         # that follow it.
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])

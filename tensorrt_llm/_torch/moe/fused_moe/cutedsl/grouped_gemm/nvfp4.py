@@ -116,6 +116,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         alpha_beta=ActivationParamShape.UNIFORM_SCALAR,
         limit=ActivationParamShape.UNIFORM_SCALAR,
         limit_when_absent=float("inf"),
+        relu2_tanh_clamp=True,
     )
 
     @classmethod
@@ -396,6 +397,8 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 weight_view,
             ]
 
+        if self.activation_type == ActivationType.Relu2 and self.act_clamp != float("inf"):
+            workload_identity = (workload_identity, "relu2_tanh", self.act_clamp)
         tuner = AutoTuner.get()
         runner = CuteDslFusedMoENvfp4Runner(
             forward_impl=forward_impl,
@@ -547,7 +550,14 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             use_rubin=use_rubin,
             situ_beta=self.act_alpha,
             situ_linear_beta=self.act_beta,
-            swiglu_limit=self.act_clamp,
+            swiglu_limit=(
+                self.act_clamp if self.activation_type == ActivationType.Swiglu else float("inf")
+            ),
+            relu2_clamp=(
+                self.act_clamp
+                if self.activation_type == ActivationType.Relu2 and self.act_clamp != float("inf")
+                else None
+            ),
             memset_stream=self._moe_output_memset_run_stream() if overlap_memset else None,
             main_event=self.event_dict[EventType.Main] if overlap_memset else None,
             memset_event=self.event_dict[EventType.MoeOutputMemset] if overlap_memset else None,
