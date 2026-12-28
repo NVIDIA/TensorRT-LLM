@@ -2567,10 +2567,13 @@ def test_nvfp4_gather_grouped_gemm_swiglu_rubin_small_tokens(
         max_num_permuted_tokens, hidden_size // sf_vec_size, dtype=a_sf.dtype, device=a_sf.device
     )
     num_valid_permuted_tokens = n_tiles * tile_size
+    tile_idx_to_mn_limit_list = tile_idx_to_mn_limit[:n_tiles].tolist()
+    valid_token_mask = torch.zeros(num_valid_permuted_tokens, dtype=torch.bool, device="cuda")
     for i in range(min(num_valid_permuted_tokens, max_num_permuted_tokens)):
         # Routing metadata defines valid rows; expanded index zero is valid.
-        if i >= tile_idx_to_mn_limit[i // tile_size].item():
+        if i >= tile_idx_to_mn_limit_list[i // tile_size]:
             continue
+        valid_token_mask[i] = True
         expanded_idx = permuted_idx_to_expanded_idx[i].item()
         token_id = expanded_idx // top_k
         a_gathered[i] = a[token_id]
@@ -2622,14 +2625,12 @@ def test_nvfp4_gather_grouped_gemm_swiglu_rubin_small_tokens(
         activation_type=ActivationType.Swiglu,
     )
 
-    # Verify output for valid (non-padding) tokens
-    valid_token_mask = permuted_idx_to_expanded_idx[:num_valid_permuted_tokens] != 0
-    valid_token_mask[0] = True  # index 0 is always valid
+    # Verify output for valid (non-padding) tokens from per-tile routing limits.
     num_valid_tokens = valid_token_mask.sum().item()
-    if num_valid_tokens > 0:
-        c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_token_mask]
-        c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_token_mask]
-        check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.95)
+    assert num_valid_tokens == num_tokens * top_k
+    c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_token_mask]
+    c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_token_mask]
+    check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.95)
 
 
 @pytest.mark.skipif(
