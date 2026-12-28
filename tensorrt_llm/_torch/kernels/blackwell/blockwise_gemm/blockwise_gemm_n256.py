@@ -39,6 +39,9 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
+
+from ..utils import wait_for_tmem_alloc
 from .blockwise_gemm import Sm100BlockwiseGemmKernel
 
 
@@ -309,20 +312,20 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         self.num_regs_uniform_warps = 64
         self.num_regs_sched_warps = 64
         self.num_regs_acc_update_warps = 216
-        self.acc_update_sync_barrier = pipeline.NamedBarrier(
+        self.acc_update_sync_barrier = SubsetNamedBarrier(
             barrier_id=1, num_threads=self.num_acc_update_threads
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp * (1 + len(self.acc_update_warp_id)),
         )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
+        self.sched_sync_barrier = SubsetNamedBarrier(
             barrier_id=3, num_threads=self.threads_per_warp
         )
         # One barrier per warpgroup around its shared-memory output tile.
         self.out_tile_barriers = (
-            pipeline.NamedBarrier(barrier_id=4, num_threads=128),
-            pipeline.NamedBarrier(barrier_id=5, num_threads=128),
+            SubsetNamedBarrier(barrier_id=4, num_threads=128),
+            SubsetNamedBarrier(barrier_id=5, num_threads=128),
         )
 
     def _setup_attributes(self):
@@ -695,6 +698,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            ab_pipeline = cluster_pipeline(ab_pipeline)
 
         scale_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
@@ -726,6 +731,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            acc_pipeline = cluster_pipeline(acc_pipeline)
 
         tile_info_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
@@ -1083,7 +1090,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         #
         if warp_idx == self.mma_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.num_regs_uniform_warps)
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -1178,7 +1185,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         if warp_idx <= self.acc_update_warp_id[-1]:
             cute.arch.warpgroup_reg_alloc(self.num_regs_acc_update_warps)
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             # Warpgroup 0 owns columns 0-127 of the CTA tile, warpgroup 1 columns 128-255; within a warpgroup, thread
