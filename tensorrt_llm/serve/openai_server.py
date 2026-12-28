@@ -134,13 +134,14 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionNamedToolChoiceParam, ChatCompletionRequest,
     ChatCompletionResponse, ChatCompletionResponseChoice,
     ChatCompletionToolsParam, ChatMessage, CompletionRequest,
-    CompletionResponse, CompletionResponseChoice, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo,
-    MemoryUpdateRequest, PromptTokensDetails, RerankDocument, RerankRequest,
-    RerankResponse, RerankResult, RerankUsageInfo, RerankV2Request,
-    RerankV2Response, RerankV2Result, ResponseFormat, ResponsesRequest,
-    ResponsesResponse, RuntimeMemoryUpdateRequest, StartProfileRequest,
-    TokenizeRequest, TokenizeResponse, UpdateWeightsRequest, UsageInfo,
+    CompletionResponse, CompletionResponseChoice, CompletionStreamResponse,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingResponseData,
+    EmbeddingUsageInfo, MemoryUpdateRequest, PromptTokensDetails,
+    RerankDocument, RerankRequest, RerankResponse, RerankResult,
+    RerankUsageInfo, RerankV2Request, RerankV2Response, RerankV2Result,
+    ResponseFormat, ResponsesRequest, ResponsesResponse,
+    RuntimeMemoryUpdateRequest, StartProfileRequest, TokenizeRequest,
+    TokenizeResponse, UpdateWeightsRequest, UsageInfo,
     _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
@@ -843,6 +844,41 @@ class _AggregatedChatBackend:
         return error.message or json.dumps(
             error_body(error.message, error.err_type, error.status,
                        error.code).model_dump())
+
+
+def _parse_completion_final_usage_chunk(chunk: Any) -> Optional[dict]:
+    """Parse a per-prompt final usage SSE chunk (``choices == []``), if any."""
+    if not isinstance(chunk, str) or not chunk.startswith("data: "):
+        return None
+    payload_str = chunk[6:].strip()
+    if not payload_str or payload_str == "[DONE]":
+        return None
+    if ('"choices":[]' not in payload_str
+            and '"choices": []' not in payload_str):
+        return None
+    try:
+        payload = json.loads(payload_str)
+    except json.JSONDecodeError:
+        return None
+    if (isinstance(payload, dict) and payload.get("choices") == []
+            and isinstance(payload.get("usage"), dict)):
+        return payload
+    return None
+
+
+def _is_sse_error_or_done_chunk(chunk: Any) -> bool:
+    if not isinstance(chunk, str) or not chunk.startswith("data: "):
+        return False
+    payload_str = chunk[6:].strip()
+    if payload_str == "[DONE]":
+        return True
+    if '"error"' not in payload_str:
+        return False
+    try:
+        payload = json.loads(payload_str)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "error" in payload
 
 
 class OpenAIServer:
@@ -3587,24 +3623,72 @@ class OpenAIServer:
                 yield f"data: {error_data}\n\n"
                 yield "data: [DONE]\n\n"
 
-        async def merge_generators(generators: List[AsyncIterator[Any]]):
-            result_queue = asyncio.Queue()
-            finished = [False] * len(generators)
+        async def merge_generators(generators: List[AsyncIterator[Any]],
+                                   aggregate_usage: bool = False):
+            result_queue: asyncio.Queue[Any] = asyncio.Queue()
+            done_sentinel = object()
 
-            async def producer(generator: AsyncIterator[Any], idx: int):
-                async for output in generator:
-                    await result_queue.put(output)
-                finished[idx] = True
+            async def producer(generator: AsyncIterator[Any]):
+                try:
+                    async for output in generator:
+                        await result_queue.put(output)
+                finally:
+                    await result_queue.put(done_sentinel)
 
             tasks = [
-                asyncio.create_task(producer(generator, idx))
-                for idx, generator in enumerate(generators)
+                asyncio.create_task(producer(generator))
+                for generator in generators
             ]
 
-            while not all(finished) or not result_queue.empty():
-                output = await result_queue.get()
-                yield output
-            await asyncio.gather(*tasks)
+            prompt_tokens = completion_tokens = cached_tokens = 0
+            usage_chunks_seen = 0
+            usage_model = request.model
+            saw_error = False
+            remaining = len(generators)
+            try:
+                while remaining > 0:
+                    output = await result_queue.get()
+                    if output is done_sentinel:
+                        remaining -= 1
+                        continue
+                    if aggregate_usage:
+                        usage_payload = _parse_completion_final_usage_chunk(
+                            output)
+                        if usage_payload is not None:
+                            usage = usage_payload["usage"]
+                            prompt_tokens += usage.get("prompt_tokens") or 0
+                            completion_tokens += usage.get(
+                                "completion_tokens") or 0
+                            details = usage.get("prompt_tokens_details") or {}
+                            cached_tokens += details.get("cached_tokens") or 0
+                            if usage_payload.get("model"):
+                                usage_model = usage_payload["model"]
+                            usage_chunks_seen += 1
+                            continue
+                        if _is_sse_error_or_done_chunk(output):
+                            saw_error = True
+                    yield output
+                await asyncio.gather(*tasks)
+                if aggregate_usage and usage_chunks_seen > 0 and not saw_error:
+                    merged_usage = UsageInfo(
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=prompt_tokens + completion_tokens,
+                        prompt_tokens_details=PromptTokensDetails(
+                            cached_tokens=cached_tokens),
+                    )
+                    final_usage_chunk = CompletionStreamResponse(
+                        choices=[],
+                        model=usage_model,
+                        usage=merged_usage,
+                        id=stream_response_id,
+                        created=stream_created,
+                    )
+                    yield f"data: {final_usage_chunk.model_dump_json()}\n\n"
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
 
         async def generator_wrapper(generator: AsyncIterator[Any]):
             first_response = await anext(generator)
@@ -3740,8 +3824,11 @@ class OpenAIServer:
                     completion_generator(promise, params) for promise, params in
                     zip(promises, postproc_params_collection)
                 ]
-                response_generator = merge_generators(generators) if len(
-                    promises) > 1 else generators[0]
+                include_usage = bool(request.stream_options
+                                     and request.stream_options.include_usage)
+                response_generator = (merge_generators(
+                    generators, aggregate_usage=include_usage)
+                                      if len(promises) > 1 else generators[0])
                 http_response = StreamingResponse(
                     content=generator_wrapper(response_generator),
                     media_type="text/event-stream")
