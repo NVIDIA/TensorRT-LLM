@@ -2019,7 +2019,7 @@ def test_accepted_state_promotion_preserves_algorithm_boundary(monkeypatch, stat
     if not replay:
         state.intermediate_ssm.fill_(7)
     batch = MambaAcceptanceBatch(
-        attention_metadata=None,
+        attention_metadata=SimpleNamespace(mamba_metadata=SimpleNamespace(replay_active_width=3)),
         num_contexts=0,
         num_generations=2,
         num_accepted_tokens=torch.tensor([1, 3]),
@@ -2080,7 +2080,7 @@ def test_replay_acceptance_advances_the_given_replay_slots(
     state._stacked_conv = stacked_conv
     state.prev_num_accepted_tokens.fill_(2)
     batch = MambaAcceptanceBatch(
-        attention_metadata=None,
+        attention_metadata=SimpleNamespace(mamba_metadata=SimpleNamespace(replay_active_width=3)),
         num_contexts=0,
         num_generations=2,
         num_accepted_tokens=torch.tensor([1, 3], dtype=torch.int32),
@@ -3938,3 +3938,113 @@ def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch)
         expect_snapshot_points=[254],
     )
     assert scheduler._inforward_snapshot_point(short_tail_req, 254, None) == 254
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("packed", [True, False])
+def test_qwen4_exp_noncompact_fp8_index_peer_role_validation(packed):
+    """Non-compact FP8 index keys must advertise a distinct replicated DataRole so
+    `AttentionPolicy.validate_peer_compatible` rejects CTX/GEN index-format mismatch
+    before transferring KV."""
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
+    from tensorrt_llm._torch.disaggregation.resource.page import (
+        BUFFER_ENTRY_DTYPE,
+        AttentionLayerGroup,
+        CacheKind,
+        KVCachePageTable,
+        LocalLayer,
+        MapperKind,
+        PhysicalPool,
+        PhysicalPoolGroup,
+        PoolView,
+    )
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
+        QSA_INDEX_KEY_FP8,
+        QSA_INDEX_POSITION,
+        QSA_SIDE_PLANES,
+        QSA_SIDE_PLANES_FP8,
+        Qwen4ExpHybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+
+    def _make_stub(index_key_fp8: bool):
+        mgr = object.__new__(Qwen4ExpHybridCacheManager)
+        mgr._qsa_enabled = True
+        mgr._hot_compact_index = False
+        mgr._index_key_fp8 = index_key_fp8
+        mgr.qsa_sparse_layer_ids = [3]
+        mgr.layer_offsets = {3: 0}
+        mgr.qsa_index_kv_heads = 1
+        mgr.qsa_index_dim = 128
+        mgr._replay_region = None
+        mgr._main_cache_page_sizes = lambda _tpb: {8192} if packed else set()
+        return mgr
+
+    bf16_mgr = _make_stub(False)
+    fp8_mgr = _make_stub(True)
+    bf16_bufs = bf16_mgr._extra_buffers_per_layer(tokens_per_block=32)
+    fp8_bufs = fp8_mgr._extra_buffers_per_layer(tokens_per_block=32)
+
+    bf16_roles = [b.role for b in bf16_bufs[0]]
+    fp8_roles = [b.role for b in fp8_bufs[0]]
+    if packed:
+        assert bf16_roles == [QSA_SIDE_PLANES]
+        assert fp8_roles == [QSA_SIDE_PLANES_FP8]
+    else:
+        assert bf16_roles == [Role.INDEX_KEY, QSA_INDEX_POSITION]
+        assert fp8_roles == [QSA_INDEX_KEY_FP8, QSA_INDEX_POSITION]
+
+    mapper_kinds = fp8_mgr.get_disagg_role_mapper_kinds()
+    assert mapper_kinds[QSA_INDEX_KEY_FP8] == MapperKind.REPLICATED
+    assert mapper_kinds[QSA_SIDE_PLANES_FP8] == MapperKind.REPLICATED
+
+    def _build_pt(bufs):
+        views = []
+        pools = []
+        for idx, b in enumerate(bufs[0]):
+            entries = np.array([(0, 0, b.size)], dtype=BUFFER_ENTRY_DTYPE)
+            views.append(
+                PoolView(
+                    pool_idx=idx,
+                    buffer_entries=entries,
+                    pool_role=frozenset({str(b.role)}),
+                    mapper_kind=MapperKind.REPLICATED,
+                    bytes_per_layer=b.size,
+                )
+            )
+            pools.append(
+                PhysicalPool(
+                    base_address=0x1000 * (idx + 1),
+                    slot_bytes=b.size,
+                    num_slots=4,
+                    memory_type="VRAM",
+                )
+            )
+        return KVCachePageTable(
+            tokens_per_block=32,
+            layer_groups=[
+                AttentionLayerGroup(
+                    kind=CacheKind.PAGED,
+                    pool_group_idx=0,
+                    kv_head_num_per_rank=1,
+                    local_layers=[LocalLayer(local_layer_id=0, global_layer_id=3)],
+                    pool_views=views,
+                )
+            ],
+            pool_groups=[PhysicalPoolGroup(pools=pools)],
+        )
+
+    pt_bf16 = _build_pt(bf16_bufs)
+    pt_fp8 = _build_pt(fp8_bufs)
+
+    # Matching peers succeed
+    AttentionPolicy.validate_peer_compatible(pt_bf16, pt_bf16)
+    AttentionPolicy.validate_peer_compatible(pt_fp8, pt_fp8)
+
+    # Mismatched CTX/GEN index format fails closed before transferring KV
+    with pytest.raises(ValueError, match="replicated roles differ"):
+        AttentionPolicy.validate_peer_compatible(pt_fp8, pt_bf16)
+    with pytest.raises(ValueError, match="replicated roles differ"):
+        AttentionPolicy.validate_peer_compatible(pt_bf16, pt_fp8)

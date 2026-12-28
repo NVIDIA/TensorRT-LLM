@@ -682,7 +682,7 @@ def _builtin_reasoning_parser_names() -> set[str]:
 
 def test_reasoning_parser_telemetry_allowlist_matches_builtins():
     """Require built-ins to register, but ignore extra registrations from plugins and tests."""
-    from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+    from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
     from tensorrt_llm.usage.llmapi_config import build_capture_manifest
 
     builtins = _builtin_reasoning_parser_names()

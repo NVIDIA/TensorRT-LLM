@@ -47,7 +47,7 @@ class CuteDslFp8BlockScaleLinear(OpWrapper):
     CELLS = tuple(
         Cell(f"SM107 {name}, M={m}", dict(m=m, n=n, k=k))
         for name, n, k in PROJECTIONS
-        for m in (1, 4, 16, 64, 129, 2048, 32768)
+        for m in (1, 4, 16, 64, 80, 96, 129, 2048, 32768)
     )
 
     def __call__(
@@ -56,7 +56,9 @@ class CuteDslFp8BlockScaleLinear(OpWrapper):
         codes, scale = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(
             input, use_r128c4_layout=True
         )
-        return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(codes, weight, scale, weight_scale)
+        return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
+            codes, weight, scale, weight_scale, fine_grained_m=True
+        )
 
     def reference(
         self, input: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
@@ -69,6 +71,38 @@ class CuteDslFp8BlockScaleLinear(OpWrapper):
         with true_fp32_matmul():
             output = activation @ weights.t()
         return output.to(torch.bfloat16)
+
+    def is_valid(
+        self, input: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+    ) -> None:
+        if input.dim() != 2 or input.dtype != torch.bfloat16 or not input.is_contiguous():
+            raise ValueError(
+                f"cute_dsl_fp8_block_scale_linear: input must be contiguous 2-D bf16, "
+                f"got {input.dtype} {tuple(input.shape)}"
+            )
+        if weight.dim() != 2 or weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous():
+            raise ValueError(
+                f"cute_dsl_fp8_block_scale_linear: weight must be contiguous 2-D fp8_e4m3fn, "
+                f"got {weight.dtype} {tuple(weight.shape)}"
+            )
+        _, k = input.shape
+        n, k_w = weight.shape
+        if k != k_w or k % 128 != 0 or n % 128 != 0:
+            raise ValueError(
+                f"cute_dsl_fp8_block_scale_linear: incompatible shapes input={tuple(input.shape)}, "
+                f"weight={tuple(weight.shape)} (requires matching K and 128-aligned N, K)"
+            )
+        if weight_scale.dtype != torch.uint8 or not weight_scale.is_contiguous():
+            raise ValueError(
+                f"cute_dsl_fp8_block_scale_linear: weight_scale must be contiguous uint8 R128c4, "
+                f"got {weight_scale.dtype}"
+            )
+        expected_scale_elems = ((n + 127) // 128 * 128) * (k // 32)
+        if weight_scale.numel() != expected_scale_elems:
+            raise ValueError(
+                f"cute_dsl_fp8_block_scale_linear: weight_scale has {weight_scale.numel()} "
+                f"elements, expected {expected_scale_elems} for weight {tuple(weight.shape)}"
+            )
 
 
 cute_dsl_fp8_block_scale_linear = CuteDslFp8BlockScaleLinear()

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
+from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
@@ -190,8 +191,19 @@ def _dspark_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) 
     return int(max_ctx) + int(max_draft_len) + int(block_size) + 3
 
 
+class _PolicyWindowOutput(TypedDict):
+    new_tokens: torch.Tensor
+    new_tokens_lens: torch.Tensor
+    next_draft_tokens: torch.Tensor
+    next_new_tokens: torch.Tensor
+    verify_lens: NotRequired[torch.Tensor]
+    verify_lens_in_output_order: NotRequired[bool]
+    host_policy_windows_snapshot: NotRequired[bool]
+    native_uniform_verify: NotRequired[bool]
+
+
 def _publish_policy_window_output(
-    outputs: dict[str, torch.Tensor | bool],
+    outputs: _PolicyWindowOutput,
     verify_lens: Optional[torch.Tensor],
     *,
     num_contexts: int,
@@ -510,6 +522,9 @@ class DSparkConfidenceMixin:
     position -> row).
     """
 
+    spec_config: "DSparkDecodingConfig"
+    _req_to_slot: dict[int, int]
+
     def _init_confidence_state(self) -> None:
         # ``return_confidence`` is read once here (never per step) so the
         # captured draft graph cannot diverge. ``_confidence_logits`` is the
@@ -573,6 +588,19 @@ class DSparkConfidenceMixin:
         """Make ``slot`` neutral: a recycled slot still holds the previous occupant's scores."""
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+
+    def _reset_confidence_for_forward_hot_reload(self) -> None:
+        """Make every confidence row neutral and forget staged snapshots, in place.
+
+        Captured graphs hold the confidence and stamp addresses. The draft
+        sequence counter stays monotonic, so zeroed stamps read as stale and
+        fall back to neutral.
+        """
+        if self._confidence_logits is not None:
+            self._confidence_logits.fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+            self._confidence_stamp.zero_()
+        if self.verify_planner is not None:
+            self.verify_planner.reset_forward_hot_reload_state()
 
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
@@ -823,6 +851,33 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         return self._batch_to_slot
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drop every request's rolling window for a drained forward hot reload.
+
+        Clears in place: captured graphs hold the window, slot-map and
+        confidence tensor addresses. Called by the forward hot reload adapter
+        (``pyexecutor/forward_hot_reload.py``) at a drained, synchronized boundary.
+        """
+        self._prep_fork = None
+        self._fused_target_tokens = None
+        draft_ref = getattr(self, "_draft_model_ref", None)
+        draft_model = draft_ref() if draft_ref is not None else None
+        take_next = getattr(draft_model, "take_next_new_tokens", None)
+        if callable(take_next):
+            take_next()
+        if not self._win_inited:
+            return
+        self._req_to_slot.clear()
+        self._free_slots = deque(range(self._scratch_slot))
+        self._host_batch_to_slot = []
+        self._batch_to_slot.fill_(self._scratch_slot)
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
+        self._ctx_len.zero_()
+        self._valid_len.zero_()
+        self._position_initialized.zero_()
+        self._reset_confidence_for_forward_hot_reload()
 
     @property
     def max_draft_len(self) -> int:
@@ -1602,14 +1657,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        params = _force_accept_params(self, K, spec_metadata, device)
+        # Compile the forced specialization during graph warmup, but still
+        # return natural counts and leave the first RNG draw for replay.
+        params = _force_accept_params(self, K, None, device)
         force_base, force_frac = None, 0.0
+        warmup_force = False
         if params is not None:
             force_base, _, force_frac = params
-            if force_frac > 0.0:
-                # Advance before acceptance, including graph replays with direct Markov inputs.
+            warmup_force = (
+                spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
+            )
+            if force_frac > 0.0 and not warmup_force:
                 self._force_accept_rng_counter += 1
         force = dict(
+            warmup_force=warmup_force,
             force_base=force_base,
             force_frac=force_frac,
             real_draft_rows=_real_draft_rows(spec_metadata, num_gens),

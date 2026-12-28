@@ -114,14 +114,21 @@ class TokensPrompt(TypedDict):
     per-layer embeddings use the pad id instead), so their output can depend
     on the placeholder choice.
     Requires the PyTorch backend and a model class that opts in
-    (``supports_prompt_embeds``); speculative
-    decoding, attention data parallelism and context parallelism are rejected.
+    (``supports_prompt_embeds``); attention data parallelism and context
+    parallelism are rejected. Of the speculative decoding modes, only one-model
+    MTP-Eagle takes prompt_embeds, and only when its MTP layer reads the rows
+    (Qwen3-Next, Qwen3.5). It refuses them with a dynamic tree, the suffix
+    automaton, relaxed acceptance or pipeline parallelism. It also refuses them
+    when drafting over the target KV cache. It refuses them when the target KV
+    cache manager keys blocks by rows but the draft one keys them by token ids.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
     needs no rows (any it passes must match). With ``generation_first``
     scheduling no context result exists yet, so the generation-only request
     and the context request must carry the same prompt_embeds, or neither
-    carries any; the context worker fails both otherwise. CSA2 remote-tail replay
+    carries any; the context worker fails both otherwise. Such a
+    ``generation_first`` request with one-model MTP-Eagle cannot ask for
+    logprobs. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 
@@ -129,7 +136,9 @@ class TokensPrompt(TypedDict):
     """Length-``len(prompt_token_ids)`` bools, True where the next ``prompt_embeds``
     row replaces the token embedding; optional when there is one row per token.
     With ``multi_modal_data`` it is required and indexes ``prompt_token_ids``
-    before placeholder expansion; it must not select a placeholder.
+    before placeholder expansion; it must not select a placeholder. Without
+    ``multi_modal_data``, a request whose ids input processing changes (for
+    example with ``truncate_prompt_tokens``) is refused; pass the final ids.
     """
 
 

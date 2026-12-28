@@ -10,11 +10,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from tensorrt_llm.llmapi.llm_args import (
-    CudaGraphConfig,
-    DecodingBaseConfig,
-    PrefillCudaGraphBackend,
-)
+from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, PrefillCudaGraphBackend, SpeculativeConfig
 
 from ..interface import RunnerConfig
 
@@ -32,7 +28,7 @@ class DecoderRunnerConfig(RunnerConfig):
     enable_attention_dp: bool
     disable_overlap_scheduler: bool
     is_spec_decode: bool
-    spec_config: DecodingBaseConfig | None
+    spec_config: SpeculativeConfig | None
     spec_metadata_scope: SpecMetadataScope | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
@@ -42,7 +38,7 @@ class DecoderRunnerConfig(RunnerConfig):
     original_max_draft_len: int
     original_max_total_draft_tokens: int
     spec_dec_max_total_draft_tokens: int
-    num_seq_slots: int | None
+    num_seq_slots: int
     cuda_graph_config: CudaGraphConfig | None
     cuda_graph_batch_sizes: list[int]
     cuda_graph_padding_enabled: bool

@@ -16,7 +16,7 @@ against the built-in drafter on the same backend: the block forward on every spl
 eager decode stores nothing), a captured block's replay; and the private-arena context (no page table), which both
 backends decode eagerly, as the built-in drafter does.
 
-On ``attention_backend`` TRTLLM (the built-in flashinfer TRTLLM-Gen decode, causal over the block, plus the block's
+On ``attention_backend`` TRTLLM (the native TRTLLM-Gen decode, causal over the block, plus the block's
 upper triangle attended eagerly and merged by log-sum-exp), bit for bit against the built-in drafter on the same
 backend: the block forward on every split, the block latents left in the pages, a captured block's replay.
 """
@@ -402,8 +402,6 @@ def _arena(batch, block, seed):
 @pytest.mark.parametrize("split", [(1, 7), (3, 8)], ids=str)
 def test_arena_block_matches_main(request, backend, split):
     """Without a page table every backend decodes eagerly over the arena, as the built-in drafter does."""
-    if backend == "TRTLLM" and _TRTLLM_REASON is not None:
-        pytest.skip(f"TRTLLM needs flashinfer's MLA decode: {_TRTLLM_REASON}")
     fixture = {"CUTEDSL": "pair", "VANILLA": "vanilla_pair", "TRTLLM": "trtllm_pair"}[backend]
     drafters = request.getfixturevalue(fixture)
     assert drafters.new._block_decode_variant(False) == "eager"
@@ -416,13 +414,8 @@ def test_arena_block_matches_main(request, backend, split):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# attention_backend TRTLLM: the built-in flashinfer TRTLLM-Gen decode with the upper-triangle fixup.
+# Native TRTLLM-Gen decode with the upper-triangle fixup.
 # ----------------------------------------------------------------------------------------------------------------------
-
-_TRTLLM_REASON = k3_dspark_mla.mla_paged_decode_unavailability_reason()
-_needs_trtllm = pytest.mark.skipif(
-    _TRTLLM_REASON is not None, reason=f"TRTLLM needs flashinfer's MLA decode: {_TRTLLM_REASON}"
-)
 
 
 @pytest.fixture(scope="module")
@@ -432,7 +425,6 @@ def trtllm_pair():
     )
 
 
-@_needs_trtllm
 def test_trtllm_resolves_like_main(trtllm_pair):
     assert (
         trtllm_pair.new.dflash_attention_backend
@@ -443,7 +435,6 @@ def test_trtllm_resolves_like_main(trtllm_pair):
     assert trtllm_pair.old._mla_block_decode_variant(True) == "trtllm_gen"
 
 
-@_needs_trtllm
 @pytest.mark.parametrize("split", [(1, 7), (2, 7), (8, 7), (3, 8), (4, 4), (16, 7)], ids=str)
 def test_trtllm_block_matches_main(trtllm_pair, split):
     """The block forward and the block latents it leaves in the context pages, bit for bit."""
@@ -458,7 +449,6 @@ def test_trtllm_block_matches_main(trtllm_pair, split):
         _assert_bitwise(c_new, c_old, f"TRTLLM pages of layer {layer} after {split}")
 
 
-@_needs_trtllm
 def test_trtllm_block_replays_under_capture(trtllm_pair):
     inputs = _block(2, 7, seed=97)
     eager = trtllm_pair.new.dflash_forward(**_copy(inputs))

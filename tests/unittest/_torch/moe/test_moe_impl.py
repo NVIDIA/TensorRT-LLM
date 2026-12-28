@@ -935,7 +935,7 @@ def test_fp4_block_scale_moe_decode_tuning(
     monkeypatch: pytest.MonkeyPatch, decode_tuning: bool
 ) -> None:
     """Only a model that declares decode tuning gets the decode-step buckets and rank 0's tactic on every
-    rank; otherwise every rank tunes on its own over the power-of-2 ladder."""
+    rank; otherwise every rank tunes on its own over the half-octave ladder above 128."""
     from tensorrt_llm._torch.autotuner import DistributedTuningStrategy
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
@@ -965,7 +965,7 @@ def test_fp4_block_scale_moe_decode_tuning(
         assert runner.unique_id() == (
             (10, 512, 64, 0)
             + ((True, do_finalize) if decode_tuning else ())
-            + (512, False, 1, None, None, "random")
+            + (512, False, 1, None, None, "random_v2")
         )
 
 
@@ -3076,13 +3076,10 @@ def _class_named(legacy_backend: str) -> type:
 # =====================================================================
 # TRTLLM-Gen SiTu backend contract
 # =====================================================================
-# SiTu rides the generic SwiGLU geometry, so the host-side wiring is easy to
-# get wrong in ways no shape check catches: it reaches the cubin through the
-# same ``gemm1_alpha`` / ``gemm1_beta`` slots SwiGLU's constants use, and only
-# the activation kind separates them. Kernel-level coverage -- tactic
-# availability, launch evidence and SiTu-vs-SwiGLU numerics -- lives in
-# test_kimi_k3_situ_moe.py (and moe/kernels/serial/test_moe.py for the runner). These
-# are the contracts that hold without running a cubin.
+# SiTU and SwiGLU share the gemm1_alpha and gemm1_beta slots.
+# These host tests check the activation type that distinguishes them.
+# kernels/serial/test_moe.py checks tactic availability.
+# models/kimi_k3/test_kimi_k3_situ_moe.py checks kernel launches and numerical results.
 
 _situ_supported = pytest.mark.skipif(
     not is_sm_100f(),
@@ -6505,11 +6502,10 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
 
 
 @pytest.mark.cpu_only
-def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
+def test_megamoe_workspaces_isolate_adaptive_routes_and_combine_formats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layers whose dispatch router applies an adaptive route get their own symmetric buffer: a
-    shared workspace pairs with one local workspace layout, and the two kinds of layers differ."""
+    """Different layouts or wire formats need distinct buffers even at equal byte counts."""
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
 
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
@@ -6536,6 +6532,12 @@ def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
     adaptive = megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True)
     assert adaptive is not plain
     assert megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True) is adaptive
+
+    target = dict(layout, combine_format="16e2m1xbf16")
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+    for get in (megamoe_op.get_megamoe_symm_provider, megamoe_op.get_megamoe_profiling_scratch):
+        assert get(**layout) is not get(**target)
+        assert get(**layout) is get(**layout)
 
 
 @pytest.mark.cpu_only

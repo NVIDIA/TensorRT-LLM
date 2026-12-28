@@ -19,7 +19,7 @@ set -ex
 GITHUB_URL="https://github.com"
 if [ -n "${GITHUB_MIRROR}" ]; then
     GITHUB_URL=${GITHUB_MIRROR}
-    export PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+    export PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
 fi
 
 if [ -n "${GITHUB_MIRROR}" ]; then
@@ -172,7 +172,14 @@ init_ubuntu() {
   pip3 uninstall -y tensorrt
 }
 
-disable_ubi_repos_rockylinux() {
+configure_repos_rockylinux() {
+  # Use a single mirror to avoid package version conflicts when public mirrors are out of sync with each other.
+  if [ -n "${GITHUB_MIRROR}" ]; then
+    sed -i -e '/^mirrorlist=/d' \
+      -e 's|^#baseurl=.*/\$contentdir/|baseurl=https://artifactory.nvidia.com/artifactory/rockylinux-rpm-remote/|' \
+      /etc/yum.repos.d/Rocky-{BaseOS,AppStream,Extras}.repo
+  fi
+
   # The CUDA Rocky Linux 8 base image also enables Red Hat UBI 8 repositories.
   # Only some UBI repositories are enabled, so dnf can pick a newer UBI package
   # whose dependencies exist in neither the enabled UBI repositories nor the Rocky
@@ -264,7 +271,7 @@ case "$ID" in
     install_boost
     ;;
   rocky)
-    disable_ubi_repos_rockylinux
+    configure_repos_rockylinux
     install_python_rockylinux $1
     install_pyp_rockylinux
     install_gcctoolset_rockylinux

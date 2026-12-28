@@ -17,7 +17,10 @@ from torch import nn
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, registered_routes
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    PreparedLlmInputs,
+)
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -32,8 +35,21 @@ from modeling_v2_source import route_returns  # noqa: E402
 pytestmark = pytest.mark.cpu_only
 
 
+# Pre-existing routed MultimodalModelMixin targets not yet migrated to MultimodalModelForCausalLM.
+# Do not add new targets here; remove an entry once its target migrates.
+_LEGACY_MULTIMODAL_MIXIN_TARGETS = frozenset(
+    {
+        "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images",
+        "ModelingV2DeepseekV41FlashNvfp4Sm103DepImages",
+        "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images",
+    }
+)
+
+
 def _v2_composites():
     targets = set()
+    seen_legacy = set()
+    skipped_names = set()
     suffix = "ForConditionalGenerationV2"
     for route in sorted(set(registered_routes().values()), key=lambda fn: fn.__module__):
         tree = ast.parse(inspect.getsource(import_module(route.__module__)))
@@ -53,6 +69,7 @@ def _v2_composites():
                 cls = getattr(import_module(f".{module}", package), name)
             except NoTarget:
                 # This build lacks the target's native code; routing declines it the same way.
+                skipped_names.add(name)
                 continue
             if issubclass(cls, MultimodalModelForCausalLM):
                 assert name.endswith(suffix), f"{name} must use the {suffix} suffix"
@@ -62,6 +79,16 @@ def _v2_composites():
                 assert not name.endswith(suffix) and not hasattr(cls, "mm_encoder_specs"), (
                     f"{name} must inherit MultimodalModelForCausalLM"
                 )
+                if issubclass(cls, MultimodalModelMixin):
+                    assert name in _LEGACY_MULTIMODAL_MIXIN_TARGETS, (
+                        f"{name} inherits MultimodalModelMixin and must inherit "
+                        "MultimodalModelForCausalLM"
+                    )
+                    seen_legacy.add(name)
+    stale_legacy = sorted(_LEGACY_MULTIMODAL_MIXIN_TARGETS - seen_legacy - skipped_names)
+    assert not stale_legacy, (
+        f"Remove migrated or removed targets from _LEGACY_MULTIMODAL_MIXIN_TARGETS: {stale_legacy}"
+    )
     assert targets, "No Modeling V2 multimodal composites in the router"
     return sorted(targets, key=lambda cls: (cls.__module__, cls.__name__))
 

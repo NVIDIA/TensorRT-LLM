@@ -101,6 +101,14 @@ class PipelineOutput:
                     self, f.name, SharedTensorContainer.from_tensor(t, local=local).dump_to_dict()
                 )
 
+    def release_handles(self) -> None:
+        """Consume media handles that will not be delivered to the client."""
+        for f in fields(self):
+            handle = getattr(self, f.name)
+            if isinstance(handle, dict) and "method_key" in handle:
+                SharedTensorContainer.release_dict(handle)
+                setattr(self, f.name, None)
+
     def to_tensor(self) -> None:
         """Rebuild media tensors from handle dicts, in place. ``clone()`` so the client
         owns the data and the producer's shared block releases via the refcount.

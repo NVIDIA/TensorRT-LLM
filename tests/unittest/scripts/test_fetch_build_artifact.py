@@ -1849,6 +1849,96 @@ def test_pipelines_set_one_github_mirror() -> None:
     assert len(distinct) == 1, f"the pipeline files set different GitHub mirrors: {mirrors}"
 
 
+# The indexes of TensorRT's internal packages, such as trt-test-db, on any host, by the part of
+# their addresses that names their repositories. urm no longer serves its one, and the
+# pipelines sign in to the one on artifactory.nvidia.com. The shared library alone names them:
+# its helpers sign in, retry, and say why a read failed, and a pipeline's own pip command would
+# do none of that. A PyPI mirror is another repository.
+TENSORRT_PACKAGE_INDEX = re.compile(r"api/pypi/sw-tensorrt-")
+
+
+def _tensorrt_package_index_uses(text: str) -> list[str]:
+    """The lines of Groovy code in ``text`` that name an index of TensorRT's internal packages."""
+    return [line for line in _code_lines(text) if TENSORRT_PACKAGE_INDEX.search(line)]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            'sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/'
+            "api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed "
+            'trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"',
+            True,
+        ),
+        ('def index = "${root}/api/pypi/sw-tensorrt-llm-pypi-local/simple"', True),
+        ('sh "pip3 install -i urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple"', True),
+        ("trtllm_utils.installFromTensorrtPypi(requirement, TENSORRT_PYPI_CREDENTIALS_ID)", False),
+        ('sh "pip3 install --find-links ${dir} --ignore-installed trt-test-db==${v}"', False),
+        (
+            'PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/'
+            'pypi-remote/simple"',
+            False,
+        ),
+        ("// It read urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple before.", False),
+    ],
+    ids=[
+        "anonymous-install",
+        "in-assignment",
+        "retired-urm-index",
+        "through-the-library",
+        "from-a-directory",
+        "pypi-mirror",
+        "whole-line-comment",
+    ],
+)
+def test_tensorrt_package_index_check_finds_the_indexes_alone(line: str, expected: bool) -> None:
+    assert bool(_tensorrt_package_index_uses(f"def before = 1\n    {line}\n")) is expected
+
+
+@pytest.mark.parametrize("pipeline", PIPELINES)
+def test_pipelines_reach_internal_packages_through_the_shared_library(pipeline: str) -> None:
+    text = (REPO_ROOT / pipeline).read_text()
+    found = _tensorrt_package_index_uses(text)
+    assert found == [], (
+        f"{pipeline}: {found}: only the shared library names an index of TensorRT's internal "
+        "packages. urm no longer serves its one, and the pipelines sign in to the one on "
+        "artifactory.nvidia.com: install such a package with trtllm_utils.installFromTensorrtPypi."
+    )
+
+
+def _library_entries(text: str) -> list[str]:
+    """The quoted entries of each ``@Library`` in the Groovy code of ``text``."""
+    calls = _call_arguments("\n".join(_code_lines(text)), "@Library(")
+    return [entry for call in calls for _, entry in re.findall(r"""(["'])(.*?)\1""", call)]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@a/fix-branch']) _",
+        "@Library(['bloom-jenkins-shared-lib@main',\n    'trtllm-jenkins-shared-lib@a/fix-branch']) _",
+        '@Library("trtllm-jenkins-shared-lib@a/fix-branch") _',
+        "@Library(value = 'trtllm-jenkins-shared-lib@a/fix-branch') _",
+    ],
+    ids=["list", "list-on-two-lines", "single-string", "value-form"],
+)
+def test_library_check_finds_an_entry_that_is_not_on_main(annotation: str) -> None:
+    entries = _library_entries(f"// @Library('a-comment@main')\n{annotation}\n")
+    assert [entry for entry in entries if not entry.endswith("@main")] == [
+        "trtllm-jenkins-shared-lib@a/fix-branch"
+    ]
+
+
+@pytest.mark.parametrize("pipeline", PIPELINES)
+def test_pipelines_load_the_shared_libraries_from_main(pipeline: str) -> None:
+    entries = _library_entries((REPO_ROOT / pipeline).read_text())
+    assert entries, f"{pipeline}: no @Library entry was read"
+    off_main = [entry for entry in entries if not entry.endswith("@main")]
+    # A branch of a shared library can be deleted or rewritten, and then the pipeline does not load.
+    assert off_main == [], f"{pipeline}: {off_main}: load each shared library from its main branch."
+
+
 @pytest.mark.parametrize("pipeline", ["jenkins/L0_Test.groovy", "jenkins/L0_MergeRequest.groovy"])
 def test_pipelines_publish_test_results_to_aws(pipeline: str) -> None:
     text = (REPO_ROOT / pipeline).read_text()
