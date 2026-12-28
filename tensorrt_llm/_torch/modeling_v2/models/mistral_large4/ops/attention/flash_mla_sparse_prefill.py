@@ -26,10 +26,11 @@ class FlashMlaSparsePrefill(OpWrapper):
     `kv`: bf16 `[N, 576]` (the dequantized fp8_ds_mla rows, `ds_mla_dequant_gather`).
     `indices`: int32 `[rows, topk]` rows of `kv`, -1 padded. `q`: bf16 `[rows, h_q, 576]`,
     h_q 64 or 128 (fewer real heads first, zeros after; `out` names how many are kept).
-    Writes `out` (bf16 `[rows, h_out, 512]`) and returns it.
+    Writes `out` (bf16 `[rows, h_out, 512]`) and returns it; when `out` is None, returns the
+    kernel's own `[rows, h_q, 512]` output directly without copying.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: `rows` query rows of one or more requests of `kv_len` keys (the last `new` positions
     # of each, all of them without `new`), `h_q` kernel heads with `h_out` real, `topk` causal
@@ -116,6 +117,7 @@ class FlashMlaSparsePrefill(OpWrapper):
     note = """
     FlashMLA sm100f sparse prefill over a contiguous bf16 [N, 576] latent workspace.
     Indices >= kv.shape[0] or -1 are skipped; real heads occupy [0, h_out) of the 64-head query.
+    Passing `out=None` returns the kernel's own `[rows, h_q, 512]` buffer without a copy.
     """
 
     def __call__(
@@ -124,12 +126,14 @@ class FlashMlaSparsePrefill(OpWrapper):
         kv: torch.Tensor,
         indices: torch.Tensor,
         softmax_scale: float,
-        out: torch.Tensor,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         rows = q.shape[0]
         o = _flash_mla_sparse_fwd(
             q, kv.view(-1, 1, D_QK), indices.view(rows, 1, indices.shape[-1]), softmax_scale, D_NOPE
         )[0]
+        if out is None:
+            return o
         out.copy_(o[:, : out.shape[1]])
         return out
 
@@ -139,11 +143,13 @@ class FlashMlaSparsePrefill(OpWrapper):
         kv: torch.Tensor,
         indices: torch.Tensor,
         softmax_scale: float,
-        out: torch.Tensor,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
-        """fp32 softmax over the valid rows; a new tensor shaped like `out`."""
-        h_out = out.shape[1]
-        res = torch.zeros(out.shape, dtype=torch.float32, device=q.device)
+        """fp32 softmax over the valid rows; a new tensor shaped like `out`, or like the
+        kernel's own output (`[rows, h_q, 512]`) without one."""
+        shape = (q.shape[0], q.shape[1], D_NOPE) if out is None else out.shape
+        h_out = shape[1]
+        res = torch.zeros(shape, dtype=torch.float32, device=q.device)
         k_all = kv.float()
         with true_fp32_matmul():
             for r in range(q.shape[0]):
@@ -154,7 +160,7 @@ class FlashMlaSparsePrefill(OpWrapper):
                 k = k_all[idx]
                 s = (q[r, :h_out].float() @ k.T) * softmax_scale
                 res[r] = torch.softmax(s, -1) @ k[:, :D_NOPE]
-        return res.to(out.dtype)
+        return res.to(q.dtype)
 
     def is_valid(
         self,
@@ -162,9 +168,9 @@ class FlashMlaSparsePrefill(OpWrapper):
         kv: torch.Tensor,
         indices: torch.Tensor,
         softmax_scale: float,
-        out: torch.Tensor,
+        out: torch.Tensor | None,
     ) -> None:
-        if q.shape[1] not in KERNEL_HEADS or out.shape[1] > q.shape[1]:
+        if q.shape[1] not in KERNEL_HEADS or (out is not None and out.shape[1] > q.shape[1]):
             raise ValueError(f"h_q must be one of {KERNEL_HEADS} and cover out's heads")
         if indices.dtype != torch.int32:
             raise ValueError("indices must be int32")

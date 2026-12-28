@@ -28,24 +28,19 @@ import copy
 import re
 from bisect import bisect_left
 from dataclasses import replace
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Dict,
-    List,
-    Mapping,
-    Optional,
-    Protocol,
-    Sequence,
-    Tuple,
-    cast,
-)
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 from PIL import Image
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 from tensorrt_llm._utils import prefer_pinned
 
@@ -62,6 +57,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
+from ...inputs.tokenization import MediaTokenizer
 from ...inputs.video import VideoFrameSampler, VideoSamplingSpec, VideoSource, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -107,10 +103,37 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers import BatchEncoding, ProcessorMixin
+    from transformers.image_processing_utils import BatchFeature
+    from transformers.image_utils import ImageInput
     from transformers.video_processing_utils import BaseVideoProcessor
+    from transformers.video_utils import VideoInput
 
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
     from ..recurrent_state_spec import RecurrentStateSpec
+
+    class _Glm5NextImageProcessor(Protocol):
+        max_image_tokens: int
+        merge_size: int
+
+        def __call__(self, *, images: ImageInput, return_tensors: str) -> BatchFeature: ...
+
+    class _Glm5NextProcessor(Protocol):
+        image_processor: _Glm5NextImageProcessor
+        video_processor: BaseVideoProcessor
+        image_token: str
+        video_token: str
+
+        def __call__(
+            self,
+            *,
+            text: list[str],
+            images: ImageInput | None,
+            videos: VideoInput | None,
+            return_tensors: str,
+            **kwargs: Any,
+        ) -> BatchFeature: ...
+
 
 _VISION_WEIGHT_PREFIX = "model.visual"
 
@@ -804,11 +827,6 @@ def _glm5_next_build_batched_input(multimodal_params: List[MultimodalParams]) ->
     }
 
 
-class _Glm5NextProcessorWithVideo(Protocol):
-    # Transformers attaches the video processor dynamically in ProcessorMixin.
-    video_processor: "BaseVideoProcessor"
-
-
 class Glm5NextFrameSampler(VideoFrameSampler):
     """GLM5-Next's HF frame rule, at a cost that scales with the selected frames.
 
@@ -863,6 +881,45 @@ class Glm5NextFrameSampler(VideoFrameSampler):
         return indices
 
 
+class _GlmMediaTokenizer(MediaTokenizer):
+    _markers = (
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+    _media_markers = _markers[4:]
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        import transformers
+        from transformers import PreTrainedTokenizerFast, Qwen2Tokenizer
+
+        if type(processor) is not getattr(transformers, "Glm5NextProcessor", None):
+            return False
+        return type(processor.tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is False
+            and kwargs.get("return_token_type_ids") is False
+            and isinstance(kwargs.get("padding_side"), str)
+            and kwargs["padding_side"] == "left"
+            and isinstance(kwargs.get("return_tensors"), str)
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 4
+        ):
+            from transformers import BatchEncoding
+
+            return BatchEncoding(self._encode(prompt), tensor_type="pt")
+        return None
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
@@ -870,13 +927,14 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _GlmMediaTokenizer
     video_frame_sampler = Glm5NextFrameSampler()
 
     def __init__(
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: Optional[AutoTokenizer] = None,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
         trust_remote_code: bool = True,
         enable_tokenization_cache: bool = False,
         **kwargs,
@@ -886,12 +944,13 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         text_config = unwrap_glm5_next_text_config(config)
         dtype = getattr(text_config, "dtype", None) or torch.bfloat16
         self._dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
-        self._tokenizer = (
+        self._tokenizer: PreTrainedTokenizerBase = (
             tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_path)
         )
         # Text-only prompts are tokenized with add_special_tokens=True and the cache with False,
@@ -899,8 +958,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         # none: the chat template writes [gMASK]<sop>).
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the tokenizer adds special tokens, so "
-                "cached ids would differ from the full tokenization's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -914,7 +972,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -922,7 +980,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_Glm5NextProcessor":
         if self._processor is None:
             from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
 
@@ -931,9 +989,11 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                     "GLM-5.3-Flash image/video processing requires transformers==5.17.0. "
                     "For text-only inference on older Transformers, set disable_mm_encoder=True."
                 )
-            self._processor = AutoProcessor.from_pretrained(
+            processor = AutoProcessor.from_pretrained(
                 self.model_path, use_fast=self._use_fast, trust_remote_code=self._trust_remote_code
             )
+            self._init_media_tokenization_cache(processor)
+            self._processor = processor
         return self._processor
 
     @property
@@ -1094,7 +1154,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             videos, mm_processor_kwargs = prepare_video_inputs(
                 video_datas,
                 mm_processor_kwargs,
-                cast(_Glm5NextProcessorWithVideo, self.processor).video_processor,
+                self.processor.video_processor,
                 self.video_frame_sampler,
             )
             if "do_rescale" not in mm_processor_kwargs:
@@ -1212,6 +1272,9 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         return Glm5NextForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
     get_recurrent_state_dtype = staticmethod(Glm5NextForCausalLM.get_recurrent_state_dtype)
+    allows_separate_draft_kv_cache = staticmethod(
+        Glm5NextForCausalLM.allows_separate_draft_kv_cache
+    )
 
     @staticmethod
     def get_recurrent_state_spec(

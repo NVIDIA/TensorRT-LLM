@@ -27,6 +27,7 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse, Response
 
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.chat_utils import (
@@ -84,8 +85,11 @@ class ResourceGovernor:
         harmony_adapter_factory: Optional[Callable] = None,
         chat_template: Optional[str] = None,
         input_processor=None,
+        multimodal_server_config: Optional[MultimodalServerConfig] = None,
     ):
         self.resource_governor_queue = resource_governor_queue
+        # Carries the server's embeddings limit for the truncate routes.
+        self.multimodal_server_config = multimodal_server_config
         self.tokenizer = tokenizer
         self.model_config = model_config
         self.processor = processor
@@ -168,7 +172,10 @@ class ResourceGovernor:
         """Convert chat messages to token IDs via chat template + tokenization."""
         conversation: List[ConversationMessage] = []
         conversation, mm_coroutines, mm_placeholder_counts, _ = parse_chat_messages_coroutines(
-            messages, self.model_config, None, processor=self.input_processor
+            messages,
+            self.model_config,
+            self.multimodal_server_config,
+            processor=self.input_processor,
         )
         rendered, _ = await render_conversation_with_media(
             self._render_resources(),

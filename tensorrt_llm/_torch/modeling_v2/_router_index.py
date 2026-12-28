@@ -223,6 +223,23 @@ def get_recurrent_state_dtype_policy(pretrained_config: Any) -> RecurrentStateDt
     return _RECURRENT_STATE_DTYPES_BY_ARCH.get(architectures[0])
 
 
+_SHARED_MTP_KV_CACHE_MODEL_TYPES: set[str] = set()
+
+
+def register_shared_mtp_kv_cache(*model_types: str) -> None:
+    """Register the ``model_type`` values whose MTP layers share the target's cache."""
+    _SHARED_MTP_KV_CACHE_MODEL_TYPES.update(model_types)
+
+
+def requires_shared_mtp_kv_cache(pretrained_config: Any) -> bool:
+    """Return whether ``model_type`` requires a shared MTP cache, even without an architecture name."""
+    model_type = getattr(pretrained_config, "model_type", None)
+    if not model_type:
+        return False
+    registered_routes()
+    return model_type in _SHARED_MTP_KV_CACHE_MODEL_TYPES
+
+
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
 
 
@@ -504,7 +521,7 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     implements is not a route's check: the target declares them with
     ``@MoeLoadBalancer.supported`` (``_features``).
     """
-    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+    from tensorrt_llm._torch.moe.core.moe_load_balancer import moe_load_balancer_mode
 
     return moe_load_balancer_mode(config, config.mapping)
 

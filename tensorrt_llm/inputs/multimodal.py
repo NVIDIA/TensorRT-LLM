@@ -9,6 +9,7 @@ current forward. `MultimodalInput` carries the executor boundary representation.
 Processor registration and encoder execution live outside this module.
 """
 
+import sys
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -346,13 +347,16 @@ def validate_multimodal_output_lengths(multimodal_data: dict) -> None:
 
 
 def split_multimodal_embedding_items(
-        items: Any) -> Tuple[List[torch.Tensor], List[Dict[str, Any]]]:
+        items: Any,
+        name: str = "Embedding"
+) -> Tuple[List[torch.Tensor], List[Dict[str, Any]]]:
     """Split one modality's external embedding items into tensors and metadata.
 
     An item is an embedding tensor, or a dict that holds the tensor under
     ``"mm_embeddings"`` and per-item metadata by field name, for example
     ``{"mm_embeddings": tensor, "image_grid_thw": [1, 34, 46]}``. A bare
     tensor has no metadata. A single item may be passed without a list.
+    ``name`` starts the error message for a dict without ``"mm_embeddings"``.
     """
     if isinstance(items, (torch.Tensor, dict)):
         items = [items]
@@ -361,12 +365,23 @@ def split_multimodal_embedding_items(
         if not isinstance(item, dict):
             item = {"mm_embeddings": item}
         elif "mm_embeddings" not in item:
-            raise ValueError(f"Embedding item {index} must hold its tensor "
+            raise ValueError(f"{name} item {index} must hold its tensor "
                              "under 'mm_embeddings'")
         item = dict(item)
         tensors.append(item.pop("mm_embeddings"))
         metadata.append(item)
     return tensors, metadata
+
+
+def own_storage(tensor: torch.Tensor) -> torch.Tensor:
+    """Return `tensor`, copied if it is a view of a larger storage.
+
+    Sharing, pickling or `torch.save` of a view carries its whole storage,
+    such as the rest of the batch it was split from.
+    """
+    if tensor.numel() and tensor.untyped_storage().nbytes() > tensor.nbytes:
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
 
 
 class MultimodalEncoderProgress(Enum):
@@ -1519,9 +1534,20 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
 @dataclass
 class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
+    embeds_max_bytes: int = 256 * 1024 * 1024
+    """The limit on the decoded image/video embedding bytes of one request.
+
+    At startup, OpenAIServer replaces it on its own copy with
+    TRTLLM_MM_EMBEDS_MAX_BYTES if that variable is set.
+    """
 
     def __post_init__(self) -> None:
         _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
+        limit = self.embeds_max_bytes
+        if type(limit) is not int or not 0 < limit <= sys.maxsize:
+            raise ValueError(
+                "MultimodalServerConfig.embeds_max_bytes must be a positive "
+                f"integer byte count of at most {sys.maxsize}, got {limit!r}.")
 
 
 def _update_hash(hasher, item: object) -> None:

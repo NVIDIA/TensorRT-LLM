@@ -4,6 +4,7 @@
 """FlashInfer sparse-MLA helpers for DSA models on SM120/SM121."""
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -18,10 +19,13 @@ from .flashinfer_utils import (
     get_sparse_mla_op,
 )
 
+if TYPE_CHECKING:
+    from .dsa.cache_manager import DSACacheManagerV2
+
 
 def _inline_scale_pool_paged(metadata: DSAtrtllmAttentionMetadata) -> torch.Tensor:
     """Return the layer-interleaved primary pool as inline-scale pages."""
-    manager = metadata.kv_cache_manager
+    manager: "DSACacheManagerV2" = metadata.kv_cache_manager
     cached = getattr(metadata, "_inline_scale_pool", None)
     if cached is not None and cached[0] == id(manager):
         return cached[1]
@@ -45,7 +49,8 @@ def _latent_append(
 ) -> None:
     """Quantize the new latent rows and scatter them into the main pool."""
     metadata._ensure_pool_view_cached()
-    page_index_scale, layer_offset = metadata.kv_cache_manager.get_primary_pool_page_index_params(
+    manager: "DSACacheManagerV2" = metadata.kv_cache_manager
+    page_index_scale, layer_offset = manager.get_primary_pool_page_index_params(
         attn.get_local_layer_idx(metadata)
     )
     positions = metadata.token_positions_cuda[start_idx:end_idx]

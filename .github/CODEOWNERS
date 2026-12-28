@@ -131,6 +131,7 @@
 /cpp/tensorrt_llm/runtime @NVIDIA/trt-llm-runtime-devs
 /cpp/tensorrt_llm/testing @NVIDIA/trt-llm-runtime-devs
 /cpp/tests @NVIDIA/trt-llm-runtime-devs
+/scripts/generate_contract_protos.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_tensorrt_engine @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/kda_prefill_schedule.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs @xguannv @jasxu-nvidia
@@ -326,6 +327,7 @@
 /cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/deepseekV4QNormKernel* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/dsparkAttentionH8/ @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/kernels/dsparkStage0/ @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/flashMLA @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/fusedCatFp4* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/fusedCatFp8* @NVIDIA/trt-llm-torch-attention-devs
@@ -351,6 +353,7 @@
 /cpp/tensorrt_llm/thop/deepseekV4QNormOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/dsv3RopeOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/dsparkAttentionH8Op.cpp @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/thop/dsparkStage0Op.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/fmhaPackMaskOp.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/fusedCatFp4Op.cpp @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/thop/fusedCatFp8Op.cpp @NVIDIA/trt-llm-torch-attention-devs
@@ -545,9 +548,10 @@
 /tests/unittest/scripts/cbts/test_modeling_v2_rule.py @NVIDIA/trt-llm-modeling_v2-dev
 /tests/unittest/scripts/test_build_wheel_modeling_v2.py @NVIDIA/trt-llm-modeling_v2-dev
 
-# Shared attention and MoE catalogs and tests are co-owned with their domain teams.
+# Shared attention and MoE code and tests are co-owned with their domain teams.
 /tensorrt_llm/_torch/modeling_v2/catalog/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/catalog/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/modeling_v2/eplb @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/_torch/modeling_v2/weight_layout/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/modeling_v2/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs

@@ -2806,6 +2806,83 @@ def test_single_pass_boundary_weight_follows_weight_updates():
     assert_matches(loaded)
 
 
+def _tc_reference_coefficients(
+    module: mHC, residual: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    return module.split_sinkhorn(mixes)
+
+
+@requires_cuda
+def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the last counter group and replay the prewarmed kernel."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The larger TC counter buffer requires SM103")
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    # Use a distinct variant for a cold first run. In-process retries can reuse it.
+    module = _build_mhc(
+        V41_REAL_HIDDEN_SIZE, single_pass=True, sinkhorn_iters=V41_SINKHORN_ITERS + 2
+    )
+    monkeypatch.setattr(mhc_boundary, "prewarm", Mock(return_value=0))
+    with monkeypatch.context() as failed:
+        failed.setattr(tc, "coefficient_counters", Mock(side_effect=torch.OutOfMemoryError))
+        with pytest.raises(torch.OutOfMemoryError):
+            module.prewarm_boundary(32768)
+    assert module._tc_weight is None
+    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    with torch.inference_mode():
+        assert module.prewarm_boundary(32768) == int(not compiled)
+    assert module.prewarm_boundary(32768) == 0
+    assert module._use_tc_v2(2048)
+    assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert module.tc_rows(32768) and module.coefficient_kernel_ready(32768)
+    assert not module.tc_rows(32769) and not module.coefficient_kernel_ready(32769)
+
+    residual = _residual(32768, V41_REAL_HIDDEN_SIZE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        # Long-context prewarm compiles only the variable-row kernel.
+        with monkeypatch.context() as cold:
+            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters)
+            cold.setattr(tc, "_COMPILED", {key})
+            assert module.coefficient_kernel_ready(2048)
+            small = module.lagged_coefficients(residual[:2048])
+        assert module.coefficient_kernel_ready(32768)
+        actual = module.lagged_coefficients(residual)
+
+    # Reload outside inference mode without changing the captured weight address.
+    assert module._tc_weight is not None
+    address = module._tc_weight.data_ptr()
+    module.load_state_dict(_build_mhc(V41_REAL_HIDDEN_SIZE, seed=3).state_dict())
+    assert module._tc_weight.data_ptr() == address
+    graph.replay()
+    for got, want in zip(small, actual, strict=True):
+        torch.testing.assert_close(got, want[:2048], atol=0, rtol=0)
+    # Compare every counter group with eager launches that use only the first 8192 rows.
+    for start in range(0, 32768, 8192):
+        chunk = slice(start, start + 8192)
+        expected = module.lagged_coefficients(residual[chunk])
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got[chunk], want, atol=0, rtol=0)
+    # Check the first expanded group, an interior row and the final counter group.
+    rows = [8192, 8193, 16384, 32767]
+    reference = _tc_reference_coefficients(module, residual[rows])
+    for got, want in zip(actual, reference, strict=True):
+        sample = got[rows].double()
+        torch.testing.assert_close(sample, want.view_as(sample), rtol=1e-5, atol=1e-6)
+    assert module._tc_counters is not None
+    assert torch.count_nonzero(module._tc_counters).item() == 0
+
+
 @skip_pre_blackwell
 @requires_cuda
 def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3140,6 +3217,24 @@ def test_post_collapse_norm(quant):
     assert torch.equal(out_res, ref_res) and torch.equal(li, ref_li)
     assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8).view(q.shape))
     assert torch.equal(sf[index], ref_sf.view(torch.uint8).reshape(-1)[index])
+
+
+@pytest.mark.cpu_only
+def test_plain_mxfp8_vector_selection(monkeypatch) -> None:
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 152)
+    monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: True)
+    for rows in (608, 624, 768, 769, 912, 928):
+        expected = 2 if rows in (624, 768, 912) else 4
+        assert mhc_lowm._vectors(rows, 5120, allow_rms_reorder=True) == expected
+        assert mhc_lowm._vectors(rows, 5120) == 4
+    assert mhc_lowm._vectors(768, 4096, allow_rms_reorder=True) == 4
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 148)
+    assert mhc_lowm._vectors(768, 5120, allow_rms_reorder=True) == 4
+    monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 152)
+    monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+    assert mhc_lowm._vectors(768, 5120, allow_rms_reorder=True) == 4
 
 
 @skip_pre_blackwell
@@ -3921,29 +4016,63 @@ def test_split_boundary_small_coefficients_exact() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
+@with_multi_stream(True)
 def test_split_boundary_replicated_coefficients_one_launch() -> None:
     """Check mixer precision and coefficient reuse across a captured split boundary."""
     import tensorrt_llm._torch.modules.mhc.mhc_cuda as mhc_cuda
-    from tensorrt_llm._utils import get_sm_version
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import _sm103_mhc_supported
 
     rows = 6
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=5)
     module.replicated = True
-    sm = get_sm_version()
+    major, minor = torch.cuda.get_device_capability()
+    sm = major * 10 + minor
     if sm not in (100, 103, 107):
         pytest.skip("FMA coefficients require SM100, SM103 or SM107")
-    if sm != 107 and mhc_cuda._get_dg_fn() is None:
+    use_fp32 = sm == 107 or _sm103_mhc_supported()
+    if not use_fp32 and mhc_cuda._get_dg_fn() is None:
         pytest.skip("DeepGEMM is needed for the TF32 reference")
-    assert module._fma_coefficients_ready(rows)
+
+    def fp64_reference(residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        flat = residual.flatten(1).double()
+        rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + module.norm_eps)
+        return module.split_sinkhorn(flat @ module.fn.double().t() * rstd)
+
     torch.manual_seed(rows)
     x, res, post, comb, pre, weight = _split_inputs(rows)
+    if _sm103_mhc_supported():
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
+
+        # A fresh boundary must use the cluster kernel even if another module compiled FMA.
+        cold_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cold_graph):
+            cold = module.lagged_coefficients(res)
+        cold_graph.replay()
+        assert module._fma_weight is None
+        with with_multi_stream(False):
+            eager = module.lagged_coefficients(res)
+        assert module._fma_weight is None
+        cluster = module._run_sm103_coefficients(res, False)
+        for got, inline, want, ref in zip(cold, eager, cluster, fp64_reference(res), strict=True):
+            assert torch.equal(got, want)
+            assert torch.equal(inline, want)
+            torch.testing.assert_close(got.double(), ref.reshape_as(got), rtol=1e-5, atol=1e-6)
+
+        # A failed counter allocation must leave the next warm-up free to retry.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(fma, "fma_counter", Mock(side_effect=torch.OutOfMemoryError))
+            with pytest.raises(torch.OutOfMemoryError):
+                module.lagged_coefficients(res)
+        assert module._fma_weight is None
+
     expected = module.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
     residual = expected[0]
-    if sm == 107:
-        assert module._fma_weight is not None
+    assert module._fma_weight is not None
+    if use_fp32:
         assert module._fma_weight.data_ptr() == module.fn.data_ptr()
-        old_pre, old_post, old_comb = module.hc_coeffs(residual)
+        old_pre, old_post, old_comb = fp64_reference(residual)
     else:
+        assert module._fma_weight.data_ptr() != module.fn.data_ptr()
         runner = mhc_cuda._get_pre_mapping_runner(
             module.mult,
             module.hidden_size,
@@ -3960,7 +4089,10 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
             bigfuse_residual=torch.zeros(rows, module.mult, 8, dtype=torch.bfloat16, device="cuda"),
         )
     for got, old in zip(expected[1:4], (old_pre, old_post, old_comb)):
-        torch.testing.assert_close(got, old.reshape(got.shape), rtol=1e-4, atol=1e-5)
+        if use_fp32:
+            torch.testing.assert_close(got.double(), old.reshape_as(got), rtol=1e-5, atol=1e-6)
+        else:
+            torch.testing.assert_close(got, old.reshape_as(got), rtol=1e-4, atol=1e-5)
 
     x_next = torch.randn_like(x)
     expected_next = module.split_hc_lagged(
@@ -4014,7 +4146,7 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
     for got, want in zip(out, expected[:5] + expected_next[:5]):
         assert torch.equal(got, want)
 
-    if sm == 107:
+    if use_fp32:
         # A replacement must refresh the weight storage held by the captured mixer.
         captured_weight = module._fma_weight
         assert captured_weight is not None
@@ -4024,21 +4156,30 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
         assert module._fma_weight is captured_weight
         graph.replay()
         torch.cuda.synchronize()
-        refreshed = module.hc_coeffs(out[0])
+        refreshed = fp64_reference(out[0])
         assert not torch.equal(out[1], expected[1])
         for got, want in zip(out[1:4], refreshed):
-            torch.testing.assert_close(got, want.reshape(got.shape), rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(got.double(), want.reshape_as(got), rtol=1e-5, atol=1e-6)
 
 
 @skip_pre_blackwell
 @requires_cuda
-@pytest.mark.parametrize("num_tokens", [960])
+@pytest.mark.parametrize("num_tokens", [768, 960])
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
     """Above 64 rows the split boundary's coefficient half is one CuTe DSL launch with the stream
     boundary's coefficients, up to the FP32 summation order on tcgen05 (from 512 rows on
     SM100/SM103); the whole split boundary matches the fused one (residual bit-exact, layer_input
     within one BF16 ulp, its MXFP8 copy the native quantizer's), and its collapse-only form matches
-    the stream boundary."""
+    the stream boundary.
+
+    Check the vector width at 768 and 960 rows. At 768 rows, replicated and folded inputs
+    must match the default four-vector result bit for bit.
+    """
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    if num_tokens == 768 and not (mhc_lowm._sm103_mhc_supported() and mhc_lowm._sm_count() == 152):
+        pytest.skip("the two-vector case requires SM103 mHC support and 152 SMs")
+
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     kernel = hyper_connection._boundary_kernel(torch.device("cuda"), V41_REAL_HIDDEN_SIZE)
     if not module.coefficient_kernel_ready(num_tokens):
@@ -4051,9 +4192,31 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
     args = (x_prev, residual_prev, post_prev, comb_prev, pre_prev, norm_w, 1e-6)
 
     fused = module.fused_hc_lagged(*args)
-    split = module.split_hc_lagged(*args, mxfp8=True)
+    with monkeypatch.context() as mp:
+        compile_norm = Mock(wraps=mhc_lowm._compiled_post_collapse_norm)
+        mp.setattr(mhc_lowm, "_compiled_post_collapse_norm", compile_norm)
+        split = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
+        assert compile_norm.call_args.kwargs["vectors"] == (2 if num_tokens == 768 else 4)
+        mp.setattr(module, "replicated", True)
+        replica = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
+        assert compile_norm.call_args.kwargs["vectors"] == 4
+        assert torch.equal(split[0], replica[0])
+        _assert_bf16_within_one_ulp(split[4], replica[4], "replicated layer_input")
+        if num_tokens == 768:
+            mp.setattr(module, "replicated", False)
+            add = mhc_lowm.MoeSharedAdd(x_prev, torch.zeros_like(x_prev))
+            folded = module.split_hc_lagged(add, *args[1:], mxfp8=True, allow_rms_reorder=True)
+            assert compile_norm.call_args.kwargs["vectors"] == 4
+            plain = module.split_hc_lagged(add.finalize(), *args[1:], mxfp8=True)
+            for result in (folded, replica):
+                for lhs, rhs in zip(
+                    (result[0], result[4], *result[6]), (plain[0], plain[4], *plain[6])
+                ):
+                    assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
     # Reading the residual after the dependency wait (an FFN entry behind mega_mhc) changes no bit.
-    late = module.split_hc_lagged(*args, mxfp8=True, residual_after_wait=True)
+    late = module.split_hc_lagged(
+        *args, mxfp8=True, residual_after_wait=True, allow_rms_reorder=True
+    )
     for got, want in zip(late[:5], split[:5]):
         assert torch.equal(got, want)
     assert torch.equal(split[0], fused[0])
@@ -4299,13 +4462,7 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module._tc_counters,
     )
     expected = tc.mhc_coefficients_tc(*args)
-    # Independently round the mixer to TF32, including the bits below the BF16 high part.
-    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
-    flat = residual.flatten(1).double()
-    mixes = (flat @ tf32.double().T) * torch.rsqrt(
-        flat.square().mean(1, keepdim=True) + module.norm_eps
-    )
-    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+    for got, want in zip(expected, _tc_reference_coefficients(module, residual), strict=True):
         torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
     for cap, deferred in ((32, False), (64, False), (64, True)):
         actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
@@ -4334,9 +4491,8 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module.lagged_coefficients(residual)
         with torch.cuda.graph(graph):
             # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
-            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
             with monkeypatch.context() as cold:
-                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                cold.setattr(tc, "_COMPILED", set())
                 assert not module.coefficient_kernel_ready(m)
                 with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
                     v2.mhc_coefficients_tc_v2(*args)

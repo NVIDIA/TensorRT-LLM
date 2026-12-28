@@ -42,8 +42,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="requires Blackwell SM100/SM103 GPU",
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
+    reason="requires Blackwell SM100/SM103/SM107 GPU",
 )
 
 
@@ -159,6 +159,32 @@ def test_nvfp4_low_m_gemm_certified_cells(cell, certifying, monkeypatch) -> None
 )
 def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying, monkeypatch) -> None:  # noqa: F811
     """Matches true-FP32 NVFP4 reference when consuming pre-quantized (x_q, x_sf)."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.rubin_tcgen05 import (
+        sm107_cute_dsl_fp4_enabled,
+    )
+
+    if cell.spec["tactic"] is None and sm107_cute_dsl_fp4_enabled(torch.device("cuda")):
+        chooser_calls = 0
+
+        def _forbid_choose(*_a, **_kw):
+            nonlocal chooser_calls
+            chooser_calls += 1
+            raise AssertionError("M=48/K=2048 should decline before AutoTuner on SM107")
+
+        monkeypatch.setattr(AutoTuner, "choose_one", _forbid_choose)
+        inv_s = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+        x48_q, x48_sf = fp4_quantize(
+            torch.randn((48, 2048), device="cuda", dtype=torch.bfloat16), inv_s, 16
+        )
+        w2k_q, w2k_sf = _make_nvfp4_weight(256, 2048, seed=99)
+        assert (
+            nvfp4_preq_low_m_gemm(
+                x48_q, x48_sf, w2k_q, w2k_sf, inv_s, allow_high_m=True, tactic=None
+            )
+            is None
+        )
+        assert chooser_calls == 0
+        monkeypatch.undo()
     certifying(nvfp4_preq_low_m_gemm)
     s = cell.spec
     g = torch.Generator(device="cuda").manual_seed(cell.seed_base())
@@ -364,12 +390,9 @@ def test_low_m_gemm_guards(monkeypatch) -> None:
     assert torch.equal(packed_fp8.weight[128:].view(torch.uint8), w_b_orig.view(torch.uint8))
     assert w_a.data_ptr() == packed_fp8.weight[:128].data_ptr()
     assert w_b.data_ptr() == packed_fp8.weight[128:].data_ptr()
-    torch.testing.assert_close(
-        packed_fp8.scales_rel[:128], torch.ones(128, device="cuda", dtype=torch.float32)
-    )
-    torch.testing.assert_close(
-        packed_fp8.scales_rel[128:], torch.full((128,), 3.0, device="cuda", dtype=torch.float32)
-    )
+    torch.testing.assert_close(packed_fp8.ws0, torch.ones(1, device="cuda", dtype=torch.float32))
+    torch.testing.assert_close(packed_fp8.scales_rel[:128], pa.weight_scale.expand(128))
+    torch.testing.assert_close(packed_fp8.scales_rel[128:], pb.weight_scale.expand(128))
 
     # Non-positive segment_rows must be rejected by both is_valid and kernel validation.
     neg_seg = (256, -128, 384)
@@ -411,7 +434,11 @@ def test_low_m_gemm_guards(monkeypatch) -> None:
     assert_within_ulp(got_sep, ref_sep, element_ulp=4.0, rms_ulp=2.0)
 
     # Direct tuned_nvfp4_preq_low_m call rejects short x_sf before reaching AutoTuner.choose_one.
-    short_sf = torch.empty((512,), dtype=x_sf.dtype, device="cuda")
+    xq_4k, xsf_4k = fp4_quantize(
+        torch.randn((4, 4096), device="cuda", dtype=torch.bfloat16), inv_scale, 16
+    )
+    wq_4k, wsf_4k = _make_nvfp4_weight(256, 4096, seed=101)
+    short_sf_4k = xsf_4k.reshape(-1)[:-1].contiguous()
     orig_choose_one = AutoTuner.choose_one
     choose_calls = 0
 
@@ -421,7 +448,7 @@ def test_low_m_gemm_guards(monkeypatch) -> None:
         return orig_choose_one(self, *args, **kwargs)
 
     monkeypatch.setattr(AutoTuner, "choose_one", _spy_choose_one)
-    assert tuned_nvfp4_preq_low_m(x_q, short_sf, w_q, w_sf, alpha) is None
+    assert tuned_nvfp4_preq_low_m(xq_4k, short_sf_4k, wq_4k, wsf_4k, alpha) is None
     assert choose_calls == 0
-    _ = tuned_nvfp4_preq_low_m(x_q, x_sf, w_q, w_sf, alpha)
+    _ = tuned_nvfp4_preq_low_m(xq_4k, xsf_4k, wq_4k, wsf_4k, alpha)
     assert choose_calls == 1

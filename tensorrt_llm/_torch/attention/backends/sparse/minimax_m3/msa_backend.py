@@ -32,7 +32,7 @@ load this module, so trtllm's import chain does not come back here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -74,6 +74,9 @@ from .kernels.trtllm_gen_dense_decode import (
     write_subpage_block_table,
 )
 from .msa_indexer import MsaIndexer, cutedsl_score_runner, segmented_proxy_plan
+
+if TYPE_CHECKING:
+    from .cache_manager import MiniMaxM3KVCacheManagerV2
 
 
 def _cache_device(meta) -> torch.device:
@@ -362,7 +365,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         # Each KV head reads only its own slice of a unit's cell, so the fetch fills a unit for
         # just the heads that selected it. Every head that reads a unit this step is named in
         # its mask, which is what lets the block table below point all of them at one cell.
-        self.kv_cache_manager.fetch_sparse_indices(
+        manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+        manager.fetch_sparse_indices(
             state,
             layer_idx,
             selected,
@@ -572,7 +576,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         max_num_tokens for cache slots, max_num_sequences * max_blocks_per_seq
         for the page table, and worst-case max_k_tiles for proxy scratch.
         """
-        kv_cache_manager = self.kv_cache_manager
+        kv_cache_manager: "MiniMaxM3KVCacheManagerV2 | None" = self.kv_cache_manager
         self._msa_buffers_ready = False
         if kv_cache_manager is None or not hasattr(kv_cache_manager, "get_index_k_buffer"):
             return
@@ -859,7 +863,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         if self.sparse_offload_state is not None:
             self.sparse_offload_state.prepared = False
             validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
-            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
+            manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+            manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._check_beam_width()
         # Everything below reads these.
@@ -871,7 +876,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self._check_capture_is_pure_decode()
         self._build_step_plans()
         if self.sparse_offload_state is not None:
-            self.kv_cache_manager.prepare_sparse_offload(
+            manager = self.kv_cache_manager
+            manager.prepare_sparse_offload(
                 self.sparse_offload_state,
                 self.request_ids,
                 beam_width=self.beam_width,
@@ -1534,7 +1540,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
 
     def msa_idx_k_cache(self, layer_idx: int) -> torch.Tensor:
         """Return the paged index-K cache in the HND layout MSA consumes."""
-        return self.kv_cache_manager.get_index_k_buffer(layer_idx)
+        manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+        return manager.get_index_k_buffer(layer_idx)
 
     def msa_write_idx_k(self, layer_idx: int, idx_k: torch.Tensor) -> None:
         """Write the new-token index-K into the side cache at out_cache_loc."""
@@ -1585,6 +1592,8 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
     """MSA-backed MiniMax-M3 sparse attention."""
 
     Metadata = MiniMaxM3MsaSparseAttentionMetadata
+    _msa_nvfp4_dequant_scales: torch.Tensor
+    _msa_nvfp4_dequant_scale_source_ptr: int
 
     def __init__(
         self,

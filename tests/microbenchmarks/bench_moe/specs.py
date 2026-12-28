@@ -50,6 +50,7 @@ _ROUTING_METHODS: Dict[str, type | str] = {
     "LLAMA4_RENORMALIZE": Llama4RenormalizeMoeRoutingMethod,
     "DEEPSEEK_V3": DeepSeekV3MoeRoutingMethod,
     "ERGO": ".ergo:ErgoRoutingMethod",
+    "MISTRAL_5_FLASH": ".mapping:Mistral5FlashRoutingMethod",
     "DEEPSEEK_V4": DeepSeekV4MoeRoutingMethod,
     "MINIMAX_M2": MiniMaxM2MoeRoutingMethod,
     "MINIMAX_M3": MiniMaxM3MoeRoutingMethod,
@@ -150,6 +151,7 @@ class ModelSpec:
     # changes; backends take it through their own parameters (see build.py).
     situ_beta: Optional[float] = None
     situ_linear_beta: Optional[float] = None
+    relu2_tanh_scale: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -158,6 +160,26 @@ class ModelSpec:
             and self.shared_expert_mode == "fused"
         ):
             raise ValueError("Output routed scaling cannot also scale fused shared experts.")
+        if self.routing_method == "MISTRAL_5_FLASH":
+            if not self.router_fp32 or (self.n_group or 1, self.topk_group or 1) != (1, 1):
+                raise ValueError("Mistral 5 Flash requires single-group FP32 routing.")
+            if self.n_shared_experts:
+                raise ValueError(
+                    f"MISTRAL_5_FLASH requires n_shared_experts=0, got {self.n_shared_experts!r}."
+                )
+            if self.routed_scale_after_combine:
+                raise ValueError(
+                    "MISTRAL_5_FLASH requires routed_scale_after_combine=False, "
+                    f"got {self.routed_scale_after_combine!r}."
+                )
+            if self.top_k <= 1:
+                raise ValueError(f"MISTRAL_5_FLASH requires top_k > 1, got {self.top_k!r}.")
+            if self.relu2_tanh_scale is None:
+                raise ValueError("Mistral 5 Flash requires tanh-clamped ReLU2.")
+        if self.relu2_tanh_scale is not None and (
+            self.activation_type != "RELU2" or not 0 < self.relu2_tanh_scale < float("inf")
+        ):
+            raise ValueError("relu2_tanh_scale requires RELU2 and a finite positive scale.")
         if self.routing_method == "MUSE_SPARK_OPEN":
             if self.routing_renorm_eps is None or not self.routing_renorm_eps > 0:
                 raise ValueError(
@@ -213,7 +235,8 @@ class ModelSpec:
         if (
             self.routed_scaling_factor != 1.0
             and not self.routed_scale_after_combine
-            and self.routing_method not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3", "ERGO")
+            and self.routing_method
+            not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3", "ERGO", "MISTRAL_5_FLASH")
         ):
             raise ValueError(
                 f"routing_method={self.routing_method!r} does not apply "
@@ -294,6 +317,9 @@ class ModelSpec:
 
     def to_dict(self) -> Dict[str, Any]:
         d = _to_jsonable_dict(self)
+        # The serialized spec seeds synthetic inputs. Preserve existing presets' seeds.
+        if self.relu2_tanh_scale is None:
+            d.pop("relu2_tanh_scale")
         d["routing_method_class"] = self.routing_method_cls.__name__
         return d
 
@@ -693,6 +719,22 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         # Unused by RENORMALIZE; retained to keep the preset's serialized input seed stable.
         n_group=1,
         topk_group=1,
+    ),
+    # mistralai/NemoChonk-Flash-422B-A24B-Preview params.json: routed latent experts only.
+    "mistral_5_flash": ModelSpec(
+        name="mistral_5_flash",
+        num_experts=512,
+        top_k=10,
+        hidden_size=1536,
+        intermediate_size=7168,
+        quant_algo="NVFP4",
+        routing_method="MISTRAL_5_FLASH",
+        n_group=1,
+        topk_group=1,
+        router_fp32=True,
+        routed_scaling_factor=3.16,
+        activation_type="RELU2",
+        relu2_tanh_scale=16.0,
     ),
     # reflection/Beam-1.0-501B-A23B: n_group / topk_group / routed_scaling_factor.
     "reflection_beam": ModelSpec(

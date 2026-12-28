@@ -100,9 +100,11 @@ enum MoeA2AMetaInfoIndex : int64_t
     SENTINEL_RECV_OFFSET_INDEX = 24,
     // Reserved receive capacity, including payload alignment padding.
     SENTINEL_RECV_SIZE_INDEX = 25,
+    // int32_t[ep_size][eplb_stats_num_experts]: gathered per-rank expert statistics for sentinel steps.
+    SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX = 26,
 
     // Number of int64_t entries in the metadata tensor; not a stored layout field.
-    NUM_METAINFO_FIELDS = 26
+    NUM_METAINFO_FIELDS = 27
 };
 
 using MoeA2AWorkspaceLayout = std::array<int64_t, NUM_METAINFO_FIELDS>;
@@ -138,6 +140,7 @@ inline std::vector<std::pair<char const*, int64_t>> getMoeA2AMetaInfoIndexPairs(
         {"MOE_A2A_SENTINEL_COMBINE_LANDING_OFFSET_INDEX", SENTINEL_COMBINE_LANDING_OFFSET_INDEX},
         {"MOE_A2A_SENTINEL_RECV_OFFSET_INDEX", SENTINEL_RECV_OFFSET_INDEX},
         {"MOE_A2A_SENTINEL_RECV_SIZE_INDEX", SENTINEL_RECV_SIZE_INDEX},
+        {"MOE_A2A_SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX", SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX},
         {"MOE_A2A_NUM_METAINFO_FIELDS", NUM_METAINFO_FIELDS},
         {"MOE_A2A_MAX_RANKS", kMaxRanks},
         {"MOE_A2A_MAX_TOP_K", kMaxTopK},
