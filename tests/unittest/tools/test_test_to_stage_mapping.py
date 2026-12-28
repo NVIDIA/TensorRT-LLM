@@ -626,14 +626,11 @@ def test_dynamic_split_sizing_caps_shards_at_recorded_subtree(tmp_path):
     assert shards == ['Tree-PyTorch-1', 'Tree-PyTorch-2']
 
 
-def test_dynamic_split_sizing_does_not_cap_unrecorded_entries(tmp_path):
-    """An entry absent from .test_durations may stand for many tests: no cap."""
+def test_dynamic_split_sizing_ignores_unregistered_durations(tmp_path):
+    """Unregistered durations do not inflate the fallback for unknown L0 entries."""
     shards = _dynamic_shards(tmp_path, 'Unknown-PyTorch', ['unittest/new_dir/'],
-                             {'unittest/unrelated.py::test_big': 10000.0})
-    # The unrecorded entry costs the 10000s average -> 3 shards.
-    assert shards == [
-        'Unknown-PyTorch-1', 'Unknown-PyTorch-2', 'Unknown-PyTorch-3'
-    ]
+                             {'qa/stress.py::test_big': 28800.0})
+    assert shards == ['Unknown-PyTorch-1']
 
 
 def test_dynamic_split_sizing_falls_back_to_shared_durations(tmp_path):

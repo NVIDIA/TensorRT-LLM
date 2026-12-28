@@ -795,13 +795,9 @@ def estimate_entries_duration(
 
 
 def average_entry_duration(entries: Iterable[str], durations: dict[str, float]) -> float:
-    """Average registered durations, or use the shared average when none match."""
+    """Average registered durations, or use 1.0 seconds when none match."""
     matched = {nid for entry in entries for nid in _match_entry_node_ids(entry, durations)}
-    return (
-        sum(durations[nid] for nid in matched) / len(matched)
-        if matched
-        else _avg_duration(durations)
-    )
+    return sum(durations[nid] for nid in matched) / len(matched) if matched else 1.0
 
 
 def count_runnable_tests(entries: list[str], durations: dict[str, float]) -> int | None:
