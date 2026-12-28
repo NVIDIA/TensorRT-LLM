@@ -4135,6 +4135,10 @@ def DISABLE_MULTI_GPU_TEST = "disable_multi_gpu_test"
 def EXTRA_STAGE_LIST = "extra_stage"
 @Field
 def MULTI_GPU_FILE_CHANGED = "multi_gpu_file_changed"
+// Set by L0_MergeRequest.groovy when the PR has the 'ci: full pre-merge approved' label: the single-GPU job
+// also runs the multi-GPU stages, at the same time as the single-GPU stages.
+@Field
+def MULTI_GPU_WITH_SINGLE_GPU = "multi_gpu_with_single_gpu"
 @Field
 def ONLY_ONE_GROUP_CHANGED = "only_one_group_changed"
 @Field
@@ -4175,6 +4179,7 @@ def testFilter = [
     (DISABLE_MULTI_GPU_TEST): false,
     (EXTRA_STAGE_LIST): null,
     (MULTI_GPU_FILE_CHANGED): false,
+    (MULTI_GPU_WITH_SINGLE_GPU): false,
     (ONLY_ONE_GROUP_CHANGED): "",
     (DEBUG_MODE): false,
     (AUTO_TRIGGER_TAG_LIST): [],
@@ -8446,6 +8451,14 @@ pipeline {
                                 }
                             } else {
                                 echo "Skip multi-GPU testing. No test to run."
+                            }
+                            // The parent pipeline found the 'ci: full pre-merge approved' label before it started
+                            // this job. The multi-GPU stages then run here, at the same time as the single-GPU
+                            // stages, and the parent pipeline starts no multi-GPU job. The marker above still
+                            // records that this pipeline runs multi-GPU stages.
+                            if (testFilter[(MULTI_GPU_WITH_SINGLE_GPU)] && dgxJobs.size() > 0) {
+                                echo "[Multi-GPU split] Running ${dgxJobs.keySet()} in the single-GPU job ('ci: full pre-merge approved' label present)"
+                                singleGpuJobs += dgxJobs
                             }
                             if (singleGpuJobs.size() > 0) {
                                 trtllm_utils.runBranchesWithInfraDefer(this, singleGpuJobs, params.enableFailFast,

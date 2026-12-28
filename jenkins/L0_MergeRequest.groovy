@@ -135,6 +135,11 @@ X86_TEST_CHOICE = env.x86TestChoice ? env.x86TestChoice : STAGE_CHOICE_NORMAL
 SBSA_TEST_CHOICE = env.SBSATestChoice ? env.SBSATestChoice : STAGE_CHOICE_NORMAL
 OSS_COMPLIANCE_CHECK_CHOICE = env.ossComplianceCheckChoice ? env.ossComplianceCheckChoice : STAGE_CHOICE_NORMAL
 
+// Run the multi-GPU stages in the single-GPU sub-job, at the same time as the single-GPU stages, when the
+// PR has the 'ci: full pre-merge approved' label. Set the job variable enableMultiGpuWithSingleGpu to "false"
+// to always run them after the single-GPU sub-job.
+ENABLE_MULTI_GPU_WITH_SINGLE_GPU = (env.enableMultiGpuWithSingleGpu ?: "true").toBoolean()
+
 // "Fail Fast" feature is enabled by default for the pre-merge pipeline.
 // "Fail Fast" feature is always disabled for the post-merge pipeline.
 boolean enableFailFast = !(env.JOB_NAME ==~ /.*PostMerge.*/ || env.JOB_NAME ==~ /.*Dependency_Testing_TRT.*/) && !gitlabParamsFromBot.get("disable_fail_fast", false)
@@ -214,6 +219,9 @@ def DISABLE_MULTI_GPU_TEST = "disable_multi_gpu_test"
 def EXTRA_STAGE_LIST = "extra_stage"
 @Field
 def MULTI_GPU_FILE_CHANGED = "multi_gpu_file_changed"
+// True when the single-GPU sub-job also runs the multi-GPU stages (see getMultiGpuWithSingleGpu).
+@Field
+def MULTI_GPU_WITH_SINGLE_GPU = "multi_gpu_with_single_gpu"
 @Field
 def ONLY_ONE_GROUP_CHANGED = "only_one_group_changed"
 @Field
@@ -284,6 +292,7 @@ def testFilter = [
     (DISABLE_MULTI_GPU_TEST): gitlabParamsFromBot.get((DISABLE_MULTI_GPU_TEST), false),
     (EXTRA_STAGE_LIST): trimForStageList(gitlabParamsFromBot.get((EXTRA_STAGE_LIST), null)?.tokenize(',')),
     (MULTI_GPU_FILE_CHANGED): false,
+    (MULTI_GPU_WITH_SINGLE_GPU): false,
     (ONLY_ONE_GROUP_CHANGED): "",
     (DEBUG_MODE): gitlabParamsFromBot.get(DEBUG_MODE, false),
     (AUTO_TRIGGER_TAG_LIST): [],
@@ -624,6 +633,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
+        testFilter[(MULTI_GPU_WITH_SINGLE_GPU)] = getMultiGpuWithSingleGpu(pipeline, testFilter, globalVars)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -1308,6 +1318,44 @@ def requireMultiGpuApprovalLabel(pipeline, globalVars, String arch) {
          "Ask a member of NVIDIA/trt-llm-ci-approvers to add the label, then re-trigger CI."
     echo "[requireMultiGpuApprovalLabel] ${blockMsg}"
     return blockMsg
+}
+
+// Decides whether the single-GPU sub-jobs also run the multi-GPU stages, at the same time as the
+// single-GPU stages. This applies only to pre-merge PR pipelines that can run multi-GPU stages, and only
+// when the 'ci: full pre-merge approved' label is on the PR now. Unlike requireMultiGpuApprovalLabel, this
+// check fails closed: when it cannot complete, the multi-GPU sub-jobs run after the single-GPU sub-jobs and
+// check the label again, as before.
+def getMultiGpuWithSingleGpu(pipeline, testFilter, globalVars)
+{
+    if (!ENABLE_MULTI_GPU_WITH_SINGLE_GPU) {
+        pipeline.echo("[MultiGpuWithSingleGpu] Off: disabled by the job configuration.")
+        return false
+    }
+    if (env.JOB_NAME ==~ /.*PostMerge.*/ || GEN_POST_MERGE_BUILDS_ONLY || testFilter[INFRA_DRY_RUN]) {
+        return false
+    }
+    if (!globalVars[GITHUB_PR_API_URL]) {
+        pipeline.echo("[MultiGpuWithSingleGpu] Off: not a GitHub PR.")
+        return false
+    }
+    def namesMultiGpuStage = { stageNames -> (stageNames ?: []).any { it ==~ /.*\d+_GPUs.*/ } }
+    boolean multiGpuMayRun = (testFilter[(MULTI_GPU_FILE_CHANGED)] ?: false) ||
+        namesMultiGpuStage(testFilter[(TEST_STAGE_LIST)]) || namesMultiGpuStage(testFilter[(EXTRA_STAGE_LIST)])
+    if (!multiGpuMayRun || testFilter[(DISABLE_MULTI_GPU_TEST)]) {
+        pipeline.echo("[MultiGpuWithSingleGpu] Off: this pipeline runs no multi-GPU stages.")
+        return false
+    }
+    def prNumber = _cbtsPrNumber(globalVars)
+    if (!prNumber) {
+        pipeline.echo("[MultiGpuWithSingleGpu] Off: no PR number in ${globalVars[GITHUB_PR_API_URL]}.")
+        return false
+    }
+    def result = trtllm_utils.validatePRLabelApproval(pipeline, prNumber, "ci: full pre-merge approved")
+    boolean on = result.checkCompleted && result.labelExists && result.authorized
+    pipeline.echo("[MultiGpuWithSingleGpu] ${on ? 'On' : 'Off'}: label check completed=${result.checkCompleted}, " +
+        "label present=${result.labelExists}, labeler authorized=${result.authorized}" +
+        (result.error ? ", error=${result.error}" : ""))
+    return on
 }
 
 def getMergeRequestChangedFileList(pipeline, globalVars) {
@@ -2995,9 +3043,11 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
 
                 def requireMultiGpuTesting = currentBuild.description?.contains("Require x86_64 Multi-GPU Testing") ?: false
                 echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
-                if (!requireMultiGpuTesting) {
+                // With MULTI_GPU_WITH_SINGLE_GPU, the single-GPU sub-job also ran the multi-GPU stages.
+                def multiGpuRanWithSingleGpu = requireMultiGpuTesting && testFilter[(MULTI_GPU_WITH_SINGLE_GPU)]
+                if (!requireMultiGpuTesting || multiGpuRanWithSingleGpu) {
                     if (singleGpuTestFailed) {
-                        error "x86_64 single-GPU test failed"
+                        error(multiGpuRanWithSingleGpu ? "x86_64 single-GPU or multi-GPU test failed" : "x86_64 single-GPU test failed")
                     }
                     return
                 }
@@ -3220,9 +3270,11 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
 
                 def requireMultiGpuTesting = currentBuild.description?.contains("Require SBSA Multi-GPU Testing") ?: false
                 echo "requireMultiGpuTesting: ${requireMultiGpuTesting}"
-                if (!requireMultiGpuTesting) {
+                // With MULTI_GPU_WITH_SINGLE_GPU, the single-GPU sub-job also ran the multi-GPU stages.
+                def multiGpuRanWithSingleGpu = requireMultiGpuTesting && testFilter[(MULTI_GPU_WITH_SINGLE_GPU)]
+                if (!requireMultiGpuTesting || multiGpuRanWithSingleGpu) {
                     if (singleGpuTestFailed) {
-                        error "SBSA single-GPU test failed"
+                        error(multiGpuRanWithSingleGpu ? "SBSA single-GPU or multi-GPU test failed" : "SBSA single-GPU test failed")
                     }
                     return
                 }
