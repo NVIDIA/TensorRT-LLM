@@ -215,8 +215,23 @@ The built-in `MEGAMOE_CUTEDSL` backend and DeepSeek-V4.1 Modeling V2 on SM103 us
 Speculative MegaMoE drafts always use BF16. Quantized targets need separate symmetric buffers even with identical expert layouts. Blackwell allocates each layout at 256, 1024 and 4096 tokens below the per-rank cap, plus the cap itself.
 On eight GB300 GPUs, the DeepSeek-V4.1 Flash 1017 DSpark-3 draft used 571.22 MiB per GPU at an 8192-token cap. Its different top-k already required separate buffers with a BF16 target.
 
-On DeepSeek-V4 and DeepSeek-V4.1, `moe_config.megamoe_fuse_shared_expert: true` (prototype) requests fusion of the single FP8 block-scale shared expert. Fusion requires BF16 combine, SM100 or SM103, attention DP and `moe_tensor_parallel_size` 1. Layers with quantized combine run the shared expert separately.
-On DeepSeek-V4.1 Modeling V2 SM103, quantized combine requires one shared expert with hidden and intermediate widths divisible by 128.
+On DeepSeek-V4 and DeepSeek-V4.1, `moe_config.megamoe_fuse_shared_expert: true` (prototype) requests fusion of the single FP8 block-scale shared expert.
+Fusion requires SM100 or SM103, attention DP and `moe_tensor_parallel_size` 1.
+The built-in `MEGAMOE_CUTEDSL` backend supports this fusion with BF16 or `16e2m1xbf16` combine.
+With `16e2m1xbf16`, only the routed experts use FP4 for communication. The reduction adds the local BF16 shared output before it rounds the sum to BF16.
+The model selects fusion when it loads the weights. A BF16 DSpark draft and an FP4 target decide independently because their workspaces differ.
+Measure representative batch sizes before enabling fusion. Some batches can take longer even when larger and smaller batches benefit.
+With either combine format, HALO-Q keeps the shared expert separate for breakable prefill CUDA graphs.
+HALO-R does not need this restriction.
+
+On SM103, the built-in DeepSeek-V4.1 implementation can reduce the preceding MoE layer's packed FP4 outputs inside the Engram kernel.
+This optimization applies to eligible eager steps with prefill tokens and at least 4096 tokens per rank.
+Shared expert fusion disables this optimization. The MoE layer runs a separate top-k reduction and passes BF16 values to Engram.
+Measure prefill latency as well as decode latency before enabling fusion.
+
+DeepSeek-V4.1 Modeling V2 on SM103 runs the shared expert separately with quantized combine.
+This mode requires one shared expert with hidden and intermediate widths divisible by 128.
+To select the built-in implementation explicitly, set `modeling_v2: "off"`.
 To restore BF16, set `MEGAMOE_COMBINE_FORMAT=bf16` on every EP rank. Fusion requires both the hidden width and twice the intermediate width to be divisible by 512. Otherwise, also set `moe_config.megamoe_fuse_shared_expert: false`.
 
 ##### How to pin an implementation with `tactic`? (prototype)

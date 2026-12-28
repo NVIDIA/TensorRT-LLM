@@ -1233,8 +1233,10 @@ class SwapABGatedActEpilogue(KernelComponent):
 
     def _init_shared_expert(self) -> None:
         """The shared expert's gate/up tiles emit MXFP8 through the routed FC1 epilogue path."""
-        if self.quant_kind is not QuantKind.nvfp4 or self.combine_format.is_quantized:
-            raise ValueError("The fused shared expert requires NVFP4 tiles and a bf16 combine.")
+        if self.quant_kind is not QuantKind.nvfp4:
+            raise ValueError("The fused shared expert requires NVFP4 tiles.")
+        if self.combine_format.name not in ("bf16", "16e2m1xbf16"):
+            raise ValueError("The fused shared expert requires bf16 or 16e2m1xbf16 combine.")
         if self.reduce_topk_in_kernel:
             raise ValueError("The fused shared expert requires the separate top-k reduction.")
         if self.act_scale_scratch_enabled:
@@ -1255,6 +1257,10 @@ class SwapABGatedActEpilogue(KernelComponent):
         if amax_slot_count * 4 > stage_bytes:
             raise ValueError("The shared paired amax exchange does not fit one staging stage.")
         self.shared_fc1_staging_bytes = self.subtile_cnt * stage_bytes
+        # Only routed partials cross ranks. TopkReduce reads the local shared term as BF16.
+        self.shared_fc2_overrides = (
+            {"combine_format": CombineFormat.parse("bf16")} if self.combine_format.is_quantized else None
+        )
         # Attributes a SwapABFc1Epilogue reads from its base, set for the shared expert's tiles.
         self.shared_fc1_overrides = {
             "quant_kind": shared_kind,
@@ -1557,10 +1563,11 @@ class SwapABGatedActEpilogue(KernelComponent):
                 no_scale_args,
                 overrides=self.shared_fc1_overrides,
             )
+            shared_local_stg = self.fc2_use_tma or self.combine_format.is_quantized
             shared_fc2_epi = SwapABFc2Epilogue(
                 self,
                 tidx,
-                None if self.fc2_use_tma else fc2_smem_tensor,
+                None if shared_local_stg else fc2_smem_tensor,
                 None,
                 None,
                 shared_args["output"],
@@ -1569,7 +1576,8 @@ class SwapABGatedActEpilogue(KernelComponent):
                 None,
                 None,
                 no_scale_args,
-                local_stg=self.fc2_use_tma,
+                local_stg=shared_local_stg,
+                overrides=self.shared_fc2_overrides,
             )
 
         acc_consumer_state = pipeline.make_pipeline_state(
@@ -2577,8 +2585,11 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         optional_epi_args: GatedActEpilogueArgs,
         relay_landing: Optional[cute.Tensor] = None,
         local_stg: bool = False,
+        overrides: Optional[dict] = None,
     ):
         self.base = base
+        for name, value in (overrides or {}).items():
+            setattr(self, name, value)
         self.relay_landing = relay_landing
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
         self.warp_idx = self.tidx // 32
@@ -2595,21 +2606,21 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             # A local output without a TMA descriptor of its own: plain stores.
             self.smem_tensor = None
             self.process_pipeline = make_fc2_stg_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
         elif cutlass.const_expr(base.fc2_use_tma):
             self.smem_tensor = smem_tensor
             self.process_pipeline = make_fc2_tma_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
         elif cutlass.const_expr(base.fc2_use_ublk):
             self.smem_tensor = smem_tensor
             self.process_pipeline = make_fc2_ublk_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
@@ -2617,13 +2628,13 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             self.smem_tensor = None
             if cutlass.const_expr(base.reduce_topk_in_epilogue):
                 self.process_pipeline = make_fc2_redg_process_pipeline(
-                    combine_format=base.combine_format,
+                    combine_format=self.combine_format,
                     cta_token_tile_size=base.cta_tile_n,
                     cta_hidden_tile_size=base.cta_tile_m,
                 )
             else:
                 self.process_pipeline = make_fc2_stg_process_pipeline(
-                    combine_format=base.combine_format,
+                    combine_format=self.combine_format,
                     cta_token_tile_size=base.cta_tile_n,
                     cta_hidden_tile_size=base.cta_tile_m,
                 )

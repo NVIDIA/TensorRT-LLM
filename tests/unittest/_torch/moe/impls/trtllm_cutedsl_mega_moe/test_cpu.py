@@ -663,6 +663,72 @@ def test_sm103_flash_dedup_candidate_and_workspace(
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
 
 
+@pytest.mark.parametrize("draft_fuses, last_eligible", [(False, True), (True, False), (True, True)])
+def test_shared_expert_fusion_isolated_by_combine_format(
+    draft_fuses: bool, last_eligible: bool
+) -> None:
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import fuse_megamoe_shared_experts
+
+    def layer(fmt: str, eligible: bool, index: int = 0):
+        backend = Mock(spec=MegaMoECuteDsl, combine_format=fmt)
+        backend.can_fuse_shared_expert.return_value = eligible
+        experts = SimpleNamespace(
+            backend=backend, num_fused_shared_expert=1, layer_idx=index, fuse_shared_expert=Mock()
+        )
+        return SimpleNamespace(mlp=SimpleNamespace(shared_experts=object(), experts=experts))
+
+    draft = fuse_megamoe_shared_experts([layer("bf16", draft_fuses)])
+    # One ineligible FP4 layer must keep the entire FP4 group separate, even if BF16 fused.
+    targets = [layer("16e2m1xbf16", True), layer("16e2m1xbf16", last_eligible, index=1)]
+    original = [target.mlp.shared_experts for target in targets]
+    mtp = layer("bf16", True)
+    decisions = fuse_megamoe_shared_experts([targets[0], mtp, targets[1]], required=draft)
+    assert decisions == {"16e2m1xbf16": last_eligible, "bf16": draft_fuses}
+    assert (mtp.mlp.shared_experts is None) == draft_fuses
+    for target, shared in zip(targets, original, strict=True):
+        experts = target.mlp.experts
+        if not last_eligible:
+            assert target.mlp.shared_experts is shared
+            experts.backend.decline_shared_expert.assert_called_once_with()
+            experts.fuse_shared_expert.assert_not_called()
+        else:
+            assert target.mlp.shared_experts is None
+            experts.fuse_shared_expert.assert_called_once_with(shared)
+            experts.backend.decline_shared_expert.assert_not_called()
+    if draft_fuses and not last_eligible:
+        with pytest.raises(ValueError, match="bf16 combine.*sharing their workspaces"):
+            fuse_megamoe_shared_experts([layer("bf16", False)], required=draft)
+
+
+@pytest.mark.parametrize("low_precision", [False, True])
+def test_shared_expert_respects_breakable_prefill_parent_graph(monkeypatch, low_precision) -> None:
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
+    config = Mock(
+        megamoe_fuse_shared_expert=True,
+        use_low_precision_moe_combine=low_precision,
+        is_speculative_draft=False,
+        pretrained_config=SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"], n_shared_experts=1
+        ),
+        mapping=SimpleNamespace(enable_attention_dp=True, moe_tp_size=1),
+        moe_load_balancer=None,
+        extra_attrs={"breakable_prefill_cuda_graph": True},
+    )
+    assert IMPL.fused_shared_expert_count(config) == 1
+    balancer = SimpleNamespace(mode="per_layer_dynamic", planner="halo_r")
+    config.moe_load_balancer = balancer
+    assert IMPL.fused_shared_expert_count(config) == 1
+    balancer.planner = "halo_q"
+    assert IMPL.fused_shared_expert_count(config) == 0
+    config.is_speculative_draft = True
+    assert IMPL.fused_shared_expert_count(config) == 0
+    config.is_speculative_draft = False
+    config.extra_attrs["breakable_prefill_cuda_graph"] = False
+    assert IMPL.fused_shared_expert_count(config) == 1
+
+
 @pytest.mark.parametrize("drops", [False, True])
 @pytest.mark.parametrize("static_slots", [False, True])
 def test_routes_replaced_after_the_fused_route_quant_are_staged_without_the_activation(

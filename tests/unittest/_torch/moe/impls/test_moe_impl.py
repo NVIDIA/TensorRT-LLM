@@ -11320,7 +11320,7 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
         assert reducer.prefetch == (num_topk <= 16)
 
         @cute.jit
-        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st):
+        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st, shared=None):
             q_fp4 = cute.make_tensor(
                 cute.recast_ptr(q_u8.iterator, dtype=cutlass.Float4E2M1FN),
                 cute.make_layout(
@@ -11328,7 +11328,7 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
                     stride=(num_topk * hidden_size, hidden_size, 1),
                 ),
             )
-            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t)
+            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t, shared_term=shared)
 
         q_cute = from_dlpack(q_bytes, assumed_align=16)
         sf_cute = from_dlpack(sf, assumed_align=16)
@@ -11364,6 +11364,22 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
             f"Bitwise mismatch for num_topk={num_topk}: "
             f"max_diff={(out.float() - expected.float()).abs().max().item()}"
         )
+
+        if num_topk == 6 and not dynamic_out:
+            # FusedSE adds its local BF16 term to the FP32 sum before the only BF16 rounding.
+            shared = torch.randn(out.shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+            single = (acc + shared.float()).bfloat16()
+            assert not torch.equal(single, expected + shared)
+            args = (
+                q_cute,
+                sf_cute,
+                out_cute,
+                idx_cute,
+                stream,
+                from_dlpack(shared, assumed_align=16),
+            )
+            cute.compile(_launch_fp4_reduce, *args)(*args)
+            assert torch.equal(out.view(torch.int16), single.view(torch.int16))
 
 
 @pytest.mark.cpu_only

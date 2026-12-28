@@ -96,20 +96,29 @@ def _published_counts(
 
 
 @contextmanager
-def _megamoe_layer(combine_format: str, routing: str, rows: int = _ROWS_PER_RANK, adaptive=False):
+def _megamoe_layer(
+    combine_format: str,
+    routing: str,
+    rows: int = _ROWS_PER_RANK,
+    adaptive=False,
+    *,
+    shared_weights: dict[str, torch.Tensor] | None = None,
+):
     """One MegaMoE CuteDSL layer on this rank, the same inputs and weights on every rank; with
     ``adaptive``, under an adaptive load balancer with two spare slots per rank, its routes mapped
-    in the dispatch router (home route tables), and the balancer is yielded too."""
+    in the dispatch router (home route tables), and the balancer is yielded too.
+    Pass an empty shared_weights dict to retain the original FP8 weights for a reference calculation.
+    """
     with pytest.MonkeyPatch.context() as env:
         env.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
         env.setenv("MEGAMOE_COMBINE_FORMAT", combine_format)
-        with _create_megamoe_layer(routing, rows, adaptive) as layer:
+        with _create_megamoe_layer(routing, rows, adaptive, shared_weights) as layer:
             yield layer
 
 
 @contextmanager
 def _create_megamoe_layer(
-    routing: str, rows: int, adaptive: bool
+    routing: str, rows: int, adaptive: bool, shared_weights: dict[str, torch.Tensor] | None
 ) -> Iterator["_LayerState | _AdaptiveLayerState"]:
     from _torch.moe.moe_test_utils import MoeTestFamily
     from _torch.moe.quantize_utils import FP8BlockScalesQuantizeUtil, get_test_quant_params
@@ -232,6 +241,8 @@ def _create_megamoe_layer(
                     hidden_size=hidden_size,
                     quant_config=shared_quant,
                 ).create_weights(use_e8m0_scale=True)
+                if shared_weights is not None:
+                    shared_weights.update({k: v.clone() for k, v in weights.items()})
                 mlp = GatedMLP(
                     hidden_size=hidden_size,
                     intermediate_size=_SHARED_INTERMEDIATE,

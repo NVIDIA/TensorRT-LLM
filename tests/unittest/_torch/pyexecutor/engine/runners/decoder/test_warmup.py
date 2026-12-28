@@ -1011,7 +1011,7 @@ def test_dynamic_eplb_breakable_runner_rejects_a_fused_shared_expert(
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 
     block = _dynamic_eplb_moe_block()
-    backend = Mock(spec=MegaMoECuteDsl)
+    backend = Mock(spec=MegaMoECuteDsl, combine_format="bf16")
     backend.can_fuse_shared_expert.return_value = True
     block.experts = SimpleNamespace(
         backend=backend,

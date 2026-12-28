@@ -191,7 +191,10 @@ def test_megamoe_quantized_combine_tactics_bitwise() -> None:
 # The top-k reduce has one store path per combine wire format; each must zero the dropped rows.
 _COMBINE_FORMATS = ("bf16", "32e4m3xe8m0", "16e2m1xbf16")
 _ROUTINGS = ("renormalize", "dsv4")
-_CASES = [(f, r) for f in _COMBINE_FORMATS for r in _ROUTINGS] + [("bf16", _FUSED_SHARED)]
+_CASES = [(f, r) for f in _COMBINE_FORMATS for r in _ROUTINGS] + [
+    ("bf16", _FUSED_SHARED),
+    ("16e2m1xbf16", _FUSED_SHARED),
+]
 
 
 def _drop_worker(real_requests_by_rank: tuple, combine_format: str, routing: str) -> None:
@@ -204,7 +207,21 @@ def _drop_worker(real_requests_by_rank: tuple, combine_format: str, routing: str
         patch.stopall()  # the pool's workers serve the module's other cases
 
 
+def _shared_expert_reference(x: torch.Tensor, weights: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Evaluate the unclamped shared SwiGLU from the original FP8 blocks before MegaMoE packing."""
+
+    def dequantize(projection: str) -> torch.Tensor:
+        weight = weights[f"0.{projection}.weight"]
+        scale = weights[f"0.{projection}.weight_scale"]
+        return weight.float() * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+
+    gate = x.float() @ dequantize("w1").t()
+    up = x.float() @ dequantize("w3").t()
+    return (torch.nn.functional.silu(gate) * up) @ dequantize("w2").t()
+
+
 def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing: str) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
     from tensorrt_llm._torch.utils import model_extra_attrs
 
@@ -212,7 +229,11 @@ def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing
     shared = routing == _FUSED_SHARED
     dsv4 = routing == "dsv4" or shared
     num_experts = (_DSV4_SHAPE if dsv4 else _SHAPE)[0]
-    with _megamoe_layer(combine_format, routing) as (
+    check_fp4_shared = shared and combine_format == "16e2m1xbf16"
+    shared_weights: dict[str, torch.Tensor] = {}
+    with _megamoe_layer(
+        combine_format, routing, shared_weights=shared_weights if check_fp4_shared else None
+    ) as (
         fused_moe,
         x,
         router_logits,
@@ -232,19 +253,29 @@ def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing
         patcher = patch.object(mega_moe_cute_dsl, "dsv4_route_nvfp4_quant", spy)
         patcher.start()
 
-        def forward(value: int) -> tuple:
-            word.write(value)
-            from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+        shared_stores = []
 
+        def forward(value: int, *, bulk: bool = False) -> tuple:
+            word.write(value)
             with (
                 torch.inference_mode(),
                 model_extra_attrs(attrs),
                 _forward_kernels(op.Sm100MegaMoENvfp4Runner) as kernels,
+                pytest.MonkeyPatch.context() as env,
             ):
+                if bulk:
+                    env.setattr(
+                        op,
+                        "_default_megamoe_tactic_for_key",
+                        lambda key, *, num_tokens: op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC,
+                    )
+                    env.setattr(op, "_megamoe_default_tactic_candidates", lambda t: (t,))
                 output = fused_moe.forward(
                     x, router_logits, all_rank_num_tokens=[rows] * _WORLD
                 ).clone()
             torch.cuda.synchronize()
+            if check_fp4_shared:
+                shared_stores.append((kernels[0].fuse_shared, kernels[0].epilogue.fc2_use_tma))
             return output, _published_counts(fused_moe, rank, rows, kernels)
 
         real = real_requests_by_rank[rank]
@@ -253,9 +284,26 @@ def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing
 
         out_all, counts_all = forward(live_rows.ALL_ROWS)
         out_again, _ = forward(live_rows.ALL_ROWS)
-        assert torch.equal(out_all, out_again), "two all-rows forwards differ"
         out_drop, counts_drop = forward(value)
 
+        if check_fp4_shared:
+            # Switching the routed FC2 store must preserve the local shared term.
+            out_bulk, _ = forward(live_rows.ALL_ROWS, bulk=True)
+            with torch.inference_mode():
+                fused_moe.backend.shared_fc2_weight.zero_()
+            routed_only, _ = forward(live_rows.ALL_ROWS)
+            # All ranks must finish the collective forwards before any output assertion.
+            assert shared_stores[0] == (True, False) and shared_stores[-2] == (True, True)
+            assert torch.equal(out_bulk, out_all)
+            assert torch.isfinite(routed_only).all() and not torch.equal(routed_only, out_all)
+            ref = _shared_expert_reference(x, shared_weights)
+            expected = routed_only.float() + ref
+            # Isolate the shared term. Its two MXFP8 activation quantizations introduce rounding.
+            assert ref.norm() > 0
+            rel_rms = (out_all.float() - expected).norm() / ref.norm()
+            assert rel_rms < 0.1, f"shared expert relative RMS error: {rel_rms}"
+
+        assert torch.equal(out_all, out_again), "two all-rows forwards differ"
         with torch.inference_mode():
             routes, _ = routing_method.apply(router_logits)
         routes = routes.long().cpu()
