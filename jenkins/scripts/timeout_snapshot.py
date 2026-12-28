@@ -167,13 +167,26 @@ def copy_subtests(stage_dir, phase, rerun_lists):
     return copied
 
 
+def _remove_empty_sub_unfinished(stage_dir):
+    for path in sorted(glob.glob(os.path.join(stage_dir, SUB_UNFINISHED_PREFIX + "*.txt"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                is_empty = not f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if is_empty:
+            with suppress(FileNotFoundError):
+                os.remove(path)
+
+
 def clear(stage_dir):
-    paths = [os.path.join(stage_dir, "unfinished_test.txt")]
-    paths += sorted(glob.glob(os.path.join(stage_dir, SUB_UNFINISHED_PREFIX + "*.txt")))
-    for path in paths:
-        if os.path.exists(path):
-            with open(path, "w", encoding="utf-8"):
-                pass
+    outer = os.path.join(stage_dir, "unfinished_test.txt")
+    if os.path.exists(outer):
+        with open(outer, "w", encoding="utf-8"):
+            pass
+    for path in sorted(glob.glob(os.path.join(stage_dir, SUB_UNFINISHED_PREFIX + "*.txt"))):
+        with suppress(FileNotFoundError):
+            os.remove(path)
 
 
 def end_step(stage_dir, stage_name, phase, evidence_file=None, rerun_lists=()):
@@ -296,6 +309,7 @@ def finalize(stage_dir, stage_name, evidence_file=None, snapshot_unfinished=True
         lines = _read_lines(os.path.join(stage_dir, CURRENT_PHASE_FILE))
         phase = lines[0] if lines else "final"
         snapshot(stage_dir, stage_name, phase, evidence_file)
+        _remove_empty_sub_unfinished(stage_dir)
     output = os.path.join(stage_dir, "results-timeout.xml")
     if not glob.glob(os.path.join(stage_dir, "timeout_*.xml")):
         if os.path.exists(output):
