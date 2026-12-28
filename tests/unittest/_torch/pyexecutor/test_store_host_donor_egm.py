@@ -575,6 +575,18 @@ def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path
     assert donor.close()
 
 
+def test_the_connector_budget_check_takes_up_a_stop_published_later(logs, tmp_path, monkeypatch):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor([], node, measured=shd.MeasuredAuto(), probes=probes)
+    donor.start_startup()
+    monkeypatch.setattr(shd, "_ACTIVE", donor)
+    assert not shd.egm_lending_stopped()
+    shd.NodeRegistry(probes.registry_path, "nojob").put("other", {"egm_uncharged": True})
+    assert shd.egm_lending_stopped() and donor.egm_stop == "egm_uncharged"
+    assert donor.close()
+
+
 def test_an_unmeasured_startup_segment_reaches_the_registry(logs, tmp_path):
     # The job cgroup changed during the setup: the segment's charge is
     # unknown, which the job's other servers on the node must learn too.

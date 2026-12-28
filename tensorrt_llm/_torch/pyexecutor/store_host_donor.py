@@ -81,7 +81,8 @@ After warmup a background thread lends ``budget - usage - buffer`` and checks
 again every few minutes. A context server first waits for its first request.
 
 * budget: per GPU in use, ``min(MemTotal / GPUs on the node, cgroup
-  memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``. The
+  memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``, and
+  never more than ``MemTotal`` for the node. The
   donors of a node record their GPUs in a registry file next to the node lock
   (one per account), so that co-located workers split one budget. A donor
   that cannot use it refuses to start.
@@ -1804,6 +1805,7 @@ class StoreHostDonor:
         self._auto_lent = 0
         self._auto_passes = 0
         self._auto_samples: deque = deque()
+        self._auto_sample_scope: Optional[tuple] = None
         self._auto_retries = 0
         self._auto_resamples = 0
         self._auto_head: Optional[tuple] = None
@@ -3177,10 +3179,13 @@ class StoreHostDonor:
             )
         try:
             with self._node_serialized():
-                self._auto_put()
+                units = self._auto_put()
                 # A stop the job already published holds before the connector
                 # budgets its segment, not only at the allocation.
-                if self.egm and self._uncharged_seen():
+                if self.egm and (
+                    self._uncharged_marked()
+                    or any(unit.get("egm_uncharged") is True for unit in units.values())
+                ):
                     self.stop_lending("egm_uncharged")
         except (OSError, RuntimeError, ValueError) as error:
             raise RuntimeError(
@@ -3255,6 +3260,7 @@ class StoreHostDonor:
             "memtotal": meminfo.get("MemTotal"),
             "node_gpus": node_gpu_count(probes.gpu_proc_dir, probes.dev_dir),
             "cgroup_limit": job.get("limit"),
+            "cgroup_path": job.get("path"),
         }
         if job.get("limit") is None:
             out["usage"], out["usage_source"] = node_used, "node_meminfo_nonfile"
@@ -3289,12 +3295,26 @@ class StoreHostDonor:
         if node["usage"] is None:
             return
         now = self._probes.clock()
+        # Readings of another scope (node or a cgroup) do not form one slope.
+        scope = self._usage_scope(node)
+        if scope != self._auto_sample_scope:
+            self._auto_samples.clear()
+            self._auto_sample_scope = scope
         self._auto_samples.append((now, node["usage"] - node["lent_node"]))
         while (
             self._auto_samples
             and self._auto_samples[0][0] < now - self.measured.slope_window_seconds
         ):
             self._auto_samples.popleft()
+
+    @staticmethod
+    def _usage_scope(node: Mapping[str, Any]) -> tuple:
+        """What a usage reading measures: samples of different scopes form no slope."""
+        return (
+            node.get("usage_source"),
+            node.get("cgroup_path"),
+            node.get("foreign_cgroup_donors", 0) > 0,
+        )
 
     def _auto_pass(self) -> Dict[str, Any]:
         """One lending pass: measure, decide, lend and log. Returns the logged record."""
@@ -3344,7 +3364,9 @@ class StoreHostDonor:
                     per_gpu = min(per_gpu, node["cgroup_limit"] / active)
                 if m.budget_per_gpu is not None:
                     per_gpu = min(per_gpu, m.budget_per_gpu)
-                budget, buffer = int(per_gpu * active), int(buffer_per_gpu * active)
+                # Co-located workers can count more GPUs than the node has.
+                budget = int(min(per_gpu * active, node["memtotal"]))
+                buffer = int(buffer_per_gpu * active)
                 amount, reason, terms = measured_lend(
                     node_budget=budget,
                     node_buffer=buffer,
@@ -3354,7 +3376,8 @@ class StoreHostDonor:
                     weight=self._auto_weight(),
                     active_gpus=active,
                     max_lent_per_node=m.max_lent_per_node,
-                    slope=slope,
+                    # The samples must measure what this pass reads.
+                    slope=slope if self._usage_scope(node) == self._auto_sample_scope else None,
                     seconds_left=seconds_left,
                     require_slope=m.first_lend_needs_slope or not first,
                     granularity=len(self.shares) * m.granularity,
@@ -3470,6 +3493,8 @@ class StoreHostDonor:
         if failed:
             self._auto_resamples = 0
             if self._auto_retries >= m.lend_retries:
+                # The quick passes start again after this normal-cadence one.
+                self._auto_retries = 0
                 return m.topup_seconds
             delay = min(m.topup_seconds, m.lend_retry_seconds * (2**self._auto_retries))
             self._auto_retries += 1
@@ -3643,9 +3668,24 @@ def active_donor() -> Optional[StoreHostDonor]:
 
 
 def egm_lending_stopped() -> bool:
-    """Whether the active donor stopped lending EGM for good, so it adopts nothing."""
+    """Whether the active donor stopped lending EGM for good, so it adopts nothing.
+
+    A measured donor first takes up a stop the job published since it started.
+    """
     donor = active_donor()
-    return donor is not None and donor.egm_stop is not None
+    if donor is None:
+        return False
+    if donor.measured is not None and donor.egm and donor.egm_stop is None:
+        try:
+            with donor._node_serialized():
+                if donor._uncharged_seen():
+                    donor.stop_lending("egm_uncharged")
+        except (OSError, RuntimeError, ValueError) as error:
+            # Every rank must reach the budget exchange: an unreadable registry
+            # stops this rank's lending instead of raising here.
+            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={donor.rank}: {error}")
+            donor.stop_lending("egm_unmeasured")
+    return donor.egm_stop is not None
 
 
 def adopt_store_segment(
