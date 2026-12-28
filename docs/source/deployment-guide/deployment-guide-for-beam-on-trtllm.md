@@ -38,6 +38,11 @@ or pass an empty list for text-only requests.
   | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
 
   Point the recipe at the local directories for these revisions. The server reads the weights directly.
+  In the shell, set `TARGET_CHECKPOINT` to the local target directory:
+
+  ```bash
+  TARGET_CHECKPOINT="/path/to/beam-target"
+  ```
 
   For the target weights, the loader reads `hf_quant_config.json` when present,
   otherwise `quantization_config` in `config.json`. It requires ModelOpt NVFP4
@@ -46,7 +51,7 @@ or pass an empty list for text-only requests.
   refused.
 
   For the [eager BF16 KV baseline](../../../examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml) on four GB300 GPUs, run
-  `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
+  `trtllm-serve "$TARGET_CHECKPOINT" --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
 The FP8 target uses a scale of `1.0` for keys and values in all 52 layers by default.
@@ -156,9 +161,9 @@ workers. Copy the aggregated recipe, then replace `<DRAFTER_CHECKPOINT>` in the 
 directory.
 
 ```bash
-trtllm-serve <TARGET_CHECKPOINT> \
+trtllm-serve "$TARGET_CHECKPOINT" \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
-  --chat_template <TARGET_CHECKPOINT>/chat_template.jinja \
+  --chat_template "$TARGET_CHECKPOINT/chat_template.jinja" \
   --served_model_name beam-nvfp4 \
   --host 127.0.0.1 --port 8000
 ```
@@ -297,6 +302,12 @@ The model's implementation and generated-input regression coverage are described
 split through `/v1/chat/completions` and scores the final answers. Stage the dataset at revision
 `cc7b047b6e5bb11b4f1af84efc572db110a51b3c` as described in
 [the evaluator README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md).
+Set these shell variables to the staged dataset directory and your desired output directory:
+
+```bash
+DATASET_DIR="/path/to/gsm8k"
+RESULTS_DIR="/path/to/results"
+```
 
 For a running server, install `lm_eval[api]==0.4.10`, `requests` and `pyarrow` on the client.
 Endpoint mode leaves the server running.
@@ -305,7 +316,7 @@ Endpoint mode leaves the server running.
 python examples/llm-api/eval_gsm8k.py \
   --endpoint http://127.0.0.1:8000 --served-model-name beam-nvfp4 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
-  --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
+  --dataset-dir "$DATASET_DIR" --num-questions 100 --output-dir "$RESULTS_DIR"
 ```
 
 With a server that the evaluator launches, owns and stops (managed mode; the aggregated recipe
@@ -313,12 +324,12 @@ with `<DRAFTER_CHECKPOINT>` replaced). The command sets the same skip flag as th
 
 ```bash
 python examples/llm-api/eval_gsm8k.py \
-  --model <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
-  --chat-template <TARGET_CHECKPOINT>/chat_template.jinja \
+  --model "$TARGET_CHECKPOINT" --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
+  --chat-template "$TARGET_CHECKPOINT/chat_template.jinja" \
   --server-env TRTLLM_SKIP_KV_CACHE_ESTIMATION=1 \
   --monitor-gpus 0,1,2,3 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
-  --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
+  --dataset-dir "$DATASET_DIR" --num-questions 100 --output-dir "$RESULTS_DIR"
 ```
 
 The evaluator records each question attempt in `results.jsonl` and summarizes the run in

@@ -5,8 +5,9 @@
 # aggregated serving on one node of four GB300 GPUs. Steps, inputs, limits and requests:
 # docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 #
-#   trtllm-serve <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
-#     --chat_template <TARGET_CHECKPOINT>/chat_template.jinja
+# Set TARGET_CHECKPOINT to the local target checkpoint directory before launching:
+#   trtllm-serve "$TARGET_CHECKPOINT" --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
+#     --chat_template "$TARGET_CHECKPOINT/chat_template.jinja"
 #
 # Replace <DRAFTER_CHECKPOINT> below with the DFlash2 drafter directory.
 modeling_v2: require
