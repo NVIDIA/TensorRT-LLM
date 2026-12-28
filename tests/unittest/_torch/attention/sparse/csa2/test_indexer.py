@@ -1556,6 +1556,82 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
     torch.testing.assert_close(tiled, grid_stride, atol=0, rtol=0)
     torch.testing.assert_close(again, grid_stride, atol=0, rtol=0)
 
+    # Score mixed-width requests with explicit wide and narrow score_tiles.
+    mixed_lengths, mixed_prefixes = [4, 60], [40_000, 1_000]
+    mixed_pages = [
+        -(-(prefix + length) // (page * ratio))
+        for prefix, length in zip(mixed_prefixes, mixed_lengths)
+    ]
+    mixed_firsts = [sum(mixed_pages[:i]) for i in range(len(mixed_pages))]
+    mixed_total = sum(mixed_lengths)
+    mixed_metadata = CSA2TrtllmMetadata(max_num_requests=2, max_num_tokens=mixed_total)
+    mixed_metadata.kv_cache_manager = manager
+    mixed_metadata.mapping = Mapping()
+    mixed_metadata.csa2_kv_sources = {0: 0}
+    mixed_metadata.csa2_num_context_requests = 2
+    mixed_ends = torch.tensor(mixed_lengths).cumsum(0).tolist()
+    mixed_metadata.csa2_request_query_ranges = list(zip([0, *mixed_ends[:-1]], mixed_ends))
+    mixed_metadata.csa2_request_start_positions = mixed_prefixes
+    mixed_metadata.csa2_request_lengths = mixed_lengths
+    mixed_metadata.csa2_global_max_positions = {0: max(mixed_pages) * page}
+    mixed_metadata.csa2_global_page_sizes = {0: page}
+    mixed_table = torch.full((2, max(mixed_pages)), -1, device="cuda", dtype=torch.int32)
+    for request, (first, count) in enumerate(zip(mixed_firsts, mixed_pages)):
+        mixed_table[request, :count] = torch.arange(first, first + count, device="cuda")
+    mixed_metadata.csa2_global_page_tables = {0: mixed_table}
+    mixed_requests = torch.repeat_interleave(
+        torch.arange(2, device="cuda"), torch.tensor(mixed_lengths, device="cuda")
+    )
+    mixed_offsets = torch.cat([torch.arange(n, device="cuda") for n in mixed_lengths])
+    mixed_metadata.csa2_visible_lengths = {
+        0: (torch.tensor(mixed_prefixes, device="cuda")[mixed_requests] + mixed_offsets + 1)
+        // ratio
+    }
+    mixed_metadata.csa2_token_requests = mixed_requests
+    mixed_metadata.indexer_max_chunk_size = 32768
+    mixed_metadata.indexer_q_split_threshold = -1
+    _plan_indexer(mixed_metadata)
+    assert len(mixed_metadata.csa2_indexer_groups[0]) == 1
+    mixed_state = CSA2ForwardState(
+        metadata=mixed_metadata,
+        swa_kv=torch.zeros(mixed_total, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q[:mixed_total],
+        index_weights=weights[:mixed_total],
+    )
+
+    def run_mixed():
+        mixed_metadata.csa2_indices = {}
+        mixed_metadata.csa2_candidates = {}
+        mixed_metadata.csa2_candidate_blocks = {}
+        mixed_metadata.csa2_candidate_counts = {}
+        return indexer(mixed_state, 0, mixed_total).clone()
+
+    untiled = run_mixed()
+    wide_width = (mixed_prefixes[0] + mixed_lengths[0]) // ratio
+    narrow_width = (mixed_prefixes[1] + mixed_lengths[1]) // ratio
+    mixed_group = mixed_metadata.csa2_indexer_groups[0][0]
+    assert mixed_group.width == wide_width
+    mixed_group.score_tiles = [(0, 8, wide_width), (8, mixed_total, narrow_width)]
+    mixed_metadata._csa2_packed_group_schedules = None
+    seen_widths = []
+    call_mqa = CSA2Indexer._call_mqa_logits
+
+    def record_mqa(self, *args, **kwargs):
+        seen_widths.append(kwargs["max_seqlen_k"])
+        return call_mqa(self, *args, **kwargs)
+
+    built.clear()
+    with monkeypatch.context() as context:
+        context.setattr(csa2_indexer, "get_mqa_logits_metadata", counted)
+        context.setattr(CSA2Indexer, "_call_mqa_logits", record_mqa)
+        score_tiled = run_mixed()
+        score_tiled_again = run_mixed()
+    expected_widths = [-(-wide_width // 8) * 8, -(-narrow_width // 8) * 8]
+    assert seen_widths == expected_widths * 2
+    assert built == [(mixed_group.keys, 32)] * 2
+    torch.testing.assert_close(score_tiled, untiled, atol=0, rtol=0)
+    torch.testing.assert_close(score_tiled_again, untiled, atol=0, rtol=0)
+
 
 def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
