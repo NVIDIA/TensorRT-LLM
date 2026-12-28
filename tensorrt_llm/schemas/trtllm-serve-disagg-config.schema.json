@@ -6711,22 +6711,6 @@
           "description": "Minimum priority for offloading unreferenced blocks from the hot tier to cold tiers. Blocks with priority at or above this value can be offloaded. Defaults to 30 when unset.",
           "title": "Cold Tier Offload Min Priority"
         },
-        "context_server_free_gpu_memory_bytes": {
-          "default": 0,
-          "description": "On a disaggregated context server, the GPU memory in bytes that stays free after the KV cache is allocated: the KV cache is made smaller when free_gpu_memory_fraction would leave less. The transfer and store libraries allocate device memory outside PyTorch after setup. 0 applies no floor. PyTorch backend with KV cache manager V2 only.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Context Server Free Gpu Memory Bytes",
-          "type": "integer"
-        },
-        "context_server_torch_memory_margin_bytes": {
-          "default": 0,
-          "description": "On a disaggregated context server, the smallest margin in bytes that the PyTorch memory cap keeps below the memory free after setup. 0 keeps the model's margin (1 GiB by default). PyTorch backend only.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Context Server Torch Memory Margin Bytes",
-          "type": "integer"
-        },
         "copy_on_partial_reuse": {
           "default": true,
           "description": "Whether partially matched blocks that are in use can be reused after copying them.",
@@ -8963,7 +8947,7 @@
         },
         "egm_load_streams": {
           "default": 2,
-          "description": "Copy threads that one asynchronous load spreads its pages over when the pool runs over EGM (TLLM_MOONCAKE_STORE_EGM=1). Each thread copies on its own stream. 1 keeps a load on one stream. Ignored without EGM or async_load.",
+          "description": "Copy threads that one asynchronous load spreads its pages over on an NVLink pool (protocol: nvlink), whose pages are EGM. Each thread copies on its own stream. 1 keeps a load on one stream. Ignored without EGM or async_load.",
           "exclusiveMinimum": 0,
           "status": "prototype",
           "telemetry": {
@@ -12334,7 +12318,7 @@
             }
           ],
           "default": null,
-          "description": "Optional cap on what all measured donors of a node lend together.",
+          "description": "Optional cap on what all measured donors of this job on a node lend together.",
           "status": "prototype",
           "telemetry": {
             "exclude": true

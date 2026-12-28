@@ -565,6 +565,22 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     assert donor.close()
 
 
+def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path):
+    # Another server of the job published a segment its cgroup missed: this
+    # donor's reading of the cgroup is too low, so it allocates nothing.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    shd.NodeRegistry(probes.registry_path, "nojob").put("other-server", {"egm_uncharged": True})
+    driver = Driver(node, {0: 10**15})
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert driver.calls == [] and donor._egm_stop == "egm_uncharged"
+    assert donor.close()
+
+
 def test_an_unmeasured_startup_segment_reaches_the_registry(logs, tmp_path):
     # The job cgroup changed during the setup: the segment's charge is
     # unknown, which the job's other servers on the node must learn too.

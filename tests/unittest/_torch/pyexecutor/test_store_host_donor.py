@@ -1843,6 +1843,18 @@ def test_fleet_vote_and_late_phase():
     creator._share_egm_stop(follower, FollowerDist())
     assert scopes == ["first"]
 
+    # A measured donor also shares an unmeasured stop, which it publishes alike.
+    class UnmeasuredDist:
+        def allgather(self, obj):
+            return [(platform.node(), "egm_unmeasured", "first"), obj]
+
+    stopped.clear()
+    creator._share_egm_stop(follower, UnmeasuredDist())
+    assert stopped == []
+    follower.measured = object()
+    creator._share_egm_stop(follower, UnmeasuredDist())
+    assert stopped == ["egm_uncharged"]
+
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)
 

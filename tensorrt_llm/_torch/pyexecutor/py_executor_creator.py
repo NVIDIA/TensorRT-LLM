@@ -2402,7 +2402,8 @@ def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
 
     Ranks on one node lend from one memory budget, so a segment the job
     cgroup missed on any of them makes the accounting of all of them unsafe.
-    Only that uncharged stop is shared; other stops stay on their rank. The
+    Only that uncharged stop is shared (for measured donors also an
+    unmeasured one, which they publish alike); other stops stay on their rank. The
     ranks on a node also agree on the scope of the marker that carries a stop
     found later, during a late pass. A collective: every rank calls it, and
     it is a no-op off EGM.
@@ -2414,7 +2415,9 @@ def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
     peers = [(stop, token) for node, stop, token in stops if node == host]
     # The first rank on the node names the scope, the same on every rank.
     donor.set_egm_scope(peers[0][1])
-    if any(stop == "egm_uncharged" for stop, _ in peers):
+    shared = ("egm_uncharged", "egm_unmeasured") if getattr(
+        donor, "measured", None) is not None else ("egm_uncharged", )
+    if any(stop in shared for stop, _ in peers):
         donor.stop_lending("egm_uncharged")
 
 
