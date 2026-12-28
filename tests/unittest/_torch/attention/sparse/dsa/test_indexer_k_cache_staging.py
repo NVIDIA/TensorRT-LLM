@@ -210,7 +210,14 @@ class _FakeCUmemorytype:
 
 
 class _FakeMemcpy2DDesc:
-    pass
+    srcMemoryType: int = 0
+    srcHost: int = 0
+    srcPitch: int = 0
+    dstMemoryType: int = 0
+    dstDevice: int = 0
+    dstPitch: int = 0
+    WidthInBytes: int = 0
+    Height: int = 0
 
 
 class _FakeCudaDriver:
@@ -513,7 +520,8 @@ def test_shadow_finalizers_detached_on_invalidation_eviction_and_gc():
 
     # Repeated create + invalidate must detach finalizers every time (no leak).
     gc.collect()
-    baseline_finalizers = len(weakref.finalize._registry)
+    finalizer_registry = getattr(weakref.finalize, "_registry")
+    baseline_finalizers = len(finalizer_registry)
     for _ in range(50):
         shadow = DSAtrtllmAttentionMetadata._get_or_create_ix_bt_shadow(
             cm, pool, dev_bt, dev_ix, 4, num_blocks_total=100, page_scale=2
@@ -524,7 +532,7 @@ def test_shadow_finalizers_detached_on_invalidation_eviction_and_gc():
         DSAtrtllmAttentionMetadata._invalidate_global_ix_bt_shadow(cm, pool, dev_bt, dev_ix)
         assert all(not f.alive for f in fins)
     gc.collect()
-    assert len(weakref.finalize._registry) <= baseline_finalizers
+    assert len(finalizer_registry) <= baseline_finalizers
 
     # Capacity eviction detaches evicted shadow finalizers.
     evicted_fins = []

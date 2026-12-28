@@ -297,6 +297,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # Query tokens per generation request for a uniform runtime tier. Zero
     # falls back to the static draft-token ceiling.
     runtime_tokens_per_gen_step: int = 0
+    _preserve_ix_bt_shadow: bool = field(default=False, init=False)
 
     @property
     def has_mixed_precision_high_rows(self) -> bool:
