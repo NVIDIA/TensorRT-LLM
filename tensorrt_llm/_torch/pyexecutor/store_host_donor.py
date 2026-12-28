@@ -2175,6 +2175,7 @@ class StoreHostDonor:
         reg.segment_name = _segment_name(reg.store, hostname)
         with self._lock:
             self._registrations.append(reg)
+        stop_before = self._egm_stop
         job_after_info = self._job_memory()
         job_after = job_after_info.get("nonfile")
         appeared = (job_before_info.get("limit") is None) != (job_after_info.get("limit") is None)
@@ -2194,11 +2195,9 @@ class StoreHostDonor:
         now = node_obtainable_bytes(self._meminfo(node))
         node_taken = None if was is None or now is None else was - now
         egm = {"cgroup_delta": cgroup_delta, "node_taken": node_taken}
-        publish = False
         if node_taken is None and self._egm_stop is None:
             # No node reading: nothing this donor lends can be measured.
             self._egm_stop = "egm_unmeasured"
-            publish = self.measured is not None
         limited = (
             job_before_info.get("limit") is not None or job_after_info.get("limit") is not None
         )
@@ -2207,7 +2206,6 @@ class StoreHostDonor:
             # on memory that cannot be measured, and neither may the job's
             # other measured donors on the node.
             self._egm_stop = "egm_unmeasured"
-            publish = self.measured is not None
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
         threshold = EGM_CHARGED_FRACTION * reg.bytes
@@ -2227,7 +2225,6 @@ class StoreHostDonor:
                 # into it twice.
                 self._egm_stop = "egm_uncharged"
                 self._mark_uncharged()
-                publish = True
                 log = logger.error
             log(
                 f"{EGM_TAG}_UNCHARGED "
@@ -2235,7 +2232,13 @@ class StoreHostDonor:
             )
         # Logged after the stop is set, so a logging failure cannot skip it.
         self._log_registered(reg, time.monotonic() - started, before, egm=egm)
-        if publish:
+        # An unmeasured segment is published like an uncharged one: the job's
+        # other measured donors must not lend into it either.
+        if (
+            self.measured is not None
+            and stop_before is None
+            and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+        ):
             # A startup segment the job's other servers cannot learn of fails
             # startup; a late one has stopped this donor's lending already.
             self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
@@ -2510,13 +2513,10 @@ class StoreHostDonor:
         if self._startup_thread is not None:
             raise RuntimeError(f"{LOG_TAG}: startup already started")
         if self.measured is not None:
-            if self.shares:
-                # Co-located workers see each other's GPUs before any of them lends.
-                self._auto_register_unit()
-            else:
-                # A rank without a share can still adopt its connector's EGM
-                # segment, which must be published if it goes uncharged.
-                self._auto_check_registry()
+            # Co-located workers see each other's GPUs before any of them
+            # lends, and a rank without a share can still adopt its
+            # connector's EGM segment, which must be published if uncharged.
+            self._auto_register_unit()
         if not self.shares:
             return
 
@@ -3057,21 +3057,6 @@ class StoreHostDonor:
             with self._node_serialized():
                 self._auto_put()
         except (OSError, RuntimeError, ValueError) as error:
-            raise RuntimeError(
-                f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
-            ) from error
-
-    def _auto_check_registry(self) -> None:
-        """Raise RuntimeError unless the node registry can be read."""
-        registry = self._auto_registry()
-        if registry is None:
-            raise RuntimeError(
-                f"{LOG_TAG}: late_measured needs the node registry beside a shared node lock"
-            )
-        try:
-            with self._node_serialized():
-                registry.units()
-        except (OSError, ValueError) as error:
             raise RuntimeError(
                 f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
             ) from error

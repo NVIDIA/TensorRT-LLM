@@ -471,6 +471,30 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     assert donor.close()
 
 
+def test_an_unmeasured_startup_segment_reaches_the_registry(logs, tmp_path):
+    # The job cgroup changed during the setup: the segment's charge is
+    # unknown, which the job's other servers on the node must learn too.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15})
+    allocate = driver.allocate
+
+    def moving(numa, size):
+        node.path = "/job/step_1"
+        return allocate(numa, size)
+
+    driver.allocate = moving
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert donor._egm_stop == "egm_unmeasured"
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
+    assert donor.close()
+
+
 def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(
     logs, tmp_path, monkeypatch
 ):
