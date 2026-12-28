@@ -19917,9 +19917,7 @@ class GvrClusKernel:
                         base = buffer * PADDED
                         exchange[base + 2 * tidx] = key0
                         exchange[base + 2 * tidx + 1] = key1
-                        cute.arch.barrier(
-                            barrier_id=1, number_of_threads=NT
-                        )  # ---- fold exchange ----
+                        prims.barrier_cta_sync(1, thread_count=NT)  # ---- fold exchange ----
                         partner = tidx ^ half
                         other0 = exchange[base + 2 * partner]
                         other1 = exchange[base + 2 * partner + 1]

@@ -67,6 +67,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
         from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+        from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
         _CUTE_DSL_AVAILABLE = True
     except ImportError:
         _CUTE_DSL_AVAILABLE = False
@@ -720,7 +722,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
                     cute.group_modes(gV, 0, 2),
                 )
 
-                epi_barrier = pipeline.NamedBarrier(
+                epi_barrier = SubsetNamedBarrier(
                     barrier_id=self.epilog_sync_bar_id, num_threads=32 * len(self.epilogue_warp_id)
                 )
                 acc_consumer_state = pipeline.make_pipeline_state(

@@ -50,6 +50,10 @@ class _ClusterBarriers:
     publish_smem: bool = False
 
     @property
+    def cg(self):
+        return self.barriers.cg
+
+    @property
     def tx_count(self):
         return self.barriers.tx_count
 

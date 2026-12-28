@@ -100,6 +100,8 @@ if _CUTE_DSL_AVAILABLE:
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
     from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+    from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
     from .qkv_qk_rope_cute import (
         _PARTNER_TILES,
         BF16,
@@ -630,7 +632,7 @@ if _CUTE_DSL_AVAILABLE:
                     s_parts.append(s_i)
                     g_parts.append(g_i)
 
-                epi_barrier = pipeline.NamedBarrier(
+                epi_barrier = SubsetNamedBarrier(
                     barrier_id=self.epilog_sync_bar_id, num_threads=32 * len(self.epilogue_warp_id)
                 )
                 acc_consumer_state = pipeline.make_pipeline_state(

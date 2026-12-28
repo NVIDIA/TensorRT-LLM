@@ -157,7 +157,7 @@ def inv_internal_barrier(*, loc=None, ip=None):
     llvm.inline_asm(
         T.i32(),
         [],
-        "bar.sync 7, 128; mov.u32 $0, 0;",
+        "barrier.cta.sync 7, 128; mov.u32 $0, 0;",
         "=r",
         has_side_effects=True,
         is_align_stack=False,

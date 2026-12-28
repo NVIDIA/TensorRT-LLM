@@ -555,14 +555,14 @@ def _mbar_arrive(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def _bar_sync(bar_id, count: int, *, loc=None, ip=None):
-    """``bar.sync bar_id, count`` (named CTA barrier)."""
-    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"bar.sync $0, {count};", "r", loc=loc, ip=ip)
+    """``barrier.cta.sync bar_id, count`` (named CTA barrier)."""
+    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"barrier.cta.sync $0, {count};", "r", loc=loc, ip=ip)
 
 
 @dsl_user_op
 def _bar_arrive(bar_id, count: int, *, loc=None, ip=None):
-    """``bar.arrive bar_id, count`` (named CTA barrier, no wait)."""
-    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"bar.arrive $0, {count};", "r", loc=loc, ip=ip)
+    """``barrier.cta.arrive bar_id, count`` (named CTA barrier, no wait)."""
+    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"barrier.cta.arrive $0, {count};", "r", loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1269,6 +1269,8 @@ class K3MlaQFusedKernel:
                     acc[4 * n + 3] = _fma_rn(d[3], s1, acc[4 * n + 3])
         self.stamp(tidx, ts, 3)
         if j < Int32(_UK_TILES):
+            # Order each lane's final shared load before TMA refills this slot.
+            cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_warp()
             if lane == 0:
                 _mbar_arrive(uk_free_bar)
