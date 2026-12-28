@@ -23,8 +23,14 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import Decoder
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    ADPRouter,
+    DefaultADPRouter,
+    RankState,
+    WorkAwareADPRouter,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase, ScheduledRequests
+from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -541,12 +547,29 @@ def _make_startup_executor() -> PyExecutor:
     return executor
 
 
+@pytest.mark.parametrize("with_connector", [False, True])
 @pytest.mark.parametrize("has_transceiver", [False, True])
 @pytest.mark.parametrize("context_only", [False, True])
 def test_constructor_initializes_remote_tail_adp_before_starting_worker(
-    monkeypatch: pytest.MonkeyPatch, has_transceiver: bool, context_only: bool
+    monkeypatch: pytest.MonkeyPatch, has_transceiver: bool, context_only: bool, with_connector: bool
 ) -> None:
-    """Exercise constructor ordering without pre-populating executor attributes."""
+    """Exercise constructor ordering without pre-populating executor attributes.
+
+    With a connector whose ranks share prefixes and work-aware routing on, the
+    executor must hand that connector to the router factory, which then builds
+    WorkAwareADPRouter.
+    """
+    connector = (
+        SimpleNamespace(shares_prefixes_across_ranks=True, capacity_only=False)
+        if with_connector
+        else None
+    )
+    attention_dp_config = (
+        AttentionDpConfig(enable_work_aware_routing=True) if with_connector else None
+    )
+    if with_connector:
+        # Its checks need a KVCacheManagerV2; the router is built before it runs.
+        monkeypatch.setattr(PyExecutor, "_maybe_init_kv_connector_manager", lambda _self: None)
     events = []
     in_execution_stream = False
     stream = SimpleNamespace(wait_stream=Mock())
@@ -647,7 +670,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
             iter_perf_stats_interval=1,
             stream_interval=1,
             return_perf_metrics=False,
-            attention_dp_config=None,
+            attention_dp_config=attention_dp_config,
             kv_connector_config=None,
             batch_wait_timeout_ms=0,
             batch_wait_timeout_iters=0,
@@ -671,6 +694,16 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         events.append("start_worker")
 
     monkeypatch.setattr(PyExecutor, "start_worker", start_worker)
+    # The router factory must receive the executor's connector manager; a
+    # missing keyword is invisible to every router test.
+    real_create = ADPRouter.create
+    seen_create_kwargs = {}
+
+    def recording_create(**kwargs):
+        seen_create_kwargs.update(kwargs)
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(ADPRouter, "create", recording_create)
     executor = PyExecutor(
         resource_manager,
         scheduler,
@@ -679,7 +712,11 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         dist,
         max_num_sequences=8,
         kv_cache_transceiver=transceiver,
+        kv_connector_manager=connector,
     )
+    assert "kv_connector_manager" in seen_create_kwargs
+    assert seen_create_kwargs["kv_connector_manager"] is connector
+    assert type(executor.adp_router) is (WorkAwareADPRouter if with_connector else DefaultADPRouter)
     assert executor.kv_cache_transceiver is transceiver
     assert events == (
         ["warmup", "reserve", "start_worker"] if should_enable else ["warmup", "start_worker"]
