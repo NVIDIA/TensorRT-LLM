@@ -1945,11 +1945,9 @@ def _get_fa4_fwd():
     try:
         from flash_attn.cute.interface import _flash_attn_fwd
 
-        from .....catalog.attention.flash_attention_4 import (
-            _install_flash_attn_tile_scheduler_compatibility,
-        )
+        from .....catalog.attention.flash_attention_4 import flash_attention_4 as _fa4_cat
 
-        _install_flash_attn_tile_scheduler_compatibility()
+        _ = _fa4_cat
         _VAE_FA4_FWD = _flash_attn_fwd
     except (AttributeError, ImportError, OSError):
         _VAE_FA4_FWD = None

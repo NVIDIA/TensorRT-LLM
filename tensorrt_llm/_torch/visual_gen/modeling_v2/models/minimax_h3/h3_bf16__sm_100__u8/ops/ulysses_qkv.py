@@ -16,7 +16,9 @@ from ..kernels.ulysses_p2p_scatter import (
     _exchange_qkv_asym_nccl,
     _parse_shard_rows_spec,
     cleanup_ulysses_workspaces,
+    get_active_ulysses_shard_rows,
     register_ulysses_group,
+    set_active_ulysses_shard_rows,
 )
 from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_out as _ulysses_p2p_out_kernel
 from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_qkv as _ulysses_p2p_qkv_kernel
@@ -461,3 +463,20 @@ ulysses_qkv_all_to_all = UlyssesQKVAllToAll()
 ulysses_unscatter_qkv = UlyssesUnscatterQKV()
 h3_ulysses_p2p_qkv = H3UlyssesP2PQkv()
 h3_ulysses_p2p_out = H3UlyssesP2POut()
+
+
+__all__ = [
+    "H3UlyssesP2POut",
+    "H3UlyssesP2PQkv",
+    "UlyssesQKVAllToAll",
+    "UlyssesUnscatterQKV",
+    "cleanup_ulysses_p2p_workspaces",
+    "exchange_shards",
+    "get_active_ulysses_shard_rows",
+    "h3_ulysses_p2p_out",
+    "h3_ulysses_p2p_qkv",
+    "register_ulysses_p2p_group",
+    "set_active_ulysses_shard_rows",
+    "ulysses_qkv_all_to_all",
+    "ulysses_unscatter_qkv",
+]
