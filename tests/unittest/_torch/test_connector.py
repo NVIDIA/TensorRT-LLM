@@ -24,8 +24,12 @@ from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
-    AsyncRequests, KvCacheConnectorManager, KvCacheConnectorScheduler,
-    KvCacheConnectorSchedulerOutputManager, KvCacheConnectorWorker)
+    AsyncRequests,
+    KvCacheConnectorManager,
+    KvCacheConnectorScheduler,
+    KvCacheConnectorSchedulerOutputManager,
+    KvCacheConnectorWorker,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.logger import logger
@@ -254,6 +258,116 @@ def test_connector_manager_commits_only_what_is_honoured(mpi_pool_executor):
 
         assert manager.scheduler_output_manager.external_loads == {7: 32}
         assert req.py_num_connector_matched_tokens == 32
+
+    run_across_mpi(mpi_pool_executor, test, 2)
+
+
+def _order_test_scheduler():
+    """A leader that offers request 1 asynchronously and request 2 nothing."""
+    scheduler = MagicMock()
+    scheduler.get_num_new_matched_tokens.side_effect = (
+        lambda request, num_computed_tokens: (128, True)
+        if request.request_id == 1 else (0, False))
+    scheduler.probe_num_matched_tokens.return_value = 0
+    return scheduler
+
+
+def _order_test_request(request_id):
+    req = MagicMock()
+    req.request_id = request_id
+    req.is_generation_only_request = False
+    req.is_dummy_request = False
+    req.py_num_connector_matched_tokens = 0
+    return req
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_a_per_request_call_out_of_step_with_the_leader_fails_at_once(
+        mpi_pool_executor):
+    """Each leader broadcast carries its call number, call site and key.
+
+    Without it, a follower that asks about another request than the leader
+    takes the leader's answer as its own and parks a load the leader never
+    started.
+    """
+
+    def test():
+        scheduler = _order_test_scheduler() if mpi_rank() == 0 else None
+        manager = KvCacheConnectorManager(MagicMock(), scheduler=scheduler)
+        req = _order_test_request(1 if mpi_rank() == 0 else 2)
+        if mpi_rank() == 0:
+            assert manager.query_num_new_matched_tokens(req, 0) == (128, True)
+            return
+        with pytest.raises(RuntimeError) as error:
+            manager.query_num_new_matched_tokens(req, 0)
+        message = str(error.value)
+        assert "rank 0 broadcast call #1 query for (1, 0)" in message
+        assert "rank 1 made call #1 query for (2, 0)" in message
+        assert manager.new_async_requests.loading_ids == set()
+
+    run_across_mpi(mpi_pool_executor, test, 2)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_a_skipped_leader_call_is_reported_by_call_site(mpi_pool_executor):
+    """A rank that skips a call pairs the next one with the wrong call site."""
+
+    def test():
+        scheduler = _order_test_scheduler() if mpi_rank() == 0 else None
+        manager = KvCacheConnectorManager(MagicMock(), scheduler=scheduler)
+        if mpi_rank() == 0:
+            manager.probe_num_matched_tokens(_order_test_request(1), 0)
+            return
+        with pytest.raises(RuntimeError,
+                           match="call #1 probe for .*made call #1 query for"):
+            manager.query_num_new_matched_tokens(_order_test_request(1), 0)
+
+    run_across_mpi(mpi_pool_executor, test, 2)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+@pytest.mark.parametrize("diverge", [None, "allocation", "new_block_ids"])
+def test_metadata_is_bound_only_onto_the_leader_s_page_slots(
+        mpi_pool_executor, diverge):
+    """The leader's metadata writes every rank's load into the page slots the
+    leader allocated. A follower whose own slots differ (here request 1 got
+    slot 1 instead of 0) fails before it binds, so no load or save is started
+    into another request's pages.
+    """
+
+    def test():
+        from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+            RequestData,
+            SchedulerOutput,
+        )
+
+        scheduler = MagicMock() if mpi_rank() == 0 else None
+        if scheduler is not None:
+            scheduler.build_connector_meta.return_value = "metadata"
+        worker = MagicMock()
+        manager = KvCacheConnectorManager(worker, scheduler=scheduler)
+        follower = mpi_rank() == 1
+        slot = 1 if follower and diverge == "allocation" else 0
+        manager.update_state_after_alloc(_order_test_request(1), [], [[slot]])
+        block = 9 if follower and diverge == "new_block_ids" else 8
+        manager.set_scheduler_output(
+            SchedulerOutput(new_requests=[
+                RequestData(request_id=2,
+                            new_tokens=[],
+                            new_block_ids=[block],
+                            computed_position=0,
+                            num_scheduled_tokens=16)
+            ]))
+
+        if diverge is None or not follower:
+            manager.handle_metadata()
+            worker.bind_connector_meta.assert_called_once_with("metadata")
+            return
+        with pytest.raises(
+                RuntimeError,
+                match="out of step with the TP leader.*handle_metadata"):
+            manager.handle_metadata()
+        worker.bind_connector_meta.assert_not_called()
 
     run_across_mpi(mpi_pool_executor, test, 2)
 

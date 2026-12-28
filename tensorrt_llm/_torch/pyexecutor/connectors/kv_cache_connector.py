@@ -177,6 +177,41 @@ class PrefixLoad(PrefixReservation):
     cache_salt: Optional[str]
 
 
+def _request_data_key(data: RequestData) -> tuple:
+    """One request's part of a batch every tensor-parallel rank must agree on, page slots included."""
+    return (
+        data.request_id,
+        data.computed_position,
+        data.num_scheduled_tokens,
+        tuple(data.new_block_ids),
+        tuple(tuple(group) for group in data.new_block_ids_by_layer_group),
+    )
+
+
+def _scheduler_output_key(
+    output: Optional[SchedulerOutput], allocations: Optional[Dict[int, tuple]] = None
+) -> Optional[tuple]:
+    """What every tensor-parallel rank's scheduler output must agree on, in a fixed order.
+
+    The leader builds the connector metadata from its own output and allocations,
+    and every rank binds it, so a load or save lands in the page slots the leader
+    allocated. The ranks must therefore describe the same batch: the same requests
+    at the same computed position, scheduling the same number of tokens into the
+    same page slots per layer group, and the same allocations reported since the
+    last metadata (``allocations``: request id -> page slots per layer group, where
+    a parked request's asynchronous load is written). Sorted by request id, because
+    the metadata is keyed by request, not by position.
+    """
+    if output is None:
+        return None
+    return (
+        tuple(sorted(_request_data_key(data) for data in output.new_requests)),
+        tuple(sorted(_request_data_key(data) for data in output.cached_requests)),
+        tuple(sorted(load.reservation_id for load in output.prefix_loads)),
+        tuple(sorted((allocations or {}).items())),
+    )
+
+
 def _flat_form_unavailable(flat: str, grouped: str) -> Callable:
     """A stand-in for ``flat`` that names the form this connector implements."""
 
@@ -1195,6 +1230,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # Async loads the latest `get_finished` returned as finished; only these
         # may still be reported failed.
         self._last_finished_load_ids: Set[int] = set()
+        # Leader broadcasts this rank has taken part in; see `_run_on_leader`.
+        self._leader_bcast_seq = 0
+        # Page slots per layer group reported by `update_state_after_alloc` since
+        # the last metadata, by request id. Without attention DP every rank records
+        # its own, and `handle_metadata` checks them against the leader's, which
+        # the leader's metadata writes loads into.
+        self._reported_allocations: Dict[int, tuple] = {}
 
     @staticmethod
     def validate_attention_dp(
@@ -1254,20 +1296,44 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 "back to the runtime."
             )
 
-    def _run_on_leader(self, f: Callable[[], _SchedulerResult]) -> _SchedulerResult:
+    def _run_on_leader(
+        self,
+        f: Callable[[], _SchedulerResult],
+        site: str = "",
+        key: object = None,
+    ) -> _SchedulerResult:
         """
         Run locally under ADP, or broadcast the TP leader's result to its workers.
+
+        Every rank pairs its call with the leader's by position alone, so the
+        broadcast carries the leader's call number, call site and ``key`` (for
+        a per-request call, the request id and computed-token count; a callable
+        is evaluated only when there is a broadcast). A follower whose own call
+        differs raises with both sides: a silent shift would hand it the
+        leader's answer for another call, which surfaces much later as a load
+        this rank never started, or as a load into another request's pages.
         """
         if self.enable_attention_dp:
             # V2 request callbacks are owner-local. ADP owners can call
             # them in different orders and counts, so never broadcast here.
             return f()
+        self._leader_bcast_seq += 1
+        local = (self._leader_bcast_seq, site, key() if callable(key) else key)
         if self.scheduler is not None:
             assert mpi_rank() == 0, "The scheduler may only exist on rank 0!"
-            res = f()
+            envelope = (local, f())
         else:
-            res = None
-        return mpi_broadcast(res, root=0)
+            envelope = None
+        leader, res = mpi_broadcast(envelope, root=0)
+        if leader != local:
+            raise RuntimeError(
+                f"KV connector rank {mpi_rank()} is out of step with the TP leader: "
+                f"rank 0 broadcast call #{leader[0]} {leader[1] or '?'} for {leader[2]!r}, "
+                f"rank {mpi_rank()} made call #{local[0]} {local[1] or '?'} for {local[2]!r}. "
+                "The ranks no longer pair their connector calls, so this rank would act "
+                "on the leader's answer for another call."
+            )
+        return res
 
     def configure_prefix_reservations(self, enabled: bool) -> None:
         """Enable reservations when both connector roles implement the protocol.
@@ -1286,7 +1352,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     and getattr(type(self.scheduler), name)
                     is not getattr(KvCacheConnectorScheduler, name)
                     for name in ("reserve_prefix", "release_prefix_reservation")
-                ]
+                ],
+                site="prefix_capability",
             )
             worker_method = getattr(type(self.worker), "get_finished_prefix_loads", None)
             local_probe = (
@@ -1380,7 +1447,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         reservation_id = self._next_prefix_reservation_id
         self._next_prefix_reservation_id += 1
         count, is_async = self._run_on_leader(
-            lambda: self.scheduler.reserve_prefix(request, local_end, reservation_id)
+            lambda: self.scheduler.reserve_prefix(request, local_end, reservation_id),
+            site="reserve_prefix",
+            key=(request.request_id, local_end),
         )
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ValueError("A prefix reservation must return a nonnegative token count")
@@ -1531,7 +1600,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 ]
             if self._bound_scheduler_output is not None:
                 metadata = self._run_on_leader(
-                    lambda: self.scheduler.build_connector_meta(self._bound_scheduler_output)
+                    lambda: self.scheduler.build_connector_meta(self._bound_scheduler_output),
+                    site="rebuild_connector_meta",
+                    key=lambda: _scheduler_output_key(self._bound_scheduler_output),
                 )
                 self.worker.bind_connector_meta(metadata)
 
@@ -1575,7 +1646,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 )
                 return None
 
-        return self._run_on_leader(probe)
+        return self._run_on_leader(
+            probe, site="probe", key=(request.request_id, num_computed_tokens)
+        )
 
     def query_num_new_matched_tokens(
         self, request: LlmRequest, num_computed_tokens: int
@@ -1609,7 +1682,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._validate_speculative_prefill_request(request)
 
         num_tokens, load_kv_async = self._run_on_leader(
-            lambda: self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+            lambda: self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens),
+            site="query",
+            key=(request.request_id, num_computed_tokens),
         )
 
         if num_tokens == 0 and load_kv_async:
@@ -1747,7 +1822,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 # default to be holding, so absence here is not the flat form.
                 if getattr(type(self.scheduler), name, None)
                 is getattr(KvCacheConnectorScheduler, name)
-            ]
+            ],
+            site="grouped_scheduler_methods",
         )
 
     def reject_flat_only_scheduler(self, num_layer_groups: int) -> None:
@@ -2022,8 +2098,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             return
 
         metadata = self._run_on_leader(
-            lambda: self.scheduler.build_connector_meta(self._scheduler_output)
+            lambda: self.scheduler.build_connector_meta(self._scheduler_output),
+            site="handle_metadata",
+            key=lambda: _scheduler_output_key(self._scheduler_output, self._reported_allocations),
         )
+        self._reported_allocations = {}
 
         self._bound_prefix_load_ids.update(
             load.reservation_id for load in self._scheduler_output.prefix_loads
@@ -2075,11 +2154,15 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             saving_async = self._run_on_leader(
                 lambda: self.scheduler.request_finished_by_layer_group(
                     req, cache_block_ids_by_layer_group
-                )
+                ),
+                site="request_finished",
+                key=req.request_id,
             )
         else:
             saving_async = self._run_on_leader(
-                lambda: self.scheduler.request_finished(req, cache_block_ids)
+                lambda: self.scheduler.request_finished(req, cache_block_ids),
+                site="request_finished",
+                key=req.request_id,
             )
 
         # This is similar to take_scheduled_requests_pending_load.
@@ -2263,6 +2346,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         block_ids: List[int],
         block_ids_by_layer_group: Optional[List[List[int]]] = None,
     ) -> None:
+        if not self.enable_attention_dp and not self.capacity_only and mpi_world_size() > 1:
+            # Every TP rank records its own slots; the leader's metadata is checked
+            # against them before any rank binds it (see `handle_metadata`).
+            groups = block_ids_by_layer_group or [block_ids]
+            self._reported_allocations[req.request_id] = tuple(
+                tuple(int(page) for page in group) for group in groups
+            )
         if self.scheduler is None or self.capacity_only or _is_dummy_request(req):
             return
         # A cache that reports per layer group is reported that way, whatever
