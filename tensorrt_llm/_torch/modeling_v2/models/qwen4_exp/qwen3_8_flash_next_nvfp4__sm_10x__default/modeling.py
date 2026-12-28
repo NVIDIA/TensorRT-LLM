@@ -174,6 +174,7 @@ import functools
 import math
 import os
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -187,6 +188,10 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm._torch.modeling_v2._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
@@ -15071,6 +15076,11 @@ def _copy_positions(position_ids: torch.Tensor) -> torch.Tensor:
     return pos3
 
 
+@functools.lru_cache(maxsize=1)
+def _target_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
+
+
 def _step_args(md: TrtllmAttentionMetadata, num_contexts, num_ctx_tokens, paged_context) -> dict:
     """thop_attention's batch state off the prepared metadata. Tensors are engine-owned
     persistent buffers refreshed in place; Python ints are per-capture constants.
@@ -15117,6 +15127,8 @@ def _step_args(md: TrtllmAttentionMetadata, num_contexts, num_ctx_tokens, paged_
         flash_mla_num_splits=md.flash_mla_num_splits,
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+        attn_metadata=md,
+        **_target_fmha_config().thop_attention_kwargs(),
     )
 
 

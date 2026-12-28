@@ -108,6 +108,7 @@ from tensorrt_llm._torch.distributed.ops import (
 )
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_kwargs
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -2723,6 +2724,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                 sparse_params=model_config.sparse_attention_config.to_sparse_params(
                     pretrained_config=cfg, layer_idx=i
                 ),
+                **load_target_fmha_kwargs(__file__),
             )
             backend.update_quant_config(quant_config)
             if not isinstance(backend, MiniMaxM3MsaSparseAttention):
@@ -5658,6 +5660,7 @@ class M3Eagle3Draft(nn.Module):
             q_scaling=1.0,
             attention_chunk_size=None,
             sparse_params=None,
+            **load_target_fmha_kwargs(__file__),
         )
         if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
             raise ValueError(

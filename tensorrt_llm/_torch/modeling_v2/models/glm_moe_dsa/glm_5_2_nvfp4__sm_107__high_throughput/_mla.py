@@ -84,7 +84,17 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
+from ...._fmha_selection import load_target_fmha_kwargs
 from ...._native import namespace_of
+
+_TARGET_FMHA_KWARGS: Optional[dict] = None
+
+
+def _target_fmha_kwargs() -> dict:
+    global _TARGET_FMHA_KWARGS
+    if _TARGET_FMHA_KWARGS is None:
+        _TARGET_FMHA_KWARGS = load_target_fmha_kwargs(__file__)
+    return _TARGET_FMHA_KWARGS
 
 
 def _create_attention(
@@ -156,6 +166,7 @@ def _create_attention(
         sparse_params=sparse_params,
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
+        **_target_fmha_kwargs(),
     )
 
     return attn_cls(

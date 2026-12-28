@@ -21,13 +21,19 @@ for context and for a decode the CuTe DSL kernel does not take, the CuTe DSL MLA
 with the same arguments; their tests compare them with that path.
 """
 
+import functools
 import math
+from pathlib import Path
 from typing import Optional
 
 import torch
 
 # The FP4 MLA KV-cache layout contract shared with the KV cache manager.
 from tensorrt_llm._torch.attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     MLA_CONTEXT,
     MLA_GENERATION,
@@ -54,6 +60,11 @@ def _attention_window_size(state: K3MlaAttnState, md) -> int:
         if window is not None:
             return window
     return md.max_seq_len
+
+
+@functools.lru_cache(maxsize=1)
+def _family_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parents[2], missing_ok=True)
 
 
 def _op_args(state: K3MlaAttnState, md) -> dict:
@@ -137,6 +148,8 @@ def _op_args(state: K3MlaAttnState, md) -> dict:
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
         skip_correction_threshold=state.skip_correction_threshold,
+        attn_metadata=md,
+        **_family_fmha_config().thop_attention_kwargs(),
     )
 
 

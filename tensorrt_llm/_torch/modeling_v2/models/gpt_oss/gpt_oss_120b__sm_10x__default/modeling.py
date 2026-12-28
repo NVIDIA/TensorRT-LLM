@@ -34,7 +34,9 @@ holds the per-layer weight views it reads, passes every argument to every op
 at the call site, and shares no code with the other target.
 """
 
+import functools
 import math
+from pathlib import Path
 from typing import Callable, NamedTuple
 
 import torch
@@ -45,6 +47,10 @@ from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -78,6 +84,12 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._utils import mpi_disabled
 
 from . import weights as _weights
+
+
+@functools.lru_cache(maxsize=1)
+def _target_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
+
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -564,6 +576,8 @@ class PrefillTarget:
             flash_mla_num_splits=md.flash_mla_num_splits,
             max_num_sequences=md.max_num_sequences,
             force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+            attn_metadata=md,
+            **_target_fmha_config().thop_attention_kwargs(),
         )
 
     def forward(
@@ -801,6 +815,8 @@ class DecodeTarget:
             flash_mla_num_splits=md.flash_mla_num_splits,
             max_num_sequences=md.max_num_sequences,
             force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+            attn_metadata=md,
+            **_target_fmha_config().thop_attention_kwargs(),
         )
 
     def forward(

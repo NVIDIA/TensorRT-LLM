@@ -17,6 +17,7 @@ import math
 import os
 import weakref
 from dataclasses import replace
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -46,6 +47,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
@@ -2840,8 +2845,15 @@ class DepMLAAttention(K31MLAAttention):
             kv_norm_weight=None,
             kv_norm_eps=1e-6,
             skip_correction_threshold=self.skip_correction_threshold,
+            attn_metadata=metadata,
+            **_target_fmha_config().thop_attention_kwargs(),
         )
         return output
+
+
+@functools.lru_cache(maxsize=1)
+def _target_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
 
 
 def _make_pos_embd_params(

@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import functools
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -30,6 +31,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import HelixAllToAllNative, alltoall_helix
 from tensorrt_llm._torch.distributed.ops import cp_allgather
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
     KEY_SHARD_TOKENS_PER_BLOCK,
@@ -783,6 +785,13 @@ def create_helix_attention(
     (:func:`_take_family_indexer_settings`), the family DSA ops' calls (:func:`_take_family_indexer_calls`) and the
     Helix decode Top-K (:func:`_take_helix_decode_top_k`).
     """
+    if "fmha_selector" not in kwargs and "fmha_libs" not in kwargs:
+        kwargs = {
+            **load_target_fmha_config(
+                Path(__file__).resolve().parents[2], missing_ok=True
+            ).attention_kwargs(),
+            **kwargs,
+        }
     backend = create_attention(backend_name, layer_idx, num_heads, head_dim, **kwargs)
     _install_identity_rope_table(backend)
     if getattr(backend, "indexer", None) is not None:

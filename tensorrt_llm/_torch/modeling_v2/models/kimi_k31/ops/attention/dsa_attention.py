@@ -12,8 +12,10 @@ separate Q, the latent cache appended in the op, no FlashMLA, no sinks, no paged
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, List, Optional
 
 import torch
@@ -26,6 +28,10 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PositionalEmbeddingParams,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_append_paged_kv_assign_q import (
     mla_rope_append_paged_kv_assign_q,
 )
@@ -658,5 +664,12 @@ class K31MLAAttention:
             kv_norm_weight=None,
             kv_norm_eps=1e-6,
             skip_correction_threshold=self.skip_correction_threshold,
+            attn_metadata=metadata,
+            **_family_fmha_config().thop_attention_kwargs(),
         )
         return output
+
+
+@functools.lru_cache(maxsize=1)
+def _family_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parents[2], missing_ok=True)

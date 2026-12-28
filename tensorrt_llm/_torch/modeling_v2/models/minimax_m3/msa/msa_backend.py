@@ -35,6 +35,7 @@ import functools
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, ClassVar, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -59,6 +60,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata as _StockMsaMetadata,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed, copy_h2d_pool_shared
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
@@ -1721,6 +1723,13 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
         sparse_params,
         **kwargs,
     ):
+        if "fmha_libs" not in kwargs and "fmha_selector" not in kwargs:
+            kwargs = {
+                **load_target_fmha_config(
+                    Path(__file__).resolve().parents[1], missing_ok=True
+                ).attention_kwargs(),
+                **kwargs,
+            }
         TrtllmAttention.__init__(
             self,
             layer_idx,

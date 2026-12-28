@@ -17,11 +17,17 @@ MiniMax-M3.1): main's classes and the family's import the same module.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
 from tensorrt_llm.logger import logger
 
 __all__ = [
@@ -73,6 +79,11 @@ def backend_classes(prefill_proxy: Optional[Any] = None) -> Tuple[Optional[type]
     return backend, MiniMaxM31KVCacheManagerV2
 
 
+@functools.lru_cache(maxsize=1)
+def _family_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parents[1], missing_ok=True)
+
+
 def create_msa_attention(
     backend_name: str,
     layer_idx: int,
@@ -85,6 +96,8 @@ def create_msa_attention(
     pos_embd_params=None,
     q_scaling: Optional[float] = None,
     skip_create_weights_in_init: bool = False,
+    fmha_libs=None,
+    fmha_selector=None,
 ):
     """``create_attention`` for a MiniMax-M3 MSA layer: the family backend when :func:`family_msa_enabled`, else
     whatever main's registry resolves."""
@@ -97,6 +110,13 @@ def create_msa_attention(
         skip_create_weights_in_init=skip_create_weights_in_init,
         sparse_params=sparse_params,
     )
+    if fmha_libs is None and fmha_selector is None:
+        kwargs.update(_family_fmha_config().attention_kwargs())
+    else:
+        if fmha_libs is not None:
+            kwargs["fmha_libs"] = fmha_libs
+        if fmha_selector is not None:
+            kwargs["fmha_selector"] = fmha_selector
     if family_msa_enabled():
         from .msa_backend import MiniMaxM31MsaSparseAttention
 
@@ -135,6 +155,16 @@ def use_family_backend(module) -> bool:
         stock, MiniMaxM31MsaSparseAttention
     ):
         return False
+    fmha_kwargs: dict[str, Any] = {}
+    stock_libs = getattr(stock, "_fmha_libs", None)
+    stock_selector = getattr(stock, "_fmha_selector", None)
+    if stock_libs is None and stock_selector is None:
+        fmha_kwargs.update(_family_fmha_config().attention_kwargs())
+    else:
+        if stock_libs is not None:
+            fmha_kwargs["fmha_libs"] = list(stock_libs)
+        if stock_selector is not None:
+            fmha_kwargs["fmha_selector"] = stock_selector
     backend = MiniMaxM31MsaSparseAttention(
         stock.layer_idx,
         stock.num_heads,
@@ -152,6 +182,8 @@ def use_family_backend(module) -> bool:
         kv_cache_dtype=stock.kv_cache_dtype,
         skip_correction_threshold=0.0,
         gqa_decode=None,
+        use_fmha_libs_env=getattr(stock, "_use_fmha_libs_env", True),
+        **fmha_kwargs,
     )
     backend.update_quant_config(stock.quant_config)
     arm_target_paths()

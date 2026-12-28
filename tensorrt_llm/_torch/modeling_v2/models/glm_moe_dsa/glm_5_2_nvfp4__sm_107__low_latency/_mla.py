@@ -52,9 +52,19 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ...._fmha_selection import load_target_fmha_kwargs
 from ._dsa import _get_short_seq_mha_threshold, forward_sparse_attn, forward_sparse_attn_custom_op
 from ._dsa_backend import Glm52DSAAttention
 from ._dsa_custom_ops import create_mla_outputs
+
+_TARGET_FMHA_KWARGS: Optional[dict] = None
+
+
+def _target_fmha_kwargs() -> dict:
+    global _TARGET_FMHA_KWARGS
+    if _TARGET_FMHA_KWARGS is None:
+        _TARGET_FMHA_KWARGS = load_target_fmha_kwargs(__file__)
+    return _TARGET_FMHA_KWARGS
 
 
 def _create_attention(
@@ -123,6 +133,7 @@ def _create_attention(
         sparse_params=sparse_params,
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
+        **_target_fmha_kwargs(),
     )
 
     return attn_cls(

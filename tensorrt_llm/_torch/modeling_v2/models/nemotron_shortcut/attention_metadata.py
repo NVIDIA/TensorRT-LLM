@@ -3,8 +3,20 @@
 
 """Prepare the batch arguments shared by every attention layer in this forward."""
 
+import functools
+from pathlib import Path
+
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+    ModelingV2FmhaConfig,
+    load_target_fmha_config,
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _family_fmha_config() -> ModelingV2FmhaConfig:
+    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
 
 
 def generation_width(num_rows: int, num_requests: int) -> int:
@@ -62,4 +74,6 @@ def attention_step_args(md: TrtllmAttentionMetadata, *, n_rows: int, decode: boo
         flash_mla_num_splits=md.flash_mla_num_splits,
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+        attn_metadata=md,
+        **_family_fmha_config().thop_attention_kwargs(),
     )
