@@ -550,14 +550,16 @@ def _mbar_arrive(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def _bar_sync(bar_id, count: int, *, loc=None, ip=None):
-    """``bar.sync bar_id, count`` (named CTA barrier)."""
-    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"bar.sync $0, {count};", "r", loc=loc, ip=ip)
+    """``barrier.cta.sync bar_id, count`` (named CTA barrier)."""
+    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"barrier.cta.sync $0, {count};", "r", loc=loc, ip=ip)
 
 
 @dsl_user_op
 def _bar_arrive(bar_id, count: int, *, loc=None, ip=None):
-    """``bar.arrive bar_id, count`` (named CTA barrier, no wait)."""
-    _asm(None, [_iv(bar_id, loc=loc, ip=ip)], f"bar.arrive $0, {count};", "r", loc=loc, ip=ip)
+    """``barrier.cta.arrive bar_id, count`` (named CTA barrier, no wait)."""
+    _asm(
+        None, [_iv(bar_id, loc=loc, ip=ip)], f"barrier.cta.arrive $0, {count};", "r", loc=loc, ip=ip
+    )
 
 
 @dsl_user_op
@@ -927,6 +929,8 @@ class K3MlaQFusedKernel:
         warp = tidx // 32
         lane = tidx % 32
         head = bidx // Int32(2)
+        # Announce CTA startup while the warps prepare local operands.
+        cute.arch.cluster_arrive_relaxed()
         rank = _cluster_ctarank()
         peer = rank ^ Int32(1)
         row0 = head * Int32(QK_HEAD_DIM) + rank * Int32(_CTA_ROWS)
@@ -1003,6 +1007,7 @@ class K3MlaQFusedKernel:
             if t < Int32(self.t_pad):
                 self.quantize_row(t, xw, lane, eps, nw_s, ew_s, act_s, bsc_s)
         cute.arch.barrier()
+        cute.arch.cluster_wait()
         self.stamp(tidx, ts, 2)
         if tidx == 0:
             # W_UK into L2 behind the q_b weight (it is read after the q_b MMAs).
@@ -1223,6 +1228,8 @@ class K3MlaQFusedKernel:
                     acc[4 * n + 3] = _fma_rn(d[3], s1, acc[4 * n + 3])
         self.stamp(tidx, ts, 3)
         if j < Int32(_UK_TILES):
+            # Order each lane's final shared load before TMA refills this slot.
+            cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_warp()
             if lane == 0:
                 _mbar_arrive(uk_free_bar)
