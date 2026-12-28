@@ -407,11 +407,61 @@ def test_ipc_memory_records_the_size_it_allocated():
 
 
 @pytest.mark.cpu_only
+def test_nixl_bounce_provider_reports_registered_records():
+    from dataclasses import dataclass
+
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    @dataclass(frozen=True)
+    class _BounceRecord:
+        arena_bytes: int
+        exec_device_bytes: int
+        device_id: int
+
+    # Provider-only contract stays runnable without importing the native NIXL binding.
+    token = providers.begin_executor()
+    try:
+        rec0 = _BounceRecord(arena_bytes=300 * MB, exec_device_bytes=16 * MB, device_id=0)
+        rec1 = _BounceRecord(arena_bytes=140 * MB, exec_device_bytes=0, device_id=1)
+        providers.register_component(NixlBounceProvider, rec0, 0)
+        providers.register_component(NixlBounceProvider, rec1, 1)
+
+        entries_dev0 = [
+            e
+            for e in providers.collect_all(device_index=0)
+            if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
+        ]
+        assert len(entries_dev0) == 1
+        assert entries_dev0[0].size_bytes == (300 + 16) * MB
+        assert entries_dev0[0].basis is Basis.REQUESTED
+        assert GROUP_OF[entries_dev0[0].category] is Group.COMMUNICATION
+        assert "16.0 MiB ExecPool scratch" in (entries_dev0[0].note or "")
+
+        entries_dev1 = [
+            e
+            for e in providers.collect_all(device_index=1)
+            if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
+        ]
+        assert len(entries_dev1) == 1
+        assert entries_dev1[0].size_bytes == 140 * MB
+
+        providers.unregister_providers_of(rec0)
+        providers.unregister_providers_of(rec1)
+        assert all(not isinstance(p, NixlBounceProvider) for p in default_providers())
+    finally:
+        providers.end_executor(token)
+
+
+@pytest.mark.cpu_only
 def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp as agent_cpp
     from tensorrt_llm._torch.memory.monitor import providers
+
+    try:
+        from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp as agent_cpp
+    except ImportError:
+        pytest.skip("native NIXL transfer-agent binding unavailable")
 
     class _FakeCppAgent:
         def __init__(self, *, enabled=True, arena=0, exec_bytes=0, dev=0, raise_on_shutdown=False):
@@ -548,6 +598,25 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     assert entry.size_bytes == 8 * MB
     assert entry.owner == "NIXL encoder staging"
     assert "quarantined" not in (entry.note or "")
+
+    # collect_all(device_index=1) must report GPU 1's staging buffers even while GPU 0 is current.
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    dev1_entries = [
+        e
+        for e in providers.collect_all([EncoderStagingProvider()], device_index=1)
+        if e.category is Category.COMM_NIXL and e.owner == "NIXL encoder staging"
+    ]
+    assert len(dev1_entries) == 1
+    assert dev1_entries[0].size_bytes == 4 * MB
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    dev1_entries_after_switch = [
+        e
+        for e in providers.collect_all([EncoderStagingProvider()], device_index=1)
+        if e.category is Category.COMM_NIXL and e.owner == "NIXL encoder staging"
+    ]
+    assert [e.size_bytes for e in dev1_entries_after_switch] == [4 * MB]
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     # Mark buf0 as quarantined via _record_quarantined_tensors and verify the note surfaces it.
     ptr0 = buf0.__cuda_array_interface__["data"][0]

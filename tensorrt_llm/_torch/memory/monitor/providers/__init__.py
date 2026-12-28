@@ -488,6 +488,9 @@ def collect_all(
                     pool_rows[provider.name] = rows
                 entries.extend(collected)
                 continue
+            if isinstance(provider, EncoderStagingProvider):
+                entries.extend(provider.collect(device_index=device_index))
+                continue
             entries.extend(provider.collect())
         except Exception as exc:  # one provider must not break the report
             # TensorRT-LLM's logger is not the stdlib one and takes no

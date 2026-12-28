@@ -304,14 +304,16 @@ class EncoderStagingProvider:
     def available(self) -> bool:
         return True
 
-    def collect(self) -> list[Entry]:
+    def collect(self, device_index: int | None = None) -> list[Entry]:
         mod = sys.modules.get("tensorrt_llm._torch.disaggregation.encoder_nixl")
         if mod is None:
             return []
         live_fn = getattr(mod, "live_staging_allocations", None)
         if not callable(live_fn):
             return []
-        count, total_bytes, q_count, q_bytes = live_fn(torch.cuda.current_device())
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        count, total_bytes, q_count, q_bytes = live_fn(device_index)
         if total_bytes <= 0:
             return []
         note = f"{count} cudaMalloc buffer(s) on this GPU"

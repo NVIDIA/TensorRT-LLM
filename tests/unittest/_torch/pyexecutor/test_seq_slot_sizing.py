@@ -1147,6 +1147,14 @@ def test_helix_kv_cache_sizing_deducts_nixl_bounce_reserve(monkeypatch):
     creator._configure_helix_kv_cache_capacity()
     assert creator._kv_cache_config.max_gpu_total_bytes == int((free_mem - (1024 << 20)) * 0.5)
 
+    # When the optional bounce arena would exhaust free memory on an otherwise viable worker,
+    # skip the reserve so startup keeps positive KV capacity and falls back to direct NIXL.
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    tight_free_mem = 1024 << 20
+    monkeypatch.setattr(util_module.torch.cuda, "mem_get_info", lambda: (tight_free_mem, 20 << 30))
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int(tight_free_mem * 0.5)
+
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
     """Full retirement/replacement turnover over a pool sized 2B.

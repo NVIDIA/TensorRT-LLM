@@ -660,6 +660,90 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     mock_unprofiled_bounce.assert_called_once_with(bounce_cfg)
     assert len(seen_peaks) == 2 and seen_peaks[1] - seen_peaks[0] == 23
 
+    # An optional bounce reserve that would exhaust remaining memory on an unprofiled V2 worker
+    # must be skipped rather than writing max_gpu_total_bytes <= 0 (V2's "unset" sentinel, which
+    # would let a larger max_tokens quota bypass the explicit max_gpu_total_bytes cap).
+    exhaust_peaks: list[int] = []
+
+    def _spy_exhaust_peak(self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes):
+        exhaust_peaks.append(peak_memory)
+        return orig_cal_max_memory(
+            self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes
+        )
+
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_exhaust_peak),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=400,
+        ),
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg)
+    assert exhaust_peaks == [seen_peaks[0]]
+
+    # Verify the full V2 quota resolution keeps the explicit 1 GiB cap when an unprofiled dense
+    # worker has 2 GiB free, a 2 GiB bounce request, fraction=0.9, and max_tokens pricing to 4 GiB.
+    gib = 1 << 30
+    v2_cfg = KvCacheConfig(
+        free_gpu_memory_fraction=0.9,
+        max_gpu_total_bytes=1 * gib,
+        max_tokens=4096,
+    )
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    model_engine.model.model_config.is_encoder_decoder = False
+    model_engine.mm_encoder_output_budget_bytes = None
+    model_engine.mm_encoder_cache = None
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dense_creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=v2_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=2048,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dense_creator._skip_est = True
+    util = "tensorrt_llm._torch.pyexecutor._util"
+    with (
+        patch.object(dense_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=17)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(2 * gib, 4 * gib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dense_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dense_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dense_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=2 * gib),
+    ):
+        dense_creator.configure_kv_cache_capacity(None)
+    assert 0 < v2_cfg.max_gpu_total_bytes <= 1 * gib
+    v2_mgr = object.__new__(KVCacheManagerV2)
+    v2_mgr._gpu_quota_for_max_tokens = lambda _tokens, _util: 4 * gib
+    v2_mgr._sync_gpu_quota_across_ranks = lambda quota, _util: quota
+    assert v2_mgr._resolve_gpu_quota_from_config(v2_cfg) <= 1 * gib
+
 
 @pytest.mark.cpu_only
 def test_rows_list_their_parts():

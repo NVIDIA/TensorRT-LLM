@@ -2504,21 +2504,31 @@ class KvCacheCreator:
         free_mem, _total = torch.cuda.mem_get_info()
         bounce_reserve = get_kv_cache_bounce_reserve_bytes(
             self._cache_transceiver_config)
+        effective_bounce_reserve = 0
         if bounce_reserve > 0:
-            logger.info(
-                f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for the "
-                "NIXL transfer-agent bounce buffer.")
-        budget_bytes = int((free_mem - bounce_reserve) * fraction)
+            if bounce_reserve < free_mem and int(
+                (free_mem - bounce_reserve) * fraction) > 0:
+                effective_bounce_reserve = bounce_reserve
+                logger.info(
+                    f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for "
+                    "the NIXL transfer-agent bounce buffer.")
+            else:
+                logger.warning(
+                    "Helix CP: skipping optional NIXL bounce reserve "
+                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
+                    f"no KV cache budget (free_mem={free_mem / GB:.2f} GiB); "
+                    "the transfer agent falls back to standard per-descriptor "
+                    "NIXL when the bounce arena does not fit.")
+        budget_bytes = int((free_mem - effective_bounce_reserve) * fraction)
         if budget_bytes <= 0:
             raise ValueError(
                 "Helix CP: fraction-based KV sizing found no usable free "
-                f"memory (free_mem={free_mem} B, "
-                f"bounce_reserve={bounce_reserve} B); set "
+                f"memory (free_mem={free_mem} B); set "
                 "kv_cache_config.max_tokens or max_gpu_total_bytes.")
         logger.warning(
             "Helix CP: sizing the KV cache without profiling as fraction "
             f"{fraction} of (free_mem={free_mem} B - "
-            f"bounce_reserve={bounce_reserve} B) -> "
+            f"bounce_reserve={effective_bounce_reserve} B) -> "
             f"max_gpu_total_bytes={budget_bytes} (rank-local byte cap; the "
             "manager min-syncs across ranks and converts to global tokens). "
             "Set kv_cache_config.max_tokens or max_gpu_total_bytes to "
@@ -2680,17 +2690,13 @@ class KvCacheCreator:
             allocated_bytes = 0
             activation_bytes = 0
             # No profiling run: create_kv_cache_transceiver() allocates the
-            # bounce buffer after KV cache sizing, so reserve it here (on the
-            # profiled path the sizing executor's transceiver already holds the
-            # bounce arena during mem_get_info(), so extra_cost includes it).
+            # bounce buffer after KV cache sizing (on the profiled path the
+            # sizing executor's transceiver already holds the bounce arena
+            # during mem_get_info(), so extra_cost includes it). Deferred below
+            # until mandatory reserves are added so the optional bounce reserve
+            # never drives the budget non-positive.
             bounce_reserve = get_kv_cache_bounce_reserve_bytes(
                 self._cache_transceiver_config)
-            peak_memory += bounce_reserve
-            if bounce_reserve:
-                logger.info(
-                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
-                    "transfer-agent bounce buffer allocated after KV cache sizing."
-                )
 
         multimodal_encoder_memory_reserve = (
             self._get_multimodal_encoder_memory_reserve(
@@ -2736,11 +2742,36 @@ class KvCacheCreator:
                 "workspace of the overlap-headroom seats, which is allocated on "
                 "the first penalized request.")
 
+        drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
+        if not profiled and bounce_reserve > 0:
+            # The bounce arena is optional (maybeInitBounce falls back to
+            # standard per-descriptor NIXL on allocation failure). Only apply
+            # the reserve when it leaves a positive KV cache budget so it never
+            # turns V2's max_gpu_total_bytes into the non-positive "unset"
+            # sentinel or blocks an otherwise viable worker.
+            remaining_with_bounce = (total_gpu_memory -
+                                     (peak_memory + bounce_reserve) +
+                                     allocated_bytes)
+            if int(remaining_with_bounce * fraction) - drafter_reserve > 0:
+                peak_memory += bounce_reserve
+                logger.info(
+                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
+                    "transfer-agent bounce buffer allocated after KV cache sizing."
+                )
+            else:
+                logger.warning(
+                    "Skipping optional NIXL bounce reserve "
+                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
+                    "no positive KV cache budget "
+                    f"({max(total_gpu_memory - peak_memory + allocated_bytes, 0) / GB:.2f} GiB "
+                    "available before fraction); the transfer agent falls back "
+                    "to standard per-descriptor NIXL when the bounce arena does "
+                    "not fit.")
+
         # calculate max memory from peak memory and free gpu memory fraction
         before_fraction, fraction_budget = self._cal_max_memory(
             peak_memory, total_gpu_memory, fraction, allocated_bytes)
         kv_cache_max_memory = fraction_budget
-        drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
         if drafter_reserve > 0:
             budget_before = kv_cache_max_memory
             kv_cache_max_memory = int(budget_before - drafter_reserve)
