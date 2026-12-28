@@ -602,6 +602,12 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
+    # CPU integer modality tags produce identical output through the wrapper (shared and separate).
+    assert torch.equal(attn.forward(q, k, v, token_tags=tags.cpu(), key_padding_mask=mask), actual)
+    assert torch.equal(
+        attn.forward(q, k, v, token_tags=Modality.VISUAL, kv_token_tags=tags.cpu()),
+        attn.forward(q, k, v, token_tags=Modality.VISUAL, kv_token_tags=tags),
+    )
 
 
 def test_deco_unmasked_draw_matches_a_full_prefix(
@@ -1652,14 +1658,18 @@ def test_deco_kernel_api_host_checks(
         min_stride = (2**31 + (V_BLOCK - 1) * 2 - 1) // ((V_BLOCK - 1) * 2)
         align_elems = deco_attention.TENSOR_ALIGNMENT // 2
         stride1 = -(-min_stride // align_elems) * align_elems
-        v_huge = torch.empty(
-            stride1 + shape[2] * HEAD_DIM, dtype=torch.bfloat16, device=device
-        ).as_strided((1, 2, shape[2], HEAD_DIM), (2 * stride1, stride1, HEAD_DIM, 1))
-        v_huge.copy_(v[:, :2])
-        assert torch.equal(
-            _kernels(q[:, :2], k[:, :2], v_huge, "fp8"),
-            _kernels(q[:, :2], k[:, :2], v[:, :2], "fp8"),
-        )
+        need_elems = (V_BLOCK - 1) * stride1 + shape[2] * HEAD_DIM
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes > need_elems * 2 + (512 << 20):
+            v_huge = torch.empty(need_elems, dtype=torch.bfloat16, device=device).as_strided(
+                (1, V_BLOCK, shape[2], HEAD_DIM), (V_BLOCK * stride1, stride1, HEAD_DIM, 1)
+            )
+            v_huge.copy_(v[:, :V_BLOCK])
+            assert torch.equal(
+                _kernels(q[:, :V_BLOCK], k[:, :V_BLOCK], v_huge, "fp8"),
+                _kernels(q[:, :V_BLOCK], k[:, :V_BLOCK], v[:, :V_BLOCK], "fp8"),
+            )
+            del v_huge
     # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
     # of one element is rejected, not misread.
     ints = torch.zeros(9, dtype=torch.int32, device=device)
@@ -2142,11 +2152,33 @@ def test_deco_key_order_cache_validation_and_inference_mode(
     lens2 = prefix_lengths(mask, cpu)
     assert lens2 is not lens1 and lens2.tolist() == [seq_len, 30]
 
-    # Under inference_mode, non-inference caller masks produce non-inference lengths so downstream
-    # key_order hits its cache across layers; inference-tensor masks bypass the cache safely.
+    # Large int64 valid_kv_lens clamp before narrowing to int32 (both untagged and tagged),
+    # and distinct int64 modality tags above INT32_MAX stay ordered without clamping.
+    big_len = torch.tensor([4294967296], dtype=torch.int64)
+    two_len = torch.tensor([2], dtype=torch.int64)
+    two_tags = torch.tensor([1, 0], dtype=torch.int32)
+    assert torch.equal(
+        deco_attention.key_order(2, cpu, valid_kv_lens=big_len),
+        deco_attention.key_order(2, cpu, valid_kv_lens=two_len),
+    )
+    assert torch.equal(
+        deco_attention.key_order(2, cpu, key_tags=two_tags, valid_kv_lens=big_len),
+        deco_attention.key_order(2, cpu, key_tags=two_tags, valid_kv_lens=two_len),
+    )
+    hi_tags = torch.tensor([2147483647, 2147483648], dtype=torch.int64)
+    assert deco_attention.key_order(2, cpu, key_tags=hi_tags).tolist() == [[0, 1]]
+    assert torch.equal(
+        deco_attention.key_order(seq_len, cpu, key_tags=tags.to(torch.int64), valid_kv_lens=lens2),
+        deco_attention.key_order(seq_len, cpu, key_tags=tags, valid_kv_lens=lens2),
+    )
+
+    # Under inference_mode, an uncached non-inference caller mask produces non-inference lengths
+    # so downstream key_order hits its cache across layers; inference-tensor masks bypass safely.
+    fresh_mask = mask.clone()
     with torch.inference_mode():
-        lens_inf = prefix_lengths(mask, cpu)
+        lens_inf = prefix_lengths(fresh_mask, cpu)
         assert not lens_inf.is_inference()
+        assert lens_inf is prefix_lengths(fresh_mask, cpu)
         p_hit1 = deco_attention.key_order(seq_len, cpu, key_tags=tags, valid_kv_lens=lens_inf)
         p_hit2 = deco_attention.key_order(seq_len, cpu, key_tags=tags, valid_kv_lens=lens_inf)
         assert p_hit2 is p_hit1
@@ -2208,16 +2240,18 @@ def test_deco_key_order_cache_validation_and_inference_mode(
     q_s = torch.zeros(1, 16, 2, HEAD_DIM, dtype=torch.bfloat16)
     k_s = torch.zeros(1, 16, 2, HEAD_DIM, dtype=torch.bfloat16)
     k_x = torch.zeros(1, 24, 2, HEAD_DIM, dtype=torch.bfloat16)
+    k_x_inf = torch.zeros(1, 25, 2, HEAD_DIM, dtype=torch.bfloat16)
     t16 = modality_tags((Modality.VISUAL, 16), device=cpu)
     t24 = modality_tags((Modality.TEXT, 24), device=cpu)
     deco_attention.run_attention(q_s, k_s, k_s, token_tags=t16)
     deco_attention.run_attention(
         q_s, k_x, k_x, token_tags=t16, kv_token_tags=t24, shared_sequence=False
     )
-    deco_attention.run_attention(q_s, k_x, k_x, token_tags=t16, shared_sequence=False)
+    with torch.inference_mode():
+        deco_attention.run_attention(q_s, k_x_inf, k_x_inf, token_tags=t16, shared_sequence=False)
     assert seen_key_tags[0] is t16
     assert seen_key_tags[1] is t24
-    assert seen_key_tags[2] is modality_tags((Modality.VISUAL, 24), device=cpu)
+    assert seen_key_tags[2] is modality_tags((Modality.VISUAL, 25), device=cpu)
     assert not seen_key_tags[2].is_inference()
 
 

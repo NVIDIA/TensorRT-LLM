@@ -483,20 +483,46 @@ def key_order(
     def _compute_order() -> torch.Tensor:
         if key_tags is None:
             assert valid_kv_lens is not None
-            clamped = valid_kv_lens.to(dtype=torch.int32).clamp(0, seq_len_kv)
+            clamped = valid_kv_lens.to(dtype=torch.int64).clamp(0, seq_len_kv).to(dtype=torch.int32)
             pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
             keys = torch.where(pos < clamped[:, None], priority[None], _NOT_DRAWN)
         else:
-            # Pack (tag, 30-bit priority) into int64 so modalities stay disjoint in ascending
-            # tag order while keys within each modality are shuffled deterministically.
             tags64 = key_tags.to(dtype=torch.int64)
             prio64 = priority.to(torch.int64)
+            if key_tags.dtype == torch.int64:
+                # Full-range int64 tags cannot pack alongside the 30-bit priority in one int64.
+                # Stably sort by (pad_bucket, tag_if_valid, priority_if_valid_else_pos).
+                pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+                if valid_kv_lens is not None:
+                    clamped = (
+                        valid_kv_lens.to(dtype=torch.int64)
+                        .clamp(0, seq_len_kv)
+                        .to(dtype=torch.int32)
+                    )
+                    in_prefix = pos < clamped[:, None]
+                    pad_bucket = torch.where(in_prefix, torch.where(tags64[None] >= 0, 0, 1), 2).to(
+                        torch.int8
+                    )
+                else:
+                    pad_bucket = torch.where(tags64 >= 0, 0, 1).to(torch.int8)[None]
+                valid_nonneg = pad_bucket == 0
+                inner = torch.where(valid_nonneg, priority[None], pos)
+                p1 = torch.argsort(inner, dim=-1, stable=True)
+                tag_key = torch.where(valid_nonneg, tags64[None], 0).gather(-1, p1)
+                p2 = p1.gather(-1, torch.argsort(tag_key, dim=-1, stable=True))
+                return (
+                    p2.gather(-1, torch.argsort(pad_bucket.gather(-1, p2), dim=-1, stable=True))
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            # Pack (tag, 30-bit priority) into int64 so modalities stay disjoint in ascending
+            # tag order while keys within each modality are shuffled deterministically.
             pad_tag = 1 << 62
-            keys = torch.where(
-                tags64 >= 0, (tags64.clamp(max=(1 << 31) - 1) << 30) | prio64, pad_tag
-            )[None]
+            keys = torch.where(tags64 >= 0, (tags64 << 30) | prio64, pad_tag)[None]
             if valid_kv_lens is not None:
-                clamped = valid_kv_lens.to(dtype=torch.int32).clamp(0, seq_len_kv)
+                clamped = (
+                    valid_kv_lens.to(dtype=torch.int64).clamp(0, seq_len_kv).to(dtype=torch.int32)
+                )
                 pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
                 keys = torch.where(pos < clamped[:, None], keys, pad_tag + 1)
         return torch.argsort(keys, dim=-1, stable=True).to(torch.int32).contiguous()

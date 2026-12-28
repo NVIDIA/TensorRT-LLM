@@ -153,6 +153,9 @@ def run_attention(
         qk_smoothing=qk_smoothing,
         kv_token_tags=kv_token_tags,
     )
+    key_tags = kv_token_tags if kv_token_tags is not None else token_tags
+    if key_tags is not None and key_tags.device != q.device:
+        key_tags = key_tags.to(device=q.device)
     with torch.cuda.device(q.device):
         num_bytes = workspace_size(
             batch_size,
@@ -181,7 +184,7 @@ def run_attention(
             qk_smoothing=qk_smoothing,
             k_mean=k_mean,
             valid_kv_lens=None if shared_sequence else valid_lengths,
-            key_tags=kv_token_tags if kv_token_tags is not None else token_tags,
+            key_tags=key_tags,
         )
         if not with_lse:
             return attention(operands, torch.empty_like(q))
