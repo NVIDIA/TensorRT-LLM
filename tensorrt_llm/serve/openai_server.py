@@ -2857,6 +2857,17 @@ class OpenAIServer:
                     raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
                                  "`tools` to be set."))
+                forced_tool_name = request.tool_choice.function.name
+                if not any(t.function.name == forced_tool_name
+                           for t in request.tools):
+                    available = sorted({
+                        t.function.name
+                        for t in request.tools if t.function.name
+                    })
+                    raise InvalidRequestError(message=(
+                        f"tool_choice requested function "
+                        f"'{forced_tool_name}' which is not present in "
+                        f"`tools`. Available functions: {available}."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -2909,7 +2920,6 @@ class OpenAIServer:
                         "server to be started with a guided decoding "
                         "backend (set `guided_decoding_backend` to "
                         "'xgrammar' or 'llguidance')."))
-                forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
             sampling_params._omit_chat_eos = extension.omit_chat_eos
