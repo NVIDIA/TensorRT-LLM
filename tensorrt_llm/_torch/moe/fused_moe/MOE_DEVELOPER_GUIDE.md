@@ -166,6 +166,9 @@ candidate with the same synthetic top-k inputs. The winning tile can reuse
 a matching routing table at execution. A cache miss retains the native
 fallback on supported inputs. Finalized calls keep the standard tactic space.
 
+For `MEGAMOE_DEEPGEMM`, DSpark V4.1 marks draft layers before warmup.
+The backend defaults to zero-skip on GB300 EP8 with the patched DeepGEMM API.
+
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
 the dispatched routing weights (`apply_router_weight_on_input=False`) and, if
