@@ -101,6 +101,23 @@ def test_pairing_is_independent_of_pipeline_parallelism(pairs):
     assert _make_creator(KVCacheManagerV2, pp_size=4)._joint_reuse_supported() is True
 
 
+@pytest.mark.parametrize("lookahead", [0, 1], ids=["lookahead0", "lookahead1"])
+def test_joint_draft_kv_reuse_opt_out_disables_pairing_regardless_of_lookahead(
+    monkeypatch, lookahead
+):
+    """Subclasses setting ``_supports_joint_draft_kv_reuse = False`` opt out even at lookahead 0."""
+
+    class _NoJointReuseManager(KVCacheManagerV2):
+        _supports_joint_draft_kv_reuse = False
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.draft_prompt_lookahead",
+        lambda _cfg: lookahead,
+    )
+    assert _make_creator(_NoJointReuseManager)._joint_reuse_supported() is False
+    assert _make_creator(KVCacheManagerV2)._joint_reuse_supported() is True
+
+
 @pytest.mark.parametrize(
     "manager_cls,is_draft,joint,env,relaxed,expected",
     [

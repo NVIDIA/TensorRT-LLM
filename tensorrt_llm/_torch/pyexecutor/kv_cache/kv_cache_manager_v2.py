@@ -3047,6 +3047,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # the speculation layers and may therefore support the protocol when the
     # pool holding the model's own layers does not.
     _supports_draft_reuse_match_backoff = True
+    # Read by KvCacheCreator: a subclass whose target pool cannot pair with a
+    # separate one-model draft pool for joint prefix reuse (including at zero
+    # lookahead) sets this to False.
+    _supports_joint_draft_kv_reuse = True
     # Set by a subclass whose target truncates reuse to a coarse grid, where the
     # draft's one-token backoff costs it a whole interval. Takes effect only
     # with TLLM_DRAFT_REUSE_SKIP_BACKOFF=1; see _skips_draft_reuse_backoff.
@@ -11952,10 +11956,19 @@ class KVCacheManagerV2(BaseResourceManager):
                         history = max(kv_cache.history_length, req.context_current_position)
                 # With RuntimeHooks.draft_pool_fixes the stale window pages are
                 # released before the chunk is allocated (see _resize_draft_context).
-                if not (
+                resized = (
                     _resize_draft_context(kv_cache, capacity, history)
                     if history is not None and self._draft_pool_fixes
                     else kv_cache.resize(capacity, history)
+                )
+                if not resized and (
+                    self._draft_pool_fixes
+                    or not (
+                        history is not None
+                        and kv_cache.history_length < history <= kv_cache.capacity
+                        and kv_cache.resize(None, history)
+                        and kv_cache.resize(capacity, history)
+                    )
                 ):
                     raise self._mirror_resize_error(req, "context", capacity)
                 self._after_shrink(req.py_request_id, kv_cache)
@@ -14235,6 +14248,9 @@ class KVCacheManagerV2(BaseResourceManager):
         gen_preemption_headroom: int = 0,
         draft_kv_reserve_guard: bool = False,
         draft_pool_fixes: bool = False,
+        is_disagg: bool = False,
+        disable_overlap_scheduler: bool = True,
+        use_max_admissible_sequences: bool = False,
         **kwargs,
     ):
         if layer_specs is not None:
@@ -14312,6 +14328,34 @@ class KVCacheManagerV2(BaseResourceManager):
             layer_sizes, attention_windows, tokens_per_block
         )
         if is_draft and fixed_cost > 0:
+            extra_slots = 0
+            if use_max_admissible_sequences:
+                if isinstance(mapping, Mapping):
+                    resident_capacity = _max_admissible_sequences(
+                        max_batch_size,
+                        mapping,
+                        is_disagg=is_disagg,
+                        disable_overlap_scheduler=disable_overlap_scheduler,
+                        gen_preemption_headroom=gen_preemption_headroom,
+                        prefetch_headroom=disagg_gen_prefetch_leases(
+                            is_disagg=is_disagg, mapping=mapping
+                        ),
+                    )
+                else:
+                    raw_pp_size = getattr(mapping, "pp_size", None)
+                    pp_size = raw_pp_size if isinstance(raw_pp_size, int) and raw_pp_size > 0 else 1
+                    needs_extra_slots = is_disagg or (
+                        not disable_overlap_scheduler and pp_size <= 1
+                    )
+                    resident_capacity = (
+                        max_batch_size * pp_size * (2 if needs_extra_slots else 1)
+                        + gen_preemption_headroom
+                    )
+                fixed_cost = (
+                    swa_size_per_request * resident_capacity
+                    + (context_size_per_token - cache_size_per_token) * max_num_tokens
+                )
+                extra_slots = 1 + min(max_batch_size, math.ceil(max_num_tokens / tokens_per_block))
             costs = [(fixed_cost, bytes_per_slot)]
             if layer_specs is not None:
                 # Explicit lifecycles can have different slot counts. Normalize
@@ -14345,7 +14389,8 @@ class KVCacheManagerV2(BaseResourceManager):
             fixed_cost = sum(
                 cost
                 if slot_bytes is None
-                else math.ceil(math.ceil(cost / slot_bytes) / resume_util) * slot_bytes
+                else math.ceil((math.ceil(cost / slot_bytes) + extra_slots) / resume_util)
+                * slot_bytes
                 for cost, slot_bytes in costs
             )
         return (
@@ -14710,7 +14755,13 @@ class KVCacheManagerV2(BaseResourceManager):
             should_commit = is_all_reusable or is_branch_point or req.context_remaining_length == 0
 
             if should_advance_history:
-                self._resize_context_history(req, kv_cache, req.context_current_position)
+                target_history = req.context_current_position
+                if self.is_draft and not self._can_publish_block_reuse:
+                    clamped_history = min(target_history, kv_cache.capacity)
+                    if clamped_history > kv_cache.history_length:
+                        self._resize_context_history(req, kv_cache, clamped_history)
+                else:
+                    self._resize_context_history(req, kv_cache, target_history)
             if should_commit:
                 self.try_commit_blocks(req)
             if req.context_remaining_length == 0:

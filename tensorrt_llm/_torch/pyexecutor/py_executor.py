@@ -7712,7 +7712,11 @@ class PyExecutor:
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Update self, draft, and cross caches after a context forward."""
         self.kv_cache_manager.update_context_resources(scheduled_batch)
-        if self.enable_joint_kv_cache_reuse:
+        if self.draft_kv_cache_manager is not None and (
+                self.enable_joint_kv_cache_reuse or
+            (isinstance(self.draft_kv_cache_manager, KVCacheManagerV2)
+             and getattr(self.draft_kv_cache_manager, "_mirror_uses_draft_view",
+                         True) is False)):
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
         cross_kv_cache_manager = self.resource_manager.get_resource_manager(
