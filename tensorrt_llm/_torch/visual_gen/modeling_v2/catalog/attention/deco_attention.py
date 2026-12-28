@@ -114,10 +114,10 @@ def _launch(
         qk=recipe.qk_dtype,
         rank=(recipe.q_channels, recipe.k_channels),
         bases=recipe.basis,
-        qk_smoothing=recipe.qk_smoothing,
+        qk_smoothing=True,
         q_sample_rate=recipe.q_sample_rate,
         k_sample_rate=recipe.k_sample_rate,
-        min_sample_rows=recipe.min_sample_rows,
+        min_sample_rows=_kernels().constants.MIN_SAMPLE_ROWS,
         key_padding_mask=key_padding_mask,
         token_tags=token_tags,
     )
@@ -132,8 +132,8 @@ class DeCoAttention(AttentionOpWrapper):
     (0 video, positive text/audio/other, negative padding). With ``[S]`` tags, the compensation
     Gram statistics and the weighted K mean that centers the K Gram are estimated from sampled
     video rows and all valid non-video rows. Video gets weight 0.7 when both groups are present.
-    ``recipe`` gives the compensation channels, the shared or separate bases, the Q/K smoothing
-    switch and the Gram budgets.
+    Fused Q/K smoothing is always enabled. ``recipe`` gives the compensation channels, the shared
+    or separate bases, and the Gram sample rates.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -168,7 +168,6 @@ class DeCoAttention(AttentionOpWrapper):
                 tokens=8448,
                 padding=(256, 0),
                 basis="separate",
-                qk_smoothing=True,
             ),
         ),
         Cell(

@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing safely centers K and equalizes\nthe per-channel token-normalized peaks of Q and K before the rotation. V is smoothed over\nblocks of keys and quantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are smoothed, Hadamard-rotated, and carry compensation channels for the\nfirst-order quantization error of the scores. The two compensation terms use one shared basis\nor two separate bases estimated from sampled Q/K rows. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
       "not": {
         "properties": {
           "qk_dtype": {
@@ -467,14 +467,6 @@
           "title": "K Sample Rate",
           "type": "number"
         },
-        "min_sample_rows": {
-          "default": 1024,
-          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix.",
-          "minimum": 1,
-          "status": "prototype",
-          "title": "Min Sample Rows",
-          "type": "integer"
-        },
         "q_channels": {
           "anyOf": [
             {
@@ -510,13 +502,6 @@
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
-        },
-        "qk_smoothing": {
-          "default": true,
-          "description": "Enable fused safe K-centering (midrange-guarded mean) followed by per-channel token-normalized peak Q/K equalization (clamped to [1/32, 32]) over a deterministic stratified 512-row draw before Hadamard rotation and quantization.",
-          "status": "prototype",
-          "title": "Qk Smoothing",
-          "type": "boolean"
         },
         "v_dtype": {
           "default": "fp8",

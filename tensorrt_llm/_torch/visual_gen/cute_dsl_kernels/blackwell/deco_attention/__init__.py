@@ -16,6 +16,7 @@
 or FP8 PV on RTX PRO 6000 (README.md)."""
 
 import math
+from typing import Literal, overload
 
 import torch
 
@@ -63,6 +64,7 @@ def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
     return x.clone(memory_format=torch.contiguous_format)
 
 
+@overload
 def run_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -72,7 +74,72 @@ def run_attention(
     qk: str | None = None,
     rank: int | tuple[int, int] | list[int] | None = None,
     bases: str = "shared",
-    qk_smoothing: bool = False,
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: Literal[False] = False,
+) -> torch.Tensor: ...
+
+
+@overload
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: Literal[True],
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: bool,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
     q_sample_rate: float = 1.0 / SAMPLE_FRAC,
     k_sample_rate: float = 1.0 / SAMPLE_FRAC,
     min_sample_rows: int = MIN_SAMPLE_ROWS,
@@ -216,7 +283,7 @@ def run_self_attention(
     qk: str | None = None,
     rank: int | tuple[int, int] | list[int] | None = None,
     bases: str = "shared",
-    qk_smoothing: bool = False,
+    qk_smoothing: bool = True,
     q_sample_rate: float = 1.0 / SAMPLE_FRAC,
     k_sample_rate: float = 1.0 / SAMPLE_FRAC,
     min_sample_rows: int = MIN_SAMPLE_ROWS,

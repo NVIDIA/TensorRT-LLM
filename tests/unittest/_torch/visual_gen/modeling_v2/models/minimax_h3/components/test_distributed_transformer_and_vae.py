@@ -98,7 +98,6 @@ def _make_model_config(
                 v_dtype="fp8",
                 q_channels=16,
                 k_sample_rate=1 / 32,
-                min_sample_rows=192,
             ),
         )
         if backend == "DECO"
