@@ -340,7 +340,15 @@ restored pools. The protobuf client separately limits a resume call to 180 secon
 If registration overruns its deadline, the worker terminates all
 ranks in the group because native registration cannot be cancelled safely.
 
-Ordinary registration uses the two-frame v6 handshake. After a remap, decode
+Ordinary registration uses the two-frame v6 handshake. A decode worker with
+`kv_transfer_timeout_ms` above 120,000 includes its timeout in rank registration.
+Upgrade context workers first because older builds reject this additional field.
+Each context worker retains unclaimed publications for at least 120 seconds
+and at least the longest local or registered transfer timeout. It retains
+cancellation evidence for at least 600 seconds and twice that timeout so a
+decode worker can request a replay after its receive deadline.
+
+After a remap, decode
 rediscovers the context endpoints and verifies each writer's instance and rank
 in its versioned refresh acknowledgement. Each destination carries the binding
 version and intended writer identity. Context checks both before submitting a

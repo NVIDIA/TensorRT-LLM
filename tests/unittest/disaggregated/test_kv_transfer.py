@@ -1911,10 +1911,10 @@ def test_receive_without_context_session_fails_after_sweep(schedule_style):
         assert sender._get_req_info(unique_rid) is not None
         assert rx_session.wait_complete(blocking=False) is None
 
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(type(sender), "_STALE_REQ_INFO_TTL_S", 0.0)
-            mp.setattr(ctx_transfer_worker, "_next_idle_req_sweep", 0.0)
-            ctx_transfer_worker.sweep_stale_req_infos()
+        with sender._peer_requests_lock:
+            sender._peer_requests_timestamps[unique_rid] -= sender._publication_ttl_s + 1
+        ctx_transfer_worker._next_idle_req_sweep = 0.0
+        ctx_transfer_worker.sweep_stale_req_infos()
         assert sender._get_req_info(unique_rid) is None
         if schedule_style == DisaggScheduleStyle.CONTEXT_FIRST:
             assert _wait_until(

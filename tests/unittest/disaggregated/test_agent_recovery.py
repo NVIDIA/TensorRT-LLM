@@ -320,7 +320,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     receiver._sender_ep_instance_map = {}
     receiver._incompatible_peers = {}
     receiver._registrations = {}
-    receiver._rank_info_timeout_s = 10
+    receiver._rank_info_timeout_s = 900.0 if late else 10.0
     receiver._rank_info_auth_key = sender._rank_info_auth_key
     receiver._dealers = {}
     receiver._sessions = {}
@@ -381,6 +381,8 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         receiver._get_sender_info(params)
     assert loaded == {"decode11": b"initial"} and not receiver._sender_ep_instance_map
     assert len(frames[0]) == 2
+    assert sender._publication_ttl_s == (900.0 if late else 120.0)
+    assert sender._retirement_ttl_s == (1800.0 if late else 600.0)
     sender._sleep_fenced = True
     assert deliver(frames[0]) == [transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
     sender._sleep_fenced = False
@@ -1583,17 +1585,33 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
     from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 
+    # GEN can publish before the orchestrator has even delivered the CTX request.
+    sender._publication_timeout_s = 300.0
+    incoming = context_request(504)
     request, cancelled = context_request(502), context_request(503)
     sender._add_req_info(502, 1, info)
+    now[0] += 122.0
+    tx.check_context_transfer_status(at_least_request_num=0)
+    assert set(sender._peer_requests) == {501, 502, 503, 504}
+    now[0] += 1.0
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            tw, "has_all_peer_req_infos_for_send", lambda rid: sender._is_req_ready(rid, 1)
+        )
+        tx.prepare_context_requests([incoming])
+    assert incoming.state.name == "CONTEXT_INIT"
+    tx._prefilling_rids.remove(504)
+    sender._remove_req_info(504)
     waiting = FCFSWaitingQueue([RequestQueueItem(502), RequestQueueItem(503)])
     tx.set_queued_request_lookup(waiting.queued_load.__contains__)
-    now[0] += sender._STALE_REQ_INFO_TTL_S + 1.0
+    now[0] += 180.0
     tx.check_context_transfer_status(at_least_request_num=0)
     assert set(sender._peer_requests) == {502, 503}
     assert set(sender._peer_requests[502]) == {0, 1}
     assert waiting.pop_request().id == 502
     assert waiting.pop_request().id == 503
     sweep.reset_mock()
+    sender._publication_timeout_s = 60.0
     tw.has_all_peer_req_infos_for_send.return_value = False
     tx.prepare_context_requests([request, cancelled])
     now[0] += sender._STALE_REQ_INFO_TTL_S + 1.0
@@ -1922,7 +1940,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     assert receiver._sleep_fenced and not receiver._sleep_tracker
 
 
-def test_parked_receiver_checks_the_original_writer_before_retirement() -> None:
+def test_parked_receiver_checks_the_original_writer_before_retirement(monkeypatch) -> None:
     receiver = object.__new__(transfer.Receiver)
     tracker = SleepWriterTracker()
     token = b"0123456789abcdef"
@@ -1964,7 +1982,11 @@ def test_parked_receiver_checks_the_original_writer_before_retirement() -> None:
     replacement._handle_cancel_session([*cancel[:-1], b"incorrect-token!"], b"new")
     replacement._handle_cancel_session([*cancel[:3], b"1", *cancel[4:]], b"new")
     replacement._messenger.send.assert_not_called()
-    replacement._handle_cancel_session(cancel, b"new")
+    with monkeypatch.context() as patch:
+        # The new writer has never learned GEN's 900-second receive deadline.
+        later = transfer.time.monotonic() + 900
+        patch.setattr(transfer.time, "monotonic", lambda: later)
+        replacement._handle_cancel_session(cancel, b"new")
     replacement._messenger.send.assert_called_once_with([b"new", *rejection])
     receiver._next_rejection_poll = 0
     dealer.try_receive.side_effect = [replacement._messenger.send.call_args.args[0][1:], None]

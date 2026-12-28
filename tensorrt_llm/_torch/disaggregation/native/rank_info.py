@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import asdict, dataclass, fields
 from operator import index
 from typing import TYPE_CHECKING, List, Optional
@@ -110,8 +111,16 @@ class RankInfo:
     # Only a sleep-enabled receiver asks each sender rank to confirm shared progress.
     shared_ucx_progress: Optional[bool] = None
     writer_challenge: Optional[bytes] = None
+    # Only sent by receivers whose deadline exceeds the normal publication lifetime.
+    receive_timeout_s: Optional[float] = None
 
     def __post_init__(self) -> None:
+        if self.receive_timeout_s is not None and (
+            type(self.receive_timeout_s) not in (int, float)
+            or not math.isfinite(self.receive_timeout_s)
+            or self.receive_timeout_s <= 0
+        ):
+            raise ValueError("Invalid KV receive timeout")
         if self.head_tp is not None:
             size, rank = self.head_tp
             self.head_tp = index(size), index(rank)
@@ -130,6 +139,8 @@ class RankInfo:
             data.pop("shared_ucx_progress")
         if self.writer_challenge is None:
             data.pop("writer_challenge")
+        if self.receive_timeout_s is None:
+            data.pop("receive_timeout_s")
         if not self.context_first_ownership:
             # Preserve the legacy wire shape for endpoints outside this profile.
             data.pop("context_first_ownership")

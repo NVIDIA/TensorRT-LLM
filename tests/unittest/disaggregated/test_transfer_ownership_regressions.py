@@ -2316,6 +2316,7 @@ def _bounce_kv_write_meta(ctx, rid, peer, *, is_last=True, expected_transfers=2)
         is_last_slice=is_last,
         kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         requires_destination_drain=True,
+        sleep_aware=False,
         agent_generation=0,
         expected_transfers=expected_transfers,
     )
@@ -5360,6 +5361,7 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publicatio
     cancel_frames = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
     if ctx is None:
         sender._sleep_fenced = publication == "sleep"
+        sender._publication_timeout_s = 900.0
         info = _bounce_publication(rid)
         frames = [MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
         if publication == "stale_binding":
@@ -5377,7 +5379,16 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publicatio
 
     receiver.send_cancel_to_senders = cancel
     sender._get_or_connect_thread_dealer = Mock(return_value=SimpleNamespace(try_send=send))
-    assert session.cancel()
+    with monkeypatch.context() as patch:
+        if ctx is None:
+            # The first cancel can arrive after an entire GEN receive budget.
+            now = time.monotonic()
+            patch.setattr(transfer_mod.time, "monotonic", lambda: now)
+            now += 601.0
+            sender.sweep_stale_req_infos()
+            now += 299.0
+            sender.sweep_stale_req_infos()
+        assert session.cancel()
     tasks.put(full)
     thread = threading.Thread(target=sender._process_task_queue, args=(0,))
     thread.start()
@@ -5430,6 +5441,7 @@ def test_bounce_pieces_after_a_session_error_settle_once_and_admit_nothing():
                 peer_rank=0,
                 peer_endpoint="0",
                 requires_destination_drain=True,
+                sleep_aware=False,
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             )
         )
@@ -5905,9 +5917,11 @@ def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("posted_members", [0, 1])
+@pytest.mark.parametrize(
+    "posted_members, interrupt", [(0, None), (1, None), (0, "legacy"), (0, "sleep")]
+)
 def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
-    monkeypatch, posted_members
+    monkeypatch, posted_members, interrupt
 ):
     rid = 151
     sender, ctx = _make_bounce_ctx(rid)
@@ -5926,6 +5940,35 @@ def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
     monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", lambda *_a, **_k: group)
     meta = _bounce_kv_write_meta(ctx, rid, 0, expected_transfers=1)
 
+    if interrupt:
+        meta.sleep_aware = interrupt == "sleep"
+        cancel = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+        if meta.sleep_aware:
+            sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+            cancel.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+
+        def fence_before_delivery(message):
+            assert _kv_result_code(message) == AgentResult.NOT_SUBMITTED
+            assert ctx.close()
+            sender._sleep_fenced = True
+            raise transfer_mod.zmq.Again()
+
+        dealer.send.side_effect = fence_before_delivery
+        with pytest.raises(transfer_mod.zmq.Again):
+            sender._deliver_kv_to_agent(meta)
+        sender._sleep_fenced = False
+        receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
+        assert session.cancel()
+        sender._handle_cancel_session(cancel)
+        tasks = sender._send_task_queues[0]
+        assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+        session.process_session_quiesced(0)
+        assert not _closes_reusably(session, rid)
+        endpoint, replay = tasks.get_nowait()
+        assert endpoint == "0" and replay == dealer.send.call_args.args[0]
+        Receiver._process_kv_agent_result(receiver, b"", replay)
+        assert _closes_reusably(session, rid)
+        return
     if posted_members:
         with pytest.raises(RuntimeError, match="createXferReq"):
             sender._deliver_kv_to_agent(meta)

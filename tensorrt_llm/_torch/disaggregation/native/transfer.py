@@ -435,6 +435,7 @@ class WriteMeta:
     transfer_groups: tuple[_TransferGroup, ...] = ()
     kv_result_report_token: bytes = b""
     requires_destination_drain: bool = False
+    sleep_aware: bool = False
     # Snapshot for this descriptor; a task's per-peer timer may be reused by a later dispatch.
     transfer_bytes: Optional[int] = None
     kv_binding_version: int = 0
@@ -998,6 +999,7 @@ class Sender(SenderBase):
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
     _MAX_DEFERRED_RESULTS = 4096
+    _publication_timeout_s = 0.0
     # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
     _fabric = None
     _sleep_fenced = False
@@ -1189,6 +1191,16 @@ class Sender(SenderBase):
             self._peer_requests.pop(unique_rid, None)
             self._peer_requests_timestamps.pop(unique_rid, None)
 
+    @property
+    def _publication_ttl_s(self) -> float:
+        return max(self._STALE_REQ_INFO_TTL_S, self._publication_timeout_s)
+
+    @property
+    def _retirement_ttl_s(self) -> float:
+        # GEN may first ask for replay at its receive deadline. Allow another
+        # transfer budget for cancellation and keep the matching fences as long.
+        return max(self._RETIRED_SESSION_TTL_S, 2 * self._publication_timeout_s)
+
     def sweep_stale_req_infos(
         self,
         prefilling: set[int] | None = None,
@@ -1208,12 +1220,12 @@ class Sender(SenderBase):
         now = time.monotonic()
         with self._sessions_lock:
             # Oldest first (see clear_session), so only expired entries are visited.
-            expired = _expired_oldest_first(self._retired_rids, now, self._RETIRED_SESSION_TTL_S)
+            expired = _expired_oldest_first(self._retired_rids, now, self._retirement_ttl_s)
             routed = getattr(self, "_routed_cancels", {})
-            expired_routed = _expired_oldest_first(routed, now, self._RETIRED_SESSION_TTL_S)
+            expired_routed = _expired_oldest_first(routed, now, self._retirement_ttl_s)
             candidate_fences = getattr(self, "_expired_publication_fences", {})
             expired_candidates = _expired_oldest_first(
-                candidate_fences, now, self._RETIRED_SESSION_TTL_S
+                candidate_fences, now, self._retirement_ttl_s
             )
             pending_rids = (
                 {marker.unique_rid for marker in getattr(self, "_pending_session_quiescence", ())}
@@ -1242,7 +1254,7 @@ class Sender(SenderBase):
                 routed.pop(rid, None)
                 self._pre_cancelled_rids.pop(rid, None)
             proofs = getattr(self, "_expired_bounce_requests", {})
-            for key in _expired_oldest_first(proofs, now, self._RETIRED_SESSION_TTL_S):
+            for key in _expired_oldest_first(proofs, now, self._retirement_ttl_s):
                 del proofs[key]
             for rid in expired:
                 if rid in pending_rids:
@@ -1251,11 +1263,12 @@ class Sender(SenderBase):
                 if rid in getattr(self, "_routed_cancels", ()):
                     self._routed_cancels.pop(rid, None)
                     self._pre_cancelled_rids.pop(rid, None)
+        ttl_s = self._publication_ttl_s
         with self._peer_requests_lock:
             stale_rids = [
                 rid
                 for rid, ts in self._peer_requests_timestamps.items()
-                if now - ts > self._STALE_REQ_INFO_TTL_S
+                if now - ts > ttl_s
                 and (not prefilling or rid not in prefilling)
                 and (is_queued is None or not is_queued(rid))
             ]
@@ -1301,7 +1314,7 @@ class Sender(SenderBase):
         logger.warning(
             f"KV transfer request rid={info.unique_rid} from receiver "
             f"{info.instance_name} rank {info.instance_rank} has no TxSession on this "
-            f"rank after {self._STALE_REQ_INFO_TTL_S:.0f}s; failing it"
+            f"rank after {self._publication_ttl_s:.0f}s; failing it"
         )
         self._send_failed_result_to_receiver(info, defer_to_worker=True)
 
@@ -1327,7 +1340,19 @@ class Sender(SenderBase):
             )
         )
 
-    def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
+    def _send_peer_no_submission(self, write_meta: WriteMeta, aux_failure: Optional[bool]) -> None:
+        if aux_failure is None:
+            return
+        # The peer is already marked settled. A sleep fence can interrupt either send.
+        self._save_bounce_result(
+            write_meta.unique_rid,
+            write_meta.peer_rank,
+            write_meta.receiver_slice_id,
+            write_meta.kv_result_report_token,
+            write_meta.sleep_aware,
+        )
+        if aux_failure:
+            self._send_aux_failed(write_meta)
         self._get_result_dealer(write_meta.peer_endpoint).send(
             self._no_submission_msg(
                 write_meta.unique_rid,
@@ -1335,13 +1360,6 @@ class Sender(SenderBase):
                 write_meta.kv_result_report_token,
             )
         )
-
-    def _send_peer_no_submission(self, write_meta: WriteMeta, aux_failure: Optional[bool]) -> None:
-        if aux_failure is None:
-            return
-        if aux_failure:
-            self._send_aux_failed(write_meta)
-        self._send_kv_no_submission(write_meta)
 
     def _settle_peer_after_aux(self, session: "TxSession", peer_rank: int) -> None:
         """Settle a peer whose in-flight auxiliary write deferred its KV settlement."""
@@ -1370,20 +1388,26 @@ class Sender(SenderBase):
             )
         elif session is None:
             # A retired session settled its idle peers; repeating is harmless.
-            self._send_kv_no_submission(write_meta)
+            self._send_peer_no_submission(write_meta, False)
 
     def _remember_bounce_settlement(self, info: RecvReqInfo) -> None:
-        """Preserve the result for a routed cancel if the worker's backlog fills."""
+        self._save_bounce_result(
+            info.unique_rid,
+            info.instance_rank,
+            info.slice_id or 0,
+            info.kv_result_report_token,
+            info.sleep_aware,
+        )
+
+    def _save_bounce_result(
+        self, rid: int, peer_rank: int, slice_id: int, token: bytes, sleep_aware: bool
+    ) -> None:
+        """Keep the publication's terminal result replayable if delivery is interrupted."""
+        # Legacy cancels carry only the request ID and rank.
+        key = (rid, peer_rank, token if sleep_aware else None)
         with self._sessions_lock:
-            # Legacy cancels carry only the request ID and rank.
-            token = info.kv_result_report_token if info.sleep_aware else None
-            key = (info.unique_rid, info.instance_rank, token)
             self._expired_bounce_requests.pop(key, None)
-            self._expired_bounce_requests[key] = (
-                time.monotonic(),
-                info.slice_id or 0,
-                info.kv_result_report_token,
-            )
+            self._expired_bounce_requests[key] = (time.monotonic(), slice_id, token)
 
     def _send_no_submission(self, info: RecvReqInfo, *, terminal: bool = True) -> None:
         if info.wants_no_submission_result:
@@ -2396,7 +2420,7 @@ class Sender(SenderBase):
                             )
                             continue
                         retries.setdefault(endpoint, OrderedDict())[frames] = (
-                            time.monotonic() + self._RETIRED_SESSION_TTL_S
+                            time.monotonic() + self._retirement_ttl_s
                         )
                         pending_count += 1
                     continue
@@ -3253,6 +3277,7 @@ class Sender(SenderBase):
             kv_result_report_token=req_info.kv_result_report_token,
             kv_binding_version=getattr(req_info, "kv_binding_version", 0),
             requires_destination_drain=req_info.wants_no_submission_result,
+            sleep_aware=req_info.sleep_aware,
             transfer_bytes=transfer_bytes,
         )
 
@@ -3572,6 +3597,9 @@ class Sender(SenderBase):
                 self._note_peer_heard(agent_name)
                 try:
                     self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+                    # Replacing a peer must not shorten the lifetime of its earlier proofs.
+                    if (timeout_s := getattr(ri, "receive_timeout_s", None)) is not None:
+                        self._publication_timeout_s = max(self._publication_timeout_s, timeout_s)
                 except ValueError:
                     reply = MessageType.REGISTER_RANK_INFO_ERROR
                     raise
@@ -3656,7 +3684,7 @@ class Sender(SenderBase):
     @cached_property
     def _writer_rejections(
         self,
-    ) -> OrderedDict[tuple[bytes, bytes, int, int, bytes], tuple[float, list[bytes]]]:
+    ) -> OrderedDict[tuple[bytes, bytes, int, int, bytes], list[bytes]]:
         """Listener-only replies for publications addressed to a different writer."""
         return OrderedDict()
 
@@ -3668,9 +3696,8 @@ class Sender(SenderBase):
             key = (message[4], message[2], int(message[3]), unique_rid, token)
             rejected = self._writer_rejections.get(key)
             if rejected is not None:
-                expires, reply = rejected
-                if send_id is not None and time.monotonic() < expires:
-                    self._messenger.send([send_id, *reply])
+                if send_id is not None:
+                    self._messenger.send([send_id, *rejected])
                 return
             # Only the instance that accepted REQUEST_DATA can attest to its drain.
             if message[4] != self._registrar.self_rank_info.instance_name.encode():
@@ -3862,7 +3889,9 @@ class Sender(SenderBase):
                     info.kv_result_report_token,
                 )
                 replies = self._writer_rejections
-                replies[key] = (time.monotonic() + self._RETIRED_SESSION_TTL_S, rejection)
+                # A replacement has no registered receive deadline. Bound the
+                # exact-token reply cache by count, independent of local timeouts.
+                replies[key] = rejection
                 replies.move_to_end(key)
                 if len(replies) > self._MAX_DEFERRED_RESULTS:
                     replies.popitem(last=False)
@@ -5343,6 +5372,7 @@ class Receiver(ReceiverBase):
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
     _kv_binding_version = 0
+    _rank_info_timeout_s = _FALLBACK_TX_OVERALL_TIMEOUT_S
     _sleep_tracker: SleepWriterTracker | None = None
     _reap_at: float | None = None
     _sleep_fenced = False
@@ -6017,6 +6047,8 @@ class Receiver(ReceiverBase):
                 # A missing ACK does not imply that CTX missed the previous descriptor.
                 version = generation[1]
                 local_info = self._registrar.self_rank_info
+                if self._rank_info_timeout_s > Sender._STALE_REQ_INFO_TTL_S:
+                    local_info = replace(local_info, receive_timeout_s=self._rank_info_timeout_s)
                 challenge = None
                 if self._sleep_tracker is not None:
                     challenge = secrets.token_bytes(_RANK_INFO_NONCE_BYTES)
@@ -8465,6 +8497,7 @@ class TransferWorker:
                 rank_info_auth_key=self._rank_info_auth_key,
             )
             self._sender._shared_ucx_progress = self._config.agent_num_threads == 0
+            self._sender._publication_timeout_s = self._config.tx_overall_timeout_s or 0.0
             self._receiver = Receiver(
                 self._peer_registrar,
                 self._agent,
