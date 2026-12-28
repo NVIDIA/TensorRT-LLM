@@ -8205,17 +8205,36 @@ class PyExecutor:
             # every rank.
             self._adp_post_schedule_exchange(scheduled_batch)
 
-        self.num_scheduled_requests = scheduled_batch.batch_size
-        self.num_dummy_requests = sum(1 for r in scheduled_batch.all_requests()
-                                      if r.is_attention_dp_dummy)
-        self.num_unscheduled_requests = (len(self.active_requests) -
-                                         scheduled_batch.batch_size)
+        PyExecutor._record_scheduled_request_counts(self, scheduled_batch)
         logger.debug(
             f'has {len(self.active_requests)} active_requests, '
             f'scheduled {scheduled_batch.num_encoder_requests} encoder requests, '
             f'{scheduled_batch.num_context_requests} context requests and '
             f'{scheduled_batch.num_generation_requests} generation requests')
         return scheduled_batch, iter_stats
+
+    def _record_scheduled_request_counts(
+            self, scheduled_batch: ScheduledRequests) -> None:
+        self.num_scheduled_requests = scheduled_batch.batch_size
+        self.num_dummy_requests = sum(1 for r in scheduled_batch.all_requests()
+                                      if r.is_attention_dp_dummy)
+        self.num_unscheduled_requests = (len(self.active_requests) -
+                                         scheduled_batch.batch_size)
+
+    @staticmethod
+    def _filter_scheduled_batch(scheduled_batch: ScheduledRequests,
+                                keep: Callable[[LlmRequest], bool]) -> None:
+        scheduled_batch.encoder_requests = [
+            r for r in scheduled_batch.encoder_requests if keep(r)
+        ]
+        scheduled_batch.reset_context_requests(
+            [r for r in scheduled_batch.context_requests if keep(r)])
+        scheduled_batch.generation_requests = [
+            r for r in scheduled_batch.generation_requests if keep(r)
+        ]
+        scheduled_batch.recompute_paused_requests = [
+            r for r in scheduled_batch.recompute_paused_requests if keep(r)
+        ]
 
     def _release_unused_connector_reservations(
             self, scheduled_batch: Optional[ScheduledRequests] = None) -> None:
@@ -9703,6 +9722,63 @@ class PyExecutor:
             logger.error(f"Encountered an error in decode: {error_msg}")
             self._handle_errors(error_msg)
 
+    def _maybe_retire_ready_context_batch(
+            self, scheduled_batch: ScheduledRequests) -> bool:
+        """Retire an already-completed context batch before another context step.
+
+        In the overlap loop, a host-bound eager context step can finish on the
+        GPU before the next iteration launches. When the scheduled next batch
+        also contains context requests, holding a completed context-only
+        ``previous_batch`` across the second ``_forward_step`` delays its
+        first-token responses by the host duration of the second prefill
+        without hiding GPU work.
+
+        Returns True when ``previous_batch`` was retired and
+        ``scheduled_batch`` was revalidated against live active requests.
+        """
+        if (not scheduled_batch.context_requests
+                or getattr(scheduled_batch, "paused_requests", None)
+                or getattr(scheduled_batch, "recompute_paused_requests", None)):
+            return False
+        batch = getattr(self, "previous_batch", None)
+        if batch is None or getattr(batch, "multistep_prefix", ()):
+            return False
+        if (getattr(self, "disable_overlap_scheduler", False)
+                or self._dist_size(self.dist, "world_size") > 1
+                or getattr(self, "enable_attention_dp", False)
+                or getattr(self, "kv_cache_transceiver", None) is not None
+                or getattr(self, "kv_connector_manager", None) is not None):
+            return False
+        prev_scheduled = batch.scheduled_requests
+        if prev_scheduled.generation_requests:
+            return False
+        prev_ctx = prev_scheduled.context_requests
+        if not prev_ctx or any(r.is_context_init_state for r in prev_ctx):
+            return False
+        if not any(
+                r.streaming or r.state == LlmRequestState.GENERATION_TO_COMPLETE
+                for r in prev_ctx):
+            return False
+        sample_state = batch.sample_state
+        sampler_event = (sample_state.sampler_event
+                         if sample_state is not None else None)
+        if (sampler_event is None or not hasattr(sampler_event, "is_ready")
+                or not sampler_event.is_ready()):
+            return False
+        self._retire_inflight_batch_for_control()
+        self._flush_staged_responses()
+        if (getattr(self, "_defer_generation_only_release", False)
+                and self.kv_cache_manager is not None):
+            self.kv_cache_manager.flush_deferred_closes()
+        active_ids = {id(r) for r in self.active_requests}
+
+        def _is_live(r: LlmRequest) -> bool:
+            return not r.is_finished and id(r) in active_ids
+
+        PyExecutor._filter_scheduled_batch(scheduled_batch, _is_live)
+        PyExecutor._record_scheduled_request_counts(self, scheduled_batch)
+        return True
+
     def _retire_inflight_batch_for_control(self) -> None:
         """Retire the overlap loop's in-flight batch before a control action fires.
 
@@ -10692,11 +10768,19 @@ class PyExecutor:
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
 
+                retired_prev = False
+                if can_queue:
+                    retired_prev = self._maybe_retire_ready_context_batch(
+                        scheduled_batch)
+                    if retired_prev:
+                        can_queue, can_queue_this_rank = self._can_queue(
+                            scheduled_batch)
+
                 if can_queue:
                     self._prepare_disagg_gen_transmission_complete(
                         scheduled_batch)
 
-                    if multistep is None:
+                    if multistep is None or retired_prev:
                         self._handle_dynamic_draft_len(scheduled_batch)
 
                     # The generation requests that do not have batch_idx
@@ -11093,8 +11177,15 @@ class PyExecutor:
         self._handle_canceled_requests()
         # Skip iter-1 emission when `_emit_first_token_responses` already
         # handled it.
-        finished_requests = self._handle_responses(
-            emit_first_iter=not self.enable_early_first_token_response)
+        include_latest_logits = (current_batch is None and getattr(
+            self, "should_exclude_last_generation_logits", False))
+        if include_latest_logits:
+            finished_requests = self._handle_responses(
+                emit_first_iter=not self.enable_early_first_token_response,
+                include_latest_logits=True)
+        else:
+            finished_requests = self._handle_responses(
+                emit_first_iter=not self.enable_early_first_token_response)
         attn_metadata = self.model_engine.attn_metadata
         kv_cache_dtype_byte_size = self.model_engine.kv_cache_dtype_byte_size
         self.resource_manager.update_resources(
@@ -13827,15 +13918,8 @@ class PyExecutor:
             if req.py_request_id in failed_ids
         ]
 
-        def surviving(rows):
-            return [req for req in rows if req.py_request_id not in failed_ids]
-
-        batch = scheduled_batch
-        batch.encoder_requests = surviving(batch.encoder_requests)
-        batch.reset_context_requests(surviving(batch.context_requests))
-        batch.generation_requests = surviving(batch.generation_requests)
-        batch.recompute_paused_requests = surviving(
-            batch.recompute_paused_requests)
+        PyExecutor._filter_scheduled_batch(
+            scheduled_batch, lambda req: req.py_request_id not in failed_ids)
         self._handle_errors(
             "KV cache admission made no progress within the scheduler limit",
             requests=failed,
@@ -17023,21 +17107,35 @@ class PyExecutor:
         return decoding_iter % self.stream_interval == 0
 
     def _create_request_response(
-            self, request: LlmRequest,
-            gpu_times_cache: Dict[tuple, tuple]) -> Optional[LlmResponse]:
+            self,
+            request: LlmRequest,
+            gpu_times_cache: Dict[tuple, tuple],
+            *,
+            include_latest_logits: bool = False) -> Optional[LlmResponse]:
         """Create ``request``'s response for ``_handle_responses`` and the
         first-token finish, with the fields both attach."""
         if request.return_perf_metrics:
             # Response creation may finalize and copy scalar ctx GPU totals.
             self.perf_manager.compute_batch_gpu_times(
                 [request], gpu_times_cache=gpu_times_cache)
-        return prepare_response(request)
+        unexclude_latest = (include_latest_logits
+                            and request.py_return_generation_logits)
+        if unexclude_latest and not request.streaming and request.is_finished:
+            # No overlapping forward appended an extra logits row, so keep
+            # every stored row in the final non-streaming snapshot.
+            request.set_exclude_last_generation_logits(False)
+        return prepare_response(
+            request,
+            include_latest_logits=unexclude_latest and request.streaming,
+        )
 
     @nvtx_range("_handle_responses")
     @record_workflow_scope("trtllm::handle_responses")
     def _handle_responses(self,
                           emit_first_iter: bool = True,
-                          handled_inflight_ids: Optional[Iterable[int]] = None):
+                          handled_inflight_ids: Optional[Iterable[int]] = None,
+                          *,
+                          include_latest_logits: bool = False):
         """Publish ready responses and retire completed requests.
 
         Args:
@@ -17174,7 +17272,9 @@ class PyExecutor:
                 should_emit = False
             if should_emit:
                 response = self._create_request_response(
-                    request, gpu_times_cache)
+                    request,
+                    gpu_times_cache,
+                    include_latest_logits=include_latest_logits)
                 if response:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True

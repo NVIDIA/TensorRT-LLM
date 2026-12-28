@@ -8547,3 +8547,549 @@ def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
     now[0] = 100.0 + 3.0 * interval
     assert sampler.get() == 900
     assert calls == 3
+
+
+class _StubCudaEvent:
+    def __init__(self, ready: bool) -> None:
+        self._ready = ready
+
+    def query(self) -> bool:
+        return self._ready
+
+    def synchronize(self) -> None:
+        self._ready = True
+
+
+def test_sampler_event_is_ready_checks_all_completion_handles() -> None:
+    """SamplerEvent.is_ready requires cuda_event, side_stream_event, and worker futures."""
+    from concurrent import futures as cf
+
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+
+    done_future: cf.Future[None] = cf.Future()
+    done_future.set_result(None)
+    pending_future: cf.Future[None] = cf.Future()
+
+    assert SamplerEvent(cuda_event=_StubCudaEvent(True)).is_ready() is True
+    assert SamplerEvent(cuda_event=_StubCudaEvent(False)).is_ready() is False
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            side_stream_event=_StubCudaEvent(False),
+        ).is_ready()
+        is False
+    )
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            side_stream_event=_StubCudaEvent(True),
+            worker_futures=[done_future],
+        ).is_ready()
+        is True
+    )
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            worker_futures=[done_future, pending_future],
+        ).is_ready()
+        is False
+    )
+
+
+def _one_hot_logits(token_id: int, vocab_size: int = 32) -> torch.Tensor:
+    logits = torch.zeros((1, 1, vocab_size), dtype=torch.float32)
+    logits[0, 0, token_id] = 10.0
+    return logits
+
+
+def _make_logits_request(
+    request_id: int,
+    *,
+    max_new_tokens: int,
+    streaming: bool,
+    end_id: int = 31,
+    num_return_sequences: int = 1,
+) -> LlmRequest:
+    sampling_config = SamplingConfig(1)
+    sampling_config.num_return_sequences = num_return_sequences
+    return LlmRequest(
+        request_id=request_id,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[1, 2, 3, 4],
+        sampling_config=sampling_config,
+        is_streaming=streaming,
+        end_id=end_id,
+        return_generation_logits=True,
+        return_logits_device_memory=False,
+        exclude_last_generation_logits=True,
+        use_chunked_generation_logits=False,
+    )
+
+
+def _make_overlap_logits_executor(
+    *,
+    world_size: int = 1,
+    enable_batch_waiting: bool = False,
+) -> PyExecutor:
+    """Build a minimal overlap PyExecutor on top of make_partial_executor,
+    keeping retirement, error/group teardown, response/logits building,
+    cancellation, termination, and launch gating real."""
+    profiler = MagicMock()
+    profiler.__enter__.return_value = Mock()
+    perf_manager = MagicMock(enabled=False)
+    perf_manager.create_timing_events.return_value = (None, None, None)
+    perf_manager.record_perf_events.return_value = nullcontext()
+    ex = make_partial_executor(
+        dist=types.SimpleNamespace(
+            rank=0,
+            world_size=world_size,
+            pp_size=1,
+            cp_size=1,
+            tp_size=world_size,
+            cp_config={},
+            mapping=types.SimpleNamespace(tp_group=[0]),
+        ),
+        model_engine=MagicMock(
+            is_spec_decode=False,
+            attn_metadata=None,
+            kv_cache_dtype_byte_size=2,
+            route_capture=None,
+            cuda_graph_runner=None,
+        ),
+        kv_cache_manager=MagicMock(),
+        perf_manager=perf_manager,
+        hang_detector=MagicMock(),
+        _profiler=Mock(return_value=profiler),
+        _error_budget=Mock(),
+        _fatal_error=None,
+        _transfer_owns_request_blocks=Mock(return_value=False),
+        disable_overlap_scheduler=False,
+        should_exclude_last_generation_logits=True,
+        enable_early_first_token_response=False,
+        enable_iter_perf_stats=False,
+        enable_kv_cache_events=False,
+        enable_batch_waiting=enable_batch_waiting,
+        **{
+            name: None
+            for name in (
+                "dense_dwdp_manager",
+                "drafter",
+                "speculation_gate",
+                "guided_decoder",
+                "capturable_guided_decoder",
+                "_executor_events",
+                "_multistep",
+                "_r0_io_gate",
+                "_merged_transfer_flush",
+            )
+        },
+        **{
+            name: False
+            for name in (
+                "_defer_generation_only_release",
+                "_resource_governor_enabled",
+                "_packed_sync_enabled",
+                "_stage_timing",
+                "_stage_responses_enabled",
+                "client_io_during_gpu_wait",
+                "_fetch_may_block",
+                "_event_loop_completed",
+                "is_shutdown",
+                "_stagger_stream_interval",
+                "force_terminate_ctx_for_partial_reuse",
+                "has_previous_draft_tokens",
+            )
+        },
+        _staged_responses=[],
+        _staged_retirements=[],
+        _loop_iteration=0,
+        _staged_at=0,
+        _intake_window=threading.Event(),
+        _intake_window_started=0.0,
+        iter_counter=0,
+        num_scheduled_requests=0,
+        num_dummy_requests=0,
+        num_unscheduled_requests=0,
+        stream_interval=1,
+        first_content_emit_iters=1,
+        control_requests=[],
+    )
+    ex._init_batch_wait_stats()
+    for name in (
+        "_overlap_loop_stream_scope",
+        "_postlaunch_admission_scope",
+        "_step_scope",
+    ):
+        setattr(ex, name, lambda *a, **k: nullcontext())
+    for name in (
+        "_wait_for_model_engine_input_copy",
+        "_run_postlaunch_admission",
+        "_commit_kv_cache_stats",
+        "_report_unprocessed_context",
+        "_send_kv_async",
+        "_flush_iter_stats_synced",
+        "_adp_clear_packed_sync_state",
+        "_maybe_prefetch_next_iter_mm_encoders",
+        "_handle_dynamic_draft_len",
+        "_pause_requests",
+        "_finalize_adp_dummy_allocation",
+        "_revert_unexecuted_alloc",
+        "_release_unused_connector_reservations",
+    ):
+        setattr(ex, name, lambda *a, **k: None)
+    ex._check_benchmark_disagg_gate = lambda batch, cf: (cf, False)
+    ex._take_capturable_guided_failures = lambda batch: []
+    return ex
+
+
+def _make_prev_context_batch(
+    req: LlmRequest,
+    *,
+    ready: bool = True,
+    finish_prefill: bool = True,
+    nonfinite: bool = False,
+) -> types.SimpleNamespace:
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+
+    prev_sched = ScheduledRequests()
+    if finish_prefill:
+        prev_sched.append_context_request(req)
+        req.move_to_next_context_chunk()
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        req.py_result.append_generation_logits(_one_hot_logits(11))
+    else:
+        # Genuine partial prompt chunk: stays in CONTEXT_INIT with no sampled logits.
+        req.context_chunk_size = 2
+        assert not req.is_last_context_chunk
+        prev_sched.append_context_request(req)
+        assert prev_sched.context_requests_chunking == [req]
+        assert prev_sched.context_requests_last_chunk == []
+        req.move_to_next_context_chunk()
+        assert req.is_context_init_state
+    return types.SimpleNamespace(
+        scheduled_requests=prev_sched,
+        sample_state=SampleState(
+            requests=[req],
+            device=None,
+            sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(ready)),
+            nonfinite_requests=[req] if nonfinite else [],
+        ),
+        multistep_prefix=(),
+    )
+
+
+def _run_single_overlap_step(
+    ex: PyExecutor,
+    next_batch: ScheduledRequests,
+    *,
+    on_prepare=None,
+    on_forward=None,
+    on_update=None,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+
+    step_calls = 0
+
+    def fake_prepare(*, defer_gen_receives: bool = False):
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            ex.num_scheduled_requests = next_batch.batch_size
+            ex.num_dummy_requests = 0
+            ex.num_unscheduled_requests = len(ex.active_requests) - next_batch.batch_size
+            return next_batch, None
+        return None, None
+
+    if on_prepare is not None:
+        ex.resource_manager.prepare_resources.side_effect = on_prepare
+    ex._prepare_and_schedule_batch = fake_prepare
+    ex._forward_step = (
+        (lambda batch, prev: (on_forward(batch), {"batch": batch})[1])
+        if on_forward is not None
+        else (lambda batch, prev: {"batch": batch})
+    )
+    ex._sample_async = lambda batch, outputs: SampleState(
+        requests=batch.all_requests(),
+        device=None,
+        sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(True)),
+    )
+    ex._update_requests = on_update or (lambda state: None)
+    ex._update_request_states = lambda batch: None
+    PyExecutor._executor_loop_overlap(ex)
+
+
+@pytest.mark.parametrize(
+    ("req1_end_id", "expected_req1_tokens"),
+    [(31, [11, 12, 13]), (11, [11])],
+    ids=["multi_token", "unexpected_end_id_stop"],
+)
+def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
+    monkeypatch: pytest.MonkeyPatch,
+    req1_end_id: int,
+    expected_req1_tokens: list[int],
+) -> None:
+    """Retiring a ready context batch before a back-to-back prefill delivers its first token
+    before the second forward, drops an unexpectedly ended request from the scheduled decode
+    list, and keeps every streamed token paired with its generation logits."""
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor()
+    req1 = _make_logits_request(1, max_new_tokens=3, streaming=True, end_id=req1_end_id)
+    req2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+    token_plan = {1: expected_req1_tokens, 2: [21, 22, 23]}
+    next_idx = {1: 0, 2: 0}
+    step_no = 0
+    forward_calls = 0
+    req1_delivered_before_step2_fwd = False
+    req1_terminated_before_step2_fwd = False
+    step2_gen_ids_at_fwd: list[int] = []
+
+    def fake_prepare(*, defer_gen_receives: bool = False):
+        nonlocal step_no
+        step_no += 1
+        batch = ScheduledRequests()
+        if step_no == 1:
+            ex.active_requests = [req1]
+            batch.append_context_request(req1)
+        elif step_no == 2:
+            # req1 has max_new_tokens=3, so after prefill it is GENERATION_IN_PROGRESS
+            # and legitimately scheduled for generation alongside req2's prefill.
+            ex.active_requests.append(req2)
+            batch.append_context_request(req2)
+            batch.append_generation_request(req1)
+        elif step_no == 3:
+            if not req1.is_finished:
+                batch.append_generation_request(req1)
+            batch.append_generation_request(req2)
+        elif step_no == 4:
+            batch.append_generation_request(req2)
+        elif step_no == 5:
+            return batch, None
+        else:
+            return None, None
+        return batch, None
+
+    def fake_forward(scheduled_batch: ScheduledRequests, prev_tensors_device):
+        nonlocal forward_calls, req1_delivered_before_step2_fwd, req1_terminated_before_step2_fwd
+        forward_calls += 1
+        if forward_calls == 2:
+            req1_delivered_before_step2_fwd = len(ex._response_channel.responses.get(1, [])) == 1
+            req1_terminated_before_step2_fwd = req1.py_request_terminated
+            step2_gen_ids_at_fwd.extend(
+                r.py_request_id for r in scheduled_batch.generation_requests
+            )
+        return {"batch": scheduled_batch}
+
+    def fake_sample(scheduled_batch: ScheduledRequests, batch_outputs):
+        sampled: list[tuple[LlmRequest, int]] = []
+        for req in scheduled_batch.all_requests():
+            if req.state == LlmRequestState.GENERATION_COMPLETE:
+                req.set_exclude_last_generation_logits(False)
+                continue
+            rid = req.py_request_id
+            tok = token_plan[rid][next_idx[rid]]
+            next_idx[rid] += 1
+            req.py_result.append_generation_logits(_one_hot_logits(tok))
+            sampled.append((req, tok))
+        return types.SimpleNamespace(
+            requests=[req for req, _ in sampled],
+            nonfinite_requests=[],
+            sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(True)),
+            device=None,
+            sampled=sampled,
+        )
+
+    def fake_update(sample_state):
+        for req, tok in sample_state.sampled:
+            req.add_new_token(tok, 0)
+            req.py_decoding_iter += 1
+            if (
+                tok == req.py_end_id
+                or req.get_num_tokens(0) - req.orig_prompt_len >= req.max_new_tokens
+            ):
+                req.state = LlmRequestState.GENERATION_COMPLETE
+
+    ex._prepare_and_schedule_batch = fake_prepare
+    ex._forward_step = fake_forward
+    ex._sample_async = fake_sample
+    ex._update_requests = fake_update
+
+    PyExecutor._executor_loop_overlap(ex)
+
+    stopped_on_first = req1_end_id == 11
+    assert req1_delivered_before_step2_fwd is True
+    assert req1_terminated_before_step2_fwd is stopped_on_first
+    assert step2_gen_ids_at_fwd == ([] if stopped_on_first else [1])
+    for rid, expected_tokens in token_plan.items():
+        responses = ex._response_channel.responses[rid]
+        assert len(responses) == len(expected_tokens)
+        emitted: list[int] = []
+        for i, resp in enumerate(responses):
+            chunk_tokens = list(resp.result.get_result().output_token_ids[0])
+            logits = resp.result.generation_logits
+            assert logits is not None and logits.shape == (1, 1, 32)
+            assert torch.argmax(logits[0], dim=-1).tolist() == chunk_tokens
+            emitted.extend(chunk_tokens)
+            assert resp.result.is_final is (i == len(expected_tokens) - 1)
+        assert emitted == expected_tokens
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two_sequence_nonfinite_sibling",
+        "all_scheduled_invalidated",
+        "pending_cancel_in_scheduled_context",
+    ],
+)
+def test_overlap_early_retirement_revalidates_invalidated_scheduled_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Early retirement removes requests terminated by group errors or cancellation
+    from the scheduled batch, updates scheduled counts, and skips launch if empty."""
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor()
+    seq1 = _make_logits_request(
+        1,
+        max_new_tokens=3,
+        streaming=True,
+        num_return_sequences=1 if case == "pending_cancel_in_scheduled_context" else 2,
+    )
+    if case == "pending_cancel_in_scheduled_context":
+        seq2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+        ex.canceled_req_ids = [2]
+    else:
+        seq1.create_child_request(2)
+        seq2 = seq1.child_requests[0]
+    req3 = (
+        _make_logits_request(3, max_new_tokens=3, streaming=True)
+        if case == "two_sequence_nonfinite_sibling"
+        else None
+    )
+    prev_batch = _make_prev_context_batch(
+        seq1, nonfinite=(case != "pending_cancel_in_scheduled_context")
+    )
+    ex.previous_batch = prev_batch
+    ex.active_requests = [seq1, seq2] + ([req3] if req3 is not None else [])
+
+    next_batch = ScheduledRequests()
+    next_batch.append_context_request(seq2)
+    if req3 is not None:
+        next_batch.append_context_request(req3)
+    next_batch.append_generation_request(seq1)
+
+    prepared_ids: list[set[int]] = []
+    forwarded_ids: list[set[int]] = []
+    req1_delivered_before_prepare = False
+
+    def record_prepare(batch: ScheduledRequests) -> None:
+        nonlocal req1_delivered_before_prepare
+        req1_delivered_before_prepare = len(ex._response_channel.responses.get(1, [])) == 1
+        for req in batch.context_requests:
+            assert not req.is_finished
+            assert req.context_chunk_size > 0
+        for req in batch.generation_requests:
+            assert not req.is_finished
+        prepared_ids.append({r.py_request_id for r in batch.all_requests()})
+
+    def fake_update(sample_state):
+        if (
+            sample_state is prev_batch.sample_state
+            and case == "pending_cancel_in_scheduled_context"
+        ):
+            seq1.add_new_token(11, 0)
+            seq1.py_decoding_iter += 1
+
+    _run_single_overlap_step(
+        ex,
+        next_batch,
+        on_prepare=record_prepare,
+        on_forward=lambda b: forwarded_ids.append({r.py_request_id for r in b.all_requests()}),
+        on_update=fake_update,
+    )
+
+    assert seq2.is_finished and seq2.py_request_terminated
+    assert ex.num_dummy_requests == 0
+    assert ex.num_unscheduled_requests == 0
+    if case == "two_sequence_nonfinite_sibling":
+        assert seq1.is_finished and seq1.py_request_terminated
+        assert prepared_ids == [{3}] and forwarded_ids == [{3}]
+        assert ex.num_scheduled_requests == 1
+        resps = ex._response_channel.responses[1]
+        assert len(resps) == 1 and resps[0].error_msg == NONFINITE_LOGITS_ERROR
+    elif case == "all_scheduled_invalidated":
+        assert seq1.is_finished and seq1.py_request_terminated
+        assert prepared_ids == [] and forwarded_ids == []
+        assert ex.num_scheduled_requests == 0
+        resps = ex._response_channel.responses[1]
+        assert len(resps) == 1 and resps[0].error_msg == NONFINITE_LOGITS_ERROR
+    else:
+        assert not seq1.is_finished
+        assert req1_delivered_before_prepare is True
+        assert prepared_ids == [{1}] and forwarded_ids == [{1}]
+        assert ex.num_scheduled_requests == 1
+        assert len(ex._response_channel.responses[1]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "batch_wait_defers_context",
+        "unfinished_non_streaming",
+        "gpu_busy",
+        "intermediate_chunk",
+        "multi_rank",
+    ],
+)
+def test_overlap_keeps_inflight_context_batch_when_not_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Do not retire previous_batch when batch waiting defers context, previous_batch is
+    unfinished non-streaming, GPU is busy, chunking is incomplete, or world_size > 1."""
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor(
+        world_size=2 if case == "multi_rank" else 1,
+        enable_batch_waiting=(case == "batch_wait_defers_context"),
+    )
+    req1 = _make_logits_request(1, max_new_tokens=3, streaming=(case != "unfinished_non_streaming"))
+    req2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+    prev_batch = _make_prev_context_batch(
+        req1,
+        ready=(case != "gpu_busy"),
+        finish_prefill=(case != "intermediate_chunk"),
+    )
+    ex.previous_batch = prev_batch
+    ex.active_requests = [req1, req2]
+
+    next_batch = ScheduledRequests()
+    if case == "batch_wait_defers_context":
+        ex.batch_wait_timeout_iters = 3
+        ex.batch_wait_max_tokens_ratio = 1.0
+        assert ex._waiting_requests([req2], [req1]) == []
+        next_batch.append_generation_request(req1)
+    else:
+        next_batch.append_context_request(req2)
+        if case != "intermediate_chunk":
+            next_batch.append_generation_request(req1)
+
+    observed_at_forward: list[tuple[bool, bool, bool]] = []
+
+    def record_forward(batch: ScheduledRequests) -> None:
+        # Accessing req2.context_chunk_size verifies req2 is still in CONTEXT_INIT (not terminated).
+        if batch.context_requests:
+            assert batch.context_requests[0].context_chunk_size > 0
+        observed_at_forward.append(
+            (
+                ex.previous_batch is prev_batch,
+                req2.is_finished,
+                req2.py_request_terminated,
+            )
+        )
+
+    _run_single_overlap_step(ex, next_batch, on_forward=record_forward)
+
+    assert observed_at_forward == [(True, False, False)]
+    assert ex._response_channel.responses.get(1, []) == []
