@@ -3221,19 +3221,19 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         # host copy rather than a device one removes a full round trip:
         # ``check_video_safety`` moves to CPU internally and returns on the
         # input tensor's device.
-        video = host_output
+        output_video = host_output
         if self.rank == 0 and use_guardrails and self.safety_checker is not None:
             with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
-                video = check_video_safety(video, self.safety_checker)
+                output_video = check_video_safety(output_video, self.safety_checker)
         # Back to the device the other pipelines hand back, now that denoising
         # has released its working set.
-        if video is not None:
-            video = video.to(self.device)
+        if output_video is not None:
+            output_video = output_video.to(self.device)
 
         timer.mark_end()
         return timer.fill(
             PipelineOutput(
-                video=video,
+                video=output_video,
                 frame_rate=frame_rate,
             )
         )

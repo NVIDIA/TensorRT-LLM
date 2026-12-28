@@ -75,11 +75,31 @@ constexpr int kKeepaliveMinRecvPingIntervalWithoutDataMs = 5000;
 constexpr int kHttp2MaxPingStrikes = 16;
 // Reserve concurrent HTTP/2 stream headroom above maxSessions for ControlService and health RPCs.
 constexpr uint64_t kControlRpcStreamHeadroom = 64U;
+// Cap unary control request copy/parse size and default concurrent control reactors. Transport-level
+// reassembly still shares maxReceiveMessageBytes, bounded by maxConcurrentControlRpcs and controlRpcTimeoutMs.
+constexpr size_t kMaxControlRequestBytes = 4096U;
+constexpr size_t kMaxControlDiagnosticMethodBytes = 128U;
+constexpr uint32_t kDefaultMaxConcurrentControlRpcs = 64U;
 // Short shutdown grace when tearing down a server whose post-bind UDS permission check failed.
 constexpr auto kStartupAbortShutdownGrace = std::chrono::milliseconds(200);
 // Bounded shutdown grace when DirectGrpcServer is destroyed without an explicit stop() call.
 constexpr uint32_t kDestructorStopGraceMs = 500U;
 constexpr std::string_view kShutdownNoticeMessage = "server shutting down";
+
+bool isSupportedControlMethod(std::string_view method) noexcept
+{
+    return method == kControlHealthMethod || method == kControlGetInfoMethod || method == kControlGetLoadMethod
+        || method == kControlGetKvCapacityMethod;
+}
+
+std::string truncateControlMethod(std::string_view method)
+{
+    if (method.size() <= kMaxControlDiagnosticMethodBytes)
+    {
+        return std::string(method);
+    }
+    return truncateUtf8(method, kMaxControlDiagnosticMethodBytes) + "...";
+}
 
 uint64_t steadyClockNs() noexcept
 {
@@ -401,13 +421,47 @@ struct DirectGrpcServer::SessionRecord
     }
 };
 
+struct DirectGrpcServer::ControlRpcRecord
+{
+    std::mutex mu;
+    std::condition_variable cv;
+    grpc::GenericCallbackServerContext* ctx{nullptr};
+    std::chrono::steady_clock::time_point createdAt{std::chrono::steady_clock::now()};
+    bool cancelRequested{false};
+    bool done{false};
+    bool cancelling{false};
+    std::thread::id cancelThread{};
+};
+
 class DirectGrpcServer::UnaryControlReactor final : public grpc::ServerGenericBidiReactor
 {
 public:
-    UnaryControlReactor(DirectGrpcServer& server, std::string method)
+    UnaryControlReactor(DirectGrpcServer& server, std::string method, grpc::GenericCallbackServerContext* ctx)
         : mServer(server)
         , mMethod(std::move(method))
     {
+        if (!isSupportedControlMethod(mMethod))
+        {
+            Finish(grpc::Status(
+                grpc::StatusCode::UNIMPLEMENTED, "Method not implemented: " + truncateControlMethod(mMethod)));
+            return;
+        }
+        uint32_t const cap = (mServer.mConfig.maxConcurrentControlRpcs > 0U) ? mServer.mConfig.maxConcurrentControlRpcs
+                                                                             : kDefaultMaxConcurrentControlRpcs;
+        {
+            std::lock_guard<std::mutex> lock(mServer.mControlMu);
+            if (mServer.mActiveControlRpcs.size() < static_cast<size_t>(cap))
+            {
+                mRecord = std::make_shared<ControlRpcRecord>();
+                mRecord->ctx = ctx;
+                mServer.mActiveControlRpcs.insert(mRecord);
+            }
+        }
+        if (mRecord == nullptr)
+        {
+            Finish(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many concurrent control RPCs"));
+            return;
+        }
         StartRead(&mReqBuf);
     }
 
@@ -415,10 +469,19 @@ public:
     {
         if (!ok)
         {
+            mReqBuf.Clear();
             Finish(grpc::Status(grpc::StatusCode::CANCELLED, "request read cancelled"));
             return;
         }
+        if (mReqBuf.Length() > kMaxControlRequestBytes)
+        {
+            mReqBuf.Clear();
+            Finish(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                "control request exceeds maximum size of " + std::to_string(kMaxControlRequestBytes) + " bytes"));
+            return;
+        }
         std::string const reqBytes = byteBufferToString(mReqBuf);
+        mReqBuf.Clear();
         std::string respBytes;
         grpc::Status const status = dispatchControl(reqBytes, respBytes);
         if (!status.ok())
@@ -432,6 +495,18 @@ public:
 
     void OnDone() override
     {
+        if (mRecord != nullptr)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mServer.mControlMu);
+                mServer.mActiveControlRpcs.erase(mRecord);
+            }
+            std::unique_lock<std::mutex> lock(mRecord->mu);
+            mRecord->done = true;
+            mRecord->ctx = nullptr;
+            mRecord->cv.wait(
+                lock, [&]() { return !mRecord->cancelling || mRecord->cancelThread == std::this_thread::get_id(); });
+        }
         delete this;
     }
 
@@ -520,13 +595,15 @@ private:
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
         }
-        return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Method not implemented: " + mMethod);
+        return grpc::Status(
+            grpc::StatusCode::UNIMPLEMENTED, "Method not implemented: " + truncateControlMethod(mMethod));
     }
 
     DirectGrpcServer& mServer;
     std::string mMethod;
     grpc::ByteBuffer mReqBuf;
     grpc::ByteBuffer mRespBuf;
+    std::shared_ptr<ControlRpcRecord> mRecord;
 };
 
 class DirectGrpcServer::SessionBidiReactor final : public grpc::ServerGenericBidiReactor
@@ -658,14 +735,17 @@ public:
                         reactorToCall = rec->reactor;
                     }
                 };
+                auto scheduleNextPriorityWrite = [&]() -> void
+                {
+                    std::string wire = std::move(rec->priorityMessages.front());
+                    rec->priorityMessages.pop_front();
+                    scheduleWrite(std::move(wire));
+                };
                 // Drain graceful outbox rows before closing notices (ENGINE_DEAD / shutdown DRAINING) are popped
                 // from priorityMessages (session.proto:13-14, 192).
-                CoalescerStats const coalStats
-                    = (rec->outbox != nullptr) ? rec->coalescer.stats(*rec->outbox) : CoalescerStats{};
                 bool const hasGracefulOutbox = rec->finishing && !rec->forceImmediateClose && rec->accepted
                     && !rec->priorityMessages.empty() && rec->outbox != nullptr
-                    && (rec->outbox->stats().pendingCount > 0U || coalStats.bufferedRows > 0U
-                        || coalStats.pendingAcks > 0U);
+                    && rec->coalescer.hasPendingWork(*rec->outbox);
                 bool const readyToClose = rec->finishing
                     && (rec->forceImmediateClose || (!hasGracefulOutbox && rec->priorityMessages.empty()));
                 if (readyToClose)
@@ -706,16 +786,12 @@ public:
                     }
                     else
                     {
-                        std::string wire = std::move(rec->priorityMessages.front());
-                        rec->priorityMessages.pop_front();
-                        scheduleWrite(std::move(wire));
+                        scheduleNextPriorityWrite();
                     }
                 }
                 else if (!rec->priorityMessages.empty())
                 {
-                    std::string wire = std::move(rec->priorityMessages.front());
-                    rec->priorityMessages.pop_front();
-                    scheduleWrite(std::move(wire));
+                    scheduleNextPriorityWrite();
                 }
                 else if (rec->accepted && !rec->finishing && rec->outbox != nullptr)
                 {
@@ -1207,7 +1283,7 @@ public:
             auto rec = std::make_shared<SessionRecord>(sid, coalCfg);
             return new SessionBidiReactor(mServer, std::move(rec), ctx);
         }
-        return new UnaryControlReactor(mServer, method);
+        return new UnaryControlReactor(mServer, method, ctx);
     }
 
 private:
@@ -1941,6 +2017,10 @@ void DirectGrpcServer::watchdogLoop()
     {
         tickMs = std::min(tickMs, std::clamp<uint32_t>(mConfig.sessionHandshakeTimeoutMs / 4U, 10U, 250U));
     }
+    if (mConfig.controlRpcTimeoutMs > 0U)
+    {
+        tickMs = std::min(tickMs, std::clamp<uint32_t>(mConfig.controlRpcTimeoutMs / 4U, 10U, 250U));
+    }
     while (true)
     {
         {
@@ -1992,6 +2072,38 @@ void DirectGrpcServer::watchdogLoop()
             if (triggerDrive)
             {
                 SessionBidiReactor::driveWriteOrFinish(rec, *this);
+            }
+        }
+        if (mConfig.controlRpcTimeoutMs > 0U)
+        {
+            std::vector<std::shared_ptr<ControlRpcRecord>> controlSnapshot;
+            {
+                std::lock_guard<std::mutex> lock(mControlMu);
+                controlSnapshot.assign(mActiveControlRpcs.begin(), mActiveControlRpcs.end());
+            }
+            auto const timeout = std::chrono::milliseconds(mConfig.controlRpcTimeoutMs);
+            for (auto const& rec : controlSnapshot)
+            {
+                grpc::GenericCallbackServerContext* ctxToCancel = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(rec->mu);
+                    if (rec->done || rec->cancelRequested || rec->ctx == nullptr || (now - rec->createdAt) < timeout)
+                    {
+                        continue;
+                    }
+                    rec->cancelRequested = true;
+                    rec->cancelling = true;
+                    rec->cancelThread = std::this_thread::get_id();
+                    ctxToCancel = rec->ctx;
+                }
+                ctxToCancel->TryCancel();
+                std::lock_guard<std::mutex> lock(rec->mu);
+                rec->cancelling = false;
+                rec->cancelThread = std::thread::id{};
+                if (rec->done)
+                {
+                    rec->cv.notify_all();
+                }
             }
         }
     }
@@ -2219,6 +2331,8 @@ void initDirectEngineServiceBindings(nb::module_& m)
         .def_rw("session_stall_timeout_ms", &DirectServerConfig::sessionStallTimeoutMs)
         .def_rw("session_handshake_timeout_ms", &DirectServerConfig::sessionHandshakeTimeoutMs)
         .def_rw("max_sessions", &DirectServerConfig::maxSessions)
+        .def_rw("max_concurrent_control_rpcs", &DirectServerConfig::maxConcurrentControlRpcs)
+        .def_rw("control_rpc_timeout_ms", &DirectServerConfig::controlRpcTimeoutMs)
         .def_rw("session_blob_quota_bytes", &DirectServerConfig::sessionBlobQuotaBytes)
         .def_rw("max_receive_message_bytes", &DirectServerConfig::maxReceiveMessageBytes)
         .def_rw("max_send_message_bytes", &DirectServerConfig::maxSendMessageBytes)

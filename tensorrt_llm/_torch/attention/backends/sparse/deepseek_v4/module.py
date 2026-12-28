@@ -722,7 +722,7 @@ def _deepseek_v4_q_b_gemm_norm_rope_fused_fp8(
     position_ids_i32 = position_ids.reshape(-1)
     if position_ids_i32.dtype != torch.int32:
         position_ids_i32 = position_ids_i32.to(torch.int32)
-    attention_backend = getattr(self.mqa, "attn", self.mqa)
+    attention_backend: TrtllmAttention = getattr(self.mqa, "attn", self.mqa)
     attention_backend._ensure_rope_table_size(attn_metadata.max_seq_len)
     quant_q_buffer = torch.ops.trtllm.cute_dsl_dsv4_qb_gemm_fused_rmsnorm_rope_quant(
         q_fp8,
@@ -927,7 +927,8 @@ def _launch_fused_kv_norm_gen(
         # Keeps the allocator from recycling the latent while the aux stream
         # still reads it.
         latent_cache_gen.record_stream(self.aux_stream)
-        self.mqa.mla_rope_generation(
+        mqa: TrtllmAttention = self.mqa
+        mqa.mla_rope_generation(
             None,
             None,
             latent_cache_gen,

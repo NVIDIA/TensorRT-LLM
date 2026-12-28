@@ -47,7 +47,7 @@ from typing import Any, Iterable, List, Optional, Sequence
 import torch
 import yaml
 from mpi4py import MPI
-from report import build_cases  # shared case enumeration (same dir on sys.path)
+from report import build_cases, select_ctx_addr  # shared helpers (same dir on sys.path)
 
 import tensorrt_llm
 import tensorrt_llm.bindings
@@ -759,6 +759,23 @@ def _preserve_cpp_csvs(csv_dir, ci, rank):
                 os.replace(os.path.join(csv_dir, name), os.path.join(csv_dir, f"{base}__c{ci}.csv"))
 
 
+def _open_gen_leader_sock(zmq_ctx, ctx_node: str, zmq_port: int, rcv_timeout_ms: int):
+    """Connect the gen leader REQ socket, honoring gen's DNS match iff ctx owns it."""
+    import zmq
+
+    candidates = [c for c in os.environ.get("CTT_CTX_CANDIDATES", "").split(",") if c]
+    dial_host = select_ctx_addr(
+        ctx_node,
+        os.environ.get("CTT_CTX_HOST", ""),
+        candidates,
+    )
+    s = zmq_ctx.socket(zmq.REQ)
+    s.setsockopt(zmq.LINGER, 0)
+    s.setsockopt(zmq.RCVTIMEO, rcv_timeout_ms)
+    s.connect(f"tcp://{dial_host}:{zmq_port}")
+    return s
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--role", required=True, choices=["ctx", "gen"])
@@ -843,10 +860,7 @@ def main():
                         raise
                     time.sleep(0.5)
         else:
-            s = zmq_ctx.socket(zmq.REQ)
-            s.setsockopt(zmq.LINGER, 0)
-            s.setsockopt(zmq.RCVTIMEO, rcv_timeout_ms)
-            s.connect(f"tcp://{ctx_node}:{zmq_port}")
+            return _open_gen_leader_sock(zmq_ctx, ctx_node, zmq_port, rcv_timeout_ms)
         return s
 
     zmq_sock = open_sock()

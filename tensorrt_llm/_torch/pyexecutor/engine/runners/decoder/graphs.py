@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import Breakable
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     GraphVariant,
     KeyType,
     sampling_variant,
@@ -73,6 +74,8 @@ from .metadata import (
 from .warmup import WarmupAgreement
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+    from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
     from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 
 # Context requests per warmup batch whose breakable prefill graph breaks get
@@ -578,7 +581,7 @@ class DecoderCudaGraphs:
             or not self._plans_inforward_splits(resource_manager)
         ):
             return
-        kv_cache_manager = resource_manager.get_resource_manager(
+        kv_cache_manager: InforwardSnapshotHost = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
         # Room for the longest tail after the shortest main part (GDNMambaMetadata._warmup_inforward_split_plan).
@@ -589,10 +592,10 @@ class DecoderCudaGraphs:
         if num_tokens > self._config.max_num_tokens:
             return
         logger.info(f"Running in-forward Mamba snapshot split warmup ({num_tokens} tokens)")
-        with (
-            self.no_cuda_graph(),
-            resolve_mamba_metadata_cls(self.model, kv_cache_manager).inforward_split_for_warmup(),
-        ):
+        metadata_cls: type[GDNMambaMetadata] = resolve_mamba_metadata_cls(
+            self.model, kv_cache_manager
+        )
+        with self.no_cuda_graph(), metadata_cls.inforward_split_for_warmup():
             warmup_request = self._dummy_requests.create_warmup_request(
                 resource_manager, num_tokens, 0, num_context_requests=1
             )
@@ -1389,7 +1392,8 @@ class DecoderCudaGraphs:
                 for variant in graph_variants:
                     self.cuda_graph_runner.set_capture_variant(variant.name, None)
                 if self._inputs is not None and self._inputs._dspark_confidence_enabled:
-                    self.cuda_graph_runner.agreed_ragged_bucket = None
+                    dspark_runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
+                    dspark_runner.agreed_ragged_bucket = None
 
         if self._lora.cuda_graph_manager is None:
             lora_graph_cases = [False]
@@ -1539,9 +1543,10 @@ class DecoderCudaGraphs:
             kv_cache_manager = resource_manager.get_resource_manager(
                 ResourceManagerType.KV_CACHE_MANAGER
             )
-            split_variant = resolve_mamba_metadata_cls(
+            metadata_cls: type[GDNMambaMetadata] = resolve_mamba_metadata_cls(
                 self.model, kv_cache_manager
-            ).inforward_split_for_warmup
+            )
+            split_variant = metadata_cls.inforward_split_for_warmup
             variants.append(split_variant)
         for num_contexts in _BREAK_GRAPH_NUM_CONTEXTS:
             for variant in variants:
@@ -1773,4 +1778,5 @@ class DecoderCudaGraphs:
             request.py_verify_len = int(tokens) - 1
         # Publish to the runner too: the graph key carries this value, and the
         # runtime fit never runs during capture.
-        self.cuda_graph_runner.agreed_ragged_bucket = int(verify_bucket)
+        dspark_runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
+        dspark_runner.agreed_ragged_bucket = int(verify_bucket)

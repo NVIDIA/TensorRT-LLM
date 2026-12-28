@@ -276,8 +276,12 @@ PushStatus SessionOutbox::tryPushRowLocked(RowInput const& input)
                 releaseBytesClamped(mPendingBytes, rowBytes);
             }
         }};
-    std::vector<int32_t> ovToks
-        = isOv ? std::vector<int32_t>(input.tokens.begin(), input.tokens.end()) : std::vector<int32_t>{};
+    std::unique_ptr<int32_t[]> ovToks;
+    if (isOv)
+    {
+        ovToks = std::make_unique<int32_t[]>(input.tokens.size());
+        std::copy(input.tokens.begin(), input.tokens.end(), ovToks.get());
+    }
     std::vector<uint8_t> extra(input.rowExtra.begin(), input.rowExtra.end());
     std::unique_ptr<RowSidecar> sidecar
         = (input.sidecar != nullptr) ? std::make_unique<RowSidecar>(*input.sidecar) : nullptr;
@@ -299,12 +303,12 @@ PushStatus SessionOutbox::tryPushRowLocked(RowInput const& input)
     }
     size_t const idx = static_cast<size_t>(wRaw & (mCapacity - 1U));
     mSlots[idx] = EgressRow{.frame = frame,
-        .overflowTokens = std::move(ovToks),
         .rowExtra = std::move(extra),
         .accountedBytes = rowBytes,
+        .overflowTokens = std::move(ovToks),
+        .sidecar = std::move(sidecar),
         .decodingIter = input.decodingIter,
-        .cachedTokens = input.cachedTokens,
-        .sidecar = std::move(sidecar)};
+        .cachedTokens = input.cachedTokens};
     uint64_t expected = wRaw;
     if (!mWritePos.compare_exchange_strong(expected, wRaw + 1U, MO::acq_rel, MO::acquire))
     {
@@ -541,7 +545,11 @@ std::vector<int32_t> egressRowTokens(EgressRow const& row)
     {
         return std::vector<int32_t>(row.frame.inlineTokens, row.frame.inlineTokens + row.frame.numTokens);
     }
-    return row.overflowTokens;
+    if (row.overflowTokens == nullptr)
+    {
+        return {};
+    }
+    return std::vector<int32_t>(row.overflowTokens.get(), row.overflowTokens.get() + row.frame.numTokens);
 }
 
 PushStatus pushIngressPy(RingBridge& self, IngressKind kind, uint64_t sessionId, uint64_t handle,
@@ -575,9 +583,9 @@ struct DirectRingBindingAccess
         // Keep strong Python references alive across gil_scoped_release so neither temporary
         // Sequence wrappers nor concurrent list mutations can destroy StepRow objects while read.
         std::vector<nb::object> keepAlive;
-        std::vector<StepRow const*> ptrs;
+        std::vector<RowInput> inputs;
         keepAlive.reserve(len);
-        ptrs.reserve(len);
+        inputs.reserve(len);
         for (nb::handle h : rows)
         {
             if (h.is_none())
@@ -590,13 +598,6 @@ struct DirectRingBindingAccess
             {
                 throw nb::type_error("rows elements must be StepRow instances");
             }
-            keepAlive.push_back(std::move(obj));
-            ptrs.push_back(ptr);
-        }
-        std::vector<RowInput> inputs;
-        inputs.reserve(ptrs.size());
-        for (StepRow const* ptr : ptrs)
-        {
             StepRow const& r = *ptr;
             inputs.push_back(RowInput{.handle = r.handle,
                 .seq = r.seq,
@@ -610,6 +611,7 @@ struct DirectRingBindingAccess
                 .decodingIter = r.decodingIter,
                 .cachedTokens = r.cachedTokens,
                 .sidecar = r.sidecar ? &(*r.sidecar) : nullptr});
+            keepAlive.push_back(std::move(obj));
         }
         nb::gil_scoped_release release;
         return self.tryPushBatch(inputs);

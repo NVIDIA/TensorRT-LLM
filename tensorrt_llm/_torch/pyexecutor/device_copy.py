@@ -19,7 +19,9 @@ Two questions decide what happens to it, and two different owners answer them:
     final barrier. A pack is opened only on a step that replays an already captured graph, so it always reaches it.
   - ``flush_after`` (a subset of ``merge``): barrier sites. When a call through one of them stages its copy, the pack
     is flushed right after it, so that copy has landed before anything that runs next. Only the anchor's own write
-    is guaranteed: a reader that needs other merged data anchors on those sites too.
+    is guaranteed: a reader that needs other merged data anchors on those sites too. Shared code with an eager reader
+    calls ``barrier()`` when ``merges_now()`` holds for the sites it reads. ``merges_now()`` is a hint: a copy still
+    runs eagerly when the pack cannot stage it.
 
   - ``parallel_scatter`` and ``final_flush=InGraph(...)``: how a segment is issued. With ``parallel_scatter`` an
     order-free segment (see ``_parallel_ok``) is scattered with one program per copy. With an ``InGraph`` final flush
@@ -80,7 +82,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned, wait_event
 
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
@@ -114,16 +116,28 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
-    # Decoder inputs: host position ids.
+    # Decoder inputs: host input ids, draft tokens, and position ids.
+    INPUT_IDS = ("inputs.input_ids", Direction.H2D)
+    INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
     # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
     PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
-    # TrtllmAttentionMetadata.
+    # Attention metadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    ATTN_HELIX_POSITION_OFFSETS = ("attn.helix_position_offsets", Direction.H2D)
+    ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)
+    ATTN_HELIX_GLOBAL_KV_LENS = ("attn.helix_global_kv_lens", Direction.H2D)
+    # TrtllmCoreMetadata reads the base lengths and applies offsets immediately.
+    ATTN_BASE_SEQ_LENS = ("attn.base_seq_lens", Direction.H2D)
+    ATTN_BASE_KV_LENS = ("attn.base_kv_lens", Direction.H2D)
+    ATTN_SEQ_LENS_FROM_BASE = ("attn.seq_lens_from_base", Direction.D2D)
+    ATTN_KV_LENS_FROM_BASE = ("attn.kv_lens_from_base", Direction.D2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
+    DSA_EXPANDED_KV_LENS = ("dsa.expanded_kv_lens", Direction.D2D)
+    DSA_EXPANDED_BLOCK_TABLE = ("dsa.expanded_block_table", Direction.D2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
     RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
@@ -133,13 +147,24 @@ class CopySite(CopySiteEnum):
     RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
     RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
     RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
-    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
+    # DSAtrtllmAttentionMetadata / Indexer.
+    DSA_BLOCK_TABLE = ("dsa.block_table", Direction.H2D)
+    DSA_INDEXER_BLOCK_OFFSETS = ("dsa.indexer_block_offsets", Direction.H2D)
+    DSA_KV_LENS_EXPANDED = ("dsa.kv_lens_expanded", Direction.H2D)
+    DSA_BLOCK_TABLE_EXPANDED = ("dsa.block_table_expanded", Direction.H2D)
+    DSA_GEN_CACHED_TOKEN_INDPTR = ("dsa.gen_cached_token_indptr", Direction.H2D)
+    DSA_GEN_KV_INDPTR = ("dsa.gen_kv_indptr", Direction.H2D)
+    DSA_REQ_IDX_PER_TOKEN = ("dsa.req_idx_per_token", Direction.H2D)
+    DSA_SLOT_MAPPING_FP8 = ("dsa.slot_mapping_fp8", Direction.H2D)
+    DSA_SLOT_MAPPING_SCALE = ("dsa.slot_mapping_scale", Direction.H2D)
+    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds/offsets, real-draft masks and slot table.
     SPEC_REAL_DRAFT_ROWS = ("spec.real_draft_rows", Direction.H2D)
     SPEC_DRAFT_PROB_LENS = ("spec.draft_prob_lens", Direction.H2D)
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
+    SPEC_BATCH_SLOT_IDS = ("spec.batch_slot_ids", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
     # LogitEditState: which slots' edited target logits are shifted by their row maximum.
@@ -281,6 +306,15 @@ def _site_name(site: CopySiteEnum) -> str:
     return f"{type(site).__name__}.{site.name}"
 
 
+def _fence_event(*, external: bool = False) -> torch.cuda.Event:
+    """A ``fence`` event from the shared host-completion factory."""
+    # Imported on first use: this module loads with only torch and ``tensorrt_llm._utils`` (its tests load it by
+    # path, outside the PyTorch backend's package).
+    from tensorrt_llm._torch.host_completion import host_completion_event
+
+    return host_completion_event("fence", external=external)
+
+
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's segment first holds a new number of copies, after the warm-up.
 @triton.jit(do_not_specialize=["first"])
@@ -365,10 +399,11 @@ def _parallel_ok(h2d: list[tuple[int, int, int]], d2d: list[tuple[int, int, int]
 class _Pack:
     """One engine's pack of merged copies (see the module docstring).
 
-    A step's pack lives in one slot of a ring of pinned staging buffers and in one device staging buffer. Each barrier
-    issues the copies staged since the previous one as a segment ([header | descriptors | data], aligned) appended
-    after the previous segment in the same slot, with its own upload and scatter launch. The ring advances once per
-    step, at ``begin``, which waits only for the upload that last used the slot RING steps ago.
+    A step's pack starts in one slot of a ring of pinned staging buffers and shares one device staging buffer. Each
+    barrier issues the copies staged since the previous one as an aligned segment ([header | descriptors | data])
+    appended in the same slot while room remains. The ring advances at ``begin``. It also advances lazily when the
+    first copy of a post-barrier segment does not fit in the current slot. Advancing waits only for the upload that
+    last used the target slot RING uses ago.
 
     With an ``InGraph`` final flush, the step's last segment is written instead into a pinned window (``ghost``) that
     the prologue of every captured decode graph issues (``capture_prologue``): a host copy of the window into the
@@ -379,7 +414,7 @@ class _Pack:
 
     CAPACITY = 1 << 16
     MAX_DESC = 256
-    # Pinned staging buffers in rotation, one per step: a step stages without waiting on the previous steps' uploads.
+    # Pinned staging buffers in rotation: a step stages without waiting on recent steps' uploads.
     RING = 4
     HEADER_BYTES = 16
     DESC_BYTES = 24
@@ -462,7 +497,7 @@ class _Pack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = _fence_event(external=True)
         if parallel_scatter:
             self._warm_up(device)
             if in_graph is not None:
@@ -552,8 +587,10 @@ class _Pack:
                 self._upload_window(self.HEADER_BYTES)
 
     def _fill_graph_window(self) -> bool:
-        """Write the open segment into the pinned window the replay's prologue issues; False when it does not fit or
-        is not order-free (the caller issues it eagerly)."""
+        """Write the open segment into the pinned window that the replay prologue issues.
+
+        Return False when the segment does not fit or is not order-free.
+        """
         nbytes = self.used - self.seg
         if nbytes > self.GRAPH_WINDOW or not _parallel_ok(self.h2d, self.d2d):
             return False
@@ -576,15 +613,18 @@ class _Pack:
                 tensor.record_stream(stream)
             self.graph_staged.clear()
 
-    def begin(self) -> None:
-        if self.open:
-            self.flush()
+    def _advance_slot(self) -> None:
         self.slot = (self.slot + 1) % self.RING
         event = self.events[self.slot]
         if event is not None:
             # The uploads that last read this pinned buffer have run.
-            event.synchronize()
+            wait_event(event)
         self.seg = 0
+
+    def begin(self) -> None:
+        if self.open:
+            self.flush()
+        self._advance_slot()
         self._clear()
         self.open = True
 
@@ -617,6 +657,8 @@ class _Pack:
     ) -> bool:
         if not dst.is_cuda or dst.numel() != src.numel():
             return False
+        if dst.numel() == 0:
+            return True
         nbytes = dst.numel() * dst.element_size()
         # Byte ranges are needed only against staged device copies, and in check mode.
         dst_range = _byte_range(dst) if self.d2d_ranges or self.check or src.is_cuda else None
@@ -633,7 +675,19 @@ class _Pack:
                 row_stride = dst.stride(0) * dst.element_size()
             else:
                 return False
+            if rows > self.MAX_DESC:
+                return False
             offset = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
+            if (
+                offset + nbytes > self.CAPACITY
+                and self.seg > 0
+                and not self.h2d
+                and not self.d2d
+                and self.data_start + nbytes <= self.CAPACITY
+            ):
+                self._advance_slot()
+                self._clear()
+                offset = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
             if (
                 offset + nbytes > self.CAPACITY
                 or len(self.h2d) + len(self.d2d) + rows > self.MAX_DESC
@@ -650,14 +704,23 @@ class _Pack:
             self.staged.append(dst)
             self.used = offset + nbytes
         else:
-            if self.used > self.CAPACITY or len(self.h2d) + len(self.d2d) >= self.MAX_DESC:
-                return False
             if not (
                 src.is_cuda
                 and src.dtype == dst.dtype
                 and src.is_contiguous()
                 and dst.is_contiguous()
             ):
+                return False
+            if (
+                self.used > self.CAPACITY
+                and self.seg > 0
+                and not self.h2d
+                and not self.d2d
+                and self.data_start <= self.CAPACITY
+            ):
+                self._advance_slot()
+                self._clear()
+            if self.used > self.CAPACITY or len(self.h2d) + len(self.d2d) >= self.MAX_DESC:
                 return False
             src_range = _byte_range(src)
             if self.check and not _overlaps(src_range, self.dst_ranges):
@@ -718,7 +781,7 @@ class _Pack:
             torch.ops.trtllm.step_inputs_scatter(self.dev[seg:])
         event = self.events[self.slot]
         if event is None:
-            event = self.events[self.slot] = torch.cuda.Event()
+            event = self.events[self.slot] = _fence_event()
         event.record()
         # The scatter is queued on the current stream: the caching allocator keeps the staged tensors' memory for it.
         self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
@@ -740,6 +803,10 @@ class _Pack:
                 self.quiesce_graph_window()
             return
         self.open = False
+        if not self.h2d and not self.d2d:
+            if in_graph:
+                self.quiesce_graph_window()
+            return
         if in_graph and self.in_graph is not None:
             if self.check:
                 self._verify()
@@ -826,7 +893,10 @@ class DeviceCopier:
         return self._pack is not None and self._pack.open
 
     def merges_now(self, site: CopySiteEnum) -> bool:
-        """Whether a copy through ``site`` would be staged into the open pack now."""
+        """Eligibility hint: whether ``site`` is in the open pack and not capturing.
+
+        ``copy()`` can still fall back to an eager copy if size, contiguity, or alias checks decline staging.
+        """
         return (
             self._pack is not None
             and self._pack.open
@@ -846,6 +916,10 @@ class DeviceCopier:
     def begin(self) -> None:
         if self._pack is not None:
             self._pack.begin()
+
+    def barrier(self) -> None:
+        if self._pack is not None:
+            self._pack.barrier()
 
     def flush(self, in_graph: bool = False) -> None:
         if self._pack is not None:
@@ -894,6 +968,7 @@ class DeviceCopier:
             _check_unchanged_copy(site, dst, src, self)
             return False
         pack = self._pack
+        overflowed = False
         if (
             pack is not None
             and pack.open
@@ -906,8 +981,11 @@ class DeviceCopier:
                 return True
             # Cannot be staged: what is staged lands first, then this copy (which keeps the order).
             pack.barrier()
+            overflowed = True
         else:
             self._land_staged()
+        if overflowed and snapshot is None and not src.is_cuda:
+            src = maybe_pin_memory(src)
         dst.copy_(src if snapshot is None else snapshot(src), non_blocking=True)
         return True
 
@@ -1085,7 +1163,7 @@ def expect_landed(site: CopySiteEnum, t: torch.Tensor) -> None:
         raise RuntimeError(
             f"{CHECK_ENV}: a reader anchored at {_site_name(site)} reads bytes that merged copies "
             f"{sorted({_site_name(p) for p in pending})} have not written yet; the plan needs {_site_name(site)} "
-            "in flush_after, and its call must precede this reader"
+            "in flush_after, or the reader must call device_copy.barrier() first"
         )
 
 
@@ -1101,10 +1179,26 @@ def is_open() -> bool:
     return copier is not None and copier.is_open
 
 
+def merges_now(site: CopySiteEnum) -> bool:
+    """Eligibility hint: whether ``site`` is in the active open pack and not capturing.
+
+    See :meth:`DeviceCopier.merges_now`.
+    """
+    copier = _active.get()
+    return copier is not None and copier.merges_now(site)
+
+
 def stages_changed_span(site: CopySiteEnum) -> bool:
     """Whether a changed-span upload through ``site`` may stage per-row spans now (see ``DeviceCopyBuffer.update``)."""
     copier = _active.get()
     return copier is not None and copier.stages_changed_span(site)
+
+
+def barrier() -> None:
+    """Issue what is staged in the active open pack while keeping the pack open for later copies."""
+    copier = _active.get()
+    if copier is not None:
+        copier.barrier()
 
 
 def flush(in_graph: bool = False) -> None:
@@ -1183,7 +1277,7 @@ class DeviceCopyBuffer:
         self._tensor = tensor
         self._site = site
         self._pin_memory = pin_memory
-        self._snapshot = self._stage if snapshot else None
+        self._snapshot_enabled = bool(snapshot)
         self._last_host_values = None
         self._last_host_shape: torch.Size | None = None
         self._copy_key: object = None
@@ -1287,11 +1381,14 @@ class DeviceCopyBuffer:
         *,
         view: Optional[torch.Tensor] = None,
         changed_span: bool = False,
+        on_drop: Optional[Callable[[], None]] = None,
+        before_issue: Optional[Callable[[], None]] = None,
     ) -> bool:
         """Upload ``host`` through the buffer's site unless the record says the buffer holds it; True if issued.
 
-        ``force`` issues the copy whatever the record says. ``view``: the destination, a view of the buffer's storage
-        (default: the buffer's leading ``host.numel()`` elements).
+        ``force`` issues a full copy whatever the record says (skipping both unchanged and changed-span checks).
+        ``view``: the destination, a view of the buffer's storage (default: the buffer's leading ``host.numel()``
+        elements).
 
         ``changed_span``: a changed upload into a 2-D ``view`` with contiguous rows, merged into the open pack through a
         site in the plan's ``changed_span``, whose record covers the same rows (same first element, row count and row
@@ -1299,11 +1396,13 @@ class DeviceCopyBuffer:
         does not cover, each through the buffer's site. A page table that gained one page then stages a few bytes
         instead of every padded row. It falls back to the whole view when the spans would move more than
         ``CHANGED_SPAN_MAX_FRACTION`` of it, or when the copy is not merged (per-row eager copies would cost more than
-        one).
+        one). ``on_drop``: optional callback invoked alongside ``invalidate()`` if a staged upload is discarded.
+        ``before_issue``: optional callback invoked right before issuing a device write.
         """
         site = self._site
         if site is None:
             raise ValueError("a record-only DeviceCopyBuffer (site=None) does not issue copies")
+        snapshot = self._stage if self._snapshot_enabled else None
         if view is None:
             src = host if host.ndim == 1 else host.reshape(-1)
             dst = self._tensor
@@ -1317,38 +1416,77 @@ class DeviceCopyBuffer:
             key, exact = _view_key(view), True
             self._tail = None
         if _capturing(dst):
+            if before_issue is not None:
+                before_issue()
             self.invalidate()
-            return copy(site, dst, src, snapshot=self._snapshot)
+            return copy(site, dst, src, snapshot=snapshot)
         if not force and self.matches(host, key=key, exact=exact):
             return copy(site, dst, src, unchanged=True)
+        if on_drop is None:
+            drop_cb: Callable[[], None] = self.invalidate
+        else:
+
+            def drop_cb() -> None:
+                self.invalidate()
+                on_drop()
+
         # Dropped while the copy is issued, then recorded on top of what the buffer held (a longer recorded run
         # keeps its tail).
         previous = (self._last_host_values, self._last_host_shape, self._copy_key)
         old = (
             (self._copy_key, self.host_values)
-            if changed_span and view is not None and self._last_host_values is not None
+            if not force
+            and changed_span
+            and view is not None
+            and self._last_host_values is not None
             else None
         )
         self._last_host_values = self._last_host_shape = self._copy_key = None
-        if old is not None and self._copy_changed_span(site, dst, src, *old):
-            issued = True
+        span_issued = (
+            self._try_copy_changed_spans(
+                site,
+                dst,
+                src,
+                *old,
+                drop_cb=drop_cb,
+                snapshot=snapshot,
+                before_issue=before_issue,
+            )
+            if old is not None
+            else None
+        )
+        if span_issued is not None:
+            issued = span_issued
         else:
-            issued = copy(site, dst, src, on_drop=self.invalidate, snapshot=self._snapshot)
-        self._last_host_values, self._last_host_shape, self._copy_key = previous
-        self.record(host, key=key)
+            if before_issue is not None:
+                before_issue()
+            issued = copy(site, dst, src, on_drop=drop_cb, snapshot=snapshot)
+        try:
+            self._last_host_values, self._last_host_shape, self._copy_key = previous
+            self.record(host, key=key)
+        except BaseException:
+            self.invalidate()
+            raise
         return issued
 
-    def _copy_changed_span(
+    def _try_copy_changed_spans(
         self,
         site: CopySiteEnum,
         dst: torch.Tensor,
         src: torch.Tensor,
         old_key: object,
         old: torch.Tensor,
-    ) -> bool:
-        """Stage only the changed span of each row of ``dst`` (see ``update``); False if not applicable."""
+        *,
+        drop_cb: Callable[[], None],
+        snapshot: Optional[Callable[[torch.Tensor], torch.Tensor]],
+        before_issue: Optional[Callable[[], None]] = None,
+    ) -> Optional[bool]:
+        """Try to issue only the changed span of each row of ``dst`` (see ``update``).
+
+        Return True if per-row spans were issued, False if no element changed, or None to fall back to a full copy.
+        """
         if not isinstance(old_key, tuple) or not stages_changed_span(site):
-            return False
+            return None
         offset, shape, stride, dtype = old_key
         if (
             dst.dim() != 2
@@ -1361,7 +1499,7 @@ class DeviceCopyBuffer:
             or old.dtype != src.dtype
             or tuple(src.shape) != tuple(dst.shape)
         ):
-            return False
+            return None
         cols = dst.shape[1]
         known = min(shape[1], cols)
         changed = src[:, :known] != old[:, :known]
@@ -1373,10 +1511,21 @@ class DeviceCopyBuffer:
         for row in rows:
             columns = changed[row].nonzero().flatten()
             spans.append((row, int(columns[0]), int(columns[-1]) + 1))
-        if sum(hi - lo for _, lo, hi in spans) > self.CHANGED_SPAN_MAX_FRACTION * dst.numel():
+        if not spans:
+            copy(site, dst, src, unchanged=True)
             return False
+        if sum(hi - lo for _, lo, hi in spans) > self.CHANGED_SPAN_MAX_FRACTION * dst.numel():
+            return None
+        if before_issue is not None:
+            before_issue()
         for row, lo, hi in spans:
-            copy(site, dst[row, lo:hi], src[row, lo:hi], on_drop=self.invalidate)
+            copy(
+                site,
+                dst[row, lo:hi],
+                src[row, lo:hi],
+                on_drop=drop_cb,
+                snapshot=snapshot,
+            )
         return True
 
     def fill_tail(self, site: CopySiteEnum, start: int, value: int) -> None:
@@ -1392,3 +1541,100 @@ class DeviceCopyBuffer:
             self._tail = None
         fill_tail(site, buf, start, value, unchanged=unchanged)
         self._tail = key
+
+
+class SharedStorageCopyCache:
+    """Owner-bound cache of ``DeviceCopyBuffer`` records for views sharing a memory pool.
+
+    Maintains one ``DeviceCopyBuffer`` per ``(site, data_ptr, shape, stride, dtype)`` view and
+    keeps aliased views coherent by invalidating overlapping records before issuing a write.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[
+            tuple[CopySiteEnum, int, tuple[int, ...], tuple[int, ...], torch.dtype],
+            tuple[DeviceCopyBuffer, tuple[int, int], int],
+        ] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @staticmethod
+    def _entry_key(
+        site: CopySiteEnum, buf: torch.Tensor
+    ) -> tuple[CopySiteEnum, int, tuple[int, ...], tuple[int, ...], torch.dtype]:
+        return (site, buf.data_ptr(), tuple(buf.shape), tuple(buf.stride()), buf.dtype)
+
+    def _get(
+        self, buf: torch.Tensor, site: CopySiteEnum, *, pin_memory: bool = False
+    ) -> DeviceCopyBuffer:
+        key = self._entry_key(site, buf)
+        entry = self._entries.get(key)
+        if entry is not None:
+            return entry[0]
+        rec = DeviceCopyBuffer(buf, site=site, pin_memory=pin_memory)
+        self._entries[key] = (rec, _byte_range(buf), buf.untyped_storage().data_ptr())
+        return rec
+
+    def has_valid_record(self, buf: torch.Tensor, site: CopySiteEnum) -> bool:
+        """Whether ``buf`` has a cached record with valid host values for ``site``."""
+        entry = self._entries.get(self._entry_key(site, buf))
+        return entry is not None and entry[0].host_values is not None
+
+    def invalidate(self, buf: torch.Tensor, *, exclude: Optional[DeviceCopyBuffer] = None) -> None:
+        """Invalidate every cached record whose byte range overlaps ``buf``."""
+        if not self._entries:
+            return
+        span = _byte_range(buf)
+        for rec, entry_span, _ in self._entries.values():
+            if rec is exclude:
+                continue
+            if _overlaps(span, [entry_span]):
+                rec.invalidate()
+
+    def update(
+        self,
+        buf: torch.Tensor,
+        site: CopySiteEnum,
+        host: torch.Tensor,
+        *,
+        view: Optional[torch.Tensor] = None,
+        changed_span: bool = False,
+        pin_memory: bool = False,
+        force: bool = False,
+        on_drop: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """Update ``buf`` (or ``view``) and invalidate overlapping cached views before writing."""
+        rec = self._get(buf, site, pin_memory=pin_memory)
+        dst = buf if view is None else view
+        # Invalidate overlapping views right before a write so unchanged hits and empty
+        # changed-span shrinks stay intact while mid-copy failures cannot leave stale aliases.
+        return rec.update(
+            host,
+            force=force,
+            view=view,
+            changed_span=changed_span,
+            on_drop=on_drop,
+            before_issue=lambda: self.invalidate(dst, exclude=rec),
+        )
+
+    def forget_tensors(self, tensors: list[torch.Tensor]) -> None:
+        """Drop cached records bound to the exact tensor views in ``tensors``."""
+        if not self._entries or not tensors:
+            return
+        targets = {(t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors}
+        for key in [k for k in self._entries if k[1:] in targets]:
+            self._entries.pop(key, None)
+
+    def forget_storages(self, storage_ptrs: Optional[set[int]]) -> None:
+        """Drop cached records backed by ``storage_ptrs`` (or all records when ``None``)."""
+        if not self._entries:
+            return
+        if storage_ptrs is None:
+            self._entries.clear()
+            return
+        for key in [k for k, (_, _, sptr) in self._entries.items() if sptr in storage_ptrs]:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        self._entries.clear()

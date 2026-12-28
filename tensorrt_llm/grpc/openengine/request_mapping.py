@@ -402,8 +402,10 @@ def _metadata_from_context(
     openengine_keys: set[str] = set()
     target_dp_rank = None
     for item in context.invocation_metadata():
-        key = item.key
-        value = item.value
+        if isinstance(item, tuple):
+            key, value = item
+        else:
+            key, value = item.key, item.value
         if key.startswith("openengine-"):
             if key in openengine_keys:
                 raise ValueError(f"gRPC metadata key '{key}' must not be repeated")

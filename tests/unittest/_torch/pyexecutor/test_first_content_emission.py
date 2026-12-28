@@ -35,7 +35,9 @@ pytestmark = pytest.mark.cpu_only
 
 def _fake_self(stream_interval: int, first_content_emit_iters: int):
     return types.SimpleNamespace(
-        stream_interval=stream_interval, first_content_emit_iters=first_content_emit_iters
+        stream_interval=stream_interval,
+        first_content_emit_iters=first_content_emit_iters,
+        _stagger_stream_interval=False,
     )
 
 

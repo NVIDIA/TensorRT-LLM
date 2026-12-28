@@ -36,6 +36,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm.functional import PositionEmbeddingType
 
 from ..attention.attention import Attention
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
@@ -135,7 +136,7 @@ class Cohere2Attention(Attention):
         if attention_mask_data is not None:
             assert isinstance(
                 attn_metadata,
-                (FlashInferAttentionMetadata, TrtllmAttentionMetadata),
+                (FlashInferAttentionMetadata, TrtllmAttentionMetadata, TrtllmCoreMetadata),
             ), "Only FlashInfer and TRTLLM backends support custom attention masks."
             assert attention_mask == CustomAttentionMask.CUSTOM
         return super().forward(

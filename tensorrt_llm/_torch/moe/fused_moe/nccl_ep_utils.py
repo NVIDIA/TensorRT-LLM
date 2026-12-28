@@ -717,9 +717,13 @@ class NcclEpContext:
             topk_idx=self.recv_topk_idx_nd,
             scales=self.scales_nd,
         )
-        self.dispatch_layout_info = LayoutInfo(src_rank_counters=self.recv_rank_counter_nd)
-        if self._expert_id_kind_global is not None:
-            self.dispatch_layout_info._lowpp.recv_topk_idx_kind = self._expert_id_kind_global
+        if self._expert_id_kind_global is None:
+            self.dispatch_layout_info = LayoutInfo(src_rank_counters=self.recv_rank_counter_nd)
+        else:
+            self.dispatch_layout_info = LayoutInfo(
+                src_rank_counters=self.recv_rank_counter_nd,
+                recv_topk_idx_kind=self._expert_id_kind_global,
+            )
 
     def get_stream(self) -> int:
         """Current CUDA stream as a raw int handle (accepted by ``nccl.ep`` APIs)."""

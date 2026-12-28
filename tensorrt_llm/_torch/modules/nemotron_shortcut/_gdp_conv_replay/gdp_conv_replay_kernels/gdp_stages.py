@@ -94,7 +94,7 @@ from ._ptx import (
 )
 from ._umma import U
 from .conv_math import LOG2E
-from .host import compiling_for_sm103
+from .host import compiling_for_sm103, compiling_for_sm107
 from .ops import assumed16, gstore, pool_get, pool_set, sel, sload, sstore, tma_copy, wide_index
 
 RING_LAYOUTS = ("canonical", "banked")
@@ -408,7 +408,11 @@ class GdpStages:
         """stochastic_rounding, CLC loops: the math warps load the seed word once per CTA (_math_item's seed_word)
         instead of per flush item. Trace time, sm_100a (B200) only: on sm_103a (B300) the preload measured slower at
         every tested separate and fused cell, so those builds keep the per-item load."""
-        return self.stochastic_rounding and not compiling_for_sm103()
+        return self.stochastic_rounding and not (compiling_for_sm103() or compiling_for_sm107())
+
+    def _use_named_barriers(self):
+        """Use named CTA barriers 4..15 only when <=1 CTA/SM or on SM100/SM103; SM107 routes >=4 via mbarriers."""
+        return (not self.small_batch) and (not compiling_for_sm107())
 
     @property
     def bank_slots(self):
@@ -1285,7 +1289,7 @@ class GdpStages:
         """W0, FP16 state: the checkpoint TMA store of SS, one key half after each store_ready. full_wait: wait for
         the bulk stores to finish here."""
         for half in cutlass.range_constexpr(2):
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(store_ready[half], phase)
             else:
                 # store_ready[half] toward W0: named barrier 7 + half (W0 syncs, 160 threads).
@@ -1418,7 +1422,7 @@ class GdpStages:
                         rhs = rhs_products[element]
                 solved[index] = rhs
         # smem_conv: an mbarrier (32 W0 arrivals, this item's phase) publishes the panel, as on the small-batch path.
-        if cutlass.const_expr(self.small_batch or self.smem_conv):
+        if cutlass.const_expr((not self._use_named_barriers()) or self.smem_conv):
             cute.arch.mbarrier_wait(inverse_ready, inverse_phase)
         else:
             # inverse_ready: named barrier 4 (math syncs, 160 threads).
@@ -2095,7 +2099,10 @@ class GdpStages:
         query = sel(row < self.query_row, 0, 1, Int32)
         # gate_tables_ready publishes warp 2's sDecay table (written before its arrive). With w0_tables W0 wrote the
         # table itself (_w0_tables, then sync_warp) and waits nothing here.
-        if cutlass.const_expr(self.small_batch or (self.smem_conv and not self.w0_tables)):
+        if cutlass.const_expr(
+            ((not self._use_named_barriers()) and not self.smem_conv)
+            or (self.smem_conv and not self.w0_tables)
+        ):
             cute.arch.mbarrier_wait(gate_tables_ready, phase)
         elif cutlass.const_expr(not self.smem_conv):
             # gate_tables_ready toward W0: named barrier 11 (math arrives, W0 syncs; 160 threads). racecheck reports
@@ -2168,7 +2175,7 @@ class GdpStages:
         """Gram C (TMEM cols 64..95) is drained by this warp: order the loads before the arrive that lets the issuer
         overwrite cols 64..127 with H / F0."""
         U.fence_before_sync()
-        if cutlass.const_expr(self.small_batch):
+        if cutlass.const_expr(not self._use_named_barriers()):
             cute.arch.mbarrier_arrive(gram_c_free)
         else:
             # gram_c_free: named barrier 12 (W0 arrives, W1 syncs; 64 threads).
@@ -2549,8 +2556,11 @@ class GdpStages:
     def _w0_issue_fold0(self, ctx, tmem_base, phase, opaque_zero):
         """smem_conv, flush: W0 issues the first fold half (F0) after its Gram-C drain, once D is in TMEM (d_ready) and
         old K is staged (old_k_ready); W1 issues the second."""
-        # d_ready: named barrier 5 (W0 syncs on flush items, W1 on non-flush items; 160 threads).
-        named_barrier_sync(NBAR_D_READY, 160)
+        # d_ready: named barrier 5 (W0 syncs on flush items, W1 on non-flush items; 160 threads) or mbarrier on sm_107.
+        if cutlass.const_expr(not self._use_named_barriers()):
+            cute.arch.mbarrier_wait(ctx["d_ready"], phase)
+        else:
+            named_barrier_sync(NBAR_D_READY, 160)
         # Old K arrived by (generic-proxy) cp.async: order it before the async-proxy MMA reads.
         cute.arch.mbarrier_wait(ctx["old_k_ready"], phase)
         U.fence_after_sync()
@@ -2698,7 +2708,7 @@ class GdpStages:
             # The CTA's first item's loads were issued before W0's griddepcontrol.wait.
             if not history_issued:
                 self._w0_loads(ctx, flush, head_idx, slot, base, hist_len, lane, False)
-        if cutlass.const_expr(self.small_batch):
+        if cutlass.const_expr(not self._use_named_barriers()):
             cute.arch.mbarrier_arrive(ctx["staging_done"])
         else:
             # staging_done: named barrier 9 (W0 and W1 arrive, math syncs; 192 threads).
@@ -2792,7 +2802,7 @@ class GdpStages:
         # inverse_ready also publishes the coefficient panel (shared stores above, released by every W0 lane's arrive);
         # the solve acquires it before its first panel read.
         U.fence_before_sync()
-        if cutlass.const_expr(self.small_batch or self.smem_conv):
+        if cutlass.const_expr((not self._use_named_barriers()) or self.smem_conv):
             cute.arch.mbarrier_arrive(ctx["inverse_ready"])
         else:
             # inverse_ready: named barrier 4 (W0 arrives, math syncs; 160 threads).
@@ -3110,14 +3120,15 @@ class GdpStages:
         state_desc1 = U.sdesc_sw128(16384) | Uint64((ss_base + 8192) >> 4)
         if flush:
             # F may consume weighted TMEM D only after all uploads retire. smem_conv: W0 issues F0 and waits d_ready.
-            if cutlass.const_expr(self.small_batch):
-                cute.arch.mbarrier_wait(ctx["d_ready"], phase)
-            elif cutlass.const_expr(not self.smem_conv):
-                # d_ready: named barrier 5 (W1 syncs, 160 threads).
-                named_barrier_sync(NBAR_D_READY, 160)
+            if cutlass.const_expr(not self.smem_conv):
+                if cutlass.const_expr(not self._use_named_barriers()):
+                    cute.arch.mbarrier_wait(ctx["d_ready"], phase)
+                else:
+                    # d_ready: named barrier 5 (W1 syncs, 160 threads).
+                    named_barrier_sync(NBAR_D_READY, 160)
             # F0 writes TMEM cols 64..127: W0's Gram-C drain (cols 64..95) must have retired (wait::ld +
             # fence::before_thread_sync + arrive on its side).
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(ctx["gram_c_free"], gram_c_free_phase)
             else:
                 # gram_c_free: named barrier 12 (W1 syncs, 64 threads).
@@ -3136,7 +3147,7 @@ class GdpStages:
                     self._issue_fold_half_lo(tmem_base, kt_desc, fold_idesc, 0)
                 with cute.arch.elect_one():
                     tcgen05.commit(fold_done[0])
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(fold_free[0], flush_phase)
             else:
                 # fold_free[0]: named barrier 13 (W1 syncs, 160 threads).
@@ -3147,7 +3158,7 @@ class GdpStages:
                 self._issue_fold_half_lo(tmem_base, kt_desc, fold_idesc, 1)
             with cute.arch.elect_one():
                 tcgen05.commit(fold_done[1])
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(store_ready[0], flush_phase)
             else:
                 # store_ready[0] toward W1: named barrier 14 (W1 syncs, 160 threads).
@@ -3173,7 +3184,7 @@ class GdpStages:
                 k_block > 0,
             )
         if flush:
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(store_ready[1], flush_phase)
             else:
                 # store_ready[1] toward W1: named barrier 15 (W1 syncs, 160 threads).
@@ -3194,13 +3205,13 @@ class GdpStages:
         with cute.arch.elect_one():
             tcgen05.commit(r_done[1])
         if not flush:
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(ctx["d_ready"], phase)
             else:
                 # d_ready: named barrier 5 (W1 syncs, 160 threads).
                 named_barrier_sync(NBAR_D_READY, 160)
             # H writes TMEM cols 64..95, which W0 drained as Gram C.
-            if cutlass.const_expr(self.small_batch):
+            if cutlass.const_expr(not self._use_named_barriers()):
                 cute.arch.mbarrier_wait(ctx["gram_c_free"], gram_c_free_phase)
             else:
                 # gram_c_free: named barrier 12 (W1 syncs, 64 threads).
@@ -3221,7 +3232,10 @@ class GdpStages:
             # (staging_done, 192 threads) then releases the solve, and the copies' SMEM writes are visible to the math
             # warps after their sync.
             cute.arch.cp_async_wait_group(0)
-            named_barrier_arrive(NBAR_STAGING_DONE, 192)
+            if cutlass.const_expr(not self._use_named_barriers()):
+                cute.arch.mbarrier_arrive(ctx["staging_done"])
+            else:
+                named_barrier_arrive(NBAR_STAGING_DONE, 192)
             if cutlass.const_expr(self.release_qv and not self.smem_conv):
                 # This item's Q (x_full) and V (the cp.async wait above) reads have landed.
                 self._release_qv(ctx, batch_idx, head_idx, lane)
@@ -3368,13 +3382,13 @@ class GdpStages:
                 )
         # gate_tables_ready: warp 2's gate tables to W0's panel and to every math warp's later reads; warps 3..5 arrive
         # at once.
-        if cutlass.const_expr(self.small_batch):
-            cute.arch.mbarrier_arrive(ctx["gate_tables_ready"])
-        elif cutlass.const_expr(not self.smem_conv):
-            # gate_tables_ready toward W0: named barrier 11 (math arrives, W0 syncs; 160 threads); the math warps' own
-            # acquire is barrier 6. racecheck reports read-after-write here on multi-item launches (math warp 2's table
-            # stores -> W0's reads after the sync); false positive, see RACECHECK NOTE.
-            named_barrier_arrive(NBAR_TABLES_TO_W0, 160)
+        if cutlass.const_expr(not self.smem_conv):
+            if cutlass.const_expr(not self._use_named_barriers()):
+                cute.arch.mbarrier_arrive(ctx["gate_tables_ready"])
+            else:
+                # gate_tables_ready toward W0: named barrier 11 (math arrives, W0 syncs; 160 threads); the math warps'
+                # own acquire is barrier 6. racecheck reports read-after-write here on multi-item launches; see NOTE.
+                named_barrier_arrive(NBAR_TABLES_TO_W0, 160)
         if cutlass.const_expr(self.state_narrowed):
             # SS's FP16 operand copy of the stored checkpoint for R (non-flush; on flush the fold drain writes it),
             # after the gate tables (and the fused conv), so it overlaps the gram_done wait.
@@ -3383,12 +3397,13 @@ class GdpStages:
         # A's cols 32..63) and as the ABA guard of the non-flush gram_a_ready second-completion wait below
         # (gram_done(j) follows gram_a_ready's first completion of item j in W1's order).
         cute.arch.mbarrier_wait(ctx["gram_done"], phase)
-        if cutlass.const_expr(self.small_batch):
-            cute.arch.mbarrier_wait(ctx["gate_tables_ready"], phase)
-        else:
-            # gate_tables_ready among the math warps: named barrier 6 (math syncs, 128 threads); warp 2's table writes
-            # precede its arrive in program order.
-            named_barrier_sync(NBAR_TABLES_TO_MATH, 128)
+        if cutlass.const_expr(not self.smem_conv):
+            if cutlass.const_expr(not self._use_named_barriers()):
+                cute.arch.mbarrier_wait(ctx["gate_tables_ready"], phase)
+            else:
+                # gate_tables_ready among the math warps: named barrier 6 (math syncs, 128 threads); warp 2's table
+                # writes precede its arrive in program order.
+                named_barrier_sync(NBAR_TABLES_TO_MATH, 128)
         if not flush:
             # Second gram_a_ready completion of this non-flush item: the history Gram is complete, which also frees
             # TMEM A.
@@ -3428,7 +3443,7 @@ class GdpStages:
             if warp_idx == self.hist_gram_warp:
                 cute.arch.fence_view_async_shared()
         U.fence_before_sync()
-        if cutlass.const_expr(self.small_batch):
+        if cutlass.const_expr(not self._use_named_barriers()):
             cute.arch.mbarrier_arrive(ctx["d_ready"])
         else:
             # d_ready: named barrier 5 (math arrives, W1 syncs; 160 threads).
@@ -3454,7 +3469,7 @@ class GdpStages:
                 U.fence_before_sync()
                 if cutlass.const_expr(half == 0):
                     # Only F1 waits for the F0 drain (fold_free[0]).
-                    if cutlass.const_expr(self.small_batch):
+                    if cutlass.const_expr(not self._use_named_barriers()):
                         cute.arch.mbarrier_arrive(ctx["fold_free"][half])
                     else:
                         # fold_free[0]: named barrier 13 (math arrives, 160 threads).
@@ -3480,7 +3495,7 @@ class GdpStages:
                         shared_sr_noise,
                     )
                 cute.arch.fence_view_async_shared()
-                if cutlass.const_expr(self.small_batch):
+                if cutlass.const_expr(not self._use_named_barriers()):
                     cute.arch.mbarrier_arrive(ctx["store_ready"][half])
                 else:
                     # store_ready[half] toward W1: named barrier 14 + half (math arrives, 160 threads).
@@ -3522,7 +3537,7 @@ class GdpStages:
             historical = self._drain(tiled_mma_h, tmem_base, 64, tid % 128, self.drain_cols)
             for i in cutlass.range_constexpr(self.drain_cols // 2):
                 projection[i] = sLastHistGate[0] * initial[i] + historical[i]
-        if cutlass.const_expr(self.small_batch):
+        if cutlass.const_expr(not self._use_named_barriers()):
             cute.arch.mbarrier_arrive(ctx["staging_done"])
             cute.arch.mbarrier_wait(ctx["staging_done"], phase)
         else:

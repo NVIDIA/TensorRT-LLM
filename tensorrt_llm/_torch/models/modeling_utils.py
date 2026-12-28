@@ -1868,6 +1868,22 @@ def resolve_language_model_config(
     )
 
 
+def resolve_allows_separate_draft_kv_cache(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> bool:
+    """Return True unless the target, registered model or ``model_type`` requires a shared MTP cache."""
+    from ..modeling_v2._router_index import requires_shared_mtp_kv_cache
+
+    return _declared_by_model(
+        'allows_separate_draft_kv_cache',
+        pretrained_config,
+        model_cls,
+        is_declared=lambda value: value is False,
+        default=True,
+    ) and not requires_shared_mtp_kv_cache(pretrained_config)
+
+
 def resolve_num_mtp_layers(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
@@ -2475,7 +2491,8 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
                     if hasattr(weights, 'mark_consumed'):
                         if loaded_own_params is None:
                             weights.mark_consumed(name)
-                        elif loaded_own_params:
+                        elif loaded_own_params and hasattr(
+                                weights, 'mark_consumed_keys'):
                             weights.mark_consumed_keys(
                                 f'{name}.{n}' for n in loaded_own_params)
 

@@ -345,7 +345,7 @@ def test_context_attends_as_stock(L, lens, bases, monkeypatch):
     calls = []
     fn = att.csa2_sparse_context_o_a_input
     monkeypatch.setattr(
-        att, "csa2_sparse_context_o_a_input", lambda *a: (calls.append(1), fn(*a))[1]
+        att, "csa2_sparse_context_o_a_input", lambda *a, **kw: (calls.append(1), fn(*a, **kw))[1]
     )
     got = _run(L, lens, bases)
     assert calls, "a context chunk takes the shared-bank FP8 context path"
