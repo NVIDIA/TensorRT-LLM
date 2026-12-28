@@ -238,51 +238,41 @@ async def test_async_llm_reset_prefix_cache():
 
 @pytest.mark.ray
 @pytest.mark.asyncio
-async def test_async_llm_pause_resume():
+async def test_async_llm_pause_resume() -> None:
+    """Exercise pause/resume idempotency and in-flight abort on one AsyncLLM instance."""
     llama_model_path = str(llm_models_root() / "Qwen3/Qwen3-0.6B")
     prompt = "The future of AI is"
-    sampling_params = SamplingParams(temperature=0, max_tokens=10)
 
     async with AsyncLLM(
         model=llama_model_path,
         kv_cache_config=KvCacheConfig(enable_block_reuse=False),
         cuda_graph_config=None,
     ) as llm:
-        baseline = (await llm.generate_async(prompt, sampling_params)).outputs[0].text
+        baseline = (
+            (await llm.generate_async(prompt, SamplingParams(temperature=0, max_tokens=10)))
+            .outputs[0]
+            .text
+        )
         assert baseline
 
         for _ in range(2):
             await llm.pause_generation()
             assert llm._paused
             with pytest.raises(RuntimeError, match="paused"):
-                llm.generate_async(prompt, sampling_params)
+                llm.generate_async(prompt, SamplingParams(temperature=0, max_tokens=10))
 
             await llm.resume_generation()
             assert not llm._paused
-            out = await llm.generate_async(prompt, sampling_params)
+            out = await llm.generate_async(prompt, SamplingParams(temperature=0, max_tokens=10))
             assert out.outputs[0].text == baseline
 
-
-@pytest.mark.ray
-@pytest.mark.asyncio
-async def test_async_llm_pause_aborts_inflight():
-    llama_model_path = str(llm_models_root() / "Qwen3/Qwen3-0.6B")
-    prompt = "The future of AI is"
-    inflight_params = SamplingParams(temperature=0, max_tokens=512)
-    normal_params = SamplingParams(temperature=0, max_tokens=10)
-
-    async with AsyncLLM(
-        model=llama_model_path,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        cuda_graph_config=None,
-    ) as llm:
-        inflight = llm.generate_async(prompt, inflight_params)
-
+        # Pause while a long request is in flight: it must abort cleanly, and
+        # subsequent generation after resume must still succeed.
+        inflight = llm.generate_async(prompt, SamplingParams(temperature=0, max_tokens=512))
         await llm.pause_generation()
-
         result = await asyncio.wait_for(inflight, timeout=30.0)
         assert result.aborted
 
         await llm.resume_generation()
-        out = await llm.generate_async(prompt, normal_params)
-        assert out.outputs[0].text
+        out = await llm.generate_async(prompt, SamplingParams(temperature=0, max_tokens=10))
+        assert out.outputs[0].text == baseline

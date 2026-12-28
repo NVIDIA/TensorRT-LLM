@@ -446,13 +446,16 @@ def test_rank_crash_kill_non_finite_grace_uses_default(monkeypatch, raw):
 
 def test_rank_crash_kill_never_raises(monkeypatch):
     """It runs in a `finally`: raising would mask the loop's original error."""
+    calls = []
 
     def boom():
+        calls.append(True)
         raise RuntimeError("abort machinery broken")
 
     monkeypatch.setattr(hang_detector_module, "propagate_hard_kill", boom)
     monkeypatch.setenv(RANK_CRASH_KILL_GRACE_ENV, "0")
     assert hard_kill_on_rank_crash(world_size=2) is False
+    assert calls == [True]
 
 
 # --------------------------------------------------------------------------

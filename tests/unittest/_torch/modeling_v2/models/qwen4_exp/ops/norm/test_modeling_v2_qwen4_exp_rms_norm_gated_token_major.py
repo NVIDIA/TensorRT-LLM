@@ -91,6 +91,36 @@ _FP8_TP2 = dict(
     direct_launch=True,
 )
 
+#: The Qwen4 ModelCores' GDN epilogue, called with `direct_launch=True` over `z` in the rank's
+#: `[q k v | z | a | b]` projection row: 32 value heads at tp1 (and at dep2/dep4, whose ranks
+#: hold all heads; row 12352 wide), 16 at tp2/tep2 (6176), 8 at tp4/tep4 (3088). A verify or
+#: prefill step's tokens; below 32768 rows the 4-row kernel, from there the 8-row one.
+_QWEN4_GDN = dict(
+    width=128,
+    dtype=torch.bfloat16,
+    eps=1e-6,
+    gate_activation="sigmoid",
+    z="in_proj",
+    direct_launch=True,
+)
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {layouts}, {tokens} tokens ({tokens * heads} rows): {heads} heads, {why}",
+        spec=dict(tokens=tokens, heads=heads, z_row_stride=row_stride, **_QWEN4_GDN),
+    )
+    for layouts, heads, row_stride, tokens, why in (
+        ("tp1/dep2/dep4", 32, 12352, 2, "the smallest step"),
+        ("tp1/dep2/dep4", 32, 12352, 956, "the largest 4-row-kernel call"),
+        ("tp1/dep2/dep4", 32, 12352, 32768, "a 32768-token prefill step, 8-row kernel"),
+        ("tp2/tep2", 16, 6176, 4, "one MTP3 verify request"),
+        ("tp2/tep2", 16, 6176, 1910, "the largest 4-row-kernel call"),
+        ("tp2/tep2", 16, 6176, 8192, "an 8192-token prefill chunk, 8-row kernel"),
+        ("tp4/tep4", 8, 3088, 4, "one MTP3 verify request"),
+        ("tp4/tep4", 8, 3088, 1024, "the largest 4-row-kernel call"),
+        ("tp4/tep4", 8, 3088, 8192, "an 8192-token prefill chunk, 8-row kernel"),
+    )
+)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -111,6 +141,8 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(tokens=8192, **_FP8_TP2),
         ),
     ),
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 
 CELLS = certified_cells(op, TARGET_CELLS)
@@ -120,6 +152,8 @@ CELLS = certified_cells(op, TARGET_CELLS)
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     args = _build(cell.spec, seed=_seed(cell.why))
+    if cell.spec.get("pdl"):
+        args = (*args, True)
     x, z, weight = args[:3]
     assert z.stride()[1:] == (cell.spec["width"], 1)
     if cell.spec["tokens"] > 1:
@@ -173,6 +207,19 @@ def test_direct_launch_is_bitwise_the_registered_op(spec) -> None:
 
     assert torch.equal(op_module._direct_launch(x, z, weight, eps, act), expected)
     assert torch.equal(op(x, z, weight, eps, None, act, True), expected)
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 20, 48, 97, 256])
+def test_pdl_launch_is_bitwise_the_registered_op(tokens) -> None:
+    """`pdl=True` (the NVFP4 target's lean verify step) launches the registered op's 4-row
+    kernel with PDL whatever the grid: the op's bytes at every dep-rank verify size, including
+    the grids past the SM count where the op itself launches without PDL, and an odd token
+    count (a masked last program)."""
+    spec = dict(op_module._DEP4, tokens=tokens)
+    x, z, weight, eps, _, act, _ = _build(spec, seed=_seed(f"pdl {tokens}"))
+    expected = torch.ops.trtllm.rms_norm_gated_token_major(x, z, weight, eps, None, act)
+    assert torch.equal(op_module._pdl_launch(x, z, weight, eps, act), expected)
+    assert torch.equal(op(x, z, weight, eps, None, act, False, True), expected)
 
 
 @pytest.mark.parametrize(

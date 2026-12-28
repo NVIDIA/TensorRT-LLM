@@ -38,7 +38,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ...attention.backends.interface import AttentionBackend
-from ...cache import BlockCausalKVCacheManager, RolloutSpec
+from ...cache import PagedRolloutKVCache, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from ...output import CudaPhaseTimer, PipelineOutput
 from ...pipeline import ExtraParamSchema, RefSlotSpec
@@ -334,7 +334,7 @@ class _SimRollout:
     """Latent frame 0 ``[1, C, 1, H, W]`` when the request gives it (forward dynamics):
     it keeps its latent and is not denoised. ``None`` for a prompt alone."""
     seed: int
-    kv_cache: BlockCausalKVCacheManager
+    kv_cache: PagedRolloutKVCache
     text_len: int
     latent_shape: tuple[int, int, int]
     steps: FixedStochasticSchedule
@@ -471,7 +471,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # Cache geometries of the rollouts warmup ran over the pool that serves: the
         # ones CUDA graphs may be captured over once a warmup has run.
         self._warmed_specs: set[RolloutSpec] = set()
-        self._kv_cache: Optional[BlockCausalKVCacheManager] = None
+        self._kv_cache: Optional[PagedRolloutKVCache] = None
         # Finished chunks are decoded as they complete; on a second GPU, when the
         # serving config names one, with its own VAE instance and stream.
         self._decode_stream: Optional[torch.cuda.Stream] = None
@@ -1266,7 +1266,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         )
 
     def _pool_bytes_for_tokens(self, pool_tokens: int) -> int:
-        return BlockCausalKVCacheManager.bytes_for_pool_tokens(pool_tokens, **self._kv_geometry())
+        return PagedRolloutKVCache.bytes_for_pool_tokens(pool_tokens, **self._kv_geometry())
 
     def _pool_tokens_for_bytes(self, budget_bytes: int) -> int:
         """Pool tokens (whole pages) whose K/V fit ``budget_bytes``. The pool allocator
@@ -1282,7 +1282,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def pool_tokens_for_history(self, history_frames: int, tokens_per_frame: int) -> int:
         """Pool tokens a rollout with this much history needs at this frame geometry."""
-        return BlockCausalKVCacheManager.pool_tokens_for(
+        return PagedRolloutKVCache.pool_tokens_for(
             self._rollout_spec(history_frames, tokens_per_frame),
             tokens_per_page=KV_TOKENS_PER_PAGE,
         )
@@ -1301,7 +1301,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                     "pipeline_config.kv_cache_free_gpu_memory_fraction or use a smaller frame."
                 )
             return window
-        window_tokens = BlockCausalKVCacheManager.window_tokens_for(
+        window_tokens = PagedRolloutKVCache.window_tokens_for(
             self._pool_tokens,
             self._rollout_spec(1, tokens_per_frame),
             tokens_per_page=KV_TOKENS_PER_PAGE,
@@ -1377,7 +1377,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     # ------------------------------------------------------------------ the rollout
 
-    def _kv_cache_manager(self) -> BlockCausalKVCacheManager:
+    def _kv_cache_manager(self) -> PagedRolloutKVCache:
         """The one resident page pool, built once and kept across requests of every
         frame geometry: ``close()``/``open()`` keep its device tensors, so graphs
         captured over it stay valid, and a request's spec takes the pages it needs."""
@@ -1409,7 +1409,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"kernel for {KV_TOKENS_PER_PAGE}-token K/V pages with head_dim "
                 f"{attention.head_dim} in {self.dtype} on this GPU; use the CUDNN backend."
             )
-        self._kv_cache = BlockCausalKVCacheManager(
+        self._kv_cache = PagedRolloutKVCache(
             tokens_per_page=KV_TOKENS_PER_PAGE,
             pool_tokens=self._pool_tokens,
             **self._kv_geometry(),
@@ -1496,7 +1496,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             spec=spec,
         )
 
-    def _close_rollout(self, kv_cache: BlockCausalKVCacheManager, spec: RolloutSpec) -> None:
+    def _close_rollout(self, kv_cache: PagedRolloutKVCache, spec: RolloutSpec) -> None:
         """Close the rollout opened with ``spec``, if ``open`` got that far. Once a
         warmup has run, graphs exist only over the specs it ran, and what the cache
         keeps for any other spec is freed here."""
@@ -1544,7 +1544,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             step_iter = (
                 self._profile_denoise_steps(steps.timesteps)
                 if self._profiler.enabled and not self._is_warmup
-                else enumerate(steps.timesteps)
+                else self._count_denoise_steps(enumerate(steps.timesteps), len(steps.timesteps))
             )
             for i, timestep in step_iter:
                 out = tf.forward_causal(x, timestep, **chunk)

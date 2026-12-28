@@ -266,6 +266,12 @@ modules listed in `[tool.pyrefly].ignore-missing-imports`, such as `ray`.
 Only the test file-list check also suppresses missing imports for uninstalled
 dependencies declared in `requirements.txt` or `requirements-dev.txt`.
 
+The wrapper filters `unbound-name` inside Triton and CuTe JIT functions.
+Pyrefly cannot evaluate their compile-time guards. The JIT compiler checks
+each specialization when it compiles. Keep the guards in the kernel.
+The wrapper also filters known Triton launch options at grid calls to
+identified Triton kernels. It keeps unknown options and ordinary Python calls.
+
 To see diagnostics with the configured path, module, and symbol filters disabled,
 run the following command.
 

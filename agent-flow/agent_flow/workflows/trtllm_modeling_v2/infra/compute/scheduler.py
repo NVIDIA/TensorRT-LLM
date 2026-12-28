@@ -74,14 +74,9 @@ beside itself.
 HAND-OVER
 =========
 
-::
-
-    <spool>/handover/acks/<allocation>.json   the job a driver submitted to follow <allocation>
-
 ``handover_lead`` before its allocation ends a watcher is in hand-over (its status record's
-``handover``): it holds each GPU job that would not finish in time, and the operator loop asks
-for a successor until an ack names one. An ack is keyed by the allocation it follows, so a later
-ack for the next allocation never replaces it. A ready successor also starts hand-over before
+``handover``): it holds each GPU job that would not finish in time so the operator loop can start
+a successor session. A ready successor also starts hand-over before
 the alert window, so long jobs can use a fresh allocation. The old watcher admits nothing more
 and exits when its existing jobs are done. Every pass judges the successor again: one that
 stopped heart-beating is dropped, and the watcher stays and admits again as if none had come.
@@ -425,9 +420,28 @@ def job_spec_from_script(name: str, text: str, submitted: float = 0.0) -> JobSpe
     return spec
 
 
+#: Root-container permissions that never attach a child process to the outer Slurm/PMIx allocation.
+MPI_SETTINGS_KEPT = (
+    "OMPI_ALLOW_RUN_AS_ROOT",
+    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
+)
+DECLARED_MPI_VARS_ENV = "MV2FLOW_DECLARED_MPI_VARS"
+MPI_SETTING_PREFIXES = ("OMPI_MCA_", "PMIX_MCA_", "PRTE_MCA_", "OMPI_ALLOW_", "PRTE_ALLOW_")
+
+
+def _declared_mpi_kept(env: Mapping[str, str]) -> frozenset[str]:
+    names = env.get(DECLARED_MPI_VARS_ENV, "").split(",")
+    return frozenset(MPI_SETTINGS_KEPT).union(
+        k for k in names if k.startswith(MPI_SETTING_PREFIXES)
+    )
+
+
 def scrub_environment(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` without the variables that attach a process to the allocation's MPI job."""
-    return {k: v for k, v in env.items() if not SCRUB_PATTERN.match(k)}
+    kept = _declared_mpi_kept(env)
+    return {k: v for k, v in env.items() if not SCRUB_PATTERN.match(k) or k in kept}
 
 
 #: What a lead keeps of the allocation in the jobs it runs: the job's identity.
@@ -440,10 +454,12 @@ _LEAD_DROPPED = re.compile(r"^(PMI|PMIX|OMPI|PRTE|PALS|MPI)")
 
 def lead_environment(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` for a job the lead runs: the allocation's identity, nothing of a task or step."""
+    kept = _declared_mpi_kept(env)
     return {
         k: v
         for k, v in env.items()
-        if not _LEAD_DROPPED.match(k) and (not k.startswith("SLURM") or LEAD_KEPT.match(k))
+        if (not _LEAD_DROPPED.match(k) or k in kept)
+        and (not k.startswith("SLURM") or LEAD_KEPT.match(k))
     }
 
 
@@ -1557,6 +1573,10 @@ class Scheduler:
         )
         if spec.owner:
             env["MV2FLOW_JOB_PREFIX"] = spec.owner
+        if not self.config.lead and env.get("TRITON_CACHE_DIR"):
+            cache_dir = env["TRITON_CACHE_DIR"].rstrip("/")
+            if not cache_dir.endswith(f"/{self.host}"):
+                env["TRITON_CACHE_DIR"] = f"{cache_dir}/{self.host}"
         python_path = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if spec.tree:
             # The working directory comes first on an MPI worker's sys.path,
@@ -1853,7 +1873,8 @@ class Scheduler:
             job.receipt_written = True
             return
         verdict = job.verdict or Verdict(RC_LAUNCH_FAILED, "launch_failed")
-        if verdict.reason == "exit":
+        if verdict.reason in ("exit", "wall_limit"):
+            # A partial timeout may still contribute completed files to delivery.
             verdict = self._judge_provenance(job, verdict)
             job.verdict = verdict
         record = self._record(
@@ -1891,7 +1912,7 @@ class Scheduler:
             return verdict
         self._log(job, f"mixed checkout: {judged.message}")
         return Verdict(
-            verdict.rc if verdict.rc != 0 else RC_MIXED_CHECKOUT,
+            RC_MIXED_CHECKOUT if verdict.rc in (0, RC_WALL_LIMIT) else verdict.rc,
             "mixed_checkout",
             f"{judged.message}. The processes of this job did not all run the code "
             f"under test, so its result describes no single tree.",
@@ -2219,6 +2240,7 @@ __all__ = [
     "JobSpec",
     "KILL_GRACE_S",
     "MAX_RERUNS",
+    "MPI_SETTINGS_KEPT",
     "NAME_PATTERN",
     "POLL_S",
     "RC_CANCELLED",

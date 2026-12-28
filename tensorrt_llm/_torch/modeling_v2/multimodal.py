@@ -17,7 +17,11 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.modeling_v2._features import step_targets
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.model_hooks import call_load_weights
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    EncoderGroup,
+    MultimodalModelMixin,
+    make_multimodal_encoder_model_config,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm.inputs.multimodal import select_multimodal_inputs
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -36,6 +40,9 @@ _LANGUAGE_MODEL_CLASS_ATTRIBUTES = {
     "moe_impls_honored": frozenset(),
     "draft_moe_impls_honored": frozenset(),
     "supports_nvfp4_kv_cache": False,
+    "resets_recurrent_state_in_context": False,
+    "inforward_snapshot_min_main": 0,
+    "inforward_snapshot_max_tail": 0,
 }
 
 
@@ -153,6 +160,36 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     ) -> Literal["V1", "V2"] | None:
         return cls.llm_class.get_preferred_kv_cache_manager_version(pretrained_config)
 
+    @classmethod
+    def get_language_model_config(cls, pretrained_config: Any) -> Any:
+        get_cfg = getattr(getattr(cls, "llm_class", None), "get_language_model_config", None)
+        if get_cfg is not None:
+            unwrapped = get_cfg(pretrained_config)
+            if unwrapped is not None and unwrapped is not pretrained_config:
+                return unwrapped
+        return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+    @classmethod
+    def get_num_mtp_layers(cls, pretrained_config: Any) -> int | None:
+        get_layers = getattr(getattr(cls, "llm_class", None), "get_num_mtp_layers", None)
+        if get_layers is None:
+            return None
+        return get_layers(cls.get_language_model_config(pretrained_config))
+
+    @classmethod
+    def get_mtp_hidden_size(cls, pretrained_config: Any) -> int | None:
+        get_hidden = getattr(getattr(cls, "llm_class", None), "get_mtp_hidden_size", None)
+        if get_hidden is None:
+            return None
+        return get_hidden(cls.get_language_model_config(pretrained_config))
+
+    @classmethod
+    def get_mamba_lora_projection_dims(cls, pretrained_config: Any) -> tuple[int, int] | None:
+        get_dims = getattr(getattr(cls, "llm_class", None), "get_mamba_lora_projection_dims", None)
+        if get_dims is None:
+            return None
+        return get_dims(cls.get_language_model_config(pretrained_config))
+
     def __init__(self, model_config: ModelConfig) -> None:
         """Build the decoder and local encoders.
 
@@ -173,6 +210,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         self.mm_encoders = nn.ModuleDict()
         groups = []
         if not model_config.disable_mm_encoder:
+            active_specs = []
             for name, spec in self.mm_encoder_specs.items():
                 if not hasattr(composite, f"{name}_config"):
                     raise ValueError(
@@ -180,16 +218,34 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                         f"checkpoint config has no {name}_config"
                     )
                 tower_config = getattr(composite, f"{name}_config")
-                if tower_config is None:
-                    continue
-                kwargs = {}
-                if self.supported_encoder_attention_backends[name]:
-                    kwargs["model_config"] = (
-                        model_config.copy_with().with_encoder_attention_backend(name)
-                    )
-                tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
-                self.mm_encoders[name] = tower
-                groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
+                if tower_config is not None:
+                    active_specs.append((name, spec, tower_config))
+            # Publish the encoder parallel layout only when this rank builds a tower.
+            # Non-encoder pipeline stages drop tower configs and must not register a layout
+            # for item scheduling.
+            if active_specs:
+                encoder_model_config = (
+                    make_multimodal_encoder_model_config(model_config)
+                    if self.supports_mm_encoder_data_parallel
+                    else model_config
+                )
+                layout = model_config._mm_encoder_parallel_layout
+                for name, spec, tower_config in active_specs:
+                    kwargs = {}
+                    if self.supported_encoder_attention_backends[name]:
+                        kwargs["model_config"] = (
+                            encoder_model_config.copy_with().with_encoder_attention_backend(name)
+                        )
+                    elif layout is not None and layout.tp_size > 1:
+                        model_config._mm_encoder_parallel_layout = None
+                        raise ValueError(
+                            f"{type(self).__name__} encoder {name!r} does not accept model_config "
+                            "and cannot use encoder tensor parallelism "
+                            f"(encoder_tp_size={layout.tp_size})."
+                        )
+                    tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
+                    self.mm_encoders[name] = tower
+                    groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
         self.mm_encoder_groups = tuple(groups)
         # Publish the decoder's KV geometry and text config after all towers have been built.
         layer_specs = self.llm.model_config.kv_cache_layer_specs
@@ -232,6 +288,19 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     @property
     def spec_worker(self) -> SpecWorkerBase | None:
         return self.llm.spec_worker
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        return bool(getattr(self.llm, "samples_from_vocab_shards", False))
+
+    @property
+    def runtime_hooks(self) -> Any:
+        return getattr(self.llm, "runtime_hooks", None)
+
+    @property
+    def uses_mrope_deltas(self) -> bool:
+        """The V2 decoder takes explicit M-RoPE positions and reads no per-slot deltas."""
+        return False
 
     def apply_llm_torch_compile(self, *, backend, fullgraph: bool) -> None:
         """Compile only the language model's core; the tower stays eager."""

@@ -6,6 +6,7 @@ from typing import Generic, Optional, Type
 from tensorrt_llm.logger import logger
 
 from ..._errors import UnsupportedError
+from ...mapping import Mapping
 from ..model_config import (ModelConfig,
                             _validate_encoder_attention_backend_enabled,
                             _validate_encoder_attention_backend_support)
@@ -14,6 +15,25 @@ from ..utils import model_extra_attrs
 from .modeling_utils import (DecoderModelForCausalLM, TConfig, TModel,
                              get_registered_model_class,
                              get_registered_vision_encoder)
+
+
+def check_cp_ulysses_support(model_cls: type, mapping: Mapping | None) -> None:
+    """Refuse a Ulysses CP mapping for a model class that does not implement it.
+
+    Args:
+        model_cls: Model class. Only classes that split the sequence across
+            CP ranks can set ``supports_cp_ulysses = True``.
+        mapping: Parallel layout of this model or encoder.
+    """
+    if mapping is None or not mapping.has_cp_ulysses():
+        return
+    name = getattr(model_cls, "__name__", str(model_cls))
+    if not getattr(model_cls, "supports_cp_ulysses", False):
+        raise ValueError(
+            f"{name} does not support Ulysses context parallelism "
+            f"(context_parallel_size={mapping.cp_size}, cp_config cp_type ULYSSES): "
+            "use context_parallel_size=1, or cp_type HELIX where the model supports it."
+        )
 
 
 class AutoModelForCausalLM(Generic[TModel, TConfig]):
@@ -106,12 +126,14 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
                     make_multimodal_encoder_model_config
 
                 config = make_multimodal_encoder_model_config(config)
+            check_cp_ulysses_support(vision_encoder_cls, config.mapping)
             return vision_encoder_cls(config, vlm_base_model)
         cls = AutoModelForCausalLM._resolve_class(config)
         if cls is None:
             raise UnsupportedError(
                 f"Unknown architecture for AutoModelForCausalLM: {config.pretrained_config.architectures[0]}"
             )
+        check_cp_ulysses_support(cls, config.mapping)
         if issubclass(cls, DecoderModelForCausalLM):
             config._frozen = False
             config.skip_create_weights_in_init = True

@@ -2071,6 +2071,29 @@ def test_sparse_debug_check_compares_the_caches_history_with_the_devices(
 
 
 @pytest.mark.cpu_only
+def test_sparse_debug_check_skips_a_request_with_nonfinite_logits(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """The host takes none of such a step's tokens, though the device already advanced."""
+    case = speculative_offload_case
+    manager = case.manager
+    with patch.object(sparse_offload, "SPARSE_OFFLOAD_DEBUG_ASSERT", True):
+        first = case.schedule(20, 10)
+        manager.prepare_resources(first)
+        case.forward(first, [2, 4])
+        second = case.schedule(20, 10)
+        manager.prepare_resources(second)
+        case.forward(second, [1, 1])
+        assert case.settlement.expected_history == {20: 102, 10: 132}
+
+        case.read_results(SimpleNamespace(generation_requests=[case.requests[10]]), [4])
+        case.requests[20].py_nonfinite_logits = True
+        manager.update_resources(first)
+    assert case.caches[20].history_length == 100
+    assert not case.settlement.expected_history
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("offload", [False, True])
 def test_sparse_batch_not_allocated_without_local_sparse_layers(sparse_scheduling_case, offload):
     case = sparse_scheduling_case

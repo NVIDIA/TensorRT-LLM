@@ -179,7 +179,9 @@ def test_the_ladder_matches_the_engines():
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoECuteDsl
 
     for n in (1, 150, 1280, 5000):
-        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(n)
+        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(
+            n, flash_decode=False
+        )
 
 
 def test_pick_bucket_is_the_smallest_fit_and_raises_past_the_top():

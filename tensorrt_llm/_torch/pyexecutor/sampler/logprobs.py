@@ -41,7 +41,6 @@ from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS, check_logprobs_limit
 
 from ..llm_request import LlmRequest
 from .ops.triton import selected_raw_logprobs, store_selected_logprobs
-from .ops.vanilla import Fusions
 from .sampler_common import _BatchedSamplingResult
 from .sampler_features import _UnpackedStepIndexer
 
@@ -330,13 +329,10 @@ class LogProbsHandler:
         requests: list[LlmRequest],
         req_num_generated_tokens: torch.Tensor,
     ) -> None:
-        logprobs_cuda = batched_sampling_result.logprobs_cuda
-        assert logprobs_cuda is not None  # _process_logprobs call is gated by return_log_probs
-
         raw_logprobs_reqs_indices = batched_sampling_result.raw_logprobs_reqs_indices
         raw_indices = batched_sampling_result.raw_logprobs_logit_indices_cuda
         processed_rows = batched_sampling_result.processed_logprobs_end
-        logprobs_cuda = logprobs_cuda[:processed_rows]
+        processed_selected = batched_sampling_result.processed_logprobs_selected
         logprobs_reqs_indices = (
             batched_sampling_result.processed_logprobs_reqs_indices + raw_logprobs_reqs_indices
         )
@@ -416,20 +412,8 @@ class LogProbsHandler:
 
                 selected = []
                 if processed_rows:
-                    sampled_vals_cuda = torch.gather(
-                        logprobs_cuda,
-                        dim=1,
-                        index=sampled_indices_cuda[:processed_rows].unsqueeze(-1),
-                    ).squeeze(-1)
-                    sampled_rank_cuda = Fusions.determine_sampled_rank(
-                        logprobs_cuda, sampled_vals_cuda.unsqueeze(-1)
-                    )
-                    topk_vals_cuda, topk_indices_cuda = torch.topk(
-                        logprobs_cuda, k=self.batch_max_topk_logprobs, dim=-1
-                    )
-                    selected.append(
-                        (sampled_vals_cuda, sampled_rank_cuda, topk_vals_cuda, topk_indices_cuda)
-                    )
+                    assert processed_selected is not None
+                    selected.append(processed_selected)
                 if raw_indices is not None and raw_indices.numel():
                     selected.append(
                         selected_raw_logprobs(

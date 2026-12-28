@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import FluxJointAttnM
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -674,6 +674,7 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         vgm = model_config.visual_gen_mapping
         num_heads = getattr(model_config.pretrained_config, "num_attention_heads", 24)
         self.sharder = SequenceSharder.from_vgm(vgm, num_attention_heads=num_heads)
+        self._ulysses_size = vgm.ulysses_size if vgm is not None else 1
 
         # Extract pretrained config from model_config
         pretrained_config = model_config.pretrained_config
@@ -914,6 +915,18 @@ class FluxTransformer2DModel(BaseDiffusionModel):
 
         # Shard image tokens (no-op when sharder is inactive).
         hidden_states = self.sharder.shard(hidden_states, dim=1)
+        # Ulysses gathers the [text | image] shards of all ranks in rank order.
+        joint_attention_kwargs = {
+            **(joint_attention_kwargs or {}),
+            "token_tags": modality_tags(
+                *[
+                    (Modality.TEXT, encoder_hidden_states.shape[1]),
+                    (Modality.VISUAL, hidden_states.shape[1]),
+                ]
+                * self._ulysses_size,
+                device=hidden_states.device,
+            ),
+        }
 
         # Dual-stream blocks
         for block in self.transformer_blocks:
@@ -968,10 +981,12 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         if not capturing and cache is not None and all(a is b for a, b in zip(cache[0], inputs)):
             return cache[1]
 
-        if guidance is not None:
-            guidance = guidance.to(dtype) * 1000
-        if self.config.guidance_embeds and guidance is not None:
-            conditions = self.time_text_embed.embed_conditions(pooled_projections, guidance)
+        if isinstance(self.time_text_embed, CombinedTimestepGuidanceTextProjEmbeddings):
+            if guidance is None:
+                raise ValueError("guidance is required for a FLUX model with guidance embeddings")
+            conditions = self.time_text_embed.embed_conditions(
+                pooled_projections, guidance.to(dtype) * 1000
+            )
         else:
             conditions = self.time_text_embed.embed_conditions(pooled_projections)
 

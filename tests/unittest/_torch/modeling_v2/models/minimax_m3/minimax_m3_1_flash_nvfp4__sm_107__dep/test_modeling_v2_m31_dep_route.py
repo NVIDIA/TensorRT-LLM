@@ -10,6 +10,7 @@ KV cache, speculation) is ``test_modeling_v2_routing.py``'s.
 
 import pytest
 
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
 from tensorrt_llm.mapping import Mapping
 
@@ -21,8 +22,10 @@ def _dep(ep):
 
 
 @pytest.mark.parametrize("ep", [4, 8, 16])
-def test_attention_dp_with_experts_over_every_rank_is_dep(ep):
-    assert routing._m31_topology(Mapping(**_dep(ep))) == "dep"
+def test_attention_dp_with_experts_over_every_rank_is_dep(ep: int) -> None:
+    mapping = Mapping(**_dep(ep))
+    assert routing._m31_topology(mapping) == "dep"
+    routing.check_m31_dep_deployment(mapping, "MEGAMOE_CUTEDSL")
 
 
 @pytest.mark.parametrize(
@@ -58,5 +61,10 @@ def test_attention_dp_with_experts_over_every_rank_is_dep(ep):
     ],
     ids=["adp8_ep4_tp2", "adp8_tp8_ep1", "adp32_ep32", "adp8_ep8_pp2", "ep8_no_adp", "adp2_ep2"],
 )
-def test_other_layouts_never_land_on_dep(mapping_kwargs, topology):
-    assert routing._m31_topology(Mapping(**mapping_kwargs)) == topology
+def test_other_layouts_never_land_on_dep(
+    mapping_kwargs: dict[str, int | bool], topology: str | None
+) -> None:
+    mapping = Mapping(**mapping_kwargs)
+    assert routing._m31_topology(mapping) == topology
+    with pytest.raises(NoTarget, match="world_size"):
+        routing.check_m31_dep_deployment(mapping, "MEGAMOE_CUTEDSL")

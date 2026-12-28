@@ -57,8 +57,13 @@ from .offload_kernels import select_sparse_history_units
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor import llm_request
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        KVCacheManagerV2 as _OffloadBase,
+    )
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig, SparseCacheConfig
+else:
+    _OffloadBase = object
 
 # Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
 # graph metadata, which share theirs through the graph buffer pool.
@@ -428,17 +433,7 @@ class _SparseSettlement:
     expected_history: dict[int, int] = field(default_factory=dict)
 
 
-# The type checker sees the KVCacheManagerV2 this mixin is always combined with. At
-# runtime the mixin stays a plain class, so it can precede KVCacheManagerV2 in the MRO.
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-        KVCacheManagerV2 as _SparseOffloadManagerBase,
-    )
-else:
-    _SparseOffloadManagerBase = object
-
-
-class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
+class SparseOffloadCacheMixin(_OffloadBase):
     """KV cache manager side of sparse KV cache offload, model-agnostic.
 
     Mix in before ``KVCacheManagerV2``. Call ``_init_sparse_offload`` before the
@@ -1209,6 +1204,8 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
 
         A request that finished inside the tokens its last step kept stops counting at
         the token it finished on, so its history is behind the device's and stays there.
+        So does the history of a request whose step had non-finite logits: the host takes
+        none of the step's tokens, and the executor fails the request next.
         """
         settlement = self._sparse_settlement
         if settlement is None:
@@ -1219,6 +1216,8 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             if expected is None or cache is None or not cache.is_active:
                 continue
             if request.state == LlmRequestState.GENERATION_COMPLETE:
+                continue
+            if getattr(request, "py_nonfinite_logits", False):
                 continue
             if cache.history_length != expected:
                 raise RuntimeError(

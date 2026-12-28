@@ -1010,6 +1010,7 @@ def _run_wan_lpips_pipeline(
                 return None
             return result.video.detach().cpu()
         finally:
+            pipeline.cleanup()
             del pipeline
             _cleanup_cuda()
 

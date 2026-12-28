@@ -16,6 +16,7 @@ Requires LTX-2 checkpoint. Does NOT require the LTX-2 reference code.
 import gc
 import json
 import os
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -2024,6 +2025,197 @@ class TestLTX2TwoStageLoRAHelpers:
 
         assert torch.equal(module.good, original_good)
 
+    @pytest.mark.cpu_only
+    def test_persistent_cache_releases_cpu_deltas_and_cleanup_frees_merged_weights(self):
+        """Building a non-empty persistent cache clears CPU deltas, and cleanup() frees merged weights."""
+        from concurrent.futures import Future
+        from unittest.mock import patch
+
+        class TinyModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+                )
+
+        pipeline = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
+        torch.nn.Module.__init__(pipeline)
+        pipeline.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=False))
+        pipeline.model_config = pipeline.pipeline_config
+        pipeline.transformer = TinyModule()
+        pipeline._transformer_quant_dispatchers = {}
+
+        original_weight = pipeline.transformer.weight.detach().clone()
+        delta = torch.full((2, 2), 0.5, dtype=torch.float32)
+        future = Future()
+        future.set_result({"weight": delta})
+        ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
+            pipeline, torch.device("cpu"), torch.bfloat16, "", "lora", future
+        )
+        cache = pipeline._distilled_lora_weight_cache
+        assert cache is not None and cache.applied_count == 1
+        # Persistent cache succeeded -> CPU FP32 deltas are cleared to reclaim host RAM.
+        assert pipeline._distilled_lora_deltas == {}
+
+        cache.bind_merged()
+        assert torch.allclose(
+            pipeline.transformer.weight, original_weight + delta.to(torch.bfloat16)
+        )
+        merged_ref = weakref.ref(cache._entries[0].merged_weight)
+
+        # cleanup() must run superclass cleanup (releasing CUDA graphs) BEFORE clearing the cache.
+        super_cleanup_calls = 0
+
+        def _spy_super_cleanup(self_pipe):
+            nonlocal super_cleanup_calls
+            super_cleanup_calls += 1
+            active_cache = self_pipe._distilled_lora_weight_cache
+            assert active_cache is not None and len(active_cache._entries) == 1
+            assert torch.allclose(
+                self_pipe.transformer.weight, original_weight + delta.to(torch.bfloat16)
+            )
+
+        with patch.object(ltx2_two_stages.LTX2Pipeline, "cleanup", _spy_super_cleanup):
+            pipeline.cleanup()
+        del cache
+        gc.collect()
+        assert super_cleanup_calls == 1
+        assert pipeline._distilled_lora_weight_cache is None
+        assert torch.equal(pipeline.transformer.weight, original_weight)
+        assert merged_ref() is None
+
+        # OOM during multi-variant dispatcher build clears partial entries, preserves originals
+        # and deltas, and re-raises; non-dispatcher OOM falls back cleanly to deltas.
+        m1, m2 = TinyModule(), TinyModule()
+        orig_m1 = m1.weight.detach().clone()
+        orig_m2 = m2.weight.detach().clone()
+        built_refs: list[weakref.ref] = []
+        orig_build = ltx2_two_stages._PersistentLoRAWeightCache.build
+        build_calls = [0]
+
+        def _oom_on_second(model, deltas_arg):
+            build_calls[0] += 1
+            if build_calls[0] == 1:
+                built = orig_build(model, deltas_arg)
+                built_refs.append(weakref.ref(built._entries[0].merged_weight))
+                return built
+            raise torch.cuda.OutOfMemoryError("injected OOM on second variant")
+
+        pipe_disp = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
+        torch.nn.Module.__init__(pipe_disp)
+        pipe_disp.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=False))
+        pipe_disp.model_config = pipe_disp.pipeline_config
+        pipe_disp.transformer = m1
+        pipe_disp._transformer_quant_dispatchers = {"transformer": SimpleNamespace()}
+        pipe_disp.transformer_quant_models = lambda name: [("v1", m1), ("v2", m2)]
+        fut_disp = Future()
+        fut_disp.set_result({"weight": delta})
+        with patch.object(
+            ltx2_two_stages._PersistentLoRAWeightCache,
+            "build",
+            staticmethod(_oom_on_second),
+        ):
+            with pytest.raises(torch.cuda.OutOfMemoryError, match="second variant") as exc_info:
+                ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
+                    pipe_disp, torch.device("cpu"), torch.bfloat16, "", "lora", fut_disp
+                )
+        gc.collect()
+        assert built_refs and built_refs[0]() is None
+        del exc_info
+        assert torch.equal(m1.weight, orig_m1) and torch.equal(m2.weight, orig_m2)
+        assert "weight" in pipe_disp._distilled_lora_deltas
+
+        # Non-dispatcher fallback: OOM disables persistent cache, retains CPU deltas, and calls
+        # torch.cuda.empty_cache() only after exc.__traceback__ has released build()'s local tensors.
+        m3 = TinyModule()
+        pipe_fb = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
+        torch.nn.Module.__init__(pipe_fb)
+        pipe_fb.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=False))
+        pipe_fb.model_config = pipe_fb.pipeline_config
+        pipe_fb.transformer = m3
+        pipe_fb._transformer_quant_dispatchers = {}
+        fut_fb = Future()
+        fut_fb.set_result({"weight": delta})
+        partial_ref: list[weakref.ref] = []
+        empty_cache_saw_released: list[bool] = []
+
+        def _oom_mid_build(_m, _d):
+            local_entries = [torch.ones((4, 4), dtype=torch.bfloat16)]
+            partial_ref.append(weakref.ref(local_entries[0]))
+            raise torch.cuda.OutOfMemoryError("oom")
+
+        def _spy_empty_cache():
+            gc.collect()
+            empty_cache_saw_released.append(bool(partial_ref) and partial_ref[0]() is None)
+
+        with (
+            patch.object(
+                ltx2_two_stages._PersistentLoRAWeightCache,
+                "build",
+                staticmethod(_oom_mid_build),
+            ),
+            patch.object(torch.cuda, "empty_cache", _spy_empty_cache),
+        ):
+            ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
+                pipe_fb, torch.device("cpu"), torch.bfloat16, "", "lora", fut_fb
+            )
+        assert empty_cache_saw_released == [True]
+        assert pipe_fb._distilled_lora_weight_cache is None
+        assert "weight" in pipe_fb._distilled_lora_deltas
+
+    @pytest.mark.cpu_only
+    def test_dequantize_fp4_weight_chunked_matches_reference(self, monkeypatch):
+        """Row-chunked NVFP4 dequantization matches exact E2M1 math with bounded per-chunk allocations."""
+        out_features, in_features, block_size = 1040, 32, 16
+        scale_cols = in_features // block_size
+        padded_rows = ltx2_two_stages._pad_up(out_features, 128)
+        padded_cols = ltx2_two_stages._pad_up(scale_cols, 4)
+
+        rng = torch.Generator().manual_seed(17)
+        packed = torch.randint(
+            0, 256, (out_features, in_features // 2), dtype=torch.uint8, generator=rng
+        )
+        # Use valid positive E4M3 scale byte values (0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0).
+        scale_choices = torch.tensor([0x38, 0x3C, 0x40], dtype=torch.uint8)
+        linear_scale = scale_choices[torch.randint(0, 3, (padded_rows, padded_cols), generator=rng)]
+        weight_scale_2 = torch.tensor(0.5, dtype=torch.float32)
+
+        # Compute exact reference using the original E2M1 formula.
+        table = torch.tensor(ltx2_two_stages._E2M1_VALUES, dtype=torch.float32)
+        low = (packed & 0x0F).long()
+        high = ((packed >> 4) & 0x0F).long()
+        ref_idx = torch.empty((out_features, in_features), dtype=torch.long)
+        ref_idx[:, 0::2] = low
+        ref_idx[:, 1::2] = high
+        scale_fp32 = linear_scale[:out_features, :scale_cols].view(torch.float8_e4m3fn).float()
+        ref_vals = table[ref_idx].view(out_features, scale_cols, block_size) * (
+            scale_fp32 * weight_scale_2
+        ).view(out_features, scale_cols, 1)
+        expected = ref_vals.view(out_features, in_features).to(torch.bfloat16)
+
+        orig_empty = torch.empty
+
+        def forbid_full_matrix_temp(shape, *args, **kwargs):
+            dtype = kwargs.get("dtype")
+            if dtype in (torch.long, torch.float32) and shape == (out_features, in_features):
+                raise AssertionError(
+                    f"_dequantize_fp4_weight must not allocate full-matrix {dtype} buffer"
+                )
+            return orig_empty(shape, *args, **kwargs)
+
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            "block_scale_interleave_reverse",
+            lambda t: t,
+            raising=False,
+        )
+        monkeypatch.setattr(torch, "empty", forbid_full_matrix_temp)
+        actual = ltx2_two_stages._dequantize_fp4_weight(
+            packed, linear_scale, weight_scale_2, out_features, in_features, block_size
+        )
+        assert actual.dtype == torch.bfloat16
+        assert torch.equal(actual, expected)
+
 
 class TestLTX2TwoStagePipelineLoading:
     """Test two-stage pipeline loading via PipelineLoader."""
@@ -2049,11 +2241,15 @@ class TestLTX2TwoStagePipelineLoading:
                 f"Expected LTX2TwoStagesPipeline, got {type(pipeline).__name__}"
             )
             assert pipeline.spatial_upsampler is not None, "Spatial upsampler should be loaded"
-            assert len(pipeline._distilled_lora_deltas) > 0, (
-                "Distilled LoRA deltas should be loaded"
-            )
+            assert len(pipeline._distilled_lora_deltas) > 0 or (
+                pipeline._distilled_lora_weight_cache is not None
+                and pipeline._distilled_lora_weight_cache.applied_count > 0
+            ), "Distilled LoRA should be loaded into deltas or persistent cache"
 
-            print(f"\n[Two-Stage] Loaded {len(pipeline._distilled_lora_deltas)} LoRA deltas")
+            print(
+                f"\n[Two-Stage] Loaded LoRA deltas={len(pipeline._distilled_lora_deltas)}, "
+                f"persistent_cache={getattr(pipeline._distilled_lora_weight_cache, 'applied_count', 0)}"
+            )
             print(f"[Two-Stage] Upsampler type: {type(pipeline.spatial_upsampler).__name__}")
         finally:
             del pipeline
@@ -2061,12 +2257,26 @@ class TestLTX2TwoStagePipelineLoading:
             torch.cuda.empty_cache()
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_two_stage_lora_deltas_match_transformer(self, ltx2_two_stage_assets_exist):
+    def test_two_stage_lora_deltas_match_transformer(
+        self, ltx2_two_stage_assets_exist, monkeypatch
+    ):
         """Loaded LoRA deltas should match transformer parameter names."""
         from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2_two_stages import (
             _apply_lora_deltas,
             _subtract_dense_lora_deltas,
         )
+
+        # Capture the deltas loaded before persistent-cache build clears _distilled_lora_deltas
+        # (and before torch.compile wraps transformer_blocks in _orig_mod).
+        captured_deltas: dict[str, torch.Tensor] = {}
+        orig_load_lora_deltas = ltx2_two_stages._load_lora_deltas
+
+        def _capturing_load_lora_deltas(*load_args, **load_kwargs):
+            result = orig_load_lora_deltas(*load_args, **load_kwargs)
+            captured_deltas.update(result)
+            return result
+
+        monkeypatch.setattr(ltx2_two_stages, "_load_lora_deltas", _capturing_load_lora_deltas)
 
         args = VisualGenArgs(
             model=ltx2_two_stage_assets_exist.checkpoint,
@@ -2078,12 +2288,14 @@ class TestLTX2TwoStagePipelineLoading:
 
         pipeline = PipelineLoader(args).load(skip_warmup=True, skip_components=SKIP_COMPONENTS)
         try:
+            deltas = pipeline._distilled_lora_deltas or captured_deltas
+            assert deltas, "Expected distilled LoRA deltas to be loaded"
             applied, saved_state, snapshot_required = _apply_lora_deltas(
                 pipeline.transformer,
-                pipeline._distilled_lora_deltas,
+                deltas,
                 sign=1.0,
             )
-            total = len(pipeline._distilled_lora_deltas)
+            total = len(deltas)
             match_rate = applied / total * 100
 
             print(f"\n[Two-Stage] LoRA apply rate: {match_rate:.1f}% ({applied}/{total})")
@@ -2095,7 +2307,7 @@ class TestLTX2TwoStagePipelineLoading:
             # Verify dense unmerge by subtraction
             removed = _subtract_dense_lora_deltas(
                 pipeline.transformer,
-                pipeline._distilled_lora_deltas,
+                deltas,
                 saved_state,
             )
             assert removed == applied, (

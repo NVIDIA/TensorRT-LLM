@@ -121,6 +121,8 @@ class NemotronShortcutTextConfig(PretrainedConfig):
         if self.moe_router_bias_space not in ("score", "logit"):
             raise ValueError("moe_router_bias_space must be 'score' or 'logit'.")
         super().__post_init__(**kwargs)
+        if self.architectures is None:
+            self.architectures = [self.causal_lm_architecture]
 
     @property
     def gdp_conv_section_widths(self) -> list[int]:

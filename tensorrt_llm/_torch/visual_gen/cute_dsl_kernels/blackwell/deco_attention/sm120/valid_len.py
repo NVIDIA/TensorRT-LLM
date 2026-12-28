@@ -26,3 +26,18 @@ def valid_len(lens_p, b, s):
         return s
     n = load_invariant(Int32, Int64(lens_p) + Int64(b) * Int64(4))
     return cutlass.max(cutlass.min(n, Int32(s)), Int32(0))
+
+
+def query_len(lens, b, s, n_k):
+    """Return the valid queries of batch element b of n_k valid keys: n_k with seq lengths, else lens.q clamped to
+    [0, s] (s without it)."""
+    if lens.seq is not None:
+        return n_k
+    return valid_len(lens.q, b, s)
+
+
+def live_rows(lens, n_q, n_k):
+    """Return n_q, or 0 for a batch element without a valid key when lens.kv bounds the keys."""
+    if lens.kv is not None:
+        return Int32(cutlass.select_(n_k > 0, n_q, Int32(0)))
+    return n_q

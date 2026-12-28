@@ -444,6 +444,63 @@ def test_qwen_top_k_boundary():
 
 
 @skip_not_sm100
+def test_qwen_packed_filter_direct_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The packed H4 Qwen filter ranks keys across the K512 boundary."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        api as prefill_api,
+    )
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        fp8_qwen_packed_filter,
+    )
+
+    # Observe the real filter constructor even if a previous test warmed the compile cache.
+    monkeypatch.setattr(prefill_api, "compile_filter", prefill_api.compile_filter.__wrapped__)
+    packed_filter = Mock(wraps=fp8_qwen_packed_filter.FP8PrefillMQALogitsKernel)
+    monkeypatch.setattr(fp8_qwen_packed_filter, "FP8PrefillMQALogitsKernel", packed_filter)
+
+    _, top_k, ratio = CONFIGS["qwen"]
+    num_q, kv_prefix = 8, 2044
+    logits_dtype = torch.float16
+    inputs = _make_inputs("qwen", num_q, kv_prefix, seed=16)
+    # Avoid ties at zero after ReLU: the 513-key row must drop one interior key.
+    inputs.q = _fp8(inputs.q.float().abs())
+    keys = inputs.k.float().abs()
+    keys[top_k // 2].zero_()
+    inputs.k = _fp8(keys)
+    starts = torch.zeros((num_q,), dtype=torch.int32, device="cuda")
+    ends = _causal_ends(num_q, kv_prefix, ratio).int()
+    assert set(ends.tolist()) == {top_k - 1, top_k, top_k + 1}
+
+    op = ThrowawayTopK(
+        inputs.q,
+        inputs.k,
+        inputs.weights,
+        starts,
+        ends,
+        k_scale=inputs.k_scale,
+        top_k=top_k,
+        logits_dtype=logits_dtype,
+        model_config=QWEN_MODEL_CONFIG,
+        math_mode="relu_fast",
+        compression_ratio=ratio,
+    )
+    assert op._backend.packed and op._backend.candidates.dtype == torch.int32
+    packed_filter.assert_called_once()
+    _assert_valid_topk(
+        op.run(),
+        inputs,
+        ends,
+        top_k,
+        "direct Qwen H4 FP8 packed filter",
+        logits_dtype=logits_dtype,
+        starts=starts,
+    )
+
+
+@skip_not_sm100
 @pytest.mark.parametrize("qkv", ["fp8", "mxfp4"])
 @pytest.mark.parametrize("num_q,kv_prefix", [(1, 0), (1, 5000), (3, 100), (7, 9000)])
 def test_tiny_query_counts(qkv, num_q, kv_prefix):
@@ -1566,6 +1623,7 @@ def _call(indexer, chunk, q_begin=0, q_end=10, q_scale=None, compress_ratios=(1,
     return handled, q, weights, out
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "indexer_kwargs,kv_prefix_len",
     [
@@ -1581,6 +1639,7 @@ def test_dispatch_falls_back(indexer_kwargs, kv_prefix_len):
     assert runner.calls == []
 
 
+@pytest.mark.cpu_only
 def test_dispatch_falls_back_when_the_runner_fails(monkeypatch):
     keys = []
     monkeypatch.setattr(indexer_module.logger, "info_once", lambda *msg, key: keys.append(key))
@@ -1591,6 +1650,7 @@ def test_dispatch_falls_back_when_the_runner_fails(monkeypatch):
     assert keys == []  # not reported as fused
 
 
+@pytest.mark.cpu_only
 def test_dispatch_falls_back_when_keys_do_not_fit():
     runner = _FakeRunner(can_run=False)
     handled, *_ = _call(_fake_indexer(runner), _chunk(5))
@@ -1598,6 +1658,7 @@ def test_dispatch_falls_back_when_keys_do_not_fit():
     assert runner.calls == []
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "kv_prefix_len,q_end,handled",
     [
@@ -1625,6 +1686,7 @@ class _WarmableRunner:
         return self._ready
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "enabled,failed,ready,expected,warmups",
     [
@@ -1659,6 +1721,7 @@ def test_prewarm_builds_the_shared_runner_and_warms_it(
         assert indexer._throwaway_topk is runner  # the forward reuses the warmed runner
 
 
+@pytest.mark.cpu_only
 def test_dispatch_rejects_a_runner_built_for_another_compress_ratio():
     runner = _FakeRunner()
     with pytest.raises(RuntimeError, match="compress_ratio"):
@@ -1666,6 +1729,7 @@ def test_dispatch_rejects_a_runner_built_for_another_compress_ratio():
     assert runner.calls == []
 
 
+@pytest.mark.cpu_only
 def test_tuning_env_is_validated_up_front(monkeypatch):
     for name in (THROWAWAY_MAX_CHUNK_ENV, THROWAWAY_LOGITS_DTYPE_ENV, THROWAWAY_MIN_CONTEXT_ENV):
         monkeypatch.delenv(name, raising=False)
@@ -1688,6 +1752,7 @@ def test_tuning_env_is_validated_up_front(monkeypatch):
                 validate_throwaway_topk_env()
 
 
+@pytest.mark.cpu_only
 def test_supported_heads_match_validated_geometries(monkeypatch):
     monkeypatch.setattr(throwaway_topk_module, "IS_CUTLASS_DSL_AVAILABLE", True)
     assert throwaway_topk_supported(64, HEAD_DIM)
@@ -1697,6 +1762,7 @@ def test_supported_heads_match_validated_geometries(monkeypatch):
     assert not throwaway_topk_supported(64, 64)
 
 
+@pytest.mark.cpu_only
 def test_min_context_env(monkeypatch):
     monkeypatch.delenv(THROWAWAY_MIN_CONTEXT_ENV, raising=False)
     assert throwaway_topk_min_context() == 65536
@@ -1722,6 +1788,7 @@ def _fresh_runner_cache(monkeypatch):
     monkeypatch.setattr(throwaway_topk_module, "_FAILED", set())
 
 
+@pytest.mark.cpu_only
 def test_runner_is_shared_per_configuration(monkeypatch):
     built = []
 
@@ -1738,6 +1805,7 @@ def test_runner_is_shared_per_configuration(monkeypatch):
     assert len(built) == 2
 
 
+@pytest.mark.cpu_only
 def test_runner_is_released_with_the_model(monkeypatch):
     """The cache does not keep a runner (and its GPU buffers) alive once no layer holds it."""
     built = []
@@ -1757,6 +1825,7 @@ def test_runner_is_released_with_the_model(monkeypatch):
     assert len(built) == 2
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "geometry",
     [
@@ -1779,6 +1848,7 @@ def test_runner_rejects_unvalidated_geometries(monkeypatch, geometry):
     assert len(warnings) == 1
 
 
+@pytest.mark.cpu_only
 def test_runner_build_failure_is_cached(monkeypatch):
     built, warnings = [], []
 
@@ -1810,6 +1880,7 @@ def _chunk_metadata(cached, new_tokens, compress_ratio):
     )
 
 
+@pytest.mark.cpu_only
 def test_prepare_one_prefill_chunk_sets_kv_prefix_len():
     """kv_prefix_len counts original (uncompressed) tokens, cached ones included, and matches the
     compressed causal window the unfused path derives from cu_seqlen_ke."""
@@ -1826,6 +1897,7 @@ def test_prepare_one_prefill_chunk_sets_kv_prefix_len():
     assert multi.kv_prefix_len is None
 
 
+@pytest.mark.cpu_only
 def test_dispatch_slices_rows_and_shifts_prefix():
     runner = _FakeRunner()
     chunk = _chunk(kv_prefix_len=100, token_start=3)
@@ -1842,6 +1914,7 @@ def test_dispatch_slices_rows_and_shifts_prefix():
     assert q_scale_arg is None
 
 
+@pytest.mark.cpu_only
 def test_dispatch_logs_each_outcome_once(monkeypatch):
     keys = []
     monkeypatch.setattr(indexer_module.logger, "info_once", lambda *msg, key: keys.append(key))
@@ -1859,6 +1932,7 @@ def test_dispatch_logs_each_outcome_once(monkeypatch):
     ]
 
 
+@pytest.mark.cpu_only
 def test_dispatch_slices_fp4_query_scales_with_the_rows():
     runner = _FakeRunner()
     q_scale = torch.arange(32 * 4, dtype=torch.int32).reshape(32, 4)

@@ -25,7 +25,7 @@ The module docstring of common/ptx.py states the contract and the names of the w
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ..common.ptx import asm, i32, i64, u32
+from ..common.ptx import asm, f32, i32, i64, u32
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
@@ -225,6 +225,22 @@ def max_bf16x2(a, b, *, loc=None, ip=None):
     """Return the u32 word of the two BF16 maxima of the halves of the words a and b (max.bf16x2); no side effects."""
     return asm(
         "max.bf16x2 $0, $1, $2;", [u32(a), u32(b)], Uint32, side_effects=False, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def div_rn_normal(a, b, *, loc=None, ip=None) -> Float32:
+    """Return a / b rounded to nearest for normal a, b and a normal quotient (the fast path of div.rn.f32, which
+    calls a slow path for other operands); no side effects."""
+    return asm(
+        "{ .reg .f32 r, t, q, e, nb;\n neg.f32 nb, $2;\n rcp.approx.ftz.f32 r, $2;\n"
+        " fma.rn.f32 t, nb, r, 0f3F800000;\n fma.rn.f32 r, r, t, r;\n mul.rn.f32 q, $1, r;\n"
+        " fma.rn.f32 e, nb, q, $1;\n fma.rn.f32 $0, r, e, q; }",
+        [f32(a), f32(b)],
+        Float32,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
     )
 
 

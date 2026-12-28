@@ -43,7 +43,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence, TypeGuard
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
@@ -201,6 +201,10 @@ def _fetched_sparse_buffers(layer: LayerConfig) -> list[BufferConfig]:
     return [buffer for buffer in layer.buffers if buffer.is_sparse]
 
 
+def _has_sparse_fetch_path(layer: LayerConfig) -> TypeGuard[AttentionLayerConfig]:
+    return bool(_fetched_sparse_buffers(layer))
+
+
 def validate_sparse_max_seq_len(layers: Sequence[LayerConfig], *, max_seq_len: int) -> None:
     """Reject sequence lengths that can exceed a sparse probe's unit-ordinal range.
 
@@ -212,9 +216,10 @@ def validate_sparse_max_seq_len(layers: Sequence[LayerConfig], *, max_seq_len: i
         ValueError: A layer's history watermark can exceed the kernel's ordinal limit.
     """
     for layer in layers:
-        if not _fetched_sparse_buffers(layer):
+        if not _has_sparse_fetch_path(layer):
             continue
         cache = layer.sparse_cache
+        assert cache is not None
         # The history watermark itself names the next in-flight unit. Checking only
         # the last history ordinal (unit count minus one) would miss that write.
         max_history_unit = max_seq_len // cache.unit_tokens
@@ -236,7 +241,7 @@ def _fetch_path_life_cycles(
     # Layers share a life cycle when their window and sink pages match.
     groups: dict[tuple[int | None, int], list[AttentionLayerConfig]] = defaultdict(list)
     for layer in layers:
-        if _fetched_sparse_buffers(layer):
+        if _has_sparse_fetch_path(layer):
             sink_blocks = ceil_div(layer.num_sink_tokens or 0, tokens_per_block)
             groups[layer.sliding_window_size, sink_blocks].append(layer)
     return list(groups.values())
@@ -574,7 +579,7 @@ def sparse_batch_shape(
             return max_batch_size * in_flight_units(grouped_layers)
         return max_total_input_tokens // unit_tokens(grouped_layers) + max_batch_size
 
-    def index_table_entries(grouped_layers: Sequence[LayerConfig]) -> int:
+    def index_table_entries(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
         # The Batch converts every sparse buffer's indices (sparseIndexTableSpecs, one spec
         # per layer and pool), and merges the specs of a life cycle's layers into shared
         # tables where nothing can substitute a scratch slot (_buildIndexTables). Only a

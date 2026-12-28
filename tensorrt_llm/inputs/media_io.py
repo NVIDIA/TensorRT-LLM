@@ -10,9 +10,11 @@ import ipaddress
 import math
 import os
 import socket
+import sys
 import tempfile
 import threading
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor
 from contextlib import contextmanager
@@ -44,11 +46,21 @@ import numpy as np
 import requests
 import soundfile
 import torch
+import urllib3
+import urllib3.connection
+import urllib3.exceptions
+import urllib3.util.connection
 from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
+from tensorrt_llm.inputs.video import (
+    uniform_video_frame_indices,
+    validate_video_frame_indices,
+    video_frame_budget,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -75,6 +87,7 @@ class _DecodedMemoryReservation(Protocol):
 
 
 _DecodedMemoryReserver = Callable[[int, int], _DecodedMemoryReservation]
+VideoFrameSelector = Callable[[int, float, int], list[int]]
 
 
 def _decoded_video_bytes(video: Any) -> int:
@@ -267,6 +280,110 @@ class _ValidatingResolver(aiohttp.abc.AbstractResolver):
         await self._resolver.close()
 
 
+def _open_validated_connection(conn: urllib3.connection.HTTPConnection) -> socket.socket:
+    """Resolve target addresses, validate every IP, and connect directly."""
+    host = getattr(conn, "_dns_host", conn.host)
+    if host.startswith("["):
+        host = host.strip("[]")
+
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        raise urllib3.exceptions.LocationParseError(f"'{host}', label empty or too long") from None
+
+    family = urllib3.util.connection.allowed_gai_family()
+    try:
+        infos = socket.getaddrinfo(host, conn.port, family, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise _dns_resolution_error(host, exc) from exc
+
+    if not infos:
+        raise urllib3.exceptions.NewConnectionError(
+            conn, "Failed to establish a new connection: getaddrinfo returns an empty list"
+        )
+
+    for _af, _socktype, _proto, _canonname, sockaddr in infos:
+        _validate_resolved_address(str(sockaddr[0]))
+
+    err: Optional[OSError] = None
+    connected_sock: Optional[socket.socket] = None
+    try:
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if conn.socket_options is not None:
+                    for opt in conn.socket_options:
+                        sock.setsockopt(*opt)
+                if conn.timeout is None or isinstance(conn.timeout, (int, float)):
+                    sock.settimeout(conn.timeout)
+                if conn.source_address:
+                    sock.bind(conn.source_address)
+                sock.connect(sockaddr)
+                connected_sock = sock
+                break
+            except OSError as exc:
+                err = exc
+                if sock is not None:
+                    sock.close()
+
+        if connected_sock is not None:
+            err = None
+            sys.audit("http.client.connect", conn, conn.host, conn.port)
+            return connected_sock
+
+        if isinstance(err, TimeoutError):
+            raise urllib3.exceptions.ConnectTimeoutError(
+                conn,
+                f"Connection to {conn.host} timed out. (connect timeout={conn.timeout})",
+            ) from err
+        raise urllib3.exceptions.NewConnectionError(
+            conn,
+            f"Failed to establish a new connection: {err}",
+        ) from err
+    finally:
+        err = None
+
+
+class _ValidatingHTTPConnection(urllib3.connection.HTTPConnection):
+    """HTTP connection that validates resolved IP addresses before connect."""
+
+    def _new_conn(self) -> socket.socket:
+        return _open_validated_connection(self)
+
+
+class _ValidatingHTTPSConnection(urllib3.connection.HTTPSConnection):
+    """HTTPS connection that validates resolved IP addresses before connect."""
+
+    def _new_conn(self) -> socket.socket:
+        return _open_validated_connection(self)
+
+
+class _ValidatingHTTPConnectionPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _ValidatingHTTPConnection
+
+
+class _ValidatingHTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _ValidatingHTTPSConnection
+
+
+class _ValidatingConnectionAdapter(HTTPAdapter):
+    """HTTPAdapter whose direct pools validate resolved IP addresses before connect."""
+
+    def init_poolmanager(
+        self,
+        connections: int,
+        maxsize: int,
+        block: bool = False,
+        **pool_kwargs: Any,
+    ) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _ValidatingHTTPConnectionPool,
+            "https": _ValidatingHTTPSConnectionPool,
+        }
+
+
 def _validate_url(url: str) -> None:
     """Validate that *url* points to a public, non-internal HTTP(S) resource.
 
@@ -279,9 +396,9 @@ def _validate_url(url: str) -> None:
     Backslashes are always rejected because the validator and HTTP client can
     interpret the URL authority differently.
 
-    Async fetches repeat the address check in the resolver used by their TCP
-    connector, so the address admitted here cannot be replaced with an unsafe
-    one before connection.
+    Direct synchronous fetches and async fetches repeat the address check
+    before opening their TCP connection, so the connected address always
+    passes validation.
     """
     if "\\" in url:
         raise RuntimeError("Backslashes are not allowed in media URLs")
@@ -333,27 +450,31 @@ def _safe_request_get(url: str, *, stream: bool = False, timeout: int = 30) -> "
     _validate_url(current_url)
 
     for redirect_count in range(_MAX_REDIRECTS + 1):
-        resp = requests.get(
-            current_url,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code not in _REDIRECT_STATUSES:
-            try:
-                resp.raise_for_status()
-            except Exception:
+        with requests.Session() as session:
+            session.mount("https://", _ValidatingConnectionAdapter())
+            session.mount("http://", _ValidatingConnectionAdapter())
+            resp = session.get(
+                current_url,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if resp.status_code not in _REDIRECT_STATUSES:
+                try:
+                    resp.raise_for_status()
+                except Exception:
+                    resp.close()
+                    raise
+                return _buffer_requests_response(resp)
+
+            if redirect_count == _MAX_REDIRECTS:
                 resp.close()
-                raise
-            return _buffer_requests_response(resp)
+                raise RuntimeError("Too many redirects")
 
-        if redirect_count == _MAX_REDIRECTS:
+            redirect_url = resp.headers.get("Location", "")
+            next_url = urljoin(current_url, redirect_url)
             resp.close()
-            raise RuntimeError("Too many redirects")
 
-        redirect_url = resp.headers.get("Location", "")
-        next_url = urljoin(current_url, redirect_url)
-        resp.close()
         _validate_url(next_url)
         current_url = next_url
 
@@ -537,13 +658,14 @@ def extract_audio_from_video(
     concatenation_reservation: Optional[_DecodedMemoryReservation] = None
 
     def append_frame(frame) -> None:
+        retained_bytes = None
         if decoded_memory_reserver is not None:
             channels = 1 if mono else len(frame.layout.channels)
             retained_bytes = frame.samples * channels * np.dtype(np.float32).itemsize
             reservation = decoded_memory_reserver(retained_bytes, retained_bytes)
             reservations.append((reservation, retained_bytes))
         chunk = _audio_frame_to_array(frame, mono)
-        if decoded_memory_reserver is not None and (
+        if retained_bytes is not None and (
             chunk.dtype != np.float32 or chunk.nbytes != retained_bytes
         ):
             raise ValueError("Decoded audio chunk does not match its float32 reservation")
@@ -1221,6 +1343,22 @@ def _cv2_seek_and_grab(
         return False
 
 
+def _select_video_frame_indices(
+    frame_count: int,
+    source_fps: float,
+    num_frames: int,
+    fps: float,
+    select_video_frames: Optional[VideoFrameSelector],
+) -> list[int]:
+    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    if select_video_frames is None:
+        return uniform_video_frame_indices(frame_count, frame_budget)
+
+    indices = select_video_frames(frame_count, source_fps, frame_budget)
+    validate_video_frame_indices(indices, frame_count, frame_budget)
+    return indices
+
+
 def _load_video_by_cv2(
     video: Union[str, bytes],
     num_frames: int = 10,
@@ -1233,6 +1371,7 @@ def _load_video_by_cv2(
     max_decoded_frame_bytes: Optional[int] = None,
     decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
     enable_fast_seek: bool = False,
+    select_video_frames: Optional[VideoFrameSelector] = None,
 ) -> VideoData:
     """Decode a video and return the sampled frames and source metadata.
 
@@ -1305,21 +1444,21 @@ def _load_video_by_cv2(
     vidcap = open_capture()
     decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
     try:
-        frame_count = int(vidcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frame_count = vidcap.get(cv2.CAP_PROP_FRAME_COUNT)
         original_fps = vidcap.get(cv2.CAP_PROP_FPS)
-
-        if frame_count <= 0 or original_fps <= 0:
-            raise ValueError("Video has no frames or invalid FPS.")
-
+        if not 1 <= frame_count <= np.iinfo(np.int32).max:
+            raise ValueError(f"Invalid video frame count: {frame_count}")
+        frame_count = int(frame_count)
+        # Retain clocks representable as distinct frames on a microsecond timeline.
+        if not 0 < original_fps <= 1_000_000:
+            raise ValueError(f"Invalid video FPS: {original_fps}")
         duration = frame_count / original_fps
-        num_frames_to_sample = frame_count
-        if num_frames > 0:
-            num_frames_to_sample = min(num_frames, frame_count)
-        if fps > 0:
-            num_frames_to_sample = min(num_frames_to_sample, math.floor(duration * fps))
-        num_frames_to_sample = max(1, num_frames_to_sample)  # at least one sample
-
-        indices = np.linspace(0, frame_count - 1, num_frames_to_sample, dtype=int).tolist()
+        if not 0 < duration <= np.iinfo(np.int32).max:
+            raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
+        indices = _select_video_frame_indices(
+            frame_count, original_fps, num_frames, fps, select_video_frames
+        )
+        num_frames_to_sample = len(indices)
 
         # Defer allocating the stacked buffer until the first frame is actually
         # decoded: container metadata (CAP_PROP_FRAME_WIDTH/HEIGHT) can be 0
@@ -1327,7 +1466,7 @@ def _load_video_by_cv2(
         stacked_rgb: Optional[np.ndarray] = None
         H = W = None
 
-        target_set = set(indices)
+        target_counts = Counter(indices)
         max_idx = indices[-1]
         bgr_scratch: Optional[np.ndarray] = None
         valid_indices: list[int] = []
@@ -1402,7 +1541,7 @@ def _load_video_by_cv2(
                         seek_plan = None
                 except cv2.error:
                     seek_plan = None
-            if frame_idx in target_set:
+            if frame_idx in target_counts:
                 # Reuse a single BGR buffer across retrieves; cv2 replaces its
                 # contents in place when the argument is shape-compatible.
                 ok, bgr_scratch = vidcap.retrieve(bgr_scratch)
@@ -1444,12 +1583,14 @@ def _load_video_by_cv2(
                             )
                         stacked_rgb = np.empty((num_frames_to_sample, H, W, 3), dtype=np.uint8)
                     if (fh, fw) == (H, W):
-                        cv2.cvtColor(
-                            bgr_scratch,
-                            cv2.COLOR_BGR2RGB,
-                            dst=stacked_rgb[len(valid_indices)],
-                        )
-                        valid_indices.append(frame_idx)
+                        # Retrieve each selected source frame once, preserving repeated indices.
+                        for _ in range(target_counts[frame_idx]):
+                            cv2.cvtColor(
+                                bgr_scratch,
+                                cv2.COLOR_BGR2RGB,
+                                dst=stacked_rgb[len(valid_indices)],
+                            )
+                            valid_indices.append(frame_idx)
                     elif not skip_warned:
                         logger.warning(
                             f"Skipping frame {frame_idx} and subsequent size-drifted frames: "
@@ -1497,6 +1638,7 @@ def _load_video_by_cv2(
             "total_num_frames": frame_count,
             "fps": original_fps,
             "duration": duration,
+            "video_backend": "opencv",
             "frames_indices": valid_indices,
         }
     except BaseException:
@@ -1595,12 +1737,13 @@ _DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir
 _FD_LINK_DIR = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else None
 
 
-def open_allowed_local_media(url: str) -> int:
+def open_allowed_local_media(url: str, *, max_bytes: Optional[int] = None) -> int:
     """Open a request-supplied local media reference; return its read-only descriptor.
 
     Raises ``ValueError`` unless ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` names a
     directory, the reference resolves (symlinks and ``..`` included) to a path
-    inside it, and that path is a regular file within the media size limit. A
+    inside it, and that path is a regular file within the media size limit
+    (``max_bytes`` when set, capped at ``_MAX_RESPONSE_BYTES``). A
     reference refused for its location gets the same message whether or not it
     exists, and so does one refused because the variable does not name a
     directory; that misconfiguration is logged on the server.
@@ -1614,6 +1757,7 @@ def open_allowed_local_media(url: str) -> int:
     is refused too. The caller owns the descriptor and closes it. Blocking;
     call it on an executor.
     """
+    limit = _MAX_RESPONSE_BYTES if max_bytes is None else min(max_bytes, _MAX_RESPONSE_BYTES)
     refused = ValueError(
         "Local media paths are not accepted by this server. Send the media as "
         "an http(s) or base64 data URL, or start the server with "
@@ -1660,7 +1804,7 @@ def open_allowed_local_media(url: str) -> int:
                 raise refused
         if not S_ISREG(stat.st_mode):
             raise ValueError(f"Local media path is not a regular file: {url!r}")
-        _check_media_size(stat.st_size, _MAX_RESPONSE_BYTES)
+        _check_media_size(stat.st_size, limit)
     except OSError as exc:
         os.close(fd)
         raise ValueError(f"Local media file could not be read: {url!r}") from exc
@@ -1670,12 +1814,13 @@ def open_allowed_local_media(url: str) -> int:
     return fd
 
 
-def _read_open_media(fd: int, url: str) -> bytes:
+def _read_open_media(fd: int, url: str, *, max_bytes: Optional[int] = None) -> bytes:
     """Read the regular file behind ``fd`` from the start, bounded by the media size limit."""
+    limit = _MAX_RESPONSE_BYTES if max_bytes is None else min(max_bytes, _MAX_RESPONSE_BYTES)
     try:
         # Read the reported size plus one byte, so a file that grew since the
         # fstat is noticed; only then spend the remaining budget on it.
-        budget = _MAX_RESPONSE_BYTES + 1
+        budget = limit + 1
         chunk_size = os.fstat(fd).st_size + 1
         chunks: list[bytes] = []
         while budget > 0:
@@ -1688,20 +1833,25 @@ def _read_open_media(fd: int, url: str) -> bytes:
     except OSError as exc:
         raise ValueError(f"Local media file could not be read: {url!r}") from exc
     data = b"".join(chunks)
-    _check_media_size(len(data), _MAX_RESPONSE_BYTES)
+    _check_media_size(len(data), limit)
     return data
 
 
-def read_allowed_local_media(url: str) -> bytes:
+def read_allowed_local_media(url: str, *, max_bytes: Optional[int] = None) -> bytes:
     """Read a request-supplied local media file under the allowed-directory policy.
 
     `open_allowed_local_media` followed by a bounded read of the open file, for
-    a caller that wants the bytes rather than a decoded object. Blocking; call
-    it on an executor.
+    a caller that wants the bytes rather than a decoded object. Pass
+    ``max_bytes`` to tighten the per-file size limit below
+    ``_MAX_RESPONSE_BYTES``. Blocking; call it on an executor.
     """
-    fd = open_allowed_local_media(url)
+    fd = (
+        open_allowed_local_media(url)
+        if max_bytes is None
+        else open_allowed_local_media(url, max_bytes=max_bytes)
+    )
     try:
-        return _read_open_media(fd, url)
+        return _read_open_media(fd, url, max_bytes=max_bytes)
     finally:
         os.close(fd)
 
@@ -2234,6 +2384,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         max_decoded_frame_bytes: Optional[int] = None,
         decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
         enable_fast_seek: bool = False,
+        select_video_frames: Optional[VideoFrameSelector] = None,
     ) -> None:
         if format not in _SUPPORTED_VIDEO_FORMATS:
             raise ValueError(f"format must be one of {_SUPPORTED_VIDEO_FORMATS}, got {format!r}")
@@ -2250,6 +2401,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         self._max_decoded_frame_bytes = max_decoded_frame_bytes
         self._decoded_memory_reserver = decoded_memory_reserver
         self._enable_fast_seek = enable_fast_seek
+        self._select_video_frames = select_video_frames
 
     @classmethod
     def merge_kwargs(
@@ -2292,6 +2444,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
                 enable_fast_seek=self._enable_fast_seek,
+                select_video_frames=self._select_video_frames,
             )
         with tempfile.NamedTemporaryFile(suffix=".mp4", dir=_VIDEO_TEMPFILE_DIR) as tmp:
             tmp.write(data)
@@ -2307,6 +2460,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
                 enable_fast_seek=self._enable_fast_seek,
+                select_video_frames=self._select_video_frames,
             )
 
     def load_base64(self, media_type: str, data: str) -> VideoData:

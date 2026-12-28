@@ -81,6 +81,7 @@ class ZeroMqQueue:
     _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
     _recv_timeout_ms: Optional[int] = None
     parse_gate: Optional[Callable[[], None]] = None
+    authenticated_parse_gate: Optional[Callable[[], None]] = None
     is_async: bool = False
     is_server: bool = False
     name: Optional[str] = None
@@ -179,6 +180,7 @@ class ZeroMqQueue:
         self._serve_engine_wire_strict = bool(serve_engine_wire_strict)
         # Run on the receiving thread between receiving a message and parsing it.
         self.parse_gate: Optional[Callable[[], None]] = None
+        self.authenticated_parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
 
@@ -203,8 +205,8 @@ class ZeroMqQueue:
             self.socket.bind(
                 self.address_endpoint
             )  # Binds to the address and occupy a port immediately
-            self.address_endpoint = self.socket.getsockopt(
-                zmq.LAST_ENDPOINT).decode()
+            self.address_endpoint = self.socket.getsockopt_string(
+                zmq.LAST_ENDPOINT)
             logger_debug(
                 f"Server [{name}] bound to {self.address_endpoint} in {self.socket_type_str[socket_type]}\n",
                 "green")
@@ -650,6 +652,9 @@ class ZeroMqQueue:
                     from .zmq_wire.transport import FrameAuthError
                     raise FrameAuthError("HMAC verification failed")
                 raise HmacVerificationError("HMAC verification failed")
+            # Bound listeners and connected peers both finish authentication here.
+            if self.authenticated_parse_gate is not None and not self.is_async:
+                self.authenticated_parse_gate()
             if self._serve_engine_wire_enabled:
                 raw = self._parse_serve_engine_frame(data)
                 if raw is not None:
@@ -745,7 +750,7 @@ class ZeroMqQueue:
                 raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             while True:
-                sock = self.socket
+                sock: Optional[zmq.Socket] = self.socket
                 if sock is None:
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
@@ -1067,6 +1072,17 @@ class ZeroMqQueue:
         Returns:
             bool: True if acknowledgment received, False if failed after all retries
         """
+        acknowledged, _ = self.notify_with_retry_reply(message, max_retries,
+                                                       timeout)
+        return acknowledged
+
+    def notify_with_retry_reply(self,
+                                message,
+                                max_retries=5,
+                                timeout=1,
+                                *,
+                                match: Callable[[Any], bool] | None = None):
+        """Return the delivery status and the authenticated DEALER reply."""
         if self.socket_type != zmq.DEALER:
             raise ValueError(
                 "notify_with_retry is only supported for DEALER socket for now")
@@ -1077,18 +1093,23 @@ class ZeroMqQueue:
         while retry_count < max_retries:
             try:
                 self.put(message)
-                # Wait for ACK with timeout
-                if self.poll(timeout):
-                    self.get()
-                    return True
-                else:
-                    retry_count += 1
+                deadline = time.monotonic() + timeout
+                remaining = timeout
+                while self.poll(remaining):
+                    reply = self.get()
+                    if match is None or match(reply):
+                        return True, reply
+                    # Discard stale replies without extending this attempt.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                retry_count += 1
 
             except Exception as e:
                 logger.error(f"Failed to notify with retry: {e}")
                 retry_count += 1
 
-        return False
+        return False, None
 
 
 IpcQueue = ZeroMqQueue

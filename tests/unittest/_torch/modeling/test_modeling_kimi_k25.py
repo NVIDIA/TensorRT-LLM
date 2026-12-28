@@ -44,6 +44,10 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    check_multimodal_constructor_admission,
+    tiny_text_config,
+)
 from transformers import AutoTokenizer, PretrainedConfig
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_blackwell_unittest
@@ -336,6 +340,17 @@ def test_kimi_k25_forward_with_attached_embeddings():
                     cache_manager.free_resources(request)
             finally:
                 cache_manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The DeepSeek decoder allocates CUDA streams even with zero layers.
+    monkeypatch.setattr(torch.cuda, "Stream", mock.MagicMock())
+    config = PretrainedConfig(
+        text_config=PretrainedConfig(**tiny_text_config()),
+        vision_config=dict(vt_hidden_size=16, vt_num_hidden_layers=0, vt_num_attention_heads=1),
+    )
+    check_multimodal_constructor_admission("KimiK25ForConditionalGeneration", config)
 
 
 @pytest.mark.cpu_only

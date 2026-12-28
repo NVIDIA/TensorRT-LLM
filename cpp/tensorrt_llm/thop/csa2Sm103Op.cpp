@@ -269,6 +269,25 @@ int64_t chkTbl(at::Tensor const& t, at::Device d, int64_t minR, char const* op, 
     return t.size(0) > 1 ? t.stride(0) : t.size(1);
 }
 
+void csa2IndexRopePack(at::Tensor const& query, at::Tensor const& positions, at::Tensor const& cosSin,
+    at::Tensor& packed, at::Tensor& scales)
+{
+    auto const dev = query.device();
+    constexpr char const* k = "csa2_index_rope_pack_sm103";
+    TORCH_CHECK(query.dim() == 3 && query.size(1) == 32 && query.size(2) == 128
+            && isContig(query, dev, at::kBFloat16, query.numel(), 32),
+        k, ": expected contiguous 32-byte aligned BF16 queries [M, 32, 128]");
+    int32_t const rows = i32(query.size(0), k, "rows");
+    TORCH_CHECK(isContig(positions, dev, at::kInt, rows, 4) && isCosSinTable(cosSin, dev), k,
+        ": expected int32 positions and an FP32 RoPE table");
+    TORCH_CHECK(isContig(packed, dev, at::kChar, rows * 2048LL, 8) && isContig(scales, dev, at::kByte, rows * 128LL), k,
+        ": invalid packed outputs");
+    c10::cuda::CUDAGuard const guard(dev);
+    csa2::runIndexRopePack(query.data_ptr(), positions.data_ptr<int32_t>(), cosSin.data_ptr<float>(),
+        cosSin.numel() / 64, packed.data_ptr(), scales.data_ptr<uint8_t>(), rows,
+        at::cuda::getCurrentCUDAStream(dev.index()));
+}
+
 void csa2PrefixGatherSm103(at::Tensor const& pages, at::Tensor const& tbl, at::Tensor const& vis,
     at::Tensor const& desc, at::Tensor& kOut, at::Tensor& sOut, at::Tensor& vOut, at::Tensor& rOut, int64_t ps,
     int64_t maxPos)
@@ -506,6 +525,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "csa2_invrope_mxfp8_4096(Tensor x, Tensor positions, Tensor cos_sin, Tensor(a!) q_out, "
         "Tensor(b!) s_out, bool enable_pdl) -> ()");
+    m.def(
+        "csa2_index_rope_pack_sm103(Tensor query, Tensor positions, Tensor cos_sin, Tensor(a!) packed, Tensor(b!) "
+        "scales) -> ()");
     m.def("csa2_aux_sm103_supported() -> bool", &tensorrt_llm::kernels::csa2Sm103::isAuxSupported);
     m.def(
         "csa2_prefix_gather_sm103(Tensor pages, Tensor table, Tensor visible, Tensor descriptors, Tensor(a!) keys_out, "
@@ -536,6 +558,7 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
             tensorrt_llm::torch_ext::dispatchLowM(/*isNorm=*/false, x, q, s, /*width=*/4096, /*wOpt=*/std::nullopt,
                 /*yOpt=*/std::nullopt, pos, cs, /*eps=*/0.0, pdl);
         });
+    m.impl("csa2_index_rope_pack_sm103", &tensorrt_llm::torch_ext::csa2IndexRopePack);
     m.impl("csa2_prefix_gather_sm103", &tensorrt_llm::torch_ext::csa2PrefixGatherSm103);
     m.impl("csa2_shared_compact_worklist_sm103", &tensorrt_llm::torch_ext::csa2SharedCompactWorklistSm103);
     m.impl("csa2_shared_decode_worklist_sm103", &tensorrt_llm::torch_ext::csa2SharedDecodeWorklistSm103);

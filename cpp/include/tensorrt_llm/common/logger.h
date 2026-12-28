@@ -94,7 +94,22 @@ public:
         std::string_view name;
     };
 
+    struct ThreadInitConfig
+    {
+        Level level{INFO};
+        int rank{kRANK_UNSET};
+        std::map<std::string, Level, std::less<>> moduleLevels;
+        bool firstRankOnly{false};
+    };
+
     static Logger* getLogger();
+
+    //! Capture the calling thread's logger settings so a helper thread can initialize its thread-local Logger via
+    //! initCurrentThreadWithoutCuda() without querying CUDA device state (e.g. under TLLM_LOG_FIRST_RANK_ONLY=ON).
+    static ThreadInitConfig captureCurrentThreadConfig();
+    static void initCurrentThreadWithoutCuda(ThreadInitConfig const& config);
+    //! Fast-path idempotent variant for repeated cross-DSO helper-thread entry points.
+    static void ensureCurrentThreadInitializedWithoutCuda(ThreadInitConfig const& config);
 
     /// Extract the first subdirectory after the *last* "tensorrt_llm/" from a __FILE__ path.
     /// e.g. "/code/tensorrt_llm/cpp/tensorrt_llm/runtime/foo.cpp" -> "runtime"

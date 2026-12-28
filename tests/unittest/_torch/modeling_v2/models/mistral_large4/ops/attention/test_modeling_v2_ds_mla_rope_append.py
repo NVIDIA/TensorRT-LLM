@@ -475,7 +475,7 @@ def _run_1m(spec, seed: int) -> None:
 
 @pytest.mark.parametrize(
     "cell",
-    [pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS],
+    [pytest.param(c, marks=pytest.mark.post_merge) if c.spec.get("large") else c for c in op.CELLS],
     ids=lambda c: c.why[:60],
 )
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name

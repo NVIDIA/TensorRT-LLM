@@ -316,18 +316,23 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
         resource_governor_queue_addr=None,
         result_queue_addr=("result", b"key"),
     )
-    worker_module.worker_main(
-        worker_queues=worker_queues,
-        log_level=worker_module.logger.level,
-        worker_cls=_FailingWorker,
-        ready_signal=GenerationExecutorProxy.READY_SIGNAL,
-        worker_process_identities_signal=(GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL),
-    )
+    with pytest.raises(RuntimeError, match="expected construction failure") as excinfo:
+        worker_module.worker_main(
+            worker_queues=worker_queues,
+            log_level=worker_module.logger.level,
+            worker_cls=_FailingWorker,
+            ready_signal=GenerationExecutorProxy.READY_SIGNAL,
+            worker_process_identities_signal=(
+                GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL
+            ),
+        )
+    assert is_worker_startup_error(excinfo.value)
 
     assert events[:2] == [
         ("notify", GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL),
         ("construct", None),
     ]
+    assert events[2][0] == "notify" and isinstance(events[2][1], RuntimeError)
 
     events.clear()
     init_status_queue.succeeds = False

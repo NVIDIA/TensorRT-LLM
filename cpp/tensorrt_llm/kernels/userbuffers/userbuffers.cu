@@ -1620,7 +1620,8 @@ int allreduce2_userbuff_rmsnorm(int const handler, int const offset, int const o
     }
     else
     {
-        TLLM_CHECK(0);
+        TLLM_THROW("allreduce2_userbuff_rmsnorm requires multicast, but use_mc=%d and memflags[%d]=0x%x", comm->use_mc,
+            handler, comm->memflags[handler]);
     }
 
     return sms;
@@ -1670,7 +1671,8 @@ int allreduce2_userbuff_inplace_rmsnorm_quant(int const handler, size_t const of
     }
     else
     {
-        TLLM_CHECK(0);
+        TLLM_THROW("allreduce2_userbuff_inplace_rmsnorm_quant requires multicast, but use_mc=%d and memflags[%d]=0x%x",
+            comm->use_mc, handler, comm->memflags[handler]);
     }
 
     return sms;
@@ -1721,7 +1723,9 @@ int allreduce2_userbuff_inplace_rmsnorm_quant_fp4(int const handler, size_t cons
     }
     else
     {
-        TLLM_CHECK(0);
+        TLLM_THROW(
+            "allreduce2_userbuff_inplace_rmsnorm_quant_fp4 requires multicast, but use_mc=%d and memflags[%d]=0x%x",
+            comm->use_mc, handler, comm->memflags[handler]);
     }
 
     return sms;
@@ -1768,7 +1772,8 @@ int allgather2_userbuff_residual(int const handler, size_t const offset, size_t 
     }
     else
     {
-        TLLM_CHECK(0);
+        TLLM_THROW("allgather2_userbuff_residual requires multicast, but use_mc=%d and memflags[%d]=0x%x", comm->use_mc,
+            handler, comm->memflags[handler]);
     }
 
     return sms;

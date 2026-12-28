@@ -6,6 +6,13 @@ from typing import Any, Optional, Tuple
 import cutlass
 import torch
 
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    MegaMoeBuffers,
+    MegaMoECuteDslWeightView,
+    MegaMoeKernel,
+    MegaMoeProblem,
+    bind_cutedsl_megamoe_nvfp4,
+)
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     _LOCKED_KERNEL_KWARGS,
@@ -18,7 +25,7 @@ from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
 )
 from tensorrt_llm.logger import logger
 
-from ...kernels.moe.constants import GEN_TOKEN_BUCKETS
+from ...kernels.moe.constants import DEFERRED_TOPK_REDUCE_BUCKETS, GEN_TOKEN_BUCKETS
 
 # This model's gen-phase kernel (kernels/moe) runs the grouped and phase_interleave schedules,
 # not the decode scheduler of the shared gen-phase table, so it keeps its own tactics.
@@ -272,23 +279,6 @@ class RubinDeferredMegaMoERunner(RubinMegaMoERunner):
     defer_topk_reduce = True
 
 
-def query_rubin_kernel_properties(**kwargs) -> MegaMoeKernelProperties:
-    if kwargs["max_tokens_per_rank"] not in GEN_TOKEN_BUCKETS:
-        return shared.query_megamoe_kernel_properties(**kwargs)
-    kwargs = dict(kwargs)
-    tactic = kwargs.pop("tactic", None)
-    runner = RubinMegaMoERunner(local_rank=0, output_dtype=torch.bfloat16, **kwargs)
-    if tactic is None:
-        tactic = runner._default_tactic(runner.max_tokens_per_rank)
-    kernel, _ = runner._resolve_kernel_descriptor(tactic, allow_fallback=True)
-    # The generation-phase kernels read their inputs in place and do not mask invalid routes.
-    return MegaMoeKernelProperties(
-        shared_workspace_bytes=int(kernel.get_workspace_sizes()[1]),
-        supports_direct_inputs=True,
-        masks_invalid_routes=False,
-    )
-
-
 def runner_kernel(runner):
     tactic = runner._default_tactic(runner.max_tokens_per_rank)
     return runner._resolve_kernel_descriptor(tactic, allow_fallback=True)[0]
@@ -404,3 +394,75 @@ run_rubin_megamoe_op = torch.library.custom_op(
 @run_rubin_megamoe_op.register_fake
 def _fake_run_rubin_megamoe(*args, **kwargs):
     return None
+
+
+def _runner_args(problem: MegaMoeProblem, capacity: int, in_kernel_fc2_reduce: bool):
+    return dict(
+        world_size=problem.world_size,
+        local_rank=problem.local_rank,
+        num_topk=problem.top_k,
+        num_experts_per_rank=problem.local_experts,
+        hidden_size=problem.hidden,
+        intermediate_size_per_partition=problem.intermediate,
+        expand_intermediate_size_per_partition=2 * problem.intermediate,
+        max_tokens_per_rank=capacity,
+        apply_topk_in_fc1=problem.apply_topk_in_fc1,
+        gate_up_clamp=problem.gate_up_clamp,
+        in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+        combine_format=problem.combine_format,
+    )
+
+
+def _run_generation_kernel(
+    kernel: MegaMoeKernel,
+    bufs: MegaMoeBuffers,
+    weights: MegaMoECuteDslWeightView,
+    num_tokens: int,
+    defer_topk_reduce: bool,
+) -> None:
+    # An idle rank must launch a nonempty grid to join the peer barriers.
+    output = bufs.combine_output[:num_tokens] if num_tokens else bufs.combine_output
+    run = run_rubin_megamoe_op if torch.compiler.is_compiling() else run_rubin_megamoe
+    run(
+        activation=bufs.activation.view(torch.float4_e2m1fn_x2),
+        activation_sf=bufs.activation_sf.view(torch.float8_e4m3fn),
+        topk_idx=bufs.topk_idx_local,
+        topk_weights=bufs.topk_weights,
+        combine_output=output,
+        shared_workspace=bufs.shared_workspace,
+        peer_offsets=list(bufs.peer_offsets),
+        **weights.kernel_operands(),
+        **_runner_args(kernel.problem, kernel.capacity, kernel.in_kernel_fc2_reduce),
+        defer_topk_reduce=defer_topk_reduce,
+    )
+
+
+@lru_cache(maxsize=None)
+def bind_glm_kernel(
+    problem: MegaMoeProblem, capacity: int, in_kernel_fc2_reduce: bool
+) -> MegaMoeKernel:
+    """Bind the generation tactic or the common kernel before sizing the peer workspace."""
+    if capacity not in GEN_TOKEN_BUCKETS:
+        return bind_cutedsl_megamoe_nvfp4(problem, capacity, in_kernel_fc2_reduce)
+    args = _runner_args(problem, capacity, in_kernel_fc2_reduce)
+    kernel = runner_kernel(get_rubin_runner(**args, defer_topk_reduce=False))
+    properties = MegaMoeKernelProperties(
+        shared_workspace_bytes=int(kernel.get_workspace_sizes()[1]),
+        supports_direct_inputs=True,
+        masks_invalid_routes=False,
+    )
+    offset = None
+    if capacity in DEFERRED_TOPK_REDUCE_BUCKETS and not in_kernel_fc2_reduce:
+        # Peers can consume the same FC2 rows differently (e.g. an idle
+        # rank and one fusing its tail). Both kernels must agree on the ABI.
+        deferred = runner_kernel(get_rubin_runner(**args, defer_topk_reduce=True))
+        offset, shape = deferred.pre_reduced_activation_plane()
+        if (
+            shape != (capacity, problem.top_k, problem.hidden)
+            or kernel.pre_reduced_activation_plane() != (offset, shape)
+            or deferred.get_workspace_sizes() != kernel.get_workspace_sizes()
+        ):
+            raise ValueError("GLM MegaMoE reduced and deferred launch layouts disagree")
+    return MegaMoeKernel(
+        problem, capacity, in_kernel_fc2_reduce, properties, _run_generation_kernel, offset
+    )

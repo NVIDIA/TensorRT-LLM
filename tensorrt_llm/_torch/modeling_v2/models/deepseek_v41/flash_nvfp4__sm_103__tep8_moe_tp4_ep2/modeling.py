@@ -202,7 +202,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, tep8_refused
+from ..limits import checkpoint_dir, require_peer_memory, tep8_refused
 from ..loaders import load_head
 from ..ops.engram.engram_ll_allgather import (
     engram_ll_allgather,
@@ -2021,6 +2021,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         refused = tep8_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 tep8 target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         assert cfg is not None

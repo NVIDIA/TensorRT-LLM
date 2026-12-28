@@ -41,13 +41,12 @@ from tensorrt_llm.serve.openai_protocol.common import (
     ResponseFormat, SpeculativeDecodingStats, StreamOptions, UsageInfo,
     _OmitsAbsentSpecDecodeStats)
 from tensorrt_llm.serve.openai_protocol.sampling import (
-    _early_stopping_to_int, _logit_bias_to_embedding_bias,
-    _record_sampling_params_request_fields,
+    StructuredOutputFormat, _early_stopping_to_int,
+    _logit_bias_to_embedding_bias, _record_sampling_params_request_fields,
     _response_format_to_guided_decoding_params)
 from tensorrt_llm.serve.openai_protocol.tools import (
     ChatCompletionNamedToolChoiceParam, ChatCompletionToolsParam, DeltaToolCall,
     ToolCall)
-from tensorrt_llm.serve.serving_extensions import validate_tools_for
 
 
 class ChatMessage(OpenAIBaseModel):
@@ -390,14 +389,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. The keys `format` and `device` are unsupported, and "
-            "`video.enable_fast_seek` can only be set by the server. "
+            "rejected. The loader manages `format`, `device`, "
+            "`select_video_frames`, and `decoded_memory_reserver` internally, "
+            "and `video.enable_fast_seek` can only be set by the server. "
             "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
             "the other from the server default so the loader's built-in "
-            "is used. "
-            "Example: `{\"video\": {\"num_frames\": 32}}`."),
+            "is used. The video frame count and rate cap the number decoded. "
+            "A model's sampling rule may choose fewer frames. For example, "
+            "`{\"video\": {\"num_frames\": 32}}` allows up to 32 frames."),
     )
 
     disaggregated_params: Optional[DisaggregatedParams] = Field(
@@ -430,8 +431,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     mm_processor_kwargs: Optional[Dict[str, Any]] = Field(
         default=None,
-        description=
-        "Per-request kwargs forwarded to the multimodal HF processor (e.g. num_frames for video models).",
+        description=(
+            "Per-request multimodal processor options. For models with a video "
+            "frame selector, use a positive `fps` or `num_frames` as the "
+            "sampling target supported by the model. Supply each option either "
+            "directly or in `videos_kwargs`. Already sampled videos keep the "
+            "delivered frames and their source times."),
     )
 
     # doc: end-chat-completion-extra-params
@@ -440,10 +445,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
             self,
             vocab_size: Optional[int] = None,
             gather_generation_logits: bool = False,
-            reasoning_parser: Optional[str] = None,
+            *,
+            structured_output_format: Optional[StructuredOutputFormat] = None,
             backend: Optional[str] = None,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
-        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
@@ -493,7 +498,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             truncate_prompt_tokens=self.truncate_prompt_tokens,
             guided_decoding=_response_format_to_guided_decoding_params(
                 self.response_format,
-                reasoning_parser=reasoning_parser,
+                structured_output_format=structured_output_format,
                 chat_template_kwargs=self.chat_template_kwargs),
             thinking_token_budget=self.thinking_token_budget,
             watermarking=self.watermarking,

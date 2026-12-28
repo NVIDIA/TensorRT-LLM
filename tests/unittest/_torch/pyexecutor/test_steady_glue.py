@@ -13,7 +13,7 @@ from _torch.helpers import create_mock_cuda_graph_runner
 from tensorrt_llm._torch.modules.engram import EngramConfig, EngramHashProvider, EngramPreReplayHook
 from tensorrt_llm._torch.modules.engram import engram as engram_module
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
-from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare
+from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import DynamicBatch, SteadyMtpPrepare
 from tensorrt_llm._utils import is_blackwell_datacenter
 
 pytestmark = pytest.mark.skipif(
@@ -93,11 +93,12 @@ class _Side:
             # DeepseekV41ForCausalLM's hook (_compute_engram_hashes with refresh=True).
             self.hook_calls += 1
             attn = current_inputs["attn_metadata"]
+            self.hook_positions = static_tensors["position_ids"][..., :num_tokens][
+                ..., : attn.num_tokens
+            ]
             self.provider.refresh_captured_hashes(
                 static_tensors["input_ids"][:num_tokens].view(-1)[: attn.num_tokens],
-                position_ids=static_tensors["position_ids"][..., :num_tokens][
-                    ..., : attn.num_tokens
-                ],
+                position_ids=self.hook_positions,
                 request_ids=attn.request_ids,
                 seq_lens_host=attn.seq_lens,
                 max_seq_len=attn.kv_cache_manager.max_seq_len,
@@ -159,11 +160,12 @@ class _Side:
     def admit(self, slots, bases, seeds, tokens):
         """New requests take the batch's rows at their first step, their history seeds queued as at a
         disaggregated generation request's arrival."""
-        for request in self.requests:
+        num_new = len(slots)
+        for request in self.requests[:num_new]:
             self.provider.release_request_state(request.py_request_id)
-        self.requests = [
+        self.requests[:num_new] = [
             types.SimpleNamespace(
-                py_request_id=200 + r,
+                py_request_id=self.requests[r].py_request_id + 100,
                 py_seq_slot=slot,
                 py_batch_idx=None,
                 is_dummy=False,
@@ -179,13 +181,26 @@ class _Side:
         ]
         for request, seed in zip(self.requests, seeds):
             self.provider.queue_history_seed(request.py_request_id, *seed)
-        self.steady.admit(self.requests)
+        if num_new == len(self.requests):
+            self.steady.admit(self.requests)
+        else:
+            self.steady.update_dynamic(self.requests, DynamicBatch(len(self.requests), num_new))
         self.attn.request_ids = [request.py_request_id for request in self.requests]
 
-    def step(self, device_tensors, from_host=False):
+    def step(
+        self,
+        device_tensors: types.SimpleNamespace,
+        from_host: bool = False,
+        dynamic: DynamicBatch | None = None,
+    ) -> tuple[bool, torch.Tensor]:
         n = self.attn.num_tokens
         _, _, staged, _, glue = self.steady.stage(
-            self.requests, device_tensors, self.buffers, self.attn, from_host=from_host
+            self.requests,
+            device_tensors,
+            self.buffers,
+            self.attn,
+            from_host=from_host,
+            dynamic=dynamic,
         )
         for request in self.requests:
             request.py_batch_idx = request.py_seq_slot
@@ -265,3 +280,22 @@ def test_steady_glue_matches_the_staging_launch_and_replay_hook(monkeypatch):
             for request in side.requests:
                 request.max_beam_num_tokens += 3
     assert candidate.hook_calls == 2 and reference.hook_calls == 9
+
+    # One host row joins ahead of a verifier. The replay hook must refresh both rows.
+    outputs = []
+    accepted = 3
+    device_tensors.new_tokens_lens.fill_(accepted)
+    for side in (candidate, reference):
+        side.admit([5], [100], [(98, [11, 13])], [[17, 18, 19, 20, 21, 22]])
+        before = side.hook_calls
+        glue, output = side.step(device_tensors, dynamic=DynamicBatch(num_real=2, num_new=1))
+        assert not glue
+        assert side.hook_calls == before + 1
+        assert not side.provider._pending_history_seeds
+        # The host row starts at its last token. Only the verifier advances.
+        verifier_base = side.requests[1].max_beam_num_tokens - 1
+        expected = [base + j for base in (100, verifier_base + accepted) for j in range(t)]
+        assert side.hook_positions.flatten().tolist() == expected
+        outputs.append(output)
+    assert torch.equal(outputs[0], outputs[1])
+    assert torch.equal(candidate.provider._history, reference.provider._history)

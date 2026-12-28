@@ -42,7 +42,7 @@ cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
 # Only the first process will set the git config
-if [ $SLURM_PROCID -eq 0 ]; then
+if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
     # Update HOME/.gitconfig
     if ! git config --global --get-all safe.directory | grep -Fxq "*"; then
         git config --global --add safe.directory "*"
@@ -130,6 +130,14 @@ if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
     done
 fi
 
+if [[ -n "${SANITY_MODE:-}" ]]; then
+    export OMPI_ALLOW_RUN_AS_ROOT=1
+    export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PRTE_ALLOW_RUN_AS_ROOT=1
+    export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PMIX_HOSTNAME=mpi-node0
+fi
+
 # The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it
 # is node-local: its wait loop only fences $SLURM_LOCALID peers on the same node,
 # and a node can never observe another node's lock. Nothing else stops one node
@@ -189,6 +197,12 @@ if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
 fi
 
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
+fi
+
 # Turn off "exit on error" so the following lines always run
 set +e
 
@@ -208,9 +222,6 @@ if [ "${useRunTests:-false}" = "true" ]; then
         --working-dir "$llmSrcNode/tests/integration/defs"
         --fail-signatures "${failSignaturesList:-}"
     )
-    if [ -n "${testDurationsPath:-}" ]; then
-        runTestsArgs+=(--durations-path "$testDurationsPath")
-    fi
     for target in ${pytestTargets:-}; do
         runTestsArgs+=(--pytest-target "$target")
     done

@@ -162,12 +162,28 @@ def test_database_yaml_config_does_not_disable_kv_cache_block_reuse(config_path:
     _assert_kv_cache_block_reuse_policy(config_dict)
 
 
+def _discriminator_tags_in_use(config_dict: dict) -> list[str]:
+    """Tags of discriminated-union sections that also set other fields.
+
+    Such a section cannot parse without its tag, so it names the member even where a model
+    default selects the same one (Qwen4-Exp defaults `sparse_attention_config` to QSA).
+    """
+    tags = []
+    for section, tag in (("sparse_attention_config", "algorithm"),):
+        value = config_dict.get(section)
+        if isinstance(value, dict) and tag in value and len(value) > 1:
+            tags.append(f"{section}.{tag}")
+    return tags
+
+
 @pytest.mark.part0
 @pytest.mark.parametrize("config_path", ALL_CONFIGS, ids=get_config_id)
 def test_database_yaml_config_does_not_set_default_leaves(config_path: Path):
     config_dict = load_yaml_dict(config_path)
     default_cfg = _get_default_values_for_config(config_path)
-    assert_no_default_valued_leaves(config_dict, default_cfg)
+    assert_no_default_valued_leaves(
+        config_dict, default_cfg, allowlist=_discriminator_tags_in_use(config_dict)
+    )
 
 
 @pytest.mark.part0
