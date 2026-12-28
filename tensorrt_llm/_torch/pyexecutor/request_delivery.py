@@ -134,6 +134,9 @@ class ResponseChannel:
             # Local pickup and Ray forwarding use the same parent ID for all sequences.
             key = resp.request_id if type(resp) is LlmResponse else req_id
             routed.append((key, resp, self.result_wait_queues.get(key)))
+            if type(resp) is LlmResponse and resp.ends_sequence_group:
+                # The error retains its queue even if a sibling never retires.
+                self.release(key)
         return routed
 
     def _ordered_responses(

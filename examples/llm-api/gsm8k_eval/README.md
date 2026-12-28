@@ -47,7 +47,8 @@ python examples/llm-api/eval_gsm8k.py \
 
 Managed server: the evaluator launches `trtllm-serve <MODEL> --config <CONFIG>` bound to
 `127.0.0.1` on a free port, evaluates, and stops every process of that launch (and only those)
-when the run ends, fails, times out or is interrupted (including a terminal hangup):
+when the run ends, fails, times out or is interrupted. A terminal hangup interrupts the run
+unless the evaluator inherited an ignored `SIGHUP` signal, as it does under `nohup`.
 
 ```bash
 python examples/llm-api/eval_gsm8k.py \
@@ -217,7 +218,7 @@ weights or a server installation replaced in place.
 ## Optimized aggregated recipe test
 
 The `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
-`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2, FP8 target KV and BF16 draft KV
+`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml` with DFlash2, FP8 target KV and BF16 draft KV
 on four GB300 GPUs. QA selects it in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 

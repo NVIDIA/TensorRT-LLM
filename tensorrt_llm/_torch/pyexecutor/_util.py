@@ -3257,11 +3257,6 @@ class KvCacheCreator:
             defer_worker_local=hosts_draft_layers)
         if blocker is not None:
             return blocker, False
-        if getattr(self._kv_cache_config, "enable_swa_scratch_reuse", False):
-            return (
-                "enable_swa_scratch_reuse requires a separate draft KV cache "
-                "because managed draft context cannot read SWA scratch pages"
-            ), True
         if not hosts_draft_layers:
             # Hybrid managers size their own layer groups. The plain manager
             # builds explicit target and draft specs with the same reuse policy.
