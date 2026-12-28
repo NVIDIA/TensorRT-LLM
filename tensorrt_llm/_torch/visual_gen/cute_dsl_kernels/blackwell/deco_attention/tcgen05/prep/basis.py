@@ -254,13 +254,14 @@ def _smooth_ht512(
     lens,
     HEAD_GROUPS: cutlass.Constexpr,
     record: Int64,
+    k_center: Int64,
     hadamard: cute.Tensor,
     write_record: Int32,
 ):
     """Compute safe K-centering and token-normalized peak equalization factors for (batch, head) `bh`, publish
     (d_q, d_k, m_safe) into (sTau, sD, sE) for Gram centering/scaling, and write (d, 1/d, c = (m_safe / d) Hd) to
-    `record` when `write_record != 0`. Uses dm (64 KB) to stream Q chunks and stages the two 256-row K chunks in
-    zb (64 KB) and vh (64 KB) so the centered K rescan reads exclusively from shared memory."""
+    `record` and `m_safe` to `k_center` when `write_record != 0`. Uses dm (64 KB) to stream Q chunks and stages the
+    two 256-row K chunks in zb (64 KB) and vh (64 KB) so the centered K rescan reads exclusively from shared memory."""
     batch = bh // H
     head = bh - batch * H
     sTau, sD, sE, sLam = st.sTau, st.sD, st.sE, st.sLam
@@ -399,6 +400,7 @@ def _smooth_ht512(
         if write_record != 0:
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_D + 2 * st.tidx)), d_bits)
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_INV_D + 2 * st.tidx)), inv_bits)
+            cute.arch.store(gptr(Float32, k_center + Int64(bh * 128 + st.tidx) * Int64(4)), m_c)
     cute.arch.sync_threads()
     if write_record != 0:
         _rotated_center(st, hadamard, record)
@@ -1950,6 +1952,7 @@ def _eig_body(
             lens,
             HEAD_GROUPS,
             record,
+            smoothing[2],
             hadamard,
             write_record,
         )
@@ -2116,6 +2119,7 @@ def eig_smooth_kernel(
     lens,
     records: Int64,
     k_mean: Int64,
+    k_center: Int64,
     DIRECTIONS: cutlass.Constexpr,
     ROWS_MODE: cutlass.Constexpr,
     TWO_ROW_SETS: cutlass.Constexpr,
@@ -2123,9 +2127,9 @@ def eig_smooth_kernel(
     GRAMS: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
 ):
-    """Run _eig_body with fused Q/K smoothing, writing per-(batch, head) records at `records`. When DIRECTIONS == 0,
-    writes records and skips the eigensolve. With GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`.
-    The other arguments as in eig_kernel."""
+    """Run _eig_body with fused Q/K smoothing, writing per-(batch, head) records at `records` and the subtracted K
+    centers (m_safe) at `k_center`. When DIRECTIONS == 0, writes records and centers and skips the eigensolve. With
+    GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`. The other arguments as in eig_kernel."""
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
         qtens,
@@ -2147,5 +2151,5 @@ def eig_smooth_kernel(
         SEPARATE,
         rows_q if GRAMS else None,
         HEAD_GROUPS,
-        (records, k_mean),
+        (records, k_mean, k_center),
     )

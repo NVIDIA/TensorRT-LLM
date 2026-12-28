@@ -20,7 +20,6 @@ from functools import partial
 from types import SimpleNamespace
 
 import torch
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
@@ -29,6 +28,7 @@ from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_ten
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -365,7 +365,7 @@ def run_helix_test(
     use_nccl_for_alltoall, fifo_version = parse_comms_medium(comms_medium)
     print(f"Testing with comms_medium={comms_medium}.")
     # Workers import the shared test helpers through the same paths as pytest.
-    with MPIPoolExecutor(max_workers=world_size, path=sys.path) as executor:
+    with create_mpi_pool_executor(max_workers=world_size, path=sys.path) as executor:
         results = executor.map(
             run_single_rank,
             *zip(

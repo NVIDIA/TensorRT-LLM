@@ -21,27 +21,61 @@ A thread holds, with O transposed (mma.py):
       (row g + 8);
     * the anchors of its own rows g and g + 8, and the partial sums of the quad of their row sums.
 So the factors of a row (1 / l, or the rescale of a merge) are reduced over the quad and fetched from the lanes that
-own the rows.
+own the rows. With an LSE output, lane q = 0 of a quad stores the log2 LSE of the rows g and g + 8 (store_lse).
 """
 
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
-from ...common.expmath import RN
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.expmath import RN, quad_sum
+from ...common.mem import gptr, load_invariant, load_vector, row_addr, sptr, store_vector
+from ...constants import LSE_LANDING_BIAS_LOG2
 from ..valid_len import live_rows, valid_len
 from .layout import EP, NTHR, QT
 
 PART_N = 68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
 
 
+@cute.jit
+def store_lse(lse_ptr, anc0, anc1, l0, l1, pre, g, q, warp, qt, bb, hh, SQ, H, nv=None):
+    """Store the log2 LSE of the warp's rows g and g + 8 into FP32 [B, SQ, H] at lse_ptr.
+
+    * anc0, anc1: the anchors of the rows (log2 units); l0, l1: the partial row sums of the quad.
+    * The landing puts the weight of a score at the anchor on 2^pre, so the log2 LSE is anchor + log2 l - pre, less
+      the landing bias (constants.LSE_LANDING_BIAS_LOG2).
+    * A row without weight (l = 0), or from nv on (with lengths), gets -inf.
+    """
+    l0, l1 = quad_sum(l0, l1)
+    if q == 0:
+        for rr in cutlass.range_constexpr(2):
+            anchor, l = (anc0, l0) if rr == 0 else (anc1, l1)
+            oq = qt * QT + warp * 16 + g + 8 * rr
+            lse = anchor + cute.math.log2(l, fastmath=True) - Float32(pre + LSE_LANDING_BIAS_LOG2)
+            empty = l == Float32(0.0)
+            if cutlass.const_expr(nv is not None):
+                empty = empty | (oq >= nv)
+            if oq < SQ:
+                dst = row_addr(lse_ptr.toint(), bb, oq, hh, SQ, H, 4)
+                cute.arch.store(
+                    gptr(Float32, dst), Float32(cutlass.select_(empty, -Float32.inf, lse))
+                )
+
+
+@cute.jit
+def store_empty_lse(lse_ptr, lane, warp, qt, bb, hh, SQ, H):
+    """Store -inf as the log2 LSE of the 16 rows of the warp of a unit without a valid query row."""
+    if lane < 16:
+        oq = qt * QT + warp * 16 + lane
+        if oq < SQ:
+            cute.arch.store(
+                gptr(Float32, row_addr(lse_ptr.toint(), bb, oq, hh, SQ, H, 4)), -Float32.inf
+            )
+
+
 def inv_row_sums(l0, l1, q):
     """Return 1 / l of the O^T columns of the lane from the partial row sums l0, l1 of the quad (module docstring)."""
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=1)
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=2)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=2)
+    l0, l1 = quad_sum(l0, l1)
     r0 = Float32(1.0) / l0
     r1 = Float32(1.0) / l1
     return (
@@ -122,8 +156,11 @@ def store_partials(part_ptr, bid, tidx, O, anc0, anc1, l0, l1):
 
 
 @cute.jit
-def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, nv):
-    """Merge the `split` pieces of one unit (merge_partial_kernel) and store its rows, those from nv on as zeros."""
+def _merge_rows(
+    part_ptr, vs_ptr, ob, lse, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, nv
+):
+    """Merge the `split` pieces of one unit (merge_partial_kernel) and store its rows, those from nv on as zeros.
+    lse: None, or (lse_ptr, pre) for store_lse."""
     pb0 = part_ptr.toint() + Int64(bid * split * PART_N) * (NTHR * 4) + tidx * 4
     m0 = load_invariant(Float32, pb0 + 64 * (NTHR * 4))
     m1 = load_invariant(Float32, pb0 + 65 * (NTHR * 4))
@@ -155,6 +192,8 @@ def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, s
             O[i] = cute.math.fma(
                 load_invariant(Float32, pb + i * (NTHR * 4)), factor, O[i], rounding=RN
             )
+    if cutlass.const_expr(lse is not None):
+        store_lse(lse[0], m0, m1, l0, l1, lse[1], g, q, warp, qt, bb, hh, SQ, H, nv)
     f = inv_row_sums(l0, l1, q)
     vsc = load_invariant(Float32, vs_ptr.toint())
     smem = Int32(cute.arch.get_dyn_smem(cutlass.Uint8, alignment=16).toint())
@@ -171,11 +210,14 @@ def merge_partial_kernel(
     split: Int32,
     unit0: Int32,
     lens_ptr,
+    lse_ptr,
+    pre: cutlass.Constexpr,
 ):
     """Merge the split key-range pieces of unit unit0 + CTA index, in the thread mapping of the attention.
 
     * The partials are brought to their common anchor and summed; the rows are normalized and stored as in a whole unit.
     * With lengths the rows from the length on are zeros; a piece without a valid key tile left -inf anchors and zeros.
+    * lse_ptr: None, or the FP32 [B, SQ, H] log2 LSE output (store_lse, with the log2 P of the anchor pre).
     """
     bid_, _, _ = cute.arch.block_idx()
     tidx_, _, _ = cute.arch.thread_idx()
@@ -191,9 +233,10 @@ def merge_partial_kernel(
     g = lane >> 2
     q = lane & 3
     ob = o_ptr.toint()
+    lse = None if lse_ptr is None else (lse_ptr, pre)
     if cutlass.const_expr(lens_ptr is None):
         _merge_rows(
-            part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, None
+            part_ptr, vs_ptr, ob, lse, bid, tidx, warp, lane, g, q, qt, bb, hh, split, SQ, H, None
         )
     else:
         # the valid rows; SQ bounds the keys, as only a count of zero keys matters
@@ -202,11 +245,14 @@ def merge_partial_kernel(
         if qt * QT >= nv:
             # the unit has no valid query row: its pieces wrote no partials, its rows are zeros
             store_zero_rows(lane, warp, qt, ob, bb, hh, SQ, H)
+            if cutlass.const_expr(lse_ptr is not None):
+                store_empty_lse(lse_ptr, lane, warp, qt, bb, hh, SQ, H)
         else:
             _merge_rows(
                 part_ptr,
                 vs_ptr,
                 ob,
+                lse,
                 bid,
                 tidx,
                 warp,

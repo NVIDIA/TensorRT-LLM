@@ -11,13 +11,15 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import wait as futures_wait
 from queue import SimpleQueue
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
+from mpi4py import MPI
+from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._bootstrap import (_UNIFIED_CACHE_ENV_VARS,
                                      _clear_inherited_flashinfer_ccache)
@@ -28,17 +30,15 @@ from .. import _utils
 from .._utils import global_mpi_rank, mpi_rank
 from ..llmapi.utils import logger_debug, print_colored
 
+# Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info
+# keys to values.
+_MpiSpawnInfo = MPI.Info | Mapping[str, str]
+
 if ENABLE_MULTI_DEVICE:
     import mpi4py
-    from mpi4py.futures import MPICommExecutor, MPIPoolExecutor
+    from mpi4py.futures import MPICommExecutor
 
     from tensorrt_llm._utils import global_mpi_size, mpi_world_size
-
-    # Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info
-    # keys to values.
-    _MpiSpawnInfo = mpi4py.MPI.Info | Mapping[str, str]
-else:
-    _MpiSpawnInfo = Mapping[str, str]
 
 T = TypeVar("T")
 
@@ -202,6 +202,105 @@ finally:
                 file=sys.stderr,
             )
 """
+
+
+def _mpi_pool_worker_options(
+    env_overrides: Optional[Mapping[str, str]] = None,
+    mpi_info: Optional[_MpiSpawnInfo] = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    overrides = env_overrides or {}
+    env = {
+        key: value
+        for key, value in os.environ.items() if _is_forwarded_env(key)
+    }
+    # Drop parent-managed per-worker local cache paths so each spawned MPI
+    # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
+    # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
+    from tensorrt_llm._local_cache import strip_managed_env
+    strip_managed_env(env)
+    workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
+    # Apply explicit worker overrides after removing the parent's generated settings.
+    _clear_inherited_flashinfer_ccache(env)
+    # Worker bootstrap clears these variables even when Open MPI supplied
+    # them explicitly. Restore only hints for the current spawn.
+    if mpi_info:
+        for key in ("env", "PMIX_ENVAR"):
+            for entry in (mpi_info.get(key) or "").split("\n"):
+                name, sep, value = entry.partition("=")
+                if sep and (name.startswith("CCACHE_")
+                            or name in _NVCC_ENV_NAMES):
+                    env[name] = value
+    env.update(overrides)
+    explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV in overrides)
+    workspace_root = _FLASHINFER_WORKSPACE_ROOT
+    if cache_root := env.get("TRTLLM_CACHE_DIR"):
+        workspace_root = os.path.join(os.path.expanduser(cache_root),
+                                      "flashinfer")
+        workspace_managed |= env.get(
+            _FLASHINFER_WORKSPACE_ENV) == workspace_root
+    # Every pool is isolated, a single-worker one included, so concurrent
+    # instances on one node never share a FlashInfer workspace.
+    isolate_workspace = (
+        env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
+        and (_FLASHINFER_WORKSPACE_ENV not in env or
+             (workspace_managed and not explicit_workspace_override)))
+    python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
+    if isolate_workspace:
+        env.pop(_FLASHINFER_WORKSPACE_ENV, None)
+        if cache_root:
+            logger.warning_once(
+                "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
+                "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
+                "cache reuse at the risk of concurrent writes.",
+                key="flashinfer_unified_cache_isolation")
+        python_args = [
+            "-c", _WORKER_ENV_BOOTSTRAP + _FLASHINFER_WORKER_BOOTSTRAP,
+            workspace_root
+        ]
+    elif explicit_workspace_override:
+        # The override is user-owned, including in any further nested pool.
+        env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
+    return env, python_args
+
+
+def create_mpi_pool_executor(
+        max_workers: Optional[int] = None,
+        initializer: Optional[Callable[..., object]] = None,
+        initargs: Iterable[object] = (),
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        mpi_info: Optional[_MpiSpawnInfo] = None,
+        path: Iterable[str] = (),
+) -> MPIPoolExecutor:
+    """Create an MPIPoolExecutor with MpiPoolSession worker options.
+
+    Args:
+        max_workers: Maximum number of MPI workers to spawn. ``None`` uses
+            mpi4py's default.
+        initializer: Optional callable that runs at worker startup.
+        initargs: Positional arguments passed to ``initializer``.
+        env: Extra environment variables applied over forwarded ``TRTLLM*``,
+            ``TLLM*``, ``CCACHE_*``, and unified-cache parent variables and
+            over ``mpi_info`` hints. Passing ``FLASHINFER_WORKSPACE_BASE``
+            keeps a caller-owned workspace and disables per-rank isolation.
+            Setting ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`` also disables
+            isolation.
+        mpi_info: MPI spawn info as an ``MPI.Info`` or string mapping.
+            ``None`` uses mpi4py's default.
+        path: Extra ``sys.path`` entries prepended in each worker.
+
+    Returns:
+        An ``MPIPoolExecutor`` configured with the resolved worker environment
+        and managed bootstrap ``python_args``.
+    """
+    worker_env, python_args = _mpi_pool_worker_options(env, mpi_info)
+    return MPIPoolExecutor(max_workers=max_workers,
+                           initializer=initializer,
+                           initargs=initargs,
+                           env=worker_env,
+                           python_args=python_args,
+                           mpi_info=mpi_info,
+                           path=path)
 
 
 class MPINodeState:
@@ -766,6 +865,7 @@ class MpiPoolSession(MpiSession):
                 Open MPI cache and NVCC environment hints override forwarded
                 parent settings. ``env_overrides`` takes precedence over both.
         """
+        self.comm = MPI.COMM_WORLD
         self.n_workers = n_workers
         self._wait_shutdown = wait_shutdown
         self._env_overrides = dict(env_overrides) if env_overrides else {}
@@ -786,8 +886,6 @@ class MpiPoolSession(MpiSession):
         self._start_mpi_pool()
         if wait_shutdown:
             self._worker_identities = self._collect_worker_identities()
-        if ENABLE_MULTI_DEVICE:
-            self.comm = mpi4py.MPI.COMM_WORLD
 
     def _get_submit_lock(self) -> threading.Lock:
         lock = getattr(self, '_submit_lock', None)
@@ -1090,63 +1188,10 @@ class MpiPoolSession(MpiSession):
     def _start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'
 
-        env = {
-            key: value
-            for key, value in os.environ.items() if _is_forwarded_env(key)
-        }
-        # Drop parent-managed per-worker local cache paths so each spawned MPI
-        # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
-        # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
-        from tensorrt_llm._local_cache import strip_managed_env
-        strip_managed_env(env)
-        workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
-        # Apply explicit worker overrides after removing the parent's generated settings.
-        _clear_inherited_flashinfer_ccache(env)
-        # Worker bootstrap clears these variables even when Open MPI supplied
-        # them explicitly. Restore only hints for the current spawn.
-        if self._mpi_info:
-            for key in ("env", "PMIX_ENVAR"):
-                for entry in self._mpi_info.get(key, "").split("\n"):
-                    name, sep, value = entry.partition("=")
-                    if sep and (name.startswith("CCACHE_")
-                                or name in _NVCC_ENV_NAMES):
-                        env[name] = value
-        env.update(self._env_overrides)
-        explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
-                                       in self._env_overrides)
-        workspace_root = _FLASHINFER_WORKSPACE_ROOT
-        if cache_root := env.get("TRTLLM_CACHE_DIR"):
-            workspace_root = os.path.join(os.path.expanduser(cache_root),
-                                          "flashinfer")
-            workspace_managed |= env.get(
-                _FLASHINFER_WORKSPACE_ENV) == workspace_root
-        # Every pool is isolated, a single-worker one included, so concurrent
-        # instances on one node never share a FlashInfer workspace.
-        isolate_workspace = (
-            env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-            and (_FLASHINFER_WORKSPACE_ENV not in env or
-                 (workspace_managed and not explicit_workspace_override)))
-        python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
-        if isolate_workspace:
-            env.pop(_FLASHINFER_WORKSPACE_ENV, None)
-            if cache_root:
-                logger.warning_once(
-                    "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
-                    "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
-                    "cache reuse at the risk of concurrent writes.",
-                    key="flashinfer_unified_cache_isolation")
-            python_args = [
-                "-c", _WORKER_ENV_BOOTSTRAP + _FLASHINFER_WORKER_BOOTSTRAP,
-                workspace_root
-            ]
-        elif explicit_workspace_override:
-            # The override is user-owned, including in any further nested pool.
-            env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
-        self.mpi_pool = MPIPoolExecutor(max_workers=self.n_workers,
-                                        path=sys.path,
-                                        env=env,
-                                        python_args=python_args,
-                                        mpi_info=self._mpi_info)
+        self.mpi_pool = create_mpi_pool_executor(max_workers=self.n_workers,
+                                                 path=sys.path,
+                                                 env=self._env_overrides,
+                                                 mpi_info=self._mpi_info)
 
     def __del__(self):
         if (getattr(self, '_shutdown_wait_error', None) is not None

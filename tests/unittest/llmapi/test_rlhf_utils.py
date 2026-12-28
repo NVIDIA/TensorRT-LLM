@@ -90,6 +90,7 @@ def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypat
             max_cuda_graph_batch_size=8,
             max_beam_width=1,
             max_num_tokens=16,
+            num_seq_slots=8,
             spec_config=None,
             use_mrope=False,
             original_max_total_draft_tokens=1,

@@ -57,6 +57,17 @@ Compensation (the switches of prepare; workspace_size takes rank, bases, qk and 
     * attention takes rescale_threshold, one of rescale_thresholds(pv).
     * A pair (rank, rows, basis) is a tuple or a list of two.
 
+LSE (attention: lse):
+    * FP32 [B, SQ, H], contiguous on the device of q and disjoint from out: the log2 LSE of every query row,
+      log2 sum_j 2^(log2(e) s_j) over its valid keys, s = q k^T / sqrt(128). Ring and Attention2D parallelism merge
+      partial outputs with it.
+    * It is that of the weights the output was normalized with (the P of the kernel), less the mean landing bias of
+      the kernel (constants.LSE_LANDING_BIAS_LOG2, LSE_LANDING_BIAS_LOG2_NVFP4). A merge through it is exact for the
+      kernel's own output. A query row past the valid query length, or a row without a valid key, gets -inf; its
+      output is zero.
+    * With qk_smoothing the scores are those of K - Operands.k_mean: add log2(e) q k_mean^T / sqrt(128) for the LSE
+      of q k^T.
+
 CUDA graphs:
     * prepare and attention can be captured: every scale stays on the device, nothing is read back or allocated.
     * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the
@@ -92,6 +103,8 @@ class Operands(NamedTuple):
     lens: Lens | None = None
     basis: torch.Tensor | Basis | None = None
     qk: str = DEFAULT_QK
+    # with qk_smoothing: the FP32 [B, H, 128] K centers (m_safe) that the preparation subtracted
+    k_mean: torch.Tensor | None = None
 
 
 def pv_formats() -> tuple[str, ...]:
@@ -488,15 +501,22 @@ def prepare(
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk)
+    k_center = buffers["k_mean"] if qk_smoothing else None
+    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk, k_center)
 
 
 def attention(
-    operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
+    operands: Operands,
+    out: torch.Tensor,
+    *,
+    rescale_threshold: float | None = None,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, SQ, H, 128] on their device at
     a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
-    first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades."""
+    first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades.
+    lse: None, or contiguous FP32 [B, SQ, H] on that device disjoint from out, filled with the log2 LSE of every
+    query row (module docstring)."""
     if not isinstance(operands, Operands):
         raise ValueError("operands is not a result of prepare")
     offered = RESCALE_THRESHOLDS[operands.pv]
@@ -509,6 +529,16 @@ def attention(
         )
     device = next(iter(operands.buffers.values())).device
     _check((*operands.shape, HEAD_DIM), device, out=out)
+    if lse is not None and (
+        not torch.is_tensor(lse)
+        or lse.dtype != torch.float32
+        or tuple(lse.shape) != operands.shape
+        or not lse.is_contiguous()
+        or lse.device != device
+    ):
+        raise ValueError(
+            f"lse must be a contiguous FP32 tensor of shape {list(operands.shape)} on {device}"
+        )
     target.family().attention(
         operands.buffers,
         out,
@@ -518,5 +548,6 @@ def attention(
         operands.lens,
         float(rescale_threshold),
         operands.qk,
+        lse,
     )
     return out
