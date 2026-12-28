@@ -35,7 +35,7 @@ index d4360e6c..e9702a23 100644
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
-index 6d26cde8..b283568b 100644
+index 42484a49..e56d1439 100644
 --- a/mooncake-store/src/file_storage.cpp
 +++ b/mooncake-store/src/file_storage.cpp
 @@ -8,6 +8,8 @@
@@ -128,7 +128,7 @@ index 6d26cde8..b283568b 100644
      }
  
      auto complete_handler =
-@@ -617,10 +669,10 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -617,10 +669,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
      // left waiting on the TTL reaper.
      std::optional<ErrorCode> abort_error;
  
@@ -138,13 +138,16 @@ index 6d26cde8..b283568b 100644
      for (const auto& keys : buckets_keys) {
 +        // [ColdTier] staging of remote sources lives for this pass only.
 +        std::vector<std::shared_ptr<AllocatedBatch>> remote_batches;
-+        std::unordered_set<std::string> remote_deferred;
          for (const auto& k : keys) all_bucket_keys.insert(k);
          std::unordered_map<std::string, std::vector<Slice>> batch_object;
          std::unordered_map<std::string, std::vector<std::string>>
-@@ -641,7 +693,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -640,8 +691,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+             }
              std::unordered_map<std::string, std::vector<Slice>>
                  user_batch_object;
++            // User keys this tenant deferred; another tenant's same key is
++            // another object.
++            std::unordered_set<std::string> remote_deferred;
              [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
 -                user_keys, tenant_id, user_batch_object, &remote_batches);
 +                user_keys, tenant_id, user_batch_object, &remote_batches,
@@ -152,7 +155,7 @@ index 6d26cde8..b283568b 100644
              // BatchQuerySegmentSlices is now best-effort: it always returns
              // OK. Keys present in user_batch_object go to batch_object; the
              // rest are reported as failed.
-@@ -649,8 +702,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
+@@ -649,8 +704,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                  const auto& task = task_by_storage_key.at(storage_key);
                  auto it = user_batch_object.find(task.key);
                  if (it != user_batch_object.end()) {
@@ -180,7 +183,7 @@ index 6d26cde8..b283568b 100644
                      failed_tasks.push_back(task);
                  }
              }
-@@ -1114,7 +1186,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+@@ -1117,7 +1191,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
      // Generic removal reclaims files through metadata-checked eviction, not a
      // backend-wide wipe that could remove managed objects or another tenant.
      // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
@@ -189,7 +192,7 @@ index 6d26cde8..b283568b 100644
          auto offload_result = OffloadObjects(offloading_objects);
          if (!offload_result) {
              LOG(ERROR) << "Failed to persist objects with error: "
-@@ -1682,7 +1754,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
+@@ -1685,7 +1759,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
  tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      const std::vector<std::string>& keys, const std::string& tenant_id,
      std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
@@ -199,7 +202,7 @@ index 6d26cde8..b283568b 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1737,31 +1810,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1740,31 +1815,127 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -312,9 +315,9 @@ index 6d26cde8..b283568b 100644
 -            g_remote_fetch_fail.fetch_add(1, std::memory_order_relaxed);
 +            results = client_->BatchGet(ck, cq, remote_slices);
 +        }
-+        // A read that failed after its transfer completed (an expired lease,
-+        // a checksum mismatch) leaves nothing writing into staging; any
-+        // other failure may.
++        // Only a transfer that failed or timed out in the transport may still
++        // be writing into staging; a read refused before submission or
++        // rejected after completion (lease, checksum) leaves it free.
 +        bool settled = results.size() == ck.size();
 +        for (size_t i = 0; i < ck.size() && i < results.size(); ++i) {
 +            if (results[i]) {
@@ -323,8 +326,8 @@ index 6d26cde8..b283568b 100644
 +                                               std::memory_order_relaxed);
 +                batched_slices.insert({ck[i], std::move(remote_slices[ck[i]])});
 +            } else {
-+                if (results[i].error() != ErrorCode::LEASE_EXPIRED &&
-+                    results[i].error() != ErrorCode::CHECKSUM_MISMATCH) {
++                if (results[i].error() == ErrorCode::TRANSFER_FAIL ||
++                    results[i].error() == ErrorCode::INTERNAL_ERROR) {
 +                    settled = false;
 +                }
 +                g_remote_fetch_fail.fetch_add(1, std::memory_order_relaxed);
@@ -349,7 +352,7 @@ index 6d26cde8..b283568b 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1772,7 +1941,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1775,7 +1946,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()
