@@ -30,6 +30,7 @@ from typing import Protocol, TypeVar
 import torch
 
 import tensorrt_llm
+from tensorrt_llm._local_cache import strip_managed_env
 from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
@@ -97,6 +98,10 @@ class _Executor(Protocol):
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None: ...
 
 
+class _ReusableExecutor(_Executor, Protocol):
+    def initialize(self) -> None: ...
+
+
 def _capture_pool_process_state() -> _PoolProcessState:
     """Capture the complete parent state needed to initialize fresh workers."""
     return _PoolProcessState(
@@ -122,7 +127,9 @@ def _pool_process_signature(state: _PoolProcessState) -> _PoolProcessSignature:
 
 def _capture_worker_local_environment() -> dict[str, str]:
     """Keep environment handles backed by resources owned by this worker."""
-    keys: set[str] = set()
+    unmanaged_environment = os.environ.copy()
+    strip_managed_env(unmanaged_environment)
+    keys = os.environ.keys() - unmanaged_environment.keys()
     if "TLLM_JIT_SHARE_PROCESS" in os.environ:
         keys.update(_JIT_SHARE_INSTALLATION_ENVIRONMENT_KEYS)
     if os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED") == "1":
@@ -150,22 +157,22 @@ class _WaitableMPIPoolExecutor:
     """Expose the executor API while waiting for worker process exit on shutdown."""
 
     def __init__(self, world_size: int, process_state: _PoolProcessState) -> None:
-        session = MpiPoolSession(
+        self._session = MpiPoolSession(
             n_workers=world_size,
             wait_shutdown=True,
         )
-        try:
-            session.submit_sync(
-                _initialize_mpi_worker,
-                process_state.python_path,
-                process_state.environment,
-                process_state.working_directory,
-                process_state.temporary_directory,
-            )
-        except BaseException:
-            session.shutdown(wait=True)
-            raise
-        self._session = session
+        self._process_state = process_state
+
+    def initialize(self) -> None:
+        """Set worker state after the group takes ownership of cleanup."""
+        process_state = self._process_state
+        self._session.submit_sync(
+            _initialize_mpi_worker,
+            process_state.python_path,
+            process_state.environment,
+            process_state.working_directory,
+            process_state.temporary_directory,
+        )
 
     def map(
         self,
@@ -193,12 +200,14 @@ class _MPIPoolGroup:
 
     def __init__(
         self,
-        executor_factory: Callable[[int, _PoolProcessState], _Executor] = _WaitableMPIPoolExecutor,
+        executor_factory: Callable[
+            [int, _PoolProcessState], _ReusableExecutor
+        ] = _WaitableMPIPoolExecutor,
         process_state_factory: Callable[[], _PoolProcessState] = _capture_pool_process_state,
     ) -> None:
         self._executor_factory = executor_factory
         self._process_state_factory = process_state_factory
-        self._executor: tuple[int, _PoolProcessSignature, _Executor] | None = None
+        self._executor: tuple[int, _PoolProcessSignature, _ReusableExecutor] | None = None
         self._in_use_world_size: int | None = None
         self._shutdown_pending = False
 
@@ -234,6 +243,11 @@ class _MPIPoolGroup:
             executor = self._executor_factory(world_size, process_state)
             entry = (world_size, signature, executor)
             self._executor = entry
+            try:
+                executor.initialize()
+            except BaseException:
+                self._shutdown_cached(suppress_errors=True)
+                raise
         return entry[2]
 
     @contextmanager

@@ -19,7 +19,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TypeVar
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import _torch.attention.multi_gpu.helix_test_utils as helix_test_utils
 import pytest
@@ -29,6 +29,8 @@ from _torch.attention.multi_gpu.helix_test_utils import (
     _MPIPoolGroup,
     _PoolProcessState,
 )
+
+from tensorrt_llm import _local_cache
 
 pytestmark = pytest.mark.cpu_only
 
@@ -65,6 +67,9 @@ class _FakeExecutor:
         self.events = events
         self.map_calls = 0
         self.shutdown_calls: list[tuple[bool, bool]] = []
+
+    def initialize(self) -> None:
+        pass
 
     def map(
         self,
@@ -298,8 +303,57 @@ def test_mpi_worker_initializer_preserves_process_local_runtime_state(tmp_path: 
         assert "STALE_PARENT_VALUE" not in os.environ
 
 
+@pytest.mark.usefixtures("_preserve_process_state")
+@pytest.mark.parametrize("explicit_override", (None, "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"))
+def test_mpi_worker_initializer_preserves_local_cache_slots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    explicit_override: str | None,
+) -> None:
+    locks: list[int] = []
+    monkeypatch.setattr(_local_cache, "_held_locks", locks)
+    monkeypatch.setattr(_local_cache, "_managed_paths", {})
+    base_environment = {"TRTLLM_LOCAL_CACHE_DIR": str(tmp_path / "cache")}
+    if explicit_override is not None:
+        base_environment[explicit_override] = str(tmp_path / "user-cache")
+    parent_environment = base_environment.copy()
+    cache_keys = ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR")
+    worker_caches: list[dict[str, str]] = []
+    try:
+        assert _local_cache.setup(parent_environment) is not None
+        for _ in range(2):
+            worker_environment = base_environment.copy()
+            assert _local_cache.setup(worker_environment) is not None
+            expected = {key: worker_environment[key] for key in cache_keys}
+            with _isolated_worker_process_state(cuda_device=None):
+                os.environ.clear()
+                os.environ.update(worker_environment)
+                _initialize_mpi_worker(
+                    tuple(sys.path),
+                    tuple(parent_environment.items()),
+                    str(tmp_path),
+                    None,
+                )
+                for _ in range(2):
+                    with _isolated_worker_process_state(cuda_device=None):
+                        assert {key: os.environ[key] for key in cache_keys} == expected
+                        os.environ.update({key: "case-mutation" for key in cache_keys})
+                worker_caches.append(expected)
+
+        for key in cache_keys:
+            if key == explicit_override:
+                assert worker_caches[0][key] == worker_caches[1][key] == base_environment[key]
+            else:
+                assert len({parent_environment[key], *(cache[key] for cache in worker_caches)}) == 3
+    finally:
+        for fd in locks:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("failure_phase", ("replacement", "case", "initialization"))
 def test_mpi_pool_group_waits_for_worker_process_exit(
     monkeypatch: pytest.MonkeyPatch,
+    failure_phase: str,
 ) -> None:
     sessions = []
 
@@ -323,6 +377,8 @@ def test_mpi_pool_group_waits_for_worker_process_exit(
             *args: object,
         ) -> list[None]:
             self.initializer_calls.append((fn, args))
+            if failure_phase == "initialization" and len(sessions) == 1:
+                raise RuntimeError("injected initialization failure")
             return [None] * self.n_workers
 
         def shutdown(self, wait: bool = True) -> None:
@@ -333,8 +389,14 @@ def test_mpi_pool_group_waits_for_worker_process_exit(
     starts = {102: b"second"}
     monkeypatch.setattr(helix_test_utils, "_process_start_time", starts.get)
     group = _MPIPoolGroup(process_state_factory=lambda: _PROCESS_STATE)
-    with group.executor(2) as executor:
-        assert list(executor.map(lambda value: value + 1, [1])) == [2]
+    if failure_phase == "replacement":
+        with group.executor(2) as executor:
+            assert list(executor.map(lambda value: value + 1, [1])) == [2]
+    else:
+        with pytest.warns(RuntimeWarning, match="worker 102"):
+            with pytest.raises(RuntimeError, match=f"injected {failure_phase} failure"):
+                with group.executor(2):
+                    raise RuntimeError("injected case failure")
     session = sessions[0]
 
     assert session.wait_shutdown is True
@@ -350,16 +412,20 @@ def test_mpi_pool_group_waits_for_worker_process_exit(
         )
     ]
 
+    if failure_phase == "replacement":
+        with pytest.raises(TimeoutError, match="worker 102"):
+            group.shutdown()
+
     # A retry at the original size must not reuse the disconnected pool.
-    for size in (4, 2):
+    for size in (2, 4):
         with pytest.raises(TimeoutError, match="worker 102"):
             with group.executor(size):
                 pytest.fail("A worker still owns its GPU.")
         assert len(sessions) == 1
 
     starts[102] = b"recycled"
-    with group.executor(4) as replacement:
-        assert replacement is not executor
+    with group.executor(4):
+        assert sessions[1] is not session
     assert len(sessions) == 2
     assert session.shutdown_calls and all(session.shutdown_calls)
     group.shutdown()
@@ -376,12 +442,21 @@ def test_isolated_executor_closes_cached_pool(
 
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setattr(helix_test_utils, "_active_mpi_pool_group", group)
-    with patch.object(helix_test_utils, "create_mpi_pool_executor") as pool:
+    isolated_pool = MagicMock()
+
+    def create_isolated_pool(*, max_workers: int, path: list[str]) -> MagicMock:
+        factory.events.append(("isolated-create", max_workers))
+        return isolated_pool
+
+    with patch.object(
+        helix_test_utils, "create_mpi_pool_executor", side_effect=create_isolated_pool
+    ) as pool:
         with helix_test_utils.mpi_pool_executor(1) as isolated:
             assert factory.executors[0].shutdown_calls == [(True, True)]
-            assert isolated is pool.return_value.__enter__.return_value
+            assert isolated is isolated_pool.__enter__.return_value
         pool.assert_called_once_with(max_workers=1, path=sys.path)
-        pool.return_value.__exit__.assert_called_once()
+        isolated_pool.__exit__.assert_called_once()
+        assert factory.events == [("create", 2), ("shutdown", 2), ("isolated-create", 1)]
 
 
 def test_mpi_pool_rejects_xdist_worker(monkeypatch: pytest.MonkeyPatch) -> None:
