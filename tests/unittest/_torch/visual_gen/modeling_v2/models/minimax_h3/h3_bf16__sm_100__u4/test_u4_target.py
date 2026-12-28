@@ -39,6 +39,8 @@ def _is_sm100() -> bool:
 @pytest.mark.cpu_only
 def test_u4_pipeline_subclasses_family_base_and_preserves_audio_concurrent_route() -> None:
     assert MiniMaxH3Bf16Sm100U4Pipeline.__bases__ == (H3PipelineBase,)
+    assert MiniMaxH3Bf16Sm100U4Pipeline._prepare_latents is H3PipelineBase._prepare_latents
+    assert MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps is not H3PipelineBase._set_timesteps
     cfg = DiffusionPipelineConfig(
         attention=AttentionConfig(backend="CUTEDSL"),
         torch_compile=TorchCompileConfig(enable=True, enable_autotune=True),

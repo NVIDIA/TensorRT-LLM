@@ -1580,7 +1580,9 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 )
             )
             prepacked_h2d = None
-            uses_base_timesteps = type(self)._set_timesteps is H3PipelineBase._set_timesteps
+            uses_base_timesteps = (
+                type(self)._set_timesteps is MiniMaxH3Bf16Sm100U4Pipeline._set_timesteps
+            )
             timesteps_prepared_cpu = False
             if conditioning is None:
                 audio_condition_latents = None
