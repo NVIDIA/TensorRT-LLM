@@ -159,6 +159,7 @@ class GlmMoeTail:
         res_skip: bool = False,
         compact_smem: bool = False,
         cols: int = COLS,
+        mc_out: bool = True,
     ):
         assert 1 <= tokens <= RMAX and min_blocks >= 1
         assert cols >= COLS and cols % COLS == 0 and hidden % cols == 0
@@ -167,6 +168,7 @@ class GlmMoeTail:
         self.COLS_CTA = int(cols)
         self.NC = self.COLS_CTA // COLS
         self.pdl, self.prof = bool(pdl), bool(prof)
+        self.mc_out = bool(mc_out)
         # CTAs of this size an SM must hold by registers (the launch bound): 4 keeps a thread at 32 registers
         # where the register file is 64K, so a CTA fits beside a kernel that leaves 16K registers of an SM.
         self.min_blocks = int(min_blocks)
@@ -547,13 +549,15 @@ class GlmMoeTail:
                         + (ct * SLOTS + RANKS + rank) * (COLS_CTA * 2)
                         + (c * COLS + 8 * cp) * 2
                     )
-                    ptx.st_v2u64(
+                    dst_mc = (
                         xch_mc
                         + (Int64(ct * SLOTS + RANKS + rank) * H + Int64(col0 + c * COLS + 8 * cp))
-                        * 2,
-                        pc[0],
-                        pc[1],
+                        * 2
                     )
+                    if cutlass.const_expr(self.mc_out):
+                        ptx.multimem_st_v2u64(dst_mc, pc[0], pc[1])
+                    else:
+                        ptx.st_v2u64(dst_mc, pc[0], pc[1])
             if cutlass.const_expr(self.prof):
                 if tidx == 0:
                     st[bidx, 4] = ptx.globaltimer()

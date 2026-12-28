@@ -616,7 +616,7 @@ class GlmMoeHead:
                     ptx.fence_gpu()
                     ptx.warp_sync()
                     if lane == 0:
-                        ptx.st_u64(
+                        ptx.st_release_gpu_u64(
                             sq_words.toint() + Int64((warp * UNITS + u) * SQ_STRIDE * 8),
                             _pack(ptx.f32_bits(sq), tag),
                         )
@@ -781,7 +781,7 @@ class GlmMoeHead:
                 if cutlass.const_expr(self.FINW > 1):
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.FINW * 32)
                 if (warp == 0) & (lane == 0):
-                    ptx.st_u32(h_ready.toint() + Int64(u - G_ROUTER) * 4, tag)
+                    ptx.st_release_gpu_u32(h_ready.toint() + Int64(u - G_ROUTER) * 4, tag)
                     if cutlass.const_expr(self.prof):
                         st[bidx, 9] = ptx.globaltimer()
             if warp == 0:
@@ -855,9 +855,10 @@ class GlmMoeHead:
                 # Every warp fences the part it stored; the word the routed kernel polls is stored once all
                 # of them are through.
                 ptx.fence_gpu()
+                cute.arch.fence_proxy("async.global")
                 cute.arch.barrier(barrier_id=7, number_of_threads=QW * 32)
                 if tidx == FW * 32:
-                    ptx.st_u32(x_ready.toint() + Int64(tok_h * 4), tag)
+                    ptx.st_release_gpu_u32(x_ready.toint() + Int64(tok_h * 4), tag)
                     if cutlass.const_expr(self.prof):
                         if ptx.ld_u32(x_ready.toint() + Int64(tok_h * 4)) != Int32(0x12345678):
                             st[bidx, 10] = ptx.globaltimer()
@@ -871,10 +872,10 @@ class GlmMoeHead:
                         r_id = ptx.ld_sys_u32(r_at)
                         r_w = ptx.ld_sys_u32(r_at + Int64(T * TOPK * 4))
                         wb = ptx.bf16x2_bits(ptx.bits_f32(r_w), Float32(0.0)) & Int32(0xFFFF)
-                        ptx.st_u32(
+                        ptx.st_relaxed_gpu_u32(
                             route_ids.toint() + Int64(tok_h * TOPK + lane) * 4, r_id | (tag << 26)
                         )
-                        ptx.st_u32(
+                        ptx.st_relaxed_gpu_u32(
                             route_idw.toint() + Int64(tok_h * TOPK + lane) * 4,
                             r_id | (wb << 10) | (tag << 26),
                         )
@@ -981,7 +982,7 @@ class GlmMoeHead:
                                 sel[ahead * 2] = m_e
                                 sel[ahead * 2 + 1] = m_s
                                 # The routed kernel's word of this place, ahead of its weight.
-                                ptx.st_u32(
+                                ptx.st_relaxed_gpu_u32(
                                     route_ids.toint() + Int64(tok_h * TOPK + ahead) * 4,
                                     m_e | (tag << 26),
                                 )
@@ -1020,7 +1021,7 @@ class GlmMoeHead:
                             if (b_h == p_h) & (b_e == p_e):
                                 sel[rnd * 2] = b_e
                                 sel[rnd * 2 + 1] = b_s
-                                ptx.st_u32(
+                                ptx.st_relaxed_gpu_u32(
                                     route_ids.toint() + Int64(tok_h * TOPK + rnd) * 4,
                                     b_e | (tag << 26),
                                 )
@@ -1039,7 +1040,7 @@ class GlmMoeHead:
                     if lane < TOPK:
                         # The words with the weights (id, weight bits, tag), which the routed kernel polls where
                         # it takes the weights.
-                        ptx.st_u32(
+                        ptx.st_relaxed_gpu_u32(
                             route_idw.toint() + Int64(tok_h * TOPK + lane) * 4,
                             s_e | (wb << 10) | (tag << 26),
                         )

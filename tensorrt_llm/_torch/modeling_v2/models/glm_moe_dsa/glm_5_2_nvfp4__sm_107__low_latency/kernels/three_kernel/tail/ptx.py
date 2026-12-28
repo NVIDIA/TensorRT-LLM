@@ -115,11 +115,29 @@ def st_u64(addr: Int64, v: Int64, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def st_v2u64(addr: Int64, a: Int64, b: Int64, *, loc=None, ip=None) -> None:
-    """16 aligned bytes of global memory (or of a multicast mapping) in one store."""
+    """16 aligned bytes of global memory in one store."""
     _asm(
         None,
         [_i64(addr, loc, ip), _i64(a, loc, ip), _i64(b, loc, ip)],
         "st.global.v2.b64 [$0], {$1, $2};",
+        "l,l,l",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def multimem_st_v2u64(addr: Int64, a: Int64, b: Int64, *, loc=None, ip=None) -> None:
+    """16 aligned bytes to a multicast mapping in one system-scope store."""
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i64(a, loc, ip), _i64(b, loc, ip)],
+        "{\n"
+        " .reg .b32 w0, w1, w2, w3;\n"
+        " mov.b64 {w0, w1}, $1;\n"
+        " mov.b64 {w2, w3}, $2;\n"
+        " multimem.st.relaxed.sys.global.v4.f32 [$0], {w0, w1, w2, w3};\n"
+        "}",
         "l,l,l",
         loc,
         ip,
