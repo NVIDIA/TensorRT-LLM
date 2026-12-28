@@ -115,6 +115,7 @@ _DST_ERROR = "error"
 
 _KeyMarker = tuple[tuple[str, int, int, int], ...]
 _StartupMarker = tuple[_KeyMarker, _KeyMarker]
+_Anchor = tuple[str, tuple[int, int]]
 
 # Private RNG keeps global random state untouched and avoids identical order across ranks.
 _SHUFFLE_RNG = random.SystemRandom()
@@ -1782,7 +1783,7 @@ def _record_publish_failure(
         done.add(key)
 
 
-def _anchor_matches(pinned_anchor: tuple[str, tuple[int, int]] | None) -> bool:
+def _anchor_matches(pinned_anchor: _Anchor | None) -> bool:
     """Return True when ``pinned_anchor`` still resolves to the exact ``(st_dev, st_ino)`` bound at setup."""
     if pinned_anchor is None:
         return True
@@ -1792,6 +1793,30 @@ def _anchor_matches(pinned_anchor: tuple[str, tuple[int, int]] | None) -> bool:
     except OSError:
         return False
     return (st.st_dev, st.st_ino) == expected_id
+
+
+def _promote_anchor_to_target(anchor_ref: list[_Anchor | None] | None, target_root: str) -> bool:
+    """Promote a parent anchor to ``target_root``'s own ``(st_dev, st_ino)`` once created.
+
+    Returns False if ``target_root`` is a symlink or replaced while promoting.
+    """
+    if not anchor_ref or anchor_ref[0] is None:
+        return True
+    if not _anchor_matches(anchor_ref[0]):
+        return False
+    anchor_path, _ = anchor_ref[0]
+    if anchor_path == target_root:
+        return True
+    try:
+        lst = os.lstat(target_root)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(lst.st_mode):
+        return False
+    anchor_ref[0] = (target_root, (lst.st_dev, lst.st_ino))
+    return True
 
 
 def _strip_trailing_dots(path: str) -> str:
@@ -1808,7 +1833,7 @@ def _alias_matches_target(
     target_root: str,
     *,
     require_leaf: bool,
-    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
+    pinned_anchor: _Anchor | None = None,
 ) -> bool:
     """Verify ``child_root`` resolves to the same directory (or existing ancestor) as ``target_root``."""
     if not _anchor_matches(pinned_anchor):
@@ -1842,7 +1867,7 @@ def _publish_pass(
     skip_markers: dict[str, _StartupMarker | None] | None = None,
     invalid_markers: dict[str, _KeyMarker] | None = None,
     manifest_root: str | None = None,
-    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
+    pinned_anchor: list[_Anchor | None] | None = None,
 ) -> int:
     """Publish complete local entries that ``target_root`` lacks and return the count added.
 
@@ -1853,10 +1878,11 @@ def _publish_pass(
     """
     child_root = target_root if manifest_root is None else manifest_root
     check_alias = child_root != target_root
-    if not _anchor_matches(pinned_anchor):
+    cur_anchor = pinned_anchor[0] if pinned_anchor else None
+    if not _anchor_matches(cur_anchor):
         return 0
     if check_alias and not _alias_matches_target(
-        child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+        child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
     ):
         return 0
     try:
@@ -1872,10 +1898,11 @@ def _publish_pass(
 
     published = 0
     for key in candidates:
-        if not _anchor_matches(pinned_anchor):
+        cur_anchor = pinned_anchor[0] if pinned_anchor else None
+        if not _anchor_matches(cur_anchor):
             break
         if check_alias and not _alias_matches_target(
-            child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+            child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
         ):
             break
         src = os.path.join(local_root, key)
@@ -1937,10 +1964,11 @@ def _publish_pass(
             elif pre_sig is not None and _key_dir_sig(src) == pre_sig:
                 invalid_markers[key] = pre_sig
             continue
-        if not _anchor_matches(pinned_anchor):
+        cur_anchor = pinned_anchor[0] if pinned_anchor else None
+        if not _anchor_matches(cur_anchor):
             break
         if check_alias and not _alias_matches_target(
-            child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+            child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
         ):
             break
         try:
@@ -1948,12 +1976,16 @@ def _publish_pass(
                 if check_alias:
                     os.makedirs(target_root, exist_ok=True)
                     if not _alias_matches_target(
-                        child_root, target_root, require_leaf=True, pinned_anchor=pinned_anchor
+                        child_root, target_root, require_leaf=True, pinned_anchor=cur_anchor
                     ):
                         break
-                elif not _anchor_matches(pinned_anchor):
-                    break
+                    if not _promote_anchor_to_target(pinned_anchor, target_root):
+                        break
+                else:
+                    if not _promote_anchor_to_target(pinned_anchor, target_root):
+                        break
                 installed = _install_entry(entry, target_root, key)
+                _promote_anchor_to_target(pinned_anchor, target_root)
             finally:
                 entry = None
             if installed:
@@ -1994,7 +2026,7 @@ def _start_publisher(
     every_s: float,
     initial_skip_markers: dict[str, _StartupMarker | None] | None = None,
     manifest_root: str | None = None,
-    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
+    pinned_anchor: _Anchor | None = None,
 ) -> bool:
     """Start the background publisher thread; return False if one already runs.
 
@@ -2002,6 +2034,7 @@ def _start_publisher(
     """
     global _publisher, _atexit_registered, _at_fork_registered
     child_root = target_root if manifest_root is None else manifest_root
+    anchor_ref: list[_Anchor | None] = [pinned_anchor]
     with _publisher_guard:
         if _publisher is not None:
             return False
@@ -2031,7 +2064,7 @@ def _start_publisher(
                         skip_markers=skip_markers,
                         invalid_markers=handle.invalid_markers,
                         manifest_root=child_root,
-                        pinned_anchor=pinned_anchor,
+                        pinned_anchor=anchor_ref,
                     )
                 except OSError as exc:
                     handle.target_failed = True
@@ -2082,7 +2115,7 @@ def _resolve_shared_triton_dir(shared_root: str) -> str:
     return os.path.join(base, "triton")
 
 
-def _resolve_backing_triton_dir(configured: str) -> tuple[str, tuple[str, tuple[int, int]]]:
+def _resolve_backing_triton_dir(configured: str) -> tuple[str, _Anchor]:
     """Bind the deepest existing traversable ancestor of ``configured`` and its ``(dev, ino)``.
 
     Skips standalone ``.`` components while refusing to pop ``..`` or a dangling symlink

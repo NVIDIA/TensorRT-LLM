@@ -2583,6 +2583,39 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
     assert not (mount_b / "triton" / "LIVE_AFTER_RETARGET").exists()
     assert not (mount_a / "triton" / "LIVE_AFTER_RETARGET").exists()
 
+    # 2d. Cold triton/ absent at setup: once pass 1 creates triton/, anchor promotes to triton/'s
+    #     own (dev, ino) so renaming and recreating triton/ blocks subsequent flushes.
+    cold_parent = tmp_path / "cold_promote_parent"
+    cold_parent.mkdir()
+    promote_local = tmp_path / "local_promote"
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(promote_local))
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(cold_parent))
+    monkeypatch.setattr(_local_cache, "PUBLISH_EVERY_S", 0.02)
+    monkeypatch.setattr(_local_cache, "PUBLISH_SETTLE_S", 0.0)
+    monkeypatch.setattr(_local_cache, "SEED_FREE_SPACE_RESERVE_BYTES", 0)
+    try:
+        assert _local_cache.setup() == str(promote_local / "worker-0")
+        pub_p = _local_cache._publisher
+        assert pub_p is not None
+        slot_p = Path(os.environ["TRITON_CACHE_DIR"])
+        _make_triton_entry(slot_p, "FIRST")
+        wait_dl = time.monotonic() + 5.0
+        while "FIRST" not in pub_p.done and time.monotonic() < wait_dl:
+            time.sleep(0.01)
+        assert "FIRST" in pub_p.done
+        assert (cold_parent / "triton" / "FIRST" / "__grp__k.json").is_file()
+        (cold_parent / "triton").rename(cold_parent / "triton.old")
+        (cold_parent / "triton").mkdir()
+        _make_triton_entry(slot_p, "SECOND")
+        _local_cache.release_publisher(flush=True)
+        assert not pub_p.target_failed
+    finally:
+        _local_cache.release_publisher()
+        monkeypatch.setattr(_local_cache, "PUBLISH_EVERY_S", 600.0)
+    _reset_slot_env()
+    assert (cold_parent / "triton.old" / "FIRST" / "__grp__k.json").is_file()
+    assert not (cold_parent / "triton" / "SECOND").exists()
+
     # 3. Relative TRTLLM_CACHE_DIR with removed cwd + sys.stderr=None keeps slot and writes nothing.
     local_root = tmp_path / "local_rel"
     monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
