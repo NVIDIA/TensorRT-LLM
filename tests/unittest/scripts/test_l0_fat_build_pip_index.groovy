@@ -80,21 +80,36 @@ def singleCall = { String callerName, String calleeName ->
     return calls[0]
 }
 
-// Check both entry points, then render the shared builder call once per input.
-singleCall('runLLMTestlistWithAgent', 'prepareDispatcher')
-singleCall('runLLMTestlistWithSbatch', 'prepareDispatcher')
-singleCall('prepareDispatcher', 'fatBuilderFiles')
+// Follow the config directory through both entry points and the shared builder.
+def configArgument = { String caller, String callee ->
+    def call = singleCall(caller, callee)
+    int index = methodsByName[callee].parameters.findIndexOf { it.name == 'enrootConfigDir' }
+    assert index >= 0 : "${callee} has no enrootConfigDir parameter"
+    return call.arguments.expressions[index].text
+}
+assert configArgument('runLLMTestlistWithAgent', 'prepareDispatcher') == 'enrootConfigDir'
+assert configArgument('runLLMTestlistWithSbatch', 'prepareDispatcher') == 'enrootConfigDirNode'
+assert configArgument('prepareDispatcher', 'fatBuilderFiles') == 'enrootConfigDir'
 String callerExpr = sliceNode(sourceLines, singleCall('fatBuilderFiles', 'generateFatBuildSbatchScript'))
 
-def renderAndObserve = { String pipIndexUrl ->
+def renderAndObserve = { String pipIndexUrl, boolean agent ->
     File tmpDir = File.createTempDir('l0-fat-pip-test-', '')
     try {
+        File config = new File(tmpDir, agent ? 'enroot-config-node' : 'job/enroot-config')
+        assert config.mkdirs()
+        new File(config, '.credentials').text = 'test registry entry'
         File bodyProbe = new File(tmpDir, 'fat_build_body_probe.sh')
-        bodyProbe.setText('#!/bin/bash\nprintf "%s" "${PIP_INDEX_URL:-UNSET}"\n', 'UTF-8')
+        bodyProbe.setText('''#!/bin/bash
+set -eu
+test "$ENROOT_CONFIG_PATH" = "$EXPECTED_CONFIG"
+test -s "$ENROOT_CONFIG_PATH/.credentials"
+printf "%s" "${PIP_INDEX_URL:-UNSET}"
+''', 'UTF-8')
         bodyProbe.setExecutable(true)
 
         Binding binding = new Binding([
             env: [PIP_INDEX_URL: pipIndexUrl],
+            enrootConfigDir: config.absolutePath,
             fatBuildLogPath: new File(tmpDir, 'fat_build.log').absolutePath,
             cluster: [fatBuilderArgs: '--nodes=1', scratchPath: tmpDir.absolutePath],
             dispatcher: [
@@ -121,6 +136,8 @@ def renderAndObserve = { String pipIndexUrl ->
         ProcessBuilder builder = new ProcessBuilder('/bin/bash', scriptFile.absolutePath)
         builder.environment().remove('PIP_INDEX_URL')
         builder.environment().remove('BASH_ENV')
+        builder.environment().put('ENROOT_CONFIG_PATH', 'unused-default')
+        builder.environment().put('EXPECTED_CONFIG', config.absolutePath)
         builder.redirectOutput(stdoutFile)
         builder.redirectError(stderrFile)
         Process proc = builder.start()
@@ -142,10 +159,12 @@ def renderAndObserve = { String pipIndexUrl ->
 }
 
 String dummyIndex = 'https://mirror.example/simple?q=$HOME&a="b"`id`\\x'
-String observed = renderAndObserve(dummyIndex)
-assert observed == dummyIndex : "shared builder: expected ${dummyIndex}, got ${observed}"
-println('PASS: the shared agent and sbatch builder forwards the configured PIP_INDEX_URL')
+[true, false].each { boolean agent ->
+    String observed = renderAndObserve(dummyIndex, agent)
+    assert observed == dummyIndex : "shared builder: expected ${dummyIndex}, got ${observed}"
+    println("PASS: ${agent ? 'agent' : 'sbatch'} forwarded ENROOT_CONFIG_PATH and PIP_INDEX_URL")
+}
 
-String observedEmpty = renderAndObserve('')
+String observedEmpty = renderAndObserve('', false)
 assert observedEmpty == 'UNSET' : "empty control: expected UNSET, got ${observedEmpty}"
 println('PASS: empty PIP_INDEX_URL control observed UNSET')
