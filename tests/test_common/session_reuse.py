@@ -51,11 +51,13 @@ Enable/disable with ``TRTLLM_TEST_REUSE_SESSION`` (default on; ``0`` disables).
 Disabled under pytest-xdist workers (parallel tests would multiply live pools).
 """
 
+import functools
 import inspect
 import os
 import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Protocol
 
 # The spawn snapshot is shared with the session-prefetch layer (both hand a
@@ -76,6 +78,144 @@ _RPC_PATCH_TARGET = "tensorrt_llm.llmapi.engine_client.rpc_proxy"
 _ALL_PATCH_TARGETS = _PATCH_TARGETS + (_RPC_PATCH_TARGET,)
 
 
+_LOCK_STATE = threading.local()
+
+
+def _lock_owned(lock: Any) -> bool:
+    is_owned = getattr(lock, "_is_owned", None)
+    return bool(is_owned()) if callable(is_owned) else False
+
+
+class _SessionLockBox:
+    """Cycle-free lock holder so cyclic GC never clears its weakref before ``__del__``."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
+_ACTIVE_LOCK_BOXES: dict[int, weakref.ReferenceType[_SessionLockBox]] = {}
+
+
+def _drop_lock_box_ref(ref: weakref.ReferenceType[_SessionLockBox]) -> None:
+    _ACTIVE_LOCK_BOXES.pop(id(ref), None)
+
+
+def _track_lock(lock: Any) -> None:
+    """Keep a strong thread-local reference to ``lock`` while held (cyclic-GC safe)."""
+    tracked = getattr(_LOCK_STATE, "tracked_locks", None)
+    if tracked is None:
+        tracked = []
+        _LOCK_STATE.tracked_locks = tracked
+    if lock not in tracked:
+        tracked.append(lock)
+
+
+def _any_session_lock_owned() -> bool:
+    tracked = getattr(_LOCK_STATE, "tracked_locks", None)
+    if tracked:
+        alive = [lk for lk in tracked if _lock_owned(lk)]
+        if len(alive) != len(tracked):
+            tracked[:] = alive
+        if alive:
+            return True
+    while True:
+        try:
+            refs = tuple(_ACTIVE_LOCK_BOXES.values())
+            break
+        except RuntimeError:
+            continue
+    for ref in refs:
+        box = ref()
+        if box is not None and _lock_owned(box.lock):
+            return True
+    return False
+
+
+def _flush_count() -> int:
+    return getattr(_LOCK_STATE, "flush_count", 0)
+
+
+def _defer_reentrant(fn: Callable[[], None], key: Any = None) -> None:
+    pending = getattr(_LOCK_STATE, "deferred", None)
+    if pending is None:
+        pending = []
+        _LOCK_STATE.deferred = pending
+    pending.append((fn, key))
+
+
+def _run_deferred_callback(entry: Any) -> bool:
+    if isinstance(entry, tuple) and len(entry) == 2:
+        fn, key = entry
+    else:
+        fn, key = entry, None
+    pending_before = len(getattr(_LOCK_STATE, "deferred", None) or ())
+    try:
+        fn()
+    except Exception as exc:
+        _safe_log(f"[session-reuse] deferred finalizer release failed: {exc}")
+        return True
+    if key is None:
+        return True
+    pending_after = getattr(_LOCK_STATE, "deferred", None) or ()
+    return not any(
+        isinstance(item, tuple) and len(item) == 2 and item[1] == key
+        for item in pending_after[pending_before:]
+    )
+
+
+def _flush_deferred() -> None:
+    if getattr(_LOCK_STATE, "flushing", False):
+        return
+    if not getattr(_LOCK_STATE, "deferred", None):
+        return
+    batch: list[Any] | None = None
+    try:
+        _LOCK_STATE.flushing = True
+        while True:
+            pending = getattr(_LOCK_STATE, "deferred", None)
+            if not pending:
+                break
+            batch = pending
+            _LOCK_STATE.deferred = []
+            made_progress = False
+            while batch:
+                progressed = _run_deferred_callback(batch[0])
+                batch.pop(0)
+                if progressed:
+                    made_progress = True
+                    _LOCK_STATE.flush_count = getattr(_LOCK_STATE, "flush_count", 0) + 1
+            if not made_progress:
+                break
+        _LOCK_STATE.flushing = False
+    finally:
+        if batch and getattr(_LOCK_STATE, "deferred", None) is not batch:
+            deferred = getattr(_LOCK_STATE, "deferred", None)
+            if deferred is None:
+                _LOCK_STATE.deferred = list(batch)
+            else:
+                deferred[:0] = batch
+        _LOCK_STATE.flushing = False
+
+
+class _OwnershipClaim:
+    """Per-operation pool ownership handoff tracker (never shared across calls)."""
+
+    __slots__ = ("claimed", "cached", "_needs_shutdown", "mark_shutdown")
+
+    def __init__(self) -> None:
+        self.claimed = False
+        self.cached = False
+        self._needs_shutdown = [True]
+        # Bound C list.clear so marking shutdown complete emits no Python line event.
+        self.mark_shutdown = self._needs_shutdown.clear
+
+    @property
+    def needs_shutdown(self) -> bool:
+        return bool(self._needs_shutdown)
+
+
 _RETIRE_THREADS: list[threading.Thread] = []
 _RETIRE_THREAD_DONE: dict[threading.Thread, threading.Event] = {}
 _RETIRE_THREAD_POOL: dict[threading.Thread, Any] = {}
@@ -83,7 +223,7 @@ _RETIRE_EVENTS: list[threading.Event] = []
 # Pools whose cleanup/worker-reaping was interrupted or deferred when helper
 # thread start failed outside interpreter finalization: (pool, needs_shutdown, broken).
 _PENDING_REAP_POOLS: list[tuple[Any, bool, bool]] = []
-_RETIRE_LOCK = threading.Lock()
+_RETIRE_LOCK = threading.RLock()
 # Graceful-shutdown bound of a retired pool, as drain()'s default timeout is
 # for a cached one: past it, the pool's recorded workers are SIGKILLed.
 _RETIRE_TIMEOUT_S = 60.0
@@ -135,11 +275,20 @@ class _ThreadHandoff:
             self._caller_reclaimed = True
             return True
 
+    def is_reclaimed(self) -> bool:
+        """Return whether the caller has reclaimed ownership."""
+        with self._lock:
+            return self._caller_reclaimed
+
 
 def _enqueue_pending_reap_locked(real: Any, *, needs_shutdown: bool, broken: bool = False) -> None:
     """Record a pool for deferred bounded cleanup/reaping (caller holds ``_RETIRE_LOCK``)."""
     if sys.is_finalizing():
         return
+    try:
+        real._reuse_pending_reap = True
+    except Exception:
+        pass
     for idx, (existing, prev_shutdown, prev_broken) in enumerate(_PENDING_REAP_POOLS):
         if existing is real:
             _PENDING_REAP_POOLS[idx] = (
@@ -156,6 +305,7 @@ def _finalize_retire_event(
     on_locked: Callable[[], None] | None = None,
 ) -> None:
     """Run ``on_locked`` under ``_RETIRE_LOCK``, then always mark ``done`` set."""
+    finalized = False
     try:
         with _RETIRE_LOCK:
             if on_locked is not None:
@@ -164,19 +314,39 @@ def _finalize_retire_event(
                 done.set()
                 if done in _RETIRE_EVENTS:
                     _RETIRE_EVENTS.remove(done)
+            finalized = True
     except BaseException:
-        try:
-            with _RETIRE_LOCK:
-                if on_locked is not None:
-                    on_locked()
+        if not finalized:
+            try:
+                with _RETIRE_LOCK:
+                    if on_locked is not None:
+                        on_locked()
+                    if done is not None:
+                        done.set()
+                        if done in _RETIRE_EVENTS:
+                            _RETIRE_EVENTS.remove(done)
+            finally:
                 if done is not None:
                     done.set()
-                    if done in _RETIRE_EVENTS:
-                        _RETIRE_EVENTS.remove(done)
-        finally:
-            if done is not None:
-                done.set()
         raise
+
+
+def _release_and_shutdown_nonblocking(
+    pool: Any,
+    *,
+    on_start: Callable[[], None] | None = None,
+    ignore_shutdown_error: bool = False,
+) -> None:
+    try:
+        pool.release_exit_joins()
+    finally:
+        if ignore_shutdown_error:
+            try:
+                _shutdown_nonblocking(pool, on_start=on_start)
+            except Exception:
+                pass
+        else:
+            _shutdown_nonblocking(pool, on_start=on_start)
 
 
 def _drain_pending_reap_pools(
@@ -200,18 +370,11 @@ def _drain_pending_reap_pools(
                 continue
             if broken:
                 _kill_recorded_workers(pool)
-            try:
-                pool.release_exit_joins()
-            finally:
-                try:
-                    _shutdown_nonblocking(
-                        pool,
-                        on_start=lambda i=idx, p=pool, b=broken: remaining.__setitem__(
-                            i, (p, False, b)
-                        ),
-                    )
-                except Exception:
-                    pass
+            _release_and_shutdown_nonblocking(
+                pool,
+                on_start=functools.partial(remaining.__setitem__, idx, (pool, False, broken)),
+                ignore_shutdown_error=True,
+            )
 
         if sys.is_finalizing():
             remaining.clear()
@@ -230,6 +393,7 @@ def _drain_pending_reap_pools(
                 while remaining:
                     _recorded_workers_exited(remaining[0][0], post_kill_deadline)
                     remaining.pop(0)
+        _finalize_retire_event(done)
     except BaseException:
         unreaped = lingering + remaining
         if not sys.is_finalizing() and unreaped:
@@ -238,7 +402,8 @@ def _drain_pending_reap_pools(
                     _enqueue_pending_reap_locked(pool, needs_shutdown=needs_shutdown, broken=broken)
         raise
     finally:
-        _finalize_retire_event(done)
+        if not done.is_set():
+            _finalize_retire_event(done)
 
 
 def _reap_retires(
@@ -268,24 +433,27 @@ def _reap_retires(
     while True:
         pending_items: list[tuple[_PoolSession, bool, bool]] = []
         pending_done: threading.Event | None = None
-        if in_flight is None:
-            with _RETIRE_LOCK:
-                in_flight_threads = [t for t in _RETIRE_THREADS if t not in waited_threads]
-                in_flight_events = [e for e in _RETIRE_EVENTS if e not in waited_events]
-                if _PENDING_REAP_POOLS:
-                    ev = threading.Event()
-                    pending_items = list(_PENDING_REAP_POOLS)
-                    _PENDING_REAP_POOLS.clear()
-                    pending_done = ev
-                    _RETIRE_EVENTS.append(pending_done)
-                    waited_events.add(pending_done)
-            if not in_flight_threads and not in_flight_events and pending_done is None:
-                return
-        else:
-            in_flight_threads, in_flight_events = in_flight
-        waited_threads.update(in_flight_threads)
-        waited_events.update(in_flight_events)
+        flushed_before = _flush_count()
         try:
+            if in_flight is None:
+                with _RETIRE_LOCK:
+                    in_flight_threads = [t for t in _RETIRE_THREADS if t not in waited_threads]
+                    in_flight_events = [e for e in _RETIRE_EVENTS if e not in waited_events]
+                    if _PENDING_REAP_POOLS:
+                        pending_done = threading.Event()
+                        _RETIRE_EVENTS.append(pending_done)
+                        waited_events.add(pending_done)
+                        pending_items = list(_PENDING_REAP_POOLS)
+                        _PENDING_REAP_POOLS.clear()
+                if not in_flight_threads and not in_flight_events and pending_done is None:
+                    _flush_deferred()
+                    if _flush_count() != flushed_before:
+                        continue
+                    return
+            else:
+                in_flight_threads, in_flight_events = in_flight
+            waited_threads.update(in_flight_threads)
+            waited_events.update(in_flight_events)
             for t in in_flight_threads:
                 with _RETIRE_LOCK:
                     done = _RETIRE_THREAD_DONE.get(t)
@@ -328,19 +496,23 @@ def _reap_retires(
                 for ev in in_flight_events:
                     if ev.is_set() and ev in _RETIRE_EVENTS:
                         _RETIRE_EVENTS.remove(ev)
-        except BaseException:
             if pending_done is not None:
+                _drain_pending_reap_pools(pending_items, pending_done, reap_timeout)
+            _flush_deferred()
+        except BaseException:
+            if (pending_items or pending_done is not None) and (
+                pending_done is None or not pending_done.is_set()
+            ):
                 with _RETIRE_LOCK:
                     for pool, needs_shutdown, broken in pending_items:
                         _enqueue_pending_reap_locked(
                             pool, needs_shutdown=needs_shutdown, broken=broken
                         )
-                    pending_done.set()
-                    if pending_done in _RETIRE_EVENTS:
-                        _RETIRE_EVENTS.remove(pending_done)
+                    if pending_done is not None:
+                        pending_done.set()
+                        if pending_done in _RETIRE_EVENTS:
+                            _RETIRE_EVENTS.remove(pending_done)
             raise
-        if pending_done is not None:
-            _drain_pending_reap_pools(pending_items, pending_done, reap_timeout)
         if in_flight is not None:
             return
 
@@ -547,8 +719,9 @@ def _shutdown_nonblocking(
 
     Falls back to ``real.shutdown()`` only for minimal test fakes whose
     ``shutdown`` signature accepts no ``wait`` parameter. ``on_start`` (if
-    provided) runs immediately before the actual ``shutdown`` call so an
-    interrupt during signature inspection does not mark shutdown as attempted.
+    provided) runs on the same line immediately after the ``shutdown`` call
+    returns (or raises ``Exception``) so an interrupt before entering
+    ``shutdown`` never marks shutdown as attempted.
     """
     fn: Any = real.shutdown
     try:
@@ -558,12 +731,15 @@ def _shutdown_nonblocking(
         )
     except (TypeError, ValueError):
         accepts_wait = True
-    if on_start is not None:
-        on_start()
-    if accepts_wait:
-        fn(wait=False)
-    else:
-        fn()
+    try:
+        if accepts_wait:
+            (fn(wait=False), on_start() if on_start is not None else None)
+        else:
+            (fn(), on_start() if on_start is not None else None)
+    except Exception:
+        if on_start is not None:
+            on_start()
+        raise
 
 
 def _run_sync_retire_fallback(
@@ -581,21 +757,22 @@ def _run_sync_retire_fallback(
     to SIGKILL past ``deadline`` or ``_RETIRE_TIMEOUT_S``) before signaling
     completion.
     """
-    shutdown_attempted = False
+    needs_shutdown = [True]
     reap_completed = False
+    event_finalized = False
 
-    def _mark_shutdown_attempted() -> None:
-        nonlocal shutdown_attempted
-        shutdown_attempted = True
+    def _handoff_incomplete() -> None:
+        if (not reap_completed or needs_shutdown) and not sys.is_finalizing():
+            _enqueue_pending_reap_locked(
+                real, needs_shutdown=bool(needs_shutdown), broken=broken and bool(needs_shutdown)
+            )
 
-    try:
+    def _stop_and_wait() -> None:
+        nonlocal reap_completed
         try:
             if broken:
                 _kill_recorded_workers(real)
-            try:
-                real.release_exit_joins()
-            finally:
-                _shutdown_nonblocking(real, on_start=_mark_shutdown_attempted)
+            _release_and_shutdown_nonblocking(real, on_start=needs_shutdown.clear)
         finally:
             if not sys.is_finalizing():
                 wait_deadline = (
@@ -606,15 +783,14 @@ def _run_sync_retire_fallback(
                     reap_window, _ = _escalation_windows(_RETIRE_TIMEOUT_S)
                     _recorded_workers_exited(real, time.monotonic() + reap_window)
             reap_completed = True
-    finally:
 
-        def _handoff_incomplete() -> None:
-            if (not reap_completed or not shutdown_attempted) and not sys.is_finalizing():
-                _enqueue_pending_reap_locked(
-                    real, needs_shutdown=not shutdown_attempted, broken=broken
-                )
-
+    try:
+        _stop_and_wait()
         _finalize_retire_event(done, on_locked=_handoff_incomplete)
+        event_finalized = True
+    finally:
+        if not event_finalized:
+            _finalize_retire_event(done, on_locked=_handoff_incomplete)
 
 
 class _ReusableSession:
@@ -632,15 +808,30 @@ class _ReusableSession:
     def __init__(self, real, cache):
         self._real = real
         self._cache = cache
-        self._lock = threading.Lock()
+        self._lock_box = _SessionLockBox()
+        self._lock = self._lock_box.lock
         self._dead = False
         self._exit_joins_released = False
         self._released = False
         self._returned_to_cache = False
-        self._inflight_submits = 0
+        self._inflight_tokens: set[object] = set()
         self._submit_failed = False
         self._submitted_futures = []
         self._failed_items_at_acquire = cache.failed_items
+        ref = weakref.ref(self._lock_box, _drop_lock_box_ref)
+        _ACTIVE_LOCK_BOXES[id(ref)] = ref
+
+    @property
+    def _inflight_submits(self) -> int:
+        return len(self._inflight_tokens)
+
+    def _is_reentrant(self) -> bool:
+        return (
+            _lock_owned(self._lock)
+            or _any_session_lock_owned()
+            or _lock_owned(self._cache._lock)
+            or _lock_owned(_RETIRE_LOCK)
+        )
 
     def __getattr__(self, name):
         # Only fires for names NOT set on the wrapper (plain attribute reads
@@ -651,41 +842,63 @@ class _ReusableSession:
         return getattr(self.__dict__["_real"], name)
 
     def submit(self, *args, **kwargs):
-        with self._lock:
-            if self._released or self._dead:
-                raise RuntimeError("MpiPoolSession is already shut down")
-            self._inflight_submits += 1
+        def _run_submit():
+            token = object()
+            _track_lock(self._lock)
+            try:
+                with self._lock:
+                    if self._released or self._dead:
+                        raise RuntimeError("MpiPoolSession is already shut down")
+                    self._inflight_tokens.add(token)
+                futures = self._real.submit(*args, **kwargs)
+                with self._lock:
+                    if isinstance(futures, (list, tuple)) and not self._released and not self._dead:
+                        self._submitted_futures.extend(futures)
+                    self._inflight_tokens.discard(token)
+                return futures
+            except BaseException:
+                with self._lock:
+                    if token in self._inflight_tokens:
+                        self._inflight_tokens.discard(token)
+                        self._submit_failed = True
+                raise
+
         try:
-            futures = self._real.submit(*args, **kwargs)
-        except BaseException:
-            with self._lock:
-                self._inflight_submits -= 1
-                self._submit_failed = True
-            raise
-        with self._lock:
-            self._inflight_submits -= 1
-            if isinstance(futures, (list, tuple)) and not self._released and not self._dead:
-                self._submitted_futures.extend(futures)
-        return futures
+            return _run_submit()
+        finally:
+            if not self._is_reentrant():
+                _flush_deferred()
 
     def submit_sync(self, *args, **kwargs):
         submit_fn = getattr(self._real, "submit", None)
         if callable(submit_fn):
             futures = self.submit(*args, **kwargs)
             return [future.result() for future in futures]
-        with self._lock:
-            if self._released or self._dead:
-                raise RuntimeError("MpiPoolSession is already shut down")
-            self._inflight_submits += 1
+
+        def _run_submit_sync():
+            token = object()
+            _track_lock(self._lock)
+            try:
+                with self._lock:
+                    if self._released or self._dead:
+                        raise RuntimeError("MpiPoolSession is already shut down")
+                    self._inflight_tokens.add(token)
+                res = self._real.submit_sync(*args, **kwargs)
+                with self._lock:
+                    self._inflight_tokens.discard(token)
+                return res
+            except BaseException:
+                with self._lock:
+                    if token in self._inflight_tokens:
+                        self._inflight_tokens.discard(token)
+                        self._submit_failed = True
+                raise
+
         try:
-            return self._real.submit_sync(*args, **kwargs)
-        except BaseException:
-            with self._lock:
-                self._submit_failed = True
-            raise
+            return _run_submit_sync()
         finally:
-            with self._lock:
-                self._inflight_submits -= 1
+            if not self._is_reentrant():
+                _flush_deferred()
 
     def _is_real_dead(self) -> bool:
         if (
@@ -728,121 +941,286 @@ class _ReusableSession:
                     break
         return has_failed, has_pending
 
-    def _retire_dead(self) -> None:
-        shutdown_attempted = False
+    def _retire_dead(self, claim: _OwnershipClaim | None = None) -> None:
+        local_claim = claim if claim is not None else _OwnershipClaim()
 
-        def _mark_shutdown_attempted() -> None:
-            nonlocal shutdown_attempted
-            shutdown_attempted = True
+        def _finish_dead_shutdown() -> None:
+            try:
+                _shutdown_nonblocking(self._real, on_start=local_claim.mark_shutdown)
+            finally:
+                if local_claim.needs_shutdown:
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
+                    local_claim.claimed = True
+                else:
+                    self._cache._reap_dead_workers(self._real, claim=local_claim)
 
         try:
             self._real.release_exit_joins()
         finally:
-            try:
-                _shutdown_nonblocking(self._real, on_start=_mark_shutdown_attempted)
-            finally:
-                if shutdown_attempted:
-                    self._cache._reap_dead_workers(self._real)
-                else:
-                    with _RETIRE_LOCK:
-                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
+            _finish_dead_shutdown()
 
     def shutdown(self, *args, **kwargs):
-        with self._lock:
-            if self._dead or self._released:
-                return
-            real_dead = self._is_real_dead()
-            has_failed, has_pending = self._future_state()
-            dead = real_dead or has_failed
-            has_inflight = self._inflight_submits > 0
-            submit_failed = self._submit_failed
-            test_failed = self._cache.failed_items > self._failed_items_at_acquire
-            self._released = True
-            self._submitted_futures.clear()
-            sync_fallback_done: threading.Event | None = None
-            if dead:
-                self._dead = True
-                self._exit_joins_released = True
-                self._cache._forget(self._real)
-                action = "retire_dead"
-                reason = (
-                    "submitted future failed before shutdown"
-                    if has_failed and not real_dead
-                    else "marked dead before shutdown"
-                )
-            elif has_pending or has_inflight or submit_failed:
-                self._dead = True
-                self._cache._forget(self._real)
-                action = "retire_graceful"
-                reason = (
-                    "submit failed while pool was checked out"
-                    if submit_failed
-                    else "submitted futures still pending at shutdown"
-                )
-            elif test_failed:
-                self._dead = True
-                self._cache._forget(self._real)
-                action = "retire_graceful"
-                reason = "a test failed while it was checked out"
-            else:
-                cached, sync_fallback_done = self._cache._try_cache_or_retire(self._real)
+        if self._is_reentrant():
+            _defer_reentrant(self.shutdown, key=(id(self), "shutdown"))
+            return
+        action = ""
+        reason = ""
+        sync_fallback_done: threading.Event | None = None
+        claim = _OwnershipClaim()
+
+        def _handoff_to_cache_locked() -> None:
+            nonlocal action, sync_fallback_done
+            sync_done: threading.Event | None = None
+            try:
+                self._submitted_futures.clear()
+                cached, sync_done = self._cache._try_cache_or_retire(self._real, claim=claim)
                 if cached:
                     self._returned_to_cache = True
+                    self._released = True
                     action = "cached"
-                    reason = ""
                 else:
                     self._dead = True
-                    action = (
-                        "retire_duplicate_sync" if sync_fallback_done is not None else "retired"
-                    )
-                    reason = ""
+                    self._released = True
+                    sync_fallback_done = sync_done
+                    action = "retire_duplicate_sync" if sync_done is not None else "retired"
+            except BaseException:
+                if sync_done is not None and not sync_done.is_set():
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
+                        sync_done.set()
+                        if sync_done in _RETIRE_EVENTS:
+                            _RETIRE_EVENTS.remove(sync_done)
+                    self._dead = True
+                    self._released = True
+                    sync_fallback_done = None
+                elif claim.cached:
+                    self._returned_to_cache = True
+                    self._released = True
+                elif claim.claimed or getattr(self._real, "_reuse_pending_reap", False):
+                    self._dead = True
+                    self._released = True
+                raise
 
-        if action == "retire_dead":
-            _safe_log(f"[session-reuse] retiring pool: {reason}")
-            self._retire_dead()
-            return
-        if action == "retire_graceful":
-            _safe_log(f"[session-reuse] retiring pool: {reason}")
-            self._cache._retire(self._real)
-            return
-        if action == "retire_duplicate_sync":
-            _run_sync_retire_fallback(self._real, sync_fallback_done)
+        def _claim_retire_locked(
+            target_action: str,
+            target_reason: str,
+            *,
+            mark_exit_joins: bool = False,
+        ) -> None:
+            nonlocal action, reason
+            started = False
+            try:
+                started = True
+                if mark_exit_joins:
+                    self._exit_joins_released = True
+                self._cache._forget(self._real)
+                self._submitted_futures.clear()
+                self._dead = True
+                self._released = True
+                action = target_action
+                reason = target_reason
+            except BaseException:
+                if started:
+                    self._dead = True
+                    self._released = True
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(
+                            self._real,
+                            needs_shutdown=True,
+                            broken=(target_action == "retire_dead"),
+                        )
+                    claim.claimed = True
+                raise
+
+        _track_lock(self._lock)
+        try:
+            with self._lock:
+                if self._dead or self._released:
+                    return
+                real_dead = self._is_real_dead()
+                has_failed, has_pending = self._future_state()
+                dead = real_dead or has_failed
+                has_inflight = self._inflight_submits > 0
+                submit_failed = self._submit_failed
+                test_failed = self._cache.failed_items > self._failed_items_at_acquire
+                if dead:
+                    _claim_retire_locked(
+                        "retire_dead",
+                        "submitted future failed before shutdown"
+                        if has_failed and not real_dead
+                        else "marked dead before shutdown",
+                        mark_exit_joins=True,
+                    )
+                elif has_pending or has_inflight or submit_failed:
+                    _claim_retire_locked(
+                        "retire_graceful",
+                        "submit failed while pool was checked out"
+                        if submit_failed
+                        else "submitted futures still pending at shutdown",
+                    )
+                elif test_failed:
+                    _claim_retire_locked(
+                        "retire_graceful",
+                        "a test failed while it was checked out",
+                    )
+                else:
+                    _handoff_to_cache_locked()
+
+            if action == "retire_dead":
+                _safe_log(f"[session-reuse] retiring pool: {reason}")
+                self._retire_dead(claim=claim)
+                return
+            if action == "retire_graceful":
+                _safe_log(f"[session-reuse] retiring pool: {reason}")
+                self._cache._retire(self._real, claim=claim)
+                return
+            if action == "retire_duplicate_sync":
+                _run_sync_retire_fallback(self._real, sync_fallback_done)
+        except BaseException:
+            if sync_fallback_done is not None and not sync_fallback_done.is_set():
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(self._real, needs_shutdown=True)
+                    sync_fallback_done.set()
+                    if sync_fallback_done in _RETIRE_EVENTS:
+                        _RETIRE_EVENTS.remove(sync_fallback_done)
+                self._dead = True
+                self._released = True
+            elif action in ("retire_dead", "retire_graceful") and not claim.claimed:
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(
+                        self._real,
+                        needs_shutdown=claim.needs_shutdown,
+                        broken=(action == "retire_dead" and claim.needs_shutdown),
+                    )
+                self._dead = True
+                self._released = True
+            raise
+        finally:
+            if not self._is_reentrant():
+                _flush_deferred()
 
     def release_exit_joins(self):
-        with self._lock:
-            if self._returned_to_cache:
-                return None
-            self._exit_joins_released = True
-            self._cache._forget(self._real)
-        return self._real.release_exit_joins()
+        if self._is_reentrant():
+            _defer_reentrant(self.release_exit_joins, key=(id(self), "release_exit_joins"))
+            return None
+        _track_lock(self._lock)
+        try:
+            with self._lock:
+                if self._returned_to_cache:
+                    return None
+                self._exit_joins_released = True
+                self._cache._forget(self._real)
+            return self._real.release_exit_joins()
+        finally:
+            if not self._is_reentrant():
+                _flush_deferred()
 
     def abandon(self):
-        with self._lock:
-            if self._dead or self._released:
+        if self._is_reentrant():
+            _defer_reentrant(self.abandon, key=(id(self), "abandon"))
+            return None
+        claimed = False
+        claim = _OwnershipClaim()
+
+        def _claim_abandon_locked() -> None:
+            nonlocal claimed
+            started = False
+            try:
+                if self._dead or self._released:
+                    return
+                started = True
+                self._exit_joins_released = True
+                self._submitted_futures.clear()
+                self._cache._forget(self._real)
+                self._dead = True
+                self._released = True
+                claimed = True
+            except BaseException:
+                if started:
+                    self._dead = True
+                    self._released = True
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                    claim.claimed = True
+                raise
+
+        _track_lock(self._lock)
+        try:
+            with self._lock:
+                _claim_abandon_locked()
+            if not claimed:
                 return None
-            self._dead = True
-            self._exit_joins_released = True
-            self._released = True
-            self._submitted_futures.clear()
-            self._cache._forget(self._real)
-        self._retire_dead()
+            self._retire_dead(claim=claim)
+        except BaseException:
+            if claimed and not claim.claimed:
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(
+                        self._real,
+                        needs_shutdown=claim.needs_shutdown,
+                        broken=claim.needs_shutdown,
+                    )
+                self._dead = True
+                self._released = True
+            raise
+        finally:
+            if not self._is_reentrant():
+                _flush_deferred()
         return None
 
     def shutdown_abort(self, *args, **kwargs):
-        with self._lock:
-            if self._released:
-                # The pool was already returned to the cache or claimed for
-                # teardown: never kill a recycled pool or start a duplicate abort.
+        if self._is_reentrant():
+            _defer_reentrant(
+                lambda: self.shutdown_abort(*args, **kwargs), key=(id(self), "shutdown_abort")
+            )
+            return None
+        claimed = False
+        abort_pending = [True]
+
+        def _claim_abort_locked() -> None:
+            nonlocal claimed
+            started = False
+            try:
+                if self._released:
+                    # The pool was already returned to the cache or claimed for
+                    # teardown: never kill a recycled pool or start a duplicate abort.
+                    return
+                started = True
+                self._dead = True
+                self._released = True
+                self._submitted_futures.clear()
+                self._cache._forget(self._real)
+                claimed = True
+            except BaseException:
+                if started:
+                    self._dead = True
+                    self._released = True
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                    abort_pending.clear()
+                raise
+
+        _track_lock(self._lock)
+        try:
+            with self._lock:
+                _claim_abort_locked()
+            if not claimed:
                 return None
-            self._dead = True
-            self._submitted_futures.clear()
-            self._cache._forget(self._real)
-        return self._real.shutdown_abort(*args, **kwargs)
+            return (self._real.shutdown_abort(*args, **kwargs), abort_pending.clear())[0]
+        except BaseException:
+            if claimed and abort_pending:
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(self._real, needs_shutdown=True, broken=True)
+                self._released = True
+            raise
+        finally:
+            if not self._is_reentrant():
+                _flush_deferred()
 
 
 class SessionReuseCache:
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._pools = {}  # n_workers -> MpiPoolSession
         self._patched = set()
         self._suspended = False
@@ -877,7 +1255,11 @@ class SessionReuseCache:
         return int(os.environ.get("TRTLLM_TEST_REUSE_MAX_USES", "16"))
 
     @staticmethod
-    def _start_retire(real: _PoolSession, broken: bool = False) -> threading.Event | None:
+    def _start_retire(
+        real: _PoolSession,
+        broken: bool = False,
+        claim: _OwnershipClaim | None = None,
+    ) -> threading.Event | None:
         """Start and register a background retirement thread.
 
         Returns ``None`` when the background thread was started and registered
@@ -896,10 +1278,11 @@ class SessionReuseCache:
                 pass
 
         registered = False
+        handoff = _ThreadHandoff()
+        thread_done = threading.Event()
+        fallback_done = threading.Event()
+        t: threading.Thread | None = None
         try:
-            handoff = _ThreadHandoff()
-            thread_done = threading.Event()
-            fallback_done = threading.Event()
 
             def _dispose() -> None:
                 if not handoff.claim_for_thread():
@@ -974,22 +1357,33 @@ class SessionReuseCache:
                         thread_done.set()
 
             t = threading.Thread(target=_dispose, daemon=True, name="session-reuse-retire")
+
             # Register BEFORE t.start() so even a KeyboardInterrupt inside
             # Thread.start()'s _started.wait() after the OS thread has spawned
             # cannot leave the retire thread untracked.
-            with _RETIRE_LOCK:
-                _RETIRE_THREADS.append(t)
-                _RETIRE_THREAD_DONE[t] = thread_done
-                registered = True
+            def _start_locked() -> threading.Event | None:
+                nonlocal registered
                 try:
+                    _RETIRE_THREADS.append(t)
+                    _RETIRE_THREAD_DONE[t] = thread_done
                     t.start()
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
+                    return None
                 except RuntimeError:
                     if handoff.try_reclaim_for_caller():
                         if t in _RETIRE_THREADS:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
                         _RETIRE_EVENTS.append(fallback_done)
+                        registered = True
+                        if claim is not None:
+                            claim.claimed = True
                         return fallback_done
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
                     return None
                 except BaseException:
                     if handoff.try_reclaim_for_caller():
@@ -997,16 +1391,35 @@ class SessionReuseCache:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
                         _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
                     raise
-                return None
+
+            with _RETIRE_LOCK:
+                return _start_locked()
         except BaseException:
-            if not registered:
+            if not registered or (fallback_done in _RETIRE_EVENTS and not fallback_done.is_set()):
                 with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                    if t is None or handoff.is_reclaimed() or handoff.try_reclaim_for_caller():
+                        if t is not None:
+                            if t in _RETIRE_THREADS:
+                                _RETIRE_THREADS.remove(t)
+                            _RETIRE_THREAD_DONE.pop(t, None)
+                        _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                    if fallback_done in _RETIRE_EVENTS:
+                        fallback_done.set()
+                        _RETIRE_EVENTS.remove(fallback_done)
+                if claim is not None:
+                    claim.claimed = True
             raise
 
     @staticmethod
-    def _retire(real: _PoolSession, broken: bool = False) -> None:
+    def _retire(
+        real: _PoolSession,
+        broken: bool = False,
+        claim: _OwnershipClaim | None = None,
+    ) -> None:
         """Dispose of a pool in the background without blocking the test.
 
         Other retires (lifetime cap, stale env snapshot, duplicate cache
@@ -1030,12 +1443,30 @@ class SessionReuseCache:
         first (``release_exit_joins``, as ``MpiSession.abandon()`` does), so
         its shutdown skips the executor join and only waits for the exit.
         """
-        sync_done = SessionReuseCache._start_retire(real, broken=broken)
-        if sync_done is not None:
-            _run_sync_retire_fallback(real, sync_done, broken=broken)
+        sync_done: threading.Event | None = None
+        try:
+            sync_done = SessionReuseCache._start_retire(real, broken=broken, claim=claim)
+            if sync_done is not None:
+                _run_sync_retire_fallback(real, sync_done, broken=broken)
+        except BaseException:
+            if sync_done is not None and not sync_done.is_set():
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(real, needs_shutdown=True, broken=broken)
+                    sync_done.set()
+                    if sync_done in _RETIRE_EVENTS:
+                        _RETIRE_EVENTS.remove(sync_done)
+                if claim is not None:
+                    claim.claimed = True
+            raise
+        finally:
+            if claim is None and not _lock_owned(_RETIRE_LOCK):
+                _flush_deferred()
 
     @staticmethod
-    def _reap_dead_workers(real: _PoolSession) -> None:
+    def _reap_dead_workers(
+        real: _PoolSession,
+        claim: _OwnershipClaim | None = None,
+    ) -> None:
         """Defer worker reaping for a dead pool already stopped with ``shutdown(wait=False)``.
 
         Past ``_RETIRE_TIMEOUT_S``, any recorded worker still alive is SIGKILLed
@@ -1043,15 +1474,18 @@ class SessionReuseCache:
         rejects starting the reaper thread, skip deferred reaping rather than
         failing teardown after nonblocking shutdown has already run.
         """
-        pids = getattr(real, "_reuse_worker_pids", ())
-        if not any(start_time is not None for _, start_time in pids):
-            return
-        timeout = _RETIRE_TIMEOUT_S
-
         registered = False
+        handoff = _ThreadHandoff()
+        thread_done = threading.Event()
+        t: threading.Thread | None = None
         try:
-            handoff = _ThreadHandoff()
-            thread_done = threading.Event()
+            pids = getattr(real, "_reuse_worker_pids", ())
+            if not any(start_time is not None for _, start_time in pids):
+                registered = True
+                if claim is not None:
+                    claim.claimed = True
+                return
+            timeout = _RETIRE_TIMEOUT_S
 
             def _reap() -> None:
                 if not handoff.claim_for_thread():
@@ -1076,30 +1510,49 @@ class SessionReuseCache:
                         thread_done.set()
 
             t = threading.Thread(target=_reap, daemon=True, name="session-reuse-reap")
-            with _RETIRE_LOCK:
-                _RETIRE_THREADS.append(t)
-                _RETIRE_THREAD_DONE[t] = thread_done
-                registered = True
+
+            def _start_reap_locked() -> None:
+                nonlocal registered
                 try:
+                    _RETIRE_THREADS.append(t)
+                    _RETIRE_THREAD_DONE[t] = thread_done
                     t.start()
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
                 except RuntimeError:
                     if handoff.try_reclaim_for_caller():
                         if t in _RETIRE_THREADS:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
                         _enqueue_pending_reap_locked(real, needs_shutdown=False)
-                    return
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
                 except BaseException:
                     if handoff.try_reclaim_for_caller():
                         if t in _RETIRE_THREADS:
                             _RETIRE_THREADS.remove(t)
                         _RETIRE_THREAD_DONE.pop(t, None)
                         _enqueue_pending_reap_locked(real, needs_shutdown=False)
+                    registered = True
+                    if claim is not None:
+                        claim.claimed = True
                     raise
+
+            with _RETIRE_LOCK:
+                _start_reap_locked()
         except BaseException:
             if not registered:
                 with _RETIRE_LOCK:
-                    _enqueue_pending_reap_locked(real, needs_shutdown=False)
+                    if t is None or handoff.is_reclaimed() or handoff.try_reclaim_for_caller():
+                        if t is not None:
+                            if t in _RETIRE_THREADS:
+                                _RETIRE_THREADS.remove(t)
+                            _RETIRE_THREAD_DONE.pop(t, None)
+                        _enqueue_pending_reap_locked(real, needs_shutdown=False)
+                if claim is not None:
+                    claim.claimed = True
             raise
 
     # ---- factory installed at the pool-creation seam ----
@@ -1162,12 +1615,13 @@ class SessionReuseCache:
             # until the workers exited, so the next handover cannot race the
             # GPU-memory release).
             return real_cls(n_workers=n_workers, wait_shutdown=True)
-        with self._lock:
-            real = self._pools.pop(n_workers, None)
-        # Idle pools of other sizes still hold GPU memory. If draining them
-        # fails, return the popped pool to cache management rather than
-        # orphaning its workers.
+        real = None
+        # Idle pools of other sizes still hold GPU memory. If draining them or
+        # flushing a deferred finalizer fails after popping ``real``, return it
+        # to cache management rather than orphaning its workers.
         try:
+            with self._lock:
+                real = self._pools.pop(n_workers, None)
             self.drain()
         except BaseException:
             if real is not None:
@@ -1175,48 +1629,70 @@ class SessionReuseCache:
                     self._release(real)
                 except Exception as exc:
                     _safe_log(f"[session-reuse] failed to restore pool after drain error: {exc}")
+                    if not getattr(real, "_reuse_pending_reap", False):
+                        with _RETIRE_LOCK:
+                            _enqueue_pending_reap_locked(real, needs_shutdown=True)
             raise
         if real is not None:
             # Compare against the state FROZEN INTO the workers at spawn time:
             # if the current test expects different env/sys.path, the cached
             # workers would silently miss it.
-            snap = _spawn_snapshot()
-            if real._reuse_spawn_snapshot != snap or real._reuse_uses >= self.max_uses:
-                print(
-                    "[session-reuse] retiring cached pool: "
-                    + _describe_mismatch(
-                        real._reuse_spawn_snapshot,
-                        snap,
-                        real._reuse_uses,
-                        self.max_uses,
-                    ),
-                    flush=True,
-                )
-                self._retire(real)  # stale worker state or lifetime cap
-            else:
-                try:
-                    # An instant handover must not race a corpse still
-                    # releasing its GPU memory. Retire threads block on the
-                    # workers' exit (wait_shutdown=True) but run in the
-                    # BACKGROUND, so join any in flight (a duplicate retired
-                    # by _release moments ago held full model memory). No-op
-                    # on the common path; every non-cached path spawns fresh
-                    # (~50s), which outlasts the release naturally.
-                    _reap_retires()
-                    submit_sync_per_worker(real, reset_worker_torch_compile_state)
-                    print(
-                        f"[session-reuse] reusing {n_workers}-worker pool "
-                        f"(use #{real._reuse_uses + 1})",
-                        flush=True,
+            handed_off = False
+            retire_claim = _OwnershipClaim()
+            try:
+                snap = _spawn_snapshot()
+                if real._reuse_spawn_snapshot != snap or real._reuse_uses >= self.max_uses:
+                    _safe_log(
+                        "[session-reuse] retiring cached pool: "
+                        + _describe_mismatch(
+                            real._reuse_spawn_snapshot,
+                            snap,
+                            real._reuse_uses,
+                            self.max_uses,
+                        )
                     )
-                    return _ReusableSession(real, self)
-                except Exception as e:  # unhealthy pool: discard, build fresh
-                    print(
-                        f"[session-reuse] cached pool failed reset, rebuilding: {e}",
-                        flush=True,
-                    )
-                    self._retire(real, broken=True)
-        return _ReusableSession(self._spawn_fresh(real_cls, n_workers), self)
+                    self._retire(real, claim=retire_claim)  # stale worker state or lifetime cap
+                else:
+                    try:
+                        # An instant handover must not race a corpse still
+                        # releasing its GPU memory. Retire threads block on the
+                        # workers' exit (wait_shutdown=True) but run in the
+                        # BACKGROUND, so join any in flight (a duplicate retired
+                        # by _release moments ago held full model memory). No-op
+                        # on the common path; every non-cached path spawns fresh
+                        # (~50s), which outlasts the release naturally.
+                        _reap_retires()
+                        submit_sync_per_worker(real, reset_worker_torch_compile_state)
+                        _safe_log(
+                            f"[session-reuse] reusing {n_workers}-worker pool "
+                            f"(use #{real._reuse_uses + 1})"
+                        )
+                        wrapper = _ReusableSession(real, self)
+                        handed_off = True
+                        return wrapper
+                    except Exception as e:  # unhealthy pool: discard, build fresh
+                        _safe_log(f"[session-reuse] cached pool failed reset, rebuilding: {e}")
+                        self._retire(real, broken=True, claim=retire_claim)
+            except BaseException:
+                if (
+                    not handed_off
+                    and not retire_claim.claimed
+                    and not getattr(real, "_reuse_pending_reap", False)
+                ):
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(
+                            real,
+                            needs_shutdown=retire_claim.needs_shutdown,
+                            broken=retire_claim.needs_shutdown,
+                        )
+                raise
+        fresh = self._spawn_fresh(real_cls, n_workers)
+        try:
+            return _ReusableSession(fresh, self)
+        except BaseException:
+            with _RETIRE_LOCK:
+                _enqueue_pending_reap_locked(fresh, needs_shutdown=True, broken=True)
+            raise
 
     def _spawn_fresh(self, real_cls, n_workers):
         """Obtain a cache-managed pool: prefetched if one is armed, else spawn.
@@ -1265,7 +1741,9 @@ class SessionReuseCache:
         real._reuse_worker_pids = getattr(real, "_worker_identities", ())
         return real
 
-    def _try_cache_or_retire(self, real) -> tuple[bool, threading.Event | None]:
+    def _try_cache_or_retire(
+        self, real, claim: _OwnershipClaim | None = None
+    ) -> tuple[bool, threading.Event | None]:
         """Cache ``real`` if its size slot is free, else register retirement under ``self._lock``.
 
         Returns ``(cached, sync_fallback_done)``. Registering the duplicate's
@@ -1273,29 +1751,89 @@ class SessionReuseCache:
         ``self._lock`` guarantees that concurrent ``acquire()`` / ``drain()``
         callers see the duplicate before handing out or finishing the retained pool.
         """
-        real._reuse_uses += 1
-        handed_off = False
-        try:
-            with self._lock:
+        if _lock_owned(self._lock) or _lock_owned(_RETIRE_LOCK):
+            _defer_reentrant(lambda: self._release(real), key=(id(self), "release", id(real)))
+            return False, None
+        if getattr(real, "_reuse_pending_reap", False):
+            return False, None
+        result: tuple[bool, threading.Event | None] | None = None
+        local_claim = claim if claim is not None else _OwnershipClaim()
+
+        def _cache_or_retire_locked() -> None:
+            nonlocal result
+            dup_sync_done: threading.Event | None = None
+            try:
                 prior = self._pools.get(real.n_workers)
                 if prior is not None and prior is not real:
-                    handed_off = True
-                    return False, self._start_retire(real)
-                self._pools[real.n_workers] = real
-                handed_off = True
-                return True, None
+                    dup_sync_done = self._start_retire(real, claim=local_claim)
+                    result = (False, dup_sync_done)
+                else:
+                    self._pools[real.n_workers] = real
+                    local_claim.cached = True
+                    local_claim.claimed = True
+                    result = (True, None)
+            except BaseException:
+                if dup_sync_done is not None and not dup_sync_done.is_set():
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(real, needs_shutdown=True)
+                        dup_sync_done.set()
+                        if dup_sync_done in _RETIRE_EVENTS:
+                            _RETIRE_EVENTS.remove(dup_sync_done)
+                    local_claim.claimed = True
+                    result = None
+                elif self._pools.get(real.n_workers) is real:
+                    local_claim.cached = True
+                    local_claim.claimed = True
+                elif not local_claim.claimed:
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(real, needs_shutdown=True)
+                    local_claim.claimed = True
+                raise
+
+        try:
+            real._reuse_uses += 1
+            with self._lock:
+                _cache_or_retire_locked()
+            assert result is not None
+            return result
         except BaseException:
-            if not handed_off:
+            if result is not None:
+                if not result[0] and result[1] is not None:
+                    sync_done = result[1]
+                    with _RETIRE_LOCK:
+                        _enqueue_pending_reap_locked(real, needs_shutdown=True)
+                        sync_done.set()
+                        if sync_done in _RETIRE_EVENTS:
+                            _RETIRE_EVENTS.remove(sync_done)
+                    local_claim.claimed = True
+            elif not local_claim.claimed:
                 with _RETIRE_LOCK:
                     _enqueue_pending_reap_locked(real, needs_shutdown=True)
+                local_claim.claimed = True
             raise
 
     def _release(self, real):
-        cached, sync_done = self._try_cache_or_retire(real)
-        if not cached and sync_done is not None:
-            _run_sync_retire_fallback(real, sync_done)
+        sync_done: threading.Event | None = None
+        try:
+            cached, sync_done = self._try_cache_or_retire(real)
+            if not cached and sync_done is not None:
+                _run_sync_retire_fallback(real, sync_done)
+        except BaseException:
+            if sync_done is not None and not sync_done.is_set():
+                with _RETIRE_LOCK:
+                    _enqueue_pending_reap_locked(real, needs_shutdown=True)
+                    sync_done.set()
+                    if sync_done in _RETIRE_EVENTS:
+                        _RETIRE_EVENTS.remove(sync_done)
+            raise
+        finally:
+            if not (_lock_owned(self._lock) or _lock_owned(_RETIRE_LOCK)):
+                _flush_deferred()
 
     def _forget(self, real):
+        if _lock_owned(self._lock) or _lock_owned(_RETIRE_LOCK):
+            _defer_reentrant(lambda: self._forget(real), key=(id(self), "forget", id(real)))
+            return
         with self._lock:
             if self._pools.get(real.n_workers) is real:
                 del self._pools[real.n_workers]
@@ -1319,51 +1857,100 @@ class SessionReuseCache:
         """
         if timeout is None:
             timeout = _RETIRE_TIMEOUT_S
-        waited_threads: set[threading.Thread] = set()
-        waited_events: set[threading.Event] = set()
-        drain_done: threading.Event | None = None
         while True:
-            pending_items: list[tuple[_PoolSession, bool, bool]] = []
-            pending_done: threading.Event | None = None
-            with self._lock:
-                with _RETIRE_LOCK:
-                    prior_threads = [t for t in _RETIRE_THREADS if t not in waited_threads]
-                    prior_events = [e for e in _RETIRE_EVENTS if e not in waited_events]
-                    if _PENDING_REAP_POOLS:
-                        ev = threading.Event()
-                        pending_items = list(_PENDING_REAP_POOLS)
-                        _PENDING_REAP_POOLS.clear()
-                        pending_done = ev
-                        _RETIRE_EVENTS.append(pending_done)
-                        waited_events.add(pending_done)
-                    elif not prior_threads and not prior_events:
-                        if not self._pools:
-                            return
-                        ev = threading.Event()
-                        pools = list(self._pools.values())
-                        self._pools.clear()
-                        drain_done = ev
-                        _RETIRE_EVENTS.append(drain_done)
-                        break
-            if pending_done is not None:
-                _drain_pending_reap_pools(pending_items, pending_done, timeout)
-                continue
-            waited_threads.update(prior_threads)
-            waited_events.update(prior_events)
-            _reap_retires(in_flight=(prior_threads, prior_events))
-        started_pools: list[_PoolSession] = []
-        started_threads: list[threading.Thread] = []
-        started_dones: list[threading.Event] = []
-        unstarted_pools: list[_PoolSession] = []
-        unstarted_released: set[_PoolSession] = set()
-        unstarted_stopped: set[_PoolSession] = set()
-        pending_pools: list[_PoolSession] = list(pools)
-        drain_completed = False
-        try:
-            if reason:
-                _safe_log(f"[session-reuse] draining before {reason}")
+            flushed_before = _flush_count()
+            waited_threads: set[threading.Thread] = set()
+            waited_events: set[threading.Event] = set()
+            drain_done: threading.Event | None = None
+            started_entries: list[
+                tuple[_PoolSession, threading.Thread, threading.Event, _ThreadHandoff]
+            ] = []
+            unstarted_pools: list[_PoolSession] = []
+            unstarted_released: set[_PoolSession] = set()
+            unstarted_stopped: set[_PoolSession] = set()
+            pending_pools: list[_PoolSession] = []
+            drain_completed = False
+            empty = False
 
-            while pending_pools:
+            def _handoff_started_threads() -> None:
+                if not drain_completed:
+                    for p, t, t_done, t_handoff in started_entries:
+                        if (
+                            not t_handoff.is_reclaimed()
+                            and not t_done.is_set()
+                            and t not in _RETIRE_THREADS
+                        ):
+                            if t_handoff.try_reclaim_for_caller():
+                                _enqueue_pending_reap_locked(p, needs_shutdown=True)
+                            else:
+                                _RETIRE_THREADS.append(t)
+                                _RETIRE_THREAD_DONE[t] = t_done
+                                _RETIRE_THREAD_POOL[t] = p
+
+            def _detach_or_reap() -> bool:
+                nonlocal drain_done
+                while True:
+                    pending_items: list[tuple[_PoolSession, bool, bool]] = []
+                    pending_done: threading.Event | None = None
+                    try:
+                        with self._lock:
+                            with _RETIRE_LOCK:
+                                prior_threads = [
+                                    t for t in _RETIRE_THREADS if t not in waited_threads
+                                ]
+                                prior_events = [e for e in _RETIRE_EVENTS if e not in waited_events]
+                                if _PENDING_REAP_POOLS:
+                                    pending_done = threading.Event()
+                                    _RETIRE_EVENTS.append(pending_done)
+                                    waited_events.add(pending_done)
+                                    pending_items = list(_PENDING_REAP_POOLS)
+                                    _PENDING_REAP_POOLS.clear()
+                                elif not prior_threads and not prior_events:
+                                    if not self._pools:
+                                        return True
+                                    drain_done = threading.Event()
+                                    _RETIRE_EVENTS.append(drain_done)
+                                    while self._pools:
+                                        pending_pools.append(self._pools.popitem()[1])
+                                    return False
+                        if pending_done is not None:
+                            _drain_pending_reap_pools(pending_items, pending_done, timeout)
+                            continue
+                    except BaseException:
+                        if (pending_items or pending_done is not None) and (
+                            pending_done is None or not pending_done.is_set()
+                        ):
+                            with _RETIRE_LOCK:
+                                for pool, needs_shutdown, broken in pending_items:
+                                    _enqueue_pending_reap_locked(
+                                        pool, needs_shutdown=needs_shutdown, broken=broken
+                                    )
+                                if pending_done is not None:
+                                    pending_done.set()
+                                    if pending_done in _RETIRE_EVENTS:
+                                        _RETIRE_EVENTS.remove(pending_done)
+                        raise
+                    waited_threads.update(prior_threads)
+                    waited_events.update(prior_events)
+                    _reap_retires(in_flight=(prior_threads, prior_events))
+
+            def _move_reclaimed_to_unstarted(pool: _PoolSession) -> None:
+                try:
+                    if started_entries and started_entries[-1][0] is pool:
+                        started_entries.pop()
+                    if pending_pools and pending_pools[0] is pool:
+                        pending_pools.pop(0)
+                    if pool not in unstarted_pools:
+                        unstarted_pools.append(pool)
+                finally:
+                    if started_entries and started_entries[-1][0] is pool:
+                        started_entries.pop()
+                    if pending_pools and pending_pools[0] is pool:
+                        pending_pools.pop(0)
+                    if pool not in unstarted_pools:
+                        unstarted_pools.append(pool)
+
+            def _start_next_pending_pool() -> None:
                 p = pending_pools[0]
                 t_handoff = _ThreadHandoff()
                 t_done = threading.Event()
@@ -1386,51 +1973,54 @@ class SessionReuseCache:
                 t = threading.Thread(
                     target=_run_pool_shutdown, name="session-reuse-drain", daemon=True
                 )
-                # Move p from pending_pools into started_* only after Thread()
-                # construction succeeds, and before t.start() so an interrupt
-                # inside Thread.start() still hands t off atomically via t_handoff.
-                pending_pools.pop(0)
-                started_pools.append(p)
-                started_threads.append(t)
-                started_dones.append(t_done)
+                # Move p from pending_pools into started_entries inside the guarded
+                # t.start() block so an interrupt on any transfer line restores p
+                # atomically via t_handoff.
                 try:
+                    started_entries.append((p, t, t_done, t_handoff))
+                    pending_pools.pop(0)
                     t.start()
                 except RuntimeError:
                     if t_handoff.try_reclaim_for_caller():
-                        started_pools.pop()
-                        started_threads.pop()
-                        started_dones.pop()
-                        unstarted_pools.append(p)
+                        _move_reclaimed_to_unstarted(p)
                 except BaseException:
                     if t_handoff.try_reclaim_for_caller():
-                        started_pools.pop()
-                        started_threads.pop()
-                        started_dones.pop()
-                        pending_pools.insert(0, p)
+                        if started_entries and started_entries[-1][0] is p:
+                            started_entries.pop()
+                        if not pending_pools or pending_pools[0] is not p:
+                            pending_pools.insert(0, p)
                     raise
 
-            # Bound the whole drain (both started shutdown threads and any
-            # sync-fallback pools) by a single shared deadline and a single
-            # shared post-SIGKILL reap window so concurrent _reap_retires()
-            # waiters do not time out before drain finishes.
-            drain_deadline = time.monotonic() + timeout
-            first_err: BaseException | None = None
-            try:
-                if unstarted_pools:
+            def _stop_unstarted_pool(pool: _PoolSession) -> BaseException | None:
+                try:
+                    unstarted_released.add(pool)
+                    try:
+                        pool.release_exit_joins()
+                    finally:
+                        _shutdown_nonblocking(
+                            pool,
+                            on_start=functools.partial(unstarted_stopped.add, pool),
+                        )
+                except BaseException as exc:
+                    return exc
+                return None
+
+            def _wait_and_escalate_pools() -> tuple[list[_PoolSession], BaseException | None]:
+                # Bound the whole drain (both started shutdown threads and any
+                # sync-fallback pools) by a single shared deadline and a single
+                # shared post-SIGKILL reap window so concurrent _reap_retires()
+                # waiters do not time out before drain finishes.
+                drain_deadline = time.monotonic() + timeout
+                first_err: BaseException | None = None
+                leaked: list[_PoolSession] = []
+
+                def _drain_unstarted() -> None:
+                    nonlocal first_err
                     try:
                         for p in unstarted_pools:
-                            try:
-                                unstarted_released.add(p)
-                                try:
-                                    p.release_exit_joins()
-                                finally:
-                                    _shutdown_nonblocking(
-                                        p,
-                                        on_start=lambda pool=p: unstarted_stopped.add(pool),
-                                    )
-                            except BaseException as exc:
-                                if first_err is None:
-                                    first_err = exc
+                            err = _stop_unstarted_pool(p)
+                            if err is not None and first_err is None:
+                                first_err = err
                     finally:
                         if not sys.is_finalizing():
                             lingering = [
@@ -1446,74 +2036,99 @@ class SessionReuseCache:
                                 reap_deadline = time.monotonic() + reap_window
                                 for p in lingering:
                                     _recorded_workers_exited(p, reap_deadline)
-            finally:
-                leaked: list[_PoolSession] = []
-                if started_pools:
-                    remaining = max(0.0, drain_deadline - time.monotonic())
-                    leaked = _escalate_pool_shutdowns(
-                        started_pools, started_threads, remaining, dones=started_dones
-                    )
-            if first_err is not None:
-                raise first_err
-            drain_completed = True
-            if leaked:
-                _safe_log(
-                    f"[session-reuse] WARNING: {len(leaked)} pool shutdown thread(s) "
-                    "remain after worker termination"
-                )
-            else:
-                _safe_log(f"[session-reuse] drained {len(pools)} cached pool(s)")
-        finally:
-            recovery_err: BaseException | None = None
+
+                try:
+                    if unstarted_pools:
+                        _drain_unstarted()
+                finally:
+                    active_entries = [e for e in started_entries if not e[3].is_reclaimed()]
+                    if active_entries:
+                        remaining = max(0.0, drain_deadline - time.monotonic())
+                        leaked = _escalate_pool_shutdowns(
+                            [e[0] for e in active_entries],
+                            [e[1] for e in active_entries],
+                            remaining,
+                            dones=[e[2] for e in active_entries],
+                        )
+                return leaked, first_err
+
             try:
-                if not drain_completed:
-                    for p in pending_pools:
-                        try:
-                            self._release(p)
-                        except BaseException as exc:
-                            if recovery_err is None:
-                                recovery_err = exc
-                    for p in unstarted_pools:
-                        if p not in unstarted_stopped:
-                            if p in unstarted_released:
-                                with _RETIRE_LOCK:
-                                    _enqueue_pending_reap_locked(p, needs_shutdown=True)
-                            else:
-                                try:
-                                    self._release(p)
-                                except BaseException as exc:
-                                    if recovery_err is None:
-                                        recovery_err = exc
-                        else:
+                empty = _detach_or_reap()
+                _flush_deferred()
+                if empty:
+                    drain_completed = True
+                else:
+                    pools_count = len(pending_pools)
+                    if reason:
+                        _safe_log(f"[session-reuse] draining before {reason}")
+
+                    while pending_pools:
+                        _start_next_pending_pool()
+
+                    leaked, first_err = _wait_and_escalate_pools()
+                    if first_err is not None:
+                        raise first_err
+                    drain_completed = True
+                    if leaked:
+                        _safe_log(
+                            f"[session-reuse] WARNING: {len(leaked)} pool shutdown thread(s) "
+                            "remain after worker termination"
+                        )
+                    else:
+                        _safe_log(f"[session-reuse] drained {pools_count} cached pool(s)")
+                    if drain_done is not None:
+                        _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
+            finally:
+                recovery_err: BaseException | None = None
+                try:
+                    if not drain_completed:
+                        for p in pending_pools:
                             try:
-                                SessionReuseCache._reap_dead_workers(p)
+                                self._release(p)
                             except BaseException as exc:
                                 if recovery_err is None:
                                     recovery_err = exc
-                    # Hand off bounded worker-exit reaping for any started pool whose
-                    # shutdown may have returned before its OS workers finished exiting
-                    # (registered before drain_done is released so subsequent acquire()
-                    # callers wait without invoking pool.shutdown() a second time).
-                    for p in started_pools:
-                        try:
-                            SessionReuseCache._reap_dead_workers(p)
-                        except BaseException as exc:
-                            if recovery_err is None:
-                                recovery_err = exc
-                    if recovery_err is not None:
-                        raise recovery_err
-            finally:
-                if drain_done is not None:
-
-                    def _handoff_started_threads() -> None:
-                        if not drain_completed:
-                            for p, t, t_done in zip(started_pools, started_threads, started_dones):
-                                if not t_done.is_set() and t not in _RETIRE_THREADS:
-                                    _RETIRE_THREADS.append(t)
-                                    _RETIRE_THREAD_DONE[t] = t_done
-                                    _RETIRE_THREAD_POOL[t] = p
-
-                    _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
+                        for p in unstarted_pools:
+                            if p not in unstarted_stopped:
+                                if p in unstarted_released:
+                                    with _RETIRE_LOCK:
+                                        _enqueue_pending_reap_locked(p, needs_shutdown=True)
+                                else:
+                                    try:
+                                        self._release(p)
+                                    except BaseException as exc:
+                                        if recovery_err is None:
+                                            recovery_err = exc
+                            else:
+                                try:
+                                    SessionReuseCache._reap_dead_workers(p)
+                                except BaseException as exc:
+                                    if recovery_err is None:
+                                        recovery_err = exc
+                        # Hand off bounded worker-exit reaping for any started pool whose
+                        # shutdown may have returned before its OS workers finished exiting
+                        # (registered before drain_done is released so subsequent acquire()
+                        # callers wait without invoking pool.shutdown() a second time).
+                        for p, _, _, t_handoff in started_entries:
+                            try:
+                                if t_handoff.is_reclaimed() or t_handoff.try_reclaim_for_caller():
+                                    if p not in pending_pools and p not in unstarted_pools:
+                                        self._release(p)
+                                else:
+                                    SessionReuseCache._reap_dead_workers(p)
+                            except BaseException as exc:
+                                if recovery_err is None:
+                                    recovery_err = exc
+                        if recovery_err is not None:
+                            raise recovery_err
+                    if drain_done is not None:
+                        _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
+                finally:
+                    if drain_done is not None and not drain_done.is_set():
+                        _finalize_retire_event(drain_done, on_locked=_handoff_started_threads)
+            _flush_deferred()
+            if _flush_count() == flushed_before:
+                return
 
 
 REUSE = SessionReuseCache()

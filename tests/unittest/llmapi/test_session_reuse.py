@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-logic tests for automatic MPI session reuse — no MPI, no GPU."""
 
+import concurrent.futures
 import contextlib
+import gc
 import multiprocessing
 import signal
 import subprocess
 import sys
 import threading
+import time
+import types
+import weakref
 
 import pytest
 from test_common import session_reuse
@@ -44,10 +49,27 @@ class _FakePool:
         self.shut = True
 
 
+@contextlib.contextmanager
+def _restore_trace(trace_fn):
+    """Install ``trace_fn`` temporarily and restore the previous ``sys.gettrace()`` hook."""
+    prev = sys.gettrace()
+    sys.settrace(trace_fn)
+    try:
+        yield
+    finally:
+        sys.settrace(prev)
+
+
 @pytest.fixture
 def reuse_cache(monkeypatch):
     monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "1")
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(session_reuse, "_PENDING_REAP_POOLS", [])
+    monkeypatch.setattr(session_reuse, "_RETIRE_EVENTS", [])
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREADS", [])
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_DONE", {})
+    monkeypatch.setattr(session_reuse, "_RETIRE_THREAD_POOL", {})
+    monkeypatch.setattr(session_reuse, "_LOCK_STATE", threading.local())
     # No real MPI / NVML in pure-logic tests: record the calls instead.
     resets = []
     monkeypatch.setattr(session_reuse, "submit_sync_per_worker", lambda s, fn: resets.append(s))
@@ -612,7 +634,14 @@ def test_retire_dead_runs_nonblocking_shutdown_even_when_release_or_stdout_fails
     real = s1._real
     real._pool_dead = True
     reaped = []
-    monkeypatch.setattr(reuse_cache, "_reap_dead_workers", lambda pool: reaped.append(pool))
+    monkeypatch.setattr(
+        reuse_cache,
+        "_reap_dead_workers",
+        lambda pool, claim=None: (
+            reaped.append(pool),
+            setattr(claim, "claimed", True) if claim is not None else None,
+        ),
+    )
 
     with pytest.raises(RuntimeError, match="release_exit_joins boom"):
         s1.shutdown()
@@ -676,13 +705,10 @@ def test_duplicate_slot_registers_retire_before_releasing_cache_lock(reuse_cache
     lock_held_during_register = []
     orig_start_retire = session_reuse.SessionReuseCache._start_retire
 
-    def _spy_start_retire(real, broken=False):
+    def _spy_start_retire(real, broken=False, **kwargs):
         # cache._lock must still be held when the duplicate's retire thread is registered.
-        acquired = reuse_cache._lock.acquire(blocking=False)
-        if acquired:
-            reuse_cache._lock.release()
-        lock_held_during_register.append(not acquired)
-        return orig_start_retire(real, broken=broken)
+        lock_held_during_register.append(session_reuse._lock_owned(reuse_cache._lock))
+        return orig_start_retire(real, broken=broken, **kwargs)
 
     monkeypatch.setattr(
         session_reuse.SessionReuseCache, "_start_retire", staticmethod(_spy_start_retire)
@@ -866,12 +892,8 @@ def test_duplicate_slot_sync_fallback_runs_outside_locks_and_blocks_acquire(
     orig_release_joins = dup.release_exit_joins
 
     def _spy_release_joins():
-        cache_free = reuse_cache._lock.acquire(blocking=False)
-        if cache_free:
-            reuse_cache._lock.release()
-        wrapper_free = s2._lock.acquire(blocking=False)
-        if wrapper_free:
-            s2._lock.release()
+        cache_free = not session_reuse._lock_owned(reuse_cache._lock)
+        wrapper_free = not session_reuse._lock_owned(s2._lock)
         lock_states.append((cache_free, wrapper_free))
         return orig_release_joins()
 
@@ -1582,10 +1604,20 @@ def test_interrupt_in_thread_start_and_worker_reap_preserves_tracking(reuse_cach
     p14.release_exit_joins = p14_released.set
     s14.shutdown()
 
+    p14_join_entered = threading.Event()
+    base_thread = threading.Thread
+
+    class _JoinSignalThread(base_thread):
+        def join(self, timeout=None):
+            if self.name == "session-reuse-drain":
+                p14_join_entered.set()
+            return super().join(timeout=timeout)
+
     def _signal_main_once_entered():
         import time
 
         assert p14_entered.wait(timeout=5.0)
+        assert p14_join_entered.wait(timeout=5.0)
         time.sleep(0.02)
         _thread.interrupt_main()
 
@@ -1593,6 +1625,7 @@ def test_interrupt_in_thread_start_and_worker_reap_preserves_tracking(reuse_cach
     prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         with monkeypatch.context() as mp:
+            mp.setattr(threading, "Thread", _JoinSignalThread)
             mp.setattr(session_reuse, "_worker_start_time", lambda pid: None)
             mp.setattr(session_reuse, "_kill_recorded_workers", lambda pool: 0)
             interrupter.start()
@@ -1604,6 +1637,7 @@ def test_interrupt_in_thread_start_and_worker_reap_preserves_tracking(reuse_cach
             session_reuse._reap_retires(timeout=0.02)
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+    assert p14_join_entered.is_set()
     assert p14_shutdown_calls == [1]
     assert p14_released.is_set()
     assert p14.shut
@@ -2452,3 +2486,1155 @@ def test_patched_library_seam_survives_isinstance(reuse_cache):
     reuse_cache.install_pool_factory_if_loaded()
     assert isinstance(object(), proxy.MpiPoolSession) in (False, True)
     assert issubclass(type(object()), proxy.MpiPoolSession) in (False, True)
+
+
+def test_finalizer_reentrant_shutdown_defers_without_deadlock_or_corruption(
+    reuse_cache, monkeypatch
+):
+    """A GC finalizer firing while cache or retire locks are held must defer, not deadlock."""
+
+    class _CyclicOwner:
+        def __init__(self, sess):
+            self.sess = sess
+            self.cycle = self
+
+        def __del__(self):
+            self.sess.shutdown()
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # 1) Finalizer fires between _pools.get() and _pools[n] = real inside _try_cache_or_retire().
+        #    The outer store must keep p1 cached and defer p2's release until after cache._lock exits,
+        #    where p2 is retired as a duplicate without deadlocking or mutating _pools mid-update.
+        s1 = reuse_cache.acquire(_FakePool, 1)
+        s2 = reuse_cache.acquire(_FakePool, 1)
+        p1, p2 = s1._real, s2._real
+        owner = _CyclicOwner(s2)
+        del owner, s2
+        triggered = [False]
+        pools_snapshot_in_outer: list[dict] = []
+
+        class _GcTriggeringPools(dict):
+            def get(self, key, default=None):
+                res = super().get(key, default)
+                if not triggered[0]:
+                    triggered[0] = True
+                    gc.collect()
+                    # Finalizer must not have mutated _pools while outer lock is held.
+                    pools_snapshot_in_outer.append(dict(self))
+                return res
+
+        reuse_cache._pools = _GcTriggeringPools()
+        s1.shutdown()
+        session_reuse._reap_retires()
+        assert triggered == [True]
+        assert pools_snapshot_in_outer == [{}]
+        assert reuse_cache._pools == {1: p1}
+        assert not p1.shut
+        assert p2.shut
+
+        # 2) Finalizer fires during drain() while both cache._lock and _RETIRE_LOCK are held.
+        #    Must not deadlock, and drain() must also shut down the deferred pool.
+        s3 = reuse_cache.acquire(_FakePool, 2)
+        p3 = s3._real
+        owner3 = _CyclicOwner(s3)
+        del owner3, s3
+        drain_triggered = [False]
+
+        class _DrainGcPools(dict):
+            def popitem(self):
+                if not drain_triggered[0]:
+                    drain_triggered[0] = True
+                    gc.collect()
+                return super().popitem()
+
+        reuse_cache._pools = _DrainGcPools({1: p1})
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert drain_triggered == [True]
+        assert reuse_cache._pools == {}
+        assert p1.shut
+        assert p3.shut
+
+        # 3) Finalizer fires while only _RETIRE_LOCK is held (dead pool path calling _forget + reap).
+        #    Must not deadlock (no self-deadlock on _RETIRE_LOCK and no AB-BA lock inversion).
+        s4 = reuse_cache.acquire(_FakePool, 1)
+        p4 = s4._real
+        p4._pool_dead = True
+        with session_reuse._RETIRE_LOCK:
+            s4.shutdown()
+            assert not p4.shut
+        session_reuse._reap_retires()
+        assert p4.shut
+        assert reuse_cache._pools == {}
+
+        # 4) Finalizer fires during drain() when _pools is initially empty.
+        s5 = reuse_cache.acquire(_FakePool, 3)
+        p5 = s5._real
+        owner5 = _CyclicOwner(s5)
+        del owner5, s5
+        empty_drain_triggered = [False]
+
+        class _EmptyDrainGcPools(dict):
+            def __bool__(self):
+                if not empty_drain_triggered[0]:
+                    empty_drain_triggered[0] = True
+                    gc.collect()
+                return len(self) > 0
+
+        reuse_cache._pools = _EmptyDrainGcPools()
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert empty_drain_triggered == [True]
+        assert reuse_cache._pools == {}
+        assert p5.shut
+
+        # 5) Finalizer fires during drain()'s final _RETIRE_EVENTS.remove() lock release.
+        #    drain() must re-drain any pool cached by the late deferred finalizer.
+        s6 = reuse_cache.acquire(_FakePool, 1)
+        s7 = reuse_cache.acquire(_FakePool, 2)
+        p6, p7 = s6._real, s7._real
+        late_triggered = [False]
+
+        class _LateEvents(list):
+            def remove(self, ev):
+                if not late_triggered[0]:
+                    late_triggered[0] = True
+                    s7.shutdown()
+                return super().remove(ev)
+
+        monkeypatch.setattr(session_reuse, "_RETIRE_EVENTS", _LateEvents())
+        reuse_cache._pools = {1: p6}
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert late_triggered == [True]
+        assert reuse_cache._pools == {}
+        assert p6.shut
+        assert p7.shut
+
+        # 6a) KeyboardInterrupt inside _flush_deferred() must keep the interrupted finalizer
+        #     queued (not dropped), even when the callback holds the last reference to the session.
+        monkeypatch.setattr(session_reuse, "_RETIRE_EVENTS", [])
+        s_keep = reuse_cache.acquire(_FakePool, 4)
+        p_keep = s_keep._real
+        fail_keep = [True]
+
+        def _interrupt_keep():
+            if fail_keep[0]:
+                raise KeyboardInterrupt
+            return False
+
+        s_keep._is_real_dead = _interrupt_keep
+        s_keep_ref = weakref.ref(s_keep)
+        try:
+            with reuse_cache._lock:
+                s_keep.shutdown()
+                del s_keep
+            with pytest.raises(KeyboardInterrupt):
+                session_reuse._flush_deferred()
+            gc.collect()
+            assert s_keep_ref() is not None
+            assert len(getattr(session_reuse._LOCK_STATE, "deferred", [])) == 1
+        finally:
+            fail_keep[0] = False
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert p_keep.shut
+        assert reuse_cache._pools == {}
+        assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+
+        # 6b) KeyboardInterrupt raised by a deferred callback on drain()'s detach lock exit
+        #     must restore detached pools, finalize drain_done, and preserve the deferred pool.
+        s8 = reuse_cache.acquire(_FakePool, 1)
+        s9 = reuse_cache.acquire(_FakePool, 2)
+        p8, p9 = s8._real, s9._real
+        interrupt_once = [True]
+
+        def _interrupt_dead():
+            if interrupt_once[0]:
+                interrupt_once[0] = False
+                raise KeyboardInterrupt
+            return False
+
+        s9._is_real_dead = _interrupt_dead
+        owner9 = _CyclicOwner(s9)
+        del owner9, s9
+        interrupt_triggered = [False]
+
+        class _InterruptDrainPools(dict):
+            def popitem(self):
+                if not interrupt_triggered[0]:
+                    interrupt_triggered[0] = True
+                    gc.collect()
+                return super().popitem()
+
+        reuse_cache._pools = _InterruptDrainPools({1: p8})
+        with pytest.raises(KeyboardInterrupt):
+            reuse_cache.drain()
+        assert interrupt_triggered == [True]
+        assert reuse_cache._pools == {1: p8, 2: p9}
+        assert not p8.shut
+        assert not p9.shut
+        assert session_reuse._RETIRE_EVENTS == []
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert p8.shut
+        assert p9.shut
+        assert reuse_cache._pools == {}
+        assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+
+        # 7) Same-session reentrant shutdown() while outer session._lock + cache._lock are held
+        #    must neither deadlock nor spin infinitely, and must flush cleanly after outer exit.
+        s_self = reuse_cache.acquire(_FakePool, 1)
+        s_other = reuse_cache.acquire(_FakePool, 1)
+        p_self, p_other = s_self._real, s_other._real
+        self_triggered = [False]
+
+        class _SelfReentrantPools(dict):
+            def get(self, key, default=None):
+                res = super().get(key, default)
+                if not self_triggered[0]:
+                    self_triggered[0] = True
+                    s_self.shutdown()
+                    s_other.shutdown()
+                return res
+
+        reuse_cache._pools = _SelfReentrantPools()
+        s_self.shutdown()
+        session_reuse._reap_retires()
+        assert self_triggered == [True]
+        assert reuse_cache._pools == {1: p_self}
+        assert not p_self.shut
+        assert p_other.shut
+        assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+        reuse_cache.drain()
+        session_reuse._reap_retires()
+        assert p_self.shut
+
+        # 8) Locks must be pure C RLock instances (no Python __enter__/__exit__ frame that
+        #    can leak lock ownership on KeyboardInterrupt).
+        for lk in (reuse_cache._lock, session_reuse._RETIRE_LOCK, s_self._lock):
+            assert not hasattr(lk.__enter__, "__code__")
+            assert not hasattr(lk.__exit__, "__code__")
+            assert not session_reuse._lock_owned(lk)
+
+        # 9) _flush_deferred() interrupted at every line must never leave flushing=True
+        #    and must never drop the pending callback.
+        flush_code = session_reuse._flush_deferred.__code__
+        flush_lines = sorted(
+            {
+                lineno
+                for _, _, lineno in flush_code.co_lines()
+                if lineno is not None and lineno > flush_code.co_firstlineno
+            }
+        )
+        saw_flush_interrupt = False
+        for target_line in flush_lines:
+            ran = [0]
+            session_reuse._LOCK_STATE.deferred = [lambda: ran.__setitem__(0, ran[0] + 1)]
+            session_reuse._LOCK_STATE.flushing = False
+            fired = [False]
+
+            def _trace_flush(frame, event, arg, target=target_line, flag=fired):
+                if (
+                    event == "line"
+                    and not flag[0]
+                    and frame.f_code is flush_code
+                    and frame.f_lineno == target
+                ):
+                    flag[0] = True
+                    raise KeyboardInterrupt
+                return _trace_flush
+
+            with _restore_trace(_trace_flush):
+                try:
+                    session_reuse._flush_deferred()
+                except KeyboardInterrupt:
+                    saw_flush_interrupt = True
+            assert not getattr(session_reuse._LOCK_STATE, "flushing", False), (
+                f"_flush_deferred line {target_line} left flushing=True"
+            )
+            session_reuse._flush_deferred()
+            assert ran[0] >= 1, f"_flush_deferred line {target_line} dropped callback (ran={ran})"
+            assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+        assert saw_flush_interrupt
+
+        # 10) Interrupting _ReusableSession.shutdown() or _try_cache_or_retire() at any line
+        #     must never drop the pool, double-own it, or leave locks held.
+        for code in (
+            session_reuse._ReusableSession.shutdown.__code__,
+            session_reuse.SessionReuseCache._try_cache_or_retire.__code__,
+        ):
+            code_lines = sorted(
+                {
+                    lineno
+                    for _, _, lineno in code.co_lines()
+                    if lineno is not None and lineno > code.co_firstlineno
+                }
+            )
+            saw_code_interrupt = False
+            for target_line in code_lines:
+                reuse_cache._pools = {}
+                session_reuse._PENDING_REAP_POOLS.clear()
+                session_reuse._RETIRE_EVENTS.clear()
+                s_iso = reuse_cache.acquire(_FakePool, 1)
+                p_iso = s_iso._real
+                fired = [False]
+
+                def _trace_shut(
+                    frame, event, arg, target=target_line, flag=fired, target_code=code
+                ):
+                    if (
+                        event == "line"
+                        and not flag[0]
+                        and frame.f_code is target_code
+                        and frame.f_lineno == target
+                    ):
+                        flag[0] = True
+                        raise KeyboardInterrupt
+                    return _trace_shut
+
+                with _restore_trace(_trace_shut):
+                    try:
+                        s_iso.shutdown()
+                    except KeyboardInterrupt:
+                        saw_code_interrupt = True
+                in_pools = reuse_cache._pools.get(1) is p_iso
+                in_pending = any(p is p_iso for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+                assert not (in_pools and in_pending), (
+                    f"{code.co_name} line {target_line}: pool in BOTH _pools and _PENDING_REAP_POOLS"
+                )
+                assert not session_reuse._lock_owned(s_iso._lock)
+                assert not session_reuse._lock_owned(reuse_cache._lock)
+                assert not session_reuse._lock_owned(session_reuse._RETIRE_LOCK)
+                s_iso.shutdown()
+                reuse_cache.drain()
+                session_reuse._reap_retires()
+                assert p_iso.shut, f"{code.co_name} line {target_line} dropped pool on retry"
+                assert reuse_cache._pools == {}
+                assert session_reuse._PENDING_REAP_POOLS == []
+                assert session_reuse._RETIRE_EVENTS == []
+            assert saw_code_interrupt
+
+        def _collect_code_objects(root_code):
+            codes = [root_code]
+            for const in root_code.co_consts:
+                if hasattr(const, "co_lines"):
+                    codes.extend(_collect_code_objects(const))
+            return codes
+
+        # 11) Interrupting drain() (or any of its inner helpers) at any line while draining
+        #     a cached pool (including moving pending_pools -> started_* and finally cleanup)
+        #     must never lose the pool or leave an unset event in _RETIRE_EVENTS.
+        drain_codes = [
+            c
+            for c in _collect_code_objects(session_reuse.SessionReuseCache.drain.__code__)
+            if c.co_name != "_run_pool_shutdown"
+        ]
+        saw_drain_interrupt = False
+        for target_code in drain_codes:
+            code_lines = sorted(
+                {
+                    lineno
+                    for _, _, lineno in target_code.co_lines()
+                    if lineno is not None and lineno > target_code.co_firstlineno
+                }
+            )
+            for target_line in code_lines:
+                p_cached = _FakePool(n_workers=1)
+                p_cached._reuse_uses = 0
+                reuse_cache._pools = {1: p_cached}
+                session_reuse._PENDING_REAP_POOLS.clear()
+                session_reuse._RETIRE_EVENTS.clear()
+                fired = [False]
+
+                def _trace_drain(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                    if (
+                        event == "line"
+                        and not flag[0]
+                        and frame.f_code is tc
+                        and frame.f_lineno == target
+                    ):
+                        flag[0] = True
+                        raise KeyboardInterrupt
+                    return _trace_drain
+
+                with _restore_trace(_trace_drain):
+                    try:
+                        reuse_cache.drain()
+                    except KeyboardInterrupt:
+                        saw_drain_interrupt = True
+                assert all(ev.is_set() for ev in session_reuse._RETIRE_EVENTS), (
+                    f"drain/{target_code.co_name} line {target_line} left unset retire event"
+                )
+                assert not session_reuse._lock_owned(reuse_cache._lock)
+                assert not session_reuse._lock_owned(session_reuse._RETIRE_LOCK)
+                reuse_cache.drain()
+                session_reuse._reap_retires()
+                assert p_cached.shut, (
+                    f"drain/{target_code.co_name} line {target_line} dropped cached pool"
+                )
+                assert reuse_cache._pools == {}
+                assert session_reuse._PENDING_REAP_POOLS == []
+                assert session_reuse._RETIRE_EVENTS == []
+        assert saw_drain_interrupt
+
+        # 12) Interrupting drain() or _reap_retires() at any line while detaching
+        #     _PENDING_REAP_POOLS must never lose pending pools or leave stuck events.
+        for fn, root_code in (
+            (reuse_cache.drain, session_reuse.SessionReuseCache.drain.__code__),
+            (session_reuse._reap_retires, session_reuse._reap_retires.__code__),
+        ):
+            for target_code in _collect_code_objects(root_code):
+                if target_code.co_name == "_run_pool_shutdown":
+                    continue
+                fn_lines = sorted(
+                    {
+                        lineno
+                        for _, _, lineno in target_code.co_lines()
+                        if lineno is not None and lineno > target_code.co_firstlineno
+                    }
+                )
+                for target_line in fn_lines:
+                    p_pend = _FakePool(n_workers=1)
+                    p_pend._reuse_uses = 0
+                    session_reuse._PENDING_REAP_POOLS[:] = [(p_pend, True, False)]
+                    session_reuse._RETIRE_EVENTS.clear()
+                    fired = [False]
+
+                    def _trace_fn(
+                        frame, event, arg, target=target_line, flag=fired, tc=target_code
+                    ):
+                        if (
+                            event == "line"
+                            and not flag[0]
+                            and frame.f_code is tc
+                            and frame.f_lineno == target
+                        ):
+                            flag[0] = True
+                            raise KeyboardInterrupt
+                        return _trace_fn
+
+                    with _restore_trace(_trace_fn):
+                        try:
+                            fn()
+                        except KeyboardInterrupt:
+                            pass
+                    if not p_pend.shut:
+                        assert any(p is p_pend for p, _, _ in session_reuse._PENDING_REAP_POOLS), (
+                            f"{fn.__name__}/{target_code.co_name} line {target_line} dropped pending pool"
+                        )
+                    assert all(ev.is_set() for ev in session_reuse._RETIRE_EVENTS), (
+                        f"{fn.__name__}/{target_code.co_name} line {target_line} left unset retire event"
+                    )
+                    session_reuse._PENDING_REAP_POOLS.clear()
+                    session_reuse._RETIRE_EVENTS.clear()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def test_cross_session_deferred_flush_does_not_deadlock(reuse_cache):
+    """P1-1 / Round-5 P1-2: Cross-session reentrant finalizers must defer without AB-BA deadlock."""
+    # 1) Deferred callback enqueued under s1._lock + cache._lock must not flush while s1._lock
+    #    is still held (classic AB-BA with T2 holding s2._lock).
+    s1 = reuse_cache.acquire(_FakePool, 1)
+    s2 = reuse_cache.acquire(_FakePool, 2)
+    t1_in_cache = threading.Event()
+    t2_holds_s2 = threading.Event()
+    release_t1 = threading.Event()
+    t2_done = threading.Event()
+    t1_done = threading.Event()
+    errors: list[BaseException] = []
+
+    class _SyncPools(dict):
+        def get(self, key, default=None):
+            res = super().get(key, default)
+            if key == 1 and not t1_in_cache.is_set():
+                t1_in_cache.set()
+                release_t1.wait(timeout=5)
+                # Finalizer runs while T1 holds s1._lock and cache._lock: defers s2.shutdown().
+                s2.shutdown()
+            return res
+
+    reuse_cache._pools = _SyncPools()
+
+    def _run_t1():
+        try:
+            s1.shutdown()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            t1_done.set()
+
+    def _run_t2():
+        try:
+            with s2._lock:
+                t2_holds_s2.set()
+                assert t1_in_cache.wait(timeout=5)
+                release_t1.set()
+                time.sleep(0.05)
+                s1.shutdown()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            t2_done.set()
+
+    th1 = threading.Thread(target=_run_t1, daemon=True)
+    th2 = threading.Thread(target=_run_t2, daemon=True)
+    th1.start()
+    th2.start()
+    assert t1_done.wait(timeout=5), "T1 deadlocked across session locks"
+    assert t2_done.wait(timeout=5), "T2 deadlocked across session locks"
+    th1.join(timeout=1)
+    th2.join(timeout=1)
+    assert not errors
+    assert s1._returned_to_cache and s2._returned_to_cache
+    reuse_cache.drain()
+
+    # 2) Symmetric two-thread __del__ finalizer AB-BA:
+    #    T1: sa.shutdown -> clear() -> __del__ -> sb.shutdown
+    #    T2: sb.shutdown -> clear() -> __del__ -> sa.shutdown
+    #    Must defer cross-session shutdown while holding any session lock and never deadlock.
+    barrier = threading.Barrier(2)
+    del_errors: list[BaseException] = []
+
+    class _CrossSessionFinalizer:
+        def __init__(self, other):
+            self.other = other
+
+        def __del__(self):
+            try:
+                barrier.wait(timeout=5)
+                self.other.shutdown()
+            except BaseException as exc:
+                del_errors.append(exc)
+
+    sa = reuse_cache.acquire(_FakePool, 1)
+    sb = reuse_cache.acquire(_FakePool, 2)
+    sa._submit_failed = True
+    sb._submit_failed = True
+    sa._submitted_futures.append(_CrossSessionFinalizer(sb))
+    sb._submitted_futures.append(_CrossSessionFinalizer(sa))
+    ta = threading.Thread(target=sa.shutdown, daemon=True)
+    tb = threading.Thread(target=sb.shutdown, daemon=True)
+    ta.start()
+    tb.start()
+    ta.join(timeout=5)
+    tb.join(timeout=5)
+    assert not ta.is_alive(), "Symmetric cross-session __del__ deadlocked thread A"
+    assert not tb.is_alive(), "Symmetric cross-session __del__ deadlocked thread B"
+    assert not del_errors
+    session_reuse._reap_retires()
+    assert sa._real.shut and sb._real.shut
+
+    # 3) Cyclic GC finalization: when a session lives inside an unreachable reference cycle,
+    #    CPython clears weakrefs to the session BEFORE running __del__. Lock ownership must
+    #    still be detected so reentrant shutdown defers instead of running twice.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        reentrant_observations: list[tuple[bool, bool]] = []
+        gc_shutdown_calls: list[bool] = []
+
+        class _GcPool(_FakePool):
+            def shutdown(self, wait=True):
+                gc_shutdown_calls.append(wait)
+                super().shutdown()
+
+        class _CyclicOwner:
+            def __init__(self, sess):
+                self.sess = sess
+                self.peer = None
+
+            def __del__(self):
+                self.sess.shutdown()
+
+        class _ReentrantFuture:
+            def __init__(self, sess):
+                self.sess = sess
+
+            def done(self):
+                reentrant_observations.append(
+                    (session_reuse._lock_owned(self.sess._lock), self.sess._is_reentrant())
+                )
+                self.sess.shutdown()
+                return True
+
+            def cancelled(self):
+                return False
+
+            def exception(self):
+                return None
+
+        s_cyc = reuse_cache.acquire(_GcPool, 1)
+        s_cyc._submit_failed = True
+        s_cyc._submitted_futures.append(_ReentrantFuture(s_cyc))
+        o1 = _CyclicOwner(s_cyc)
+        o2 = _CyclicOwner(s_cyc)
+        o1.peer = o2
+        o2.peer = o1
+        s_cyc._cycle_backref = o1
+        del s_cyc, o1, o2
+        gc.collect()
+        session_reuse._reap_retires()
+        assert reentrant_observations, "Cyclic GC __del__ did not run"
+        assert all(owned and reentrant for owned, reentrant in reentrant_observations), (
+            f"Cyclic GC broke reentrancy detection: {reentrant_observations}"
+        )
+        assert len(gc_shutdown_calls) == 1, (
+            f"Cyclic GC reentrant shutdown ran {len(gc_shutdown_calls)} times"
+        )
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def test_shutdown_interrupt_ownership_and_dead_retire_coverage(reuse_cache, monkeypatch):
+    """Comprehensive line-by-line interrupt ownership & concurrency coverage (no shared undo)."""
+
+    class _CountingPool(_FakePool):
+        def __init__(self, n_workers, worker_pids=(), **kwargs):
+            super().__init__(n_workers, **kwargs)
+            self.shutdown_calls = 0
+            self._reuse_worker_pids = worker_pids
+
+        def shutdown(self, wait=True):
+            self.shutdown_calls += 1
+            self.shut = True
+
+        def shutdown_abort(self, *args, **kwargs):
+            self.shutdown_calls += 1
+            self.shut = True
+
+    def _collect_codes(code):
+        out = [code]
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                out.extend(_collect_codes(const))
+        return out
+
+    # 1) Prior retire must not pollute a subsequent session's interrupted shutdown.
+    s_prev = reuse_cache.acquire(_FakePool, 1)
+    s_prev._submit_failed = True
+    s_prev.shutdown()
+    session_reuse._reap_retires()
+
+    s_next = reuse_cache.acquire(_FakePool, 1)
+    p_next = s_next._real
+    s_next._submit_failed = True
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            session_reuse,
+            "_safe_log",
+            lambda msg: (_ for _ in ()).throw(KeyboardInterrupt())
+            if "retiring pool:" in msg
+            else None,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            s_next.shutdown()
+    assert any(p is p_next for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+    reuse_cache.drain()
+    session_reuse._reap_retires()
+    assert p_next.shut
+
+    # 2) Interrupting _try_cache_or_retire (including nested _cache_or_retire_locked) on any
+    #    line must never produce double ownership (in both _pools and _PENDING_REAP_POOLS)
+    #    or shut down a pool twice.
+    for target_code in _collect_codes(
+        session_reuse.SessionReuseCache._try_cache_or_retire.__code__
+    ):
+        lines = sorted(
+            {
+                lineno
+                for _, _, lineno in target_code.co_lines()
+                if lineno is not None and lineno > target_code.co_firstlineno
+            }
+        )
+        for target_line in lines:
+            s_c = reuse_cache.acquire(_CountingPool, 1)
+            p_c = s_c._real
+            fired = [False]
+
+            def _trace_cache(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                if (
+                    event == "line"
+                    and not flag[0]
+                    and frame.f_code is tc
+                    and frame.f_lineno == target
+                ):
+                    flag[0] = True
+                    raise KeyboardInterrupt
+                return _trace_cache
+
+            with _restore_trace(_trace_cache):
+                try:
+                    s_c.shutdown()
+                except KeyboardInterrupt:
+                    pass
+            in_cache = reuse_cache._pools.get(1) is p_c
+            in_pending = any(p is p_c for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+            assert not (in_cache and in_pending), (
+                f"_try_cache_or_retire/{target_code.co_name} line {target_line} double-owned pool"
+            )
+            if in_cache:
+                assert s_c._returned_to_cache is True and s_c._released is True
+            reuse_cache.drain()
+            session_reuse._reap_retires()
+            if in_cache or in_pending:
+                assert p_c.shutdown_calls == 1, (
+                    f"_try_cache_or_retire/{target_code.co_name} line {target_line} "
+                    f"shutdown_calls={p_c.shutdown_calls}"
+                )
+
+    # 3) Concurrent shutdown() interrupt + release_exit_joins() race: wrapper ownership state
+    #    must be finalized BEFORE releasing self._lock so T2 cannot corrupt the cached pool.
+    s_race = reuse_cache.acquire(_CountingPool, 1)
+    p_race = s_race._real
+    t2_go = threading.Event()
+    t2_done = threading.Event()
+
+    def _racer():
+        if t2_go.wait(timeout=5):
+            s_race.release_exit_joins()
+            t2_done.set()
+
+    racer_thread = threading.Thread(target=_racer, daemon=True)
+    racer_thread.start()
+    orig_try_cache = reuse_cache._try_cache_or_retire
+
+    def _interrupt_after_cache(real, claim=None):
+        orig_try_cache(real, claim=claim)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(reuse_cache, "_try_cache_or_retire", _interrupt_after_cache)
+        with pytest.raises(KeyboardInterrupt):
+            s_race.shutdown()
+    t2_go.set()
+    assert t2_done.wait(timeout=5)
+    racer_thread.join(timeout=1)
+    assert s_race._returned_to_cache is True
+    assert s_race._released is True
+    assert reuse_cache._pools.get(1) is p_race
+    assert not p_race.exit_joins_released
+    reuse_cache.drain()
+    assert p_race.shutdown_calls == 1
+
+    # 4) Dead-pool shutdown + worker reaping line-by-line interrupt coverage across _retire_dead,
+    #    _shutdown_nonblocking, and _reap_dead_workers with recorded worker identities:
+    #    must shut down exactly once and never drop worker reaping.
+    with monkeypatch.context() as mp:
+        mp.setattr(session_reuse, "_recorded_workers_exited", lambda *a, **k: True)
+        mp.setattr(session_reuse, "_kill_recorded_workers", lambda *a, **k: 0)
+        for root_code in (
+            session_reuse._ReusableSession._retire_dead.__code__,
+            session_reuse._shutdown_nonblocking.__code__,
+            session_reuse.SessionReuseCache._reap_dead_workers.__code__,
+        ):
+            for target_code in _collect_codes(root_code):
+                if target_code.co_name == "_reap":
+                    continue
+                lines = sorted(
+                    {
+                        lineno
+                        for _, _, lineno in target_code.co_lines()
+                        if lineno is not None and lineno > target_code.co_firstlineno
+                    }
+                )
+                for target_line in lines:
+                    s_dead = reuse_cache.acquire(_CountingPool, 1)
+                    p_dead = s_dead._real
+                    p_dead._reuse_worker_pids = ((123456, b"fake-start"),)
+                    p_dead._pool_dead = True
+                    fired = [False]
+
+                    def _trace_dead(
+                        frame, event, arg, target=target_line, flag=fired, tc=target_code
+                    ):
+                        if (
+                            event == "line"
+                            and not flag[0]
+                            and frame.f_code is tc
+                            and frame.f_lineno == target
+                        ):
+                            flag[0] = True
+                            raise KeyboardInterrupt
+                        return _trace_dead
+
+                    with _restore_trace(_trace_dead):
+                        try:
+                            s_dead.shutdown()
+                        except KeyboardInterrupt:
+                            pass
+                    has_reaper = bool(session_reuse._RETIRE_THREADS)
+                    has_pending = any(p is p_dead for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+                    assert has_reaper or has_pending, (
+                        f"{target_code.co_name} line {target_line} dropped dead-pool reaping"
+                    )
+                    reuse_cache.drain()
+                    session_reuse._reap_retires()
+                    assert p_dead.shutdown_calls == 1, (
+                        f"{target_code.co_name} line {target_line} "
+                        f"shutdown_calls={p_dead.shutdown_calls}"
+                    )
+
+    # 5) Interrupting submit() while recording unfinished futures must never allow shutdown()
+    #    to return the still-busy pool to the cache.
+    for target_code in _collect_codes(session_reuse._ReusableSession.submit.__code__):
+        lines = sorted(
+            {
+                lineno
+                for _, _, lineno in target_code.co_lines()
+                if lineno is not None and lineno > target_code.co_firstlineno
+            }
+        )
+        for target_line in lines:
+            s_sub = reuse_cache.acquire(_CountingPool, 1)
+            p_sub = s_sub._real
+            unfinished = concurrent.futures.Future()
+            submitted = [False]
+
+            def _submit_unfinished(*a, **k):
+                submitted[0] = True
+                return [unfinished]
+
+            p_sub.submit = _submit_unfinished
+            fired = [False]
+
+            def _trace_sub(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                if (
+                    event == "line"
+                    and not flag[0]
+                    and frame.f_code is tc
+                    and frame.f_lineno == target
+                ):
+                    flag[0] = True
+                    raise KeyboardInterrupt
+                return _trace_sub
+
+            with _restore_trace(_trace_sub):
+                try:
+                    s_sub.submit(lambda: None)
+                except KeyboardInterrupt:
+                    pass
+            assert s_sub._inflight_submits == 0, (
+                f"submit/{target_code.co_name} line {target_line} leaked _inflight_submits="
+                f"{s_sub._inflight_submits}"
+            )
+            s_sub.shutdown()
+            if submitted[0]:
+                assert reuse_cache._pools.get(1) is not p_sub, (
+                    f"submit/{target_code.co_name} line {target_line} cached pool with pending work"
+                )
+            reuse_cache.drain()
+            session_reuse._reap_retires()
+
+    # 6) Interrupting abandon(), shutdown_abort(), or shutdown() graceful-retire inside
+    #    self._lock must finalize ownership BEFORE releasing self._lock (never double-owned
+    #    with a concurrent shutdown()/shutdown_abort(), never shut down twice, never lost).
+    for op_name, root_code in (
+        ("abandon", session_reuse._ReusableSession.abandon.__code__),
+        ("shutdown_abort", session_reuse._ReusableSession.shutdown_abort.__code__),
+        ("shutdown_graceful", session_reuse._ReusableSession.shutdown.__code__),
+    ):
+        for target_code in _collect_codes(root_code):
+            lines = sorted(
+                {
+                    lineno
+                    for _, _, lineno in target_code.co_lines()
+                    if lineno is not None and lineno > target_code.co_firstlineno
+                }
+            )
+            for target_line in lines:
+                s_op = reuse_cache.acquire(_CountingPool, 1)
+                p_op = s_op._real
+                if op_name == "shutdown_graceful":
+                    s_op._submit_failed = True
+                fired = [False]
+
+                def _trace_op(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                    if (
+                        event == "line"
+                        and not flag[0]
+                        and frame.f_code is tc
+                        and frame.f_lineno == target
+                    ):
+                        flag[0] = True
+                        raise KeyboardInterrupt
+                    return _trace_op
+
+                with _restore_trace(_trace_op):
+                    try:
+                        if op_name == "abandon":
+                            s_op.abandon()
+                        elif op_name == "shutdown_abort":
+                            s_op.shutdown_abort()
+                        else:
+                            s_op.shutdown()
+                    except KeyboardInterrupt:
+                        pass
+                # Simulate a concurrent thread immediately invoking shutdown() / shutdown_abort().
+                if op_name == "shutdown_graceful":
+                    s_op.shutdown_abort()
+                else:
+                    s_op.shutdown()
+                in_cache = reuse_cache._pools.get(1) is p_op
+                in_pending = any(p is p_op for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+                assert not (in_cache and in_pending), (
+                    f"{op_name}/{target_code.co_name} line {target_line} double-owned pool"
+                )
+                reuse_cache.drain()
+                session_reuse._reap_retires()
+                assert p_op.shutdown_calls == 1, (
+                    f"{op_name}/{target_code.co_name} line {target_line} "
+                    f"shutdown_calls={p_op.shutdown_calls}"
+                )
+
+    # 7) Interrupting _start_retire() at every line (normal + RuntimeError fallback)
+    #    must never leave an unstarted thread in _RETIRE_THREADS or an unset event in _RETIRE_EVENTS.
+    for force_runtime_error in (False, True):
+        for target_code in _collect_codes(session_reuse.SessionReuseCache._start_retire.__code__):
+            if target_code.co_name in ("_dispose", "_shutdown"):
+                continue
+            lines = sorted(
+                {
+                    lineno
+                    for _, _, lineno in target_code.co_lines()
+                    if lineno is not None and lineno > target_code.co_firstlineno
+                }
+            )
+            for target_line in lines:
+                s_first = reuse_cache.acquire(_FakePool, 1)
+                s_dup = reuse_cache.acquire(_FakePool, 1)
+                p_dup = s_dup._real
+                s_first.shutdown()
+                fired = [False]
+
+                def _trace_start(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                    if (
+                        event == "line"
+                        and not flag[0]
+                        and frame.f_code is tc
+                        and frame.f_lineno == target
+                    ):
+                        flag[0] = True
+                        raise KeyboardInterrupt
+                    return _trace_start
+
+                with monkeypatch.context() as mp:
+                    if force_runtime_error:
+                        mp.setattr(
+                            threading.Thread,
+                            "start",
+                            lambda self: (_ for _ in ()).throw(
+                                RuntimeError("can't start new thread")
+                            ),
+                        )
+                    with _restore_trace(_trace_start):
+                        try:
+                            s_dup.shutdown()
+                        except KeyboardInterrupt:
+                            pass
+                assert all(ev.is_set() for ev in session_reuse._RETIRE_EVENTS), (
+                    f"_start_retire/{target_code.co_name} line {target_line} "
+                    f"(rt={force_runtime_error}) left unset event"
+                )
+                assert all(
+                    t.ident is not None or session_reuse._RETIRE_THREAD_DONE[t].is_set()
+                    for t in session_reuse._RETIRE_THREADS
+                ), (
+                    f"_start_retire/{target_code.co_name} line {target_line} "
+                    f"(rt={force_runtime_error}) left unstarted thread"
+                )
+                reuse_cache.drain()
+                session_reuse._reap_retires()
+                assert p_dup.shut, (
+                    f"_start_retire/{target_code.co_name} line {target_line} "
+                    f"(rt={force_runtime_error}) dropped duplicate pool"
+                )
+
+    # 8) Interrupting drain() during Thread.start() RuntimeError fallback must never drop pools
+    #    or shut down any pool more than once.
+    for target_code in _collect_codes(session_reuse.SessionReuseCache.drain.__code__):
+        if target_code.co_name == "_run_pool_shutdown":
+            continue
+        lines = sorted(
+            {
+                lineno
+                for _, _, lineno in target_code.co_lines()
+                if lineno is not None and lineno > target_code.co_firstlineno
+            }
+        )
+        for target_line in lines:
+            p_cached = _CountingPool(n_workers=1)
+            p_cached._reuse_uses = 0
+            reuse_cache._pools = {1: p_cached}
+            fired = [False]
+
+            def _trace_drain_rt(frame, event, arg, target=target_line, flag=fired, tc=target_code):
+                if (
+                    event == "line"
+                    and not flag[0]
+                    and frame.f_code is tc
+                    and frame.f_lineno == target
+                ):
+                    flag[0] = True
+                    raise KeyboardInterrupt
+                return _trace_drain_rt
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    threading.Thread,
+                    "start",
+                    lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")),
+                )
+                with _restore_trace(_trace_drain_rt):
+                    try:
+                        reuse_cache.drain()
+                    except KeyboardInterrupt:
+                        pass
+            reuse_cache.drain()
+            session_reuse._reap_retires()
+            assert p_cached.shutdown_calls == 1, (
+                f"drain(RuntimeError)/{target_code.co_name} line {target_line} "
+                f"shutdown_calls={p_cached.shutdown_calls}"
+            )
+
+    # 9) Interrupting acquire() during cached worker reset must enqueue the popped pool for
+    #    retirement instead of orphaning it; duplicate/concurrent shutdown_abort() must run once;
+    #    and _restore_trace() must preserve any pre-existing tracer.
+    s_acq = reuse_cache.acquire(_CountingPool, 1)
+    p_acq = s_acq._real
+    s_acq.shutdown()
+    assert reuse_cache._pools.get(1) is p_acq
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            session_reuse,
+            "submit_sync_per_worker",
+            lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        with pytest.raises(KeyboardInterrupt):
+            reuse_cache.acquire(_CountingPool, 1)
+    assert any(p is p_acq for p, _, _ in session_reuse._PENDING_REAP_POOLS)
+    reuse_cache.drain()
+    session_reuse._reap_retires()
+    assert p_acq.shutdown_calls == 1
+
+    # Duplicate sequential and concurrent shutdown_abort() calls must invoke abort at most once.
+    s_dup_ab = reuse_cache.acquire(_CountingPool, 1)
+    p_dup_ab = s_dup_ab._real
+    s_dup_ab.shutdown_abort()
+    s_dup_ab.shutdown_abort()
+    assert s_dup_ab._released is True
+    assert p_dup_ab.shutdown_calls == 1
+
+    s_conc_ab = reuse_cache.acquire(_CountingPool, 1)
+    p_conc_ab = s_conc_ab._real
+    ab_barrier = threading.Barrier(2)
+    ab_threads = [
+        threading.Thread(
+            target=lambda: (ab_barrier.wait(timeout=5), s_conc_ab.shutdown_abort()),
+            daemon=True,
+        )
+        for _ in range(2)
+    ]
+    for th in ab_threads:
+        th.start()
+    for th in ab_threads:
+        th.join(timeout=5)
+    assert s_conc_ab._released is True
+    assert p_conc_ab.shutdown_calls == 1
+
+    def _sentinel_trace(frame, event, arg):
+        return _sentinel_trace
+
+    prev_outer = sys.gettrace()
+    sys.settrace(_sentinel_trace)
+    try:
+        with _restore_trace(lambda f, e, a: None):
+            pass
+        assert sys.gettrace() is _sentinel_trace
+    finally:
+        sys.settrace(prev_outer)
+
+
+def test_chained_deferred_callbacks_and_submit_flush(reuse_cache):
+    """P1-8 & P2-1/P2-2: Chained deferred callbacks flush completely; submit/submit_sync defer then flush."""
+    # P1-8: Callback A completing while deferring independent callback B (and B -> C)
+    # must count as progress so drain() finishes the entire chain in one call.
+    sa = reuse_cache.acquire(_FakePool, 1)
+    sb = reuse_cache.acquire(_FakePool, 2)
+    sc = reuse_cache.acquire(_FakePool, 3)
+    pa, pb, pc = sa._real, sb._real, sc._real
+    chained_b = [False]
+    chained_c = [False]
+
+    class _ChainPools(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == 1 and not chained_b[0]:
+                chained_b[0] = True
+                sb.shutdown()
+            elif key == 2 and not chained_c[0]:
+                chained_c[0] = True
+                sc.shutdown()
+
+    reuse_cache._pools = _ChainPools()
+    with reuse_cache._lock:
+        sa.shutdown()
+    assert len(getattr(session_reuse._LOCK_STATE, "deferred", [])) == 1
+    reuse_cache.drain()
+    assert pa.shut and pb.shut and pc.shut
+    assert reuse_cache._pools == {}
+    assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+
+    # P2-1 / P2-2: submit() must actually defer cross-session shutdown while self._lock is held,
+    # then flush it on exit.
+    s_submit = reuse_cache.acquire(_FakePool, 1)
+    s_other = reuse_cache.acquire(_FakePool, 2)
+    p_other = s_other._real
+    saw_deferred_in_submit = [False]
+
+    class _DeferringSubmitList(list):
+        def extend(self, items):
+            super().extend(items)
+            s_other.shutdown()
+            # s_submit._lock is currently held: s_other.shutdown() MUST be deferred, not run inline.
+            assert len(getattr(session_reuse._LOCK_STATE, "deferred", [])) == 1
+            assert 2 not in reuse_cache._pools
+            saw_deferred_in_submit[0] = True
+
+    s_submit._submitted_futures = _DeferringSubmitList()
+    fut = concurrent.futures.Future()
+    fut.set_result(42)
+    s_submit._real.submit = lambda *a, **k: [fut]
+    s_submit.submit(lambda: 42)
+    assert saw_deferred_in_submit == [True]
+    assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+    assert reuse_cache._pools.get(2) is p_other
+
+    # submit_sync() without .submit() must also defer while lock is held and flush on exit.
+    s_sync = reuse_cache.acquire(_FakePool, 3)
+    s_other2 = reuse_cache.acquire(_FakePool, 4)
+    p_other2 = s_other2._real
+    s_sync._real.submit = None
+    saw_deferred_in_sync = [False]
+
+    def _sync_fn(*a, **k):
+        with s_sync._lock:
+            s_other2.shutdown()
+            assert len(getattr(session_reuse._LOCK_STATE, "deferred", [])) == 1
+            assert 4 not in reuse_cache._pools
+            saw_deferred_in_sync[0] = True
+        return [99]
+
+    s_sync._real.submit_sync = _sync_fn
+    assert s_sync.submit_sync(lambda: 99) == [99]
+    assert saw_deferred_in_sync == [True]
+    assert getattr(session_reuse._LOCK_STATE, "deferred", []) == []
+    assert reuse_cache._pools.get(4) is p_other2
+    s_submit.shutdown()
+    s_sync.shutdown()
+    reuse_cache.drain()
