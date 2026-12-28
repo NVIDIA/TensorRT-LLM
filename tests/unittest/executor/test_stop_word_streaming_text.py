@@ -33,7 +33,7 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -204,6 +204,54 @@ def test_include_stop_str_in_output_keeps_stop_word(tokenizer):
     )
     assert output.token_ids == THAI_GENERATED
     assert output.text == joined == "ข้อ ๑ ข้อ ๒"
+
+
+def test_byte_level_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
+    """Whitespace-leading excluded stop strings must not leak their whitespace prefix in deltas."""
+    from transformers import PreTrainedTokenizer
+
+    class _ByteStopTokenizer(PreTrainedTokenizer):
+        def __init__(self) -> None:
+            self.byte_decoder = {chr(i): i for i in range(256)}
+            self.vocab = {0: "Hello", 1: "\n\n", 2: "User", 3: "!"}
+            self._inv = {v: k for k, v in self.vocab.items()}
+            super().__init__(clean_up_tokenization_spaces=False)
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self.vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._inv)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            return [text]
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._inv[token]
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self.vocab[index]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return "".join(tokens)
+
+    byte_tok = TransformersTokenizer(_ByteStopTokenizer())
+
+    # Excluded stop string starting with whitespace: "\n\n" is held until stop matches.
+    params = _sampling_params("\n\nUser", [1, 2], include_stop_str_in_output=False)
+    output, joined = _run(byte_tok, params, [[0], [1], [2]], tllm.FinishReason.STOP_WORDS)
+    assert output.text == "Hello"
+    assert joined == "Hello"
+
+    # Without a whitespace-leading stop string, "\n\n" is emitted immediately on its chunk.
+    params_plain = SamplingParams()
+    params_plain._stream_interval = 1
+    res = DetokenizedGenerationResultBase(0, params_plain, tokenizer=byte_tok, streaming=True)
+    res._handle_response(_response([0], False, tllm.FinishReason.NOT_FINISHED))
+    assert res.outputs[0].text_diff == "Hello"
+    res._handle_response(_response([1], False, tllm.FinishReason.NOT_FINISHED))
+    assert res.outputs[0].text_diff == "\n\n"
 
 
 def test_length_finish_flushes_held_bytes(tokenizer):

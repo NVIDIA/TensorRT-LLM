@@ -14,8 +14,9 @@
 # limitations under the License.
 
 import unittest
+from bisect import bisect_right
+from dataclasses import replace
 
-import pytest
 import torch
 from parameterized import parameterized
 from utils.util import (skip_blackwell_geforce, skip_pre_blackwell_unittest,
@@ -23,7 +24,10 @@ from utils.util import (skip_blackwell_geforce, skip_pre_blackwell_unittest,
 
 import tensorrt_llm
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import FP4GemmRunner
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings.internal.thop import BufferKind
 
 
 # Used by the (fp16 -> int4) quant layer + int4 gemm network.
@@ -318,7 +322,6 @@ class TestProfiling(unittest.TestCase):
     )
     @skip_pre_blackwell_unittest
     def test_fp4_quantize_gemm_torch_profiling(self, m: int, n: int, k: int):
-        pytest.skip("https://nvbugs/5100633")
         a = torch.randn([m, k], dtype=torch.float32)
         b = torch.randn([n, k], dtype=torch.float32)
         a_global_sf = (448 * 6) / a.abs().max().float()
@@ -326,9 +329,21 @@ class TestProfiling(unittest.TestCase):
         ab_global_sf = 1 / (a_global_sf * b_global_sf)
         ab_global_sf = ab_global_sf.cuda()
 
-        profiler = torch.classes.trtllm.FP4GemmRunner.get_instance(torch.half)
-        buckets = [1, 16, 32, 48, 64, 1024, 2048, 4096]
-        profiler.run_profile(n, k, buckets)
+        profiler = FP4GemmRunner(fp4_utils.FP4GemmType.W4A4_NVFP4_NVFP4,
+                                 BufferKind.DEFAULT, torch.half)
+        buckets = (1, 16, 32, 48, 64, 1024, 2048, 4096)
+        dynamic_spec = replace(profiler.tuning_config.dynamic_tensor_specs[0],
+                               gen_tuning_buckets=buckets,
+                               map_to_tuning_buckets=lambda num_tokens: buckets[
+                                   max(0,
+                                       bisect_right(buckets, num_tokens) - 1)])
+        self.assertEqual(dynamic_spec.map_to_tuning_buckets(m), {
+            1024: 1024,
+            512: 64,
+            7: 1,
+        }[m])
+        tuning_config = replace(profiler.tuning_config,
+                                dynamic_tensor_specs=(dynamic_spec, ))
 
         sf_vec_size = 16
         a_fp4, a_sf = torch.ops.trtllm.fp4_quantize(a.half().cuda(),
@@ -351,9 +366,16 @@ class TestProfiling(unittest.TestCase):
             a_fp4, b_fp4, a_sf, b_sf, ab_global_sf,
             fp4_utils.FP4GemmType.W4A4_NVFP4_NVFP4)
 
-        best_config_idx = profiler.get_best_config_id(m, n, k)
-        c_actual = profiler.run_gemm(a_fp4, b_fp4, a_sf, b_sf, ab_global_sf,
-                                     False, best_config_idx)
+        inputs = [a_fp4, b_fp4, a_sf, b_sf, ab_global_sf]
+        tuner = AutoTuner()
+        tuner.is_tuning_mode = True
+        operation = "test_fp4_quantize_gemm_torch_profiling"
+        selected_runner, best_config_idx = tuner.choose_one(
+            operation, [profiler], tuning_config, inputs)
+        self.assertGreater(
+            tuner.stats.tuned_op_profiled_configs.get(operation, 0), 0)
+        self.assertGreaterEqual(best_config_idx, 0)
+        c_actual = selected_runner(inputs, tactic=best_config_idx)
 
         torch.cuda.synchronize()
 

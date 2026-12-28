@@ -30,6 +30,8 @@ The PyTorch backend provides LoRA support, allowing you to:
 - Use LoRA with quantized models
 - Support both HuggingFace and NeMo LoRA formats
 
+**Limitation:** DoRA adapters are rejected at load time on the PyTorch backend, regardless of module type or adapter dtype.
+
 ## Basic Usage
 
 ### Single LoRA Adapter
@@ -102,20 +104,18 @@ outputs = llm.generate(
 
 ### LoRA with Quantization
 
+Load a pre-quantized FP8 checkpoint of the base model the adapter was trained on. The model's
+quantization is read from the checkpoint; use `KvCacheConfig` to select the KV-cache
+dtype separately. See [Quantization](quantization.md) for preparing a checkpoint.
+For FP8 base weights, [Routed-Expert MoE LoRA](#routed-expert-moe-lora) supports
+only per-tensor FP8; FP8 block-scale base weights are not supported.
+
 ```python
-from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.llmapi import KvCacheConfig
 
-# Configure quantization
-quant_config = QuantConfig(
-    quant_algo=QuantAlgo.FP8,
-    kv_cache_quant_algo=QuantAlgo.FP8
-)
-
-# LoRA works with quantized models
 llm = LLM(
-    model="/path/to/model",
-    quant_config=quant_config,
+    model="/path/to/fp8/model",
+    kv_cache_config=KvCacheConfig(dtype="fp8"),
     lora_config=lora_config
 )
 ```
@@ -138,7 +138,7 @@ backend; see [Routed-Expert MoE LoRA](#routed-expert-moe-lora).
 
 For routed-expert adapters, native FP8 is selected from the checkpoint's `float8_e4m3fn` dtype.
 All adapter matrices must have one dtype, and the rank, input dimension, and output dimension must be
-multiples of 16. DoRA is unsupported. Save the adapter matrices as BF16 or FP16 to use the compute-dtype
+multiples of 16. Save the adapter matrices as BF16 or FP16 to use the compute-dtype
 path instead.
 
 Native FP8 reduces adapter tensor storage from two bytes per element (BF16/FP16) to one byte. This
@@ -189,7 +189,6 @@ LoRA can be applied to the routed-expert projections of a Mixture-of-Experts (Mo
 | Execution modes | Eager and CUDA-graph capture/replay (see below). Both feed the same grouped-GEMM LoRA core. |
 | min-latency mode | Not supported with MoE LoRA. |
 | Alltoall (WideEP) | Not supported with MoE LoRA. |
-| DoRA on MoE modules | Not supported (and rejected at load time). |
 | `register_to_config` + `torch.compile` | Not supported with MoE LoRA. |
 
 #### Enabling routed-expert MoE LoRA

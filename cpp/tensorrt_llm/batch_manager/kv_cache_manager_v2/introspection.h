@@ -69,6 +69,9 @@ public:
     //! Only valid after completed discard release, when host fill workers have joined.
     static DiscardBackingBytes discardBackingBytes(KvCacheManager& manager);
 
+    //! Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).
+    static size_t gpuPhysicalBytes(KvCacheManager& manager);
+
     //! Sizes of the cache and Batch observer registries, without inspecting the registered objects.
     static std::pair<size_t, size_t> livingCacheAndBatchCounts(KvCacheManager const& manager);
 

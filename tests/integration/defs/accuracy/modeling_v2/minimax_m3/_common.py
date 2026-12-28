@@ -22,9 +22,9 @@ The deployment is the one the targets route (``models/minimax_m3/routing.py``): 
 (GB300, 4 or 8 ranks) or sm_107 (Rubin, 2, 4 or 8 ranks), tensor-parallel attention and experts, the MiniMax-M3 MSA
 sparse attention with the fused five-way QKV/index projection, an FP8 indexer and an NVFP4 KV cache.
 ``_MiniMaxM3Target`` runs GSM8K without speculation and with one-model Eagle3, where a chat-GSM8K acceptance probe
-also guards the drafter (accuracy alone does not notice a corrupted draft KV). On the sm_107 targets the run without
-speculation uses fullgraph piecewise prefill CUDA graphs, the context-server compile setup of the VR200 serving
-configs. Each target subclass sets only its TP size.
+also guards the drafter (accuracy alone does not notice a corrupted draft KV). The sm_103 TP4 target covers eager
+and fullgraph piecewise prefill with and without speculation. The sm_107 targets use fullgraph piecewise prefill
+without speculation. Each target subclass sets its TP size and selects the prefill mode.
 """
 
 import json
@@ -79,6 +79,27 @@ def _drain_spec_stats(llm):
         accepted += sd.get("numAcceptedTokens", 0)
         steps += sd.get("numRequestsWithDraftTokens", 0)
     return drafted, accepted, steps
+
+
+def check_chat_gsm8k_acceptance(llm, label: str, min_rate: float, min_length: float) -> None:
+    """Run 200 chat-templated GSM8K prompts and assert the speculative acceptance rate and length floors."""
+    from datasets import load_dataset
+
+    questions = [r["question"] for r in load_dataset(GSM8K.DATASET_DIR, "main", split="test")][:200]
+    prompts = [
+        llm.tokenizer.apply_chat_template(
+            [{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True
+        )
+        for q in questions
+    ]
+    _drain_spec_stats(llm)
+    llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
+    drafted, accepted, steps = _drain_spec_stats(llm)
+    assert steps > 0, "no speculative iterations recorded"
+    rate, length = accepted / drafted, 1 + accepted / steps
+    print(f"{label} chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}")
+    assert rate > min_rate, f"acceptance rate {rate:.3f} <= {min_rate}"
+    assert length > min_length, f"acceptance length {length:.3f} <= {min_length}"
 
 
 class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
@@ -140,28 +161,6 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
             if not eagle3:
                 return
-            from datasets import load_dataset
-
-            questions = [
-                r["question"] for r in load_dataset(GSM8K.DATASET_DIR, "main", split="test")
-            ][:200]
-            prompts = [
-                llm.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True
-                )
-                for q in questions
-            ]
-            _drain_spec_stats(llm)
-            llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
-            drafted, accepted, steps = _drain_spec_stats(llm)
-            assert steps > 0, "no speculative iterations recorded"
-            rate, length = accepted / drafted, 1 + accepted / steps
-            print(
-                f"MiniMax-M3 tp{self.TP} Eagle3 chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}"
-            )
-            assert rate > MIN_ACCEPTANCE_RATE, (
-                f"acceptance rate {rate:.3f} <= {MIN_ACCEPTANCE_RATE}"
-            )
-            assert length > MIN_ACCEPTANCE_LENGTH, (
-                f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}"
+            check_chat_gsm8k_acceptance(
+                llm, f"MiniMax-M3 tp{self.TP} Eagle3", MIN_ACCEPTANCE_RATE, MIN_ACCEPTANCE_LENGTH
             )

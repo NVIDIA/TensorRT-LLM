@@ -24,6 +24,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from test_common import cluster_env
 
+pytestmark = pytest.mark.cpu_only
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PERF_CLUSTER_ENV_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "cluster_env.py"
 

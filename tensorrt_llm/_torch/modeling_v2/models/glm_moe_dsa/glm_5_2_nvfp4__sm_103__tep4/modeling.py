@@ -38,6 +38,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import IndexerPrefillChunkMetadata
 from tensorrt_llm._torch.attention.backends.sparse.params import use_self_sampling_gvr
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -203,7 +204,8 @@ from .spec_worker import Glm52MTPEagleWorker
 def _build_step_args(md: TrtllmAttentionMetadata) -> dict:
     """Project the prepared metadata onto the batch state the context attention reads: the
     rope/KV append's per-sequence offsets and pool addressing, the prefill kernel's pool and
-    per-row KV windows."""
+    per-row KV windows, and the indexer's prefill chunks."""
+    uncached, host_uncached = _ctx_uncached_token_indptrs(md)
     return dict(
         num_contexts=md.num_contexts,
         num_ctx_tokens=md.num_ctx_tokens,
@@ -219,15 +221,54 @@ def _build_step_args(md: TrtllmAttentionMetadata) -> dict:
         cu_seqlen_ke=md.cu_seqlen_ke,
         primary_pool=md.kv_cache_manager.get_unique_primary_pool(),
         # The prefill rope kernel's and the dense-causal FMHA's per-request lengths.
-        ctx_uncached_token_indptr=md.ctx_uncached_token_indptr,
+        ctx_uncached_token_indptr=uncached,
         # Their host twins, which the engine fills first and copies to the device: the
         # prefill rope kernel's int32 operands are staged from these.
-        host_ctx_uncached_token_indptr=md.host_ctx_uncached_token_indptr,
+        host_ctx_uncached_token_indptr=host_uncached,
         host_ctx_cached_token_indptr=md.host_ctx_cached_token_indptr,
         num_ctx_cached_tokens=md.num_ctx_cached_tokens,
         seq_lens=md.seq_lens,
         seq_lens_cuda=md.seq_lens_cuda,
+        indexer_prefill_chunks=_indexer_prefill_chunks(md),
     )
+
+
+def _ctx_uncached_token_indptrs(md: TrtllmAttentionMetadata) -> tuple:
+    """The context requests' prefix sums over their uncached KV lengths, on the device and on the
+    host.
+
+    The engine prepares them with the cached-KV MLA metadata (`enable_context_mla_with_cached_kv`:
+    KV block reuse or chunked prefill). Without it no context request has a cached prefix, and the
+    DSA metadata's prefix sums over the KV lengths, which it prepares either way, are the uncached
+    ones."""
+    if md.enable_context_mla_with_cached_kv:
+        return md.ctx_uncached_token_indptr, md.host_ctx_uncached_token_indptr
+    return md.ctx_kv_indptr, md.host_ctx_kv_indptr
+
+
+def _indexer_prefill_chunks(md: TrtllmAttentionMetadata) -> list | None:
+    """The indexer's prefill chunks of the context batch: the engine's plan, or one chunk of the
+    whole batch where the engine plans none; None for a step without context requests.
+
+    The engine plans no chunks for a batch that fits one chunk when its MLA metadata carries no
+    cached KV, and runs one prefill pass instead: each query's KV window over the batch's first
+    `num_ctx_kv_tokens` keys, which the regular slot mappings (the full-KV ones then) address in
+    batch order. The one chunk is that pass."""
+    if not md.num_contexts:
+        return None
+    if md.indexer_prefill_chunks is not None:
+        return md.indexer_prefill_chunks
+    tc = md.num_ctx_tokens
+    return [
+        IndexerPrefillChunkMetadata(
+            cu_seqlen_ks=md.cu_seqlen_ks[:tc],
+            cu_seqlen_ke=md.cu_seqlen_ke[:tc],
+            token_start=0,
+            token_end=tc,
+            k_token_start=0,
+            k_token_end=md.num_ctx_kv_tokens,
+        )
+    ]
 
 
 _QUANT_MODE_FP8_KV = 128
@@ -5099,7 +5140,7 @@ class PrefillTarget:
                 # (`indexer_prefill_q_split`); the other ranks' top-k rows are gathered after
                 # the loop, as the engine's own indexer does.
                 q_split = getattr(md, "indexer_prefill_q_split", None)
-                for chunk in md.indexer_prefill_chunks:
+                for chunk in step["indexer_prefill_chunks"]:
                     n_k = chunk.k_token_end - chunk.k_token_start
                     if chunk.token_end <= chunk.token_start:
                         continue

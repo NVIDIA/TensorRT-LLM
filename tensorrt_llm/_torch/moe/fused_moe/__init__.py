@@ -15,8 +15,9 @@
 
 from .activation import (ACTIVATION_PAYLOAD, DEFAULT_MOE_ACTIVATION,
                          ActivationParamShape, MoEActivation,
-                         MoEActivationSupport, SimpleActivation, SiTuActivation,
-                         SwigluActivation, SwigluBiasActivation)
+                         MoEActivationSupport, Relu2Activation,
+                         SimpleActivation, SiTuActivation, SwigluActivation,
+                         SwigluBiasActivation)
 from .configurable_moe import ConfigurableMoE
 from .create_moe import (MoEImplClass, create_moe, resolve_moe_cls,
                          resolve_moe_impl)
@@ -68,6 +69,7 @@ __all__ = [
     "DEFAULT_MOE_ACTIVATION",
     "MoEActivation",
     "MoEActivationSupport",
+    "Relu2Activation",
     "SimpleActivation",
     "SiTuActivation",
     "SwigluActivation",

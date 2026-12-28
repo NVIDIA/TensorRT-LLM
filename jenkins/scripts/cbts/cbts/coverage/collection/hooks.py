@@ -46,6 +46,9 @@ class Hooks:
     def record_test_outcome(self, nodeid: Optional[str], outcome: str) -> None:
         """Record a test's pytest outcome for the merge-side completeness signal (outer pytest only)."""
 
+    def synchronize_multi_node(self, nodeid: str, phase: str) -> Optional[bool]:
+        """Fence and save persistent MGMN ranks; no-op for single-node collection."""
+
     def flush_coverage(self) -> Optional[str]:
         """Write this process's coverage now instead of waiting for the atexit save."""
 

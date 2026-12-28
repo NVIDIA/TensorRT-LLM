@@ -69,6 +69,11 @@ def _rank1_dies(rank, world_size):
     time.sleep(60)
 
 
+def _rank1_dies_peer_returns(rank: int, world_size: int) -> None:
+    if rank == 1:
+        os._exit(7)
+
+
 def _hang_forever(rank, world_size):
     time.sleep(3600)
 
@@ -147,10 +152,29 @@ def _assert_only_default_group(rank, world_size):
 # ---- tests ----
 
 
-def test_reuses_ranks_across_runs(tmp_path):
+def _check_cache_home(rank: int, world_size: int, expected: str | None) -> None:
+    assert os.environ.get("XDG_CACHE_HOME") == expected
+
+
+def _fail_on_rank_one(rank: int, world_size: int) -> None:
+    if rank == 1:
+        pytest.fail("rank one failed")
+
+
+def test_pytest_failure_reaches_parent() -> None:
+    with pytest.raises(WorkerPoolError, match="rank one failed"):
+        run_distributed(2, _fail_on_rank_one, dist_backend="gloo", timeout=_TIMEOUT)
+
+
+def test_reuses_ranks_across_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p = str(tmp_path / "pid")
     run_distributed(2, _write_pid, p, dist_backend="gloo", timeout=_TIMEOUT)
     first = _read_pids(p, 2)
+    cache = str(tmp_path / "next")
+    monkeypatch.setenv("XDG_CACHE_HOME", cache)
+    run_distributed(2, _check_cache_home, cache, dist_backend="gloo", timeout=_TIMEOUT)
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    run_distributed(2, _check_cache_home, None, dist_backend="gloo", timeout=_TIMEOUT)
     run_distributed(2, _allreduce_ok, 3, dist_backend="gloo", timeout=_TIMEOUT)
     run_distributed(2, _write_pid, p, dist_backend="gloo", timeout=_TIMEOUT)
     assert _read_pids(p, 2) == first
@@ -187,6 +211,12 @@ def test_dead_rank_is_detected():
     assert "rank 1: exited with code 7 without reporting" in str(exc_info.value)
 
 
+def test_dead_rank_is_detected_when_peer_succeeds() -> None:
+    with pytest.raises(WorkerPoolError) as exc_info:
+        run_distributed(2, _rank1_dies_peer_returns, dist_backend="gloo", timeout=_TIMEOUT)
+    assert "rank 1: exited with code 7 without reporting" in str(exc_info.value)
+
+
 def test_hung_test_hits_deadline():
     t0 = time.monotonic()
     with pytest.raises(WorkerPoolError, match="deadline reached"):
@@ -216,8 +246,6 @@ def test_lifetime_test_gives_fresh_ranks(tmp_path, monkeypatch):
 
 
 def test_lifetime_module_reuses_within_a_module_and_drains_at_its_end(tmp_path, monkeypatch):
-    from . import conftest
-
     monkeypatch.setenv("TRTLLM_TEST_VISUALGEN_POOL_LIFETIME", "module")
     p = str(tmp_path / "pid")
     run_distributed(2, _write_pid, p, dist_backend="gloo", timeout=_TIMEOUT)
@@ -225,14 +253,14 @@ def test_lifetime_module_reuses_within_a_module_and_drains_at_its_end(tmp_path, 
     run_distributed(2, _write_pid, p, dist_backend="gloo", timeout=_TIMEOUT)
     assert _read_pids(p, 2) == first
     assert pool_mod._POOLS
-    conftest.end_of_module()  # what the module-scoped fixture runs at teardown
+    pool_mod.end_of_module()  # what the module-scoped fixture runs at teardown
     assert not pool_mod._POOLS
     for pid in first:
         assert _pid_gone(pid)
     monkeypatch.setenv("TRTLLM_TEST_VISUALGEN_POOL_LIFETIME", "session")
     run_distributed(2, _write_pid, p, dist_backend="gloo", timeout=_TIMEOUT)
     assert pool_mod._POOLS
-    conftest.end_of_module()
+    pool_mod.end_of_module()
     assert pool_mod._POOLS  # session lifetime: untouched at module end
 
 

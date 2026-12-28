@@ -32,6 +32,7 @@ from tensorrt_llm._torch.utils import (
     ActType_TrtllmGen,
     Fp4QuantizedTensor,
     MxFp8QuantizedTensor,
+    is_torch_compiling,
 )
 
 from ..activation import materialize_activation_params, resolve_activation_support
@@ -68,6 +69,9 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
     #: pre-routed entry point).
     supports_prerouted_routing: bool = False
 
+    #: Enabled only on the DSpark V4.1 MXFP4 draft leaf.
+    sm103_draft_moe: bool = False
+
     #: The decode MoE engine's call state where the model declares its decode kernels (``decode_tuning``),
     #: created with the weights (``cache_derived_state``).
     decode_engine_state: torch.Tensor | None = None
@@ -86,6 +90,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         ``do_finalize`` (the tuned choice of the FP4 MoE op, whose decode-tuning key carries
         ``do_finalize``), or None when the shape is not tuned. A caller that routes the tokens itself
         builds the tables for this tactic's tile."""
+        from ....autotuner import AutoTuner
         from ....custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
 
         rp = extract_routing_params(self.routing_method)
@@ -104,6 +109,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             tune_max_num_tokens=self.max_num_tokens,
             use_dp=self.use_dp,
             decode_tuning=self.decode_tuning,
+            cute_fc2_rows=self.cute_fc2_rows,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
         )
         packed_hidden = self.w3_w1_weight.shape[-1]
 
@@ -130,7 +137,21 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             None,
             None,
         ]
-        return runner.lookup_tactic(inputs)
+        tactic = runner.lookup_tactic(inputs)
+        # An entry loaded from a tactic bundle is checked against its name on the op's first tuner lookup;
+        # until then its index is unchecked, so report it as not tuned yet.
+        cache = AutoTuner.get().profiling_cache
+        bundled_names = getattr(cache, "bundled_names", None)
+        if tactic is not None and bundled_names:
+            shapes = tuple(
+                t.size() if isinstance(t, torch.Tensor) else torch.Size((0,)) for t in inputs
+            )
+            key = cache.get_cache_key(
+                "trtllm::fp4_block_scale_moe_runner", runner, shapes, runner.tuning_config
+            )
+            if key in bundled_names:
+                return None
+        return tactic
 
     def _create_quant_method_weights(self) -> None:
         """Also promote SiTu's soft-caps to parameter slots the cubin indexes.
@@ -141,6 +162,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         why ``cache_derived_state`` below has to refill them. Runs before
         ``_check_configs``, which reads the slots back.
         """
+        for name in ("fc31_scale_c", "fc31_alpha", "fc2_alpha"):
+            self.register_parameter(name, None)
         super()._create_quant_method_weights()
         if self.is_situ_activation:
             self.act_alpha = nn.Parameter(self.act_alpha, requires_grad=False)
@@ -231,6 +254,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         workspace: dict | None = None,
     ) -> torch.Tensor | tuple:
         del workspace  # TRTLLMGen kernels allocate their own intermediates.
+        if not ctx.do_finalize and (is_torch_compiling() or torch.compiler.is_compiling()):
+            self.validate_compiled_unfinalized_output()
         k = prepare_kernel_inputs(self, ctx)
         prerouted = ctx.prerouted
         if prerouted is not None and not self.supports_prerouted_routing:
@@ -244,31 +269,35 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         # activation parameters (which reuse this storage; see create_weights).
         gemm1_alpha, gemm1_beta = self.act_alpha, self.act_beta
 
-        output1_scale_scalar = get_data_or_none(self, "fc31_scale_c")
-        output1_scale_gate_scalar = get_data_or_none(self, "fc31_alpha")
-        output2_scale_scalar = get_data_or_none(self, "fc2_alpha")
+        gemm1_weights, gemm1_weights_scale = self.w3_w1_weight, self.w3_w1_weight_scale
+        gemm2_weights, gemm2_weights_scale = self.w2_weight, self.w2_weight_scale
+        gemm1_bias = self.w3_w1_bias if self.bias else None
+        gemm2_bias = self.w2_bias if self.bias else None
+        output1_scale_scalar = self.fc31_scale_c
+        output1_scale_gate_scalar = self.fc31_alpha
+        output2_scale_scalar = self.fc2_alpha
         # Dynamic EP: the weights hold every expert; calls without tables run the static range.
         local_offset, local_count = self.slot_start, self.expert_size_per_partition
         dynamic_ep = getattr(self, "dynamic_ep", None)
-        dynamic_kwargs = {}
+        dynamic_experts = 0
         if dynamic_ep is not None:
             local_offset, local_count = dynamic_ep[0], dynamic_ep[1]
-            dynamic_kwargs = {"dynamic_experts": self.expert_size_per_partition}
+            dynamic_experts = self.expert_size_per_partition
 
         outputs = self.op_backend.run_fp4_block_scale_moe(
             k.router_logits,
             k.routing_bias,
             k.x,
             k.x_sf,
-            self.w3_w1_weight,
-            self.w3_w1_weight_scale,
-            self.w3_w1_bias if self.bias else None,
+            gemm1_weights,
+            gemm1_weights_scale,
+            gemm1_bias,
             gemm1_alpha,
             gemm1_beta,
             self.act_clamp,
-            self.w2_weight,
-            self.w2_weight_scale,
-            self.w2_bias if self.bias else None,
+            gemm2_weights,
+            gemm2_weights_scale,
+            gemm2_bias,
             output1_scale_scalar,
             output1_scale_gate_scalar,
             output2_scale_scalar,
@@ -301,7 +330,9 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             decode_spare_sms=self._concurrent_sm_reserve,
             routing_tables=ctx.routing_tables,
             cute_fc2_rows=self.cute_fc2_rows,
-            **dynamic_kwargs,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
+            dynamic_experts=dynamic_experts,
+            sm103_draft_moe=self.sm103_draft_moe,
         )
 
         if not k.do_finalize:
@@ -327,6 +358,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
 
         # When output is provided, use it directly as the result
         final_hidden_states = k.moe_output if k.moe_output is not None else outputs
+        assert isinstance(final_hidden_states, torch.Tensor)
         # Slice output if it was padded (only needed when moe_output is not provided)
         if k.moe_output is None and final_hidden_states.shape[1] > self.hidden_size:
             final_hidden_states = final_hidden_states[:, : self.hidden_size].contiguous()
@@ -339,12 +371,14 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
     supports_gptoss_style = True
 
     def supports_unfinalized_output(self) -> bool:
-        """The NVFP4 runner honors ``do_finalize=False``.
+        """Only eager calls can consume the runtime layout of the NVFP4 FC2 rows."""
+        return not (is_torch_compiling() or torch.compiler.is_compiling())
 
-        Declared here rather than on the family base: the MXFP4 siblings call
-        runners without a ``do_finalize`` parameter, which finalize regardless.
-        """
-        return True
+    def validate_compiled_unfinalized_output(self) -> None:
+        raise NotImplementedError(
+            "Unfinalized packed NVFP4 MoE is eager-only. The runtime tactic and routing "
+            "determine the FC2 layout. Use do_finalize=True or disable torch.compile."
+        )
 
     # Group size of the ``Bmm_E2m1_E2m1E2m1_..._siTuGlu_*`` cubins. Whether a
     # leaf may reach them is ``supports_situ``, declared on the leaf because it
@@ -360,7 +394,7 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
         """
         return NVFP4TRTLLMGenFusedMoEMethod.scaling_vector_size
 
-    def _get_quant_method(self) -> object:
+    def _get_quant_method(self) -> NVFP4TRTLLMGenFusedMoEBaseMethod:
         # SiTu fills the act_alpha/act_beta slots from create_weights, which
         # runs after this, so keying off the tensor would make the method
         # depend on *when* it is asked for.

@@ -26,16 +26,17 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from utils.sleep import V2SleepWorkerExtension, assert_v2_gpu_pool_bytes
 
+from tensorrt_llm import LLM
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestAdmissionState,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.virtual_memory import RestoreMode
-from tensorrt_llm.executor.ray.executor import RayExecutor
 from tensorrt_llm.executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import EngineDeadError
+from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 from tensorrt_llm.llmapi.utils import AsyncQueue
@@ -318,7 +319,7 @@ def test_failed_memory_group_fails_health_and_pending_results(workers_present: b
     if not workers_present:
         executor.workers = None
     try:
-        with patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill:
+        with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill:
             executor._fail_memory_group()
             executor._fail_memory_group()
         assert not executor.check_health()
@@ -355,7 +356,7 @@ def test_closed_result_queue_does_not_prevent_group_shutdown() -> None:
     executor._results[1] = SimpleNamespace(queue=asyncio.run(make_queue()).sync_q)
     live_queue = Queue()
     executor._results[2] = SimpleNamespace(queue=live_queue)
-    with patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill:
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill:
         executor._fail_memory_group()
     assert executor._memory_control_failed
     assert kill.call_count == 2
@@ -384,8 +385,11 @@ async def test_post_dispatch_value_error_reports_dead_group(async_control: bool)
             failed.set_exception(error)
             worker.sleep.remote.return_value = failed
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=[[None, None], error]),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get",
+            side_effect=[[None, None], error],
+        ),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(EngineDeadError) as caught,
     ):
         if async_control:
@@ -443,8 +447,8 @@ def test_ray_pending_call_interruption_before_dispatch_keeps_group_alive(
     executor = _make_executor()
     del executor._wait_for_pending_calls
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=error),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=error),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(error),
     ):
         executor.sleep(["kv_cache"])
@@ -464,7 +468,7 @@ async def test_ray_pending_call_cancellation_before_dispatch_keeps_group_alive()
     pending = [loop.create_future() for _ in executor.workers]
     for worker, ready in zip(executor.workers, pending):
         worker.wait_for_pending_calls.remote.return_value = ready
-    with patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill:
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill:
         task = asyncio.create_task(executor.sleep_async(["kv_cache"]))
         await asyncio.sleep(0)
         assert executor._memory_operation_active == "parking"
@@ -499,8 +503,8 @@ def test_ray_explicit_sleep_validates_all_ranks_before_sleep(failure_stage: str 
         return [None] * len(refs)
 
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=get),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=get),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
     ):
         if failure_stage is not None:
             expected_error = EngineDeadError if failure_stage == "sleep" else ValueError
@@ -542,8 +546,8 @@ async def test_ray_async_sleep_waits_for_all_preflight_results(failure_stage: st
         worker.sleep.remote.side_effect = start_sleep
 
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get") as blocking_get,
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get") as blocking_get,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
     ):
         task = asyncio.create_task(executor.sleep_async(["kv_cache"]))
         try:
@@ -635,8 +639,8 @@ async def test_ray_wakeup_validation_does_not_fail_group(
 
     with (
         patch("tensorrt_llm.executor.ray.gpu_worker.TorchLlmArgs", _Args),
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=get),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=get),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(error_type),
     ):
         if async_control:
@@ -696,10 +700,10 @@ async def test_ray_missing_backup_tier_does_not_fail_group(
     with (
         patch("tensorrt_llm.executor.ray.gpu_worker.TorchLlmArgs", _Args),
         patch(
-            "tensorrt_llm.executor.ray.executor.ray.get",
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get",
             side_effect=lambda refs, **kwargs: [ref.result() for ref in refs],
         ),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(ValueError, match="nonzero HOST or DISK cache tier"),
     ):
         if async_control:
@@ -744,7 +748,7 @@ def test_ray_sleep_rpc_cannot_bypass_explicit_coordination(non_block, rank_optio
     executor = _make_executor()
     with (
         patch.object(executor, "_collective_rpc_refs") as dispatch,
-        patch("tensorrt_llm.executor.ray.executor.ray.get") as get,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get") as get,
         pytest.raises(ValueError, match="Use LLM.release"),
     ):
         executor.collective_rpc("sleep", args=(["kv_cache"],), non_block=non_block, **rank_options)
@@ -769,7 +773,9 @@ def test_ray_generic_rpc_preserves_non_blocking_behavior(non_block: bool) -> Non
     executor = _make_executor()
     refs = [worker.get_memory_status.remote.return_value for worker in executor.workers]
     replies = [{"state": "running"}, {"state": "running"}]
-    with patch("tensorrt_llm.executor.ray.executor.ray.get", return_value=replies) as get:
+    with patch(
+        "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", return_value=replies
+    ) as get:
         result = executor.collective_rpc("get_memory_status", non_block=non_block)
     assert result == (refs if non_block else replies)
     if non_block:
@@ -788,8 +794,13 @@ def test_ray_status_polling_during_memory_transition(method, non_block, rank_opt
     executor._memory_parked_tags = {"model"}
     with (
         executor._memory_operation(method),
-        patch("tensorrt_llm.executor.ray.executor.ray.put", side_effect=lambda value: value),
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=lambda refs: refs),
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.put",
+            side_effect=lambda value: value,
+        ),
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=lambda refs: refs
+        ),
     ):
         result = executor.collective_rpc("get_memory_status", non_block=non_block, **rank_options)
         assert result == [
@@ -806,8 +817,10 @@ def test_ray_sleep_completion_does_not_time_out_request_drain() -> None:
     validation = [worker.validate_sleep.remote.return_value for worker in executor.workers]
     release = [worker.sleep.remote.return_value for worker in executor.workers]
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", return_value=[None, None]) as get,
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", return_value=[None, None]
+        ) as get,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
     ):
         executor.sleep(["kv_cache"])
     assert get.call_args_list == [call(validation, timeout=300.0), call(release, timeout=None)]
@@ -821,7 +834,7 @@ async def test_ray_generic_async_rpc_preserves_rank_selection() -> None:
     reply = asyncio.get_running_loop().create_future()
     reply.set_result({"state": "running"})
     executor.workers[1].get_memory_status.remote.return_value = reply
-    with patch("tensorrt_llm.executor.ray.executor.ray.get") as get:
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get") as get:
         result = await executor.collective_rpc_async("get_memory_status", target_ranks=[1])
     assert result == [{"state": "running"}]
     get.assert_not_called()
@@ -849,9 +862,10 @@ def test_ray_partial_memory_failure_blocks_all_entrypoints(method: str, failure_
     executor.rpc_client = MagicMock()
     executor._get_logprob_params = MagicMock()
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=get),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=get),
         patch(
-            "tensorrt_llm.executor.ray.executor.ray.kill", side_effect=RuntimeError("unreachable")
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill",
+            side_effect=RuntimeError("unreachable"),
         ) as kill,
         pytest.raises(RuntimeError, match="capacity failure"),
     ):
@@ -868,16 +882,25 @@ def test_ray_partial_memory_failure_blocks_all_entrypoints(method: str, failure_
             operation()
     executor.rpc_client.submit.assert_not_called()
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.put", side_effect=lambda value: value),
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=lambda refs: refs),
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.put",
+            side_effect=lambda value: value,
+        ),
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=lambda refs: refs
+        ),
     ):
-        assert executor.collective_rpc("get_memory_status") == [
-            {"state": "failed", "parked_tags": []},
-            {"state": "failed", "parked_tags": []},
+        failed = {"state": "failed", "parked_tags": [], "failure_reason": "sleep_wakeup"}
+        assert executor.collective_rpc("get_memory_status") == [failed, failed]
+        assert executor.collective_rpc("get_memory_status", target_ranks=0, non_block=True) == [
+            failed
         ]
-        assert (
-            len(executor.collective_rpc("get_memory_status", target_ranks=0, non_block=True)) == 1
-        )
+        llm = object.__new__(LLM)
+        llm.shutdown = MagicMock()
+        llm.args = _Args()
+        llm._encode_only = False
+        llm._executor = executor
+        assert llm.get_memory_status().model_dump(mode="json") == failed
 
 
 @pytest.mark.asyncio
@@ -912,8 +935,10 @@ async def test_ray_memory_completion_gates_dispatch(
             return pending[rank]
 
         getattr(worker, method).remote.side_effect = dispatch
-    monkeypatch.setattr("tensorrt_llm.executor.ray.executor._MEMORY_OPERATION_TIMEOUT_S", 0.2)
-    with patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill:
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.ray_executor._MEMORY_OPERATION_TIMEOUT_S", 0.2
+    )
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill:
         task = asyncio.create_task(executor._run_memory_operation_async(method, (["kv_cache"],)))
         await asyncio.wait_for(started.wait(), timeout=5)
         pending[0].set_result(None)
@@ -929,7 +954,7 @@ async def test_ray_memory_completion_gates_dispatch(
             reply.set_result(value)
             return reply
 
-        with patch("tensorrt_llm.executor.ray.executor.ray.put", side_effect=put):
+        with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.put", side_effect=put):
             statuses = await executor.collective_rpc_async("get_memory_status", target_ranks=[1])
         assert statuses == [
             {"state": "parking" if method == "sleep" else "waking", "parked_tags": []}
@@ -1039,8 +1064,8 @@ async def test_ray_single_worker_failure_checks_admission(
         worker.get_memory_status.remote.side_effect = get_status
 
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=get),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", side_effect=get),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(RuntimeError, match="memory operation failed"),
     ):
         if async_control:
@@ -1100,8 +1125,10 @@ async def test_ray_single_worker_recovery_query_stays_closed(
         return status
 
     worker.get_memory_status.remote.side_effect = get_status
-    monkeypatch.setattr("tensorrt_llm.executor.ray.executor._MEMORY_OPERATION_TIMEOUT_S", 0.2)
-    with patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill:
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.ray_executor._MEMORY_OPERATION_TIMEOUT_S", 0.2
+    )
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill:
         task = asyncio.create_task(executor._run_memory_operation_async("wakeup", (["kv_cache"],)))
         await asyncio.wait_for(querying.wait(), timeout=5)
         with pytest.raises(RuntimeError, match="in progress"):
@@ -1152,7 +1179,7 @@ async def test_ray_async_memory_timeout_closes_group(
 
     method = "wakeup" if failure_stage.endswith("wakeup") else "sleep"
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(timeout_type, match="memory operation timed out"),
     ):
         await executor._run_memory_operation_async(method, (["kv_cache"],))
@@ -1224,7 +1251,7 @@ def test_ray_partial_resume_keeps_submission_closed() -> None:
     request = MagicMock(prompt_adapter_request=None, id=1)
     executor.rpc_client = MagicMock()
     executor._get_logprob_params = MagicMock()
-    with patch("tensorrt_llm.executor.ray.executor.ray.get", return_value=[None, None]):
+    with patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.get", return_value=[None, None]):
         executor.sleep(["kv_cache", "model"])
         for remaining in ({"kv_cache", "model"}, {"kv_cache"}):
             assert executor._memory_parked_tags == remaining
@@ -1245,8 +1272,11 @@ def test_ray_sync_interruption_closes_group(error: type[BaseException]) -> None:
     """Interrupting an already dispatched operation must not reopen admission."""
     executor = _make_executor()
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=[[None, None], error]),
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch(
+            "tensorrt_llm.llmapi.engine_client.ray_executor.ray.get",
+            side_effect=[[None, None], error],
+        ),
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(error),
     ):
         executor.collective_rpc("wakeup", (["kv_cache"],))
@@ -1273,7 +1303,7 @@ async def test_ray_async_interruption_after_partial_dispatch_closes_group() -> N
     executor.workers[0].wakeup.remote.return_value = pending
     executor.workers[1].wakeup.remote.side_effect = DispatchInterrupted
     with (
-        patch("tensorrt_llm.executor.ray.executor.ray.kill") as kill,
+        patch("tensorrt_llm.llmapi.engine_client.ray_executor.ray.kill") as kill,
         pytest.raises(DispatchInterrupted),
     ):
         await executor._run_memory_operation_async("wakeup", (["kv_cache"],))
@@ -1326,3 +1356,40 @@ def test_v2_gpu_pool_bytes_requires_one_reply_per_rank(replies: list[tuple[int, 
 
 def test_v2_gpu_pool_bytes_accepts_reordered_replies() -> None:
     assert_v2_gpu_pool_bytes([(1, 2048), (0, 1024)], {0: 1024, 1: 2048})
+
+
+def test_ray_executor_legacy_shim_identity_and_warning() -> None:
+    import importlib
+    import sys
+    import warnings
+
+    shim_name = "tensorrt_llm.executor.ray.executor"
+    ray_pkg = importlib.import_module("tensorrt_llm.executor.ray")
+    had_mod = shim_name in sys.modules
+    saved_mod = sys.modules.pop(shim_name, None)
+    had_attr = "executor" in vars(ray_pkg)
+    saved_attr = vars(ray_pkg).pop("executor", None)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            shim = importlib.import_module(shim_name)
+        assert shim.RayExecutor is RayExecutor
+        msgs = [
+            str(r.message)
+            for r in caught
+            if issubclass(r.category, FutureWarning)
+            and str(r.message).startswith(f"{shim_name} has moved to ")
+        ]
+        assert msgs == [
+            f"{shim_name} has moved to tensorrt_llm.llmapi.engine_client.ray_executor "
+            "and will be removed in the future."
+        ]
+    finally:
+        if had_mod:
+            sys.modules[shim_name] = saved_mod
+        else:
+            sys.modules.pop(shim_name, None)
+        if had_attr:
+            vars(ray_pkg)["executor"] = saved_attr
+        else:
+            vars(ray_pkg).pop("executor", None)

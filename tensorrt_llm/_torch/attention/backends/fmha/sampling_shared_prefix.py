@@ -72,6 +72,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -86,6 +87,7 @@ from .flash_attn4_kernels import (
 )
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib
 from .shared_prefix_fa4 import (
     Fa4Prefix,
     Fa4Tail,
@@ -101,6 +103,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "sampling_shared_prefix"
 """Registry name."""
@@ -142,7 +145,7 @@ def _table_rows(metadata: "TrtllmAttentionMetadata", num_rows: int) -> torch.Ten
 
     The V2 manager keeps the table indexed by the request's slot in its index mapper.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     request_ids = metadata.request_ids
     if request_ids is None or len(request_ids) < num_rows:
         raise RuntimeError(f"{LIB_NAME}: the batch's request ids are required with KV manager V2.")
@@ -678,7 +681,7 @@ class _StepBuffers:
             shared=shared,
             empty=empty,
             staging=staging,
-            copied=torch.cuda.Event(),
+            copied=host_completion_event("fence"),
         )
 
     def upload(self, grouping: _Grouping) -> None:
@@ -1018,6 +1021,7 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
         )
 
 
+@fmha_lib(LIB_NAME)
 class SamplingSharedPrefixFmha(PhasedFmha):
     """Generation-phase library for n-sample requests; see the module docstring."""
 
@@ -1047,17 +1051,25 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         self._pool_views: dict[int, torch.Tensor] = {}
         # (pool index, scale, divisor) of this layer; fixed for the manager lifetime.
         self._layout: Optional[tuple[int, int, int]] = None
-        # The KV-cache manager the cached pool views and layout belong to. The
-        # executor replaces the manager after memory estimation, and CUDA graph
-        # warmup runs this library with the estimation manager first.
+        # The KV-cache manager and pool generation the cached pool views and
+        # layout belong to. After memory estimation the executor either replaces
+        # the manager or expands its pools in place, and CUDA graph warmup runs
+        # this library with the estimation pool first.
         self._manager_ref: Optional[weakref.ref] = None
+        self._pool_generation: int = -1
 
     def _bind_manager(self, metadata: "TrtllmAttentionMetadata") -> None:
         manager = metadata.kv_cache_manager
-        if self._manager_ref is None or self._manager_ref() is not manager:
+        generation = getattr(manager, "pool_generation", 0)
+        if (
+            self._manager_ref is None
+            or self._manager_ref() is not manager
+            or self._pool_generation != generation
+        ):
             self._pool_views.clear()
             self._layout = None
             self._manager_ref = weakref.ref(manager)
+            self._pool_generation = generation
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:

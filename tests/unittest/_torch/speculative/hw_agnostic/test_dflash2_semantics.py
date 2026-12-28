@@ -5,9 +5,10 @@
 Covers the per-sublayer convolutions and the pairwise candidate selector
 against nested-loop oracles, the config/weight contract of the released
 drafter (incoai/Qwen3.8-27B-DFlash2), and the no-regression property that a
-checkpoint without the DFlash 2 fields resolves to plain DFlash. The tiny
-end-to-end block-decode parity test needs CUDA + flash_attn and is
-skip-guarded.
+checkpoint without the DFlash 2 fields resolves to plain DFlash. Also covers
+drafters whose hidden_size differs from target_hidden_size (usually narrower),
+with input/output adapters and the LM head with output_adapter folded in. The
+tiny end-to-end block-decode tests need CUDA + flash_attn and are skip-guarded.
 """
 
 from types import SimpleNamespace
@@ -1171,3 +1172,444 @@ def test_dflash2_block_decode_matches_reference_oracle():
         f"negative control failed: the conv-free oracle is too close "
         f"({no_conv_diff} vs {conv_diff}) -- the convolutions may not be applied"
     )
+
+
+# ---------------------------------------------------------------------------
+# Drafter of another width than the target (usually narrower), with input/output adapters
+# ---------------------------------------------------------------------------
+
+TARGET_HIDDEN = 2 * TINY["hidden_size"]
+# A target narrower than the drafter.
+NARROW_TARGET_HIDDEN = TINY["hidden_size"] // 2
+
+
+def _narrow_config(dflash2: bool = False, target_hidden: int = TARGET_HIDDEN):
+    config = _tiny_config(dflash2)
+    config.target_hidden_size = target_hidden
+    return config
+
+
+def _narrow_weights(seed=11, target_hidden: int = TARGET_HIDDEN):
+    generator = torch.Generator().manual_seed(seed)
+
+    def rnd(*shape):
+        return (torch.randn(*shape, generator=generator) * 0.05).to(torch.bfloat16)
+
+    hidden = TINY["hidden_size"]
+    return {
+        **_tiny_weights(False),
+        "fc.weight": rnd(hidden, target_hidden * NUM_CAPTURE),
+        # Stored in FP32 so the BF16 drafter has to convert them.
+        "input_adapter.weight": rnd(hidden, target_hidden).float(),
+        "output_adapter.weight": rnd(target_hidden, hidden).float(),
+    }
+
+
+def _narrow_drafter(dflash2: bool = False, cls=DFlashForCausalLM, target_hidden=TARGET_HIDDEN):
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    config = _narrow_config(dflash2, target_hidden)
+    return cls(ModelConfig(pretrained_config=config, attn_backend="TRTLLM"))
+
+
+class _DFlashSubclass(DFlashForCausalLM):
+    """Stands for the DSpark, LiLiCorr and Laguna drafters, which subclass DFlashForCausalLM."""
+
+
+class _MultimodalTargetConfig:
+    """A multimodal target config, which keeps hidden_size only in its text config."""
+
+    def __init__(self, hidden_size):
+        self.text_config = SimpleNamespace(hidden_size=hidden_size)
+
+    def get_text_config(self):
+        return self.text_config
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text_target", "multimodal_target"])
+@pytest.mark.parametrize(
+    "narrow_config, target_hidden, match",
+    [
+        (True, TARGET_HIDDEN, None),
+        (True, TARGET_HIDDEN + 64, f"target_hidden_size={TARGET_HIDDEN}"),
+        (False, TARGET_HIDDEN, "its config has no target_hidden_size"),
+    ],
+    ids=["matching_target", "declared_for_another_target", "undeclared_narrow"],
+)
+def test_narrow_drafter_for_another_target_width_is_rejected(
+    monkeypatch, multimodal, narrow_config, target_hidden, match
+):
+    from tensorrt_llm._torch.models import modeling_dflash
+
+    # Stands in for the drafter build, which needs a GPU.
+    monkeypatch.setattr(modeling_dflash, "DFlashForCausalLM", lambda *args, **kwargs: "built")
+    target_config = (
+        _MultimodalTargetConfig(target_hidden)
+        if multimodal
+        else SimpleNamespace(hidden_size=target_hidden)
+    )
+    target = SimpleNamespace(
+        pretrained_config=target_config, spec_config=SimpleNamespace(attention_backend="AUTO")
+    )
+    config = _narrow_config() if narrow_config else _tiny_config(False)
+    draft = SimpleNamespace(pretrained_config=config)
+    if match is None:
+        assert modeling_dflash._build_dflash_draft(target, draft, None, None) == "built"
+        return
+    with pytest.raises(ValueError, match=match):
+        modeling_dflash._build_dflash_draft(target, draft, None, None)
+
+
+def _weights_check_wrapper(narrow: bool = True):
+    """A drafter shell whose load_weights runs the width checks without a GPU.
+
+    load_weights rejects bad widths before it builds anything on the GPU.
+    """
+    wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.config = _narrow_config() if narrow else _tiny_config(False)
+    wrapper.target_hidden_size = TARGET_HIDDEN if narrow else TINY["hidden_size"]
+    wrapper.target_layer_ids = RELEASED_DFLASH_CONFIG["target_layer_ids"]
+    wrapper._is_dflash2 = False
+    return wrapper
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "key, transform",
+    [
+        ("input_adapter.weight", None),
+        ("output_adapter.weight", torch.Tensor.t),
+        ("fc.weight", lambda w: w[:, :TARGET_HIDDEN]),
+        ("fc.weight", torch.Tensor.flatten),
+    ],
+    ids=[
+        "missing_input_adapter",
+        "transposed_output_adapter",
+        "fc_for_one_capture_layer",
+        "fc_of_rank_one",
+    ],
+)
+def test_narrow_checkpoint_needs_matching_widths(key, transform):
+    """Without the check, the adapters or fc would be missing or wrongly shaped at draft time."""
+    weights = _narrow_weights()
+    if transform is None:
+        del weights[key]
+    else:
+        weights[key] = transform(weights[key])
+    with pytest.raises(ValueError, match=f"needs {key}"):
+        _weights_check_wrapper().load_weights(weights)
+
+
+@pytest.mark.cpu_only
+def test_adapters_with_a_full_width_config_are_rejected():
+    """The backbone loader would otherwise drop the adapters without a message."""
+    weights = _narrow_weights()
+    weights["fc.weight"] = _tiny_weights(False)["fc.weight"]
+    with pytest.raises(ValueError, match="declares the target's width"):
+        _weights_check_wrapper(narrow=False).load_weights(weights)
+
+
+@pytest.mark.cpu_only
+def test_adapter_bias_is_rejected():
+    """The adapters are bias-free, so the backbone loader would drop a bias without a message."""
+    weights = _narrow_weights()
+    weights["input_adapter.bias"] = torch.zeros(TINY["hidden_size"], dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=r"bias-free.*input_adapter\.bias"):
+        _weights_check_wrapper().load_weights(weights)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash2", "subclass"],
+)
+def test_narrow_config_on_a_drafter_variant_is_rejected(dflash2, cls):
+    """Rejected before the backbone is built, so no GPU is needed."""
+    with pytest.raises(NotImplementedError, match="supported only for generic DFlash"):
+        _narrow_drafter(dflash2, cls)
+
+
+@needs_gpu
+@pytest.mark.parametrize("target_hidden", [TINY["hidden_size"], None], ids=["equal", "null"])
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(False, DFlashForCausalLM), (True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash", "dflash2", "subclass"],
+)
+def test_target_width_of_the_drafter_builds_no_adapters(dflash2, cls, target_hidden):
+    """SpecForge writes target_hidden_size even when it equals hidden_size."""
+    drafter = _narrow_drafter(dflash2, cls, target_hidden=target_hidden)
+    assert drafter.target_hidden_size == TINY["hidden_size"]
+    assert drafter.input_adapter is None
+    assert drafter.output_adapter is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target_hidden", [0, -TINY["hidden_size"]], ids=["zero", "negative"])
+def test_non_positive_target_hidden_size_is_rejected(target_hidden):
+    """Rejected before the backbone is built, so no GPU is needed."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    config = _tiny_config(False)
+    config.target_hidden_size = target_hidden
+    with pytest.raises(ValueError, match="must be positive"):
+        DFlashForCausalLM(ModelConfig(pretrained_config=config, attn_backend="TRTLLM"))
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "target_hidden", [TARGET_HIDDEN, NARROW_TARGET_HIDDEN], ids=["narrow_drafter", "wider_drafter"]
+)
+def test_block_decode_adapts_in_and_out_of_the_target_width(target_hidden):
+    """input_adapter runs before the first layer and output_adapter after the final norm."""
+    weights = _narrow_weights(target_hidden=target_hidden)
+    drafter = _narrow_drafter(target_hidden=target_hidden).to("cuda")
+    drafter.load_weights(dict(weights))
+    # The checkpoint stores the adapters in FP32; the drafter runs them in its BF16.
+    assert drafter.input_adapter.weight.dtype == torch.bfloat16
+    assert drafter.output_adapter.weight.dtype == torch.bfloat16
+
+    generator = torch.Generator().manual_seed(42)
+    captured = torch.randn(CTX_LEN, target_hidden * NUM_CAPTURE, generator=generator) * 0.5
+    noise_embedding = torch.randn(BLOCK, target_hidden, generator=generator) * 0.5
+
+    out = _run_block_decode(drafter, captured, noise_embedding)
+
+    # The reference applies the checkpoint's adapter weights, not the drafter's copies.
+    input_weight, output_weight = (
+        weights[f"{name}.weight"].to("cuda", torch.bfloat16)
+        for name in ("input_adapter", "output_adapter")
+    )
+    drafter.input_adapter = drafter.output_adapter = None
+    with torch.no_grad():
+        adapted = F.linear(noise_embedding.to("cuda", torch.bfloat16), input_weight)
+        inner = _run_block_decode(drafter, captured, adapted.float().cpu())
+        expected = F.linear(inner.to("cuda", torch.bfloat16), output_weight).float().cpu()
+
+    assert out.shape == (BLOCK, target_hidden)
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+
+
+# A vocabulary that the fold covers in several chunks, the last one partial.
+FOLD_VOCAB = 100
+FOLD_ROWS = 32
+
+
+def _fold_shell(
+    monkeypatch: pytest.MonkeyPatch, target_hidden: int = TARGET_HIDDEN, device: str = "cpu"
+) -> DFlashForCausalLM:
+    """A drafter without its backbone, with a one-rank mapping and a BF16 LM head of the target."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(DFlashForCausalLM, "_FOLD_ROWS", FOLD_ROWS)
+    monkeypatch.delenv("TRTLLM_DFLASH_FOLD_LM_HEAD", raising=False)
+    generator = torch.Generator().manual_seed(5)
+    hidden = TINY["hidden_size"]
+    shell = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    torch.nn.Module.__init__(shell)
+    shell.config = SimpleNamespace(hidden_size=hidden)
+    shell.model_config = SimpleNamespace(mapping=Mapping())
+    shell.target_hidden_size = target_hidden
+    shell._folded_lm_head = None
+    shell.draft_model_full = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
+    shell.output_adapter = torch.nn.Linear(hidden, target_hidden, bias=False, dtype=torch.bfloat16)
+    shell.lm_head = LMHead(FOLD_VOCAB, target_hidden, dtype=torch.bfloat16)
+    with torch.no_grad():
+        shell.output_adapter.weight.copy_(torch.randn(target_hidden, hidden, generator=generator))
+        shell.lm_head.weight.copy_(torch.randn(FOLD_VOCAB, target_hidden, generator=generator))
+    return shell.to(device)
+
+
+def _fold(shell: DFlashForCausalLM) -> None:
+    """What loading does: connect the drafter to the target, then run the post-load hook."""
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=shell.lm_head)
+    shell.load_weights_from_target_model(target)
+    shell.post_load_weights()
+
+
+def _folded_reference(shell: DFlashForCausalLM) -> torch.Tensor:
+    return shell.lm_head.weight.float() @ shell.output_adapter.weight.float()
+
+
+@pytest.mark.cpu_only
+def test_output_adapter_folds_into_the_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folded head gives lm_head(output_adapter(h)) in one GEMM that reads hidden_size."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    assert folded is not shell.lm_head
+    assert tuple(folded.weight.shape) == (FOLD_VOCAB, TINY["hidden_size"])
+    # Not a submodule, so checkpoint loading and refit do not look for its weight.
+    assert all(module is not folded for module in shell.modules())
+    # FP32 product, rounded once to BF16.
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_follows_a_refit_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Captured CUDA graphs read the folded weight, so a refit refills the same tensor."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    address = folded.weight.data_ptr()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    # A refit updates the weights in place and runs the post-load hooks.
+    shell.post_load_weights()
+    assert shell.draft_lm_head is folded
+    assert folded.weight.data_ptr() == address
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second hookup to the target keeps the folded head that captured CUDA graphs read."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    address = folded.weight.data_ptr()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    _fold(shell)
+    assert shell.draft_lm_head is folded
+    assert folded.weight.data_ptr() == address
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_is_rebuilt_for_a_head_that_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hookup to a head with another output dtype makes a new folded head."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16, output_dtype=torch.float32)
+    with torch.no_grad():
+        head.weight.copy_(shell.lm_head.weight)
+    shell.lm_head = head
+    _fold(shell)
+    assert shell.draft_lm_head is not folded
+    assert shell.draft_lm_head.output_dtype is torch.float32
+    torch.testing.assert_close(
+        shell.draft_lm_head.weight, _folded_reference(shell).to(torch.bfloat16)
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "opted_out",
+        "wider_drafter",
+        "tp2",
+        "attention_dp",
+        "fp16_head",
+        "fp16_output_adapter",
+        "quantized_head",
+        "not_an_lm_head",
+        "lm_head_bias",
+        "lm_head_lora",
+        "locality_domain_shards",
+        "no_output_adapter",
+    ],
+)
+def test_output_adapter_stays_unfolded(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Unless a narrower draft runs on one GPU with a dense BF16 LMHead, it keeps output_adapter."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm.mapping import Mapping
+
+    shell = _fold_shell(
+        monkeypatch,
+        target_hidden=NARROW_TARGET_HIDDEN if case == "wider_drafter" else TARGET_HIDDEN,
+    )
+    if case == "opted_out":
+        monkeypatch.setenv("TRTLLM_DFLASH_FOLD_LM_HEAD", "0")
+    elif case == "tp2":
+        shell.model_config.mapping = Mapping(world_size=2, tp_size=2)
+    elif case == "attention_dp":
+        # The attention-DP LM head is replicated and has tp_size 1 on each rank.
+        shell.model_config.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    elif case == "fp16_head":
+        shell.lm_head.to(torch.float16)
+    elif case == "fp16_output_adapter":
+        shell.output_adapter.to(torch.float16)
+    elif case == "quantized_head":
+        monkeypatch.setattr(LMHead, "has_any_quant", property(lambda self: True))
+    elif case == "not_an_lm_head":
+        shell.lm_head = torch.nn.Linear(TARGET_HIDDEN, FOLD_VOCAB, bias=False)
+    elif case == "lm_head_bias":
+        shell.lm_head.bias = torch.nn.Parameter(torch.zeros(FOLD_VOCAB, dtype=torch.bfloat16))
+    elif case == "lm_head_lora":
+        shell.lm_head.lora = object()
+    elif case == "locality_domain_shards":
+        shell.lm_head._locality_domain_weight_shards = [shell.lm_head.weight]
+    elif case == "no_output_adapter":
+        shell.output_adapter = None
+    _fold(shell)
+    assert shell.draft_lm_head is shell.lm_head
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs a GPU")
+def test_folded_lm_head_refit_reaches_a_captured_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CUDA graph captured before a refit gives the logits of the new weights."""
+    shell = _fold_shell(monkeypatch, device="cuda")
+    _fold(shell)
+    head = shell.draft_lm_head
+    hidden = torch.randn(BLOCK, TINY["hidden_size"], device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.no_grad():
+        head(hidden)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad():
+        logits = head(hidden)
+    graph.replay()
+    before = logits.clone()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    shell.post_load_weights()
+    graph.replay()
+    torch.cuda.synchronize()
+    # The refit scales the LM head by -2, so the replayed logits scale by -2.
+    torch.testing.assert_close(logits, before * -2.0)
+
+
+@needs_gpu
+def test_block_decode_with_the_folded_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The draft output skips output_adapter, and the folded head gives the unfolded logits."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    monkeypatch.delenv("TRTLLM_DFLASH_FOLD_LM_HEAD", raising=False)
+    weights = _narrow_weights()
+    drafter = _narrow_drafter().to("cuda")
+    drafter.load_weights(dict(weights))
+    generator = torch.Generator().manual_seed(7)
+    lm_head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16).to("cuda")
+    with torch.no_grad():
+        lm_head.weight.copy_(torch.randn(FOLD_VOCAB, TARGET_HIDDEN, generator=generator) * 0.05)
+    embed_tokens = torch.nn.Embedding(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16)
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed_tokens), lm_head=lm_head)
+    drafter.load_weights_from_target_model(target)
+    drafter.post_load_weights()
+    assert drafter.draft_lm_head is not lm_head
+
+    captured = torch.randn(CTX_LEN, TARGET_HIDDEN * NUM_CAPTURE, generator=generator) * 0.5
+    noise_embedding = torch.randn(BLOCK, TARGET_HIDDEN, generator=generator) * 0.5
+    out = _run_block_decode(drafter, captured, noise_embedding)
+    assert out.shape == (BLOCK, TINY["hidden_size"])
+
+    hidden = out.to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        folded_logits = drafter.draft_lm_head(hidden).float()
+        unfolded_logits = lm_head(drafter.output_adapter(hidden)).float()
+    torch.testing.assert_close(folded_logits, unfolded_logits, atol=2e-2, rtol=2e-2)

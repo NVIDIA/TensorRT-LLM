@@ -438,7 +438,7 @@ def test_longest_dummy_request_failure_frees_filler_requests() -> None:
 
     requests = _dummy_requests(DummyRequestFactory)
     with patch.object(
-        dummy_requests_module, "get_draft_kv_cache_manager", return_value=draft_kv_cache_manager
+        dummy_requests_module, "get_draft_request_manager", return_value=draft_kv_cache_manager
     ):
         actual = requests.add_longest_dummy_request(resource_manager, fillers, 3, None, 0, None)
     assert actual is None

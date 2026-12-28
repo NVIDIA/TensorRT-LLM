@@ -1,21 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    trtllm_attention_prims as prims,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3SkipSoftmax,
+    H3StepContext,
+    prims_dense,
+    prims_routed,
+    vc_smooth_phase,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
-    H3DenseAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fmha_registry import (
+    H3FmhaRegistry,
 )
 from tensorrt_llm.visual_gen.args import (
-    AttentionConfig,
-    DeCoQuantAttentionConfig,
     QuantAttentionConfig,
     SageQuantAttentionConfig,
     VCQuantAttentionConfig,
@@ -33,7 +33,7 @@ def prims_available(monkeypatch):
 def test_h3_rejects_unknown_fmha_provider(monkeypatch):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+unknown")
     with pytest.raises(ValueError, match="Unknown FMHA library"):
-        prims.H3PrimTS(None, {})
+        H3FmhaRegistry()
 
 
 def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
@@ -45,18 +45,51 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
         return True
 
     monkeypatch.setattr(FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(available))
-    prims.H3PrimTS(None, {})
+    H3FmhaRegistry()
     with pytest.raises(RuntimeError, match="VC attention requires an available dense PrimTS"):
-        prims.H3PrimTS(VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
+        prims_dense.H3PrimsDenseAttention(
+            num_heads=1,
+            head_dim=128,
+            recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+        )
+    with pytest.raises(RuntimeError, match="per-tensor FP8 recipe requires an available dense"):
+        prims_dense.H3PrimsDenseAttention(
+            num_heads=1,
+            head_dim=128,
+            recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+        )
     assert not probes
-    prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
-    assert probes == [False]
-    # V2 has no DeCo-Attention path; the recipe is refused when the attention is built.
-    attention = AttentionConfig(
-        backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig()
+    prims_routed.H3PrimsRoutedAttention(
+        num_heads=1,
+        head_dim=128,
+        recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
     )
-    with pytest.raises(NotImplementedError, match="deco_attention"):
-        H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
+    assert probes == [False]
+
+    monkeypatch.setattr(
+        FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
+    )
+    with pytest.raises(RuntimeError, match="per-tensor FP8 routed recipe requires"):
+        prims_routed.H3PrimsRoutedAttention(
+            num_heads=1,
+            head_dim=128,
+            recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+        )
+
+
+def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    for recipe, expected in (
+        (QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"), "Per-tensor FP8"),
+        (VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), "VC"),
+    ):
+        with pytest.raises(ValueError, match=f"{expected} PrimTS attention does not support"):
+            prims_dense.H3PrimsDenseAttention(
+                num_heads=1,
+                head_dim=128,
+                recipe=recipe,
+                sparse_params=H3SkipSoftmax(4.0, None),
+            )
 
 
 @pytest.mark.parametrize(
@@ -75,15 +108,17 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
     else:
         monkeypatch.setenv("TLLM_FMHA_LIBS", value)
     recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    vc_recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     q = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16)
-    monkeypatch.setattr(prims, "prims_dense_attention", lambda q, k, v, **kwargs: v)
+    monkeypatch.setattr(prims_dense, "prims_dense_attention", lambda q, k, v, **kwargs: v)
     if explicit_dense:
-        impl = prims.H3PrimTS(recipe, {})
-        assert impl(q, q, q, None, skip_softmax=False, skip_threshold_active=False) is q
+        impl = prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=recipe)
+        assert impl._run_dense(q, q, q) is q
     else:
         with pytest.raises(RuntimeError, match="per-tensor FP8"):
-            impl = prims.H3PrimTS(recipe, {})
-            impl(q, q, q, None, skip_softmax=False, skip_threshold_active=False)
+            prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=recipe)
+        with pytest.raises(RuntimeError, match="VC attention"):
+            prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=128, recipe=vc_recipe)
 
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
@@ -91,9 +126,9 @@ def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     recipe = SageQuantAttentionConfig(
         qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16
     )
-    impl = prims.H3PrimTS(recipe, {})
+    impl = prims_routed.H3PrimsRoutedAttention(num_heads=1, head_dim=128, recipe=recipe)
     q = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
-    routes = prims.PrimsRoutes(
+    routes = prims_routed.PrimsRoutes(
         q_block_size=128,
         kv_block_size=128,
         max_blocks_per_row=1,
@@ -102,11 +137,13 @@ def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):
     )
 
     def run(q, k, v, *, quantization, **kwargs):
-        assert quantization == prims.PrimsSageQuantization(torch.float8_e4m3fn, 1, 16, False, False)
+        assert quantization == prims_routed.PrimsSageQuantization(
+            torch.float8_e4m3fn, 1, 16, False, False
+        )
         return v
 
-    monkeypatch.setattr(prims, "prims_routed_attention", run)
-    assert impl(q, q, q, routes, skip_softmax=False, skip_threshold_active=False) is q
+    monkeypatch.setattr(prims_routed, "prims_routed_attention", run)
+    assert impl._run_routed(q, q, q, routes, skip_threshold_active=False) is q
 
 
 def test_optional_sage_plan_fallback(monkeypatch, prims_available):
@@ -118,23 +155,23 @@ def test_optional_sage_plan_fallback(monkeypatch, prims_available):
         k_block_size=16,
         smooth_v=True,
     )
-    instance = prims.H3PrimTS(recipe, {})
+    instance = prims_routed.H3PrimsRoutedAttention(num_heads=2, head_dim=64, recipe=recipe)
     x = torch.empty(1, 32, 2, 64, dtype=torch.bfloat16)
     monkeypatch.setattr(
-        prims,
+        prims_routed,
         "prims_routed_attention",
         lambda *a, **kw: pytest.fail("unsupported head dimension reached compiler"),
     )
     with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
-        instance(x, x, x, None, skip_softmax=False, skip_threshold_active=False)
+        instance._run_routed(x, x, x, None, skip_threshold_active=False)
 
     def broken(*a, **kw):
         raise ValueError("compiler error after profile admission")
 
-    monkeypatch.setattr(prims, "prims_routed_attention", broken)
+    monkeypatch.setattr(prims_routed, "prims_routed_attention", broken)
     y = torch.empty(1, 32, 2, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="compiler error after profile admission"):
-        instance(y, y, y, None, skip_softmax=False, skip_threshold_active=False)
+        instance._run_routed(y, y, y, None, skip_threshold_active=False)
 
 
 @pytest.mark.parametrize(
@@ -149,14 +186,15 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
-    state = {}
-    impl = prims.H3PrimTS(recipe, state)
+    impl = prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=2, recipe=recipe)
     reference = provider.VCAttentionPreprocessor()
     monkeypatch.setattr(
-        provider, "vc_quantize", lambda k, v, *, perm, demean: (perm.clone(), demean)
+        provider,
+        "vc_quantize",
+        lambda k, v, *, perm, demean, enable_pdl=None: (perm.clone(), demean),
     )
     monkeypatch.setattr(
-        prims,
+        prims_dense,
         "prims_dense_attention",
         lambda q, k, v, *, vc_permutation, vc_demean, **kwargs: (vc_permutation.clone(), vc_demean),
     )
@@ -164,9 +202,46 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     values = torch.stack((rows, rows * 0.5), dim=-1).view(1, 97, 1, 2)
     for call, idx in enumerate(steps):
         step = None if idx is None else (idx, 20)
-        state["denoise_step"] = step
+        step_ctx = None if step is None else H3StepContext(denoise_step=step)
         v = values.roll(11 * call, dims=1)
         expected_perm, expected_demean = reference.prepare(v, v, denoise_step=step)
-        perm, demean = impl(v, v, v, None, skip_softmax=False, skip_threshold_active=False)
+        perm, demean = impl._run_dense(v, v, v, step_context=step_ctx)
         assert torch.equal(perm, expected_perm)
         assert demean == expected_demean
+
+
+def test_step_context_validation_vc_phase_and_adapter_acceptance(
+    monkeypatch: pytest.MonkeyPatch, prims_available: None
+) -> None:
+    from dataclasses import FrozenInstanceError
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import (
+        vc_smooth_phase as v1_vc_smooth_phase,
+    )
+
+    ctx = H3StepContext(denoise_step=(0, 20))
+    with pytest.raises(FrozenInstanceError):
+        ctx.denoise_step = (1, 20)  # type: ignore[misc]
+
+    for invalid in ((-1, 10), (10, 10), (0, 0), (True, 10), (0, True)):
+        with pytest.raises(ValueError, match="denoise_step"):
+            H3StepContext(denoise_step=invalid)  # type: ignore[arg-type]
+
+    for step in (None, (0, 20), (1, 20), (4, 20), (5, 20), (19, 20)):
+        assert vc_smooth_phase(step) == v1_vc_smooth_phase(step)
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    vc_tile = prims_dense.H3PrimsDenseAttention(
+        num_heads=1, head_dim=2, recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    )
+    vc_repair = prims_dense.H3PrimsDenseAttention(
+        num_heads=1,
+        head_dim=2,
+        recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8", repair_budget=0.05),
+    )
+    fp8_dense = prims_dense.H3PrimsDenseAttention(
+        num_heads=1, head_dim=2, recipe=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    )
+    assert vc_tile.accepted_inputs == frozenset({"step_context"})
+    assert vc_repair.accepted_inputs == frozenset()
+    assert fp8_dense.accepted_inputs == frozenset()

@@ -614,6 +614,36 @@ def _target(layout: str) -> str:
 
 
 @GPU
+def test_unscaled_worker_binds_the_unified_draft_pool(monkeypatch):
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    target = case(_target("tep8"))
+    module = target_module(target)
+    drafter = build_container(target, module, _K + 1, monkeypatch)
+    worker = build_worker(target, module, drafter, _K)
+    worker.spec_config.spec_dec_mode = SpeculativeDecodingMode.DFLASH
+    pools = [
+        torch.empty(8, 1, 1, _PAGE, _KVL + _ROPE_D, device="cuda", dtype=torch.bfloat16)
+        for _ in range(_L)
+    ]
+    manager = SimpleNamespace(
+        has_standalone_draft_cache=True,
+        tokens_per_block=_PAGE,
+        draft_max_blocks_per_seq=8,
+        max_seq_len=8 * _PAGE,
+        get_draft_buffers=lambda layer, kv_layout: pools[layer],
+    )
+    worker._lazy_init_ctx_buffers(
+        drafter,
+        SimpleNamespace(num_seq_slots=1),
+        SimpleNamespace(kv_cache_manager=manager, draft_kv_cache_block_offsets=None),
+        manager,
+    )
+    assert worker._ctx_buf_inited
+    assert all(view is pool for view, pool in zip(worker._ctx_kv_buf, pools, strict=True))
+
+
+@GPU
 @pytest.mark.parametrize("layout", ["dep16", "helix8", "tep8"])
 def test_both_accept_paths_call_the_force_hook(layout, monkeypatch):
     rig = build_rig(case(_target(layout)), _K, torch.bfloat16, monkeypatch, force=_K)
@@ -636,6 +666,14 @@ def test_both_accept_paths_call_the_force_hook(layout, monkeypatch):
 
     accept("greedy acceptance", rig.spec)
     accept("sampled block verification", sampled_metadata(rig))
+
+    # The engine mask also excludes placeholder rows from the reported mean.
+    rig.spec.real_draft_rows = torch.arange(BATCH, device=rig.logits.device) != 0
+    rig.draft_tokens[0] = (rig.logits[0].argmax() + 1) % _VOCAB
+    _, counts = rig.worker.sample_and_accept_draft_tokens(rig.logits, rig.attn, rig.spec)
+    assert counts.tolist() == [1] + [_K + 1] * (BATCH - 1)
+    forced_rows = 3 * BATCH - 1
+    assert f"rows={forced_rows} accepted={forced_rows * (_K + 1)} " in rig.worker.forced_line()
 
 
 @GPU

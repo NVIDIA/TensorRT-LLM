@@ -19,7 +19,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.transforms import InterpolationMode
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedTokenizerFast,
+    ProcessorMixin,
+)
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_utils import ChannelDimension, PILImageResampling, SizeDict, get_image_size
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
@@ -47,6 +53,7 @@ from ...inputs import (
     support_multimodal_disaggregated,
 )
 from ...inputs.multimodal import MultimodalParams
+from ...inputs.video import VideoFrameSampler
 from ..attention.attention import Attention, maybe_allgather_for_helix_cp, maybe_slice_for_helix_cp
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -75,6 +82,7 @@ from .modeling_qwen2vl import (
     Qwen2_5_VLVisionAttention,
     _prepare_qwen_vl_vision_attn_metadata,
     _qwen_vision_groups,
+    _QwenMediaTokenizer,
 )
 from .modeling_qwen3vl import (
     Qwen3VLInputProcessorBase,
@@ -642,6 +650,8 @@ class Cosmos3EdgeDecoderModel(DecoderModel):
 
 @register_auto_model("Cosmos3EdgeForCausalLM")
 class Cosmos3EdgeForCausalLM(SpecDecOneEngineForCausalLM):
+    supports_prompt_embeds = True
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         self.mapping_with_cp = None
         if model_config.mapping.has_cp_helix():
@@ -689,6 +699,7 @@ class Cosmos3EdgeImagesKwargs(Siglip2ImageProcessor.valid_kwargs, total=False):
 
 
 class Cosmos3EdgeImageProcessor(Siglip2ImageProcessor):
+    size: dict[str, int]
     resample = PILImageResampling.BICUBIC
     valid_kwargs = Cosmos3EdgeImagesKwargs
 
@@ -961,7 +972,21 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+class _Cosmos3EdgeMediaTokenizer(_QwenMediaTokenizer):
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        return (
+            type(processor) is Cosmos3EdgeProcessor
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+
 class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
+    media_tokenizer = _Cosmos3EdgeMediaTokenizer
+
+    # Keep the frames of an already sampled clip unless the request asks for sampling.
+    video_frame_sampler = VideoFrameSampler(default_enabled=False)
+
     def __init__(self, *args, **kwargs):
         register_cosmos3_edge_processor()
         super().__init__(*args, **kwargs)

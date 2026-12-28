@@ -11,6 +11,7 @@ from safetensors.torch import save_file
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_speculative
 from tensorrt_llm._torch.models.checkpoints.hf.nemotron_h_weight_mapper import (
@@ -157,6 +158,7 @@ def test_homogeneous_replacement_head_uses_its_checkpoint(
     assert draft.owns_lm_head == owns_head
     assert (draft.lm_head is target_head) == (not owns_head)
     if owns_head:
+        assert isinstance(draft.lm_head.quant_config, QuantConfig)
         assert draft.lm_head.quant_config.quant_algo == head_algo
         packed = head_algo == QuantAlgo.W4A16_NVFP4
         assert draft.lm_head.weight.shape == (32, 8 if packed else 16)
@@ -222,12 +224,12 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
     pretrained_config = PretrainedConfig(architectures=["TargetModel"], num_hidden_layers=52)
     model_config = ModelConfig(
         spec_config=spec_config,
+        moe_backend="MEGAMOE_CUTEDSL",
         pretrained_config=pretrained_config,
     )
     update_spec_config_from_model_config(spec_config, pretrained_config, target_model_cls)
 
     external_draft_model = object()
-    replacement_mtp_heads = object()
     monkeypatch.setattr(
         modeling_speculative.AutoModelForCausalLM,
         "from_config",
@@ -236,7 +238,7 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
     monkeypatch.setattr(
         modeling_speculative,
         "MTPForCausalLM",
-        lambda *args, **kwargs: replacement_mtp_heads,
+        lambda cfg, *_: cfg,
     )
 
     draft_config = object() if expected_checkpoint_type == "external_draft_model" else None
@@ -253,7 +255,34 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
         assert spec_config.uses_replacement_heads is (
             expected_checkpoint_type == "head_replacement"
         )
-        assert draft_model is replacement_mtp_heads
+        assert draft_model.is_speculative_draft and not model_config.is_speculative_draft
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["llama3", "mistral_large3", "mtp"])
+def test_draft_loader_marks_speculative_config(arch, monkeypatch):
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
+
+    config = PretrainedConfig(architectures=["TargetModel"], num_hidden_layers=52)
+    if arch == "mtp":
+        spec = MTPDecodingConfig(max_draft_len=1, speculative_model="draft")
+        update_spec_config_from_model_config(spec, config, _ExternalDraftModelTarget)
+    else:
+        spec = Eagle3DecodingConfig(
+            max_draft_len=1, speculative_model="draft", eagle3_model_arch=arch
+        )
+    target = ModelConfig(spec_config=spec, pretrained_config=config, mapping=Mapping())
+    base = modeling_speculative.DecoderModelForCausalLM
+    monkeypatch.setattr(base, "__init__", lambda self, *a, **kw: nn.Module.__init__(self))
+
+    def load(*args, **kwargs):
+        assert kwargs["is_speculative_draft"] is True
+        raise StopIteration
+
+    monkeypatch.setattr(MistralConfigLoader, "load", load)
+    monkeypatch.setattr(ModelConfig, "from_pretrained", load)
+    with pytest.raises(StopIteration):
+        modeling_speculative.SpecDecOneEngineForCausalLM(nn.Module(), target, 16, 32)
 
 
 def test_speculative_model_equal_to_target_keeps_embedded_mtp(tmp_path):
@@ -401,14 +430,22 @@ def test_replacement_without_head_count_uses_shared_head(tmp_path, architecture)
 
 
 @pytest.mark.cpu_only
-def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "NemotronH_Nano_VL_V2",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Omni_Reasoning_V3",
+    ],
+)
+def test_nemotron_embedded_multimodal_mtp_uses_language_config(architecture: str) -> None:
     language_config = SimpleNamespace(
         architectures=["NemotronHForCausalLM"],
         num_nextn_predict_layers=2,
         hybrid_override_pattern="*E",
         mtp_layers_block_type=["attention", "moe"],
     )
-    config = SimpleNamespace(llm_config=language_config)
+    config = SimpleNamespace(architectures=[architecture], llm_config=language_config)
     spec_config = MTPDecodingConfig(max_draft_len=3)
 
     update_spec_config_from_model_config(spec_config, config)
@@ -417,6 +454,75 @@ def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
     assert spec_config.spec_dec_mode.is_mtp_vanilla()
     assert spec_config.max_draft_len == 2
     assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
+def test_update_spec_config_from_loaded_model_unwraps_compiled_model() -> None:
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
+
+    config = PretrainedConfig(architectures=["TargetModel"], num_nextn_predict_layers=1)
+    spec_config = MTPDecodingConfig(max_draft_len=3, speculative_model="/path/to/assistant")
+    update_spec_config_from_model_config(spec_config, config, _ExternalDraftModelTarget)
+    assert spec_config.uses_external_draft_model
+
+    compiled_stub = SimpleNamespace(_orig_mod=_ExternalDraftModelTarget(), config=config)
+    update_spec_config_from_loaded_model(spec_config, compiled_stub)
+
+    assert spec_config.uses_external_draft_model
+    assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
+def test_mtp_two_draft_tokens_share_one_checkpoint_layer() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
+    # This checkpoint records draft depth even though it stores a single set of weights.
+    text = NemotronShortcutTextConfig(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    update_spec_config_from_model_config(spec, text, ShortcutForCausalLM)
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.max_draft_len == spec.max_total_draft_tokens == text.num_nextn_predict_layers == 2
+
+
+@pytest.mark.cpu_only
+def test_model_loader_passes_v2_target_cls_for_replacement_mtp_heads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+
+    class _RepeatedMtpTarget:
+        @staticmethod
+        def get_num_mtp_layers(pretrained_config: object) -> int:
+            return 1
+
+    pretrained = PretrainedConfig(
+        architectures=["UnregisteredV2Arch"],
+        num_nextn_predict_layers=2,
+    )
+    spec = MTPDecodingConfig(max_draft_len=2, speculative_model=str(draft_dir))
+    update_spec_config_from_model_config(spec, pretrained, _RepeatedMtpTarget)
+    assert spec.uses_replacement_heads
+    assert spec.num_nextn_predict_layers == 1
+
+    config = ModelConfig(pretrained_config=pretrained, mapping=Mapping(), spec_config=spec)
+    llm_args = TorchLlmArgs(model="/tmp/dummy_model", speculative_config=spec)
+    monkeypatch.setattr(
+        model_loader, "modeling_v2_resolve_on_all_ranks", lambda *_args: _RepeatedMtpTarget
+    )
+    checkpoint_loader = Mock(load_config=Mock(return_value=config))
+    loader = model_loader.ModelLoader(llm_args, config.mapping, spec, None, 128, 128)
+    loader._load_and_validate_config("/tmp/dummy_model", checkpoint_loader)
+
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
 
 
 @pytest.mark.cpu_only

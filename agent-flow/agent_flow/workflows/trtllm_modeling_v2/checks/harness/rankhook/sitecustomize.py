@@ -30,6 +30,7 @@ _HERE = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 _MODULE = "tensorrt_llm.executor.base_worker"
 #: Where each process writes what it read of the tree under test (``MV2FLOW_TREE``).
 _READS_DIR = os.environ.get("MV2FLOW_READS_DIR", "")
+_MODEL_CORES = os.environ.get("MV2FLOW_MODEL_CORES", "")
 _TREE = os.environ.get("MV2FLOW_TREE", "")
 
 
@@ -42,6 +43,14 @@ def _dump_reads():
     """
     if not (_READS_DIR and _TREE):
         return
+    # The spool has a separate resolve hook. A local snapshot needs an actual import
+    # observation too: announcing its requested tree would hide wrong-checkout imports.
+    origin = getattr(sys.modules.get("tensorrt_llm"), "__file__", None)
+    if origin and not os.environ.get("MV2FLOW_RESOLVE_LOG"):
+        try:
+            print(f"[mv2flow-resolve] module=tensorrt_llm origin={origin}", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
     root = os.path.realpath(_TREE) + os.sep
     found = set()
     for module in list(sys.modules.values()):
@@ -63,6 +72,25 @@ def _dump_reads():
         pass
 
 
+def _record_model_core(worker):
+    """Record the primary model built on this rank without disturbing its execution."""
+    engine = getattr(worker.engine, "model_engine", None)
+    rank = getattr(getattr(engine, "mapping", None), "rank", None)
+    model = getattr(engine, "model", None)
+    if model is None or rank is None:
+        return
+    # torch.compile can wrap the primary model in an OptimizedModule.
+    cls = type(getattr(model, "_orig_mod", model))
+    record = {"rank": rank, "class": f"{cls.__module__}.{cls.__qualname__}"}
+    path = os.path.join(_MODEL_CORES, f"{socket.gethostname()}-{os.getpid()}.jsonl")
+    try:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(json.dumps(record) + "\n")
+    except OSError:
+        # The gate reports missing rank evidence independently of the model's execution.
+        pass
+
+
 def _wrap(module):
     cls = getattr(module, "BaseWorker", None)
     original = getattr(cls, "setup_engine", None)
@@ -71,6 +99,8 @@ def _wrap(module):
 
     def setup_engine(worker, *args, **kwargs):
         result = original(worker, *args, **kwargs)
+        if _MODEL_CORES:
+            _record_model_core(worker)
         _dump_reads()
         return result
 
@@ -132,7 +162,7 @@ def _chain():
             return
 
 
-if _READS_DIR and _TREE:
+if _MODEL_CORES or (_READS_DIR and _TREE):
     sys.meta_path.insert(0, _Watcher())
     atexit.register(_dump_reads)
 _chain()

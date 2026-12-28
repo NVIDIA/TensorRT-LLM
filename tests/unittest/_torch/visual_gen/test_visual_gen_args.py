@@ -10,12 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from tensorrt_llm.visual_gen import DeCoQuantAttentionConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     CacheDiTConfig,
     CompilationConfig,
     CudaGraphConfig,
-    DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
     RuntimeLoRAConfig,
@@ -119,7 +119,8 @@ class TestAttentionConfigQuantValidation:
             assert attention.quant_attention_config is sage
 
             with pytest.raises(
-                ValidationError, match="VSA and quant_attention_config are mutually exclusive"
+                ValidationError,
+                match="VSA and quant_attention_config are mutually exclusive",
             ):
                 AttentionConfig(
                     backend="CUTEDSL",
@@ -151,16 +152,46 @@ class TestAttentionConfigQuantValidation:
             (100, SageQuantAttentionConfig()),
             (103, SageQuantAttentionConfig()),
             (103, SageQuantAttentionConfig(k_block_size=4)),
-            (90, SageQuantAttentionConfig(qk_dtype="int8", q_block_size=2, k_block_size=16)),
-            (100, SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1)),
-            (100, SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4)),
-            (100, SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16)),
-            (100, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1)),
-            (100, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4)),
-            (100, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16)),
-            (103, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1)),
-            (103, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4)),
-            (103, SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16)),
+            (
+                90,
+                SageQuantAttentionConfig(qk_dtype="int8", q_block_size=2, k_block_size=16),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
+            ),
+            (
+                100,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16),
+            ),
+            (
+                103,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1),
+            ),
+            (
+                103,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
+            ),
+            (
+                103,
+                SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16),
+            ),
             (100, QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")),
             (100, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")),
             (103, QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")),
@@ -212,7 +243,9 @@ class TestAttentionConfigQuantValidation:
             from_mapping = AttentionConfig(
                 backend="TRTLLM",
                 quant_attention_config=dict(
-                    algorithm="vc_attention", qk_dtype=qk_dtype, repair_budget=repair_budget
+                    algorithm="vc_attention",
+                    qk_dtype=qk_dtype,
+                    repair_budget=repair_budget,
                 ),
             )
             from_dump = AttentionConfig(**attention.model_dump())
@@ -286,7 +319,12 @@ class TestAttentionConfigQuantValidation:
             (
                 "TRTLLM",
                 100,
-                dict(algorithm="vc_attention", qk_dtype="fp8", q_block_size=128, k_block_size=128),
+                dict(
+                    algorithm="vc_attention",
+                    qk_dtype="fp8",
+                    q_block_size=128,
+                    k_block_size=128,
+                ),
                 None,
                 r"vc_attention\.q_block_size\s+Extra inputs are not permitted",
             ),
@@ -398,9 +436,9 @@ class TestAttentionConfigQuantValidation:
             (
                 "CUTEDSL",
                 100,
-                dict(algorithm="deco_attention", qk_dtype="mxfp8"),
+                dict(algorithm="deco_attention", qk_dtype="fp8"),
                 None,
-                "Input should be 'nvfp4'",
+                "Input should be 'nvfp4' or 'mxfp8'",
             ),
             (
                 "CUTEDSL",
@@ -413,7 +451,9 @@ class TestAttentionConfigQuantValidation:
                 "CUTEDSL",
                 100,
                 dict(
-                    algorithm="deco_attention", qk_dtype="nvfp4", v_scale_granularity="per_channel"
+                    algorithm="deco_attention",
+                    qk_dtype="nvfp4",
+                    v_scale_granularity="per_channel",
                 ),
                 None,
                 r"deco_attention\.v_scale_granularity\s+Extra inputs are not permitted",
@@ -431,6 +471,46 @@ class TestAttentionConfigQuantValidation:
                 dict(algorithm="deco_attention", qk_dtype="nvfp4"),
                 VideoSparseAttentionConfig(vsa_sparsity=0.9),
                 "DeCo-Attention does not compose with sparse_attention",
+            ),
+            (
+                "CUTEDSL",
+                107,
+                dict(algorithm="deco_attention", q_channels=96, k_channels=48),
+                None,
+                "at most 128 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                107,
+                dict(algorithm="deco_attention", q_channels=80),
+                None,
+                "at most 128 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(
+                    algorithm="deco_attention",
+                    qk_dtype="mxfp8",
+                    q_channels=48,
+                    k_channels=32,
+                ),
+                None,
+                "at most 64 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", q_channels=48),
+                None,
+                "at most 64 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", v_dtype="nvfp4"),
+                None,
+                "does not support qk_dtype='mxfp8' with v_dtype='nvfp4'",
             ),
         ],
         ids=[
@@ -463,6 +543,11 @@ class TestAttentionConfigQuantValidation:
             "deco_v_scale",
             "deco_sage_smoothing",
             "deco_sparse_attention",
+            "deco_too_many_channels",
+            "deco_wide_term_with_unset_partner",
+            "deco_mxfp8_too_many_channels",
+            "deco_mxfp8_wide_term_with_unset_partner",
+            "deco_mxfp8_with_nvfp4_v",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
@@ -479,26 +564,92 @@ class TestAttentionConfigQuantValidation:
                     sparse_attention_config=sparse,
                 )
 
-    @pytest.mark.parametrize("v_dtype", ["fp8", "nvfp4"])
-    def test_supported_quant_config_deco_attention(self, v_dtype):
-        """DeCo-Attention validates on CUTEDSL with nvfp4 Q/K and fp8 or nvfp4 V, from a
-        DeCoQuantAttentionConfig and from a mapping that names the algorithm, as a YAML file
-        gives it; the backend binds the V format to the GPU. A dump without defaults keeps the
-        algorithm, so it reloads as the same config."""
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            pytest.param({}, id="defaults"),
+            pytest.param(
+                dict(
+                    v_dtype="nvfp4",
+                    q_channels=48,
+                    k_channels=16,
+                    q_sample_rate=1 / 64,
+                    k_sample_rate=1.0,
+                    min_sample_rows=64,
+                    ignore=["*.attn"],
+                ),
+                id="all_explicit",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=16,
+                    k_channels=16,
+                ),
+                id="mxfp8_explicit",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=32,
+                    k_channels=32,
+                ),
+                id="mxfp8_wide",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=16,
+                    k_channels=16,
+                    basis="separate",
+                    qk_smoothing=True,
+                ),
+                id="mxfp8_separate_smoothing",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
+                    qk_smoothing=True,
+                ),
+                id="nvfp4_uncompensated_smoothing",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
+                    qk_smoothing=False,
+                ),
+                id="nvfp4_uncompensated_no_smoothing",
+            ),
+        ],
+    )
+    def test_supported_quant_config_deco_attention(self, recipe: dict) -> None:
+        """Explicit DeCo options and exclusions round-trip through the YAML mapping."""
         attention = AttentionConfig(
-            backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(v_dtype=v_dtype)
+            backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(**recipe)
         )
         from_mapping = AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=dict(algorithm="deco_attention", v_dtype=v_dtype),
+            quant_attention_config=dict(algorithm="deco_attention", **recipe),
         )
 
         q_config = attention.quant_attention_config
         assert type(q_config) is DeCoQuantAttentionConfig
-        assert (q_config.qk_dtype, q_config.v_dtype) == ("nvfp4", v_dtype)
+        assert (q_config.qk_dtype, q_config.v_dtype) == (
+            recipe.get("qk_dtype", "nvfp4"),
+            recipe.get("v_dtype", "fp8"),
+        )
         assert from_mapping == attention
         assert AttentionConfig(**attention.model_dump()) == attention
         assert AttentionConfig(**attention.model_dump(exclude_defaults=True)) == attention
+        assert AttentionConfig(**attention.model_dump(exclude_unset=True)) == attention
+        args = VisualGenArgs(attention_config=attention)
+        assert (
+            VisualGenArgs.model_validate_json(args.model_dump_json()).attention_config == attention
+        )
 
     @pytest.mark.parametrize("smoothing", ["smooth_k", "smooth_v"])
     @pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL", "CUDNN", "FLASHINFER", "VANILLA"])
@@ -549,14 +700,16 @@ class TestAttentionConfigQuantValidation:
 
         assert attention.quant_attention_config is not None
         plain = AttentionConfig(
-            backend="CUTEDSL", quant_attention_config=dict(qk_dtype="nvfp4", v_dtype="fp8")
+            backend="CUTEDSL",
+            quant_attention_config=dict(qk_dtype="nvfp4", v_dtype="fp8"),
         )
         assert type(plain.quant_attention_config) is QuantAttentionConfig
         assert plain.quant_attention_config.algorithm == "default"
         assert AttentionConfig(**plain.model_dump()) == plain
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
             plain = AttentionConfig(
-                backend="TRTLLM", quant_attention_config=dict(qk_dtype="bf16", v_dtype="fp8")
+                backend="TRTLLM",
+                quant_attention_config=dict(qk_dtype="bf16", v_dtype="fp8"),
             )
         assert type(plain.quant_attention_config) is QuantAttentionConfig
 
@@ -568,7 +721,13 @@ class TestAttentionConfigQuantValidation:
         assert (sage.qk_dtype, sage.v_dtype) == (None, "fp8")
         assert (sage.q_block_size, sage.k_block_size) == (None, None)
         assert (sage.smooth_k, sage.smooth_v) == (False, False)
-        assert (deco.qk_dtype, deco.v_dtype) == ("nvfp4", "fp8")
+        assert (deco.qk_dtype, deco.v_dtype, deco.qk_smoothing) == ("nvfp4", "fp8", True)
+        assert (deco.q_channels, deco.k_channels, deco.min_sample_rows) == (
+            None,
+            None,
+            1024,
+        )
+        assert (deco.q_sample_rate, deco.k_sample_rate) == (1 / 64, 1 / 64)
         assert (vc.qk_dtype, vc.v_dtype, vc.repair_budget) == ("bf16", "fp8", 0.0)
 
         for quant, match in (
@@ -578,7 +737,14 @@ class TestAttentionConfigQuantValidation:
                 dict(qk_dtype="int8", q_block_size=1, k_block_size=16),
                 r"default\.q_block_size\s+Extra inputs are not permitted",
             ),
-            (dict(qk_dtype="bf16", repair_budget=0.005), r"default\.repair_budget\s+Extra inputs"),
+            (
+                dict(qk_dtype="bf16", repair_budget=0.005),
+                r"default\.repair_budget\s+Extra inputs",
+            ),
+            (
+                dict(qk_dtype="nvfp4", q_channels=32),
+                r"default\.q_channels\s+Extra inputs",
+            ),
         ):
             with pytest.raises(ValidationError, match=match):
                 AttentionConfig(backend="CUTEDSL", quant_attention_config=quant)
@@ -933,11 +1099,12 @@ class TestVisualGenArgsFromYaml:
     def test_from_yaml_basic(self, tmp_path):
         yaml_path = tmp_path / "config.yml"
         yaml_path.write_text(
-            "model: /tmp/model\nparallel_config:\n  cfg_size: 2\n  ulysses_size: 1\n"
+            'model: /tmp/model\nparallel_config:\n  cfg_size: 2\n  ulysses_size: 2\n  ulysses_head_plan: "2, 3, 2"\n'
         )
         args = VisualGenArgs.from_yaml(yaml_path)
         assert args.model == "/tmp/model"
         assert args.parallel_config.cfg_size == 2
+        assert args.parallel_config.ulysses_head_plan == "2,3,2"
 
     def test_from_yaml_with_overrides(self, tmp_path):
         yaml_path = tmp_path / "config.yml"
@@ -1006,6 +1173,80 @@ class TestParallelConfigValidation:
     def test_seq_parallel_size_ulysses(self):
         pc = ParallelConfig(ulysses_size=4)
         assert pc.seq_parallel_size == 4
+        assert pc.ulysses_head_plan is None
+
+    @pytest.mark.parametrize(
+        ("plan", "groups"),
+        [
+            ("auto", (1, 5, 1)),
+            ("whole", (7,)),
+            ("per_head", (1,) * 7),
+            ("1,rest", (1, 6)),
+            ("2, 3, 2", (2, 3, 2)),
+        ],
+    )
+    def test_ulysses_head_plan(self, plan: str, groups: tuple[int, ...]) -> None:
+        from tensorrt_llm._torch.visual_gen.parallel.ulysses_head_plan import plan_head_groups
+
+        normalized = ParallelConfig(ulysses_size=2, ulysses_head_plan=plan).ulysses_head_plan
+        assert normalized is not None
+        assert plan_head_groups(7, 37800, 1, 148, normalized, query_tile_rows=256) == groups
+
+    @pytest.mark.parametrize(
+        ("local_heads", "groups"),
+        [(28, (4, 20, 4)), (5, (5,)), (3, (3,))],
+    )
+    def test_ulysses_auto_head_plan_min_group_width(
+        self, local_heads: int, groups: tuple[int, ...]
+    ) -> None:
+        from tensorrt_llm._torch.visual_gen.parallel.ulysses_head_plan import plan_head_groups
+
+        assert (
+            plan_head_groups(local_heads, 37800, 1, 148, query_tile_rows=256, min_group_heads=4)
+            == groups
+        )
+
+    @pytest.mark.parametrize("plan", ["per_head", "1,rest"])
+    def test_ulysses_explicit_split_rejects_narrow_group(self, plan: str) -> None:
+        from tensorrt_llm._torch.visual_gen.parallel.ulysses_head_plan import plan_head_groups
+
+        with pytest.raises(ValueError, match="Head group widths must be at least 4"):
+            plan_head_groups(28, 37800, 1, 148, plan, query_tile_rows=256, min_group_heads=4)
+
+    def test_ulysses_whole_head_plan_allows_narrow_local_count(self) -> None:
+        from tensorrt_llm._torch.visual_gen.parallel.ulysses_head_plan import plan_head_groups
+
+        assert plan_head_groups(
+            3, 37800, 1, 148, "whole", query_tile_rows=256, min_group_heads=4
+        ) == (3,)
+
+    def test_ulysses_head_plan_requires_ulysses(self) -> None:
+        with pytest.raises(ValidationError, match="ulysses_head_plan requires ulysses_size > 1"):
+            ParallelConfig(ulysses_head_plan="auto")
+
+    def test_ulysses_head_plan_rejects_standalone_rest(self) -> None:
+        with pytest.raises(ValidationError, match="ulysses_head_plan"):
+            ParallelConfig(ulysses_size=2, ulysses_head_plan="rest")
+
+    def test_ulysses_head_plan_rejects_native_string(self) -> None:
+        with pytest.raises(ValidationError, match="ulysses_head_plan"):
+            ParallelConfig(ulysses_size=2, ulysses_head_plan="native")
+
+    @pytest.mark.parametrize("plan", ["auto", "whole", "per_head", "1,rest"])
+    def test_async_ulysses_rejects_head_plan(self, plan: str) -> None:
+        with pytest.raises(
+            ValidationError, match="async_ulysses=True requires ulysses_head_plan=None"
+        ):
+            ParallelConfig(ulysses_size=2, async_ulysses=True, ulysses_head_plan=plan)
+
+    def test_async_ulysses_plan_error_precedes_size_error(self) -> None:
+        with pytest.raises(
+            ValidationError, match="async_ulysses=True requires ulysses_head_plan=None"
+        ):
+            ParallelConfig(async_ulysses=True, ulysses_head_plan="auto")
+
+    def test_async_ulysses_accepts_default_head_plan(self) -> None:
+        assert ParallelConfig(ulysses_size=2, async_ulysses=True).ulysses_head_plan is None
 
     def test_attn2d_default_is_disabled(self):
         pc = ParallelConfig()

@@ -155,6 +155,10 @@ class DeepEP(Communication):
 
         return self.enable_postquant_alltoall and has_nvfp4
 
+    def dispatch_output_is_compact(self) -> bool:
+        """Eager DeepEP requests compact receives (num_worst_tokens=0); CUDA graph pads."""
+        return not self.use_cuda_graph
+
     def is_workload_feasible(self, all_rank_num_tokens: List[int], num_chunks: int) -> bool:
         """
         Check if DeepEP is feasible for the given workload at runtime.
@@ -211,7 +215,7 @@ class DeepEP(Communication):
                 self.expert_size_per_partition * self.ep_rank,
                 all_rank_max_num_tokens,
                 self.ep_size,
-                self.use_cuda_graph,
+                not self.dispatch_output_is_compact(),
             )
 
             padded, hidden_states, _, token_selected_slots, token_final_scales = (
@@ -247,7 +251,7 @@ class DeepEP(Communication):
                 self.expert_size_per_partition * self.ep_rank,
                 all_rank_max_num_tokens,
                 self.ep_size,
-                self.use_cuda_graph,
+                not self.dispatch_output_is_compact(),
             )
 
             padded, hidden_states, hidden_states_sf, token_selected_slots, token_final_scales = (
