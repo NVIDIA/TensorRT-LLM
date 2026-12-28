@@ -1668,16 +1668,44 @@ def _ds_wait(mbar, phase: ctm.Int32):
 
 
 @cute.jit
+def _ds_wait_cluster(mbar, phase: ctm.Int32):
+    # Acquire a cluster-scope barrier with a shared::cluster-restricted fence to avoid L1 invalidation.
+    while not prims.mbarrier_try_wait_parity(
+        mbar,
+        phase,
+        time_limit=10000000,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    ):
+        pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+@cute.jit
 def _ds_seen(mbar, phase: ctm.Int32):
-    # Non-blocking: has the phase with this parity completed?  Issued early so that its latency overlaps compute.
-    return cute.arch.mbarrier_test_wait(mbar.data_ptr(), phase)
+    # Test the phase parity at cluster scope without blocking. Callers finish the acquire in _ds_wait_unless.
+    return prims.mbarrier_try_wait_parity(
+        mbar,
+        phase,
+        time_limit=0,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    )
 
 
 @cute.jit
 def _ds_wait_unless(seen, mbar, phase: ctm.Int32):
-    # Wait only when the earlier _ds_seen of the same phase had not found it complete.
+    # Wait at cluster scope only when the earlier _ds_seen did not find the phase complete.
     if not seen:
-        _ds_wait(mbar, phase)
+        while not prims.mbarrier_try_wait_parity(
+            mbar,
+            phase,
+            time_limit=10000000,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.RELAXED,
+        ):
+            pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
 
 @cute.jit
@@ -2053,7 +2081,7 @@ def _r93_replay_peer(
     bank = peer_index & ctm.Int32(1)
     phase = (peer_index // ctm.Int32(2)) & ctm.Int32(1)
     full = bars.subview(ctm.Int32(21) + bank)
-    _ds_wait(full, phase)
+    _ds_wait_cluster(full, phase)
     row = (warp & ctm.Int32(3)) * ctm.Int32(32) + lane
     blockmax = sBlockMax[bank * ctm.Int32(128) + row]
     # All eight reader warps finish their rows before the last credit can
@@ -2099,7 +2127,7 @@ def _r93_prep_pv(
     _row = rowbase + lane  # kept from the x79 lineage; unused in the FULL-only variant
     oldscale = own_oldscale
     if cutlass.const_expr(not is_local):
-        _ds_wait(bars.subview(DS_BAR_META_LANDED), phase)
+        _ds_wait_cluster(bars.subview(DS_BAR_META_LANDED), phase)
         _fence_async_shared_cta()
         # The peer prep of a task's last tile runs only in the drain round of the pair whose last tile is a peer tile.
         # That pair's final wait (bars[11 + (last & 1)], the commit of PV(last)) is a parity wait, so it is exact only
@@ -2324,7 +2352,7 @@ def _r93_issue_pv(
         credit_remote = relay[UR_RELAY_P_CREDIT_BAR]
         # Note: this credit protects only P. The landed metadata bank has its
         # own credit (the issuer releases it by the commit behind its PSF copy, below).
-        _ds_wait(bars.subview(8), phase)
+        _ds_wait_cluster(bars.subview(8), phase)
         if prims.elect_sync():
             _ur_arrive_remote(credit_remote)
         # land_commit: re-arm the P landing barrier for the next peer tile here (both CTAs), the cp_dual_v3
@@ -2337,7 +2365,7 @@ def _r93_issue_pv(
         # cp_dual: the issuer's tcgen05.cp reads the landed [PSF|META] bank
         # (async-proxy bulk copy completing on bars[META_LANDED]). Same parity as the ALU
         # peer prep; parity waits are non-consuming, so a second waiter is legal.
-        _ds_wait(bars.subview(DS_BAR_META_LANDED), phase)
+        _ds_wait_cluster(bars.subview(DS_BAR_META_LANDED), phase)
         # cp_dual_v3: re-arm the landing barrier for the next peer tile here
         # (both CTAs). The producer's next copy waits for our bars[META_FREE] release,
         # which is issued below after the PSF copy, so the re-arm precedes it.
@@ -2586,7 +2614,7 @@ def _r93_pack(
     if half == ctm.Int32(0):
         max_bank = own_index & ctm.Int32(1)
         if own_index >= ctm.Int32(2):
-            _ds_wait(
+            _ds_wait_cluster(
                 bars.subview(ctm.Int32(23) + max_bank),
                 ((own_index // ctm.Int32(2)) - ctm.Int32(1)) & ctm.Int32(1),
             )
@@ -3522,7 +3550,7 @@ def ordered_v30_six_yield_kernel(
                 # commit-driven). Source alternates by own-index parity.
                 _ds_wait(bars.subview(5), own_index & ctm.Int32(1))
                 if own_index > ctm.Int32(0):
-                    _ds_wait(
+                    _ds_wait_cluster(
                         bars.subview(DS_BAR_META_FREE), (own_index - ctm.Int32(1)) & ctm.Int32(1)
                     )
                 _fence_async_shared_cta()
@@ -3541,7 +3569,7 @@ def ordered_v30_six_yield_kernel(
                 p_dst = sUrRelay[UR_RELAY_P_DST]
                 p_bar = sUrRelay[UR_RELAY_P_BAR]
                 _ds_wait(bars.subview(5), own_index & ctm.Int32(1))
-                _ds_wait(bars.subview(7), own_index & ctm.Int32(1))
+                _ds_wait_cluster(bars.subview(7), own_index & ctm.Int32(1))
                 _fence_async_shared_cta()
                 if prims.elect_sync():
                     _ur_bulk_copy_to_peer(p_dst, sPayload, p_bar, DS_P_BYTES)
@@ -3553,10 +3581,12 @@ def ordered_v30_six_yield_kernel(
             _ds_wait(
                 bars.subview(ctm.Int32(11) + pair_id), (own_count - ctm.Int32(1)) & ctm.Int32(1)
             )  # x9
-            _ds_wait(bars.subview(6), (own_count - ctm.Int32(1)) & ctm.Int32(1))
+            _ds_wait_cluster(bars.subview(6), (own_count - ctm.Int32(1)) & ctm.Int32(1))
             # Drain the final landed-bank release (the peer issuer's commit behind its
             # PSF copy, cp_dual) before epoch invalidation.
-            _ds_wait(bars.subview(DS_BAR_META_FREE), (own_count - ctm.Int32(1)) & ctm.Int32(1))
+            _ds_wait_cluster(
+                bars.subview(DS_BAR_META_FREE), (own_count - ctm.Int32(1)) & ctm.Int32(1)
+            )
     if warp == ctm.Int32(8):
         pair_phase = ctm.Int32(1)
         for own_index in cutlass.range(0, rounds + ctm.Int32(1), 1, unroll=1):
@@ -3877,7 +3907,7 @@ def ordered_v30_six_yield_kernel(
                 rs_own.bitcast(ctm.Int32),
                 _mapa_shared_cluster(bars.subview(25), rank ^ ctm.Int32(2)),
             )
-        _ds_wait(bars.subview(25), ctm.Int32(0))
+        _ds_wait_cluster(bars.subview(25), ctm.Int32(0))
         denom = rs_own + sDenom[row]
         # Split mode exported the FP32 partial + row stats for EVERY used plan slot, including requests the plan kept
         # whole (count == 1, `direct`): their normalized output is written below and the reducer never reads their
