@@ -157,9 +157,10 @@ def observe_quantization_paths(
             if isinstance(backend, (UlyssesAttention, Attention2DAttention)):
                 observe_attention(backend.inner_backend, name, route)
                 return
+            config = getattr(backend, "attn_layer_config", backend)
             route = route or (
                 "quantized"
-                if getattr(backend, "quant_attention_config", None) is not None
+                if getattr(config, "quant_attention_config", None) is not None
                 else "bf16"
             )
 

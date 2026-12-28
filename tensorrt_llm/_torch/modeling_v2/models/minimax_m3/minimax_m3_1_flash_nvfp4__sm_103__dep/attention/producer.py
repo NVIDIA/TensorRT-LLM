@@ -313,7 +313,7 @@ def layer_decline_reason(attn) -> Optional[str]:
         return "the layer's backend is not the MiniMax-M3 MSA backend"
     if not getattr(attn, "main_kv_is_nvfp4", False):
         return "the main KV cache is not NVFP4"
-    if getattr(attn.attn, "indexer_kv_dtype", None) != "nvfp4":
+    if attn.attn.sparse_params.indexer_kv_dtype != "nvfp4":
         return "the index-K cache is not NVFP4"
     return None
 

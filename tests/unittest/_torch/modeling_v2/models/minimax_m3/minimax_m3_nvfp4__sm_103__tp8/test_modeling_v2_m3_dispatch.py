@@ -552,7 +552,9 @@ class _FssConfig:
 
 def _fss_core():
     """What ``DecodeTarget._fused_score_select`` reads of the core: layer 5's MSA backend configuration."""
-    return SimpleNamespace(attn={5: SimpleNamespace(m3_config=_FssConfig())})
+    return SimpleNamespace(
+        attn={5: SimpleNamespace(attn_layer_config=SimpleNamespace(m3_config=_FssConfig()))}
+    )
 
 
 def _fss_step(rows: int, qlen: int, max_tiles: int = 8192, n_valid: bool = True):

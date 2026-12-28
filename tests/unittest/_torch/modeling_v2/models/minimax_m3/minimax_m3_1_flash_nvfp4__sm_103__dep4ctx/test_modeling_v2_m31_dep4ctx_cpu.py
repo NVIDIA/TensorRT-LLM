@@ -324,7 +324,7 @@ def _attention_layer():
         sparse_index_dim=128,
         enable_fused_qkv_index_projection=True,
         main_kv_is_nvfp4=True,
-        attn=SimpleNamespace(indexer_kv_dtype="nvfp4"),
+        attn=SimpleNamespace(sparse_params=SimpleNamespace(indexer_kv_dtype="nvfp4")),
         use_gemma_norm=True,
         pos_embd_params=SimpleNamespace(is_neox=True, rope=SimpleNamespace(dim=64)),
         rotary_emb=SimpleNamespace(rotary_cos_sin=_DeviceTensor((4096, 2, 32), torch.float32)),

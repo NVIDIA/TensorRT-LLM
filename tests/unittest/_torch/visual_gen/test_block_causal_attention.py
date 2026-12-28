@@ -757,7 +757,7 @@ def test_quantized_or_sparse_backends_report_no_cache_support() -> None:
     assert not skip_softmax.support_kv_cache()
     for name, value in (("quant_attention_config", SimpleNamespace()), ("sparse_params", object())):
         trtllm = make_backend("trtllm")
-        setattr(trtllm, name, value)
+        setattr(trtllm.attn_layer_config, name, value)
         assert not trtllm.support_kv_cache()
     quantized_flashinfer = make_backend("flashinfer")
     quantized_flashinfer.quant_attention_config = SimpleNamespace()

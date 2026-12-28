@@ -28,7 +28,8 @@ from . import native_ops
 
 
 def _nvfp4_index_layer(attn) -> bool:
-    return getattr(getattr(attn, "attn", None), "indexer_kv_dtype", None) == "nvfp4"
+    backend = getattr(attn, "attn", None)
+    return getattr(getattr(backend, "sparse_params", None), "indexer_kv_dtype", None) == "nvfp4"
 
 
 def _refuse_offload(attn, attn_metadata) -> None:

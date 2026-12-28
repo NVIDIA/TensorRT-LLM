@@ -270,8 +270,10 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
 
     class _Attn:  # weak-referenceable stand-in for TrtllmAttention
         num_heads = 16
-        sparse_attention_config = SimpleNamespace(
-            window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
+        attn_layer_config = SimpleNamespace(
+            sparse_attention_config=SimpleNamespace(
+                window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
+            )
         )
 
     attn_a, attn_b = _Attn(), _Attn()
@@ -363,11 +365,11 @@ def test_offloaded_compressed_rows_need_their_arena(
     their compress pool whether or not offload is on."""
 
     class _Attn:
-        compress_ratio: int
+        attn_layer_config: SimpleNamespace
         layer_idx: int
 
     attn = _Attn()
-    attn.compress_ratio = compress_ratio
+    attn.attn_layer_config = SimpleNamespace(compress_ratio=compress_ratio)
     attn.layer_idx = 3
     library = PrimsTSSparseMlaFmha(attn)
     metadata = SimpleNamespace(
@@ -414,8 +416,12 @@ def test_plan_keeps_the_hole_checking_path(monkeypatch, offload, heuristic_topk)
 
     class _Attn:
         num_heads = 16
-        sparse_attention_config = SimpleNamespace(
-            window_size=128, enable_kv_cache_offload=offload, enable_heuristic_topk=heuristic_topk
+        attn_layer_config = SimpleNamespace(
+            sparse_attention_config=SimpleNamespace(
+                window_size=128,
+                enable_kv_cache_offload=offload,
+                enable_heuristic_topk=heuristic_topk,
+            )
         )
 
     attn = _Attn()  # the library only holds a weak reference to its attention module
@@ -468,15 +474,17 @@ class _OffloadAttn:
     """A ratio-4 BF16 DeepSeek-V4 layer, as much of it as the adapter's forward reads."""
 
     num_heads = 16
-    compress_ratio = 4
     layer_idx = 0
     qk_nope_head_dim = 448
     qk_rope_head_dim = ROPE
     q_scaling = 1.0
 
     def __init__(self, offload: bool):
-        self.sparse_attention_config = SimpleNamespace(
-            window_size=BLOCK, enable_kv_cache_offload=offload, enable_heuristic_topk=False
+        self.attn_layer_config = SimpleNamespace(
+            compress_ratio=4,
+            sparse_attention_config=SimpleNamespace(
+                window_size=BLOCK, enable_kv_cache_offload=offload, enable_heuristic_topk=False
+            ),
         )
 
 
@@ -494,8 +502,8 @@ def _run_adapter(attn, manager, query, indices, lengths, extra_lengths, offload_
         fmha_plan_caches={},
         token_positions_cuda=torch.zeros(rows, dtype=torch.int32, device=query.device),
         sparse_mla_swa_lens=lengths,
-        sparse_mla_extra_lens={attn.compress_ratio: extra_lengths},
-        max_compressed_indices={attn.compress_ratio: indices.shape[1] - BLOCK},
+        sparse_mla_extra_lens={attn.attn_layer_config.compress_ratio: extra_lengths},
+        max_compressed_indices={attn.attn_layer_config.compress_ratio: indices.shape[1] - BLOCK},
         sparse_offload_state=(
             SimpleNamespace(layers=offload_layers) if offload_layers is not None else None
         ),
@@ -1226,7 +1234,7 @@ def test_warmup_collects_only_enabled_layer_profiles(monkeypatch) -> None:
         ("fallback_first", False, True, torch.bfloat16),
     ):
         attn = Mock(spec=DeepseekV4TrtllmAttention)
-        attn.compress_ratio = 4
+        attn.attn_layer_config = SimpleNamespace(compress_ratio=4)
         attn.attn_sink = object() if sinks else None
         attn.is_mla_enable = True
         libraries = [FallbackFmha(attn)] if enabled == "fallback_first" else []
@@ -1454,8 +1462,10 @@ def _fake_sparse_plan(monkeypatch, planned, *, signature_div=8):
 def _attn_and_profile():
     class _Attn:
         num_heads = 16
-        sparse_attention_config = SimpleNamespace(
-            window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
+        attn_layer_config = SimpleNamespace(
+            sparse_attention_config=SimpleNamespace(
+                window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
+            )
         )
 
     attn = _Attn()  # the library holds a weak reference to its owner

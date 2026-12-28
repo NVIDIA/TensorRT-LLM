@@ -31,6 +31,7 @@ from ..._indexer import (
     transform_local_topk_and_prepare_pool_view_grouped,
 )
 from .indexer import RubinIndexer
+from .layer_config import RubinDSALayerConfig
 from .owner_worklist import Nvfp4OwnerWorklist
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig
@@ -93,7 +94,6 @@ class RubinDSATrtllmAttention(TrtllmAttention):
     ):
         """Initialize DSA attention with an Indexer sub-module for sparse TopK selection."""
         sparse_attention_config = kwargs.pop("sparse_attention_config", None)
-        self.sparse_attention_config = sparse_attention_config
         if (
             sparse_params is None
             and sparse_attention_config is not None
@@ -102,6 +102,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSATrtllmAttention and cannot be None")
+        dsa_config = RubinDSALayerConfig(sparse_attention_config=sparse_attention_config)
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -115,6 +116,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             mla_params=mla_params,
             skip_create_weights_in_init=skip_create_weights_in_init,
             attention_chunk_size=attention_chunk_size,
+            extensions=(dsa_config, *kwargs.pop("extensions", ())),
             **kwargs,
         )
 
@@ -122,25 +124,25 @@ class RubinDSATrtllmAttention(TrtllmAttention):
         # quantization path in TRTLLMGen. Keep those at their default value and
         # use separate scales for the E2M1 x E4M3 KV representation: its global
         # scale contains an extra factor of six that would otherwise saturate Q.
-        self._nvfp4_mla_kv_scale_quant_orig = self.attn_layer_config.kv_scale_quant_orig
-        self._nvfp4_mla_kv_scale_orig_quant = self.attn_layer_config.kv_scale_orig_quant
         if quant_config is not None and quant_config.layer_quant_mode.has_fp4_kv_cache():
             kv_cache_amax = _get_nvfp4_mla_kv_cache_amax()
             dequant_scale = kv_cache_amax / (_NVFP4_MAX_BLOCK_SCALE * _NVFP4_MAX_VALUE)
-            self._nvfp4_mla_kv_scale_quant_orig = torch.full_like(
+            dsa_config._nvfp4_mla_kv_scale_quant_orig = torch.full_like(
                 self.kv_cache_scaling_factor, dequant_scale
             )
-            self._nvfp4_mla_kv_scale_orig_quant = torch.full_like(
+            dsa_config._nvfp4_mla_kv_scale_orig_quant = torch.full_like(
                 self.kv_cache_scaling_factor, 1.0 / dequant_scale
             )
+        else:
+            dsa_config._nvfp4_mla_kv_scale_quant_orig = self.attn_layer_config.kv_scale_quant_orig
+            dsa_config._nvfp4_mla_kv_scale_orig_quant = self.attn_layer_config.kv_scale_orig_quant
 
         # Cross-layer indexer sharing: only "full" layers own an indexer;
         # "shared" layers reuse the previous full layer's top-k (see
         # MLA.forward_dsa_*). Resolved per-layer in to_sparse_params; defaults to
         # full (dense per-layer indexer). indexer=None also makes the weight
         # loader skip the (absent) shared-layer indexer weights.
-        self.is_full_indexer_layer = getattr(sparse_params, "is_full_indexer_layer", True)
-        if self.is_full_indexer_layer:
+        if getattr(sparse_params, "is_full_indexer_layer", True):
             self.indexer = RubinIndexer(
                 quant_config,
                 pos_embd_params,
@@ -234,7 +236,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
                 metadata.ctx_kv_indptr[: metadata.num_contexts + 1],
                 scratch,
                 compact_indices,
-                self._nvfp4_mla_kv_scale_quant_orig,
+                self.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
                 local_layer_idx,
                 total_kv_tokens,
                 metadata._cached_tokens_per_block,
@@ -307,7 +309,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
                 topk_indices_global,
                 scratch,
                 compact_indices,
-                self._nvfp4_mla_kv_scale_quant_orig,
+                self.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
                 local_layer_idx,
                 metadata.kv_cache_manager.mla_kv_cache_residual_dim,
                 metadata._cached_num_pool_tokens,
@@ -459,7 +461,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
-            self._nvfp4_mla_kv_scale_orig_quant
+            self.attn_layer_config._nvfp4_mla_kv_scale_orig_quant
             if metadata.kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4
             else None,
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,

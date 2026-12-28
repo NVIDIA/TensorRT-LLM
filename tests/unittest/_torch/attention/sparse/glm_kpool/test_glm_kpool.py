@@ -227,6 +227,7 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
             head_dim=head_dim,
             mla_params=kwargs["mla_params"],
             sparse_params=kwargs["sparse_params"],
+            extensions=kwargs["extensions"],
         )
 
     monkeypatch.setattr(TrtllmAttention, "__init__", initialize_base)
@@ -252,7 +253,7 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
     assert mla.qk_rope_head_dim == 0
     assert mla.rope_append is False
     assert (mla.q_lora_rank, mla.kv_lora_rank, mla.v_head_dim) == (1536, 512, 256)
-    assert backend.softmax_scale == 256**-0.5
+    assert backend.attn_layer_config.softmax_scale == 256**-0.5
     with pytest.raises(ValueError, match="must equal kv_lora_rank"):
         create_attention(**{**kwargs, "head_dim": 256})
     with pytest.raises(ValueError, match="fully NoPE"):
@@ -644,7 +645,7 @@ def _planner(fp8: bool, pages: int = 4096, tokens_per_block: int = 32):
     backend.attn_layer_config = AttentionLayerConfig(
         layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=512, sparse_params=GlmKpoolSparseParams()
     )
-    backend._indexer_fp8 = fp8
+    backend.attn_layer_config._indexer_fp8 = fp8
     state = SimpleNamespace(
         block_tables=torch.zeros(8, pages, dtype=torch.long), tokens_per_block=tokens_per_block
     )
@@ -662,7 +663,7 @@ def _call_costs(backend, calls):
             end - start,
             last - first,
             max_kv_len // kpool,
-            fp8=backend._indexer_fp8,
+            fp8=backend.attn_layer_config._indexer_fp8,
             head_dim=backend.sparse_params.index_head_dim,
             capacity_pools=capacity_pools,
         )

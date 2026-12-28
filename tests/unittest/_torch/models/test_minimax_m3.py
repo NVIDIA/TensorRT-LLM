@@ -911,7 +911,9 @@ def test_piecewise_captures_horizontal_producer_before_attention(
 ) -> None:
     """Run the captured producer before eager sparse attention consumes caches."""
     backend = object.__new__(MiniMaxM3MsaSparseAttention)
-    backend.indexer_kv_dtype = "fp8"
+    backend.attn_layer_config = SimpleNamespace(
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="fp8")
+    )
     packed = torch.empty((4, 7), dtype=torch.bfloat16)
     q = torch.empty((4, 3), dtype=torch.float8_e4m3fn)
     idx_q = torch.empty((4, 1), dtype=torch.float8_e4m3fn)
@@ -1124,7 +1126,9 @@ def test_piecewise_captured_producer_declares_cache_mutations(
 def test_piecewise_unfused_indexer_keeps_cache_write_eager(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep index-cache mutation outside capture when projections are separate."""
     backend = object.__new__(MiniMaxM3MsaSparseAttention)
-    backend.indexer_kv_dtype = "fp8"
+    backend.attn_layer_config = SimpleNamespace(
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="fp8")
+    )
     q, k, v, idx_q, idx_k = [torch.empty((4, 128), dtype=torch.float8_e4m3fn) for _ in range(5)]
     metadata = AttentionMetadata(max_num_requests=1, max_num_tokens=4)
     metadata._num_tokens = 2
@@ -1236,11 +1240,15 @@ def test_piecewise_attention_boundary_preserves_indexer_cache_contract(
         return selected_blocks
 
     backend = object.__new__(MiniMaxM3MsaSparseAttention)
+    sparse_params = MiniMaxM3SparseParams(num_index_heads=1, indexer_kv_dtype=indexer_dtype)
     backend.attn_layer_config = AttentionLayerConfig(
-        layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128
+        layer_idx=3,
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=128,
+        sparse_params=sparse_params,
+        extensions=(backend._make_msa_layer_config(sparse_params, 1, 1, 128),),
     )
-    backend.indexer_kv_dtype = indexer_dtype
-    backend.m3_config = SimpleNamespace(num_index_heads=1, sparse_index_dim=128)
     backend.write_layer_caches = Mock(side_effect=write_caches)
     backend.indexer = SimpleNamespace(select_blocks=Mock(side_effect=select_blocks))
     backend.forward = Mock()
@@ -2387,7 +2395,9 @@ def _make_horizontal_producer_layer(
         disable_index_value=True,
     )
     backend = object.__new__(MiniMaxM3MsaSparseAttention)
-    backend.indexer_kv_dtype = "fp8"
+    backend.attn_layer_config = SimpleNamespace(
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="fp8")
+    )
     layer.attn = backend
     layer.enable_fused_qkv_index_projection = True
     layer.main_kv_is_fp8 = kv_dtype == "fp8"
@@ -2977,7 +2987,9 @@ def test_minimax_m3_fp8_indexer_rejects_different_qk_norm_epsilons() -> None:
     attn = MiniMaxM3Attention.__new__(MiniMaxM3Attention)
     nn.Module.__init__(attn)
     backend = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    backend.indexer_kv_dtype = "fp8"
+    backend.attn_layer_config = SimpleNamespace(
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="fp8")
+    )
     attn.attn = backend
     attn.rotary_emb = object()
     attn.pos_embd_params = SimpleNamespace(

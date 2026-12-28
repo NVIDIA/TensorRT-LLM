@@ -258,7 +258,8 @@ def _is_sage_attention_enabled(model: Attention) -> bool:
     """Return whether the created attention model is using SageAttention."""
     attention_backend = getattr(model, "attn", None)
     inner_backend = getattr(attention_backend, "inner_backend", attention_backend)
-    return getattr(inner_backend, "quant_attention_config", None) is not None
+    config = getattr(inner_backend, "attn_layer_config", inner_backend)
+    return getattr(config, "quant_attention_config", None) is not None
 
 
 def _init_attention_weights(attn: Attention, std: float = 0.02) -> None:

@@ -54,6 +54,7 @@ from ....attention.backends.interface import (
     AttentionRuntimeFeatures,
     PredefinedAttentionMask,
 )
+from ....attention.backends.layer_config import AttentionLayerConfigExtension
 from ....attention.backends.sparse.params import SparseBackendForwardArgs, SparseParams
 from ....attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from ....attention.backends.trtllm import TrtllmAttention as BaseTrtllmAttention
@@ -61,6 +62,7 @@ from ....attention.backends.trtllm import TrtllmAttentionMetadata as BaseTrtllmA
 from ...cache import ForwardPlan, PagedKVTables
 from ...cuda_graph_runner import resolved_extra_key
 from .interface import AttentionBackend, AttentionTensorLayout
+from .layer_config import VisualGenLayerConfig
 from .paged_rollout import forward_over_paged_rollout
 from .utils import evict_lru_unpinned
 
@@ -332,8 +334,6 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
 
     # Dense FP8 path of the layer; ``__init__`` sets it for per-tensor FP8 layers on SM107.
     _dense_fp8: Optional[DenseFp8Attention] = None
-    _dense_fp8_prequantized: bool = False
-    _dense_fp8_fp8_output: bool = False
 
     # Per-device capacity buckets, shared by all layers. Allocations never grow or retire:
     # captured graphs keep their addresses. Geometric capacities bound retained storage to
@@ -353,6 +353,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         quant_attention_config: Optional[BaseQuantAttentionConfig] = None,
         attention_metadata_state: Optional[dict] = None,
         sparse_params: Optional[SparseParams] = None,
+        extensions: tuple[AttentionLayerConfigExtension, ...] = (),
     ):
         num_kv_heads = num_kv_heads or num_heads
         if attention_metadata_state is None:
@@ -361,6 +362,9 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 "by visual-gen config for model-scoped metadata and plan sharing."
             )
 
+        visual_config = VisualGenLayerConfig(
+            dtype=dtype, quant_attention_config=quant_attention_config
+        )
         super().__init__(
             layer_idx=layer_idx,
             num_heads=num_heads,
@@ -369,16 +373,13 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             quant_config=quant_config,
             sparse_params=sparse_params,
             dtype=dtype,
+            extensions=(visual_config, *extensions),
         )
-
-        # TRTLLM expects flat [B*S, H*D] format
-        self._preferred_layout = AttentionTensorLayout.NHD
 
         self.metadata = TrtllmAttentionMetadata(
             attention_metadata_state=attention_metadata_state,
         )
 
-        self.quant_attention_config = quant_attention_config
         # Per-tensor FP8 dense self-attention on SM107 runs on the trtllm-gen dense FP8 kernels,
         # for BF16 Q/K/V (``forward``) and for Q/K/V an FP8 producer quantized (``forward_fp8``).
         self._dense_fp8 = DenseFp8Attention.create(
@@ -387,12 +388,12 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             head_dim,
             quant_attention_config,
             has_sparse_attention=sparse_params is not None,
-            q_scaling=self.q_scaling,
+            q_scaling=self.attn_layer_config.q_scaling,
         )
-        self._dense_fp8_prequantized = (
+        visual_config.dense_fp8_prequantized = (
             self._dense_fp8 is not None and self._dense_fp8.supports_prequantized()
         )
-        self._dense_fp8_fp8_output = self._dense_fp8_prequantized and (
+        visual_config.dense_fp8_fp8_output = visual_config.dense_fp8_prequantized and (
             self._dense_fp8.supports_prequantized(fp8_output=True)
         )
         # The tile-mean VC-Attention recipe keeps its value grouping between denoising
@@ -403,9 +404,6 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # FLUX.2 edit) use _vc_eager_preprocessor, which keeps the current shape's only.
         self._vc_preprocessor: Optional["VCAttentionPreprocessor"] = None
         self._vc_eager_preprocessor: Optional["VCAttentionPreprocessor"] = None
-        # The K/V shapes the runner prepared, and the one the eager preprocessor holds.
-        self._vc_graph_shapes: set[tuple[int, int, int]] = set()
-        self._vc_shape: Optional[tuple[int, int, int]] = None
         if isinstance(quant_attention_config, VCQuantAttentionConfig):
             if sparse_params is not None:
                 raise ValueError("VC-Attention does not compose with sparse attention.")
@@ -440,8 +438,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             )
         # Compiled callers guard on this flag; testing layer_idx per call would specialize, and
         # recompile, the attention frames for every layer.
-        self.is_dense_layer = self.layer_idx in self.dense_layers
-        self._dtype = dtype
+        visual_config.is_dense_layer = self.layer_idx in self.dense_layers
         self._paged_kv_host_cache: OrderedDict[
             tuple[int, int, int, int], dict[str, torch.Tensor]
         ] = OrderedDict()
@@ -450,13 +447,13 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     def timestep_cutoff(self) -> Optional[float]:
         """Normalized timestep below which the sparse algorithm is enabled, if any."""
 
-        return getattr(self.sparse_params, "disabled_until_timestep", None)
+        return getattr(self.attn_layer_config.sparse_params, "disabled_until_timestep", None)
 
     @property
     def dense_layers(self) -> frozenset[int]:
         """Layer indices that always run dense attention."""
 
-        return getattr(self.sparse_params, "dense_layers", frozenset())
+        return getattr(self.attn_layer_config.sparse_params, "dense_layers", frozenset())
 
     @torch.compiler.disable
     def _sparse_attn_phase(self, timestep: object) -> Optional[int]:
@@ -500,7 +497,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         separate preprocessor.
         """
         del timestep
-        quant_cfg = self.quant_attention_config
+        attn_layer_config = self.attn_layer_config
+        quant_cfg = attn_layer_config.quant_attention_config
         assert isinstance(quant_cfg, VCQuantAttentionConfig)
         denoise_step = mode = None
         preprocessor = self._vc_preprocessor
@@ -508,8 +506,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             shape = (batch_size, kv_seq_len, self.num_kv_heads)
             phase = resolved_extra_key("vc_smooth_phase")
             if phase is not None:
-                self._vc_graph_shapes.add(shape)
-                if shape == self._vc_shape:
+                attn_layer_config.vc_graph_shapes.add(shape)
+                if shape == attn_layer_config.vc_shape:
                     # The runner's preprocessor groups this shape from now on, and eager calls
                     # at it use that one: drop the eager copy.
                     from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -517,7 +515,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     )
 
                     self._vc_eager_preprocessor = VCAttentionPreprocessor()
-                    self._vc_shape = None
+                    attn_layer_config.vc_shape = None
                 mode = VC_PHASE_MODES[phase]
                 # The runner warms a new graph up with eager calls before the
                 # capture. A warm refresh in those calls would advance the
@@ -533,17 +531,20 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 # step refreshes, as these are the real calls), so the runner's preprocessor
                 # never sees a step, which would start an extra regroup per request. Other
                 # shapes keep one eager grouping, apart from the runner's.
-                if shape in self._vc_graph_shapes:
+                if shape in attn_layer_config.vc_graph_shapes:
                     mode = VC_PHASE_MODES.get(vc_smooth_phase(denoise_step))
                     denoise_step = None
                 else:
-                    if self._vc_shape is not None and shape != self._vc_shape:
+                    if (
+                        attn_layer_config.vc_shape is not None
+                        and shape != attn_layer_config.vc_shape
+                    ):
                         from ....attention.backends.prims_ts.vc_attention.quantization import (
                             VCAttentionPreprocessor,
                         )
 
                         self._vc_eager_preprocessor = VCAttentionPreprocessor()
-                    self._vc_shape = shape
+                    attn_layer_config.vc_shape = shape
                     preprocessor = self._vc_eager_preprocessor
         return prepare_vc_operands(
             q.view(batch_size, seq_len, self.num_heads, self.head_dim),
@@ -564,7 +565,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         dense; a call without a phase (no cutoff or no timestep) is sparse.
         """
 
-        if self.is_dense_layer:
+        if self.attn_layer_config.is_dense_layer:
             return False
         return sparse_attn_phase != 0
 
@@ -715,9 +716,9 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 kv is not None
                 or attention_mask != PredefinedAttentionMask.FULL
                 or seq_len_kv not in (None, seq_len)
-                or self.quant_attention_config is not None
+                or self.attn_layer_config.quant_attention_config is not None
                 or sparse_backend_args is not None
-                or self.sparse_params is not None
+                or self.attn_layer_config.sparse_params is not None
             ):
                 raise ValueError(
                     "TRTLLM padding requires dense self-attention with discarded padded queries."
@@ -754,7 +755,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # self-attention from fused QKV only.
         use_separate_qkv = (
             block_sparse_inputs is not None
-            or self.quant_attention_config is not None
+            or self.attn_layer_config.quant_attention_config is not None
             or (not self.support_fused_qkv() and self.should_use_sparse(sparse_attn_phase))
         )
         if use_separate_qkv and (k is None or v is None):
@@ -775,7 +776,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         quantization_kwargs = {}
         if use_separate_qkv:
             q, k, v = self._compact_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
-            quant_cfg = self.quant_attention_config
+            quant_cfg = self.attn_layer_config.quant_attention_config
             if isinstance(quant_cfg, VCQuantAttentionConfig):
                 quantization_kwargs = {
                     "vc_attention": True,
@@ -822,7 +823,11 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
 
     def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
         """Whether the dense FP8 kernels take prequantized Q/K/V (and write e4m3 output)."""
-        return self._dense_fp8_fp8_output if fp8_output else self._dense_fp8_prequantized
+        return (
+            self.attn_layer_config.dense_fp8_fp8_output
+            if fp8_output
+            else self.attn_layer_config.dense_fp8_prequantized
+        )
 
     def forward_fp8(
         self,
@@ -851,11 +856,11 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     @property
     def preferred_layout(self) -> AttentionTensorLayout:
         """Return the preferred tensor layout for this backend."""
-        return self._preferred_layout
+        return self.attn_layer_config.preferred_layout
 
     def support_fused_qkv(self) -> bool:
         """Standard path fuses QKV; SageAttention path does not."""
-        return self.quant_attention_config is None
+        return self.attn_layer_config.quant_attention_config is None
 
     @classmethod
     def support_valid_seq_len(cls) -> bool:
@@ -870,7 +875,10 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         K/V already in the cache and does not write to it; the shared helper stages the new
         tokens. It does not combine with quantized or sparse attention.
         """
-        return self.quant_attention_config is None and self.sparse_params is None
+        return (
+            self.attn_layer_config.quant_attention_config is None
+            and self.attn_layer_config.sparse_params is None
+        )
 
     def support_kv_cache_page_size(
         self, tokens_per_page: int, dtype: Optional[torch.dtype] = None
@@ -878,7 +886,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         """Whether this build has a fused paged context attention kernel for this head dim,
         page size and bf16 or fp16 K/V on the current GPU. Without one, the op would fall back
         to an unfused path that cannot read the cache."""
-        dtype = dtype or self._dtype
+        dtype = dtype or self.attn_layer_config.dtype
         if dtype is None:
             raise ValueError("dtype must be specified for paged K/V cache kernel selection.")
         return (
@@ -937,7 +945,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         q = q.reshape(num_tokens, num_heads * head_dim).contiguous()
         out = torch.empty_like(q)
         host = self._paged_kv_host_tensors(kv_pool, batch, seq_len, max_kv_len)
-        rope = self.rope_params
+        attn_layer_config = self.attn_layer_config
+        rope = attn_layer_config.rope_params
         # Include the native op's reserved workspace so it never resizes captured storage.
         required_bytes = thop.get_trtllm_gen_context_workspace_layout(
             q.dtype,
@@ -983,8 +992,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             kv_scale_orig_quant=None,
             kv_scale_quant_orig=None,
             out_scale=None,
-            rotary_inv_freq=self.rotary_inv_freq,
-            rotary_cos_sin=self.rotary_cos_sin,
+            rotary_inv_freq=attn_layer_config.rotary_inv_freq,
+            rotary_cos_sin=attn_layer_config.rotary_cos_sin,
             latent_cache=None,
             q_pe=None,
             block_ids_per_seq=None,
@@ -1006,8 +1015,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             # Full attention within a causal block; the page lists make it causal across them.
             mask_type=int(AttentionMaskType.padding),
             quant_mode=0,
-            q_scaling=self.q_scaling,
-            position_embedding_type=int(self.position_embedding_type),
+            q_scaling=attn_layer_config.q_scaling,
+            position_embedding_type=int(attn_layer_config.position_embedding_type),
             rope_dim=rope.dim,
             rope_base=rope.theta,
             rope_scale_type=int(rope.scale_type),

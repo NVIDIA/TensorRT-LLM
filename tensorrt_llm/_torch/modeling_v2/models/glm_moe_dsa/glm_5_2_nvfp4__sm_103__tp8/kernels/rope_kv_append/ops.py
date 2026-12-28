@@ -297,7 +297,7 @@ def mla_rope_generation(
         metadata.kv_cache_block_offsets,
         kvm.kv_cache_pool_pointers,
         kvm.kv_cache_pool_mapping,
-        getattr(mqa, "_nvfp4_mla_kv_scale_orig_quant", None),
+        getattr(attn_layer_config, "_nvfp4_mla_kv_scale_orig_quant", None),
         mqa.get_local_layer_idx(metadata),
         mqa.num_heads,
         kvm.tokens_per_block,

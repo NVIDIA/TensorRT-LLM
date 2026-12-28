@@ -16,12 +16,23 @@
 from dataclasses import dataclass, replace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.attention.backends import (
     AttentionLayerConfig,
     AttentionLayerConfigExtension,
+    trtllm,
 )
 from tensorrt_llm._torch.attention.backends.interface import MLAParams
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2
+from tensorrt_llm._torch.attention.backends.sparse.csa2.layer_config import CSA2LayerConfig
+from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttention
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.layer_config import (
+    DeepSeekV4LayerConfig,
+)
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepSeekV4Params
+from tensorrt_llm._torch.attention.backends.utils import create_attention
 
 pytestmark = pytest.mark.cpu_only
 
@@ -52,6 +63,80 @@ def test_layer_config_composes_mla_and_custom_settings():
     assert not dense.has_extension(_Tuning)
     with pytest.raises(KeyError):
         dense.get_extension(_Tuning)
+
+
+@pytest.fixture
+def cpu_layer_init(monkeypatch):
+    monkeypatch.setattr(trtllm, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(trtllm, "is_sm_120f", lambda: False)
+    monkeypatch.setattr(
+        torch, "ones", lambda size, *, dtype, device: torch.full((size,), 1, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        torch, "zeros", lambda size, *, dtype, device: torch.full((size,), 0, dtype=dtype)
+    )
+
+
+def test_backend_registers_extensions_before_fmha_selection(monkeypatch, cpu_layer_init):
+    params = DeepSeekV4Params(compress_ratios=[1, 1])
+    tuning = _Tuning(16)
+    configs = []
+
+    def check_extensions(self):
+        config = self.attn_layer_config
+        assert config.sparse_attention_config is params
+        assert config.get_extension(_Tuning) is tuning
+        assert config.compress_ratio == 1
+        configs.append(config)
+
+    monkeypatch.setattr(trtllm.TrtllmAttention, "_rebuild_fmha_manager", check_extensions)
+    for index in range(2):
+        backend = DeepseekV4TrtllmAttention(
+            layer_idx=index,
+            num_heads=8,
+            num_kv_heads=1,
+            head_dim=512,
+            mla_params=MLAParams(),
+            sparse_params=params,
+            extensions=(tuning,),
+        )
+        assert (
+            backend._nvfp4_compress_scale_quant_orig
+            is backend.attn_layer_config.kv_scale_quant_orig
+        )
+        assert not hasattr(backend.attn_layer_config, "_nvfp4_compress_scale_quant_orig")
+        assert not hasattr(backend.attn_layer_config, "attn_sink")
+
+    first, second = configs
+    assert first.get_extension(DeepSeekV4LayerConfig) is not second.get_extension(
+        DeepSeekV4LayerConfig
+    )
+
+
+def test_csa2_registers_resolved_settings_and_caller_extension(monkeypatch, cpu_layer_init):
+    monkeypatch.setattr(csa2, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(csa2, "is_sm_100f", lambda: True)
+    tuning = _Tuning(16)
+    backend = create_attention(
+        "TRTLLM",
+        layer_idx=0,
+        num_heads=8,
+        num_kv_heads=1,
+        head_dim=512,
+        sparse_params=CSA2Params(compute_backend="trtllm", use_fp8_staging=False),
+        kv_cache_dtype="fp8",
+        skip_create_weights_in_init=True,
+        extensions=(tuning,),
+    )
+    assert isinstance(backend, csa2.CSA2TrtllmAttention)
+    config = backend.attn_layer_config
+    assert config.get_extension(_Tuning) is tuning
+    settings = config.get_extension(CSA2LayerConfig)
+    assert settings.compute_backend == "trtllm"
+    assert settings.swa_cache_format == "swa_fp8"
+    assert settings.staging_dtype == torch.bfloat16
+    assert config.kv_cache_dtype == "auto"
+    assert not (settings.fused_context or settings.fused_decode or settings.gen_fmha_layer)
 
 
 def test_layer_config_rejects_duplicate_extensions():

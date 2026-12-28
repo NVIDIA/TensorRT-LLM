@@ -1568,7 +1568,7 @@ class MiniMaxM3Attention(Attention):
         """
         if not isinstance(self.attn, MiniMaxM3MsaSparseAttention):
             return None
-        if self.attn.indexer_kv_dtype != "fp8":
+        if self.attn.sparse_params.indexer_kv_dtype != "fp8":
             return None
         if position_ids is None or idx_qk.dtype != torch.bfloat16:
             raise NotImplementedError(
@@ -1636,7 +1636,7 @@ class MiniMaxM3Attention(Attention):
             not self.enable_fused_qkv_index_projection
             or not isinstance(self.attn, MiniMaxM3MsaSparseAttention)
             or not (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-            or self.attn.indexer_kv_dtype != "fp8"
+            or self.attn.sparse_params.indexer_kv_dtype != "fp8"
             or packed.dtype != torch.bfloat16
             or position_ids is None
         ):
@@ -2329,7 +2329,7 @@ class MiniMaxM3Attention(Attention):
                 attn.write_layer_caches(
                     k, v, idx_k, attn_metadata, kv_scale_orig_quant=kv_scale_orig_quant
                 )
-                if attn.indexer_kv_dtype == "fp8":
+                if attn.sparse_params.indexer_kv_dtype == "fp8":
                     # The FP8 indexer accepts only an already-populated cache.
                     idx_k = None
             else:
@@ -2402,7 +2402,7 @@ class MiniMaxM3Attention(Attention):
                 self.register_to_config
                 and is_torch_compiling()
                 and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-                and self.attn.indexer_kv_dtype == "fp8"
+                and self.attn.sparse_params.indexer_kv_dtype == "fp8"
             )
             if not graph_fp8_indexer:
                 fp8_idx_q = self._fused_fp8_index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
@@ -2507,7 +2507,7 @@ class MiniMaxM3Attention(Attention):
                 and is_torch_compiling()
                 and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
                 and (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-                and self.attn.indexer_kv_dtype == "fp8"
+                and self.attn.sparse_params.indexer_kv_dtype == "fp8"
                 and attn_metadata.sparse_offload_state is None
             ):
                 # Metadata stages these zero-copy views before compilation;

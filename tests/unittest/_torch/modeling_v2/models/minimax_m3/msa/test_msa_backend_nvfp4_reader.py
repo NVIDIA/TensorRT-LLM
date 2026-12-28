@@ -45,7 +45,7 @@ def test_msa_indexer_nvfp4_pure_decode_reads_pages_under_capture() -> None:
 
     heads, qlen, batch, tiles, num_pages = 4, 8, 3, 6, 24
     attention = MiniMaxM31MsaSparseAttention.__new__(MiniMaxM31MsaSparseAttention)
-    attention.m3_config = MiniMaxM3SparseConfig(
+    m3_config = MiniMaxM3SparseConfig(
         num_q_heads=4,
         num_kv_heads=4,
         head_dim=128,
@@ -54,8 +54,9 @@ def test_msa_indexer_nvfp4_pure_decode_reads_pages_under_capture() -> None:
         block_size=128,
         topk=16,
     )
-    attention.attn_layer_config = SimpleNamespace(layer_idx=3)
-    attention.indexer_kv_dtype = "nvfp4"
+    attention.attn_layer_config = SimpleNamespace(
+        layer_idx=3, m3_config=m3_config, sparse_params=SimpleNamespace(indexer_kv_dtype="nvfp4")
+    )
     scores = torch.empty((heads, tiles, batch * qlen), dtype=torch.float32, device="cuda")
     table = torch.zeros((batch * qlen, 4, 16), dtype=torch.int32, device="cuda")
     seen = {}

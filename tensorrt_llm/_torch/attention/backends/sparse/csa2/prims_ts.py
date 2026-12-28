@@ -551,7 +551,7 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
 
         scale = 1.0 / (self.attention.attn_layer_config.q_scaling * math.sqrt(_HEAD_DIM))
         _validate_softmax_scale(scale)
-        swa_cache_format = raw.swa_cache_format or self.attention.swa_cache_format
+        swa_cache_format = raw.swa_cache_format or self.attention.attn_layer_config.swa_cache_format
         # MAIN banks decode into the domain of the SWA rows attended with them.
         main_exponent = swa_scale_exponent(swa_cache_format)
         # An eager context phase reads its MAIN rows from a bank decoded once per

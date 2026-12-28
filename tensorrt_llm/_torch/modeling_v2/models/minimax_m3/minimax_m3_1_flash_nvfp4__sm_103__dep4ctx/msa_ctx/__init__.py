@@ -76,21 +76,22 @@ def install_at_construction(layers: Iterable) -> int:
                 f"MiniMax-M3.1 layer {stock.layer_idx}: the sparse layer's attention backend is "
                 f"{type(stock).__name__}, not MiniMax-M3 MSA"
             )
+        attn_layer_config = stock.attn_layer_config
         backend = Dep4ctxMsaSparseAttention(
             stock.layer_idx,
             stock.num_heads,
             stock.head_dim,
             stock.num_kv_heads,
             quant_config=stock.quant_config,
-            q_scaling=stock.q_scaling,
+            q_scaling=attn_layer_config.q_scaling,
             pos_embd_params=None,
             skip_create_weights_in_init=True,
             sparse_params=stock.sparse_params,
             mla_params=None,
-            attention_chunk_size=stock.attention_chunk_size,
+            attention_chunk_size=attn_layer_config.attention_chunk_size,
             dtype=None,
             aux_stream=None,
-            kv_cache_dtype=stock.kv_cache_dtype,
+            kv_cache_dtype=attn_layer_config.kv_cache_dtype,
             skip_correction_threshold=0.0,
             gqa_decode=None,
             cache_context_plan=bool(getattr(stock, "cache_context_plan", False)),

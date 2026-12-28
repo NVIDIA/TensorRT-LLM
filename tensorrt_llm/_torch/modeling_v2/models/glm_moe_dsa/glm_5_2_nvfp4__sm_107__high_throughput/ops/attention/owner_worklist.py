@@ -299,7 +299,7 @@ class Nvfp4OwnerWorklist:
             scratch: Existing native FP8 scratch [rows, topk, 576].
         """
         requests = metadata._cached_req_idx_gen
-        scale = backend._nvfp4_mla_kv_scale_quant_orig
+        scale = backend.attn_layer_config._nvfp4_mla_kv_scale_quant_orig
         rows = self._active_rows
         batch = self._active_batch
         topk = self.map.shape[1]

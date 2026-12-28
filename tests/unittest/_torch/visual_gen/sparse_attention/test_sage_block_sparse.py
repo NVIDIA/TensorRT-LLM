@@ -187,7 +187,7 @@ def _assert_sparse_sage_active(
 ) -> None:
     wrappers = _sparse_wrappers(backend)
     assert wrappers, "Sage silently bypassed the PrimTS block-sparse FMHA"
-    quant_config = backend.quant_attention_config
+    quant_config = backend.attn_layer_config.quant_attention_config
     assert isinstance(quant_config, SageQuantAttentionConfig)
     qk_dtype = torch.int8 if quant_config.qk_dtype == "int8" else torch.float8_e4m3fn
     for wrapper in wrappers:
@@ -313,7 +313,7 @@ def test_sol_sage_matches_unquantized_attention(
             q.contiguous(),
             k.contiguous(),
             v.contiguous(),
-            tau=candidate.sol_params.tau,
+            tau=candidate.attn_layer_config.sol_params.tau,
             sm_scale=_HEAD_DIM**-0.5,
         )
         exact_bits = outputs.exact_block_bits.to(torch.int64)

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import Tensor
@@ -67,12 +67,10 @@ class RocketTrtllmAttention(TrtllmAttention):
             q_scaling=q_scaling,
             **kwargs,
         )
-        self.topr = sparse_params.topr
-        self.topk = sparse_params.topk
-        self.prompt_budget = sparse_params.prompt_budget
-        self.window_size = sparse_params.window_size
-        self.kernel_size = sparse_params.kernel_size
-        self.page_size = sparse_params.page_size
+
+    @property
+    def sparse_params(self) -> RocketKVParams:
+        return cast(RocketKVParams, self.attn_layer_config.sparse_params)
 
     def sparse_kv_predict(
         self,
@@ -88,6 +86,7 @@ class RocketTrtllmAttention(TrtllmAttention):
         and prefix tokens, then selects the most important prefix tokens directly.
         """
 
+        sparse_params = self.sparse_params
         num_ctx_tokens = metadata.num_ctx_tokens
         if num_ctx_tokens == 0:
             return None, None
@@ -108,7 +107,7 @@ class RocketTrtllmAttention(TrtllmAttention):
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
-                self.window_size,
+                sparse_params.window_size,
                 metadata.valid_batch_size,
             )
 
@@ -125,7 +124,10 @@ class RocketTrtllmAttention(TrtllmAttention):
 
             # scores: [num_heads, window_size, total_k_tokens] -> [num_kv_heads, total_k_tokens]
             scores = scores.view(
-                self.num_kv_heads, self.num_heads // self.num_kv_heads, self.window_size, -1
+                self.num_kv_heads,
+                self.num_heads // self.num_kv_heads,
+                sparse_params.window_size,
+                -1,
             ).sum(dim=(1, 2))
 
             # Reshape scores to handle variable length sequences with padding using Triton
@@ -138,14 +140,17 @@ class RocketTrtllmAttention(TrtllmAttention):
             )
 
             scores = torch.nn.functional.max_pool1d(
-                scores, kernel_size=self.kernel_size, padding=self.kernel_size // 2, stride=1
+                scores,
+                kernel_size=sparse_params.kernel_size,
+                padding=sparse_params.kernel_size // 2,
+                stride=1,
             )
 
             # Use indexer topk prefill to select topk prefix indices
             total_tasks = metadata.valid_batch_size * self.num_kv_heads
 
             selected_prefix_indices = torch.empty(
-                (total_tasks, self.prompt_budget - self.window_size),
+                (total_tasks, sparse_params.prompt_budget - sparse_params.window_size),
                 device=qkv_input.device,
                 dtype=torch.int32,
             )
@@ -163,14 +168,14 @@ class RocketTrtllmAttention(TrtllmAttention):
                 row_starts,
                 row_ends,
                 selected_prefix_indices,
-                self.prompt_budget - self.window_size,
+                sparse_params.prompt_budget - sparse_params.window_size,
             )
 
             # Sort selected prefix indices to keep topk indices in ascending order
             selected_prefix_indices = torch.sort(selected_prefix_indices, dim=-1).values
         else:
             selected_prefix_indices = torch.empty(
-                (0, self.prompt_budget - self.window_size),
+                (0, sparse_params.prompt_budget - sparse_params.window_size),
                 device=qkv_input.device,
                 dtype=torch.int32,
             )
@@ -185,8 +190,8 @@ class RocketTrtllmAttention(TrtllmAttention):
             sparse_kv_offsets,
             metadata.num_contexts,
             metadata.total_sparse_ctx_indices,
-            self.window_size,
-            self.prompt_budget,
+            sparse_params.window_size,
+            sparse_params.prompt_budget,
             self.num_kv_heads,
         )
 
@@ -203,8 +208,8 @@ class RocketTrtllmAttention(TrtllmAttention):
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
-            self.page_size,
-            self.prompt_budget,
+            sparse_params.page_size,
+            sparse_params.prompt_budget,
             metadata.kt_tokens_per_block,
             metadata.kv_cache_manager.max_kt_blocks_per_seq,
         )
@@ -235,9 +240,9 @@ class RocketTrtllmAttention(TrtllmAttention):
 
     @torch.compile(dynamic=True)
     def topr_filter(self, q: torch.Tensor) -> torch.Tensor:
-        i1 = torch.topk(q.abs().sum(dim=2, keepdim=True), self.topr, dim=-1).indices
+        i1 = torch.topk(q.abs().sum(dim=2, keepdim=True), self.sparse_params.topr, dim=-1).indices
         q_mask = torch.zeros_like(q)
-        q_mask.scatter_(-1, i1.expand_as(q[..., : self.topr]), 1)
+        q_mask.scatter_(-1, i1.expand_as(q[..., : self.sparse_params.topr]), 1)
         return q * q_mask
 
     def sparse_attn_predict(
@@ -252,7 +257,7 @@ class RocketTrtllmAttention(TrtllmAttention):
 
         q, k = self.preprocess_for_gen(q, k, metadata)
 
-        if self.topr < self.head_dim:
+        if self.sparse_params.topr < self.head_dim:
             q = self.topr_filter(q)
 
         kt_cache_tensor = metadata.kv_cache_manager.get_kt_buffers(self.layer_idx)

@@ -63,8 +63,10 @@ def _restore_modes():
 
 class _FakeSparseAttn:
     def __init__(self, indexer_kv_dtype: str):
-        self.indexer_kv_dtype = indexer_kv_dtype
-        self.m3_config = SimpleNamespace(num_index_heads=INDEX_HEADS, sparse_index_dim=INDEX_DIM)
+        self.sparse_params = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+        self.attn_layer_config = SimpleNamespace(
+            m3_config=SimpleNamespace(num_index_heads=INDEX_HEADS, sparse_index_dim=INDEX_DIM),
+        )
 
 
 def _core(num_layers: int = 3, indexer_kv_dtype: str = "fp8", built=None, fail=False):

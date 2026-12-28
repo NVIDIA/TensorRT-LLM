@@ -559,11 +559,15 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
     backend = SimpleNamespace(
         layer_idx=2,
         head_dim=512,
-        compress_ratio=4,
-        use_fp8_ds_mla=False,
-        _uses_nvfp4_compress=nvfp4,
         _nvfp4_compress_scale_quant_orig=torch.ones(1),
-        sparse_attention_config=SimpleNamespace(index_head_dim=128, enable_kv_cache_offload=True),
+        attn_layer_config=SimpleNamespace(
+            compress_ratio=4,
+            use_fp8_ds_mla=False,
+            _uses_nvfp4_compress=nvfp4,
+            sparse_attention_config=SimpleNamespace(
+                index_head_dim=128, enable_kv_cache_offload=True
+            ),
+        ),
     )
     args = SimpleNamespace(
         attention_input_type=AttentionInputType.generation_only,

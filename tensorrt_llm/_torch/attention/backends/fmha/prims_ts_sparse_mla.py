@@ -348,7 +348,7 @@ class PrimsTSSparseMlaFmha(Fmha):
             return "sparse indices must be int32 [rows, window + compressed]."
         if indices.stride(-1) != 1:
             return "sparse index rows must be contiguous."
-        window = int(attn.sparse_attention_config.window_size)
+        window = int(attn.attn_layer_config.sparse_attention_config.window_size)
         extra = self._extra_capacity(metadata)
         if indices.shape[1] != window + extra:
             return (
@@ -418,12 +418,12 @@ class PrimsTSSparseMlaFmha(Fmha):
         compress pool. Only DeepSeek-V4 metadata defines ``sparse_offload_state``.
         """
         return (
-            int(self.attn.compress_ratio) == 4
+            int(self.attn.attn_layer_config.compress_ratio) == 4
             and getattr(metadata, "sparse_offload_state", None) is not None
         )
 
     def _extra_capacity(self, metadata: "DeepseekV4TrtllmAttentionMetadata") -> int:
-        ratio = int(self.attn.compress_ratio)
+        ratio = int(self.attn.attn_layer_config.compress_ratio)
         if ratio <= 1:
             return 0
         return int(metadata.max_compressed_indices[ratio])
@@ -610,7 +610,7 @@ class PrimsTSSparseMlaFmha(Fmha):
 
         attn = self.attn
         heads = int(attn.num_heads)
-        window = int(attn.sparse_attention_config.window_size)
+        window = int(attn.attn_layer_config.sparse_attention_config.window_size)
         key = (device, rows, extra, heads, window, q_dtype, has_sinks, fused_groups)
         cache = metadata.fmha_plan_caches.setdefault(self.PLAN_CACHE_KEY, {})
         plan = cache.get(key)
@@ -658,7 +658,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         (KV-cache offload masks non-resident pages in place; the heuristic GVR top-k
         pads from its own candidate count); read directly so a renamed field cannot
         silently fail open."""
-        sparse_cfg = self.attn.sparse_attention_config
+        sparse_cfg = self.attn.attn_layer_config.sparse_attention_config
         return bool(sparse_cfg.enable_kv_cache_offload) or bool(sparse_cfg.enable_heuristic_topk)
 
     def _plan_kwargs(
@@ -680,7 +680,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         """
         holes_possible = self._holes_possible()
         plan_kwargs = dict(
-            max_topk=int(self.attn.sparse_attention_config.window_size),
+            max_topk=int(self.attn.attn_layer_config.sparse_attention_config.window_size),
             max_extra_topk=extra,
             max_q_len=1,
             q_dtype=q_dtype,
@@ -778,8 +778,9 @@ class PrimsTSSparseMlaFmha(Fmha):
         rows = int(q.shape[0])
         start = int(metadata.num_ctx_tokens)
         end = start + rows
-        ratio = int(attn.compress_ratio)
-        window = int(attn.sparse_attention_config.window_size)
+        attn_layer_config = attn.attn_layer_config
+        ratio = int(attn_layer_config.compress_ratio)
+        window = int(attn_layer_config.sparse_attention_config.window_size)
         is_fp8 = self._is_fp8_cache(metadata)
         fused = bool(forward_args.enable_dsv4_epilogue_fusion)
         groups = int(output.shape[0]) if fused else None

@@ -79,7 +79,7 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         MLAParams, PositionalEmbeddingParams,
                         PredefinedAttentionMask, RopeParams,
                         merge_attention_forward_args)
-from .layer_config import AttentionLayerConfig
+from .layer_config import AttentionLayerConfig, AttentionLayerConfigExtension
 from .mixed_precision_rows import store_mixed_precision_low_rows
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
 from .sparse.params import BlockSparseForwardInputs, SparseParams
@@ -4089,6 +4089,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context_last_rows_only: bool = False,
         fmha_libs: list[str | type["Fmha"]] | None = None,
         use_fmha_libs_env: bool = True,
+        extensions: tuple[AttentionLayerConfigExtension, ...] = (),
         **kwargs,
     ) -> None:
         """
@@ -4120,6 +4121,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             fmha_libs: Ordered FMHA names or classes for this layer. None
                 uses the default candidates.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
+            extensions: Per-layer settings to register before FMHA library selection.
         """
         is_mla = mla_params is not None
         sparse_algorithm = getattr(sparse_params, "algorithm", None)
@@ -4152,6 +4154,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             num_kv_heads=num_kv_heads or num_heads,
             head_dim=head_dim,
             mla_params=mla_params,
+            extensions=extensions,
             q_scaling=q_scaling or 1.0,
             attention_chunk_size=attention_chunk_size,
             skip_correction_threshold=_resolve_skip_correction_threshold(
@@ -4216,6 +4219,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         return self.attn_layer_config.uses_fp4_mla_attention
 
     @property
+    def has_fp8_kv_cache(self) -> bool:
+        return self.attn_layer_config.has_fp8_kv_cache
+
+    @property
+    def has_fp4_kv_cache(self) -> bool:
+        return self.attn_layer_config.has_fp4_kv_cache
+
+    @property
     def has_fp8_context_mla(self) -> bool:
         """Whether MLA context attention with an FP8 KV cache runs the op's FP8
         context MLA FMHA, which reads FP8 Q, K and V."""
@@ -4228,8 +4239,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self.quant_config = quant_config or QuantConfig()
         attn_layer_config = self.attn_layer_config
         attn_layer_config.quant_mode = self.quant_config.layer_quant_mode
-        self.has_fp8_kv_cache = attn_layer_config.has_fp8_kv_cache
-        self.has_fp4_kv_cache = attn_layer_config.has_fp4_kv_cache
         self.has_nvfp4 = attn_layer_config.quant_mode.has_nvfp4()
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
@@ -5900,7 +5909,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             pool_mapping,
             None,  # kv_scale_orig_quant
             None,  # kv_scale_quant_orig
-            getattr(self, "_nvfp4_mla_kv_scale_orig_quant", None),
+            getattr(attn_layer_config, "_nvfp4_mla_kv_scale_orig_quant", None),
             out_scale,
             metadata.block_ids_per_seq,
             helix_tensor_params,

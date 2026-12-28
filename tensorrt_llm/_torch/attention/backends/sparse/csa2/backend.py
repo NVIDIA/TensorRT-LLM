@@ -30,6 +30,7 @@ from ..params import csa2_indexer_logits_budget
 from . import gen_fmha
 from .compute import CSA2ComputeCapabilities
 from .indexer import CSA2Indexer, full_prefill_workspace_bytes
+from .layer_config import CSA2LayerConfig
 from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
         BatchPrefillWithPagedKVCacheWrapper,
         BatchPrefillWithRaggedKVCacheWrapper,
     )
+
+    from .cache_manager import CSA2CacheManager
 
 _HEAD_DIM = 512
 _SWA_TILE = 128
@@ -119,7 +122,6 @@ class CSA2TrtllmAttention(TrtllmAttention):
     sparse_params: CSA2Params
 
     Metadata = CSA2TrtllmMetadata
-    compute_backend = "trtllm"
 
     @classmethod
     def runtime_workspace_bytes_per_token(cls, model_config, mapping) -> int:
@@ -285,16 +287,14 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if num_kv_heads != 1:
             raise ValueError("CSA2 TRTLLM sparse MLA requires one KV head")
         requested_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.swa_cache_format = resolve_swa_cache_format(requested_dtype)
+        swa_cache_format = resolve_swa_cache_format(requested_dtype)
         quant_config = kwargs.get("quant_config")
         requested_algo = _csa2_kv_cache_algo(quant_config)
         sparse_params = sparse_params or CSA2Params()
-        self.compute_backend = select_csa2_backend(
-            get_sm_version(), sparse_params, self.swa_cache_format
-        )
-        if self.compute_backend == "prims_ts" and not 0 < num_heads <= 128:
+        compute_backend = select_csa2_backend(get_sm_version(), sparse_params, swa_cache_format)
+        if compute_backend == "prims_ts" and not 0 < num_heads <= 128:
             raise ValueError("CSA2 PrimTS sparse MLA supports up to 128 query heads")
-        if self.compute_backend == "trtllm" and not is_sm_100f():
+        if compute_backend == "trtllm" and not is_sm_100f():
             raise ValueError("CSA2 trtllm-gen requires an SM100-family GPU")
         # Persistent SWA format and compute staging are independent. Both FP8
         # dtype spellings request native E4M3 staging when that provider supports
@@ -305,7 +305,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             requested_dtype == "auto" and requested_algo is QuantAlgo.FP8
         )
         staging_supported = (
-            self.compute_backend == "trtllm" and not sparse_params.use_packed_sparse_attention
+            compute_backend == "trtllm" and not sparse_params.use_packed_sparse_attention
         )
         if sparse_params.use_fp8_staging and not staging_supported:
             raise ValueError("CSA2 FP8 staging requires trtllm-gen without packed attention")
@@ -315,9 +315,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
             else sparse_params.use_fp8_staging
         )
         native_fp8 = fp8_requested and use_fp8_staging
-        self.staging_dtype = torch.float8_e4m3fn if native_fp8 else torch.bfloat16
-        kwargs["kv_cache_dtype"] = "fp8" if self.native_fp8 else "auto"
-        kwargs["quant_config"] = _csa2_parent_quant_config(quant_config, self.native_fp8)
+        staging_dtype = torch.float8_e4m3fn if native_fp8 else torch.bfloat16
+        kwargs["kv_cache_dtype"] = "fp8" if native_fp8 else "auto"
+        kwargs["quant_config"] = _csa2_parent_quant_config(quant_config, native_fp8)
         self.indexer = None
         if mla_params is None:
             mla_params = MLAParams(
@@ -338,28 +338,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
             raise ValueError(
                 "CSA2 TRTLLM MLA requires rank/nope 448, RoPE 64, V 512 and rope_append=False"
             )
-        super().__init__(
-            layer_idx,
-            num_heads,
-            head_dim,
-            num_kv_heads=num_kv_heads,
-            sparse_params=sparse_params,
-            mla_params=mla_params,
-            **kwargs,
-        )
-        self.attn_layer_config.local_layer_idx = 0  # one physical compute-pool slot in this view
         # FP8 context tiles that stage the shared E4M3 bank run one fused kernel
         # (``forward_fused_context``) instead of the trtllm-gen context FMHA. PrimTS leaves
         # them to that kernel too on the unit-scale E4M3 SWA records of the ``fp8`` KV cache,
         # the FP8 format it reads: its context tiles that get a shared bank stage it in E4M3
         # (``query_tile_metadata``), wherever native FP8 staging would.
         context_fp8 = native_fp8 or (
-            self.compute_backend == "prims_ts"
+            compute_backend == "prims_ts"
             and fp8_requested
-            and self.swa_cache_format == "swa_fp8"
+            and swa_cache_format == "swa_fp8"
             and sparse_params.use_fp8_staging is not False
         )
-        self.fused_context = (
+        fused_context = (
             context_fp8
             and num_heads == 64
             and _fused_context_supported(torch.cuda.current_device())
@@ -369,9 +359,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # 528-byte scaled SWA records, an even SWA window and main selections in
         # 64-key blocks.
         layout = sparse_params.layout
-        self.fused_decode = (
+        fused_decode = (
             staging_supported
-            and self.swa_cache_format == "swa"
+            and swa_cache_format == "swa"
             and num_heads == 64
             and layout is not None
             and layout.window_size % 2 == 0
@@ -386,11 +376,31 @@ class CSA2TrtllmAttention(TrtllmAttention):
             else None
         )
         self._is_swa_layer = layer is not None and layer.mode == CSA2Mode.SWA
-        self.gen_fmha_layer = (
-            self.native_fp8
-            and layer is not None
-            and layer.compress_ratio == _GEN_FMHA_COMPRESS_RATIO
+        gen_fmha_layer = (
+            native_fp8 and layer is not None and layer.compress_ratio == _GEN_FMHA_COMPRESS_RATIO
         )
+
+        super().__init__(
+            layer_idx,
+            num_heads,
+            head_dim,
+            num_kv_heads=num_kv_heads,
+            sparse_params=sparse_params,
+            mla_params=mla_params,
+            extensions=(
+                CSA2LayerConfig(
+                    compute_backend=compute_backend,
+                    swa_cache_format=swa_cache_format,
+                    staging_dtype=staging_dtype,
+                    fused_context=fused_context,
+                    fused_decode=fused_decode,
+                    gen_fmha_layer=gen_fmha_layer,
+                ),
+                *kwargs.pop("extensions", ()),
+            ),
+            **kwargs,
+        )
+        self.attn_layer_config.local_layer_idx = 0  # one physical compute-pool slot in this view
 
     @property
     def sparse_params(self) -> CSA2Params:
@@ -399,12 +409,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
     @property
     def kv_input_mode(self) -> Literal["staged", "packed"]:
         """PrimTS consumes persistent packed records, not native KV staging."""
-        return "packed" if self.compute_backend == "prims_ts" else "staged"
+        return "packed" if self.attn_layer_config.compute_backend == "prims_ts" else "staged"
 
     @property
     def native_fp8(self) -> bool:
         """Whether trtllm-gen consumes E4M3 staging, independently of persistent SWA."""
-        return self.staging_dtype == torch.float8_e4m3fn
+        return self.attn_layer_config.staging_dtype == torch.float8_e4m3fn
 
     def query_tile_metadata(
         self,
@@ -423,10 +433,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
             q,
             extra_width,
             query_start,
-            staging_dtype=self.staging_dtype,
+            staging_dtype=self.attn_layer_config.staging_dtype,
             layer_idx=layer_idx,
             kv_input_mode=self.kv_input_mode,
-            stage_shared_context=self.kv_input_mode == "packed" and self.fused_context,
+            stage_shared_context=self.kv_input_mode == "packed"
+            and self.attn_layer_config.fused_context,
         )
 
     def update_quant_config(self, new_quant_config):
@@ -439,7 +450,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         _csa2_kv_cache_algo(new_quant_config)
         super().update_quant_config(_csa2_parent_quant_config(new_quant_config, self.native_fp8))
         native = (
-            self.compute_backend == "trtllm" and not self.sparse_params.use_packed_sparse_attention
+            self.attn_layer_config.compute_backend == "trtllm"
+            and not self.sparse_params.use_packed_sparse_attention
         )
         self._fmha_manager.fmha_libs = [
             provider
@@ -476,7 +488,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         """Whether a context tile with this metadata runs ``forward_fused_context``: a tile that
         stages the shared E4M3 bank, under either provider."""
         return (
-            self.fused_context
+            self.attn_layer_config.fused_context
             and metadata.shared_plan is not None
             and metadata.kv_input_mode == "staged"
             and metadata.staging_dtype == torch.float8_e4m3fn
@@ -552,21 +564,22 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 and (not main_width or getattr(lo, "index_topk", None) == 512)
             )
         )
+        attn_layer_config = self.attn_layer_config
         cap = dd.direct_decode_max_rows(
             self.num_heads,
             swa_width,
             main_width,
             device,
-            swa_scaled=self.swa_cache_format == "swa",
-            saturate=self.compute_backend == "prims_ts",
+            swa_scaled=attn_layer_config.swa_cache_format == "swa",
+            saturate=attn_layer_config.compute_backend == "prims_ts",
         )
         max_rows = cap if h8 else dd.MAX_ROWS
         return (
             (
-                (self.native_fp8 and self.swa_cache_format == "swa")
+                (self.native_fp8 and attn_layer_config.swa_cache_format == "swa")
                 or (
-                    self.compute_backend == "prims_ts"
-                    and self.swa_cache_format in ("swa", "swa_fp8")
+                    attn_layer_config.compute_backend == "prims_ts"
+                    and attn_layer_config.swa_cache_format in ("swa", "swa_fp8")
                 )
             )
             and not getattr(params, "use_packed_sparse_attention", False)
@@ -615,11 +628,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
         stage the tile for the core (instead of the fused decode) and have the core write the O-A
         input. A ``gen_fmha_layer``'s tiles from _GEN_FMHA_MIN_ROWS rows."""
         return (
-            self.gen_fmha_layer
+            self.attn_layer_config.gen_fmha_layer
             and rows >= _GEN_FMHA_MIN_ROWS
             and context_tokens == 0
             and CSA2TrtllmMetadata.gen_fmha_tile(
-                self.num_heads, _SWA_TILE + main_width, self.staging_dtype, device
+                self.num_heads, _SWA_TILE + main_width, self.attn_layer_config.staging_dtype, device
             )
         )
 
@@ -698,7 +711,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 int(inputs.swa_indices.shape[1]),
                 int(inputs.topk_indices.shape[1]),
                 q.device,
-                saturate=self.compute_backend == "prims_ts",
+                saturate=self.attn_layer_config.compute_backend == "prims_ts",
             )
         inputs, slots_out, row_images = self._exported_slots(
             inputs, metadata, module, row_image_bytes
@@ -722,7 +735,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             slots_out=slots_out,
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
-            saturate=self.compute_backend == "prims_ts",
+            saturate=self.attn_layer_config.compute_backend == "prims_ts",
             out_mxfp8=out_mxfp8,
         )
         return result.reshape(query.shape[0], -1)
@@ -773,8 +786,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             _SWA_TILE,
             w,
             inputs.swa_pool.device,
-            swa_scaled=self.swa_cache_format == "swa",
-            saturate=self.compute_backend == "prims_ts",
+            swa_scaled=self.attn_layer_config.swa_cache_format == "swa",
+            saturate=self.attn_layer_config.compute_backend == "prims_ts",
         )
         floor = min(cap, max(source.max_num_tokens, total))
         row_images = source._get_csa2_buffer(
@@ -857,7 +870,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # PrimTS stages only the context tiles of the fused context kernel.
         if metadata.kv_input_mode != self.kv_input_mode and not fused_context:
             raise ValueError("CSA2 tile KV input mode must match its attention backend")
-        staging_dtype = torch.float8_e4m3fn if fused_context else self.staging_dtype
+        staging_dtype = (
+            torch.float8_e4m3fn if fused_context else self.attn_layer_config.staging_dtype
+        )
         if metadata.kv_input_mode == "staged" and metadata.swa_pool.dtype != staging_dtype:
             raise ValueError("CSA2 tile staging dtype must match its attention backend")
         count = metadata.num_tokens
@@ -927,11 +942,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
         inputs = forward_args.sparse_backend_args
         if not isinstance(inputs, CSA2BackendForwardArgs):
             raise TypeError("CSA2 requires CSA2BackendForwardArgs")
-        if inputs.swa_cache_format is not None and inputs.swa_cache_format != self.swa_cache_format:
+        swa_cache_format = self.attn_layer_config.swa_cache_format
+        if inputs.swa_cache_format is not None and inputs.swa_cache_format != swa_cache_format:
             raise ValueError("CSA2 input SWA format must match its attention backend")
         if inputs.swa_cache_format is None:
             # Module tiles build fresh inputs that already carry the format.
-            inputs = replace(inputs, swa_cache_format=self.swa_cache_format)
+            inputs = replace(inputs, swa_cache_format=swa_cache_format)
         if forward_args.attention_input_type not in (
             AttentionInputType.context_only,
             AttentionInputType.generation_only,
@@ -940,8 +956,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if inputs.state is not None:
             state = inputs.state
             source = state.metadata
-            manager = source.kv_cache_manager
-            if manager.swa_cache_format != self.swa_cache_format:
+            manager = cast("CSA2CacheManager", source.kv_cache_manager)
+            if manager.swa_cache_format != swa_cache_format:
                 raise ValueError("CSA2 cache manager SWA format must match its attention backend")
             layout = self.sparse_params.layout
             if layout is None:
@@ -1006,7 +1022,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 projected_q_unit_scale=inputs.projected_q_unit_scale,
                 projected_q_amax=inputs.projected_q_amax,
                 swa_pool=manager.get_swa_buffer(self.layer_idx),
-                swa_cache_format=self.swa_cache_format,
+                swa_cache_format=swa_cache_format,
                 swa_indices=source.csa2_swa_indices[self.layer_idx][start:end],
                 main_pool=None if logical is None else manager.get_main_buffer(layer.kv_source),
                 topk_indices=slots,
@@ -1087,14 +1103,15 @@ class CSA2TrtllmAttention(TrtllmAttention):
     def sparse_attn_predict(self, q, k, metadata, forward_args, *, bank=False):
         """``bank``: stage for the ``gen_fmha`` generation core (``_forward_gen_fmha``)."""
         # PrimTS stages the context tiles of the fused context kernel as native FP8 staging does.
+        compute_backend = self.attn_layer_config.compute_backend
         fused_context = self.runs_fused_context(metadata)
         if (
-            self.compute_backend != "trtllm" and not fused_context
+            compute_backend != "trtllm" and not fused_context
         ) or self.sparse_params.use_packed_sparse_attention:
             raise ValueError("CSA2 Flash and packed attention require their explicit module helper")
         if (
             metadata.is_cuda_graph
-            and self.compute_backend == "trtllm"
+            and compute_backend == "trtllm"
             and not self.sparse_params.use_packed_sparse_attention
             # The gen_fmha core (``bank``) reads no native workspace.
             and not bank
@@ -1345,7 +1362,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         self._validate_helper_output(q, forward_args)
         if self.sparse_params.use_packed_sparse_attention:
             raise ValueError("Packed CSA2 must use forward_packed without BF16 staging")
-        if self.compute_backend == "prims_ts":
+        if self.attn_layer_config.compute_backend == "prims_ts":
             raise ValueError("CSA2 PrimTS must read persistent packed KV without staging")
         inputs = self.prepare_sparse_inputs(q, metadata, forward_args)
         metadata.stage_selected(inputs, main_logical=inputs.main_logical_indices)

@@ -277,8 +277,6 @@ def test_forward_closes_locality_partition_generator_before_except_handler():
     )
     attn.pos_embd_params = None
     attn.sinks = None
-    attn.has_fp8_kv_cache = False
-    attn.has_fp4_kv_cache = False
     attn.has_nvfp4 = False
     attn.print_skip_softmax_stat = False
     attn._quantize_sage_inputs = lambda *a, **k: None

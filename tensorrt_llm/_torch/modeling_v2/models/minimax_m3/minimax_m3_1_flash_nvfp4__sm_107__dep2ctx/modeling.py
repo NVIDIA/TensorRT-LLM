@@ -3679,7 +3679,7 @@ class MiniMaxM3Attention(Attention):
         """
         if not isinstance(self.attn, MiniMaxM3MsaSparseAttention):
             return None
-        if self.attn.indexer_kv_dtype not in ("fp8", "nvfp4"):
+        if self.attn.sparse_params.indexer_kv_dtype not in ("fp8", "nvfp4"):
             return None
         if position_ids is None or idx_qk.dtype != torch.bfloat16:
             raise NotImplementedError(
@@ -3756,7 +3756,7 @@ class MiniMaxM3Attention(Attention):
             not self.enable_fused_qkv_index_projection
             or not isinstance(self.attn, MiniMaxM3MsaSparseAttention)
             or not (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-            or self.attn.indexer_kv_dtype not in ("fp8", "nvfp4")
+            or self.attn.sparse_params.indexer_kv_dtype not in ("fp8", "nvfp4")
         ):
             return None
         rope = self.pos_embd_params.rope if self.pos_embd_params is not None else None
@@ -4336,7 +4336,7 @@ class MiniMaxM3Attention(Attention):
             and torch.cuda.is_current_stream_capturing()
             and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
             and self.main_kv_is_nvfp4
-            and self.attn.indexer_kv_dtype == "nvfp4"
+            and self.attn.sparse_params.indexer_kv_dtype == "nvfp4"
             and getattr(attn_metadata, "msa_out_cache_loc", None) is not None
             and self.layer_idx in (getattr(attn_metadata, "msa_layer_cache_tensors", None) or {})
             and getattr(self, "_bcg_ptrs", None) is not None
@@ -4439,7 +4439,7 @@ class MiniMaxM3Attention(Attention):
                 self.attn.write_layer_caches(
                     k, v, idx_k, attn_metadata, kv_scale_orig_quant=kv_scale_orig_quant
                 )
-                if self.attn.indexer_kv_dtype == "fp8":
+                if self.attn.attn_layer_config.sparse_params.indexer_kv_dtype == "fp8":
                     # The FP8 indexer accepts only an already-populated cache.
                     idx_k = None
             else:
@@ -4528,7 +4528,7 @@ class MiniMaxM3Attention(Attention):
                 and is_torch_compiling()
                 and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
                 and (self.main_kv_is_fp8 or self.main_kv_is_nvfp4)
-                and self.attn.indexer_kv_dtype == "fp8"
+                and self.attn.sparse_params.indexer_kv_dtype == "fp8"
             ):
                 # Metadata stages these zero-copy views before compilation;
                 # tracing the cache manager's native pointer access is unsafe.
@@ -4648,7 +4648,7 @@ class MiniMaxM3Attention(Attention):
                 self.register_to_config
                 and is_torch_compiling()
                 and isinstance(self.attn, MiniMaxM3MsaSparseAttention)
-                and self.attn.indexer_kv_dtype == "fp8"
+                and self.attn.sparse_params.indexer_kv_dtype == "fp8"
             )
             if not graph_fp8_indexer:
                 fp8_idx_q = self._fused_fp8_index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
@@ -5320,7 +5320,7 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
         # MSA build accepts a caller-owned output. Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SPARSE_OUT=1.
         if not m31_disabled("DEP2CTX_SPARSE_OUT"):
             for layer in layers:
-                layer.self_attn.attn.msa_sparse_out_in_place = True
+                layer.self_attn.attn.attn_layer_config.msa_sparse_out_in_place = True
             # DEP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
             # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
             # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
@@ -5331,7 +5331,7 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
                         type(getattr(layer.self_attn.o_proj, "quant_method", None))
                         is _NormqMXFP8LinearMethod
                     ):
-                        layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _C1_SINK
+                        layer.self_attn.attn.attn_layer_config.msa_sparse_out_mxfp8_sink = _C1_SINK
         # DEP2CTX_SCHED_LPT (R1-SCHED): the NVFP4 sparse prefill's k2q CSR schedule runs its work items
         # heaviest first (msa_prefill: msa_k2q_schedule_order, MSA build_k2q_csr schedule_order="lpt") when the
         # loaded MSA build accepts it. Exact: the order only changes which CTA runs which item (no cross-CTA
@@ -5339,9 +5339,9 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
         # Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SCHED_LPT=1.
         if not m31_disabled("DEP2CTX_SCHED_LPT"):
             for layer in layers:
-                layer.self_attn.attn.msa_k2q_schedule_order = "lpt"
+                layer.self_attn.attn.attn_layer_config.msa_k2q_schedule_order = "lpt"
                 # DEP2CTX_K2Q_LPT_REUSE: the LPT build on msa_prefill's reused per-step CSR workspace.
-                layer.self_attn.attn.msa_k2q_lpt_reuse = _K2Q_LPT_REUSE
+                layer.self_attn.attn.attn_layer_config.msa_k2q_lpt_reuse = _K2Q_LPT_REUSE
 
 
 def _strip_language_model_prefix(

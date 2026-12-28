@@ -749,7 +749,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx(MiniMaxM3VLForConditionalGenera
         moe = _megamoe.install(self)
         msa = _msa_ctx.install(self.model.layers)
         for layer in self.model.layers:
-            layer.self_attn.attn.msa_sparse_out_mxfp8_sink = _c1_sink
+            layer.self_attn.attn.attn_layer_config.msa_sparse_out_mxfp8_sink = _c1_sink
         _check_layers(self.model)
         rank = self.model_config.mapping.rank
         logger.info(

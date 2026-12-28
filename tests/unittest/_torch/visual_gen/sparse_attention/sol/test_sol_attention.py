@@ -38,6 +38,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.hooks import prepare_sparse_runtime_params
 from tensorrt_llm._torch.attention.backends.sparse.params import BlockSparseForwardInputs
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
@@ -45,12 +46,14 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention as Cor
 from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends import CuTeDSLAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.layer_config import VisualGenLayerConfig
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol import backend as sol_backend
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol import predictor as sol_predictor
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.backend import (
     SOLCuTeDSLAttention,
     SOLTrtllmAttention,
 )
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.layer_config import SOLLayerConfig
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.params import SolParams
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.predictor import (
     SolPredictorOutputs,
@@ -84,18 +87,30 @@ _BACKENDS = pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL"])
 
 
 # --------------------------------------------------------------------------- TRTLLM helpers
+def _init_core(self, **kwargs) -> None:
+    self.attn_layer_config = AttentionLayerConfig(
+        layer_idx=kwargs["layer_idx"],
+        num_heads=kwargs["num_heads"],
+        num_kv_heads=kwargs["num_kv_heads"],
+        head_dim=kwargs["head_dim"],
+        sparse_params=kwargs["sparse_params"],
+        extensions=kwargs["extensions"],
+    )
+
+
 def _make_backend(params: SolParams, *, layer_idx: int = 1) -> SOLTrtllmAttention:
     backend = object.__new__(SOLTrtllmAttention)
-    backend.layer_idx = layer_idx
-    backend.num_heads = 2
-    backend.num_kv_heads = 2
-    backend.head_dim = 128
-    backend.q_scaling = 1.0
-    backend.quant_attention_config = None
-    backend.sparse_params = None
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=layer_idx,
+        num_heads=2,
+        num_kv_heads=2,
+        head_dim=128,
+        extensions=(
+            VisualGenLayerConfig(is_dense_layer=layer_idx in params.dense_layers),
+            SOLLayerConfig(sol_params=params),
+        ),
+    )
     backend._fmha_manager = SimpleNamespace(fmha_libs=[object.__new__(PrimsTSBlockSparseFmha)])
-    backend.sol_params = params
-    backend.is_dense_layer = layer_idx in params.dense_layers
     backend.metadata = TrtllmAttentionMetadata(
         device=torch.device("cpu"), attention_metadata_state={}
     )
@@ -250,15 +265,7 @@ def test_sol_phase_waits_until_all_token_timesteps_are_below_cutoff(monkeypatch)
 
 @_CPU_ONLY
 def test_sol_config_lowers_and_factory_initializes_backend(monkeypatch) -> None:
-    base_kwargs = {}
-
-    def _base_init(self, **kwargs) -> None:
-        base_kwargs.update(kwargs)
-        self.layer_idx = kwargs["layer_idx"]
-        self.head_dim = kwargs["head_dim"]
-        self.q_scaling = 1.0
-
-    monkeypatch.setattr(TrtllmAttention, "__init__", _base_init)
+    monkeypatch.setattr(CoreTrtllmAttention, "__init__", _init_core)
     attention_config = AttentionConfig(
         backend="TRTLLM",
         sparse_attention_config={
@@ -287,9 +294,10 @@ def test_sol_config_lowers_and_factory_initializes_backend(monkeypatch) -> None:
     assert params.disabled_until_timestep == 0.6
     assert params.dense_layers == frozenset({0, 2, 3, 4})
     assert isinstance(backend, SOLTrtllmAttention)
-    assert backend.sol_params is params
+    assert backend.attn_layer_config.get_extension(SOLLayerConfig).sol_params is params
+    assert backend.attn_layer_config.get_extension(VisualGenLayerConfig).is_dense_layer
     assert not hasattr(backend, "predictor")
-    assert base_kwargs["sparse_params"] is None
+    assert backend.attn_layer_config.sparse_params is None
     assert "_enable_sparse_workflow" not in SOLTrtllmAttention.__dict__
     assert "_should_use_sparse_workflow" not in SOLTrtllmAttention.__dict__
     assert not backend.support_fused_qkv()
@@ -305,12 +313,7 @@ def test_sol_sparse_decision_shares_compiled_code_across_layers(monkeypatch) -> 
     caller guards on that flag rather than on ``layer_idx``.
     """
 
-    def _core_init(self, **kwargs) -> None:
-        self.layer_idx = kwargs["layer_idx"]
-        self.head_dim = kwargs["head_dim"]
-        self.q_scaling = 1.0
-
-    monkeypatch.setattr(CoreTrtllmAttention, "__init__", _core_init)
+    monkeypatch.setattr(CoreTrtllmAttention, "__init__", _init_core)
     params = SolParams(dense_layers=frozenset({0}))
     backends = [
         SOLTrtllmAttention(

@@ -158,7 +158,9 @@ def initialize_sparse_attn(self) -> None:
     self._dsv4_flash_mla = None
     sm_version = _get_validated_sm_version()
     if sm_version == 90:
-        self._dsv4_flash_mla = DeepSeekV4FlashMLA(self.mqa, self.mqa.compress_ratio)
+        self._dsv4_flash_mla = DeepSeekV4FlashMLA(
+            self.mqa, self.mqa.attn_layer_config.compress_ratio
+        )
     self._disable_dsv4_epilogue_fusion = os.environ.get(
         "TRTLLM_DSV4_DISABLE_FMHA_EPILOGUE_FUSION", ""
     ).strip().lower() in ("1", "true", "on")

@@ -358,7 +358,7 @@ class DeepseekV41Attention(nn.Module):
             "flash_mla": CSA2FlashMLA,
             "flashinfer": CSA2FlashInfer,
         }
-        helper = helpers.get(self.backend.compute_backend)
+        helper = helpers.get(self.backend.attn_layer_config.compute_backend)
         self._compute_helper = None if helper is None else helper(self.backend)
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
@@ -728,7 +728,7 @@ class DeepseekV41Attention(nn.Module):
             compiled += prewarm_query_gemm_rope(
                 self.wq_b.weight.device,
                 quantize=True,
-                fixup=self.backend.native_fp8 or self.backend.fused_context,
+                fixup=self.backend.native_fp8 or self.backend.attn_layer_config.fused_context,
             )
         o_a_scale = getattr(self, "_o_a_mxfp8_scale", None)
         if (
@@ -1196,7 +1196,7 @@ class DeepseekV41Attention(nn.Module):
             return None
         word = None
         if self.backend.native_fp8 and (
-            not self.backend.fused_decode
+            not self.backend.attn_layer_config.fused_decode
             or self._gen_fmha_decode(hidden_states.shape[0], attn_metadata)
         ):
             word = self._q_amax_word(hidden_states.device)
@@ -1357,7 +1357,7 @@ class DeepseekV41Attention(nn.Module):
         return (
             attn_metadata.num_ctx_tokens == 0
             and self.backend.native_fp8
-            and not self.backend.fused_decode
+            and not self.backend.attn_layer_config.fused_decode
             and not self.backend.sparse_params.use_packed_sparse_attention
         )
 
@@ -2189,7 +2189,7 @@ class DeepseekV41Attention(nn.Module):
                     attention_sinks=self.attn_sink,
                     output=output[start:end].flatten(1),
                     sparse_backend_args=CSA2BackendForwardArgs(
-                        swa_cache_format=self.backend.swa_cache_format,
+                        swa_cache_format=self.backend.attn_layer_config.swa_cache_format,
                         state=state,
                         query_start=start,
                     ),
@@ -2413,7 +2413,7 @@ class DeepseekV41Attention(nn.Module):
         rows = hidden_states.shape[0]
         native_context = (
             0 < attn_metadata.num_ctx_tokens == rows
-            and getattr(self.backend, "fused_context", False)
+            and self.backend.attn_layer_config.fused_context
             and self.backend.runs_fused_context(
                 self._tile_metadata(
                     attn_metadata,
@@ -2456,7 +2456,7 @@ class DeepseekV41Attention(nn.Module):
             if (
                 latent_mxfp8
                 and not self.rotary_emb.is_neox
-                and self.backend.swa_cache_format == "swa"
+                and self.backend.attn_layer_config.swa_cache_format == "swa"
                 and self.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
                 and attn_metadata.num_ctx_tokens == shape[0]
                 and callable(has_swa_fn)
@@ -2643,7 +2643,7 @@ class DeepseekV41Attention(nn.Module):
                     attn_metadata.num_ctx_tokens == 0
                     and not direct
                     and (
-                        self.backend.fused_decode
+                        self.backend.attn_layer_config.fused_decode
                         if not gen_fmha
                         else self.n_local_groups == 8 and positions.is_contiguous()
                     )
@@ -2675,7 +2675,7 @@ class DeepseekV41Attention(nn.Module):
             if output_mxfp8 is not None
             and not native_mxfp8
             and not gen_fmha
-            and self.backend.fused_decode
+            and self.backend.attn_layer_config.fused_decode
             and do_multi_stream()
             else 0
         )
@@ -2688,8 +2688,8 @@ class DeepseekV41Attention(nn.Module):
         if (
             direct
             and self._compute_helper is None
-            and getattr(self.backend, "swa_cache_format", None) == "swa"
-            and getattr(self.backend, "compute_backend", "trtllm") != "prims_ts"
+            and self.backend.attn_layer_config.swa_cache_format == "swa"
+            and self.backend.attn_layer_config.compute_backend != "prims_ts"
             and not rotated_back
             and attn_metadata.num_ctx_tokens == 0
             and q.dtype == torch.bfloat16
@@ -2777,7 +2777,7 @@ class DeepseekV41Attention(nn.Module):
                 start >= attn_metadata.num_ctx_tokens
                 and not direct
                 and not gen_fmha
-                and self.backend.fused_decode
+                and self.backend.attn_layer_config.fused_decode
             )
             metadata = None if fused else self._tile_metadata(attn_metadata, tile, start)
             args = AttentionForwardArgs(
@@ -2789,7 +2789,7 @@ class DeepseekV41Attention(nn.Module):
                 attention_sinks=self.attn_sink,
                 output=None if direct_h8_mxfp8 is not None else output[start:end].flatten(1),
                 sparse_backend_args=CSA2BackendForwardArgs(
-                    swa_cache_format=self.backend.swa_cache_format,
+                    swa_cache_format=self.backend.attn_layer_config.swa_cache_format,
                     state=state,
                     query_start=start,
                     query_ready=(

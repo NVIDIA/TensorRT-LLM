@@ -140,7 +140,7 @@ class M3MsaAttention(OpWrapper):
             q_rows = q_rows.to(torch.float8_e4m3fn)
         q64 = q_rows.to(torch.float64)
         if sparse:
-            config = backend.m3_config
+            config = backend.attn_layer_config.m3_config
             idx_cache = metadata.msa_idx_k_cache(layer)
             idx64 = idx_q.reshape(total, config.num_index_heads, config.sparse_index_dim).to(
                 torch.float64

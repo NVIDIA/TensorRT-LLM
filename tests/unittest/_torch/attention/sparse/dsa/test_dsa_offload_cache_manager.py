@@ -803,7 +803,9 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
         )
         backend = SimpleNamespace(
             layer_idx=layer,
-            _nvfp4_mla_kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
+            attn_layer_config=SimpleNamespace(
+                _nvfp4_mla_kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
+            ),
         )
         args = SimpleNamespace(sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=0))
         indices = DSATrtllmAttention._sparse_offload_arena_indices(backend, topk, metadata, args)
@@ -834,7 +836,7 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             scale_rows.view(torch.uint8)[flat].contiguous().view(torch.float8_e4m3fn),
             compact,
             reference,
-            backend._nvfp4_mla_kv_scale_quant_orig,
+            backend.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
             NVFP4_RESIDUAL_DIM,
             TOPK,
         )

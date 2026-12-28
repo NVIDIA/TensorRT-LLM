@@ -367,14 +367,16 @@ def test_module_sends_whole_context_and_generation_phases(
         source.csa2_indices[0] = row_ids[:, None]
 
     backend = SimpleNamespace(
-        swa_cache_format="swa",
-        compute_backend=implementation,
+        attn_layer_config=SimpleNamespace(
+            swa_cache_format="swa",
+            compute_backend=implementation,
+            staging_dtype=torch.bfloat16,
+            fused_context=False,
+            fused_decode=False,
+        ),
         sparse_params=CSA2Params(layout=layout, compute_backend=implementation),
-        staging_dtype=torch.bfloat16,
         kv_input_mode="packed" if implementation == "prims_ts" else "staged",
         native_fp8=False,
-        fused_context=False,
-        fused_decode=False,
         gen_fmha_serves=lambda *args: False,
         direct_decode_applies=lambda *args: False,
         layer_idx=0,
@@ -759,7 +761,7 @@ def _check_ratio2_module_partial_groups(
         for native_cls in NATIVE_FMHA_LIBS:
             monkeypatch.setattr(native_cls, "forward", unexpected_native)
         assert model._compute_helper is not None
-        assert not model.backend.native_fp8 and not model.backend.fused_context
+        assert not model.backend.native_fp8 and not model.backend.attn_layer_config.fused_context
     else:
         assert model._compute_helper is None
     native_rope = torch.ops.trtllm.mla_rope_inplace
@@ -1831,7 +1833,7 @@ def test_fp8_query_projection_decode_and_graph(monkeypatch, module_cache, overla
         kv_cache_dtype="fp8" if manager.swa_cache_format == "swa_fp8" else "fp8_ds_mla",
     )
     assert model.backend.native_fp8
-    assert model.backend.swa_cache_format == manager.swa_cache_format
+    assert model.backend.attn_layer_config.swa_cache_format == manager.swa_cache_format
     model._fp8_q_min_tokens = 1
     # The BF16 comparison Q comes from the same MXFP8 GEMM, not the small-M kernel.
     monkeypatch.setattr(model, "_lowm_projects", lambda linear, rows: False)
@@ -3168,9 +3170,13 @@ def test_module_provider_predicates(monkeypatch: pytest.MonkeyPatch, state: tupl
 
     provider, native_fp8, packed, fused_decode = state
     backend = SimpleNamespace(
-        compute_backend=provider,
+        attn_layer_config=SimpleNamespace(
+            compute_backend=provider,
+            fused_decode=fused_decode,
+            fused_context=False,
+            swa_cache_format=None,
+        ),
         native_fp8=native_fp8,
-        fused_decode=fused_decode,
         sparse_params=SimpleNamespace(use_packed_sparse_attention=packed),
         direct_decode_serves=lambda *args: True,
         gen_fmha_serves=lambda *args: False,
@@ -4043,10 +4049,14 @@ def test_hf_factory_selects_native_fp8_for_both_fp8_cache_spellings(
         assert model.layout.index_heads == config.index_n_heads
         assert model.layout.index_head_dim == config.index_head_dim
         assert isinstance(model.backend, CSA2TrtllmAttention)
-        assert model.backend.compute_backend == "trtllm"
+        assert model.backend.attn_layer_config.compute_backend == "trtllm"
         assert model.backend.native_fp8 is fp8
-        assert model.backend.swa_cache_format == resolve_swa_cache_format(requested)
-        assert model.backend.staging_dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+        assert model.backend.attn_layer_config.swa_cache_format == resolve_swa_cache_format(
+            requested
+        )
+        assert model.backend.attn_layer_config.staging_dtype == (
+            torch.float8_e4m3fn if fp8 else torch.bfloat16
+        )
         assert model.backend.has_fp8_kv_cache == fp8
         assert model._compute_helper is None
         assert model.supports_row_split
@@ -4082,15 +4092,17 @@ def test_hf_factory_auto_backend_and_staging(
     fp8 = not prims_ts and staging is not False
     assert model.layout.index_heads == config.index_n_heads
     assert model.layout.index_head_dim == config.index_head_dim
-    assert model.backend.compute_backend == ("prims_ts" if prims_ts else "trtllm")
+    assert model.backend.attn_layer_config.compute_backend == ("prims_ts" if prims_ts else "trtllm")
     assert model.backend.kv_input_mode == ("packed" if prims_ts else "staged")
     assert model.backend.native_fp8 is fp8
-    assert model.backend.swa_cache_format == resolve_swa_cache_format(requested)
-    assert model.backend.staging_dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+    assert model.backend.attn_layer_config.swa_cache_format == resolve_swa_cache_format(requested)
+    assert model.backend.attn_layer_config.staging_dtype == (
+        torch.float8_e4m3fn if fp8 else torch.bfloat16
+    )
     assert model.backend.has_fp8_kv_cache == fp8
     if prims_ts:
         assert isinstance(model._compute_helper, CSA2PrimsTS)
-        assert not model.backend.fused_context
+        assert not model.backend.attn_layer_config.fused_context
         assert model.supports_row_split
     else:
         assert model._compute_helper is None
@@ -4245,7 +4257,10 @@ def test_context_prefill_runs_fused_kernel(monkeypatch, fused_context_cache):
         manager.layout,
         "fp8" if manager.swa_cache_format == "swa_fp8" else "fp8_ds_mla",
     )
-    assert all(model.backend.swa_cache_format == manager.swa_cache_format for model in layers)
+    assert all(
+        model.backend.attn_layer_config.swa_cache_format == manager.swa_cache_format
+        for model in layers
+    )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 128, device="cuda", dtype=torch.bfloat16
     )
@@ -4260,7 +4275,7 @@ def test_context_prefill_runs_fused_kernel(monkeypatch, fused_context_cache):
     fused = _prefill_attention(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers)
     for model in layers:
-        model.backend.fused_context = False
+        model.backend.attn_layer_config.fused_context = False
     reference = _prefill_attention(layers, manager, requests, hidden)
     assert len(calls) == len(layers)
     for actual, expected in zip(fused, reference, strict=True):
@@ -4541,7 +4556,7 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
     reference_layers, _ = _native_context_layers(manager.layout, "auto", weights)
     for model, reference in zip(layers, reference_layers, strict=True):
         assert (
-            cast("CSA2TrtllmAttention", model.backend).fused_context
+            cast("CSA2TrtllmAttention", model.backend).attn_layer_config.fused_context
             and not cast("CSA2TrtllmAttention", reference.backend).native_fp8
         )
         for norm in (model.kv_norm, reference.kv_norm):
@@ -4601,11 +4616,15 @@ def test_prims_ts_context_reads_projected_unit_scale_query(monkeypatch, fused_co
         manager.layout, sparse_options={"compute_backend": "prims_ts"}
     )
     assert all(
-        cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts" for model in layers
+        cast("CSA2TrtllmAttention", model.backend).attn_layer_config.compute_backend == "prims_ts"
+        for model in layers
     )
     # PrimTS takes the fused context kernel on the fp8 KV cache only, so it attends these
     # fp8_ds_mla context tiles itself.
-    assert not any(cast("CSA2TrtllmAttention", model.backend).fused_context for model in layers)
+    assert not any(
+        cast("CSA2TrtllmAttention", model.backend).attn_layer_config.fused_context
+        for model in layers
+    )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4745,8 +4764,9 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     )
     for model in layers:
         assert (
-            cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts"
-            and cast("CSA2TrtllmAttention", model.backend).fused_context
+            cast("CSA2TrtllmAttention", model.backend).attn_layer_config.compute_backend
+            == "prims_ts"
+            and cast("CSA2TrtllmAttention", model.backend).attn_layer_config.fused_context
         )
         assert (
             cast("CSA2TrtllmAttention", model.backend).kv_input_mode == "packed"
@@ -4790,7 +4810,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
         torch.testing.assert_close(value[~tied], reference[~tied], atol=0, rtol=0)
     calls.clear()
     for model in layers:
-        cast("CSA2TrtllmAttention", model.backend).fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).attn_layer_config.fused_context = False
     own, own_metadata = _prefill(layers, manager, requests, hidden)
     assert not calls and attended == [hidden.shape[0]] * len(layers)
     bf16, _ = _native_context_layers(
@@ -4835,7 +4855,7 @@ def test_prims_ts_reuse_layer_reads_its_owners_main_bank(monkeypatch, fused_cont
     )
     for model in layers:
         # PrimTS attends the context tiles itself, from the context MAIN bank.
-        cast("CSA2TrtllmAttention", model.backend).fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).attn_layer_config.fused_context = False
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -5005,7 +5025,7 @@ def test_prims_ts_prewarm_covers_fixup_and_grouped_output_mxfp8(
             manager.layout, "fp8", sparse_options={"compute_backend": "prims_ts"}
         )
         assert not layers[0].backend.native_fp8
-        assert layers[0].backend.fused_context
+        assert layers[0].backend.attn_layer_config.fused_context
         bf16_layers, _ = _native_context_layers(manager.layout, "auto", weights)
 
         cute_compiles: list[str] = []
@@ -5886,7 +5906,10 @@ def test_prims_ts_decode_unit_scale_query_matches_bf16(monkeypatch, module_cache
         kv_cache_dtype="fp8",
         sparse_options={"compute_backend": "prims_ts"},
     )
-    assert model.backend.compute_backend == "prims_ts" and model._compute_helper is not None
+    assert (
+        model.backend.attn_layer_config.compute_backend == "prims_ts"
+        and model._compute_helper is not None
+    )
     model._fp8_q_min_tokens = 1
     # The BF16 comparison Q comes from the same MXFP8 GEMM, not the small-M kernel.
     monkeypatch.setattr(model, "_lowm_projects", lambda linear, rows: False)

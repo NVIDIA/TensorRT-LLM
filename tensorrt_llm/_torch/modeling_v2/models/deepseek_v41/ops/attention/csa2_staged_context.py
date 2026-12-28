@@ -59,7 +59,9 @@ def _backend(heads: int, device):
                 qk_nope_head_dim=448, qk_rope_head_dim=64, v_head_dim=512, rope_append=False,
                 sparse_params=CSA2Params(compute_backend="trtllm"), kv_cache_dtype="fp8_ds_mla",
             )  # fmt: skip
-        assert attn.native_fp8 and not attn.fused_context, "a native FP8, unfused context backend"
+        assert attn.native_fp8 and not attn.attn_layer_config.fused_context, (
+            "a native FP8, unfused context backend"
+        )
         _BACKENDS[key] = attn
     return attn
 

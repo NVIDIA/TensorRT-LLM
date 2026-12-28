@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseBackendForwardArgs,
@@ -18,6 +19,7 @@ from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import (
     SkipSoftmaxScheduler,
 )
 from tensorrt_llm._torch.visual_gen.attention.backends import trtllm as visual_trtllm
+from tensorrt_llm._torch.visual_gen.attention.backends.layer_config import VisualGenLayerConfig
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 
@@ -79,10 +81,13 @@ def _make_core_forward_metadata():
 
 def _make_wrapper(cls=visual_trtllm.TrtllmAttention, *, quant_attention_config=None):
     attention = object.__new__(cls)
-    attention.quant_attention_config = quant_attention_config
-    attention.layer_idx = 0
-    attention.sparse_params = None
-    attention.is_dense_layer = False
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0,
+        num_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        extensions=(VisualGenLayerConfig(quant_attention_config=quant_attention_config),),
+    )
     attention.metadata = visual_trtllm.TrtllmAttentionMetadata(
         device=torch.device("cpu"), attention_metadata_state={}
     )
@@ -260,7 +265,7 @@ def test_cuda_graph_metadata_plans_its_own_wrappers():
 
 def test_wrapper_uses_the_runner_resolved_phase_without_reading_the_timestep(monkeypatch):
     attention = _make_wrapper()
-    attention.sparse_params = SimpleNamespace(disabled_until_timestep=0.6)
+    attention.attn_layer_config.sparse_params = SimpleNamespace(disabled_until_timestep=0.6)
     reads = Mock(side_effect=AssertionError("timestep read despite a runner-resolved phase"))
     monkeypatch.setattr(visual_trtllm, "graph_phase_for_timestep", reads)
 
@@ -349,16 +354,8 @@ def test_forward_reaches_core_fmha_with_module_predicted_routes(
     )
 
     attention = _make_wrapper()
-    attention.sparse_params = None
-    attention.is_mla_enable = False
-    attention.num_heads = 2
-    attention.num_kv_heads = 2
-    attention.head_dim = 8
-    attention.get_local_layer_idx = Mock(return_value=0)
     attention._ensure_rope_table_size = Mock()
     attention.print_skip_softmax_stat = False
-    attention.kv_scale_orig_quant = None
-    attention.kv_scale_quant_orig = None
     attention.sparse_kv_predict = Mock(return_value=(None, None))
     attention.sparse_attn_predict = Mock(return_value=(None, None))
     select_fmha = Mock(side_effect=_StopAtFmhaDispatch)
@@ -597,7 +594,7 @@ def test_legacy_mask_preserves_attention_dispatch(monkeypatch, mode: str) -> Non
         quant_attention_config=visual_trtllm.QuantAttentionConfig() if mode == "quant" else None
     )
     if mode == "sparse":
-        attention.sparse_params = SkipSoftmaxParams()
+        attention.attn_layer_config.sparse_params = SkipSoftmaxParams()
     q = torch.randn(1, 4, 2, 8)
     mask = torch.tensor([[True, False, True, False]])
     backend_args = (

@@ -353,9 +353,10 @@ def _assert_attention_backend(model, backend_name: str, quant_attention_config=N
         assert type(backend).__name__ == expected, (
             f"Expected {backend_name} ({expected}), found {type(backend).__name__}"
         )
-        assert getattr(backend, "quant_attention_config", None) == quant_attention_config, (
-            f"Expected attention quantization {quant_attention_config}, "
-            f"found {getattr(backend, 'quant_attention_config', None)}"
+        config = getattr(backend, "attn_layer_config", backend)
+        actual = getattr(config, "quant_attention_config", None)
+        assert actual == quant_attention_config, (
+            f"Expected attention quantization {quant_attention_config}, found {actual}"
         )
 
 

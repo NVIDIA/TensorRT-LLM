@@ -584,17 +584,16 @@ def test_fp8_sparse_core_matches_dequantized_cache_and_replays_graph(heads):
         latent_pool_rows,
     )
 
-    backend = object.__new__(GlmKpoolSparseAttention)
-    backend.attn_layer_config = AttentionLayerConfig(
+    backend = GlmKpoolSparseAttention(
         layer_idx=0,
         num_heads=heads,
         num_kv_heads=1,
         head_dim=512,
-        mla_params=MLAParams(kv_lora_rank=512),
+        mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+        sparse_params=GlmKpoolSparseParams(),
+        skip_create_weights_in_init=True,
     )
-    backend.softmax_scale = 256**-0.5
-    backend._kernel_topk_align = 128 if get_sm_version() == 90 else 64
-    backend._split_topk = False
+    backend.attn_layer_config._split_topk = False
     backend.attn_layer_config.kv_scale_quant_orig = torch.tensor([0.5], device="cuda")
     backend._FP8_QUERY_CHUNK_SIZE = 2  # Exercise multiple chunks and a short final chunk.
     generator = torch.Generator(device="cuda").manual_seed(71)
@@ -688,15 +687,15 @@ def test_fp8_sparse_core_sm120_matches_dequantized_cache_and_replays_graph(heads
         latent_pool_rows,
     )
 
-    backend = object.__new__(GlmKpoolSparseAttention)
-    backend.attn_layer_config = AttentionLayerConfig(
+    backend = GlmKpoolSparseAttention(
         layer_idx=0,
         num_heads=heads,
         num_kv_heads=1,
         head_dim=512,
-        mla_params=MLAParams(kv_lora_rank=512),
+        mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+        sparse_params=GlmKpoolSparseParams(),
+        skip_create_weights_in_init=True,
     )
-    backend.softmax_scale = 256**-0.5
     # Scores with a standard deviation near 0.4. FlashInfer's MXFP8 MMAs round
     # queries and probabilities to FP8, so sharper softmaxes need wider bounds.
     backend.attn_layer_config.kv_scale_quant_orig = torch.tensor([0.0375 / 8], device="cuda")
@@ -715,7 +714,7 @@ def test_fp8_sparse_core_sm120_matches_dequantized_cache_and_replays_graph(heads
 
     def reference():
         decoded = (rows.float() * backend.attn_layer_config.kv_scale_quant_orig).to(torch.bfloat16)
-        return _reference_sparse_mla(q, decoded, indices, backend.softmax_scale)
+        return _reference_sparse_mla(q, decoded, indices, backend.attn_layer_config.softmax_scale)
 
     actual = backend._dispatch_sparse_core(q, rows, indices)
     assert actual.shape == (5, heads, 512)
@@ -744,17 +743,16 @@ def test_split_topk_sparse_core_matches_single_call(num_tokens):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention
 
     def make_backend(split: bool) -> GlmKpoolSparseAttention:
-        backend = object.__new__(GlmKpoolSparseAttention)
-        backend.attn_layer_config = AttentionLayerConfig(
+        backend = GlmKpoolSparseAttention(
             layer_idx=0,
             num_heads=16,
             num_kv_heads=1,
             head_dim=512,
-            mla_params=MLAParams(kv_lora_rank=512),
+            mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+            sparse_params=GlmKpoolSparseParams(),
+            skip_create_weights_in_init=True,
         )
-        backend.softmax_scale = 256**-0.5
-        backend._kernel_topk_align = 128 if get_sm_version() == 90 else 64
-        backend._split_topk = split
+        backend.attn_layer_config._split_topk = split
         return backend
 
     generator = torch.Generator(device="cuda").manual_seed(5)

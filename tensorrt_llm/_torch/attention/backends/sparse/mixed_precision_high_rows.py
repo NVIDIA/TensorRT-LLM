@@ -19,8 +19,8 @@ from ..mixed_precision_rows import copy_rows
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
+    from ..layer_config import AttentionLayerConfig
     from ..trtllm import TrtllmAttention
-    from .deepseek_v4.backend import DeepseekV4TrtllmAttention
     from .deepseek_v4.compressor import Compressor
     from .dsa.metadata import DSAtrtllmAttentionMetadata
 
@@ -173,7 +173,7 @@ def _copy_recorded_rows_kernel(
 
 
 def _mixed_precision_high_pool(
-    metadata: "DSAtrtllmAttentionMetadata", owner: "TrtllmAttention | Compressor"
+    metadata: "DSAtrtllmAttentionMetadata", owner: "AttentionLayerConfig | Compressor"
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """`owner`'s mixed-precision high pool `[num_blocks, tokens_per_block, row]` and page table.
 
@@ -182,8 +182,7 @@ def _mixed_precision_high_pool(
     table = metadata.mixed_precision_high_block_table
     if isinstance(table, dict):
         # DeepSeek-V4: one page table per compression ratio.
-        v4_owner: "DeepseekV4TrtllmAttention" = owner
-        table = table.get(v4_owner.compress_ratio)
+        table = table.get(owner.compress_ratio)
     if table is None:
         return None, None
     manager: "KVCacheManagerV2" = metadata.kv_cache_manager
@@ -230,7 +229,7 @@ def store_mixed_precision_high_rows(
     # Generation tokens are the trailing positions whichever slice the caller passes.
     positions = positions[-num_rows:] if is_generation else positions[:num_ctx]
     first = num_ctx if is_generation else 0
-    kv_cache, block_table = _mixed_precision_high_pool(metadata, attention)
+    kv_cache, block_table = _mixed_precision_high_pool(metadata, attention.attn_layer_config)
     if kv_cache is None:
         return
     rows = latent_cache[:num_rows].flatten(1).contiguous()
@@ -434,7 +433,7 @@ def overlay_mixed_precision_high_rows(
         shared_rows: Whether many (query token, top-k entry) pairs may point at one scratch row,
             as after the deduplicating context gather.
     """
-    kv_cache, block_table = _mixed_precision_high_pool(metadata, attention)
+    kv_cache, block_table = _mixed_precision_high_pool(metadata, attention.attn_layer_config)
     if kv_cache is None:
         return
     num_rows, topk = topk_indices.shape
@@ -514,8 +513,7 @@ def mixed_precision_high_row_indices(
     block_table = metadata.mixed_precision_high_block_table
     if isinstance(block_table, dict):
         # DeepSeek-V4: one page table per compression ratio.
-        v4_attention: "DeepseekV4TrtllmAttention" = attention
-        block_table = block_table.get(v4_attention.compress_ratio)
+        block_table = block_table.get(attention.attn_layer_config.compress_ratio)
     if block_table is None:
         return topk_indices_global
     manager: "KVCacheManagerV2" = metadata.kv_cache_manager

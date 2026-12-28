@@ -1512,7 +1512,7 @@ class K31MLA(nn.Module):
                 None,
                 None,
                 # The engine backend's KV-cache scale (Helix); the family attention has none.
-                getattr(mqa, "_nvfp4_mla_kv_scale_orig_quant", None),
+                getattr(attn_layer_config, "_nvfp4_mla_kv_scale_orig_quant", None),
                 None,
                 metadata.block_ids_per_seq,
                 helix_tensor_params,

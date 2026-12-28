@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfigExtension
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
     default_sparse_layer_ids,
 )
@@ -52,8 +53,8 @@ def _log_once(key: str, message: str) -> None:
 class Mxfp8OutputRequest:
     """A layer's request to receive its sparse decode output quantized to MXFP8, for its o_proj.
 
-    The attention layer sets one on its backend (`attn.msa_mxfp8_output`) before a generation-only forward of
-    `rows` rows. When the Q8KV4 decode covers every row of the step in one call, it leaves the BF16 output unwritten,
+    The layer sets `msa_mxfp8_output` on its config for a generation-only forward of `rows` rows.
+    When the Q8KV4 decode covers every row of the step in one call, it leaves the BF16 output unwritten,
     sets `output` to it, and sets `data` / `scales` to its MXFP8 form, bitwise equal to
     `trtllm::mxfp8_quantize(output, True)`. These are the kernel plan's buffers, valid until the next layer's decode.
     Otherwise the output is written as BF16 and `data` stays None.
@@ -63,6 +64,11 @@ class Mxfp8OutputRequest:
     output: Optional[torch.Tensor] = None
     data: Optional[torch.Tensor] = None
     scales: Optional[torch.Tensor] = None
+
+
+@dataclass(kw_only=True, eq=False)
+class DepMsaLayerConfig(AttentionLayerConfigExtension):
+    msa_mxfp8_output: Mxfp8OutputRequest | None = None
 
 
 class DepMsaDecodeFmha(M31MsaDecodeFmha):
@@ -216,7 +222,7 @@ class DepMsaSparseAttention(MiniMaxM31MsaSparseAttention):
                 idx_sm_scale=idx_sm_scale,
                 idx_k_prewritten=idx_k_prewritten,
             )
-        config = self.m3_config
+        config = self.attn_layer_config.m3_config
         num_tokens = int(idx_q.shape[0])
         idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
         if idx_q_view.dtype != torch.float8_e4m3fn or idx_k is not None:
@@ -299,21 +305,23 @@ def use_dep_backend(module) -> bool:
         stock, DepMsaSparseAttention
     ):
         return False
+    attn_layer_config = stock.attn_layer_config
     backend = DepMsaSparseAttention(
         stock.layer_idx,
         stock.num_heads,
         stock.head_dim,
         stock.num_kv_heads,
         quant_config=stock.quant_config,
-        q_scaling=stock.q_scaling,
+        q_scaling=attn_layer_config.q_scaling,
         pos_embd_params=None,
         skip_create_weights_in_init=True,
         sparse_params=stock.sparse_params,
+        extensions=(DepMsaLayerConfig(),),
         mla_params=None,
-        attention_chunk_size=stock.attention_chunk_size,
+        attention_chunk_size=attn_layer_config.attention_chunk_size,
         dtype=None,
         aux_stream=None,
-        kv_cache_dtype=stock.kv_cache_dtype,
+        kv_cache_dtype=attn_layer_config.kv_cache_dtype,
         skip_correction_threshold=0.0,
         gqa_decode=None,
         cache_context_plan=bool(getattr(stock, "cache_context_plan", False)),
@@ -335,15 +343,16 @@ def sparse_attention_classes() -> Any:
 
 @contextlib.contextmanager
 def mxfp8_output_request(attn_backend, request: Optional[Mxfp8OutputRequest]):
-    """Set `request` on the layer's backend for one attention call."""
+    """Set `request` on the layer config for one attention call."""
     if request is None:
         yield
         return
-    attn_backend.msa_mxfp8_output = request
+    attn_layer_config = attn_backend.attn_layer_config
+    attn_layer_config.msa_mxfp8_output = request
     try:
         yield
     finally:
-        attn_backend.msa_mxfp8_output = None
+        attn_layer_config.msa_mxfp8_output = None
 
 
 def runtime_hooks_fields() -> Dict[str, Any]:
