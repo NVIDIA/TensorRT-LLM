@@ -3904,7 +3904,7 @@ class MooncakeStoreConfig(StrictBaseModel):
         telemetry=False,
         status="prototype",
         description="Copy threads that one asynchronous load spreads its "
-        "pages over when the pool runs over EGM (TLLM_MOONCAKE_STORE_EGM=1). "
+        "pages over on an NVLink pool (protocol: nvlink), whose pages are EGM. "
         "Each thread copies on its own stream. 1 keeps a load on one stream. "
         "Ignored without EGM or async_load.")
     egm_direct_batch: Optional[PositiveInt] = Field(
