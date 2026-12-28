@@ -610,15 +610,6 @@
       "maxSplits": 16
     },
     {
-      "name": "GH200-PyTorch-Post-Merge",
-      "arch": "SBSA",
-      "slurm": false,
-      "platform": "gh200",
-      "testDB": "l0_gh200",
-      "splits": 1,
-      "maxSplits": 1
-    },
-    {
       "name": "GB10-PyTorch",
       "arch": "SBSA",
       "slurm": false,
