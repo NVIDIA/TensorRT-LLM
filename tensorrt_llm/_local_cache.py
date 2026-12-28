@@ -103,11 +103,6 @@ INVALID = "invalid"
 _CHANGED = "changed"
 _OVER_BUDGET = "over_budget"
 
-_INVENTORY_OK = "ok"
-_INVENTORY_VANISHED = "vanished"
-_INVENTORY_ERROR = "error"
-_INVENTORY_TIMEOUT = "timeout"
-
 _DST_MISSING = "missing"
 _DST_EMPTY_DIR = "empty_dir"
 _DST_OCCUPIED = "occupied"
@@ -115,7 +110,6 @@ _DST_ERROR = "error"
 
 _KeyMarker = tuple[tuple[str, int, int, int], ...]
 _StartupMarker = tuple[_KeyMarker, _KeyMarker]
-_Anchor = tuple[str, tuple[int, int]]
 
 # Private RNG keeps global random state untouched and avoids identical order across ranks.
 _SHUFFLE_RNG = random.SystemRandom()
@@ -127,7 +121,7 @@ _managed_paths: dict[str, str] = {}
 
 
 class _SeedDeadlineError(Exception):
-    """Raised when the cooperative seeding deadline expires while waiting for the pool lock."""
+    """Raised when the cooperative seeding deadline expires."""
 
 
 class _SeedLockError(Exception):
@@ -144,7 +138,6 @@ class _PublisherHandle:
         "stop",
         "local_root",
         "target_root",
-        "manifest_root",
         "done",
         "skip_markers",
         "invalid_markers",
@@ -159,7 +152,6 @@ class _PublisherHandle:
         stop: threading.Event,
         local_root: str,
         target_root: str,
-        manifest_root: str,
         done: set[str],
         skip_markers: dict[str, _StartupMarker | None],
         failures: dict[str, int],
@@ -168,7 +160,6 @@ class _PublisherHandle:
         self.stop = stop
         self.local_root = local_root
         self.target_root = target_root
-        self.manifest_root = manifest_root
         self.done = done
         self.skip_markers = skip_markers
         self.invalid_markers: dict[str, _KeyMarker] = {}
@@ -422,51 +413,30 @@ def _loads_utf8_json(data: bytes) -> object | None:
         return None
 
 
-def _is_valid_tensordesc_meta(backend: str, td_meta: object) -> bool:
-    """Validate Triton 3.9 ``tensordesc_meta`` list elements for ``backend``."""
-    if not isinstance(td_meta, list):
-        return False
-    for item in td_meta:
-        if not isinstance(item, dict):
-            return False
-        block_size = item.get("block_size")
-        if (
-            not isinstance(block_size, list)
-            or not (1 <= len(block_size) <= 5)
-            or not all(_is_pos_int(v) for v in block_size)
-        ):
-            return False
-        if backend == "cuda":
-            swizzle = item.get("swizzle")
-            elem_type = item.get("elem_type")
-            is_im2col = item.get("is_im2col", False)
-            if not (
-                _is_nonneg_int(swizzle)
-                and isinstance(swizzle, int)
-                and swizzle <= 6
-                and _is_pos_int(item.get("elem_size"))
-                and _is_nonneg_int(elem_type)
-                and isinstance(elem_type, int)
-                and elem_type <= 15
-                and isinstance(item.get("fp4_padded"), bool)
-                and isinstance(is_im2col, bool)
-            ):
-                return False
-            if is_im2col and len(block_size) != 2:
-                return False
-        else:
-            if not _is_pos_int(item.get("elem_bits")):
-                return False
-            pairs = item.get("interval_padding_pairs", [])
-            if not isinstance(pairs, list) or len(pairs) > 1:
-                return False
-            if pairs and (
-                not isinstance(pairs[0], list)
-                or len(pairs[0]) != 2
-                or not all(_is_nonneg_int(v) for v in pairs[0])
-            ):
-                return False
-    return True
+def _parse_group_manifest(
+    data: bytes,
+    dst_dir: str,
+    available: Mapping[str, object] | set[str],
+    group_names: set[str],
+) -> tuple[set[str], bytes] | str:
+    """Parse one ``__grp__*.json`` manifest and rewrite ``child_paths`` to ``dst_dir``."""
+    grp = _loads_utf8_json(data) if data else None
+    children = grp.get("child_paths") if isinstance(grp, dict) else None
+    if not isinstance(children, dict) or not children:
+        return INVALID
+    rewritten: dict[str, str] = {}
+    bases: set[str] = set()
+    for child, path in children.items():
+        if not isinstance(child, str) or not isinstance(path, str):
+            return INVALID
+        base = os.path.basename(path)
+        if base != child:
+            return INVALID
+        if base not in available or base in group_names:
+            return INCOMPLETE
+        bases.add(base)
+        rewritten[child] = os.path.join(dst_dir, base)
+    return bases, json.dumps({"child_paths": rewritten}).encode()
 
 
 def _is_valid_triton_metadata(
@@ -474,7 +444,7 @@ def _is_valid_triton_metadata(
     group_files: set[str],
     expected_stem: str | None = None,
 ) -> bool:
-    """Return True when ``parsed`` satisfies Triton's cache-hit metadata contract."""
+    """Return True when ``parsed`` satisfies Triton's core cache-hit metadata contract."""
     if not isinstance(parsed, dict) or not parsed:
         return False
     for key in parsed:
@@ -505,36 +475,14 @@ def _is_valid_triton_metadata(
         )
     else:
         valid_arch = isinstance(arch, str) and bool(arch)
-    if not valid_arch:
+    if not valid_arch or not _is_pos_int(target.get("warp_size")):
         return False
-    if not _is_pos_int(target.get("warp_size")):
-        return False
-
-    # Triton CompiledKernel (pack_metadata, _init_handles) and backend launchers require these.
     if not (
-        _is_pos_int(parsed.get("warp_size"))
-        and _is_pos_int(parsed.get("num_warps"))
+        _is_pos_int(parsed.get("num_warps"))
         and _is_pos_int(parsed.get("num_ctas"))
         and _is_nonneg_int(parsed.get("shared"))
-        and _is_nonneg_int(parsed.get("global_scratch_size"))
-        and _is_pos_int(parsed.get("global_scratch_align"))
-        and _is_nonneg_int(parsed.get("profile_scratch_size"))
-        and _is_pos_int(parsed.get("profile_scratch_align"))
-        and isinstance(parsed.get("launch_cooperative_grid"), bool)
     ):
         return False
-    if backend == "cuda":
-        if not isinstance(parsed.get("launch_pdl"), bool):
-            return False
-        if not isinstance(parsed.get("instrumentation_mode", ""), str):
-            return False
-    tmem_size = parsed.get("tmem_size")
-    if tmem_size is not None and not _is_nonneg_int(tmem_size):
-        return False
-    if "tensordesc_meta" in parsed:
-        if not _is_valid_tensordesc_meta(backend, parsed["tensordesc_meta"]):
-            return False
-
     expected_ext = _BACKEND_BINARY_EXT[backend]
     elf_files = [fname for fname in group_files if fname.endswith(_ELF_SUFFIXES)]
     if expected_stem is not None:
@@ -563,6 +511,10 @@ def _stat_id(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _dir_id(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _read_stable_bounded(
     path: str,
     limit: int,
@@ -580,9 +532,7 @@ def _read_stable_bounded(
     try:
         with open(path, "rb") as f:
             fst = os.fstat(f.fileno())
-            if not stat.S_ISREG(fst.st_mode):
-                return None, _CHANGED
-            if _stat_id(fst) != _stat_id(expected_st):
+            if not stat.S_ISREG(fst.st_mode) or _stat_id(fst) != _stat_id(expected_st):
                 return None, _CHANGED
             if min_age_s > 0 and now - max(fst.st_mtime, fst.st_ctime) < min_age_s:
                 return None, YOUNG
@@ -620,103 +570,52 @@ def _entry_within_limits(
     return True
 
 
-def _validate_entry(
+def _validate_group_payloads(
+    group_specs: list[tuple[str, set[str]]],
+    rewritten_groups: dict[str, bytes],
     files: Mapping[str, bytes],
-    dst_dir: str,
-    max_entry_bytes: int = SEED_MAX_ENTRY_BYTES,
+    referenced: set[str],
+    max_entry_bytes: int,
 ) -> dict[str, bytes] | str:
-    """Validate one Triton cache entry and rewrite group ``child_paths`` to ``dst_dir``.
-
-    Each ``__grp__<stem>.json`` must reference ``<stem>.json``, ``<stem>.<binary_ext>``,
-    and valid UTF-8 text artifacts. Drops unreferenced files and enforces final size caps.
-    """
-    groups = [n for n in files if n.startswith(_GROUP_PREFIX) and n.endswith(".json")]
-    if groups:
-        out: dict[str, bytes] = {}
-        referenced: set[str] = set()
-        group_specs: list[tuple[str, set[str]]] = []
-        for name in groups:
-            stem = name[len(_GROUP_PREFIX) : -len(".json")]
-            if not stem:
-                return INVALID
-            data = files[name]
-            grp = _loads_utf8_json(data) if data else None
-            children = grp.get("child_paths") if isinstance(grp, dict) else None
-            if not isinstance(children, dict) or not children:
-                return INVALID
-            rewritten: dict[str, str] = {}
-            bases: set[str] = set()
-            has_meta = False
-            has_binary = False
-            for child, path in children.items():
-                if not isinstance(child, str) or not isinstance(path, str):
-                    return INVALID
-                base = os.path.basename(path)
-                if base != child:
-                    return INVALID
-                if base not in files or base in groups:
-                    return INCOMPLETE
-                if base.endswith(".json"):
-                    has_meta = True
-                if base.endswith(_ELF_SUFFIXES):
-                    has_binary = True
-                bases.add(base)
-                referenced.add(base)
-                rewritten[child] = os.path.join(dst_dir, base)
-            if not (has_meta and has_binary):
-                return INCOMPLETE
-            group_specs.append((stem, bases))
-            out[name] = json.dumps({"child_paths": rewritten}).encode()
-
-        parsed_meta: dict[str, dict[str, object]] = {}
-        for base in referenced:
-            data = files[base]
-            if not data:
-                return INVALID
-            if base.endswith(".json"):
-                parsed = _loads_utf8_json(data)
-                if not isinstance(parsed, dict):
-                    return INVALID
-                parsed_meta[base] = parsed
-            out[base] = data
-
-        binary_files: set[str] = set()
-        for stem, bases in group_specs:
-            meta_files = [b for b in bases if b.endswith(".json")]
-            if meta_files != [f"{stem}.json"]:
-                return INVALID
-            meta = parsed_meta[meta_files[0]]
-            if not _is_valid_triton_metadata(meta, bases, expected_stem=stem):
-                return INVALID
-            target_obj = meta["target"]
-            assert isinstance(target_obj, dict)
-            ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
-            binary_files.add(f"{stem}{ext}")
-
-        for base in referenced:
-            if base.endswith(".json"):
-                continue
-            data = files[base]
-            if base in binary_files:
-                if not _elf_complete(data):
-                    return INVALID
-            else:
-                try:
-                    data.decode("utf-8")
-                except UnicodeDecodeError:
-                    return INVALID
-        if not _entry_within_limits(out, max_entry_bytes):
+    """Validate referenced metadata, backend ELF binaries, and UTF-8 IR files for a group entry."""
+    out: dict[str, bytes] = dict(rewritten_groups)
+    parsed_meta: dict[str, dict[str, object]] = {}
+    for base in referenced:
+        data = files[base]
+        if not data:
             return INVALID
-        return out
+        if base.endswith(".json"):
+            parsed = _loads_utf8_json(data)
+            if not isinstance(parsed, dict):
+                return INVALID
+            parsed_meta[base] = parsed
+        out[base] = data
 
-    # ELF-only entries (Triton cuda_utils and launcher modules) carry no group manifest.
-    if any(not n.endswith(_ELF_SUFFIXES) for n in files):
-        return INCOMPLETE
-    out = {}
-    for name, data in files.items():
-        if not data or not _elf_complete(data):
+    binary_files: set[str] = set()
+    for stem, bases in group_specs:
+        meta_files = [b for b in bases if b.endswith(".json")]
+        if meta_files != [f"{stem}.json"]:
             return INVALID
-        out[name] = data
+        meta = parsed_meta[meta_files[0]]
+        if not _is_valid_triton_metadata(meta, bases, expected_stem=stem):
+            return INVALID
+        target_obj = meta["target"]
+        assert isinstance(target_obj, dict)
+        ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
+        binary_files.add(f"{stem}{ext}")
+
+    for base in referenced:
+        if base.endswith(".json"):
+            continue
+        data = files[base]
+        if base in binary_files:
+            if not _elf_complete(data):
+                return INVALID
+        else:
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                return INVALID
     if not _entry_within_limits(out, max_entry_bytes):
         return INVALID
     return out
@@ -741,17 +640,7 @@ def _read_entry(
     dir_st = os.lstat(src_dir)
     if not stat.S_ISDIR(dir_st.st_mode):
         return INVALID
-    if expected_dir_st is not None and (
-        dir_st.st_dev,
-        dir_st.st_ino,
-        dir_st.st_mtime_ns,
-        dir_st.st_ctime_ns,
-    ) != (
-        expected_dir_st.st_dev,
-        expected_dir_st.st_ino,
-        expected_dir_st.st_mtime_ns,
-        expected_dir_st.st_ctime_ns,
-    ):
+    if expected_dir_st is not None and _dir_id(dir_st) != _dir_id(expected_dir_st):
         return _CHANGED
     now = time.time() if now is None else now
     reg_stats: dict[str, os.stat_result] = {}
@@ -759,8 +648,7 @@ def _read_entry(
     for name in os.listdir(src_dir):
         if name.startswith(_SKIP_PREFIXES):
             continue
-        path = os.path.join(src_dir, name)
-        st = os.lstat(path)
+        st = os.lstat(os.path.join(src_dir, name))
         if stat.S_ISLNK(st.st_mode):
             return INVALID
         if not stat.S_ISREG(st.st_mode):
@@ -778,18 +666,21 @@ def _read_entry(
         return YOUNG
 
     groups = [n for n in reg_stats if n.startswith(_GROUP_PREFIX) and n.endswith(".json")]
-    files: dict[str, bytes] = {}
+    rewritten_groups: dict[str, bytes] = {}
+    group_specs: list[tuple[str, set[str]]] = []
+    referenced: set[str] = set()
     rewritten_manifest_bytes = 0
     if groups:
+        group_set = set(groups)
         total_group_sizes = sum(reg_stats[g].st_size for g in groups)
         if total_group_sizes > _MAX_MANIFEST_BYTES or (
             max_entry_bytes > 0 and total_group_sizes > max_entry_bytes
         ):
             return INVALID
-        referenced: set[str] = set()
         group_read = 0
         for gname in groups:
-            if reg_stats[gname].st_size <= 0:
+            stem = gname[len(_GROUP_PREFIX) : -len(".json")]
+            if not stem or reg_stats[gname].st_size <= 0:
                 return INVALID
             rem_g = _MAX_MANIFEST_BYTES - group_read
             if max_entry_bytes > 0:
@@ -804,23 +695,19 @@ def _read_entry(
             if not gdata:
                 return INVALID
             group_read += len(gdata)
-            grp = _loads_utf8_json(gdata)
-            children = grp.get("child_paths") if isinstance(grp, dict) else None
-            if not isinstance(children, dict) or not children:
-                return INVALID
-            rewritten: dict[str, str] = {}
-            for child, path in children.items():
-                if not isinstance(child, str) or not isinstance(path, str):
-                    return INVALID
-                base = os.path.basename(path)
-                if base != child:
-                    return INVALID
-                if base not in reg_stats or base in groups:
-                    return INCOMPLETE
-                referenced.add(base)
-                rewritten[child] = os.path.join(dst_dir, base)
-            rewritten_manifest_bytes += len(json.dumps({"child_paths": rewritten}).encode())
-            files[gname] = gdata
+            parsed_grp = _parse_group_manifest(gdata, dst_dir, reg_stats, group_set)
+            if isinstance(parsed_grp, str):
+                return parsed_grp
+            bases, rewritten_bytes = parsed_grp
+            if not (
+                any(b.endswith(".json") for b in bases)
+                and any(b.endswith(_ELF_SUFFIXES) for b in bases)
+            ):
+                return INCOMPLETE
+            referenced.update(bases)
+            group_specs.append((stem, bases))
+            rewritten_groups[gname] = rewritten_bytes
+            rewritten_manifest_bytes += len(rewritten_bytes)
         if rewritten_manifest_bytes > _MAX_MANIFEST_BYTES:
             return INVALID
         to_read = sorted(referenced)
@@ -831,8 +718,7 @@ def _read_entry(
 
     if any(n.endswith(".json") and reg_stats[n].st_size > _MAX_MANIFEST_BYTES for n in to_read):
         return INVALID
-    payload_est = sum(reg_stats[n].st_size for n in to_read)
-    final_est = rewritten_manifest_bytes + payload_est
+    final_est = rewritten_manifest_bytes + sum(reg_stats[n].st_size for n in to_read)
     if max_entry_bytes > 0 and final_est > max_entry_bytes:
         return INVALID
     if budget_bytes is not None and final_est > budget_bytes:
@@ -840,10 +726,9 @@ def _read_entry(
 
     # Bound source reads independently of remaining node budget so oversized JSON is INVALID.
     hard_cap = max_entry_bytes if max_entry_bytes > 0 else 0
+    files: dict[str, bytes] = {}
     total_payload = 0
     for name in to_read:
-        if name.endswith(".json") and reg_stats[name].st_size > _MAX_MANIFEST_BYTES:
-            return INVALID
         limit = _MAX_MANIFEST_BYTES if name.endswith(".json") else hard_cap
         if hard_cap > 0:
             rem = hard_cap - rewritten_manifest_bytes - total_payload
@@ -856,23 +741,26 @@ def _read_entry(
             os.path.join(src_dir, name), limit, reg_stats[name], min_age_s, now
         )
         if status is not None:
-            return INCOMPLETE if (status == _CHANGED and not groups) else status
+            return status
         if data is None:
             return INVALID
         total_payload += len(data)
         if budget_bytes is not None and rewritten_manifest_bytes + total_payload > budget_bytes:
             return _OVER_BUDGET
         files[name] = data
-    if expected_dir_st is not None:
-        after_dir = os.lstat(src_dir)
-        if (after_dir.st_dev, after_dir.st_ino, after_dir.st_mtime_ns, after_dir.st_ctime_ns) != (
-            dir_st.st_dev,
-            dir_st.st_ino,
-            dir_st.st_mtime_ns,
-            dir_st.st_ctime_ns,
-        ):
-            return _CHANGED
-    return _validate_entry(files, dst_dir, max_entry_bytes=max_entry_bytes)
+    if expected_dir_st is not None and _dir_id(os.lstat(src_dir)) != _dir_id(dir_st):
+        return _CHANGED
+    if groups:
+        return _validate_group_payloads(
+            group_specs, rewritten_groups, files, referenced, max_entry_bytes
+        )
+    # ELF-only entries (Triton cuda_utils and launcher modules) carry no group manifest.
+    for data in files.values():
+        if not data or not _elf_complete(data):
+            return INVALID
+    if not _entry_within_limits(files, max_entry_bytes):
+        return INVALID
+    return files
 
 
 def _install_entry(files: Mapping[str, bytes], dst_root: str, key: str) -> bool:
@@ -925,62 +813,34 @@ def _key_dir_sig(key_dir: str) -> _KeyMarker | None:
                 items.append((fname, st.st_ino, st.st_size, st.st_mtime_ns))
     except OSError:
         return None
-    if not items:
-        return None
     items.sort()
     return tuple(items)
 
 
 def _key_completion_marker(key_dir: str) -> _StartupMarker | None:
-    """Return stat-only ``(groups, elfs)`` completion marker tuples for ``key_dir``.
-
-    Inventories both group manifests and ELF binary files (even in incomplete keys) so
-    deleting sibling IR files never exposes an untouched binary for publication.
-    """
-    groups: list[tuple[str, int, int, int]] = []
-    elfs: list[tuple[str, int, int, int]] = []
-    try:
-        for fname in os.listdir(key_dir):
-            if fname.startswith(_SKIP_PREFIXES):
-                continue
-            st = os.lstat(os.path.join(key_dir, fname))
-            if stat.S_ISLNK(st.st_mode):
-                return None
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            item = (fname, st.st_ino, st.st_size, st.st_mtime_ns)
-            if fname.startswith(_GROUP_PREFIX) and fname.endswith(".json"):
-                groups.append(item)
-            elif fname.endswith(_ELF_SUFFIXES):
-                elfs.append(item)
-    except OSError:
+    """Return stat-only ``(groups, elfs)`` completion marker tuples for ``key_dir``."""
+    sig = _key_dir_sig(key_dir)
+    if sig is None:
         return None
-    groups.sort()
-    elfs.sort()
-    return tuple(groups), tuple(elfs)
+    groups = tuple(
+        item for item in sig if item[0].startswith(_GROUP_PREFIX) and item[0].endswith(".json")
+    )
+    elfs = tuple(item for item in sig if item[0].endswith(_ELF_SUFFIXES))
+    return groups, elfs
 
 
-def _startup_key_markers(
-    local_root: str, deadline: float | None = None
-) -> dict[str, _StartupMarker | None] | None:
+def _startup_key_markers(local_root: str) -> dict[str, _StartupMarker | None] | None:
     """Inventory existing keys and completion markers in ``local_root`` before publishing.
 
     Returns ``None`` if listing ``local_root`` fails (callers then disable publishing).
-    Keys left unclassified when ``deadline`` expires map to ``None`` and stay suppressed.
     """
     try:
         names = sorted(os.listdir(local_root))
     except OSError:
         return None
     markers: dict[str, _StartupMarker | None] = {}
-    expired = False
     for key in names:
         if key.startswith(_SKIP_PREFIXES):
-            continue
-        if not expired and deadline is not None and time.monotonic() > deadline:
-            expired = True
-        if expired:
-            markers[key] = None
             continue
         key_dir = os.path.join(local_root, key)
         try:
@@ -1000,39 +860,35 @@ def _walk_dir_inodes(
     deadline: float | None,
     *,
     allow_missing_root: bool = False,
-) -> str:
-    """Collect unique regular-file inode sizes under ``root_dir``, including hidden staging.
+) -> bool:
+    """Collect unique regular-file inode sizes under ``root_dir``, skipping vanished files.
 
-    Returns ``_INVENTORY_OK``, ``_INVENTORY_VANISHED`` (when a listed child vanished),
-    ``_INVENTORY_TIMEOUT`` (when ``deadline`` expired), or ``_INVENTORY_ERROR``.
+    Raises ``_SeedDeadlineError`` when ``deadline`` expires. Returns False on ``OSError``.
     """
     try:
         entries = os.listdir(root_dir)
     except FileNotFoundError:
-        return _INVENTORY_OK if allow_missing_root else _INVENTORY_VANISHED
+        return allow_missing_root
     except OSError:
-        return _INVENTORY_ERROR
+        return False
     for name in entries:
         if deadline is not None and time.monotonic() > deadline:
-            return _INVENTORY_TIMEOUT
+            raise _SeedDeadlineError("seed byte inventory timed out")
         if name in (_LOCK_FILE, _SEED_LOCK_FILE, _MARKER_FILE):
             continue
         path = os.path.join(root_dir, name)
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            return _INVENTORY_VANISHED
+            continue
         except OSError:
-            return _INVENTORY_ERROR
+            return False
         if stat.S_ISREG(st.st_mode):
             seen_inodes.setdefault((st.st_dev, st.st_ino), st.st_size)
         elif stat.S_ISDIR(st.st_mode):
-            sub_status = _walk_dir_inodes(path, seen_inodes, deadline, allow_missing_root=False)
-            if sub_status != _INVENTORY_OK:
-                return sub_status
-    if deadline is not None and time.monotonic() > deadline:
-        return _INVENTORY_TIMEOUT
-    return _INVENTORY_OK
+            if not _walk_dir_inodes(path, seen_inodes, deadline, allow_missing_root=True):
+                return False
+    return True
 
 
 def _node_cache_bytes(
@@ -1040,43 +896,41 @@ def _node_cache_bytes(
     dst_root: str,
     budget_root: str | None,
     deadline: float | None = None,
-) -> int | str:
+) -> int | None:
     """Count unique regular-file bytes across ``pool_root`` and managed local Triton slots.
 
-    Includes surviving hidden staging files. Returns an ``int`` on complete inventory, or
-    ``_INVENTORY_VANISHED``, ``_INVENTORY_TIMEOUT``, or ``_INVENTORY_ERROR``.
+    Includes surviving hidden staging files. Raises ``_SeedDeadlineError`` on timeout and
+    returns ``None`` when a required directory cannot be read.
     """
     seen_inodes: dict[tuple[int, int], int] = {}
-    if pool_root is not None:
-        status = _walk_dir_inodes(pool_root, seen_inodes, deadline, allow_missing_root=True)
-        if status != _INVENTORY_OK:
-            return status
-    status = _walk_dir_inodes(dst_root, seen_inodes, deadline, allow_missing_root=False)
-    if status != _INVENTORY_OK:
-        return status
+    if pool_root is not None and not _walk_dir_inodes(
+        pool_root, seen_inodes, deadline, allow_missing_root=True
+    ):
+        return None
+    if not _walk_dir_inodes(dst_root, seen_inodes, deadline, allow_missing_root=False):
+        return None
     if budget_root is not None:
         try:
             names = os.listdir(budget_root)
         except OSError:
-            return _INVENTORY_ERROR
+            return None
         for name in names:
             if deadline is not None and time.monotonic() > deadline:
-                return _INVENTORY_TIMEOUT
+                raise _SeedDeadlineError("seed byte inventory timed out")
             if not (name.startswith(_SLOT_PREFIX) and name[len(_SLOT_PREFIX) :].isdigit()):
                 continue
             triton_dir = os.path.join(budget_root, name, "triton")
             if triton_dir == dst_root:
                 continue
-            status = _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True)
-            if status != _INVENTORY_OK:
-                return status
-    if deadline is not None and time.monotonic() > deadline:
-        return _INVENTORY_TIMEOUT
+            if not _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True):
+                return None
     return sum(seen_inodes.values())
 
 
 @contextlib.contextmanager
-def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
+def _pool_lock(
+    lock_path: str, deadline: float | None = None, *, blocking: bool = True
+) -> Iterator[None]:
     """Serialize node-wide seed admission on ``lock_path`` and unlock explicitly on exit."""
     open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1093,6 +947,8 @@ def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                     raise _SeedLockError(exc) from exc
+                if not blocking:
+                    raise BlockingIOError(exc.errno, "seed pool lock busy") from exc
                 if deadline is not None and time.monotonic() > deadline:
                     raise _SeedDeadlineError("seed pool lock timed out") from exc
                 time.sleep(0.005)
@@ -1108,68 +964,17 @@ def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
         os.close(fd)
 
 
-def _remove_dir_with_deadline(path: str, deadline: float | None) -> bool:
-    """Remove directory tree ``path``, checking ``deadline`` before each unlink and rmdir.
-
-    Restores ``path``'s original mtime when interrupted so the next sweep resumes promptly.
-    """
-    orig_times: tuple[int, int] | None = None
-    try:
-        st = os.lstat(path)
-        orig_times = (st.st_atime_ns, st.st_mtime_ns)
-    except OSError:
-        return True
-    removed = False
-    try:
-        with os.scandir(path) as it:
-            for entry in it:
-                if deadline is not None and time.monotonic() > deadline:
-                    return False
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        if not _remove_dir_with_deadline(entry.path, deadline):
-                            return False
-                    else:
-                        os.unlink(entry.path)
-                except OSError:
-                    continue
-        if deadline is not None and time.monotonic() > deadline:
-            return False
-        os.rmdir(path)
-        removed = True
-    except OSError:
-        return True
-    finally:
-        if not removed and orig_times is not None:
-            try:
-                os.utime(path, ns=orig_times)
-            except OSError:
-                pass
-    return True
-
-
-def _sweep_pool_temps_if_uncontended(
+def _sweep_pool_temps(
     pool_root: str,
     lock_path: str,
     now: float,
     deadline: float | None = None,
 ) -> None:
-    """Remove aged ``.trtllm.*`` dirs in ``pool_root`` if the pool lock is free and time remains."""
+    """Remove aged ``.trtllm.*`` temp dirs in ``pool_root`` when the pool lock is free."""
     if deadline is not None and time.monotonic() > deadline:
         return
-    open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(lock_path, open_flags, 0o600)
-    except OSError:
-        return
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except OSError:
-            return
-        try:
+        with _pool_lock(lock_path, blocking=False):
             with os.scandir(pool_root) as it:
                 for entry in it:
                     if deadline is not None and time.monotonic() > deadline:
@@ -1178,22 +983,12 @@ def _sweep_pool_temps_if_uncontended(
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
-                        if deadline is not None and time.monotonic() > deadline:
-                            return
                         if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
-                            if not _remove_dir_with_deadline(entry.path, deadline):
-                                return
+                            shutil.rmtree(entry.path, ignore_errors=True)
                     except OSError:
                         continue
-        except OSError:
-            return
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+    except (BlockingIOError, _SeedLockError, OSError):
+        return
 
 
 def _pool_entry_name(
@@ -1218,66 +1013,24 @@ def _pool_entry_name(
     return f"{key}.{h.hexdigest()[:12]}", child_stats
 
 
-def _unlinked_old_pool_gens(pool_root: str, key: str, keep_name: str) -> list[tuple[str, int]]:
-    """Return older ``<key>.*`` pool directories whose files have no remaining worker links."""
-    prefix = f"{key}."
-    reclaimable: list[tuple[str, int]] = []
-    try:
-        names = os.listdir(pool_root)
-    except OSError:
-        return reclaimable
-    for name in names:
-        if not name.startswith(prefix) or name == keep_name:
-            continue
-        pdir = os.path.join(pool_root, name)
-        try:
-            if not stat.S_ISDIR(os.lstat(pdir).st_mode):
-                continue
-            total = 0
-            can_retire = True
-            for fname in os.listdir(pdir):
-                st = os.lstat(os.path.join(pdir, fname))
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-                    can_retire = False
-                    break
-                total += st.st_size
-            if can_retire and total > 0:
-                reclaimable.append((pdir, total))
-        except OSError:
-            continue
-    return reclaimable
-
-
-def _retire_pool_dirs(pool_root: str, dirs: list[tuple[str, int]]) -> None:
-    """Hide old pool directories atomically under ``.trtllm.retiring.*``, then remove them."""
-    for pdir, _ in dirs:
-        hidden = os.path.join(pool_root, f".trtllm.retiring.{os.getpid()}.{uuid.uuid4().hex}")
-        try:
-            os.rename(pdir, hidden)
-        except OSError:
-            continue
-        shutil.rmtree(hidden, ignore_errors=True)
-
-
-def _prepare_link_plan(
-    src_dir: str,
+def _rewrite_pool_groups(
+    pool_dir: str,
     dst_dir: str,
     *,
     max_entry_bytes: int = SEED_MAX_ENTRY_BYTES,
 ) -> tuple[set[str], dict[str, bytes]] | None:
-    """Validate an immutable local directory and build ``(link_names, rewritten_groups)``.
+    """Build ``(link_names, rewritten_groups)`` for an immutable local ``pool_dir``.
 
-    Checks metadata, exact ``__grp__<stem>.json`` stem matching, ELF completeness, UTF-8
-    text artifacts, and final destination size limits.
+    Reads only the small group manifests without re-reading binary payloads from disk.
     """
     try:
-        if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
+        if not stat.S_ISDIR(os.lstat(pool_dir).st_mode):
             return None
         reg_sizes: dict[str, int] = {}
-        for fname in os.listdir(src_dir):
+        for fname in os.listdir(pool_dir):
             if fname.startswith(_SKIP_PREFIXES):
                 continue
-            st = os.lstat(os.path.join(src_dir, fname))
+            st = os.lstat(os.path.join(pool_dir, fname))
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
                 return None
             reg_sizes[fname] = st.st_size
@@ -1290,57 +1043,27 @@ def _prepare_link_plan(
     others = set(reg_sizes) - set(groups)
     rewritten_groups: dict[str, bytes] = {}
     link_names: set[str] = set()
-    binary_files: set[str] = set()
     if groups:
         if sum(reg_sizes[g] for g in groups) > _MAX_MANIFEST_BYTES:
             return None
+        group_set = set(groups)
         for gname in groups:
-            stem = gname[len(_GROUP_PREFIX) : -len(".json")]
-            if not stem:
-                return None
             try:
-                gdata = _read_bounded(os.path.join(src_dir, gname), _MAX_MANIFEST_BYTES)
+                gdata = _read_bounded(os.path.join(pool_dir, gname), _MAX_MANIFEST_BYTES)
             except OSError:
                 return None
-            grp = _loads_utf8_json(gdata) if gdata else None
-            children = grp.get("child_paths") if isinstance(grp, dict) else None
-            if not isinstance(children, dict) or not children:
+            if not gdata:
                 return None
-            rewritten: dict[str, str] = {}
-            bases: set[str] = set()
-            for child, path in children.items():
-                if not isinstance(child, str) or not isinstance(path, str):
-                    return None
-                base = os.path.basename(path)
-                if base != child or base not in others:
-                    return None
-                bases.add(base)
-                rewritten[child] = os.path.join(dst_dir, base)
-            meta_files = [b for b in bases if b.endswith(".json")]
-            if meta_files != [f"{stem}.json"]:
+            parsed_grp = _parse_group_manifest(gdata, dst_dir, others, group_set)
+            if isinstance(parsed_grp, str):
                 return None
-            mfile = meta_files[0]
-            if reg_sizes[mfile] > _MAX_MANIFEST_BYTES:
-                return None
-            try:
-                mdata = _read_bounded(os.path.join(src_dir, mfile), _MAX_MANIFEST_BYTES)
-            except OSError:
-                return None
-            parsed = _loads_utf8_json(mdata) if mdata else None
-            if not _is_valid_triton_metadata(parsed, bases, expected_stem=stem):
-                return None
-            assert isinstance(parsed, dict)
-            target_obj = parsed["target"]
-            assert isinstance(target_obj, dict)
-            ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
-            binary_files.add(f"{stem}{ext}")
+            bases, rewritten_bytes = parsed_grp
             link_names.update(bases)
-            rewritten_groups[gname] = json.dumps({"child_paths": rewritten}).encode()
+            rewritten_groups[gname] = rewritten_bytes
     else:
         if not others or any(not n.endswith(_ELF_SUFFIXES) for n in others):
             return None
         link_names = others
-        binary_files = others
 
     manifest_total = sum(len(b) for b in rewritten_groups.values())
     if manifest_total > _MAX_MANIFEST_BYTES:
@@ -1348,24 +1071,6 @@ def _prepare_link_plan(
     payload_total = sum(reg_sizes[fname] for fname in link_names)
     if max_entry_bytes > 0 and manifest_total + payload_total > max_entry_bytes:
         return None
-
-    for fname in link_names:
-        if fname.endswith(".json"):
-            continue
-        try:
-            data = _read_bounded(os.path.join(src_dir, fname), max_entry_bytes or reg_sizes[fname])
-        except OSError:
-            return None
-        if not data:
-            return None
-        if fname in binary_files:
-            if not _elf_complete(data):
-                return None
-        else:
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError:
-                return None
     return link_names, rewritten_groups
 
 
@@ -1408,27 +1113,78 @@ def _link_from_plan(
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _try_link_from_pool(
+    pool_dir: str,
+    dst_root: str,
+    key: str,
+    pool_root: str,
+    budget_root: str | None,
+    max_bytes: int,
+    free_space_reserve_bytes: int,
+    deadline: float | None,
+    stats: dict[str, int],
+) -> str:
+    """Try installing ``dst_root/key`` from ``pool_dir`` under lock and update ``stats``.
+
+    Returns ``"handled"``, ``"stop"``, ``"no_hardlink"``, or ``"fallback"``.
+    """
+    plan = _rewrite_pool_groups(pool_dir, os.path.join(dst_root, key))
+    if plan is None:
+        return "fallback"
+    link_names, slot_groups = plan
+    manifest_bytes = sum(len(b) for b in slot_groups.values())
+    used = _node_cache_bytes(pool_root, dst_root, budget_root, deadline=deadline)
+    if used is None:
+        stats["seed_unavailable"] = 1
+        return "stop"
+    if max_bytes > 0 and used + manifest_bytes > max_bytes:
+        stats["budget_capped"] = 1
+        return "handled"
+    if not _has_free_space(dst_root, manifest_bytes, free_space_reserve_bytes):
+        stats["disk_low"] = 1
+        return "stop"
+    res = _link_from_plan(pool_dir, dst_root, key, link_names, slot_groups)
+    if res == "linked":
+        stats["copied"] += 1
+        stats["linked"] = stats.get("linked", 0) + 1
+        return "handled"
+    if res == "present":
+        stats["present"] += 1
+        return "handled"
+    return "no_hardlink" if res == "no_hardlink" else "fallback"
+
+
 def _promote_slot_to_pool(
     slot_dir: str,
+    entry: Mapping[str, bytes],
     pool_root: str,
     pool_name: str,
     used_after_slot: int,
     max_bytes: int,
     free_space_reserve_bytes: int,
 ) -> str | None:
-    """Hard-link an already-installed worker slot entry into ``pool_root/pool_name``.
+    """Hard-link an already-installed validated entry into ``pool_root/pool_name``.
 
     Runs under the admission lock. Never invalidates ``slot_dir`` on failure.
-    Returns ``"no_hardlink"`` if the filesystem does not support hard links.
+    Returns ``"linked"`` on promotion, ``"no_hardlink"`` if unsupported, or ``None``.
     """
     pool_dir = os.path.join(pool_root, pool_name)
     if os.path.isdir(pool_dir):
         return None
-    plan = _prepare_link_plan(slot_dir, pool_dir)
-    if plan is None:
-        return None
-    link_names, pool_groups = plan
+    group_names = {n for n in entry if n.startswith(_GROUP_PREFIX) and n.endswith(".json")}
+    link_names = set(entry) - group_names
+    pool_groups: dict[str, bytes] = {}
+    for gname in group_names:
+        parsed_grp = _parse_group_manifest(entry[gname], pool_dir, link_names, group_names)
+        if isinstance(parsed_grp, str):
+            return None
+        pool_groups[gname] = parsed_grp[1]
     pool_manifest_bytes = sum(len(b) for b in pool_groups.values())
+    payload_bytes = sum(len(entry[n]) for n in link_names)
+    if pool_manifest_bytes > _MAX_MANIFEST_BYTES or (
+        SEED_MAX_ENTRY_BYTES > 0 and pool_manifest_bytes + payload_bytes > SEED_MAX_ENTRY_BYTES
+    ):
+        return None
     if max_bytes > 0 and used_after_slot + pool_manifest_bytes > max_bytes:
         return None
     if not _has_free_space(pool_root, pool_manifest_bytes, free_space_reserve_bytes):
@@ -1439,7 +1195,9 @@ def _promote_slot_to_pool(
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
             raise
         return None
-    return "no_hardlink" if res == "no_hardlink" else None
+    if res in ("linked", "no_hardlink"):
+        return res
+    return None
 
 
 def _seed(
@@ -1463,8 +1221,8 @@ def _seed(
     t0 = time.monotonic()
     deadline = t0 + time_cap_s
     stats: dict[str, int] = {"copied": 0, "present": 0, YOUNG: 0, INCOMPLETE: 0, INVALID: 0}
-    src_real_root = os.path.realpath(src_root)
     try:
+        src_real_root = os.path.realpath(src_root, strict=True)
         keys = sorted(os.listdir(src_real_root))
     except OSError:
         stats["missing"] = 1
@@ -1481,12 +1239,11 @@ def _seed(
         try:
             pool_root = _ensure_private_dir(pool_root)
         except OSError as exc:
-            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-                stats["disk_full"] = 1
-            else:
-                stats["seed_unavailable"] = 1
+            stats[
+                "disk_full" if exc.errno in (errno.ENOSPC, errno.EDQUOT) else "seed_unavailable"
+            ] = 1
             return stats
-        _sweep_pool_temps_if_uncontended(pool_root, lock_path, now, deadline=deadline)
+        _sweep_pool_temps(pool_root, lock_path, now, deadline=deadline)
         if time.monotonic() > deadline:
             stats["time_capped"] = 1
             return stats
@@ -1528,86 +1285,55 @@ def _seed(
                 else None
             )
 
-            # Check warm pool hit and preliminary cold read budget under the same lock so a
-            # peer promotion cannot sit between pool lookup and byte accounting.
+            # Check warm pool hit and preliminary cold read budget under one lock so a peer
+            # promotion cannot sit between pool lookup and byte accounting.
             read_budget: int | None = None
-            handled_in_lock = False
-            stop_in_lock = False
-            pre_lock_ctx = (
+            handled = False
+            stop_pass = False
+            pre_ctx = (
                 _pool_lock(lock_path, deadline=deadline)
                 if lock_path is not None
                 else contextlib.nullcontext()
             )
-            with pre_lock_ctx:
+            with pre_ctx:
                 if (
                     pool_root is not None
                     and pool_dir is not None
                     and hardlink_supported
                     and os.path.isdir(pool_dir)
                 ):
-                    plan = _prepare_link_plan(pool_dir, dst)
-                    if plan is not None:
-                        link_names, slot_groups = plan
-                        manifest_bytes = sum(len(b) for b in slot_groups.values())
-                        used = _node_cache_bytes(
-                            pool_root, dst_root, budget_root, deadline=deadline
-                        )
-                        if not isinstance(used, int):
-                            if used == _INVENTORY_VANISHED:
-                                handled_in_lock = True
-                            else:
-                                stats[
-                                    "time_capped"
-                                    if used == _INVENTORY_TIMEOUT
-                                    else "seed_unavailable"
-                                ] = 1
-                                stop_in_lock = True
-                        elif max_bytes > 0 and used + manifest_bytes > max_bytes:
-                            stats["budget_capped"] = 1
-                            handled_in_lock = True
-                        elif not _has_free_space(
-                            dst_root, manifest_bytes, free_space_reserve_bytes
-                        ):
-                            stats["disk_low"] = 1
-                            stop_in_lock = True
-                        else:
-                            res = _link_from_plan(pool_dir, dst_root, key, link_names, slot_groups)
-                            if res == "linked":
-                                stats["copied"] += 1
-                                stats["linked"] = stats.get("linked", 0) + 1
-                                handled_in_lock = True
-                            elif res == "present":
-                                stats["present"] += 1
-                                handled_in_lock = True
-                            elif res == "no_hardlink":
-                                hardlink_supported = False
-                if not handled_in_lock and not stop_in_lock and max_bytes > 0:
+                    outcome = _try_link_from_pool(
+                        pool_dir,
+                        dst_root,
+                        key,
+                        pool_root,
+                        budget_root,
+                        max_bytes,
+                        free_space_reserve_bytes,
+                        deadline,
+                        stats,
+                    )
+                    if outcome == "handled":
+                        handled = True
+                    elif outcome == "stop":
+                        stop_pass = True
+                    elif outcome == "no_hardlink":
+                        hardlink_supported = False
+                if not handled and not stop_pass and max_bytes > 0:
                     est_used = _node_cache_bytes(
                         pool_root, dst_root, budget_root, deadline=deadline
                     )
-                    if not isinstance(est_used, int):
-                        if est_used == _INVENTORY_VANISHED:
-                            handled_in_lock = True
-                        else:
-                            stats[
-                                "time_capped"
-                                if est_used == _INVENTORY_TIMEOUT
-                                else "seed_unavailable"
-                            ] = 1
-                            stop_in_lock = True
+                    if est_used is None:
+                        stats["seed_unavailable"] = 1
+                        stop_pass = True
                     else:
-                        reclaim_est = (
-                            sum(sz for _, sz in _unlinked_old_pool_gens(pool_root, key, pool_name))
-                            if (pool_root is not None and pool_name is not None)
-                            else 0
-                        )
-                        read_budget = max(0, max_bytes - est_used + reclaim_est)
+                        read_budget = max(0, max_bytes - est_used)
                         if read_budget == 0:
                             stats["budget_capped"] = 1
-                            handled_in_lock = True
-            if stop_in_lock:
+                            handled = True
+            if stop_pass:
                 break
-            if handled_in_lock:
+            if handled:
                 continue
 
             entry = _read_entry(
@@ -1636,95 +1362,38 @@ def _seed(
                 else contextlib.nullcontext()
             )
             try:
-                stop_loop = False
-                skip_key = False
                 with lock_ctx:
-                    # Recheck whether a peer promoted this exact generation while we read src.
                     if (
                         pool_root is not None
                         and pool_dir is not None
                         and hardlink_supported
                         and os.path.isdir(pool_dir)
                     ):
-                        plan = _prepare_link_plan(pool_dir, dst)
-                        if plan is not None:
-                            link_names, slot_groups = plan
-                            manifest_bytes = sum(len(b) for b in slot_groups.values())
-                            used = _node_cache_bytes(
-                                pool_root, dst_root, budget_root, deadline=deadline
-                            )
-                            if not isinstance(used, int):
-                                if used == _INVENTORY_VANISHED:
-                                    skip_key = True
-                                else:
-                                    stats[
-                                        "time_capped"
-                                        if used == _INVENTORY_TIMEOUT
-                                        else "seed_unavailable"
-                                    ] = 1
-                                    stop_loop = True
-                            elif max_bytes > 0 and used + manifest_bytes > max_bytes:
-                                stats["budget_capped"] = 1
-                                skip_key = True
-                            elif not _has_free_space(
-                                dst_root, manifest_bytes, free_space_reserve_bytes
-                            ):
-                                stats["disk_low"] = 1
-                                stop_loop = True
-                            else:
-                                res = _link_from_plan(
-                                    pool_dir, dst_root, key, link_names, slot_groups
-                                )
-                                if res == "linked":
-                                    stats["copied"] += 1
-                                    stats["linked"] = stats.get("linked", 0) + 1
-                                    skip_key = True
-                                elif res == "present":
-                                    stats["present"] += 1
-                                    skip_key = True
-                                elif res == "no_hardlink":
-                                    hardlink_supported = False
-                            if stop_loop:
-                                break
-                            if skip_key:
-                                continue
+                        outcome = _try_link_from_pool(
+                            pool_dir,
+                            dst_root,
+                            key,
+                            pool_root,
+                            budget_root,
+                            max_bytes,
+                            free_space_reserve_bytes,
+                            deadline,
+                            stats,
+                        )
+                        if outcome == "handled":
+                            continue
+                        if outcome == "stop":
+                            break
+                        if outcome == "no_hardlink":
+                            hardlink_supported = False
 
                     used = _node_cache_bytes(pool_root, dst_root, budget_root, deadline=deadline)
-                    if not isinstance(used, int):
-                        if used == _INVENTORY_VANISHED:
-                            continue
-                        stats[
-                            "time_capped" if used == _INVENTORY_TIMEOUT else "seed_unavailable"
-                        ] = 1
+                    if used is None:
+                        stats["seed_unavailable"] = 1
                         break
-
                     if max_bytes > 0 and used + entry_bytes > max_bytes:
-                        # Retire unlinked older pool generations of this key only if that makes room.
-                        old_gens = (
-                            _unlinked_old_pool_gens(pool_root, key, pool_name)
-                            if (pool_root is not None and pool_name is not None)
-                            else []
-                        )
-                        reclaim = sum(sz for _, sz in old_gens)
-                        if old_gens and used - reclaim + entry_bytes <= max_bytes:
-                            assert pool_root is not None
-                            _retire_pool_dirs(pool_root, old_gens)
-                            used = _node_cache_bytes(
-                                pool_root, dst_root, budget_root, deadline=deadline
-                            )
-                            if not isinstance(used, int):
-                                if used == _INVENTORY_VANISHED:
-                                    continue
-                                stats[
-                                    "time_capped"
-                                    if used == _INVENTORY_TIMEOUT
-                                    else "seed_unavailable"
-                                ] = 1
-                                break
-                        if used + entry_bytes > max_bytes:
-                            stats["budget_capped"] = 1
-                            continue
-
+                        stats["budget_capped"] = 1
+                        continue
                     if not _has_free_space(dst_root, entry_bytes, free_space_reserve_bytes):
                         stats["disk_low"] = 1
                         break
@@ -1736,6 +1405,7 @@ def _seed(
                         if pool_root is not None and pool_name is not None and hardlink_supported:
                             promo = _promote_slot_to_pool(
                                 dst,
+                                entry,
                                 pool_root,
                                 pool_name,
                                 used,
@@ -1744,7 +1414,7 @@ def _seed(
                             )
                             if promo == "no_hardlink":
                                 hardlink_supported = False
-                            elif os.path.isdir(os.path.join(pool_root, pool_name)):
+                            elif promo == "linked":
                                 stats["linked"] = stats.get("linked", 0) + 1
                     else:
                         stats["present"] += 1
@@ -1754,10 +1424,9 @@ def _seed(
             stats["time_capped"] = 1
             break
         except _SeedLockError as err:
-            if err.exc.errno in (errno.ENOSPC, errno.EDQUOT):
-                stats["disk_full"] = 1
-            else:
-                stats["seed_unavailable"] = 1
+            stats[
+                "disk_full" if err.exc.errno in (errno.ENOSPC, errno.EDQUOT) else "seed_unavailable"
+            ] = 1
             break
         except OSError as exc:
             if exc.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -1783,79 +1452,6 @@ def _record_publish_failure(
         done.add(key)
 
 
-def _anchor_matches(pinned_anchor: _Anchor | None) -> bool:
-    """Return True when ``pinned_anchor`` still resolves to the exact ``(st_dev, st_ino)`` bound at setup."""
-    if pinned_anchor is None:
-        return True
-    anchor_path, expected_id = pinned_anchor
-    try:
-        st = os.stat(os.path.join(anchor_path, "."))
-    except OSError:
-        return False
-    return (st.st_dev, st.st_ino) == expected_id
-
-
-def _promote_anchor_to_target(anchor_ref: list[_Anchor | None] | None, target_root: str) -> bool:
-    """Promote a parent anchor to ``target_root``'s own ``(st_dev, st_ino)`` once created.
-
-    Returns False if ``target_root`` is a symlink or replaced while promoting.
-    """
-    if not anchor_ref or anchor_ref[0] is None:
-        return True
-    if not _anchor_matches(anchor_ref[0]):
-        return False
-    anchor_path, _ = anchor_ref[0]
-    if anchor_path == target_root:
-        return True
-    try:
-        lst = os.lstat(target_root)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not stat.S_ISDIR(lst.st_mode):
-        return False
-    anchor_ref[0] = (target_root, (lst.st_dev, lst.st_ino))
-    return True
-
-
-def _strip_trailing_dots(path: str) -> str:
-    cur = path.rstrip(os.sep) or os.sep
-    while True:
-        parent, tail = os.path.split(cur)
-        if tail != "." or parent == cur:
-            return cur
-        cur = parent.rstrip(os.sep) or os.sep
-
-
-def _alias_matches_target(
-    child_root: str,
-    target_root: str,
-    *,
-    require_leaf: bool,
-    pinned_anchor: _Anchor | None = None,
-) -> bool:
-    """Verify ``child_root`` resolves to the same directory (or existing ancestor) as ``target_root``."""
-    if not _anchor_matches(pinned_anchor):
-        return False
-    c = _strip_trailing_dots(child_root)
-    t = _strip_trailing_dots(target_root)
-    while True:
-        try:
-            return os.path.samefile(os.path.join(c, "."), os.path.join(t, "."))
-        except FileNotFoundError:
-            if require_leaf or os.path.lexists(t):
-                return False
-            c_parent, c_tail = os.path.split(c)
-            t_parent, t_tail = os.path.split(t)
-            if c_parent == c or t_parent == t or not c_tail or c_tail != t_tail or c_tail == "..":
-                return False
-            c = _strip_trailing_dots(c_parent)
-            t = _strip_trailing_dots(t_parent)
-        except OSError:
-            return False
-
-
 def _publish_pass(
     local_root: str,
     target_root: str,
@@ -1866,25 +1462,12 @@ def _publish_pass(
     empty_dst_min_age_s: float = SEED_MIN_AGE_S,
     skip_markers: dict[str, _StartupMarker | None] | None = None,
     invalid_markers: dict[str, _KeyMarker] | None = None,
-    manifest_root: str | None = None,
-    pinned_anchor: list[_Anchor | None] | None = None,
 ) -> int:
     """Publish complete local entries that ``target_root`` lacks and return the count added.
 
-    Performs filesystem I/O against ``target_root`` while serializing ``manifest_root`` into
-    group ``child_paths`` when the alias and pinned backing identity still match.
     Streams one candidate key at a time in random order.
     Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
-    child_root = target_root if manifest_root is None else manifest_root
-    check_alias = child_root != target_root
-    cur_anchor = pinned_anchor[0] if pinned_anchor else None
-    if not _anchor_matches(cur_anchor):
-        return 0
-    if check_alias and not _alias_matches_target(
-        child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
-    ):
-        return 0
     try:
         keys = os.listdir(local_root)
     except OSError:
@@ -1898,16 +1481,8 @@ def _publish_pass(
 
     published = 0
     for key in candidates:
-        cur_anchor = pinned_anchor[0] if pinned_anchor else None
-        if not _anchor_matches(cur_anchor):
-            break
-        if check_alias and not _alias_matches_target(
-            child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
-        ):
-            break
         src = os.path.join(local_root, key)
         dst = os.path.join(target_root, key)
-        manifest_dst = os.path.join(child_root, key)
         pre_sig: _KeyMarker | None = None
         try:
             st = os.lstat(src)
@@ -1916,7 +1491,7 @@ def _publish_pass(
             if skip_markers is not None and key in skip_markers:
                 saved = skip_markers[key]
                 if saved is None:
-                    continue  # Unclassified pre-existing key stays suppressed for this launch.
+                    continue
                 cur_marker = _key_completion_marker(src)
                 if cur_marker is None:
                     continue
@@ -1946,17 +1521,13 @@ def _publish_pass(
                 try:
                     dst_mtime = os.lstat(dst).st_mtime
                 except OSError:
-                    continue  # Destination age unknown; defer replacement to a later pass.
+                    continue
                 if now - dst_mtime < empty_dst_min_age_s:
-                    continue  # Recently created empty dir; retry on a later pass.
-            entry = _read_entry(src, manifest_dst, min_age_s=settle_s, now=now)
+                    continue
+            entry = _read_entry(src, dst, min_age_s=settle_s, now=now)
         except OSError:
             continue
-        if entry in (YOUNG, INCOMPLETE):
-            continue
-        if entry == _CHANGED:
-            # Observed a referenced file swap mid-read; leave this key private for this launch.
-            done.add(key)
+        if entry in (YOUNG, INCOMPLETE, _CHANGED):
             continue
         if not isinstance(entry, dict):
             if invalid_markers is None:
@@ -1964,28 +1535,10 @@ def _publish_pass(
             elif pre_sig is not None and _key_dir_sig(src) == pre_sig:
                 invalid_markers[key] = pre_sig
             continue
-        cur_anchor = pinned_anchor[0] if pinned_anchor else None
-        if not _anchor_matches(cur_anchor):
-            break
-        if check_alias and not _alias_matches_target(
-            child_root, target_root, require_leaf=False, pinned_anchor=cur_anchor
-        ):
-            break
         try:
             try:
-                if check_alias:
-                    os.makedirs(target_root, exist_ok=True)
-                    if not _alias_matches_target(
-                        child_root, target_root, require_leaf=True, pinned_anchor=cur_anchor
-                    ):
-                        break
-                    if not _promote_anchor_to_target(pinned_anchor, target_root):
-                        break
-                else:
-                    if not _promote_anchor_to_target(pinned_anchor, target_root):
-                        break
+                os.makedirs(target_root, exist_ok=True)
                 installed = _install_entry(entry, target_root, key)
-                _promote_anchor_to_target(pinned_anchor, target_root)
             finally:
                 entry = None
             if installed:
@@ -2025,16 +1578,12 @@ def _start_publisher(
     target_root: str,
     every_s: float,
     initial_skip_markers: dict[str, _StartupMarker | None] | None = None,
-    manifest_root: str | None = None,
-    pinned_anchor: _Anchor | None = None,
 ) -> bool:
     """Start the background publisher thread; return False if one already runs.
 
     Raises ``RuntimeError`` when thread creation fails.
     """
     global _publisher, _atexit_registered, _at_fork_registered
-    child_root = target_root if manifest_root is None else manifest_root
-    anchor_ref: list[_Anchor | None] = [pinned_anchor]
     with _publisher_guard:
         if _publisher is not None:
             return False
@@ -2063,8 +1612,6 @@ def _start_publisher(
                         failures=failures,
                         skip_markers=skip_markers,
                         invalid_markers=handle.invalid_markers,
-                        manifest_root=child_root,
-                        pinned_anchor=anchor_ref,
                     )
                 except OSError as exc:
                     handle.target_failed = True
@@ -2088,7 +1635,6 @@ def _start_publisher(
             stop=stop,
             local_root=local_root,
             target_root=target_root,
-            manifest_root=child_root,
             done=done,
             skip_markers=skip_markers,
             failures=failures,
@@ -2113,33 +1659,6 @@ def _resolve_shared_triton_dir(shared_root: str) -> str:
     expanded = os.path.expanduser(shared_root)
     base = expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
     return os.path.join(base, "triton")
-
-
-def _resolve_backing_triton_dir(configured: str) -> tuple[str, _Anchor]:
-    """Bind the deepest existing traversable ancestor of ``configured`` and its ``(dev, ino)``.
-
-    Skips standalone ``.`` components while refusing to pop ``..`` or a dangling symlink
-    past a missing component.
-    """
-    cur = _strip_trailing_dots(configured)
-    suffix: list[str] = []
-    while True:
-        try:
-            st = os.stat(cur)
-        except FileNotFoundError:
-            if os.path.islink(cur):
-                raise
-            parent, tail = os.path.split(cur)
-            if parent == cur or not tail or tail == "..":
-                raise
-            suffix.append(tail)
-            cur = _strip_trailing_dots(parent)
-        else:
-            if not stat.S_ISDIR(st.st_mode):
-                raise NotADirectoryError(errno.ENOTDIR, "not a directory", cur)
-            real_anc = os.path.realpath(cur)
-            backing = os.path.join(real_anc, *reversed(suffix)) if suffix else real_anc
-            return backing, (real_anc, (st.st_dev, st.st_ino))
 
 
 def setup(env: MutableMapping[str, str] | None = None) -> str | None:
@@ -2184,32 +1703,22 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
 
     shared_root = env.get(_UNIFIED_CACHE_ROOT_ENV) or ""
     local_triton = paths.get("TRITON_CACHE_DIR")
-    shared_manifest_root: str | None = None
-    shared_backing_root: str | None = None
-    shared_anchor: tuple[str, tuple[int, int]] | None = None
+    shared_triton: str | None = None
     if shared_root and local_triton:
         try:
             candidate = _resolve_shared_triton_dir(shared_root)
-            backing, anchor = _resolve_backing_triton_dir(candidate)
         except OSError as exc:
             _log(
                 f"WARNING: cannot resolve {_UNIFIED_CACHE_ROOT_ENV}={shared_root!r} ({exc!r}); "
                 "skipping shared Triton cache sync"
             )
         else:
-            if backing != os.path.realpath(local_triton):
-                shared_manifest_root = candidate
-                shared_backing_root = backing
-                shared_anchor = anchor
+            if os.path.realpath(candidate) != os.path.realpath(local_triton):
+                shared_triton = candidate
 
-    if (
-        shared_backing_root is not None
-        and shared_manifest_root is not None
-        and local_triton is not None
-    ):
-        seed_deadline = t0 + SEED_TIME_CAP_S
+    if shared_triton is not None and local_triton is not None:
         stats = _seed(
-            shared_backing_root,
+            shared_triton,
             local_triton,
             min_age_s=SEED_MIN_AGE_S,
             time_cap_s=SEED_TIME_CAP_S,
@@ -2218,7 +1727,7 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
             budget_root=root,
             max_bytes=SEED_MAX_BYTES,
         )
-        initial_markers = _startup_key_markers(local_triton, deadline=seed_deadline)
+        initial_markers = _startup_key_markers(local_triton)
         if env is not os.environ:
             publish_msg = "skipped (custom env)"
         elif initial_markers is None:
@@ -2227,22 +1736,20 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
             try:
                 started = _start_publisher(
                     local_triton,
-                    shared_backing_root,
+                    shared_triton,
                     PUBLISH_EVERY_S,
                     initial_skip_markers=initial_markers,
-                    manifest_root=shared_manifest_root,
-                    pinned_anchor=shared_anchor,
                 )
             except RuntimeError as exc:
                 publish_msg = f"disabled (thread failed to start: {exc!r})"
             else:
                 if started:
-                    publish_msg = f"{shared_manifest_root} every {PUBLISH_EVERY_S:g}s"
+                    publish_msg = f"{shared_triton} every {PUBLISH_EVERY_S:g}s"
                 else:
                     publish_msg = "disabled (already running)"
         _log(
             f"{os.path.basename(workspace)} on {socket.gethostname()}: "
-            f"seed {shared_manifest_root} {stats}; publish {publish_msg}; {time.monotonic() - t0:.2f}s"
+            f"seed {shared_triton} {stats}; publish {publish_msg}; {time.monotonic() - t0:.2f}s"
         )
     return workspace
 

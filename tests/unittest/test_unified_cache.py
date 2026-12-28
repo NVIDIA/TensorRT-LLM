@@ -925,7 +925,7 @@ def test_local_cache_elf_complete() -> None:
     assert not _local_cache._elf_complete(bytes(ph_bad_entsize))
 
 
-def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
+def test_local_cache_seed_validates_entries_and_bounds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     shared, local = tmp_path / "shared", tmp_path / "local"
@@ -988,36 +988,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         meta=_DEFAULT_TRITON_META.replace(b'"cuda"', b'"cdua"'),
     )
     _make_triton_entry(shared, "MIXEDSO", extra={"k.so": _elf64()})
-    _make_triton_entry(
-        shared,
-        "NULL_INSTR",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "instrumentation_mode": None}).encode(),
-    )
-    _make_triton_entry(
-        shared,
-        "BAD_TENSORDESC",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": True}).encode(),
-    )
-    _make_triton_entry(
-        shared,
-        "BAD_TENSORDESC_NULL",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": None}).encode(),
-    )
-    _make_triton_entry(
-        shared,
-        "BAD_TENSORDESC_NONDICT",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": [1]}).encode(),
-    )
-    _make_triton_entry(
-        shared,
-        "BAD_TENSORDESC_EMPTYDICT",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": [{}]}).encode(),
-    )
-    _make_triton_entry(
-        shared,
-        "BAD_TENSORDESC_NONE_ELEM",
-        meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": [None]}).encode(),
-    )
     mm_dir = _make_triton_entry(shared, "MISMATCH_STEM")
     (mm_dir / "k.cubin").rename(mm_dir / "other.cubin")
     mm_grp = json.loads((mm_dir / "__grp__k.json").read_text())
@@ -1052,7 +1022,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     _set_mtime_future(_make_triton_entry(shared, "YOUNG"))
 
     now = time.time() + _LATER_S
-    # Check each bad entry's classification individually.
     expected_bad = {
         "EMPTYJSON": _local_cache.INVALID,
         "BADJSON": _local_cache.INVALID,
@@ -1069,12 +1038,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         "UTF16META": _local_cache.INVALID,
         "UNKNOWNBACKEND": _local_cache.INVALID,
         "MIXEDSO": _local_cache.INVALID,
-        "NULL_INSTR": _local_cache.INVALID,
-        "BAD_TENSORDESC": _local_cache.INVALID,
-        "BAD_TENSORDESC_NULL": _local_cache.INVALID,
-        "BAD_TENSORDESC_NONDICT": _local_cache.INVALID,
-        "BAD_TENSORDESC_EMPTYDICT": _local_cache.INVALID,
-        "BAD_TENSORDESC_NONE_ELEM": _local_cache.INVALID,
         "MISMATCH_STEM": _local_cache.INVALID,
         "EXTRA_JSON": _local_cache.INVALID,
         "NESTEDJSON": _local_cache.INVALID,
@@ -1093,78 +1056,28 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
             == verdict
         ), key
 
+    # Minimal Triton 3.x metadata (without version-specific optional fields) is accepted.
+    minimal_meta = {
+        "name": "k",
+        "target": {"backend": "cuda", "arch": 90, "warp_size": 32},
+        "num_warps": 4,
+        "num_ctas": 1,
+        "shared": 0,
+        "tensordesc_meta": [{"future_enum": 99}],
+    }
+    compat_dir = _make_triton_entry(
+        tmp_path / "compat_src", "COMPAT", meta=json.dumps(minimal_meta).encode()
+    )
+    assert isinstance(_local_cache._read_entry(str(compat_dir), str(local / "COMPAT")), dict)
+
     # An empty destination directory from a killed compile is seeded, not skipped as present.
     (local / "GOOD").mkdir()
     stats = _local_cache._seed(
         str(shared), str(local), min_age_s=60, now=now, free_space_reserve_bytes=0
     )
-    assert stats == {"copied": 2, "present": 0, "young": 1, "incomplete": 4, "invalid": 28}
-    # Valid empty and well-formed CUDA tensordesc_meta pass both cold read and pool link plan.
-    valid_td_root = tmp_path / "valid_td"
-    for td_name, td_val in (
-        ("TD_EMPTY", []),
-        (
-            "TD_VALID",
-            [
-                {
-                    "swizzle": 3,
-                    "elem_size": 2,
-                    "elem_type": 9,
-                    "block_size": [64, 64],
-                    "fp4_padded": False,
-                }
-            ],
-        ),
-    ):
-        td_dir = _make_triton_entry(
-            valid_td_root,
-            td_name,
-            meta=json.dumps({**_DEFAULT_TRITON_META_DICT, "tensordesc_meta": td_val}).encode(),
-        )
-        assert isinstance(_local_cache._read_entry(str(td_dir), str(local / td_name)), dict)
-        assert _local_cache._prepare_link_plan(str(td_dir), str(local / td_name)) is not None
-    # Malformed tensordesc_meta is also rejected on the pool-link validation path.
-    assert (
-        _local_cache._prepare_link_plan(str(shared / "BAD_TENSORDESC_EMPTYDICT"), str(local / "X"))
-        is None
-    )
-    # Direct CUDA field limits and HIP branch coverage for _is_valid_tensordesc_meta.
-    cuda_td = {
-        "swizzle": 6,
-        "elem_size": 2,
-        "elem_type": 15,
-        "block_size": [64, 64],
-        "fp4_padded": False,
-        "is_im2col": True,
-    }
-    hip_td = {
-        "elem_bits": 16,
-        "block_size": [64, 64],
-        "interval_padding_pairs": [[32, 4]],
-    }
-    assert _local_cache._is_valid_tensordesc_meta("cuda", [cuda_td])
-    assert not _local_cache._is_valid_tensordesc_meta("cuda", [{**cuda_td, "swizzle": 7}])
-    assert not _local_cache._is_valid_tensordesc_meta("cuda", [{**cuda_td, "elem_type": 16}])
-    assert not _local_cache._is_valid_tensordesc_meta("cuda", [{**cuda_td, "block_size": [64]}])
-    assert not _local_cache._is_valid_tensordesc_meta(
-        "cuda", [{**cuda_td, "is_im2col": False, "block_size": [2] * 6}]
-    )
-    assert _local_cache._is_valid_tensordesc_meta("hip", [hip_td])
-    assert not _local_cache._is_valid_tensordesc_meta(
-        "hip", [{**hip_td, "interval_padding_pairs": [[32]]}]
-    )
-    assert not _local_cache._is_valid_tensordesc_meta("hip", [{**hip_td, "block_size": [2] * 6}])
+    assert stats == {"copied": 2, "present": 0, "young": 1, "incomplete": 4, "invalid": 22}
     assert sorted(p.name for p in local.iterdir()) == ["GOOD", "SOONLY"]
-    for bad_key in (
-        "EMPTYMETA",
-        "EMPTYTARGET",
-        "MISSINGPACK",
-        "UNICODEARCH",
-        "NONUTF8_IR",
-        "NULL_INSTR",
-        "MISMATCH_STEM",
-        "EXTRA_JSON",
-    ):
+    for bad_key in ("EMPTYMETA", "EMPTYTARGET", "MISSINGPACK", "WRONGBACKEND", "MISMATCH_STEM"):
         assert not (local / bad_key).exists()
     assert not (local / "GOOD" / "stray.txt").exists()
     group = json.loads((local / "GOOD" / "__grp__k.json").read_text())
@@ -1247,6 +1160,52 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     assert to_stats["copied"] == 1 and to_stats["invalid"] == 1 and not to_stats.get("time_capped")
     assert (to_dst / "T2_OK" / "__grp__k.json").is_file()
 
+    # Time cap covers initial os.listdir() and stops before reading present keys.
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr(_local_cache.time, "monotonic", lambda: next(ticks, 2.0))
+    capped_list = _local_cache._seed(
+        str(shared), str(local), min_age_s=60, time_cap_s=1.0, now=now, free_space_reserve_bytes=0
+    )
+    assert capped_list.get("time_capped") == 1 and capped_list["copied"] == 0
+
+    # Free-space reserve stops seeding when low or when statvfs fails.
+    low_dst = tmp_path / "low_dst"
+    low_dst.mkdir()
+    monkeypatch.setattr(_local_cache.time, "monotonic", time.monotonic)
+    monkeypatch.setattr(os, "statvfs", lambda _p: SimpleNamespace(f_bavail=1, f_frsize=4096))
+    low = _local_cache._seed(
+        str(shared), str(low_dst), min_age_s=60, now=now, free_space_reserve_bytes=1024 * 1024
+    )
+    assert low.get("disk_low") == 1 and low["copied"] == 0
+    monkeypatch.setattr(
+        os, "statvfs", lambda _p: (_ for _ in ()).throw(OSError(errno.EIO, "statvfs failed"))
+    )
+    assert not _local_cache._has_free_space(str(low_dst), 1, 1024)
+
+    # ENOSPC during install stops immediately with disk_full rather than counting invalid.
+    good_only = tmp_path / "good_only"
+    _make_triton_entry(good_only, "G1")
+    _make_triton_entry(good_only, "G2")
+    full_dst = tmp_path / "full_dst"
+    full_dst.mkdir()
+    install_calls = [0]
+
+    def _enospc_install(*_a: object, **_kw: object) -> bool:
+        install_calls[0] += 1
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(_local_cache, "_install_entry", _enospc_install)
+    full = _local_cache._seed(
+        str(good_only), str(full_dst), min_age_s=60, now=now, free_space_reserve_bytes=0
+    )
+    assert full.get("disk_full") == 1 and full["invalid"] == 0 and install_calls[0] == 1
+
+
+def test_local_cache_seed_hardlink_pool_and_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    now = time.time() + _LATER_S
+
     # Provenance-keyed hard-link pool deduplicates payloads, charges manifests, and enforces cap.
     pool_src = tmp_path / "pool_src"
     pool_budget_root = tmp_path / "pool_root"
@@ -1257,7 +1216,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     slot1.mkdir(parents=True)
     for pkey in ("P1", "P2", "P3"):
         _make_triton_entry(pool_src, pkey, extra={"k.llir": b"a" * 4096})
-    # Compute exact destination serialized size for P1 so budget checks are path-length exact.
     p1_slot_entry = _local_cache._read_entry(str(pool_src / "P1"), str(slot0 / "P1"), min_age_s=0)
     assert isinstance(p1_slot_entry, dict)
     p1_dst_size = sum(len(b) for b in p1_slot_entry.values())
@@ -1313,7 +1271,7 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     assert isinstance(t0_entry, dict)
     t0_exact = sum(len(b) for b in t0_entry.values())
     t0_man = len(t0_entry["__grp__k.json"])
-    tight_cap = t0_exact + t0_man + 64  # Fits slot0 + pool manifest, not slot1 manifest.
+    tight_cap = t0_exact + t0_man + 64
     ts0 = _local_cache._seed(
         str(tight_src),
         str(tight_s0),
@@ -1369,36 +1327,8 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     assert (prov_s0 / "SAMEKEY" / "k.ptx").read_bytes() == b"ptx-from-A"
     assert (prov_s1 / "SAMEKEY" / "k.ptx").read_bytes() == b"ptx-from-B"
 
-    # Unlinked old pool generation at cap can be retired cleanly for an equal-size replacement.
-    shutil.rmtree(prov_s0 / "SAMEKEY")
-    shutil.rmtree(prov_s1 / "SAMEKEY")
-    shutil.rmtree(src_a)
-    _make_triton_entry(src_a, "SAMEKEY", extra={"k.ptx": b"ptx-from-A2"})
-    a2_entry = _local_cache._read_entry(
-        str(src_a / "SAMEKEY"), str(prov_s0 / "SAMEKEY"), min_age_s=0
-    )
-    assert isinstance(a2_entry, dict)
-    a2_size = sum(len(b) for b in a2_entry.values())
-    prov_s2 = prov_root / "worker-2" / "triton"
-    prov_s2.mkdir(parents=True)
-    # Remove src_b's pool entry so only src_a's old generation fills the cap.
-    for old_b in list(prov_pool.glob("SAMEKEY.*")):
-        if (old_b / "k.ptx").read_bytes() == b"ptx-from-B":
-            shutil.rmtree(old_b)
-    rep = _local_cache._seed(
-        str(src_a),
-        str(prov_s2),
-        min_age_s=0,
-        now=now,
-        free_space_reserve_bytes=0,
-        pool_root=str(prov_pool),
-        budget_root=str(prov_root),
-        max_bytes=a2_size + 128,
-    )
-    assert rep["copied"] == 1 and (prov_s2 / "SAMEKEY" / "k.ptx").read_bytes() == b"ptx-from-A2"
-
-    # Corrupted pooled binary is rejected and slot2 still installs a valid copy from src.
-    (p1_pool / "k.cubin").write_bytes(b"\x00")
+    # Missing file in a pool entry falls back cleanly to cold copy from src.
+    (p1_pool / "k.cubin").unlink()
     slot2 = pool_budget_root / "worker-2" / "triton"
     slot2.mkdir(parents=True)
     s2 = _local_cache._seed(
@@ -1460,12 +1390,13 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     g_nl = json.loads((nl_slot0 / "P1" / "__grp__k.json").read_text())
     assert g_nl["child_paths"]["k.cubin"] == str(nl_slot0 / "P1" / "k.cubin")
 
-    # Hidden staging debris is counted; unreadable peer slot or unusable .seed fails closed.
+    # Hidden staging debris is counted; unreadable peer slot or unusable .seed/.seed.lock fails closed.
     hidden_stage = nl_slot0 / ".trtllm.crashed.1"
     hidden_stage.mkdir()
     (hidden_stage / "orphan.bin").write_bytes(b"z" * 1024)
-    with_hidden = _local_cache._node_cache_bytes(str(nl_pool), str(nl_slot0), str(nl_root))
-    assert with_hidden == nl_exact + 1024
+    assert (
+        _local_cache._node_cache_bytes(str(nl_pool), str(nl_slot0), str(nl_root)) == nl_exact + 1024
+    )
 
     bad_pool_root = tmp_path / "bad_pool_root"
     bad_pool_root.mkdir()
@@ -1483,7 +1414,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     )
     assert bad_pool_stats.get("seed_unavailable") == 1 and bad_pool_stats["copied"] == 0
 
-    # Unopenable .seed.lock (directory) fails closed without counting source keys invalid.
     bad_lock_root = tmp_path / "bad_lock_root"
     (bad_lock_root / _local_cache._SEED_LOCK_FILE).mkdir(parents=True)
     bad_lock_slot = bad_lock_root / "worker-0" / "triton"
@@ -1511,13 +1441,10 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         return real_listdir_seed(path)
 
     monkeypatch.setattr(os, "listdir", _deny_peer_slot)
-    assert (
-        _local_cache._node_cache_bytes(str(nl_pool), str(nl_slot0), str(nl_root))
-        == _local_cache._INVENTORY_ERROR
-    )
+    assert _local_cache._node_cache_bytes(str(nl_pool), str(nl_slot0), str(nl_root)) is None
     monkeypatch.setattr(os, "listdir", real_listdir_seed)
 
-    # A vanished peer child during inventory defers only that candidate key, not the whole pass.
+    # A vanished peer temp dir during inventory is skipped cleanly without blocking seeding.
     van_src = tmp_path / "van_src"
     van_root = tmp_path / "van_root"
     van_pool = van_root / ".seed"
@@ -1548,22 +1475,25 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         budget_root=str(van_root),
     )
     monkeypatch.setattr(os, "lstat", real_lstat_van)
-    assert van_stats["copied"] == 1 and (van_s0 / "V2" / "__grp__k.json").is_file()
-    assert not van_stats.get("seed_unavailable")
+    assert van_stats["copied"] == 2 and not van_stats.get("seed_unavailable")
 
-    # Empty source and warm slot never enter _pool_lock even while .seed.lock is held.
+    # Empty source and warm slot never block on _pool_lock even while .seed.lock is held.
     lock_file = str(pool_budget_root / _local_cache._SEED_LOCK_FILE)
     empty_src = tmp_path / "empty_src"
     empty_src.mkdir()
     warm_only_src = tmp_path / "warm_only_src"
     _make_triton_entry(warm_only_src, "P1")
     real_pool_lock = _local_cache._pool_lock
+
+    def _forbid_blocking_lock(
+        lp: str, deadline: float | None = None, *, blocking: bool = True
+    ) -> Any:
+        if blocking:
+            raise AssertionError("unexpected blocking _pool_lock")
+        return real_pool_lock(lp, deadline=deadline, blocking=False)
+
     with real_pool_lock(lock_file):
-        monkeypatch.setattr(
-            _local_cache,
-            "_pool_lock",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected _pool_lock")),
-        )
+        monkeypatch.setattr(_local_cache, "_pool_lock", _forbid_blocking_lock)
         em_stats = _local_cache._seed(
             str(empty_src),
             str(slot0),
@@ -1588,100 +1518,25 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     assert em_stats["copied"] == 0 and not em_stats.get("time_capped")
     assert wm_stats["present"] == 1 and not wm_stats.get("time_capped")
 
-    # Interrupted real pool retirement leaves bytes counted until the locked sweep reclaims it,
-    # and an interrupted sweep preserves stale mtime so the next sweep finishes removing children.
+    # Aged .trtllm.* temp dirs in .seed/ are skipped while locked and swept once uncontended.
     staged_old = pool_dir / ".trtllm.paused.1"
+    staged_young = pool_dir / ".trtllm.active.2"
     staged_old.mkdir()
-    for idx in range(4):
-        (staged_old / f"f{idx}.bin").write_bytes(b"q" * 256)
+    staged_young.mkdir()
+    (staged_old / "f0.bin").write_bytes(b"q" * 256)
     old_ts = now - _local_cache.STALE_TMP_AGE_S - 10.0
     os.utime(staged_old, (old_ts, old_ts))
-
-    ret_src = pool_dir / "RETIRE_ME.deadbeef1234"
-    ret_src.mkdir()
-    (ret_src / "k.cubin").write_bytes(b"r" * 2048)
-    before_names = {p.name for p in pool_dir.iterdir()}
-    real_rmtree = _local_cache.shutil.rmtree
-    monkeypatch.setattr(_local_cache.shutil, "rmtree", lambda *_a, **_kw: None)
+    os.utime(staged_young, (now - 5.0, now - 5.0))
     with _local_cache._pool_lock(lock_file):
-        _local_cache._retire_pool_dirs(str(pool_dir), [(str(ret_src), 2048)])
-    monkeypatch.setattr(_local_cache.shutil, "rmtree", real_rmtree)
-    leftover_names = {p.name for p in pool_dir.iterdir()} - before_names
-    assert len(leftover_names) == 1
-    retired_leftover = pool_dir / next(iter(leftover_names))
-    os.utime(retired_leftover, (old_ts, old_ts))
-    bytes_before_sweep = _local_cache._node_cache_bytes(
-        str(pool_dir), str(slot0), str(pool_budget_root)
-    )
-    assert isinstance(bytes_before_sweep, int)
+        _local_cache._sweep_pool_temps(str(pool_dir), lock_file, now)
+    assert staged_old.exists() and staged_young.exists()
+    _local_cache._sweep_pool_temps(str(pool_dir), lock_file, now)
+    assert not staged_old.exists() and staged_young.exists()
 
-    with _local_cache._pool_lock(lock_file):
-        _local_cache._sweep_pool_temps_if_uncontended(str(pool_dir), lock_file, now)
-    assert staged_old.exists() and retired_leftover.exists()
-
-    # Expire deadline right after the first unlink; remaining files stay and stale mtime is kept.
-    fake_now = [0.0]
-    unlinks = [0]
-    real_unlink = os.unlink
-
-    def _expire_after_first_unlink(path: str | os.PathLike[str]) -> None:
-        real_unlink(path)
-        unlinks[0] += 1
-        fake_now[0] = 2.0
-
-    monkeypatch.setattr(_local_cache.time, "monotonic", lambda: fake_now[0])
-    monkeypatch.setattr(os, "unlink", _expire_after_first_unlink)
-    _local_cache._sweep_pool_temps_if_uncontended(str(pool_dir), lock_file, now, deadline=1.0)
-    monkeypatch.setattr(os, "unlink", real_unlink)
-    monkeypatch.setattr(_local_cache.time, "monotonic", time.monotonic)
-    assert unlinks[0] == 1
-    assert staged_old.exists() or retired_leftover.exists()
-
-    _local_cache._sweep_pool_temps_if_uncontended(str(pool_dir), lock_file, now)
-    assert not staged_old.exists() and not retired_leftover.exists()
-    bytes_after_sweep = _local_cache._node_cache_bytes(
-        str(pool_dir), str(slot0), str(pool_budget_root)
-    )
-    assert isinstance(bytes_after_sweep, int) and bytes_after_sweep <= bytes_before_sweep - 2048
-
-    # Alias switch or same-path key replacement between provenance check and read never promotes B as A.
-    sw_a, sw_b = tmp_path / "sw_a", tmp_path / "sw_b"
-    _make_triton_entry(sw_a, "SWKEY", extra={"k.ptx": b"ptx-A"})
-    _make_triton_entry(sw_b, "SWKEY", extra={"k.ptx": b"ptx-B"})
-    sw_alias = tmp_path / "sw_alias"
-    os.symlink(sw_a, sw_alias)
-    sw_root = tmp_path / "sw_root"
-    sw_pool = sw_root / ".seed"
-    sw_s0 = sw_root / "worker-0" / "triton"
-    sw_s1 = sw_root / "worker-1" / "triton"
-    sw_s0.mkdir(parents=True)
-    sw_s1.mkdir(parents=True)
-    real_read_sw = _local_cache._read_entry
-    switched = [False]
-
-    def _switch_alias_before_read(*a: Any, **kw: Any) -> Any:
-        if not switched[0]:
-            switched[0] = True
-            sw_alias.unlink()
-            os.symlink(sw_b, sw_alias)
-        return real_read_sw(*a, **kw)
-
-    monkeypatch.setattr(_local_cache, "_read_entry", _switch_alias_before_read)
-    _local_cache._seed(
-        str(sw_alias),
-        str(sw_s0),
-        min_age_s=0,
-        now=now,
-        free_space_reserve_bytes=0,
-        pool_root=str(sw_pool),
-        budget_root=str(sw_root),
-    )
-    monkeypatch.setattr(_local_cache, "_read_entry", real_read_sw)
-    assert (sw_s0 / "SWKEY" / "k.ptx").read_bytes() == b"ptx-A"
-
-    # Same-path replacement between provenance snapshot and read leaves a clean miss.
+    # Same-path key replacement between provenance snapshot and read never promotes wrong bytes.
     rep_dir = tmp_path / "rep_same_path"
     _make_triton_entry(rep_dir, "RKEY", extra={"k.ptx": b"v1"})
+    real_read_sw = _local_cache._read_entry
     replaced = [False]
 
     def _replace_same_path_before_read(*a: Any, **kw: Any) -> Any:
@@ -1694,16 +1549,16 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
     monkeypatch.setattr(_local_cache, "_read_entry", _replace_same_path_before_read)
     rep_st = _local_cache._seed(
         str(rep_dir),
-        str(sw_s1),
+        str(prov_s1),
         min_age_s=0,
         now=now,
         free_space_reserve_bytes=0,
-        pool_root=str(sw_pool),
-        budget_root=str(sw_root),
+        pool_root=str(prov_pool),
+        budget_root=str(prov_root),
     )
     monkeypatch.setattr(_local_cache, "_read_entry", real_read_sw)
-    assert rep_st["copied"] == 0 and not (sw_s1 / "RKEY").exists()
-    assert not list(sw_pool.glob("RKEY.*"))
+    assert rep_st["copied"] == 0 and not (prov_s1 / "RKEY").exists()
+    assert not list(prov_pool.glob("RKEY.*"))
 
     # _pool_lock unlocks via LOCK_UN so a forked child cannot keep the lock held.
     fork_lock_code = (
@@ -1719,7 +1574,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         + "        os._exit(0)\n"
         + "    os.close(r_fd)\n"
         + "try:\n"
-        + "    # Parent exited _pool_lock; a fresh fd must acquire LOCK_NB while child is alive.\n"
         + "    fd2 = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)\n"
         + "    try:\n"
         + "        fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
@@ -1739,46 +1593,6 @@ def test_local_cache_seed_copies_only_good_entries_and_respects_bounds(
         timeout=15,
     )
     assert fl_proc.returncode == 0, fl_proc.stderr
-
-    # Time cap covers initial os.listdir() and stops before reading present keys.
-    ticks = iter([0.0, 2.0])
-    monkeypatch.setattr(_local_cache.time, "monotonic", lambda: next(ticks, 2.0))
-    capped_list = _local_cache._seed(
-        str(shared), str(local), min_age_s=60, time_cap_s=1.0, now=now, free_space_reserve_bytes=0
-    )
-    assert capped_list.get("time_capped") == 1 and capped_list["copied"] == 0
-
-    # Free-space reserve stops seeding when low or when statvfs fails.
-    low_dst = tmp_path / "low_dst"
-    low_dst.mkdir()
-    monkeypatch.setattr(_local_cache.time, "monotonic", time.monotonic)
-    monkeypatch.setattr(os, "statvfs", lambda _p: SimpleNamespace(f_bavail=1, f_frsize=4096))
-    low = _local_cache._seed(
-        str(shared), str(low_dst), min_age_s=60, now=now, free_space_reserve_bytes=1024 * 1024
-    )
-    assert low.get("disk_low") == 1 and low["copied"] == 0
-    monkeypatch.setattr(
-        os, "statvfs", lambda _p: (_ for _ in ()).throw(OSError(errno.EIO, "statvfs failed"))
-    )
-    assert not _local_cache._has_free_space(str(low_dst), 1, 1024)
-
-    # ENOSPC during install stops immediately with disk_full rather than counting invalid.
-    good_only = tmp_path / "good_only"
-    _make_triton_entry(good_only, "G1")
-    _make_triton_entry(good_only, "G2")
-    full_dst = tmp_path / "full_dst"
-    full_dst.mkdir()
-    install_calls = [0]
-
-    def _enospc_install(*_a: object, **_kw: object) -> bool:
-        install_calls[0] += 1
-        raise OSError(errno.ENOSPC, "no space")
-
-    monkeypatch.setattr(_local_cache, "_install_entry", _enospc_install)
-    full = _local_cache._seed(
-        str(good_only), str(full_dst), min_age_s=60, now=now, free_space_reserve_bytes=0
-    )
-    assert full.get("disk_full") == 1 and full["invalid"] == 0 and install_calls[0] == 1
 
 
 def test_local_cache_publish_write_once_and_repairs_stale_empty_dst(tmp_path: Path) -> None:
@@ -2049,20 +1863,21 @@ def test_local_cache_publish_errors_unreadable_key_and_stale_temp_cleanup(
     done.add("BIG_ENOSPC")
     monkeypatch.setattr(_local_cache, "_install_entry", real_install_p)
 
-    # Replacing k.cubin during a publish read (with real invalid_markers dict) quarantines the group.
+    # Replacing a file mid-read defers publishing on pass 1 and publishes cleanly once settled.
     race_dir = _make_triton_entry(local, "MIDREAD_RACE")
     race_invalid: dict[str, _local_cache._KeyMarker] = {}
     real_open_race = builtins.open
     swapped = [False]
+    new_cubin = _elf64(b"\x91" * 64)
 
     def _swap_during_manifest_open(path: str | os.PathLike[str], *a: Any, **kw: Any) -> Any:
         if not swapped[0] and str(path) == str(race_dir / "__grp__k.json"):
             swapped[0] = True
             new_tmp = race_dir / "tmp.swap"
-            new_tmp.write_bytes(_elf64(b"\x91" * 64))
+            new_tmp.write_bytes(new_cubin)
             os.replace(new_tmp, race_dir / "k.cubin")
-            future_ts = now - 1.0
-            os.utime(race_dir / "k.cubin", (future_ts, future_ts))
+            recent_ts = now - 1.0
+            os.utime(race_dir / "k.cubin", (recent_ts, recent_ts))
         return real_open_race(path, *a, **kw)
 
     monkeypatch.setattr(_local_cache, "open", _swap_during_manifest_open, raising=False)
@@ -2079,64 +1894,8 @@ def test_local_cache_publish_errors_unreadable_key_and_stale_temp_cleanup(
         == 0
     )
     monkeypatch.delattr(_local_cache, "open", raising=False)
-    assert swapped[0] and "MIDREAD_RACE" in done
+    assert swapped[0] and "MIDREAD_RACE" not in done
     assert not (target / "MIDREAD_RACE").exists()
-    # Neither a later settled pass nor a settle_s=0 exit flush publishes the raced group.
-    assert (
-        _local_cache._publish_pass(
-            str(local),
-            str(target),
-            done,
-            settle_s=5.0,
-            now=now + 10.0,
-            failures=failures,
-            invalid_markers=race_invalid,
-        )
-        == 0
-    )
-    assert (
-        _local_cache._publish_pass(
-            str(local),
-            str(target),
-            done,
-            settle_s=0.0,
-            now=now + 10.0,
-            failures=failures,
-            invalid_markers=race_invalid,
-        )
-        == 0
-    )
-    assert not (target / "MIDREAD_RACE").exists()
-
-    # Replacing a standalone .so mid-read retries instead of quarantining it for the whole launch.
-    so_race = local / "SO_RACE"
-    so_race.mkdir()
-    (so_race / "cuda_utils.so").write_bytes(_elf64(b"\x90" * 64))
-    so_swapped = [False]
-
-    def _swap_standalone_so(path: str | os.PathLike[str], *a: Any, **kw: Any) -> Any:
-        if not so_swapped[0] and str(path) == str(so_race / "cuda_utils.so"):
-            so_swapped[0] = True
-            new_tmp = so_race / "tmp.so"
-            new_tmp.write_bytes(_elf64(b"\x92" * 64))
-            os.replace(new_tmp, so_race / "cuda_utils.so")
-        return real_open_race(path, *a, **kw)
-
-    monkeypatch.setattr(_local_cache, "open", _swap_standalone_so, raising=False)
-    assert (
-        _local_cache._publish_pass(
-            str(local),
-            str(target),
-            done,
-            settle_s=5.0,
-            now=now,
-            failures=failures,
-            invalid_markers=race_invalid,
-        )
-        == 0
-    )
-    monkeypatch.delattr(_local_cache, "open", raising=False)
-    assert so_swapped[0] and "SO_RACE" not in done
     assert (
         _local_cache._publish_pass(
             str(local),
@@ -2149,47 +1908,7 @@ def test_local_cache_publish_errors_unreadable_key_and_stale_temp_cleanup(
         )
         == 1
     )
-    assert (target / "SO_RACE" / "cuda_utils.so").is_file()
-
-    # A grouped file growing past its read limit mid-read also returns _CHANGED (quarantined).
-    grow_dir = _make_triton_entry(local, "GROW_RACE")
-    orig_st = os.lstat(grow_dir / "k.cubin")
-    real_open_grow = builtins.open
-    grew = [False]
-
-    class _GrowingStream:
-        def __init__(self, f: Any) -> None:
-            self._f = f
-            self._sent = False
-
-        def fileno(self) -> int:
-            return self._f.fileno()
-
-        def read(self, n: int = -1) -> bytes:
-            if not self._sent:
-                self._sent = True
-                return b"\x00" * (orig_st.st_size + 16)
-            return b""
-
-        def __enter__(self) -> "_GrowingStream":
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            self._f.close()
-
-    def _open_growing(path: str | os.PathLike[str], *a: Any, **kw: Any) -> Any:
-        f = real_open_grow(path, *a, **kw)
-        if not grew[0] and str(path) == str(grow_dir / "k.cubin"):
-            grew[0] = True
-            return _GrowingStream(f)
-        return f
-
-    monkeypatch.setattr(_local_cache, "open", _open_growing, raising=False)
-    data, status = _local_cache._read_stable_bounded(
-        str(grow_dir / "k.cubin"), orig_st.st_size, orig_st, 0.0, now
-    )
-    monkeypatch.delattr(_local_cache, "open", raising=False)
-    assert data is None and status == _local_cache._CHANGED
+    assert (target / "MIDREAD_RACE" / "k.cubin").read_bytes() == new_cubin
 
 
 def test_local_cache_publish_pass_bounds_memory(tmp_path: Path) -> None:
@@ -2302,23 +2021,6 @@ def test_local_cache_setup_seeds_publishes_new_only_and_handles_edge_envs(
     assert not (shared_triton / "STALE_PATH_LEFTOVER").exists()
     assert not (shared_triton / "CHILD_REPAIR_ONLY").exists()
     assert not (shared_triton / "INCOMPLETE_ELF").exists()
-
-    # Expired startup marker scan suppresses unclassified old keys instead of publishing them.
-    expired_markers = _local_cache._startup_key_markers(str(worker0_triton), deadline=0.0)
-    assert expired_markers is not None and expired_markers.get("LEFTOVER") is None
-    exp_target = tmp_path / "exp_target"
-    exp_target.mkdir()
-    assert (
-        _local_cache._publish_pass(
-            str(worker0_triton),
-            str(exp_target),
-            set(),
-            settle_s=0.0,
-            skip_markers=expired_markers,
-        )
-        == 0
-    )
-    assert not (exp_target / "LEFTOVER").exists()
 
     # Real atexit flush: 4 processes exiting together all publish their unique entries.
     go_exit = tmp_path / "go_exit"
@@ -2470,73 +2172,15 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
         os.close(_local_cache._held_locks.pop())
     _local_cache._managed_paths.clear()
 
-    # 2. End-to-end setup()+flush alias binding, cold ".." creation, bind-mount equivalence,
-    #    live retarget protection, and unresolvable "missing/.." rejection.
-    real_parent = tmp_path / "real_parent"
-    target_sub = real_parent / "sub"
-    target_sub.mkdir(parents=True)
-    sym_link = tmp_path / "sym_sub"
-    os.symlink(target_sub, sym_link)
-    raw_shared = f"{sym_link}/../fresh_cache"
-    assert (
-        _local_cache._resolve_shared_triton_dir(raw_shared)
-        == _bootstrap._unified_cache_defaults(raw_shared)["TRITON_CACHE_DIR"]
-    )
-
-    def _reset_slot_env() -> None:
-        monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
-        monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
-        while len(_local_cache._held_locks) > base_locks:
-            os.close(_local_cache._held_locks.pop())
-        _local_cache._managed_paths.clear()
-
-    # 2a. Cold shared root containing ".." or "." whose parent is absent publishes on pass 1.
-    cold_dot_backing, _ = _local_cache._resolve_backing_triton_dir(
-        str(real_parent / "cold_dot" / "." / "triton")
-    )
-    assert cold_dot_backing == str(real_parent / "cold_dot" / "triton")
-    cold_dotdot_local = tmp_path / "local_dotdot"
-    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(cold_dotdot_local))
-    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, raw_shared)
-    try:
-        assert _local_cache.setup() == str(cold_dotdot_local / "worker-0")
-        pub_dd = _local_cache._publisher
-        assert pub_dd is not None
-        _make_triton_entry(Path(os.environ["TRITON_CACHE_DIR"]), "COLD_DD_KEY")
-        _local_cache.release_publisher(flush=True)
-        assert not pub_dd.target_failed
-    finally:
-        _local_cache.release_publisher()
-    _reset_slot_env()
-    dd_grp = json.loads(
-        (real_parent / "fresh_cache" / "triton" / "COLD_DD_KEY" / "__grp__k.json").read_text()
-    )
-    assert all(
-        p.startswith(f"{raw_shared}/triton/COLD_DD_KEY" + os.sep) and Path(p).is_file()
-        for p in dd_grp["child_paths"].values()
-    )
-
-    # 2b. Unresolvable "<base>/missing/../cache" disables shared sync without creating missing/.
-    unres_local = tmp_path / "local_unres"
-    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(unres_local))
-    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(tmp_path / "missing" / ".." / "c"))
-    try:
-        assert _local_cache.setup() == str(unres_local / "worker-0")
-        assert _local_cache._publisher is None
-    finally:
-        _local_cache.release_publisher()
-    _reset_slot_env()
-    assert not (tmp_path / "missing").exists()
-
-    # 2c. Isolated setup()+flush: stable alias publishes to A with readable alias-prefixed paths;
-    #     retargeting to a different backing store B publishes to neither A nor B; moving between
-    #     two equivalent paths to the same directory inode keeps publishing.
-    mount_a, mount_b = tmp_path / "mount_a", tmp_path / "mount_b"
+    # 2. Symlinked TRTLLM_CACHE_DIR preserves the configured alias in published child_paths.
+    mount_a = tmp_path / "mount_a"
     mount_a.mkdir()
-    mount_b.mkdir()
     common_alias = tmp_path / "common_alias"
     os.symlink(mount_a, common_alias)
-
+    assert (
+        _local_cache._resolve_shared_triton_dir(str(common_alias))
+        == _bootstrap._unified_cache_defaults(str(common_alias))["TRITON_CACHE_DIR"]
+    )
     stable_local = tmp_path / "local_alias_stable"
     monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(stable_local))
     monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(common_alias))
@@ -2549,72 +2193,16 @@ def test_local_cache_setup_tolerates_non_utf8_missing_cwd_and_closed_stderr(
         assert not pub_s.target_failed
     finally:
         _local_cache.release_publisher()
-    _reset_slot_env()
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    while len(_local_cache._held_locks) > base_locks:
+        os.close(_local_cache._held_locks.pop())
+    _local_cache._managed_paths.clear()
     alias_grp = json.loads((mount_a / "triton" / "ALIAS_KEY" / "__grp__k.json").read_text())
     assert all(
         p.startswith(str(common_alias / "triton" / "ALIAS_KEY") + os.sep) and Path(p).is_file()
         for p in alias_grp["child_paths"].values()
     )
-
-    # Simulate bind-mount equivalent alias (different realpath string, same st_dev/st_ino).
-    real_realpath = os.path.realpath
-    monkeypatch.setattr(os.path, "realpath", lambda p: f"/alt_bind{p}")
-    assert _local_cache._alias_matches_target(
-        str(common_alias / "triton"), str(mount_a / "triton"), require_leaf=True
-    )
-    monkeypatch.setattr(os.path, "realpath", real_realpath)
-
-    # Live retarget from mount_a to mount_b after setup() publishes to neither store.
-    retarget_local = tmp_path / "local_alias_retarget"
-    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(retarget_local))
-    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(common_alias))
-    try:
-        assert _local_cache.setup() == str(retarget_local / "worker-0")
-        pub_r = _local_cache._publisher
-        assert pub_r is not None
-        common_alias.unlink()
-        os.symlink(mount_b, common_alias)
-        _make_triton_entry(Path(os.environ["TRITON_CACHE_DIR"]), "LIVE_AFTER_RETARGET")
-        _local_cache.release_publisher(flush=True)
-        assert not pub_r.target_failed
-    finally:
-        _local_cache.release_publisher()
-    _reset_slot_env()
-    assert not (mount_b / "triton" / "LIVE_AFTER_RETARGET").exists()
-    assert not (mount_a / "triton" / "LIVE_AFTER_RETARGET").exists()
-
-    # 2d. Cold triton/ absent at setup: once pass 1 creates triton/, anchor promotes to triton/'s
-    #     own (dev, ino) so renaming and recreating triton/ blocks subsequent flushes.
-    cold_parent = tmp_path / "cold_promote_parent"
-    cold_parent.mkdir()
-    promote_local = tmp_path / "local_promote"
-    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(promote_local))
-    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(cold_parent))
-    monkeypatch.setattr(_local_cache, "PUBLISH_EVERY_S", 0.02)
-    monkeypatch.setattr(_local_cache, "PUBLISH_SETTLE_S", 0.0)
-    monkeypatch.setattr(_local_cache, "SEED_FREE_SPACE_RESERVE_BYTES", 0)
-    try:
-        assert _local_cache.setup() == str(promote_local / "worker-0")
-        pub_p = _local_cache._publisher
-        assert pub_p is not None
-        slot_p = Path(os.environ["TRITON_CACHE_DIR"])
-        _make_triton_entry(slot_p, "FIRST")
-        wait_dl = time.monotonic() + 5.0
-        while "FIRST" not in pub_p.done and time.monotonic() < wait_dl:
-            time.sleep(0.01)
-        assert "FIRST" in pub_p.done
-        assert (cold_parent / "triton" / "FIRST" / "__grp__k.json").is_file()
-        (cold_parent / "triton").rename(cold_parent / "triton.old")
-        (cold_parent / "triton").mkdir()
-        _make_triton_entry(slot_p, "SECOND")
-        _local_cache.release_publisher(flush=True)
-        assert not pub_p.target_failed
-    finally:
-        _local_cache.release_publisher()
-        monkeypatch.setattr(_local_cache, "PUBLISH_EVERY_S", 600.0)
-    _reset_slot_env()
-    assert (cold_parent / "triton.old" / "FIRST" / "__grp__k.json").is_file()
-    assert not (cold_parent / "triton" / "SECOND").exists()
 
     # 3. Relative TRTLLM_CACHE_DIR with removed cwd + sys.stderr=None keeps slot and writes nothing.
     local_root = tmp_path / "local_rel"
@@ -2910,7 +2498,7 @@ def test_local_cache_concurrent_pool_seed_respects_budget(tmp_path: Path) -> Non
         + "            open(contended, 'w').close()\n"
         + "        raise\n"
         + "mod.fcntl.flock = _spy_flock\n"
-        + "mod._sweep_pool_temps_if_uncontended = lambda *_a, **_kw: None\n"
+        + "mod._sweep_pool_temps = lambda *_a, **_kw: None\n"
         + "stats = mod._seed(\n"
         + "    src, dst, min_age_s=0, free_space_reserve_bytes=0,\n"
         + "    pool_root=pool, budget_root=broot, max_bytes=int(cap_s),\n"
