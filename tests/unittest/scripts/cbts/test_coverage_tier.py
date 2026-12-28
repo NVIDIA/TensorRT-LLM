@@ -188,6 +188,7 @@ def test_dedup_only_removes_tier2_only_hits(
         SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [tier1, b, a])]),
         tmp_path,
         SimpleNamespace(
+            file_has_touch_rows=lambda _: True,
             known_by_family=lambda: {family: entries},
             model_classes_by_family=lambda *_args: {
                 (family, entry): frozenset({("tensorrt_llm/_torch/models/modeling_x.py", "Model")})
@@ -238,7 +239,7 @@ def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_pa
             untrusted_families=lambda: {f"{family}/{untrusted}"},
         ),
     )
-    db = SimpleNamespace(known_by_family=lambda: known)
+    db = SimpleNamespace(known_by_family=lambda: known, file_has_touch_rows=lambda _: True)
     result, _ = tier.apply_coverage_tier(
         PRInputs(["tensorrt_llm/example.py"], {}),
         [],
@@ -376,6 +377,7 @@ def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
         main_module,
         "open_db",
         lambda *args: SimpleNamespace(
+            file_has_touch_rows=lambda _: True,
             known_by_family=lambda: {"H100": set(entries)},
             model_classes_by_family=lambda *args: {
                 ("H100", e): frozenset({("model.py", "Model")}) for e in entries
