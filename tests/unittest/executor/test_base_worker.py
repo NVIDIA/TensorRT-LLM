@@ -119,6 +119,8 @@ def test_shutdown_stops_response_thread_with_admission_closed(collective):
     thread.join.assert_called_once()
     engine.shutdown.assert_called_once()
     assert worker.engine is None
+    worker.abort_request(1)
+    engine.cancel_request.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1393,7 +1395,9 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
             prompt_token_ids=[10, 11],
             sampling_params=SamplingParams(max_tokens=1))
     peer_result = object()
-    proxy = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    proxy = MagicMock(_results={8: peer_result},
+                      _handle_background_error=None,
+                      doing_shutdown=False)
     proxy._get_next_client_id.return_value = 7
     proxy._get_logprob_params.return_value = None
 

@@ -109,6 +109,28 @@ async def test_fire_and_forget_does_not_register_response(client: RPCClient) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("need_response", [True, False])
+async def test_reader_exit_cancels_only_active_sends(
+    client: RPCClient, need_response: bool
+) -> None:
+    client._streaming_queues_lock = threading.Lock()
+    client._streaming_queues = {}
+    error = ConnectionError("reader stopped")
+
+    async def send(request):
+        # Queue the reader's cancellation and return before the callback runs.
+        client._reader_stopped(error)
+
+    client._client_socket.put_async.side_effect = send
+    if need_response:
+        with pytest.raises(ConnectionError, match="reader stopped"):
+            await client._call_async("method")
+    else:
+        await client._call_async("method", __rpc_params=RPCParams(need_response=False))
+    await asyncio.sleep(0)  # The caller's next await must still run.
+
+
+@pytest.mark.asyncio
 async def test_closed_client_does_not_send(client: RPCClient) -> None:
     client._closed = True
     with pytest.raises(RPCCancelled):

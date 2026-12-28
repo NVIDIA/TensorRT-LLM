@@ -35,7 +35,13 @@ import zmq
 from ..._startup_errors import StartupErrorInfo, log_startup_error, wrap_worker_startup_error
 from ...contracts.engine.v1.wire_codec import sweep_shm_token
 from ...executor.ipc import IpcQueue
-from ...executor.mpi_session import MpiPoolSession, MpiSession, validate_session_world_size
+from ...executor.mpi_session import (
+    MpiPoolSession,
+    MpiSession,
+    RemoteMpiCommSessionClient,
+    is_pre_dispatch_failure,
+    validate_session_world_size,
+)
 from ...executor.utils import (
     PostprocWorkerConfig,
     SupervisedEngineConfig,
@@ -220,14 +226,17 @@ class EngineController:
                         self._check_startup(deadline)
                 with self._condition:
                     self._check_startup(deadline)
-                    # Submission can fail after the pool has already launched some ranks.
-                    self._submitted = True
                 submit_done = threading.Event()
                 submit_result: dict[str, object] = {}
 
                 def _run_submit() -> None:
                     late_reason: BaseException | None = None
                     try:
+                        # Thread.start() can be interrupted after the new thread
+                        # starts. The dispatching thread owns this transition.
+                        with self._condition:
+                            self._check_startup(deadline)
+                            self._submitted = True
                         futures = session.submit(
                             worker_main,
                             worker_cls=worker_cls,
@@ -245,8 +254,11 @@ class EngineController:
                         should_abort = False
                         with self._condition:
                             self._submit_done = True
+                            # A custom session can raise after dispatching a live leader.
+                            if is_pre_dispatch_failure(exc):
+                                self._submitted = False
                             self._deferred_shm_attach = None
-                            if self._teardown_started_while_submitting:
+                            if self._teardown_started_while_submitting and self._submitted:
                                 late_reason = self.failure or exc
                                 should_abort = True
                             submit_done.set()
@@ -372,6 +384,8 @@ class EngineController:
         dead = self._processes.find_dead_worker()
         if dead is not None:
             return RuntimeError(f"MPI worker rank {dead.rank} (pid {dead.pid}) exited unexpectedly")
+        if isinstance(self.mpi_session, RemoteMpiCommSessionClient):
+            return self.mpi_session.peek_worker_error()
         check = getattr(self.mpi_session, "check_worker_error", None)
         return check() if check else None
 

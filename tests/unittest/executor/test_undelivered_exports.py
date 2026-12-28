@@ -14,6 +14,7 @@ import gc
 from functools import partial
 from pathlib import Path
 from queue import Queue
+from threading import Lock
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -109,6 +110,7 @@ _RpcProxy.__abstractmethods__ = frozenset()
 def _drop_at_rpc_proxy(response):
     proxy = _RpcProxy.__new__(_RpcProxy)
     proxy._results = {}
+    proxy._rpc_results_lock = Lock()
     proxy.handle_responses([[response]])
 
 

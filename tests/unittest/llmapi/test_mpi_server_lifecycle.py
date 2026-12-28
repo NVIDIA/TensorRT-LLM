@@ -174,6 +174,78 @@ def test_async_failure_waits_for_client_without_starting_more_work(
     assert queue.closed
 
 
+def test_submit_failure_notifies_queued_clients_without_replay() -> None:
+    error = RuntimeError("failed to start manager")
+    queue = _Queue([mpi.RemoteTask(_task, (), {})] * 2 + [None])
+    server = _server(queue, [error])
+    with pytest.raises(RuntimeError, match="asynchronous task failed") as raised:
+        server.serve()
+    assert raised.value.__cause__ is error
+    assert queue.sent == [mpi.RemoteWorkerDeath.from_exception(error)]
+    server.session.submit.assert_called_once()
+    assert queue.acknowledgments == [server.SHUTDOWN_ACK]
+    assert queue.closed
+
+
+def test_failed_pool_manager_reports_death_with_pending_futures() -> None:
+    queue = _Queue([mpi.RemoteTask(_task, (), {}), None])
+    server = _server(queue, [[Future(), Future()]])
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session.n_workers = 2
+    session.submit = server.session.submit
+    session.mpi_pool = None
+    error = RuntimeError("worker spawn failed")
+    session.check_worker_error = Mock(return_value=error)
+    server.session = session
+    with pytest.raises(RuntimeError, match="asynchronous task failed") as raised:
+        server.serve()
+    assert raised.value.__cause__ is error
+    assert queue.sent == [mpi.RemoteWorkerDeath.from_exception(error)]
+    assert queue.acknowledgments == [server.SHUTDOWN_ACK]
+    assert queue.closed
+
+
+@pytest.mark.parametrize("owner", ["server", "controller", "disconnected"])
+def test_default_pool_only_escalates_on_owner_teardown(
+    monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    pool = Mock()
+    identities = [Future(), Future()]
+    work = [Future(), Future()]
+    pool.submit.side_effect = identities + work
+    monkeypatch.setattr(mpi, "create_mpi_pool_executor", Mock(return_value=pool))
+    terminate = Mock()
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", terminate)
+    session = mpi.MpiPoolSession(n_workers=2)
+    session.comm = Mock()
+    pool.submit.assert_not_called()
+    assert session.submit(_task) == work
+    assert pool.submit.call_args_list[0].args[1].func is mpi._worker_identity
+    identities[0].set_result((101, b"first"))
+    session.release_exit_joins()
+    terminate.assert_not_called()
+    pool.shutdown.assert_not_called()
+    if owner == "server":
+        server = object.__new__(mpi.RemoteMpiCommSessionServer)
+        server.session = session
+        server._shutdown_session(0)
+    else:
+        timer = Mock()
+        monkeypatch.setattr(mpi.threading, "Timer", timer)
+        session.abandon()
+        timer.return_value.start.assert_called_once()
+        pool._pool.thread.is_alive.return_value = owner != "disconnected"
+        timer.call_args.args[1]()
+    session.comm.Abort.assert_not_called()
+    pool.shutdown.assert_called_once_with(wait=False)
+    if owner == "disconnected":
+        terminate.assert_not_called()
+        return
+    terminate.assert_called_once_with(((101, b"first"),))
+    identities[1].set_result((102, b"late"))
+    terminate.assert_called_with(((102, b"late"),))
+
+
 def test_failed_error_delivery_still_shuts_down():
     queue = _Queue([mpi.RemoteTask(_task, (), {})])
     queue.put = Mock(side_effect=zmq.Again())

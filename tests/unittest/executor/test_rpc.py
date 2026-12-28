@@ -38,6 +38,31 @@ class RpcServerWrapper(RPCServer):
         self.shutdown()
 
 
+@pytest.mark.parametrize("setup_fails", [True, False])
+def test_worker_exits_after_terminal_reply(setup_fails, monkeypatch):
+    from tensorrt_llm.executor.rpc_worker import RpcWorker
+
+    worker = RpcWorker()
+    if not setup_fails:
+        worker._rpc_shutdown_state = "ready"
+
+    with RpcServerWrapper(worker) as server:
+        send = server._send_response
+
+        async def send_before_exit(req, response):
+            assert not worker.shutdown_event.is_set()
+            return await send(req, response)
+
+        monkeypatch.setattr(server, "_send_response", send_before_exit)
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            if setup_fails:
+                with pytest.raises(RPCError, match="llm_args"):
+                    client.setup_engine().remote(timeout=5)
+            else:
+                client.commit_shutdown().remote(timeout=5)
+            assert worker.shutdown_event.wait(5)
+
+
 class _LoggedPayload:
     repr_called = False
 
@@ -984,6 +1009,59 @@ class TestRpcAsync:
             results.append(value)
 
         assert results == [0, 1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_stream_end_survives_consumer_cleanup(self, monkeypatch):
+        stream_end, consumed = threading.Event(), threading.Event()
+        put = llmapi_utils._SyncQueue.put
+
+        def publish(queue, response):
+            put(queue, response)
+            if response.stream_status == "end":
+                # Let the consumer unregister the queue before the reader resumes.
+                assert consumed.wait(5)
+
+        monkeypatch.setattr(llmapi_utils._SyncQueue, "put", publish)
+        call = self.client.streaming_range(1)
+        stream = call.remote_streaming(timeout=5, stream_end=stream_end)
+        assert not call.kwargs
+        try:
+            assert await anext(stream) == 0
+            assert self.client._has_pending_stream_data(stream_end)
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+        finally:
+            consumed.set()
+        assert await asyncio.to_thread(stream_end.wait, 5)
+
+    @pytest.mark.asyncio
+    async def test_close_preserves_frame_being_published(self, monkeypatch):
+        entered, resume = threading.Event(), threading.Event()
+        put = llmapi_utils._SyncQueue.put
+
+        def publish(queue, frame):
+            if frame.stream_status == "data":
+                entered.set()
+                assert resume.wait(5)
+            put(queue, frame)
+
+        monkeypatch.setattr(llmapi_utils._SyncQueue, "put", publish)
+        stream = self.client.streaming_range(1).remote_streaming(timeout=5)
+        first = asyncio.create_task(anext(stream))
+        assert await asyncio.to_thread(entered.wait, 5)
+        closing = asyncio.create_task(asyncio.to_thread(self.client.close))
+
+        async def wait_for_close():
+            while not self.client._closed:
+                await asyncio.sleep(0)
+
+        try:
+            await asyncio.wait_for(wait_for_close(), 2)
+        finally:
+            resume.set()
+        await closing
+        assert await first == 0
+        await stream.aclose()
 
     @pytest.mark.asyncio
     async def test_streaming_concurrent(self):
