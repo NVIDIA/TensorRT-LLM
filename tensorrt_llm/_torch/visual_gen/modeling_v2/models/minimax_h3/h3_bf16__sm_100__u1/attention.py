@@ -20,7 +20,7 @@ from .ops.dit_attn_cute import h3_dit_attn_cute
 from .ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 
 # Per-block bitmask of heads whose online-softmax path stays enabled to avoid
-# fixed-anchor Pass-2 retries on extreme-logit outlier heads.
+# fast-exp2 polynomial retries on extreme-logit outlier heads.
 BLOCK_ONLINE_HEAD_MASK: dict[int, int] = {
     45: 1 << 27,
     48: (1 << 9) | (1 << 34),
@@ -58,7 +58,7 @@ class H3Bf16Sm100U1DenseAttention(H3AdapterBase):
         self._online_head_mask = (
             0 if self._is_token_refiner else BLOCK_ONLINE_HEAD_MASK.get(self.layer_idx, 0)
         )
-        self._poly_chunks = 0
+        self._poly_chunks = 0 if self._is_token_refiner else 2
         self._use_sm100_dit_attn = h3_dit_attn_cute.supports_attention(
             backend="VANILLA" if backend == "CUTEDSL" else backend,
             num_heads=num_heads,

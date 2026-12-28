@@ -5,8 +5,8 @@
 
 Supports:
   - Optional precomputed ``(2, H)`` float32 max squared Q/K head norms with a 1-CTA
-    ``h3_dit_attn_certify_precomp_rt_cute`` head certifier and configurable faithfully-rounded
-    (< 1.0 ULP) degree-6 FFMA2 exp2f chunks (``poly_chunks in {0, 1, 2, 3, 4}``) plus packed f32x2
+    ``h3_dit_attn_certify_precomp_rt_cute`` head certifier and configurable cubic-FMA
+    polynomial softmax chunks (``poly_chunks in {0, 1, 2, 3, 4}``) plus packed f32x2
     ``chunk16`` native exp2.
   - Per-head 64-bit online-softmax bitmask dispatch via single-launch
     ``h3_dit_attn_cute_head_mask_rt_kernel`` and fixed-anchor Pass-1 via
@@ -204,11 +204,8 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
     @dsl_user_op
     def normal_exp2_pair(x, y, *, loc=None, ip=None):
-        # IEEE-754 faithfully-rounded packed f32x2 exp2f on FFMA2 (< 1.0 ULP, max 0.948 ULP
-        # across all 2,247,622,658 FP32 inputs in [-126, +126]; strictly more accurate than
-        # SM100 hardware MUFU.EX2 ex2.approx.ftz.f32 and CUDA exp2f).
         # Head norm certification bounds exponents to [-120, 120].
-        # Clamping to [-126, 126] keeps the integer exponent addition in normal FP32 range.
+        # Clamping to [-125, 126] keeps the integer exponent addition in normal FP32 range.
         f32 = Float32.mlir_type
         result = llvm.inline_asm(
             llvm.StructType.get_literal([f32, f32]),
@@ -216,30 +213,24 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             """
             {
                 .reg .f32 cx, cy;
-                .reg .b64 input, rounded, fraction, poly, bias, coeff;
+                .reg .b64 input, rounded, fraction, poly, bias, c0, c1, c2, c3;
                 .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
-                max.f32 cx, $2, 0fC2FC0000;
+                max.f32 cx, $2, 0fC2FA0000;
                 min.f32 cx, cx, 0f42FC0000;
-                max.f32 cy, $3, 0fC2FC0000;
+                max.f32 cy, $3, 0fC2FA0000;
                 min.f32 cy, cy, 0f42FC0000;
                 mov.b64 input, {cx, cy};
                 mov.b64 bias, 0x4b4000004b400000;
+                mov.b64 c3, 0x3d650e813d650e81;
+                mov.b64 c2, 0x3e7876a43e7876a4;
+                mov.b64 c1, 0x3f3170613f317061;
+                mov.b64 c0, 0x3f7ffb0d3f7ffb0d;
                 add.rn.f32x2 rounded, input, bias;
                 sub.rn.f32x2 fraction, rounded, bias;
                 sub.rn.f32x2 fraction, input, fraction;
-                mov.b64 poly,  0x3920e99a3920e99a;
-                mov.b64 coeff, 0x3aafa2b53aafa2b5;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3c1d96de3c1d96de;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3d63576a3d63576a;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3e75fded3e75fded;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3f3172183f317218;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3f8000003f800000;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
+                fma.rn.f32x2 poly, c3, fraction, c2;
+                fma.rn.f32x2 poly, poly, fraction, c1;
+                fma.rn.f32x2 poly, poly, fraction, c0;
                 mov.b64 {exp_lo, exp_hi}, rounded;
                 mov.b64 {bits_lo, bits_hi}, poly;
                 shl.b32 exp_lo, exp_lo, 23;
@@ -262,13 +253,12 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
     @dsl_user_op
     def normal_exp2_pair_nan_safe(x, y, *, loc=None, ip=None):
-        """Zero-HBM in-register guarded faithfully-rounded exp2f pair for ``skip_norm_with_poly=True``.
+        """Zero-HBM in-register guarded packed cubic exp2 pair for ``skip_norm_with_poly=True``.
 
-        - ``x, y in [-126, +126]``: degree-6 packed ``f32x2`` Horner polynomial (< 1.0 ULP,
-          max 0.948 ULP, max rel err 7.98e-8; strictly more accurate than SM100 MUFU.EX2).
-        - ``x < -126`` (incl. ``-inf``): exact ``+0.0f`` FTZ flush via ``setp.lt.f32`` + ``selp.b32``
-          (matching ``ex2.approx.ftz.f32``; all-underflow rows produce ``total=0`` -> Pass-2).
-        - ``x > +93.01`` (incl. ``+126..+inf``): clamped at ``+126`` -> ``8.507e+37 >> 1e28``
+        - ``x, y in [-125, +126]``: degree-3 minimax packed ``f32x2`` polynomial (max rel err 1.04e-4).
+        - ``x < -125`` (incl. ``-inf``): exact ``+0.0f`` flush via ``setp.lt.f32`` + ``selp.b32``
+          (zero error even with extreme ``V``; all-underflow rows produce ``total=0`` -> Pass-2).
+        - ``x > +93.01`` (incl. ``+126..+inf``): clamped at ``+126`` -> ``8.506e+37 >> 1e28``
           (exceeds ``wide_b1`` & ``ultra_b1`` denominator caps -> guaranteed Pass-2 fallback).
         - ``NaN`` on either lane: ``setp.nan.f32`` + ``selp.b32`` forces quiet ``NaN`` into
           ``bits_lo`` -> ``total = NaN`` -> ``checked_sum = False`` -> guaranteed Pass-2 fallback.
@@ -281,33 +271,27 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             {
                 .reg .pred p_nan, p_zlo, p_zhi;
                 .reg .f32 cx, cy;
-                .reg .b64 input, rounded, fraction, poly, bias, coeff;
+                .reg .b64 input, rounded, fraction, poly, bias, c0, c1, c2, c3;
                 .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
                 setp.nan.f32 p_nan, $2, $3;
-                setp.lt.f32 p_zlo, $2, 0fC2FC0000;
-                setp.lt.f32 p_zhi, $3, 0fC2FC0000;
-                max.f32 cx, $2, 0fC2FC0000;
+                setp.lt.f32 p_zlo, $2, 0fC2FA0000;
+                setp.lt.f32 p_zhi, $3, 0fC2FA0000;
+                max.f32 cx, $2, 0fC2FA0000;
                 min.f32 cx, cx, 0f42FC0000;
-                max.f32 cy, $3, 0fC2FC0000;
+                max.f32 cy, $3, 0fC2FA0000;
                 min.f32 cy, cy, 0f42FC0000;
                 mov.b64 input, {cx, cy};
                 mov.b64 bias, 0x4b4000004b400000;
+                mov.b64 c3, 0x3d650e813d650e81;
+                mov.b64 c2, 0x3e7876a43e7876a4;
+                mov.b64 c1, 0x3f3170613f317061;
+                mov.b64 c0, 0x3f7ffb0d3f7ffb0d;
                 add.rn.f32x2 rounded, input, bias;
                 sub.rn.f32x2 fraction, rounded, bias;
                 sub.rn.f32x2 fraction, input, fraction;
-                mov.b64 poly,  0x3920e99a3920e99a;
-                mov.b64 coeff, 0x3aafa2b53aafa2b5;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3c1d96de3c1d96de;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3d63576a3d63576a;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3e75fded3e75fded;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3f3172183f317218;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
-                mov.b64 coeff, 0x3f8000003f800000;
-                fma.rn.f32x2 poly, poly, fraction, coeff;
+                fma.rn.f32x2 poly, c3, fraction, c2;
+                fma.rn.f32x2 poly, poly, fraction, c1;
+                fma.rn.f32x2 poly, poly, fraction, c0;
                 mov.b64 {exp_lo, exp_hi}, rounded;
                 mov.b64 {bits_lo, bits_hi}, poly;
                 shl.b32 exp_lo, exp_lo, 23;
@@ -650,7 +634,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             total = acc[0] + acc[1]
         elif cutlass.const_expr(packed_mode == _PACKED_CHUNK16):
             # W11 decoupled chunk-pipelined (16-elem) in-place FFMA2 + interleaved
-            # (MUFU.EX2 or faithfully-rounded packed f32x2 deg-6 exp2f) + delayed FADD2 + 4-wide BF16 convert.
+            # (MUFU.EX2 or packed f32x2 cubic poly) + delayed FADD2 + 4-wide BF16 convert.
             # When poly_chunks == 0, emits bit-identical IR to deployed C18.
             # When poly_chunks in {1, 2, 3}, offloads selected chunks from SFU onto FFMA2 ALU
             # with zero extra temp register arrays and NaN/underflow/overflow in-register guarding.
@@ -3232,7 +3216,7 @@ def _compute_norm_limit_sq(weight_shift: int | float) -> float:
 
 
 def _use_polynomial_for_capability(capability: tuple[int, int]) -> bool:
-    """Return whether Pass-1 fixed-anchor softmax supports degree-6 FFMA2 exp2f chunks on ``capability``."""
+    """Return whether Pass-1 fixed-anchor softmax supports cubic FMA chunks on ``capability``."""
     return capability == (10, 0) or capability == (10, 3)
 
 

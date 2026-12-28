@@ -170,7 +170,7 @@ def _minimax_h3_v2_dit_attn_cute_op(
     sm_scale: float,
     is_token_refiner: bool = False,
     online_head_mask: int = 0,
-    poly_chunks: int = 0,
+    poly_chunks: int = 2,
     precomputed_head_norm_max: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if (
@@ -234,7 +234,7 @@ def _(
     sm_scale: float,
     is_token_refiner: bool = False,
     online_head_mask: int = 0,
-    poly_chunks: int = 0,
+    poly_chunks: int = 2,
     precomputed_head_norm_max: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     del k, v, sm_scale, is_token_refiner, online_head_mask, poly_chunks, precomputed_head_norm_max
@@ -308,7 +308,7 @@ class H3DitAttnCute(OpWrapper):
         sm_scale: float = SCALE,
         is_token_refiner: bool = False,
         online_head_mask: int = 0,
-        poly_chunks: int = 0,
+        poly_chunks: int = 2,
         precomputed_head_norm_max: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return _minimax_h3_v2_dit_attn_cute_op(
@@ -331,7 +331,7 @@ class H3DitAttnCute(OpWrapper):
         sm_scale: float = SCALE,
         is_token_refiner: bool = False,
         online_head_mask: int = 0,
-        poly_chunks: int = 0,
+        poly_chunks: int = 2,
         precomputed_head_norm_max: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         del is_token_refiner, online_head_mask, poly_chunks, precomputed_head_norm_max
@@ -350,7 +350,7 @@ class H3DitAttnCute(OpWrapper):
         sm_scale: float = SCALE,
         is_token_refiner: bool = False,
         online_head_mask: int = 0,
-        poly_chunks: int = 0,
+        poly_chunks: int = 2,
         precomputed_head_norm_max: Optional[torch.Tensor] = None,
     ) -> None:
         del is_token_refiner, online_head_mask, poly_chunks
