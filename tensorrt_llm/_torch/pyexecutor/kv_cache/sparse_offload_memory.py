@@ -615,6 +615,7 @@ def sparse_cache_config(
     num_selected_units: int,
     unit_tokens: int | None,
     tokens_per_block: int,
+    max_seq_len: int,
     gpu_cache_factor: float,
     selection_id: int | None = None,
     include_partial_units: bool = False,
@@ -632,6 +633,7 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
+        max_seq_len: Sequence length in tokens that determines the required probe width.
         gpu_cache_factor: Selections the cache holds; at least 1.
         selection_id: Names the selection this layer resolves, where several layers
             are handed one. Layers naming the same id share a resident set and
@@ -648,7 +650,7 @@ def sparse_cache_config(
         )
     units_per_page = sparse_units_per_page(unit_tokens, tokens_per_block)
     cells = sparse_cache_cells(gpu_cache_factor, num_selected_units, units_per_page)
-    return SparseCacheConfig(
+    config = SparseCacheConfig(
         num_selected_blocks=num_selected_units,
         max_cached_units=cells * units_per_page,
         # Resolved rather than passed through: the config names a unit size, and a whole
@@ -657,6 +659,8 @@ def sparse_cache_config(
         selection_id=selection_id,
         include_partial_units=include_partial_units,
     )
+    config.wide_probe = max_seq_len // config.unit_tokens > config.max_unit_ordinal
+    return config
 
 
 def sparse_history_floor_bytes(

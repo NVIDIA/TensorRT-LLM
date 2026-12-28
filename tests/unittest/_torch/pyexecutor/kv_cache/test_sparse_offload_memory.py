@@ -101,6 +101,7 @@ def _sparse_layer(
     *,
     fetched: bool = True,
     selection_id: int | None = None,
+    wide_probe: bool = False,
 ) -> AttentionLayerConfig:
     """A V4-Flash CSA layer: offloaded NVFP4 rows beside the GPU-resident fp4 indexer.
 
@@ -116,6 +117,7 @@ def _sparse_layer(
             max_cached_units=max_cached_units,
             unit_tokens=4,
             selection_id=selection_id,
+            wide_probe=wide_probe,
         )
         if fetched
         else None,
@@ -167,16 +169,21 @@ def test_units_per_page(unit_tokens: int | None, units_per_page: int) -> None:
 def test_sparse_max_seq_len_includes_the_in_flight_ordinal(
     unit_tokens: int, window: int | None
 ) -> None:
+    last_supported_length = 262_143 * unit_tokens - 1
     layer = _layer(
         7,
         ("data", 128 * 576, True),
         window=window,
-        sparse_cache=SparseCacheConfig(
-            num_selected_blocks=2, max_cached_units=128, unit_tokens=unit_tokens
+        sparse_cache=sparse_cache_config(
+            num_selected_units=2,
+            unit_tokens=unit_tokens,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=last_supported_length,
+            gpu_cache_factor=1.0,
         ),
     )
+    assert layer.sparse_cache is not None
     assert layer.sparse_cache.max_unit_ordinal == 262_142
-    last_supported_length = 262_143 * unit_tokens - 1
     # Partial units use floor division, and a window does not rebase ordinals.
     for length in (262_142 * unit_tokens, last_supported_length):
         validate_sparse_max_seq_len([layer], max_seq_len=length)
@@ -192,8 +199,12 @@ def test_wide_token_probe_accepts_the_one_million_token_watermark() -> None:
     layer = _layer(
         0,
         ("key", 4096, True),
-        sparse_cache=SparseCacheConfig(
-            num_selected_blocks=2, max_cached_units=128, unit_tokens=1, wide_probe=True
+        sparse_cache=sparse_cache_config(
+            num_selected_units=2,
+            unit_tokens=1,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=262_143,
+            gpu_cache_factor=1.0,
         ),
     )
     validate_sparse_max_seq_len([layer], max_seq_len=1 << 20)
@@ -301,8 +312,9 @@ def test_arena_follows_the_batch_rows() -> None:
 
 
 @pytest.mark.cpu_only
-def test_layers_of_one_arena_must_agree_on_the_cache() -> None:
-    layers = [_sparse_layer(0, 17 * 32), _sparse_layer(1, 33 * 32)]
+@pytest.mark.parametrize(("units", "wide_probe"), [(17 * 32, False), (33 * 32, True)])
+def test_layers_of_one_arena_must_agree_on_the_cache(units: int, wide_probe: bool) -> None:
+    layers = [_sparse_layer(0, units, wide_probe=wide_probe), _sparse_layer(1, 33 * 32)]
 
     with pytest.raises(ValueError, match="same sparse_cache"):
         sparse_arena_shapes(layers, tokens_per_block=TOKENS_PER_BLOCK)
@@ -481,6 +493,7 @@ def test_partial_blocks_reserve_a_prefix_fetch_per_batch_row() -> None:
                         num_selected_units=32,
                         unit_tokens=128,
                         tokens_per_block=128,
+                        max_seq_len=128 * 1024,
                         gpu_cache_factor=1.0,
                         include_partial_units=partial,
                     ),
@@ -599,6 +612,7 @@ def test_sparse_cache_config_sizes_the_cache_for_any_selection_unit(
         num_selected_units=num_selected_units,
         unit_tokens=unit_tokens,
         tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=1 << 20,
         gpu_cache_factor=2.0,
     )
 
@@ -606,6 +620,7 @@ def test_sparse_cache_config_sizes_the_cache_for_any_selection_unit(
     # The config names a definite unit size: a caller passing none means a whole page,
     # and the helper resolves that rather than storing the absence.
     assert cache.unit_tokens == (TOKENS_PER_BLOCK if unit_tokens is None else unit_tokens)
+    assert cache.wide_probe == (unit_tokens in (1, 4))
     # The default cache holds two selections plus the unit being written, in whole cells.
     assert cache.max_cached_units == cells * units_per_page
     (arena,) = sparse_arena_shapes(
@@ -624,6 +639,7 @@ def test_sparse_cache_config_rejects_a_unit_that_does_not_divide_a_page() -> Non
             num_selected_units=8,
             unit_tokens=48,
             tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=1024,
             gpu_cache_factor=1.0,
         )
 
