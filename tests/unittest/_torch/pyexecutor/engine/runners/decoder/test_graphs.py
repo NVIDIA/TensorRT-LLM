@@ -162,24 +162,40 @@ def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str)
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
-@pytest.mark.parametrize("model_kind", ["nemotron-h", "kimi-linear", "glm5-next"])
+@pytest.mark.parametrize(
+    "model_kind",
+    ["plain", "nemotron-h", "kimi-linear", "kimi-k3-vl", "glm5-next", "glm5-next-vl"],
+)
 def test_context_promotion_preserves_recurrent_state_reset(
     model_kind: str, zero_draft_spec: bool
 ) -> None:
     """Only the context forward of these models starts a fresh slot from zero Mamba2 or KDA
     state, so a one-token prompt stays a context row instead of decoding from the slot's
-    previous state."""
+    previous state. The plain model is the control: its one-token prompt is promoted."""
     from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVLM
+    from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3ForConditionalGeneration
     from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM
     from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
 
-    model_cls = {
-        "nemotron-h": NemotronHForCausalLM,
-        "kimi-linear": KimiLinearForCausalLM,
-        "glm5-next": Glm5NextForCausalLM,
+    text_cls, wrapper_cls = {
+        "plain": (torch.nn.Identity, None),
+        "nemotron-h": (NemotronHForCausalLM, None),
+        "kimi-linear": (KimiLinearForCausalLM, None),
+        "kimi-k3-vl": (KimiLinearForCausalLM, KimiK3ForConditionalGeneration),
+        "glm5-next": (Glm5NextForCausalLM, None),
+        "glm5-next-vl": (Glm5NextForCausalLM, Glm5NextVLM),
     }[model_kind]
-    model = model_cls.__new__(model_cls)
-    torch.nn.Module.__init__(model)
+    text_model = text_cls.__new__(text_cls)
+    torch.nn.Module.__init__(text_model)
+    model: torch.nn.Module = text_model
+    if wrapper_cls is not None:
+        # KimiK3ForConditionalGeneration's `model` property returns `llm.model`.
+        text_model.model = torch.nn.Identity()
+        wrapper = wrapper_cls.__new__(wrapper_cls)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.llm = text_model
+        model = wrapper
 
     spec_config = (
         MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
@@ -201,8 +217,9 @@ def test_context_promotion_preserves_recurrent_state_reset(
         ced_enabled=False,
     )
 
-    assert promoted_ids == frozenset()
-    assert graph_batch is batch
+    blocked = model_kind != "plain"
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
 
 
 @pytest.mark.cpu_only

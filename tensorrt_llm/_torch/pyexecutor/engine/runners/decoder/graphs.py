@@ -872,7 +872,11 @@ class DecoderCudaGraphs:
         ``llm``.
         """
         model = getattr(self.model, "_orig_mod", self.model)
-        causal_lm = getattr(get_top_level_model(model), "llm", model)
+        # Check ``llm`` first: a wrapper whose ``model`` property returns the text
+        # model (KimiK3ForConditionalGeneration) would unwrap past it.
+        causal_lm = getattr(model, "llm", None)
+        if causal_lm is None:
+            causal_lm = getattr(get_top_level_model(model), "llm", model)
         return bool(getattr(causal_lm, "resets_recurrent_state_in_context", False))
 
     @functools.cached_property
