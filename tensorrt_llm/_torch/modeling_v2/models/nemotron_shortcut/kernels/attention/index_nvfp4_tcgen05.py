@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import functools
 import os
-import re
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -27,8 +26,10 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
+from cutlass.base_dsl.common import DSLBaseError
+from cutlass.base_dsl.compiler import CompileOptions
 from cutlass.cute.nvgpu import tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import CuTeDSL, T, dsl_user_op
 
 from ..gemm.nvfp4_low_m import (
     _bar_sync,
@@ -1262,24 +1263,80 @@ Nvfp4IndexTcgen05Kernel.kernel.set_name_prefix(
 )
 
 
-_SNAP_COMPILER_OPT = os.environ.get("CUTE_DSL_COMPILER_OPT", "")
-_CHIP_RE = re.compile(r"(?:--?(?:cubin-chip|gpu-arch|arch))(?:=|\s+)(sm_\d+[af]?)", re.IGNORECASE)
-_ARCH_TOKEN_RE = re.compile(r"^sm_(\d+)(\d)([af]?)$")
+def _index_compile_options() -> tuple[cute.OptLevel, cute.EnableTVMFFI]:
+    return (cute.OptLevel(2), cute.EnableTVMFFI(True))
 
 
-def _effective_cute_target() -> tuple[str, str]:
-    comp_opt = os.environ.get("CUTE_DSL_COMPILER_OPT", "") or _SNAP_COMPILER_OPT
-    if comp_opt:
-        matches = _CHIP_RE.findall(comp_opt)
-        if matches:
-            return matches[-1].lower(), f"CUTE_DSL_COMPILER_OPT={comp_opt!r}"
-    arch_env = os.environ.get("CUTE_DSL_ARCH", "").strip().lower()
-    if arch_env:
-        return arch_env, f"CUTE_DSL_ARCH={arch_env!r}"
-    if torch.cuda.device_count() > 0:
-        maj0, min0 = torch.cuda.get_device_capability(0)
-        return f"sm_{maj0}{min0}a", f"CUDA_VISIBLE_DEVICES ordinal 0 (sm_{maj0}{min0}a)"
-    return "", "CUDA_VISIBLE_DEVICES (no visible CUDA devices)"
+@functools.cache
+def _validate_cute_target(
+    cap_q: tuple[int, int],
+    prefix: str,
+    runtime_arch: str,
+    compiler_opt: str,
+    env_tvm_ffi: bool,
+) -> tuple[str, tuple[int, int]]:
+    del env_tvm_ffi
+    dsl = CuTeDSL._get_dsl()
+    envar = dsl.envar
+    merged = CompileOptions(_index_compile_options())
+    try:
+        merged.apply_envar_settings(envar, "index_scores_nvfp4_tcgen05")
+    except (KeyError, ValueError, DSLBaseError) as exc:
+        raise RuntimeError(
+            f"Invalid CuTe compilation options from {prefix}_COMPILER_OPT={compiler_opt!r} "
+            f"for query device capability {cap_q}. Restart with unset or valid "
+            f"{prefix}_COMPILER_OPT and {prefix}_ARCH."
+        ) from exc
+
+    if not merged.options[cute.EnableTVMFFI].value:
+        raise RuntimeError(
+            f"NVFP4 tcgen05 index scoring requires TVM-FFI, but {prefix}_COMPILER_OPT="
+            f"{compiler_opt!r} disabled it. Restart with {prefix}_COMPILER_OPT unset or "
+            "without disabling enable-tvm-ffi."
+        )
+    _ = merged.enable_tvm_ffi
+
+    target_arch = merged.gpu_arch or runtime_arch
+    if merged.gpu_arch:
+        source_desc = f"{prefix}_COMPILER_OPT={compiler_opt!r}"
+    elif runtime_arch and os.environ.get(f"{prefix}_ARCH", "").strip() == runtime_arch:
+        source_desc = f"{prefix}_ARCH={runtime_arch!r}"
+    else:
+        source_desc = (
+            f"CuTe runtime arch {runtime_arch!r} (CUDA_VISIBLE_DEVICES ordinal 0 / {prefix}_ARCH)"
+        )
+
+    try:
+        target_enum = cutlass.Arch.from_string(target_arch)
+    except KeyError as exc:
+        raise RuntimeError(
+            f"Unknown CuTe compilation target {target_arch!r} from {source_desc} for query "
+            f"device capability {cap_q}. Restart with compatible CUDA_VISIBLE_DEVICES and "
+            f"unset or matching {prefix}_ARCH / {prefix}_COMPILER_OPT."
+        ) from exc
+
+    q_arch = f"sm_{cap_q[0]}{cap_q[1]}a"
+    runtime_ok = bool(runtime_arch) and dsl._runtime_can_run_compiled(runtime_arch, target_arch)
+    device_ok = dsl._runtime_can_run_compiled(q_arch, target_arch)
+    mma_op_cls = (
+        getattr(tcgen05, "SM107MmaMXF4NVF4Op", None) if cap_q == (10, 7) else tcgen05.MmaMXF4NVF4Op
+    )
+    mma_ok = mma_op_cls is not None and target_enum in mma_op_cls.admissible_archs
+    if runtime_ok and device_ok and mma_ok:
+        return target_arch, (target_enum.major, target_enum.minor)
+
+    if not runtime_ok:
+        reason = f"CuTe runtime arch {runtime_arch!r} cannot execute target {target_arch!r}"
+    elif not device_ok:
+        reason = f"query device ({q_arch}) cannot execute target {target_arch!r}"
+    else:
+        mma_name = mma_op_cls.__name__ if mma_op_cls is not None else "tcgen05 MMA"
+        reason = f"selected MMA {mma_name} does not support target {target_arch!r}"
+    raise RuntimeError(
+        f"Incompatible CuTe compilation target {target_arch!r} from {source_desc}: {reason}. "
+        f"Restart with compatible CUDA_VISIBLE_DEVICES and unset or matching "
+        f"{prefix}_ARCH / {prefix}_COMPILER_OPT."
+    )
 
 
 def _require_compatible_cute_target(q_dev: torch.device) -> tuple[str, tuple[int, int]]:
@@ -1288,21 +1345,13 @@ def _require_compatible_cute_target(q_dev: torch.device) -> tuple[str, tuple[int
         raise RuntimeError(
             f"NVFP4 tcgen05 index scoring is not supported on query device capability {cap_q}."
         )
-    target_str, source_desc = _effective_cute_target()
-    m = _ARCH_TOKEN_RE.match(target_str)
-    if m is not None:
-        t_cap = (int(m.group(1)), int(m.group(2)))
-        suffix = m.group(3)
-        mma_ok = t_cap in ((10, 0), (10, 3), (10, 7)) and ((t_cap == (10, 7)) == (cap_q == (10, 7)))
-        load_ok = (
-            (t_cap[0] == cap_q[0] and cap_q[1] >= t_cap[1]) if suffix == "f" else (t_cap == cap_q)
-        )
-        if mma_ok and load_ok:
-            return target_str, t_cap
-    raise RuntimeError(
-        f"Incompatible CuTe compilation target {target_str!r} from {source_desc} for query "
-        f"device {q_dev} capability {cap_q}. Restart with compatible CUDA_VISIBLE_DEVICES "
-        "and unset or matching CUTE_DSL_ARCH / CUTE_DSL_COMPILER_OPT."
+    envar = CuTeDSL._get_dsl().envar
+    return _validate_cute_target(
+        cap_q,
+        envar.prefix,
+        envar.arch or "",
+        envar.compiler_opt or "",
+        bool(envar.enable_tvm_ffi),
     )
 
 
@@ -1333,7 +1382,7 @@ def _compile_tcgen05(
         keep_logits_l2=keep_logits_l2,
         vec_epi=vec_epi,
     )
-    return cute.compile(
+    return cute.compile[_index_compile_options()](
         k,
         Int64(0),
         Int64(0),
@@ -1352,7 +1401,6 @@ def _compile_tcgen05(
         Int32(1),
         Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--opt-level 2 --enable-tvm-ffi",
     )
 
 
