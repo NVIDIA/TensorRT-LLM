@@ -6007,6 +6007,18 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                             "big_num": {
                                 "$ref": "#/$defs/BigNumber"
                             },
+                            "inexact_num": {
+                                "$ref": "#/$defs/BigNumber"
+                            },
+                            "neg_inexact_num": {
+                                "$ref": "#/$defs/BigNumber"
+                            },
+                            "exact_int_num": {
+                                "$ref": "#/$defs/BigNumber"
+                            },
+                            "frac_num": {
+                                "$ref": "#/$defs/BigNumber"
+                            },
                             "code": {
                                 "$ref": "#/definitions/Code"
                             },
@@ -6021,6 +6033,10 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
             "<arg_key>flag</arg_key>\n<arg_value>True</arg_value>\n"
             "<arg_key>count</arg_key>\n<arg_value>3.0</arg_value>\n"
             f"<arg_key>big_num</arg_key>\n<arg_value>{big_int_text}</arg_value>\n"
+            "<arg_key>inexact_num</arg_key>\n<arg_value>9007199254740993</arg_value>\n"
+            "<arg_key>neg_inexact_num</arg_key>\n<arg_value>-9007199254740993</arg_value>\n"
+            "<arg_key>exact_int_num</arg_key>\n<arg_value>9007199254740992</arg_value>\n"
+            "<arg_key>frac_num</arg_key>\n<arg_value>12.75</arg_value>\n"
             "<arg_key>code</arg_key>\n<arg_value>true</arg_value>\n"
             "</tool_call>")
         expected = {
@@ -6028,6 +6044,10 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
             "flag": True,
             "count": 3,
             "big_num": big_int,
+            "inexact_num": 9007199254740993,
+            "neg_inexact_num": -9007199254740993,
+            "exact_int_num": 9007199254740992.0,
+            "frac_num": 12.75,
             "code": "true",
         }
 
@@ -6037,11 +6057,19 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
         assert parsed_params == expected
         assert type(parsed_params["count"]) is int
         assert type(parsed_params["big_num"]) is int
+        assert type(parsed_params["inexact_num"]) is int
+        assert type(parsed_params["neg_inexact_num"]) is int
+        assert type(parsed_params["exact_int_num"]) is float
+        assert type(parsed_params["frac_num"]) is float
 
         streamed = _streamed_calls(PoolsideV1ToolParser(), [text], tools)
         assert streamed == [("configure", expected)]
         assert type(streamed[0][1]["count"]) is int
         assert type(streamed[0][1]["big_num"]) is int
+        assert type(streamed[0][1]["inexact_num"]) is int
+        assert type(streamed[0][1]["neg_inexact_num"]) is int
+        assert type(streamed[0][1]["exact_int_num"]) is float
+        assert type(streamed[0][1]["frac_num"]) is float
 
         def _reject_non_standard_constant(token):
             raise ValueError(f"Non-standard JSON constant emitted: {token}")

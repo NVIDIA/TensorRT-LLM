@@ -100,7 +100,11 @@ def _parse_argument_value(value: str, arg_type: str | None) -> Any:
                 coerced = float(parsed)
             except (OverflowError, TypeError, ValueError):
                 return parsed
-            return coerced if math.isfinite(coerced) else value
+            if not math.isfinite(coerced):
+                return value
+            if isinstance(parsed, int) and coerced != parsed:
+                return parsed
+            return coerced
         return parsed
 
     if arg_type == "integer":

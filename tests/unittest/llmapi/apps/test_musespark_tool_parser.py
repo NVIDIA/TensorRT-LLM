@@ -2113,8 +2113,12 @@ def test_musespark_streaming_nested_param_tag_inside_open_param_name() -> None:
     assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
 
 
-def test_musespark_streaming_skips_duplicate_param_before_decoding() -> None:
+def test_musespark_streaming_skips_duplicate_param_before_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Cross-chunk duplicate parameter names are ignored before JSON decoding."""
+    import tensorrt_llm.serve.parsers.tool.musespark_parser as musespark_mod
+
     tools = [
         ChatCompletionToolsParam(
             type="function",
@@ -2130,6 +2134,15 @@ def test_musespark_streaming_skips_duplicate_param_before_decoding() -> None:
     )
     chunk2 = f'<atem:parameter name="a">{deep_dup}</atem:parameter>'
 
+    orig_parse_param_value = musespark_mod._parse_param_value
+    decoded_raw_values: list[str] = []
+
+    def spy_parse_param_value(raw, *args, **kwargs):
+        decoded_raw_values.append(raw)
+        return orig_parse_param_value(raw, *args, **kwargs)
+
+    monkeypatch.setattr(musespark_mod, "_parse_param_value", spy_parse_param_value)
+
     parser = MuseSparkToolParser()
     results = [
         parser.parse_streaming_increment(chunk1, tools),
@@ -2137,6 +2150,8 @@ def test_musespark_streaming_skips_duplicate_param_before_decoding() -> None:
         parser.finish(tools),
     ]
     _, calls = musespark_join_stream(results)
+    assert decoded_raw_values == ["1"]
+    assert deep_dup not in decoded_raw_values
     assert [(i, n, json.loads(a)) for i, n, a in calls] == [(0, "f", {"a": 1})]
 
 
@@ -3068,6 +3083,19 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
         "$defs": stream_defs,
         "properties": {"count": ref("N0")},
     }
+
+    def _assemble_stream_calls(results):
+        names: dict[int, str] = {}
+        args: dict[int, str] = {}
+        for r in results:
+            for c in r.calls:
+                if c.name is not None:
+                    assert c.tool_index not in names, "name sent twice"
+                    names[c.tool_index] = c.name
+                if c.parameters:
+                    args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+        return [(i, names[i], json.loads(args[i])) for i in sorted(names)]
+
     parser = MuseSparkToolParser()
     chunks = [
         '<atem:function_calls>\n<atem:invoke name="f">\n<atem:parameter name="count">42</atem:parameter>',
@@ -3075,6 +3103,7 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
         "\n</atem:invoke>\n</atem:function_calls>",
     ]
     ref_calls[0] = 0
+    ms_results = []
     for chunk in chunks:
         rebuilt_tools = [
             ChatCompletionToolsParam(
@@ -3082,9 +3111,21 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
                 function=FunctionDefinition(name="f", parameters=dict(shared_params)),
             )
         ]
-        parser.parse_streaming_increment(chunk, rebuilt_tools)
+        ms_results.append(parser.parse_streaming_increment(chunk, rebuilt_tools))
     assert ref_calls[0] <= stream_n + 4
     assert len({k[1] for k in parser._stream_schema_cache[0]}) == 1
+    ms_results.append(
+        parser.finish(
+            [
+                ChatCompletionToolsParam(
+                    type="function",
+                    function=FunctionDefinition(name="f", parameters=dict(shared_params)),
+                )
+            ]
+        )
+    )
+    _, ms_calls = musespark_join_stream(ms_results)
+    assert [(i, n, json.loads(a)) for i, n, a in ms_calls] == [(0, "f", {"count": 42})]
 
     from tensorrt_llm.serve.parsers.tool.glm4_parser import Glm4ToolParser
     from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import MiniMaxM2ToolParser
@@ -3097,6 +3138,7 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
         "\n</invoke>\n</minimax:tool_call>",
     ]
     ref_calls[0] = 0
+    m2_results = []
     for chunk in m2_chunks:
         rebuilt_tools = [
             ChatCompletionToolsParam(
@@ -3104,13 +3146,25 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
                 function=FunctionDefinition(name="f", parameters=dict(shared_params)),
             )
         ]
-        m2_parser.parse_streaming_increment(chunk, rebuilt_tools)
+        m2_results.append(m2_parser.parse_streaming_increment(chunk, rebuilt_tools))
     assert ref_calls[0] <= stream_n + 4
     assert len({k[1] for k in m2_parser._schema_type_cache}) == 1
+    m2_results.append(
+        m2_parser.finish(
+            [
+                ChatCompletionToolsParam(
+                    type="function",
+                    function=FunctionDefinition(name="f", parameters=dict(shared_params)),
+                )
+            ]
+        )
+    )
+    assert _assemble_stream_calls(m2_results) == [(0, "f", {"count": 42})]
 
     glm_parser = Glm4ToolParser()
     glm_call = "<tool_call>f\n<arg_key>count</arg_key><arg_value>42</arg_value></tool_call>"
     ref_calls[0] = 0
+    glm_results = []
     for _ in range(8):
         rebuilt_tools = [
             ChatCompletionToolsParam(
@@ -3118,18 +3172,21 @@ def test_cyclic_ref_scc_topological_eval_and_caching(monkeypatch) -> None:
                 function=FunctionDefinition(name="f", parameters=dict(shared_params)),
             )
         ]
-        glm_parser.parse_streaming_increment(glm_call, rebuilt_tools)
+        glm_results.append(glm_parser.parse_streaming_increment(glm_call, rebuilt_tools))
     assert ref_calls[0] <= stream_n + 4
     assert len({k[1] for k in glm_parser._schema_type_cache}) == 1
-    glm_parser.finish(
-        [
-            ChatCompletionToolsParam(
-                type="function",
-                function=FunctionDefinition(name="f", parameters=dict(shared_params)),
-            )
-        ]
+    glm_results.append(
+        glm_parser.finish(
+            [
+                ChatCompletionToolsParam(
+                    type="function",
+                    function=FunctionDefinition(name="f", parameters=dict(shared_params)),
+                )
+            ]
+        )
     )
     assert not glm_parser._schema_type_cache
+    assert _assemble_stream_calls(glm_results) == [(i, "f", {"count": 42}) for i in range(8)]
 
     m3_defs: dict = {f"M{i}": ref(f"M{i + 1}") for i in range(33)}
     m3_defs["M33"] = {"type": "number"}
