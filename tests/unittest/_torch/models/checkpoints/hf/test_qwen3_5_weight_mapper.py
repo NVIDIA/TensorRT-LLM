@@ -137,6 +137,7 @@ def test_block_fp8_qkvz_rejects_quantized_tensor_parallel_loading() -> None:
 def test_block_fp8_qkvz_preprocess_preserves_dense_scale_layout() -> None:
     mapper = _make_mapper(QuantAlgo.FP8_BLOCK_SCALES, exclude_modules=["lm_head"])
     config = mapper.config.pretrained_config
+    assert config is not None
     config.linear_num_key_heads = config.linear_num_value_heads = 2
     config.linear_key_head_dim = config.linear_value_head_dim = 128
     module = f"{_ATTN_PREFIX}.in_proj_qkvz"
@@ -171,6 +172,7 @@ def test_block_fp8_qkvz_preprocess_preserves_dense_scale_layout() -> None:
 def test_block_fp8_split_qkvz_preserves_dense_rows(projections: tuple[str, ...]) -> None:
     mapper = _make_mapper(QuantAlgo.FP8_BLOCK_SCALES, exclude_modules=["lm_head"])
     config = mapper.config.pretrained_config
+    assert config is not None
     config.linear_key_head_dim = config.linear_value_head_dim = 128
     # Dense order is Q0,Q1,K0,K1,V0..V3,Z0..Z3. Give each head a distinct
     # row pattern and each 128x128 block its own scale before splitting.

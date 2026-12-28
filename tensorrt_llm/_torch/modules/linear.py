@@ -4837,6 +4837,8 @@ class Linear(nn.Module):
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
     # fed by an all-reduce that releases its dependents early.
     resident_fp8_min_rows: int = 0
+    # FP8BlockScalesLinearMethod initializes this range with its weights.
+    fp8_low_m_gemm: Fp8BlockScaleLowMGemmRange
     # Set by modeling_utils.remove_weights (layer-wise benchmark): the parameters are gone.
     _weights_removed: bool = False
 

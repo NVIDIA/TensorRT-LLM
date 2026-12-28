@@ -53,7 +53,12 @@ class Fp8BlockGateUp(nn.Module):
     def refresh(self, projection: Linear) -> None:
         """Rebuild the two layout copies from final, transformed source weights."""
         self.reset()
-        if not torch.ops.trtllm.fp8_block_gate_up_available():
+        # Older native libraries can lack the operator or its build capability query.
+        available = getattr(torch.ops.trtllm, "fp8_block_gate_up_available", None)
+        if available is None or not hasattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu"):
+            log_gate_up_fallback("the library lacks the Gate/Up operator or capability query")
+            return
+        if not available():
             log_gate_up_fallback("the build lacks the SM103 specialization")
             return
         if not self._projection_supported(projection):

@@ -115,7 +115,6 @@ def sigmoid_mul_fp8_block_quant(
             head_dim,
             head_stride,
             pdl,
-            num_warps=4,
             **({"launch_pdl": True} if pdl else {}),
         )
     return quant, scales
@@ -197,7 +196,6 @@ def gdn_norm_fp8_block_quant(
             z.stride(0),
             eps,
             rows,
-            num_warps=4,
         )
     return quant, scales
 
@@ -276,7 +274,6 @@ def gemma_residual_norm_fp8_block_quant(
             k,
             eps,
             triton.next_power_of_2(k),
-            num_warps=4,
         )
     return quant, scales
 

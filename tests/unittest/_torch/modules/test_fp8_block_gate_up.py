@@ -32,7 +32,7 @@ from tensorrt_llm._torch.modules.linear import (
 )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def projection() -> Linear:
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
@@ -176,18 +176,26 @@ def test_packed_fp8_consumer_respects_backend_and_row_limits(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("missing", ["specialization", "probe", "operator"])
 @torch.inference_mode()
-def test_missing_specialization_preserves_standard_mlp(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_specialization_preserves_standard_mlp(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
     """The normal MLP handles every row without a layout copy or a fused launch."""
     from tensorrt_llm._torch.modules import gated_mlp
     from tensorrt_llm.logger import logger
 
-    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: False)
     monkeypatch.setattr(logger, "_appeared_keys", set())
     log = Mock()
     monkeypatch.setattr(logger, "log", log)
     launch = Mock(side_effect=AssertionError("unexpected Gate/Up launch"))
-    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu", launch)
+    quantize = Mock(side_effect=lambda h, *args: (h + 1, h))
+    ops = SimpleNamespace(silu_and_mul_fp8_quantize_1x128_packed_ue8m0=quantize)
+    if missing != "probe":
+        ops.fp8_block_gate_up_available = lambda: missing != "specialization"
+    if missing != "operator":
+        ops.fp8_block_gate_up_swiglu = launch
+    monkeypatch.setattr(torch.ops, "trtllm", ops)
     monkeypatch.setattr(gated_mlp, "get_sm_version", lambda: 103)
     monkeypatch.setattr(gated_mlp, "is_sm_100f", lambda: True)
     mlp = object.__new__(GatedMLP)
@@ -199,7 +207,8 @@ def test_missing_specialization_preserves_standard_mlp(monkeypatch: pytest.Monke
     mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
     component.weight = component.scales = torch.ones(1)
     projection = nn.Module()
-    projection.transform_weights = Mock(side_effect=AssertionError("unexpected layout copy"))
+    transform = Mock(side_effect=AssertionError("unexpected layout copy"))
+    projection.transform_weights = transform
     projection.can_use_cute_dsl_nvfp4_swiglu_blackwell = Mock(return_value=False)
     projection.forward = Mock(side_effect=lambda x: x[:, :2])
     mlp.gate_up_proj = projection
@@ -208,15 +217,14 @@ def test_missing_specialization_preserves_standard_mlp(monkeypatch: pytest.Monke
     mlp.down_proj.use_cute_dsl_blockscaling_mm = mlp.down_proj.disable_deep_gemm = False
     mlp.down_proj.prefers_bf16_swiglu_input = Mock(return_value=False)
     mlp.down_proj.forward = Mock(side_effect=lambda value, **kwargs: value[0])
-    quantize = Mock(side_effect=lambda h, *args: (h + 1, h))
-    monkeypatch.setattr(torch.ops.trtllm, "silu_and_mul_fp8_quantize_1x128_packed_ue8m0", quantize)
 
     mlp.post_load_weights()
     mlp.post_load_weights()
     log.assert_called_once()
-    assert "build lacks the SM103 specialization" in log.call_args.args[-1]
+    reason = "build lacks" if missing == "specialization" else "library lacks"
+    assert reason in log.call_args.args[-1]
     assert component.weight is None and component.scales is None
-    projection.transform_weights.assert_not_called()
+    transform.assert_not_called()
     x = torch.ones((1025, 5120), dtype=torch.bfloat16)
     torch.testing.assert_close(mlp(x), x[:, :2] + 1)
     projection.forward.assert_called_once_with(x)
