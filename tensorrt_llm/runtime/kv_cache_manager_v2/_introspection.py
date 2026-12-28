@@ -75,6 +75,16 @@ def inject_disk_write_failures_for_testing(count: int) -> None:
     _cpp().inject_disk_write_failures_for_testing(count)
 
 
+def inject_disk_io_faults_for_testing(read_failures: int, write_failures: int) -> None:
+    """Make the next ``read_failures`` read pieces and ``write_failures`` write pieces fail with EIO."""
+    _cpp().inject_disk_io_faults_for_testing(read_failures, write_failures)
+
+
+def set_disk_io_paused_for_testing(paused: bool) -> None:
+    """Pause or resume dispatching new pieces on the async disk I/O pool."""
+    _cpp().set_disk_io_paused_for_testing(paused)
+
+
 def delay_background_disk_writes_for_testing(seconds: float) -> None:
     """The async disk I/O pool starts a background (write-through) write piece only once it has been queued for
     ``seconds`` (0: no delay).

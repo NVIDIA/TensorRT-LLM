@@ -2079,7 +2079,7 @@ class DisaggTransferCoordinator:
 
     # -- loop tail -----------------------------------------------------------
 
-    def pace_idle(self) -> None:
+    def pace_idle(self) -> bool:
         """Sleep briefly when only a KV transfer completing can make progress.
 
         Call this at the end of an iteration that queued nothing, after the
@@ -2087,6 +2087,7 @@ class DisaggTransferCoordinator:
         state that work left behind. The check is rank-local; the sleep only
         paces and never gates a collective. Logically cancelled receives remain
         pending while their published accesses or unpublished CUDA fences drain.
+        Returns True if this call slept, False otherwise.
         """
         # Context sends are tracked by the transfer manager. Generation receives
         # remain visible through active requests or the retirement registry.
@@ -2106,6 +2107,8 @@ class DisaggTransferCoordinator:
         )
         if waiting_on_transfer:
             time.sleep(0.001)
+            return True
+        return False
 
 
 class NoopDisaggCoordinator(DisaggTransferCoordinator):
@@ -2252,5 +2255,5 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def forget_request(self, request: LlmRequest) -> None:
         return None
 
-    def pace_idle(self) -> None:
-        return None
+    def pace_idle(self) -> bool:
+        return False

@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 
 #include <cstddef>
@@ -38,7 +39,7 @@ struct CopyTask
 // ---------------------------------------------------------------------------
 // CopyEngine — dispatches bulk transfers between cache tiers.
 //
-// Single-hop pairs call the appropriate copy function from kvCacheManagerV2Utils.
+// Single-hop pairs call the appropriate copy function from utils/copyUtils.
 // Two-hop pairs (GPU↔Disk) route through a pinned-host page ring borrowed from StorageManager.
 // ---------------------------------------------------------------------------
 class CopyEngine
@@ -51,8 +52,12 @@ public:
     CopyEngine& operator=(CopyEngine const&) = delete;
 
     // Transfer numBytes per task. Tasks must all share the same source and destination tiers.
-    void transfer(
-        CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks, CUstream stream);
+    // When the transfer touches disk and taskTickets is non-null, appends the DiskIoTicket of each task in task order.
+    // Without fenceDisk, single-hop host<->disk and disk<->disk transfers use the unfenced DiskIoPool path so GPU
+    // streams never wait on disk I/O; two-hop GPU<->disk transfers always fence because GPU kernels touch staging.
+    void transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
+        CUstream stream, std::vector<std::shared_ptr<DiskIoTicket>>* taskTickets = nullptr, bool fenceDisk = true,
+        bool backgroundDiskWrite = false);
 
 private:
     [[nodiscard]] StagingBufferManager& pageStagingManager() const;

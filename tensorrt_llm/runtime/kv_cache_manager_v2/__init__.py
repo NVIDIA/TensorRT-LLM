@@ -86,7 +86,10 @@ CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
 DiskCacheTierConfig = _cpp.DiskCacheTierConfig
+DiskIoError = _cpp.DiskIoError
+DiskIoStats = _cpp.DiskIoStats
 DiskOOMError = _cpp.DiskOOMError
+DiskReadStatus = _cpp.DiskReadStatus
 GpuCacheTierConfig = _cpp.GpuCacheTierConfig
 ExpandedBuffer = _cpp.ExpandedBuffer
 HalfOpenRange = _cpp.HalfOpenRange
@@ -254,6 +257,9 @@ __all__ = [
     "DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY",
     "DataRole",
     "DiskCacheTierConfig",
+    "DiskIoError",
+    "DiskIoStats",
+    "DiskReadStatus",
     "ExpandedBuffer",
     "GPU_LEVEL",
     "GpuCacheTierConfig",

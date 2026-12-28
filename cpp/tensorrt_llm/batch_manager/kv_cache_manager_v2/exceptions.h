@@ -235,6 +235,16 @@ public:
     }
 };
 
+// A disk tier read or write failed; the affected pages are detached from reuse and must not be consumed.
+class DiskIoError : public std::runtime_error
+{
+public:
+    explicit DiskIoError(std::string const& msg)
+        : std::runtime_error(msg)
+    {
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Helper: unwrap a weak_ptr, throw LogicError on dangling reference.
 // Mirrors Python's unwrap_rawref(_utils.py:163).

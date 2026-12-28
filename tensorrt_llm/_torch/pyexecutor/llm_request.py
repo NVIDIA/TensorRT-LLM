@@ -1213,6 +1213,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Set when the request's logits held NaN or +inf; it is failing and
         # must not hand off or save its KV.
         self.py_nonfinite_logits = False
+        # Set while this context request waits for an onboarding slot or while
+        # its reused prefix reads from disk into host memory; schedulers skip it
+        # until the reads land.
+        self.py_kv_onboard_pending: bool = False
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[
