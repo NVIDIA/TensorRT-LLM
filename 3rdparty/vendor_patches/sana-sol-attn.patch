@@ -428,10 +428,10 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
      return _sol_attn_cute(
          q,
 diff --git a/sol_attn/sm100/mainloop.py b/sol_attn/sm100/mainloop.py
-index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..24dee1cb0233ebc5ecaabed21eab3c7fe12e86ba 100644
+index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..11db402bce34971195d7d4fe50141fc1facf022a 100644
 --- a/sol_attn/sm100/mainloop.py
 +++ b/sol_attn/sm100/mainloop.py
-@@ -12,13 +12,13 @@ import cutlass.cute as cute
+@@ -12,13 +12,15 @@ import cutlass.cute as cute
  import cutlass.pipeline as pipeline
  import cutlass.utils as utils
  import cutlass.utils.blackwell_helpers as sm100_utils
@@ -445,10 +445,12 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..24dee1cb0233ebc5ecaabed21eab3c7f
  from cutlass.cutlass_dsl import T, dsl_user_op
 -from sol_attn._vendor.flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 +from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
++
++from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
  
  from .softmax import (
      _load_m64_n128_score as _load_pair_score,
-@@ -27,8 +27,8 @@ from .softmax import (
+@@ -27,8 +29,8 @@ from .softmax import (
  )
  from . import math as mma_utils
  
@@ -459,6 +461,43 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..24dee1cb0233ebc5ecaabed21eab3c7f
      sol_attn_popc_b32,
      sol_attn_route_is_exact,
  )
+@@ -450,19 +452,19 @@ def _sol_attn_sm100_bf16_kernel(
+     )
+ 
+     tmem_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS)
+-    score_loaded_barrier = pipeline.NamedBarrier(
++    score_loaded_barrier = SubsetNamedBarrier(
+         barrier_id=2, num_threads=4 * 32
+     )
+-    final_stats_ready_barrier = pipeline.NamedBarrier(
++    final_stats_ready_barrier = SubsetNamedBarrier(
+         barrier_id=3, num_threads=4 * 32
+     )
+-    pack_score_loaded_barrier = pipeline.NamedBarrier(
++    pack_score_loaded_barrier = SubsetNamedBarrier(
+         barrier_id=4, num_threads=4 * 32
+     )
+-    route_packet_ready_barrier = pipeline.NamedBarrier(
++    route_packet_ready_barrier = SubsetNamedBarrier(
+         barrier_id=5, num_threads=5 * 32
+     )
+-    exact_pair_p_ready_barrier = pipeline.NamedBarrier(
++    exact_pair_p_ready_barrier = SubsetNamedBarrier(
+         barrier_id=6, num_threads=5 * 32
+     )
+     tmem = utils.TmemAllocator(
+@@ -1447,6 +1449,11 @@ def _sol_attn_sm100_bf16_kernel(
+     if warp_idx == Int32(0):
+         q_pipe.consumer_release(q_consumer)
+         q_consumer.advance()
++    if warp_idx == Int32(5):
++        # Wait for the last asynchronous MMA releases before the CTA exits.
++        q_pipe.sync_object_empty.wait(q_producer.index, q_producer.phase)
++        pack_k_pipe.producer_tail(pack_k_producer)
++        pack_v_pipe.producer_tail(pack_v_producer)
+ 
+     if is_owner:
+         lane = owner_tidx % Int32(32)
 diff --git a/sol_attn/sm100/softmax.py b/sol_attn/sm100/softmax.py
 index 876ef8007e12eb855cdaee1f1ee40c18775ae143..71b11f0e6ece8cabd7d6182bd1759e091c7c57db 100644
 --- a/sol_attn/sm100/softmax.py
