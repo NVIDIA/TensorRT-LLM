@@ -3,10 +3,14 @@
 
 """Print generation attention timings as CSV, one row per probe and module variant.
 
-    python compare_attention.py breakdown.json forest.json --gpu 'NVIDIA GB300'
-    python compare_attention.py breakdown.json production/results.json faked/results.json
+    target=glm_5_3_flash_fp8__sm_10x__tp4
+    gpu='NVIDIA GB300'
+    python compare_attention.py breakdown.json forest.json --gpu "$gpu" --target "$target"
+    python compare_attention.py breakdown.json */results.json --gpu "$gpu" --target "$target"
 
-Use one breakdown per invocation. Supply the exact ModelCore ID with --target if known.
+Use one breakdown per invocation. Set --gpu to the device name in the module report.
+When the breakdown records a checkpoint path, supply its exact ModelCore ID with
+--target. Missing GPU or target information leaves the timing deltas empty.
 Forest timings use the median of the latest run. Raw timings use the moduleperf score.
 The breakdown reports a mean. Probe boundaries and statistics can differ, so the report
 shows descriptive deltas relative to the breakdown. A reference layer identifies the

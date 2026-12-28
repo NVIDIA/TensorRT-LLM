@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 from ..subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, case_value, register
@@ -320,17 +321,6 @@ def _fill_cache(torch: Any, manager: Any, gen: Any) -> None:
     keys.copy_(noise.to(fp8).view(torch.uint8))
     scales = torch.ones(flat.shape[0], tpb, dtype=torch.float32, device=flat.device)
     flat[:, tpb * ihd :].copy_(scales.view(torch.uint8))
-
-
-class _Core:
-    """Attribute bag holding the production core fields the helix8 helpers read.
-
-    ``weights.dims`` / ``fill_table`` / ``_layer_views`` / ``_build_runtime`` read the fields
-    ``KimiK31ProNvfp4Sm107Helix8Core.__init__`` sets.
-    """
-
-    def __init__(self, **fields: Any) -> None:
-        self.__dict__.update(fields)
 
 
 def _helix_mapping(ctx: Any) -> Any:
@@ -579,7 +569,7 @@ def build(run: Any, ctx: Any) -> Any:
         max_seq_len=plan["max_seq_len"],
     )
 
-    core = _Core(
+    core = SimpleNamespace(
         role=ROLE,
         model_config=model_config,
         eps=float(cfg.rms_norm_eps),

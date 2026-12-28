@@ -281,6 +281,8 @@ def test_chain_calls_production_mla_generate():
 
 class _FakeMeshTopology:
     _MESH_DIM_CACHE_PREFIX = "_memo_"
+    _memo_cp: tuple[str, int, list[int], str]
+    _memo_tp: tuple[object, int, list[int], str]
 
     def __init__(self, rank):
         self.rank = rank

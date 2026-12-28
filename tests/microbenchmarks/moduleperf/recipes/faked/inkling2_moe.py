@@ -154,18 +154,11 @@ def _check_boundary(modeling: ModuleType) -> None:
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     modeling = _paired_moe.import_modeling(production._MODELING, RECIPE.name)
     _check_boundary(modeling)
-    paired = _paired_moe.production_run(run, production)
-    handle = _paired_moe.build_production(production, RECIPE.name, paired, ctx)
+    handle = _paired_moe.build_physical(run, ctx, production, chain_provenance())
     config = handle.introspection["actual_config"]
     size = run.case.config["local_num_experts"]
     if config["local_num_experts"] != size or config["local_expert_offset"] != ctx.rank * size:
         raise _paired_moe.composition_mismatch(RECIPE.name, "production expert window changed")
-    handle.introspection.update(
-        actual_backend=RECIPE.name, op_name=RECIPE.name, chain=chain_provenance()
-    )
-    config.update(
-        backend=RECIPE.name, routing_mode="forced", production_candidate_id=paired.candidate_id
-    )
     return handle
 
 

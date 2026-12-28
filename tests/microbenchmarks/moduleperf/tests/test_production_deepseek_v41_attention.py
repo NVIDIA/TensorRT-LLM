@@ -243,6 +243,8 @@ def test_stage_probes_match_recipe_stages_and_production_symbols():
 
 
 class _Metadata:
+    request_ids: list[int]
+
     def __init__(self, calls, graph=False, **_):
         self.calls, self.is_cuda_graph = calls, graph
 

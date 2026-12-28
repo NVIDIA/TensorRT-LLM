@@ -107,23 +107,25 @@ def test_reject_unpaired_or_unsupported_routing(overrides, message):
 
 
 @pytest.fixture
-def modeling():
+def modeling() -> ModuleType:
     """The production Python forward, with no CUDA import or kernel launches."""
     tree = ast.parse(_MODELING.read_text())
     methods = {
         "_Moe": {"_route_quant", "_forward_a2a", "_join_shared", "forward"},
         "_Layer": {"_ffn"},
     }
-    tree.body = [
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in methods
-    ]
+    classes = []
     for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef) or cls.name not in methods:
+            continue
         cls.bases = []
         cls.body = [
             node
             for node in cls.body
             if isinstance(node, ast.FunctionDef) and node.name in methods[cls.name]
         ]
+        classes.append(cls)
+    tree.body = classes
     module = ModuleType(production._MODELING_MODULE)
     module.__dict__.update(Optional=Optional, torch=SimpleNamespace(Tensor=object))
     exec(compile(tree, str(_MODELING), "exec"), module.__dict__)

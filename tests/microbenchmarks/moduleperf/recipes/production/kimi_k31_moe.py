@@ -38,6 +38,7 @@ from __future__ import annotations
 import importlib
 import os
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
@@ -438,10 +439,10 @@ def load_context_layer(
     from tensorrt_llm._torch.configs import KimiLinearConfig
 
     cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))
-    core = _Holder(
+    core = SimpleNamespace(
         role=role,
         vision_config=None,
-        model_config=_Holder(
+        model_config=SimpleNamespace(
             pretrained_config=cfg,
             mapping=mapping,
             torch_dtype=torch.bfloat16,
@@ -502,13 +503,6 @@ def load_context_layer(
         **({"after_kda": MOE_LAYER in d.kda_layers} if after_kda else {}),
     )
     return core, layer, seed
-
-
-class _Holder:
-    """Attribute bag: the core / model config fields the production code reads."""
-
-    def __init__(self, **fields: Any) -> None:
-        self.__dict__.update(fields)
 
 
 def _step(modeling: Any, rows: int, *, generation: bool = False, **extra: Any) -> Any:

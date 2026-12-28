@@ -21,6 +21,7 @@ import csv
 import subprocess
 import sys
 import types
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -540,9 +541,15 @@ def test_faked_attention_uses_native_cache_writes_and_physical_remap(
     def build_fixture(fixture_run: RunSpec, ctx: RunContext) -> ModuleHandle:
         assert fixture_run.candidate_id == anchor.candidate_id
         seed = weight_seed(fixture_run, ctx, prod.RECIPE)
-        handle.state["plan"] = plan
-        handle.introspection.update(weight_seed=seed, step={"batch": plan["batch"]})
-        return handle
+        return replace(
+            handle,
+            state={**handle.state, "plan": plan},
+            introspection={
+                **handle.introspection,
+                "weight_seed": seed,
+                "step": {"batch": plan["batch"]},
+            },
+        )
 
     def inputs_fixture(fixture_run: RunSpec, _handle: ModuleHandle, ctx: RunContext) -> InputPack:
         assert fixture_run.candidate_id == anchor.candidate_id

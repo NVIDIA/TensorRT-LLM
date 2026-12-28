@@ -46,6 +46,7 @@ from __future__ import annotations
 import importlib
 import os
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
@@ -391,10 +392,10 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     cp_mapping, tp_mapping = _mappings(modeling, ctx)
     cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))
-    core = _Holder(
+    core = SimpleNamespace(
         role=ROLE,
         vision_config=None,
-        model_config=_Holder(
+        model_config=SimpleNamespace(
             pretrained_config=cfg,
             mapping=cp_mapping,
             torch_dtype=torch.bfloat16,
@@ -481,13 +482,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
         },
     }
     return ModuleHandle(module=modeling, state=state, introspection=introspection)
-
-
-class _Holder:
-    """Attribute bag: the core / model config fields the production code reads."""
-
-    def __init__(self, **fields: Any) -> None:
-        self.__dict__.update(fields)
 
 
 def _step(modeling: Any, rows: int, cuda_graph: bool) -> Any:

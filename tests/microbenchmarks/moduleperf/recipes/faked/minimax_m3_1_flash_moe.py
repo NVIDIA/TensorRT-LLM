@@ -93,21 +93,17 @@ def _expert_ids(case: CaseSpec) -> list[list[int]]:
 
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
-    paired = _paired_moe.production_run(run, production)
-    handle = _paired_moe.build_production(
-        production, RECIPE.name, paired, ctx, modeling_path=production._MODELING
+    handle = _paired_moe.build_physical(
+        run, ctx, production, chain_provenance(), modeling_path=production._MODELING
     )
-    handle.introspection.update(
-        actual_backend=RECIPE.name, op_name=RECIPE.name, chain=chain_provenance()
-    )
-    handle.introspection["weight_provenance"] = {
-        **handle.introspection["weight_provenance"],
-        "recipe": RECIPE.name,
-        "router_weight": "FP32 fit to controlled logits on the production activation rows",
+    handle.introspection = {
+        **handle.introspection,
+        "weight_provenance": {
+            **handle.introspection["weight_provenance"],
+            "recipe": RECIPE.name,
+            "router_weight": "FP32 fit to controlled logits on the production activation rows",
+        },
     }
-    handle.introspection["actual_config"].update(
-        backend=RECIPE.name, routing_mode="forced", production_candidate_id=paired.candidate_id
-    )
     return handle
 
 

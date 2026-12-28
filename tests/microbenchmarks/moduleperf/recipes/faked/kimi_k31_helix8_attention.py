@@ -156,7 +156,7 @@ def _check_topk_flow(sources: dict[str, str]) -> None:
         bindings.extend((logical, physical))
     consumer = next(
         (
-            node
+            node.value
             for node in generation.body
             if isinstance(node, ast.Assign)
             and isinstance(node.value, ast.Call)
@@ -173,7 +173,7 @@ def _check_topk_flow(sources: dict[str, str]) -> None:
         )
     ):
         raise ValueError("sparse MLA no longer follows the Top-K remap")
-    kwargs = {kw.arg: kw.value for kw in consumer.value.keywords}
+    kwargs = {kw.arg: kw.value for kw in consumer.keywords}
     indices, sparse_args = kwargs.get("sparse_attn_indices"), kwargs.get(None)
     if not (
         indices is not None

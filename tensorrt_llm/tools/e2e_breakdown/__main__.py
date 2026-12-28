@@ -126,14 +126,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         module_layers_per_kind=args.module_layers_per_kind,
         breakdown_dir=None if args.breakdown_dir is None else os.path.abspath(args.breakdown_dir),
     )
+    breakdown = aggregate(cases, rank_results)
     result = {
         "model": args.model,
         "seed": args.seed,
         "load_format": load_format,
         "decode_mode": "eager" if config.get("cuda_graph_config", {}) is None else "graph",
-        **aggregate(cases, rank_results),
+        **breakdown,
     }
-    for name, case_result in result["cases"].items():
+    for name, case_result in breakdown["cases"].items():
         attention = [
             layer for layer in case_result["layers"] if "attn" in layer.get("segments_ms", {})
         ]

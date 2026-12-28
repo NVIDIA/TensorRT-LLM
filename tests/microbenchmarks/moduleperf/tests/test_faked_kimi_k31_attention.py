@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sys
 from collections import Counter
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +126,8 @@ def test_one_request_minimum_decode_still_distinguishes_page_footprints():
 
 
 class _Indexer:
+    _update_k_cache: Callable[[], None]
+
     def forward_from_projected(self, metadata, hidden_states, intermediates, is_generation=None):
         return "native topk"
 

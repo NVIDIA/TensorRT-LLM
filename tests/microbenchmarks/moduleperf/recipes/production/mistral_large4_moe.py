@@ -40,8 +40,8 @@ all-reduce is not part of this module.  The shared expert is measured: it is par
 layer's ``_mlp``, as the GLM5-Next recipe measures its shared expert.
 
 ``STAGE_PROBES`` instruments the production calls inside ``_mlp``: ``router`` (``cublas_mm`` and
-``renorm_moe_routing_op``) and ``experts`` (``target._linear_fp8``, ``flashinfer_silu_and_mul``,
-``fp4_quantize``, and ``fp4_block_scale_moe_runner``).
+``renorm_moe_routing_op``) and ``experts`` (``cute_dsl_fp8_block_scale_linear``,
+``flashinfer_silu_and_mul``, ``fp4_quantize``, and ``fp4_block_scale_moe_runner``).
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ TEXT_CONFIG = {
 STAGE_PROBES: tuple[StageProbe, ...] = (
     StageProbe("router", f"{_MODELING}:cublas_mm"),
     StageProbe("router", f"{_MODELING}:renorm_moe_routing_op"),
-    StageProbe("experts", "handle.state.target:_linear_fp8"),
+    StageProbe("experts", f"{_MODELING}:cute_dsl_fp8_block_scale_linear"),
     StageProbe("experts", f"{_MODELING}:flashinfer_silu_and_mul"),
     StageProbe("experts", f"{_MODELING}:fp4_quantize"),
     StageProbe("experts", f"{_MODELING}:fp4_block_scale_moe_runner"),
