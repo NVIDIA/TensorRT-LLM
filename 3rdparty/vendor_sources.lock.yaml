@@ -15,14 +15,14 @@ vendors:
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
     branch: attention-pipeline-sync--vendor
-    commit: af9cfb15b4bad144495b80635f142bc90bedd3b3
+    commit: 5cb5332b72561059d4c49055facb1f6b015f7601
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
     patch_digest: sha256:31a2c1c45896e67f2e8a1e4c1ea9b402896ce90ac9208121972cb7f938e8f16b
-    digest: sha256-tree-v1:849d3fca10c9cfd6625fc078922c969e5a38959c7f42932a7e9a4c54aa09209d
+    digest: sha256-tree-v1:4f04e4e9bc53cab23d9177179084c4397f2fea24d5064079d20bfa2943179cd1
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
     tag: v0.2.0

@@ -34,7 +34,7 @@ from cutlass.experimental.task_scheduling.resources import (
 from ...device.constants import TCGEN05_32B_SHAPE
 
 from ...device.layout import (
-    TASK_CACHE_TMEM_BASE_OFFSET,
+    warp_tmem_base,
     get_task_cache,
     num_softmax_scale_groups,
     smem_array,
@@ -391,7 +391,7 @@ class TmemSoftmaxLocalResource(MlaResource):
         """Return the TMEM address that stores this stage's softmax stats."""
         if cutlass.const_expr(self.tmem_alias_ref is not None):
             return (
-                task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+                warp_tmem_base(task_cache)
                 + Int32(self.tmem_alias_ref.tmem_alloc.offset)
                 + stage_info.stage_idx * Int32(self.cfg.tmem_s_cols)
             )
@@ -399,7 +399,7 @@ class TmemSoftmaxLocalResource(MlaResource):
         if cutlass.const_expr(self.cfg.kernel_variant == "keeps_mma_ab"):
             stats_stage_offset = stage_info.stage_idx * Int32(self.cfg.tmem_stats_cols)
         return (
-            task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+            warp_tmem_base(task_cache)
             + Int32(self.tmem_alloc.offset)
             + stats_stage_offset
         )

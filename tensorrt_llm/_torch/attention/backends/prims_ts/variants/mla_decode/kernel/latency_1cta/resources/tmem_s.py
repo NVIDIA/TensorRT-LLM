@@ -50,6 +50,7 @@ from ...device.constants import (
 
 
 from ...device.layout import (
+    warp_tmem_base,
     TASK_CACHE_LANE_IDX,
     TASK_CACHE_TMEM_BASE_OFFSET,
     TASK_CACHE_WARP_GRP_THREAD_IDX,
@@ -569,7 +570,7 @@ class TmemSResource(MlaResource):
         if cutlass.const_expr(cfg.single_kv_pipe):
             stage_col_offset = stage_info.stage_idx * Int32(cfg.tmem_s_cols)
         base_addr = (
-            task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+            warp_tmem_base(task_cache)
             + Int32(self.tmem_alloc.offset)
             + stage_col_offset
         )
