@@ -68,6 +68,7 @@ def _generation_graph_runner(mapping: Mapping, threshold: int | None) -> CUDAGra
             enable_attention_dp=False,
             is_encoder_decoder=False,
             batch_size=1,
+            num_seq_slots=1,
             mapping=mapping,
             dist=None,
             short_long_seq_len_threshold=threshold,
