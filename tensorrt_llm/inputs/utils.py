@@ -202,8 +202,9 @@ def load_audio(
         raise ValueError(f"Unsupported URL scheme: {scheme!r}")
     if scheme in ("", "file"):
         return soundfile.read(
-            _normalize_file_uri(audio) if scheme == "file" else audio)
-    return soundfile.read(BytesIO(read_media_bytes(audio)))
+            _normalize_file_uri(audio) if scheme == "file" else audio,
+            dtype="float32")
+    return soundfile.read(BytesIO(read_media_bytes(audio)), dtype="float32")
 
 
 async def async_load_audio(
@@ -213,12 +214,14 @@ async def async_load_audio(
     is_base64: bool = False,
 ) -> Tuple[np.ndarray, int]:
     if is_base64:
-        return await asyncio.to_thread(
-            lambda: soundfile.read(BytesIO(base64.b64decode(audio))))
+        return await asyncio.to_thread(lambda: soundfile.read(
+            BytesIO(base64.b64decode(audio)), dtype="float32"))
     if urlparse(audio).scheme not in ("http", "https"):
         return await asyncio.to_thread(load_audio, audio, format, device)
     audio_data = await _safe_aiohttp_get(audio)
-    return await asyncio.to_thread(soundfile.read, BytesIO(audio_data))
+    return await asyncio.to_thread(soundfile.read,
+                                   BytesIO(audio_data),
+                                   dtype="float32")
 
 
 def encode_base64_content_from_url(content_url: str) -> str:
@@ -2642,7 +2645,7 @@ def default_multimodal_input_loader(
             return load_image(item, device=device, **format_kwargs)
         source = read_media_bytes(item)
         if kind == "audio":
-            return soundfile.read(BytesIO(source))
+            return soundfile.read(BytesIO(source), dtype="float32")
         loader = MEDIA_IO_REGISTRY["image"].create(
             {
                 "device": device,

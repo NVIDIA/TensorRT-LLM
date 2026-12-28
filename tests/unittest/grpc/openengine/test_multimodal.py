@@ -594,13 +594,13 @@ def test_audio_reserves_before_decoding_and_preserves_samples(
 
     import soundfile
 
-    samples = np.arange(32 * channels, dtype=np.float64).reshape(32, channels) / 128
+    samples = np.arange(32 * channels, dtype=np.float32).reshape(32, channels) / 128
     encoded = BytesIO()
     soundfile.write(encoded, samples, 16000, format=audio_format)
     data = encoded.getvalue()
-    expected, _ = soundfile.read(BytesIO(data))
+    expected, _ = soundfile.read(BytesIO(data), dtype="float32")
     with soundfile.SoundFile(BytesIO(data)) as audio:
-        reserved_bytes = audio.frames * audio.channels * np.dtype(np.float64).itemsize
+        reserved_bytes = audio.frames * audio.channels * np.dtype(np.float32).itemsize
     budget = request_mapping._DecodedMediaBudget(reserved_bytes)
     original_read = soundfile.SoundFile.read
 
@@ -641,7 +641,7 @@ def test_audio_budget_rejects_before_allocation_and_cleans_up(outcome, monkeypat
 
     encoded = BytesIO()
     soundfile.write(encoded, np.zeros((32, 2)), 16000, format="FLAC")
-    budget = request_mapping._DecodedMediaBudget(511 if outcome == "oversized" else 512)
+    budget = request_mapping._DecodedMediaBudget(255 if outcome == "oversized" else 256)
     loader = media_io.AudioMediaIO(decoded_memory_reserver=budget.reserve)
 
     def read(audio, *args, **kwargs):
@@ -675,9 +675,9 @@ def test_audio_short_read_preserves_samples_and_accounts_for_owning_storage(
     import soundfile
 
     encoded = BytesIO()
-    samples = np.arange(32 * channels, dtype=np.float64).reshape(32, channels) / 128
+    samples = np.arange(32 * channels, dtype=np.float32).reshape(32, channels) / 128
     soundfile.write(encoded, samples, 16000, format="FLAC")
-    expected, _ = soundfile.read(BytesIO(encoded.getvalue()))
+    expected, _ = soundfile.read(BytesIO(encoded.getvalue()), dtype="float32")
     budget = request_mapping._DecodedMediaBudget(samples.nbytes)
     original_read = soundfile.SoundFile.read
 
@@ -708,13 +708,13 @@ async def test_audio_request_uses_one_shared_budget_without_double_charging(
 
     encoded = BytesIO()
     soundfile.write(encoded, np.zeros(32), 16000, format="FLAC")
-    monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 256)
+    monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 128)
     item = generation_pb2.MediaItem(
         modality=generation_pb2.MODALITY_AUDIO, raw_bytes=encoded.getvalue(), mime_type="audio/flac"
     )
     request = generation_pb2.GenerateRequest(prompt="transcribe", media=[item])
     mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
-    assert mapped["multi_modal_data"]["audio"][0][0].nbytes == 256
+    assert mapped["multi_modal_data"]["audio"][0][0].nbytes == 128
     request.media.append(item)
     with pytest.raises(ValueError, match="decoded media exceeds"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
