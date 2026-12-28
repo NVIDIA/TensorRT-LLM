@@ -88,9 +88,7 @@ def _text_qk_norm_rope(
 
 
 @torch.library.custom_op(
-    "trtllm::minimax_h3_v2_shared_text_qk_norm_rope__u2",
-    mutates_args=("qkv",),
-    device_types="cuda",
+    "trtllm::minimax_h3_v2_text_qk_norm_rope_", mutates_args=("qkv",), device_types="cuda"
 )
 def apply_text_qk_norm_rope(
     qkv: torch.Tensor,
@@ -173,3 +171,6 @@ def apply_text_qk_norm_rope(
 @apply_text_qk_norm_rope.register_fake
 def _(*args, **kwargs) -> None:
     return None
+
+
+text_qk_norm_rope_kernel = _text_qk_norm_rope

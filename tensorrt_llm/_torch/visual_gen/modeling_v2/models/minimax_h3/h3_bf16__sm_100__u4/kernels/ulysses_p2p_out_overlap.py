@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """Copy-Engine DMA + SM100 CuTe-DSL tail overlap for N=4 MiniMax-H3 Ulysses output P2P scatter.
 
 Overlaps the Ulysses output head-to-sequence all-to-all scatter with a 2-chunk head-group
@@ -46,6 +48,13 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from ...kernels.sdpa_flashinfer_cute import (
+    FLASHINFER_CUTE_HEAD_DIM,
+    FLASHINFER_CUTE_MIN_SEQ_LEN,
+    _get_fi_wrapper,
+    flashinfer_cute_dsl_sdpa_available,
+    run_flashinfer_cute_dsl_sdpa_qkv,
+)
 from .dit_attn_cute import (
     can_use_dit_attn_cute,
     can_use_dit_attn_direct_p2p_scatter,
@@ -58,13 +67,6 @@ from .dit_attn_cute import (
     run_dit_attn_cute,
     run_dit_attn_cute_runtime_p2p_scatter,
     run_dit_attn_cute_static_p2p_scatter,
-)
-from .sdpa_flashinfer_cute import (
-    FLASHINFER_CUTE_HEAD_DIM,
-    FLASHINFER_CUTE_MIN_SEQ_LEN,
-    _get_fi_wrapper,
-    flashinfer_cute_dsl_sdpa_available,
-    run_flashinfer_cute_dsl_sdpa_qkv,
 )
 from .ulysses_p2p_scatter import (
     _DEFAULT_TIMEOUT_MS,
@@ -85,6 +87,8 @@ from .ulysses_p2p_scatter import (
 )
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -117,7 +121,7 @@ _ENV_TAIL_MODE = "TRTLLM_H3_CE_TAIL_MODE"
 _ENV_LOCAL_COPY_MODE = "TRTLLM_H3_LOCAL_OUT_COPY_MODE"
 # Round-3 #1 verified shipping default on 4xGB200 (parity_r3_p2p_balance.json):
 # 12+2 split + async 4th-peer CE local-out copy (12_2_ce_async = -103.8 us/call, -1.159% lat,
-# -0.923% energy, +0.932% TF/W vs comb-v12 12_2_v8_stream7; beats 13_1_ce_async_pv8 by 30.8 us).
+# -0.923% energy, +0.932% TF/W vs baseline 12_2_v8_stream7; beats 13_1_ce_async_pv8 by 30.8 us).
 # Overridable via TRTLLM_H3_CE_TAIL_HEADS=1 or H3_ULYSSES_OUT_OVERLAP=13_1.
 DEFAULT_OUT_OVERLAP_TAIL_HEADS = 2
 DEFAULT_OUT_OVERLAP_SPLIT_H0 = OVERLAP_H_LOCAL - DEFAULT_OUT_OVERLAP_TAIL_HEADS  # 12
@@ -171,7 +175,7 @@ def resolve_local_out_copy_mode() -> str:
     Returns:
       - ``"ce_async"`` (default): dispatch local self-peer 2D DMA on the 4th async CE stream
         concurrently with Chunk-1 FMHA (eliminating serialized Stream-7 ``LocalOutCopyV8``).
-      - ``"v8_stream7"``: comb-v12 Pillar-1 path (3-peer remote CE + Stream-7 ``LocalOutCopyV8``).
+      - ``"v8_stream7"``: baseline Pillar-1 path (3-peer remote CE + Stream-7 ``LocalOutCopyV8``).
     """
     raw = os.environ.get(_ENV_LOCAL_COPY_MODE, "").strip().lower()
     if raw in ("v8", "v8_stream7", "local_v8", "stream7", "comb_v12"):
@@ -511,7 +515,7 @@ class _CopyEngineP2POutScatter:
           - ``skip_self=False`` (Round-3 ``ce_async`` default): all 4 peers (3 remote + local
             self) launch asynchronously on ``self._streams[0..3]`` concurrently with Chunk-1
             FMHA, eliminating serialized Stream-7 ``LocalOutCopyV8``.
-          - ``skip_self=True`` (``v8_stream7`` / comb-v12 mode): only the ``world_size - 1``
+          - ``skip_self=True`` (``v8_stream7`` / baseline mode): only the ``world_size - 1``
             remote peers launch on CE; caller copies local rows via ``_LocalOutCopyV8Cute``.
           - ``skip_pad_memset=True``: omits per-layer ``cudaMemset2DAsync`` because trailing
             padding rows are zeroed race-free on the owning rank after Barrier 2.
@@ -662,7 +666,7 @@ def _peer_rot_shift(num_ctas: int, world_size: int) -> int:
     return max(1, shift)
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -796,7 +800,7 @@ if _CUTE_DSL_AVAILABLE:
             bid, _, _ = cute.arch.block_idx()
             tidx, _, _ = cute.arch.thread_idx()
 
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             s_in_i64 = Int64(s_in)
             local_rows_i64 = Int64(local_rows)
             dst_row_i64 = Int64(self.dst_row_bytes)
@@ -885,6 +889,12 @@ if _CUTE_DSL_AVAILABLE:
                                 else:
                                     _st_global_v8_l2ef(dst_cur, [z, z, z, z, z, z, z, z])
 
+    _PersistentV8P2POutCute._kernel.set_name_prefix(
+        _PersistentV8P2POutCute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class _PersistentV8P2POutCuteUneven:
         """SM100 persistent CuTe-DSL 256-bit v8 NHD P2P out-scatter with uneven ``rank_offsets``."""
 
@@ -962,7 +972,7 @@ if _CUTE_DSL_AVAILABLE:
             bid, _, _ = cute.arch.block_idx()
             tidx, _, _ = cute.arch.thread_idx()
 
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             s_in_i64 = Int64(s_in)
             dst_row_i64 = Int64(self.dst_row_bytes)
 
@@ -1065,8 +1075,14 @@ if _CUTE_DSL_AVAILABLE:
                                     else:
                                         _st_global_v8_l2ef(dst_cur, [z, z, z, z, z, z, z, z])
 
+    _PersistentV8P2POutCuteUneven._kernel.set_name_prefix(
+        _PersistentV8P2POutCuteUneven.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
-if _CUTE_DSL_AVAILABLE:
+
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     class _LocalOutCopyV8Cute:
         """SM100 256-bit local D2D copy for owned FMHA output + optional inline all-head pad zero.
@@ -1125,8 +1141,8 @@ if _CUTE_DSL_AVAILABLE:
             s_in = Int32(mOut.shape[1])
             local_rows = Int32(mDst.shape[1])
 
-            out_base = mOut.iterator.toint()
-            dst_base = mDst.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            dst_base = mDst.iterator.toint()  # pyrefly: ignore[missing-attribute]
             stride_ob_bytes = Int64(mOut.stride[0]) * Int64(2)
             stride_os_bytes = Int64(mOut.stride[1]) * Int64(2)
             dst_row_i64 = Int64(self.dst_row_bytes)
@@ -1185,6 +1201,12 @@ if _CUTE_DSL_AVAILABLE:
                             + Int64(vec) * Int64(32)
                         )
                         _st_global_v8_wb(dst_ptr, [z, z, z, z, z, z, z, z])
+
+    _LocalOutCopyV8Cute._kernel.set_name_prefix(
+        _LocalOutCopyV8Cute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class _SharedOutScatterV8Cute:
         """SM100 256-bit scatter of shared-Q FMHA output ``[1, q_len, h_shared, 128]`` to Phase-A owners.
@@ -1249,7 +1271,7 @@ if _CUTE_DSL_AVAILABLE:
 
             q_len = Int32(mOutSh.shape[1])
             if q_len > Int32(0):
-                out_base = mOutSh.iterator.toint()
+                out_base = mOutSh.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 stride_os_bytes = Int64(mOutSh.stride[1]) * Int64(2)
                 dst_row_i64 = Int64(self.dst_row_bytes)
                 dst_head_off_i64 = Int64(dst_head_offset) * Int64(OVERLAP_HEAD_DIM * 2)
@@ -1294,6 +1316,12 @@ if _CUTE_DSL_AVAILABLE:
                     else:
                         _st_global_v8_l2ef(dst_ptr, v)
 
+    _SharedOutScatterV8Cute._kernel.set_name_prefix(
+        _SharedOutScatterV8Cute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 # =============================================================================
 # 3. Per-Device Caches, Helpers & Clean Teardown
@@ -1304,9 +1332,6 @@ _PERSISTENT_V8_CACHE: dict[tuple[int, int, int, int, int, bool], Any] = {}
 _LOCAL_COPY_V8_CACHE: dict[tuple[int, int, int, int], Any] = {}
 _SHARED_SCATTER_V8_CACHE: dict[tuple[int, int, int, int, int], Any] = {}
 _PENDING_OVERLAP: dict[str, tuple[Any, ...]] = {}
-_persistent_v8_failed = False
-_local_copy_v8_failed = False
-_shared_scatter_v8_failed = False
 
 
 def _p1_fix_enabled() -> bool:
@@ -1594,15 +1619,13 @@ def _launch_local_copy_v8_or_fallback(
     zero_all_pad_heads: bool = False,
 ) -> None:
     """Copy local rank's valid rows from ``out`` into ``dst_local`` via SM100 256-bit v8 stores."""
-    global _local_copy_v8_failed
     batch, s_in, h_chunk, head_dim = out.shape
     local_rows = dst_local.shape[1]
     h_full = dst_local.shape[2]
     if batch == 0 or local_rows == 0:
         return
     if (
-        not _local_copy_v8_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and h_chunk > 0
         and head_dim == OVERLAP_HEAD_DIM
         and out.is_cuda
@@ -1626,22 +1649,16 @@ def _launch_local_copy_v8_or_fallback(
             and (dst_local.stride(0) % 16 == 0)
             and (dst_local.stride(1) % 16 == 0)
         ):
-            try:
-                fn = _get_compiled_local_copy_v8(out.device, h_chunk=h_chunk, h_full=h_full)
-                with torch.cuda.device(out.device):
-                    fn(
-                        out,
-                        dst_local,
-                        int(tok_start),
-                        int(dst_head_offset),
-                        1 if zero_all_pad_heads else 0,
-                    )
-                return
-            except Exception as exc:  # noqa: BLE001
-                _local_copy_v8_failed = True
-                logger.warning(
-                    f"H3UlyssesP2POutOverlap LocalOutCopyV8 failed; using PyTorch copy fallback: {exc}"
+            fn = _get_compiled_local_copy_v8(out.device, h_chunk=h_chunk, h_full=h_full)
+            with torch.cuda.device(out.device):
+                fn(
+                    out,
+                    dst_local,
+                    int(tok_start),
+                    int(dst_head_offset),
+                    1 if zero_all_pad_heads else 0,
                 )
+            return
 
     valid_local_rows = max(0, min(local_rows, s_in - tok_start))
     if valid_local_rows > 0 and h_chunk > 0:
@@ -1664,7 +1681,6 @@ def _launch_shared_out_scatter_v8_or_fallback(
     h_full: int,
 ) -> None:
     """Scatter shared-Q FMHA output ``[B, q_len, h_shared, 128]`` to Phase-A sequence owners."""
-    global _shared_scatter_v8_failed
     batch, q_len, h_shared, head_dim = out_sh.shape
     if batch == 0 or q_len == 0 or h_shared == 0:
         return
@@ -1681,7 +1697,6 @@ def _launch_shared_out_scatter_v8_or_fallback(
 
     if (
         batch == 1
-        and not _shared_scatter_v8_failed
         and _CUTE_DSL_AVAILABLE
         and ws.world_size == OVERLAP_WORLD_SIZE
         and head_dim == OVERLAP_HEAD_DIM
@@ -1697,30 +1712,24 @@ def _launch_shared_out_scatter_v8_or_fallback(
             or (out_sh.stride(1) % 16 != 0)
         ):
             out_sh = out_sh.contiguous()
-        try:
-            fn = _get_compiled_shared_scatter_v8(
-                out_sh.device,
-                h_shared=h_shared,
-                world_size=ws.world_size,
-                h_full=h_full,
+        fn = _get_compiled_shared_scatter_v8(
+            out_sh.device,
+            h_shared=h_shared,
+            world_size=ws.world_size,
+            h_full=h_full,
+        )
+        with torch.cuda.device(out_sh.device):
+            fn(
+                out_sh,
+                ptrs_gpu,
+                r1,
+                r2,
+                r3,
+                int(q_start),
+                int(ws.rank),
+                int(dst_head_offset),
             )
-            with torch.cuda.device(out_sh.device):
-                fn(
-                    out_sh,
-                    ptrs_gpu,
-                    r1,
-                    r2,
-                    r3,
-                    int(q_start),
-                    int(ws.rank),
-                    int(dst_head_offset),
-                )
-            return
-        except Exception as exc:  # noqa: BLE001
-            _shared_scatter_v8_failed = True
-            logger.warning(
-                f"H3UlyssesP2POutOverlap SharedOutScatterV8 failed; using PyTorch fallback: {exc}"
-            )
+        return
 
     # Pure-PyTorch symmetric-memory fallback preserving exact global-row -> Phase-A owner routing.
     offs = (r0, r1, r2, r3, r4)
@@ -1847,14 +1856,12 @@ def _launch_tail_v8_or_fallback(
     max_rows: int = 0,
 ) -> None:
     """Scatter chunk ``out`` on ``compute_stream`` via PersistentV8 (with CE/PyTorch fallback)."""
-    global _persistent_v8_failed
     batch, s_in, h_chunk, head_dim = out.shape
     eff_max_rows = int(max_rows) if max_rows > 0 else int(local_rows)
     if batch == 0 or (local_rows == 0 and eff_max_rows == 0):
         return
     if (
         s_in > 0
-        and not _persistent_v8_failed
         and _CUTE_DSL_AVAILABLE
         and ws.world_size == OVERLAP_WORLD_SIZE
         and head_dim == OVERLAP_HEAD_DIM
@@ -1870,40 +1877,34 @@ def _launch_tail_v8_or_fallback(
             or (out.stride(1) % 16 != 0)
         ):
             out = out.contiguous()
-        try:
-            if rank_offsets is None:
-                fn = _get_compiled_persistent_v8(
-                    out.device,
-                    h_chunk=h_chunk,
-                    world_size=ws.world_size,
-                    h_full=h_full,
-                    uneven=False,
-                )
-                with torch.cuda.device(out.device):
-                    fn(out, ptrs_gpu, int(ws.rank), int(local_rows), int(dst_head_offset))
-            else:
-                fn = _get_compiled_persistent_v8(
-                    out.device,
-                    h_chunk=h_chunk,
-                    world_size=ws.world_size,
-                    h_full=h_full,
-                    uneven=True,
-                )
-                with torch.cuda.device(out.device):
-                    fn(
-                        out,
-                        ptrs_gpu,
-                        rank_offsets,
-                        int(ws.rank),
-                        eff_max_rows,
-                        int(dst_head_offset),
-                    )
-            return
-        except Exception as exc:  # noqa: BLE001
-            _persistent_v8_failed = True
-            logger.warning(
-                f"H3UlyssesP2POutOverlap PersistentV8 failed; falling back to CE/PyTorch: {exc}"
+        if rank_offsets is None:
+            fn = _get_compiled_persistent_v8(
+                out.device,
+                h_chunk=h_chunk,
+                world_size=ws.world_size,
+                h_full=h_full,
+                uneven=False,
             )
+            with torch.cuda.device(out.device):
+                fn(out, ptrs_gpu, int(ws.rank), int(local_rows), int(dst_head_offset))
+        else:
+            fn = _get_compiled_persistent_v8(
+                out.device,
+                h_chunk=h_chunk,
+                world_size=ws.world_size,
+                h_full=h_full,
+                uneven=True,
+            )
+            with torch.cuda.device(out.device):
+                fn(
+                    out,
+                    ptrs_gpu,
+                    rank_offsets,
+                    int(ws.rank),
+                    eff_max_rows,
+                    int(dst_head_offset),
+                )
+        return
 
     ce = _get_ce_scatter(out.device, world_size=ws.world_size, h_full=h_full)
     can_ce = ce.available and (rank_offsets is None or rank_offsets_host is not None)
@@ -2552,27 +2553,6 @@ def _run_flashinfer_chunk(
 
     has_q_bounds = last_head_q_tile_start >= 0 and last_head_q_tile_end > last_head_q_tile_start
     if has_q_bounds:
-        if (
-            _dit_attn_supports_last_head_q_bounds()
-            and not is_layer_force_flashinfer(layer_idx)
-            and can_use_dit_attn_cute(q, k, v, scale)
-        ):
-            try:
-                return run_dit_attn_cute(
-                    q,
-                    k,
-                    v,
-                    scale,
-                    layer_idx=layer_idx,
-                    head_offset=int(head_offset),
-                    last_head_q_tile_start=int(last_head_q_tile_start),
-                    last_head_q_tile_end=int(last_head_q_tile_end),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "H3UlyssesP2POutOverlap CuTe-DSL 2-CTA paired-Q chunk failed; "
-                    f"falling back to split-head Q-slice path: {exc}"
-                )
         # Fallback when dit_attn_cute lacks last_head_q_tile bounds or on L45..L49 FlashInfer layers:
         # compute H-1 full heads + owned row slice [row_s, row_e) of head H-1 into one NHD buffer.
         out_buf = q.new_empty((batch, s_run, num_heads, head_dim))
@@ -2749,7 +2729,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     # Round-3 Opt 1: when local_copy_mode == "ce_async" (default), ALL 4 peers (3 remote + local
     # self) launch asynchronously on CE streams concurrently with Chunk-1 FMHA, eliminating the
     # serialized Stream-7 LocalOutCopyV8 kernel. Set TRTLLM_H3_LOCAL_OUT_COPY_MODE=v8_stream7 to
-    # revert to the comb-v12 Pillar-1 Stream-7 LocalOutCopyV8 path for clean ABBA comparison.
+    # revert to the baseline Pillar-1 Stream-7 LocalOutCopyV8 path for clean ABBA comparison.
     use_async_local_ce = can_ce and (local_copy_mode == "ce_async")
     skip_self_ce = (not use_async_local_ce) and use_p1_fix
     skip_pad_memset_ce = use_p1_fix or use_async_local_ce
@@ -4001,14 +3981,14 @@ def _run_ulysses_fmha_p2p_out_overlap_paired_entry(
         n_c1 = 3 * batch * eff_s_total * tail_i * OVERLAP_HEAD_DIM
         base = int(elem_offset)
         qkv_c0 = (
-            ws.qkv_local_bf16[base : base + n_c0].view(
+            ws.local_bf16[base : base + n_c0].view(
                 3, batch, eff_s_total, h0_total, OVERLAP_HEAD_DIM
             )
             if h0_total > 0
             else None
         )
         qkv_c1 = (
-            ws.qkv_local_bf16[base + n_c0 : base + n_c0 + n_c1].view(
+            ws.local_bf16[base + n_c0 : base + n_c0 + n_c1].view(
                 3, batch, eff_s_total, tail_i, OVERLAP_HEAD_DIM
             )
             if tail_i > 0

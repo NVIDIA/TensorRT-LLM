@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """MiniMax-H3 Blackwell SM100 CuTe-DSL fused FFN Gate+Up+SwiGLU kernel.
 
 SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL FFN SwiGLU
@@ -64,6 +66,8 @@ L2_HINTS = {
 DEFAULT_VARIANT = "w5_packed_tail_clc3"
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -83,7 +87,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def _round_bf16x2(a, b, *, loc=None, ip=None):
@@ -1089,6 +1093,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    GateUpSwiGLU.ffn_swiglu_cute_kernel.set_name_prefix(
+        GateUpSwiGLU.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 CONFIG = dict(
     cluster_shape_mn=(2, 1),
@@ -1107,17 +1117,11 @@ CONFIG = dict(
 )
 
 _compiled = {}
-_ffn_swiglu_cute_failed = False
 
 
 def ffn_swiglu_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
-    return (
-        not _ffn_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def ffn_swiglu_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1223,7 +1227,6 @@ def _run_ffn_swiglu_cute(
     round_preact_bf16: bool,
     newton_iters: int,
 ) -> torch.Tensor:
-    global _ffn_swiglu_cute_failed
     if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
         raise ValueError(
             "Expected 2D x [M, K] and weight [2I, K], got "
@@ -1233,8 +1236,7 @@ def _run_ffn_swiglu_cute(
         return torch.empty((0, weight.shape[0] // 2), dtype=x.dtype, device=x.device)
     cache_key = (x.device.index, bool(round_preact_bf16), int(newton_iters))
     if (
-        not _ffn_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and weight.is_cuda
         and weight.device == x.device
@@ -1245,23 +1247,17 @@ def _run_ffn_swiglu_cute(
         and torch.cuda.get_device_capability(x.device)[0] >= 10
         and (cache_key in _compiled or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)
-            run(
-                x_c,
-                w_c,
-                out,
-                round_preact_bf16=round_preact_bf16,
-                newton_iters=newton_iters,
-            )
-            return out
-        except Exception as exc:
-            _ffn_swiglu_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL FFN Gate+Up+SwiGLU failed; falling back to QuACK/unfused BF16 SwiGLU: {exc}"
-            )
+        x_c = _ensure_aligned_contiguous(x)
+        w_c = _ensure_aligned_contiguous(weight)
+        out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)
+        run(
+            x_c,
+            w_c,
+            out,
+            round_preact_bf16=round_preact_bf16,
+            newton_iters=newton_iters,
+        )
+        return out
     return _fallback_gate_up_swiglu(x, weight)
 
 

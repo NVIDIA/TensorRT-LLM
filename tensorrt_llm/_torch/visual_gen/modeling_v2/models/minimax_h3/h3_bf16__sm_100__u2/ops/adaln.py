@@ -149,7 +149,8 @@ class H3NormMod(OpWrapper):
     def reference(self, x, w, mod, idx, eps, scale_col, shift_col):
         return _norm_mod_ref(x, w, mod, idx, eps, scale_col, shift_col)
 
-    def is_valid(self, x, w, mod, idx, eps, scale_col, shift_col):
+    def is_valid(self, x, w, mod, idx, eps, scale_col, shift_col, *, out_dtype=None):
+        del eps, out_dtype
         _validate(x, w, mod, idx, scale_col, shift_col)
 
 
@@ -191,7 +192,9 @@ class H3GateResNormModExt(OpWrapper):
         )
 
     def __call__(self, x, a, gate, w, mod, idx, eps, scale_col, shift_col):
-        if self.can_use_cute(x, a, gate, w, mod, idx, eps, scale_col, shift_col):
+        if _can_use_adaln_gate_res_norm_mod_ext_cute(
+            x, a, gate, w, mod, idx, eps, scale_col, shift_col
+        ):
             if mod.shape[0] < adaln_cute.M_ROWS:
                 mod = _pad_mod_rows(mod)
             if gate.shape[0] < adaln_cute.M_ROWS:
@@ -241,7 +244,10 @@ class H3GateResNormModFinal(OpWrapper):
         shift = mod2[:, shift_col].index_select(0, mod_idx).float()
         return norm.float() * (1 + scale) + shift
 
-    def is_valid(self, x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col):
+    def is_valid(
+        self, x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col, *, out_dtype=None
+    ):
+        del eps, out_dtype
         hidden = x.shape[-1]
         assert 0 < hidden <= 6 * 1024 and x.dtype == torch.bfloat16
         assert a.shape == x.shape

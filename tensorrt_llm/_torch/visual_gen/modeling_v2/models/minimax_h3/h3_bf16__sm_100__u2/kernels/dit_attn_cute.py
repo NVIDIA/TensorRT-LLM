@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """MiniMax-H3 Blackwell SM100 CuTe-DSL lossless BF16 DiT dense self-attention kernel.
 
 Combines dual-die L2-swizzled 2-CTA attention with **symbolic sequence length
@@ -41,7 +43,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 # Lossless adaptive per-head GPU weight_shift (default ON): normal heads stay bitwise at
 # base weight_shift; high-norm heads (e.g. L45/L48) raise their per-head shift dynamically
@@ -114,6 +115,8 @@ EVICT_FIRST = 0x12F0000000000000
 EVICT_LAST = 0x14F0000000000000
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -134,7 +137,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def tmem_after_wait(*, loc=None, ip=None):
@@ -302,8 +305,8 @@ if _CUTE_DSL_AVAILABLE:
         rows_at_once = NORM_THREADS // NORM_LANES
         row_bytes = Int64(q.shape[1] * D * 2)
         head_lane_off = Int64(head * (D * 2) + lane * 32)
-        q_base = q.iterator.toint() + head_lane_off
-        k_base = k.iterator.toint() + head_lane_off
+        q_base = q.iterator.toint() + head_lane_off  # pyrefly: ignore[missing-attribute]
+        k_base = k.iterator.toint() + head_lane_off  # pyrefly: ignore[missing-attribute]
         q_max = Float32(0)
         k_max = Float32(0)
         for step in cutlass.range(NORM_ROWS // rows_at_once, unroll=2):
@@ -1733,7 +1736,6 @@ _compiled = {}
 _compiled_precert = {}
 _device_sms_cache: dict[int, int] = {}
 _tail_prewarmed: set[tuple[int, int]] = set()
-_dit_attn_cute_failed = False
 # Single-entry weakref cache for per-step static key_padding_mask -> (is_prefix, prefix_len),
 # eliminating 49/50 redundant GPU reductions & host syncs per denoising step.
 _mask_cache_entry = None
@@ -1741,12 +1743,7 @@ _mask_cache_entry = None
 
 def dit_attn_cute_available() -> bool:
     """Return True when the SM100/SM103 CuTe-DSL BF16 DiT dense attention kernel can run."""
-    return (
-        not _dit_attn_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_max_active_clusters(device: torch.device) -> int:
@@ -2166,7 +2163,6 @@ def dit_attn_cute(
     precomputed_qk_max: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Opaque SM100 CuTe-DSL BF16 DiT dense attention op with zero-copy prefix trim."""
-    global _dit_attn_cute_failed
     if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
         raise ValueError(
             "Expected matching 4D BSHD Q/K/V tensors, got "
@@ -2186,8 +2182,7 @@ def dit_attn_cute(
         is_prefix, valid_len = _resolve_prefix_mask(key_padding_mask, s_pad)
 
     if (
-        not _dit_attn_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and is_prefix
         and batch == 1
         and is_supported_heads(heads)
@@ -2201,56 +2196,52 @@ def dit_attn_cute(
         and v.dtype == torch.bfloat16
         and tuple(torch.cuda.get_device_capability(q.device)) in ((10, 0), (10, 3))
     ):
-        try:
-            with torch.inference_mode(False), torch.no_grad():
-                q_c = _ensure_aligned_32(q)
-                k_c = _ensure_aligned_32(k)
-                v_c = _ensure_aligned_32(v)
-                out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
-                # Zero-copy prefix trim: B==1 slice preserves contiguity & 32B alignment, and
-                # .view() normalizes stride(0) to valid_len * heads * D.
-                q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
-                k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
-                v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
-                o_v = out[:, :valid_len].view(1, valid_len, heads, D)
-                if (
-                    precomputed_qk_max is not None
-                    and precomputed_qk_max.is_cuda
-                    and precomputed_qk_max.device == q_c.device
-                    and precomputed_qk_max.dtype == torch.float32
-                    and precomputed_qk_max.ndim == 3
-                    and precomputed_qk_max.shape[0] == 2
-                    and precomputed_qk_max.shape[1] == 2
-                    and precomputed_qk_max.shape[2] >= heads
-                ):
-                    qk_max_c = _ensure_aligned_32(precomputed_qk_max)
-                    s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
-                    if s_main > 0:
-                        tail_len = valid_len - s_main
-                        run_precert(
-                            q_v[:, :s_main].view(1, s_main, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, :s_main].view(1, s_main, heads, D),
-                            qk_max_c,
-                        )
-                        _run_tail_attn_u2(
-                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            q_c.device,
-                        )
-                    else:
-                        run_precert(q_v, k_v, v_v, o_v, qk_max_c)
+        with torch.inference_mode(False), torch.no_grad():
+            q_c = _ensure_aligned_32(q)
+            k_c = _ensure_aligned_32(k)
+            v_c = _ensure_aligned_32(v)
+            out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
+            # Zero-copy prefix trim: B==1 slice preserves contiguity & 32B alignment, and
+            # .view() normalizes stride(0) to valid_len * heads * D.
+            q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
+            k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
+            v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
+            o_v = out[:, :valid_len].view(1, valid_len, heads, D)
+            if (
+                precomputed_qk_max is not None
+                and precomputed_qk_max.is_cuda
+                and precomputed_qk_max.device == q_c.device
+                and precomputed_qk_max.dtype == torch.float32
+                and precomputed_qk_max.ndim == 3
+                and precomputed_qk_max.shape[0] == 2
+                and precomputed_qk_max.shape[1] == 2
+                and precomputed_qk_max.shape[2] >= heads
+            ):
+                qk_max_c = _ensure_aligned_32(precomputed_qk_max)
+                s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_precert(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                        qk_max_c,
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
                 else:
-                    run(q_v, k_v, v_v, o_v)
-                if valid_len < s_pad:
-                    out[:, valid_len:].zero_()
-                return out
-        except Exception as exc:
-            _dit_attn_cute_failed = True
-            logger.warning(f"CuTe-DSL BF16 DiT dense attention failed; falling back to SDPA: {exc}")
+                    run_precert(q_v, k_v, v_v, o_v, qk_max_c)
+            else:
+                run(q_v, k_v, v_v, o_v)
+            if valid_len < s_pad:
+                out[:, valid_len:].zero_()
+            return out
     return _fallback_sdpa(q, k, v, key_padding_mask, valid_seq_len)
 
 

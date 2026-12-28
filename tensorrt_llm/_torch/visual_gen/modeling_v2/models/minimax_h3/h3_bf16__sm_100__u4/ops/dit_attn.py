@@ -3,6 +3,10 @@
 """Op-layer facade for MiniMax-H3 DiT attention, hetero-FMHA, and Ulysses P2P overlap kernels."""
 
 from ...kernels.qkv_qk_rope_cute import HEAD_DIM, NUM_HEADS
+from ...kernels.sdpa_flashinfer_cute import (
+    flashinfer_cute_dsl_sdpa_available,
+    run_flashinfer_cute_dsl_sdpa_qkv,
+)
 from ..kernels.dit_attn_cute import (
     can_use_dit_attn_cute,
     dump_runtime_retry_counters,
@@ -12,10 +16,6 @@ from ..kernels.dit_attn_cute import (
     run_dit_attn_cute,
 )
 from ..kernels.qkv_qk_rope_p2p_cute import prewarm_qkv_qk_rope_p2p_cute, reset_qkv_p2p_compile_state
-from ..kernels.sdpa_flashinfer_cute import (
-    flashinfer_cute_dsl_sdpa_available,
-    run_flashinfer_cute_dsl_sdpa_qkv,
-)
 from ..kernels.ulysses_p2p_out_overlap import (
     OVERLAP_MIN_LOCAL_ROWS,
     prewarm_p2p_output_overlap_kernels,

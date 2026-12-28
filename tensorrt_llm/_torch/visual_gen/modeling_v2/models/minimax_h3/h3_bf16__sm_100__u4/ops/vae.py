@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
-from ..kernels.fused_vae import (
+from ...kernels.fused_vae_extra import (
     apply_audio_activation1d_snake_beta,
     apply_vae_attention_fp16,
     apply_vae_qk_norm_rope_fp16,
@@ -28,9 +28,11 @@ from ..kernels.fused_vae import (
     apply_vae_video_to_uint8,
     vae_attention_available,
 )
-from ..kernels.fused_vae import cleanup_vae_attention_caches as _cleanup_fa4_vae_attention_caches
-from ..kernels.fused_vae import vae_attention_backend_name as _fa4_vae_attention_backend_name
-from ..kernels.fused_vae import vae_rmsnorm_mode_name as _triton_vae_rmsnorm_mode_name
+from ...kernels.fused_vae_extra import (
+    cleanup_vae_attention_caches as _cleanup_fa4_vae_attention_caches,
+)
+from ...kernels.fused_vae_extra import vae_attention_backend_name as _fa4_vae_attention_backend_name
+from ...kernels.fused_vae_extra import vae_rmsnorm_mode_name as _triton_vae_rmsnorm_mode_name
 from ..kernels.vae_qkv_qk_rope_cute import (
     VAE_QKV_EPS,
     VAE_QKV_HEAD_DIM,
@@ -78,31 +80,6 @@ from ..kernels.vae_swiglu_cute import (
     vae_swiglu_cute_shape_ok,
     warmup_vae_swiglu_cute,
 )
-
-apply_vae_p2p_allgather_cute = None
-apply_vae_p2p_stitch_boxes_to_uint8_cute = None
-apply_vae_stitch_boxes_to_uint8_cute = None
-build_p2p_tile_luts = None
-
-
-def cleanup_vae_post_p2p_caches() -> None:
-    return None
-
-
-def get_vae_post_p2p_workspace(*_args, **_kwargs):
-    return None
-
-
-def _resolve_vae_post_mode_kernel(mode: str | None = None) -> str:
-    return "triton"
-
-
-def vae_post_stitch_cute_available() -> bool:
-    return False
-
-
-def _warmup_vae_post_stitch_cute_kernel(_device: torch.device, *, force: bool = False) -> None:
-    return None
 
 
 def _apply_vae_qk_norm_rope_ref(
@@ -469,9 +446,12 @@ class H3VaeGateUpSwiGLU(OpWrapper):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape = x.shape[:-1]
-        y = true_fp32_matmul(x.reshape(-1, x.shape[-1]), weight.t())
-        if bias is not None:
-            y = y + bias.float()
+        with true_fp32_matmul():
+            y = F.linear(
+                x.reshape(-1, x.shape[-1]).float(),
+                weight.float(),
+                bias.float() if bias is not None else None,
+            )
         up, gate = y.chunk(2, dim=-1)
         return (up * F.silu(gate)).to(torch.float16).view(*orig_shape, weight.shape[0] // 2)
 
@@ -796,56 +776,6 @@ def vae_bf16_residual_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-_POST_CUTE_OPT_IN_MODES = frozenset(
-    {"cute", "local_cute", "local", "p2p_fused", "p2p", "p2p_allgather", "allgather", "p2p_ag"}
-)
-
-
-def resolve_vae_post_mode(mode: str | None = None) -> str:
-    """Resolve active VAE post gather/stitch mode (default ``"triton"``; opt-in CuTe modes)."""
-    if mode is None:
-        raw = os.environ.get("TRTLLM_H3_VAE_POST_MODE", "").strip().lower()
-        if not raw:
-            flag = os.environ.get("TRTLLM_H3_VAE_POST_STITCH_CUTE", "").strip().lower()
-            return "local_cute" if flag in ("1", "true", "yes", "on") else "triton"
-    else:
-        raw = str(mode).strip().lower()
-    if raw in ("local_cute", "local", "cute"):
-        return "local_cute"
-    if raw in ("p2p_allgather", "allgather", "p2p_ag"):
-        return "p2p_allgather"
-    if raw in ("p2p_fused", "p2p"):
-        return "p2p_fused"
-    return "triton"
-
-
-def vae_post_stitch_cute_enabled() -> bool:
-    """Return True only when CuTe VAE post-stitch is explicitly opted in via env (default off).
-
-    Default keeps ``comb-v12``'s bit-exact Triton ``apply_vae_stitch_boxes_to_uint8`` active
-    with zero CuTe-DSL stitch compile overhead. Opt in explicitly via
-    ``TRTLLM_H3_VAE_POST_MODE=cute`` (or ``local_cute`` / ``p2p_fused`` / ``p2p_allgather``) or
-    ``TRTLLM_H3_VAE_POST_STITCH_CUTE=1``.
-    """
-    raw_mode = os.environ.get("TRTLLM_H3_VAE_POST_MODE", "").strip().lower()
-    if raw_mode:
-        return raw_mode in _POST_CUTE_OPT_IN_MODES
-    raw_flag = os.environ.get("TRTLLM_H3_VAE_POST_STITCH_CUTE", "").strip().lower()
-    return raw_flag in ("1", "true", "yes", "on")
-
-
-def warmup_vae_post_stitch_cute(device: torch.device, *, force: bool = False) -> None:
-    """Pre-compile CuTe-DSL post-stitch kernels only when explicitly opted in (or ``force=True``)."""
-    if not force and not vae_post_stitch_cute_enabled():
-        return
-    if not vae_post_stitch_cute_available():
-        return
-    try:
-        _warmup_vae_post_stitch_cute_kernel(device, force=force)
-    except TypeError:
-        _warmup_vae_post_stitch_cute_kernel(device)
-
-
 @contextmanager
 def vae_rmsnorm_mode_context(mode: str | None) -> Iterator[None]:
     """Temporarily override the Video VAE RMSNorm mode (e.g. ``"nonpers_w8"`` or ``"cute_v8_1warp"``)."""
@@ -977,6 +907,15 @@ class H3VaeAttentionKfD64(OpWrapper):
         assert q.shape[2] == KF_VAE_SDPA_HEADS and q.shape[3] == KF_VAE_SDPA_HEAD_DIM
 
 
+def _resolve_vae_attention_backend(backend: str | None) -> str | None:
+    if backend is not None:
+        return backend.strip().lower()
+    override = _VAE_ATTENTION_BACKEND.get()
+    if override is not None:
+        return override
+    return _env_vae_attention_backend()
+
+
 class H3VaeAttention(OpWrapper):
     """Lossless FP16 SM100 Video VAE self-attention (CuTe-DSL D=64 default, FA4 fallback)."""
 
@@ -1003,12 +942,7 @@ class H3VaeAttention(OpWrapper):
     )
 
     def _resolve_backend(self, backend: str | None) -> str | None:
-        if backend is not None:
-            return backend.strip().lower()
-        override = _VAE_ATTENTION_BACKEND.get()
-        if override is not None:
-            return override
-        return _env_vae_attention_backend()
+        return _resolve_vae_attention_backend(backend)
 
     def warmup(
         self,
@@ -1061,7 +995,7 @@ class H3VaeAttention(OpWrapper):
         *,
         backend: str | None = None,
     ) -> torch.Tensor:
-        selected = self._resolve_backend(backend)
+        selected = _resolve_vae_attention_backend(backend)
         if selected == "kf_d64_cute":
             if h3_vae_attention_kf_d64.can_use(q, k, v):
                 return h3_vae_attention_kf_d64(q, k, v)
@@ -1222,23 +1156,6 @@ class H3VaeStitchBoxesToUint8(OpWrapper):
         pixel_mean: tuple[float, float, float],
         pixel_std: tuple[float, float, float],
     ) -> torch.Tensor:
-        if (
-            vae_post_stitch_cute_enabled()
-            and vae_post_stitch_cute_available()
-            and apply_vae_stitch_boxes_to_uint8_cute is not None
-        ):
-            return apply_vae_stitch_boxes_to_uint8_cute(
-                gathered_flat,
-                tile_lut,
-                *box_luts,
-                *t_luts,
-                height,
-                width,
-                max_box_h,
-                max_box_w,
-                pixel_mean,
-                pixel_std,
-            )
         return apply_vae_stitch_boxes_to_uint8(
             gathered_flat,
             tile_lut,
@@ -1722,28 +1639,18 @@ __all__ = [
     "h3_vae_swiglu",
     "h3_vae_unpatchify_fp16",
     "h3_vae_video_to_uint8",
-    "apply_vae_p2p_allgather_cute",
-    "apply_vae_p2p_stitch_boxes_to_uint8_cute",
-    "apply_vae_stitch_boxes_to_uint8_cute",
-    "build_p2p_tile_luts",
     "cleanup_vae_attention_caches",
-    "cleanup_vae_post_p2p_caches",
     "cleanup_vae_rmsnorm_cute_caches",
     "get_vae_after_first_block_callback",
-    "get_vae_post_p2p_workspace",
     "is_vae_fast_decode_active",
-    "resolve_vae_post_mode",
     "vae_after_first_block_callback",
     "vae_attention_backend_context",
     "vae_attention_backend_name",
     "vae_bf16_residual_enabled",
     "vae_decoder_fusion_enabled",
     "vae_fast_decode_context",
-    "vae_post_stitch_cute_available",
-    "vae_post_stitch_cute_enabled",
     "vae_rmsnorm_cute_available",
     "vae_rmsnorm_mode_context",
     "vae_rmsnorm_mode_name",
-    "warmup_vae_post_stitch_cute",
     "warmup_vae_rmsnorm_cute",
 ]

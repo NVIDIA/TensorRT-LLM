@@ -86,6 +86,23 @@ def _is_dense_cutedsl_bf16_graph_off(config) -> bool:
     except KeyError:
         primary_cfg = None
 
+    pretrained_cfg = (
+        getattr(primary_cfg, "pretrained_config", None) if primary_cfg is not None else None
+    )
+    if pretrained_cfg is not None:
+        for attr in ("torch_dtype", "dtype"):
+            if getattr(pretrained_cfg, attr, None) not in _BF16_DTYPES:
+                return False
+        ckpt_q = getattr(pretrained_cfg, "quantization_config", None)
+        if isinstance(ckpt_q, dict) and ckpt_q.get("quant_algo") is not None:
+            return False
+        if (
+            ckpt_q is not None
+            and not isinstance(ckpt_q, dict)
+            and getattr(ckpt_q, "quant_algo", None) is not None
+        ):
+            return False
+
     for cfg_obj in (config, primary_cfg):
         if cfg_obj is None:
             continue
@@ -196,13 +213,20 @@ def _is_bf16_sm100_u1_eligible(config) -> bool:
     return get_sm_version() == 100
 
 
+def _has_supported_parallel_vae_split_dim(config, pvae: int) -> bool:
+    if pvae <= 1:
+        return True
+    parallel = getattr(config, "parallel", None)
+    return getattr(parallel, "parallel_vae_split_dim", "width") == "width"
+
+
 def is_h3_bf16_sm100_u2(config) -> bool:
     if not _is_dense_cutedsl_bf16_graph_off(config):
         return False
     world, ulysses, tp, cfg, ring, pvae, te_tp = _resolve_topology(config)
     if (world, ulysses, tp, cfg, ring) != (2, 2, 1, 1, 1):
         return False
-    if pvae not in (1, 2) or te_tp != 1:
+    if pvae not in (1, 2) or te_tp != 1 or not _has_supported_parallel_vae_split_dim(config, pvae):
         return False
     if not torch.cuda.is_available() or not IS_CUTLASS_DSL_AVAILABLE:
         return False
@@ -215,7 +239,7 @@ def _is_bf16_sm100_u4_target(config) -> bool:
     world, ulysses, tp, cfg, ring, pvae, te_tp = _resolve_topology(config)
     if (world, ulysses, tp, cfg, ring) != (4, 4, 1, 1, 1):
         return False
-    if pvae not in (1, 4) or te_tp != 1:
+    if pvae not in (1, 4) or te_tp != 1 or not _has_supported_parallel_vae_split_dim(config, pvae):
         return False
     if not torch.cuda.is_available() or not IS_CUTLASS_DSL_AVAILABLE:
         return False

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """Blackwell SM100+ CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
 
 SM100 Blackwell 8-CTA preferred ``(4, 2)`` (fallback ``(2, 2)``) dual-multicast persistent CLC
@@ -42,6 +44,8 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+cute = None
+cutlass = None
 try:
     import cutlass
     import cutlass.cute as cute
@@ -70,7 +74,7 @@ _L2_EVICT_FIRST = 0x12F0000000000000
 _L2_EVICT_LAST = 0x14F0000000000000
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
 
@@ -846,6 +850,12 @@ if _CUTE_AVAILABLE:
                 epilog_sync_barrier.arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
+
+    _VaeQkvQkRopeSm100._kernel.set_name_prefix(
+        _VaeQkvQkRopeSm100.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     _compiled: dict[int, object] = {}
 

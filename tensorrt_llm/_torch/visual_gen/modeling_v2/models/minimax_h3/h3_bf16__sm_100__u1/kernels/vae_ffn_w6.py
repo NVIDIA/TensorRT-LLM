@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100 CuTe-DSL FP16 Video VAE FFN SwiGLU.
 
 Uses the certified 4x1 preferred cluster, 2-subtile, 3-stage CLC, overlapped TMA C-store,
@@ -63,6 +65,8 @@ _ACTIVE_CONFIG: dict[str, Any] = dict(
 )
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -82,7 +86,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def _swiglu_rcp_f32(
@@ -1263,18 +1267,18 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    VaeGateUpSwiGLUW6.vae_ffn_w6_kernel.set_name_prefix(
+        VaeGateUpSwiGLUW6.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _compiled: dict[tuple[Any, ...], object] = {}
-_vae_ffn_w6_failed = False
 
 
 def vae_ffn_w6_available() -> bool:
-    return (
-        not _vae_ffn_w6_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def vae_ffn_w6_shape_ok(
@@ -1417,7 +1421,6 @@ if not _custom_op_registered():
         bias: torch.Tensor | None = None,
         gate_first: bool = False,
     ) -> torch.Tensor:
-        global _vae_ffn_w6_failed
         if (
             x.is_cuda
             and weight.is_cuda
@@ -1429,11 +1432,7 @@ if not _custom_op_registered():
             and x.shape[-1] == VAE_FFN_K_DIM
             and weight.shape == (VAE_FFN_N_DIM, VAE_FFN_K_DIM)
         ):
-            try:
-                return run_vae_ffn_w6(x, weight, bias, gate_first=bool(gate_first))
-            except Exception as exc:
-                _vae_ffn_w6_failed = True
-                logger.warning("vae_ffn_w6 failed; using eager fallback: %s", exc)
+            return run_vae_ffn_w6(x, weight, bias, gate_first=bool(gate_first))
         return _fallback_swiglu(x, weight, bias, gate_first=bool(gate_first))
 
     @_vae_ffn_swiglu_w6_op.register_fake

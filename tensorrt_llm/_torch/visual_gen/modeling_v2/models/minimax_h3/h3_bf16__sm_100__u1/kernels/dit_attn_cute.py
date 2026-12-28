@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100/SM103 CuTe-DSL 2-CTA BF16 dense self-attention kernel for MiniMax-H3.
 
 Supports:
@@ -67,7 +69,7 @@ _L2_OFF = 0
 _L2_QO_FIRST = 1
 _L2_ALL = 2
 # Denominator safety bounds for fixed-anchor Pass-1 (Constexpr int codes).
-# Legacy PR #24441 (0): [1e-20, 1e20] (~132.9 bits).
+# Legacy (0): [1e-20, 1e20] (~132.9 bits).
 # Wide exact-safe  (1): [1e-27, 1e28] (~182.7 bits; peak P_j >= 2^-105.7 >> 2^-126 BF16 min-normal
 #   and <= 1e28 << 3.39e38 BF16 max, with finite_output still catching any V-scale overflow).
 # Ultra exact-safe (2): [1e-32, 1e33] (~215.9 bits; even uniform row at S=65536 has P_j >= 2^-122.3
@@ -98,7 +100,7 @@ _CERT_EXP_BOUND = 120
 _CERT_MARGIN = 1.125
 
 # Interleaved 16-element chunk schedules out of N // WEIGHT_CHUNK = 8 chunks.
-# Key 2 -> (1, 5) matches PR #24441 bit-for-bit.
+# Key 2 -> (1, 5) matches reference bit-for-bit.
 _POLY_CHUNK_MAP: dict[int, tuple[int, ...]] = {
     0: (),
     1: (3,),
@@ -137,6 +139,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
 class DitAttnWorkspaceProvider(Protocol):
     """Caller-owned workspace provider for per-call flags, norm partials, and certification."""
+
+    last_flags: torch.Tensor | None
 
     def get_workspace(
         self, device: torch.device, total_clusters: int, heads: int, norm_tiles: int

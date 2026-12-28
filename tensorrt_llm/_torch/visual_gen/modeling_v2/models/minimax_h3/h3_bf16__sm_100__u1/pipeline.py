@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from typing import Any, Optional
@@ -13,16 +14,35 @@ import numpy as np
 import torch
 from PIL import Image
 
+from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ..components.linear import TensorParallelSubgroup
+from ..components.text_encoder import encode_text_tokens
 from ..components.vae import _prepare_audio_vae_decoder
-from ..h3_pipeline.pipeline import MiniMaxH3Pipeline
+from ..ops.text_attention import text_causal_attention_available
 from ..ops.vsa import build_h3_vsa_metadata
+from ..packing import (
+    MINIMAX_H3_AUDIO_CHANNELS,
+    MINIMAX_H3_FPS,
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    MINIMAX_H3_TEXT_TAG,
+    MiniMaxH3PackedSequence,
+    audio_latent_num_frames,
+    build_packed_sequence_cached,
+    build_row_timestep_plan_u1,
+    build_t2va_timestep_plan_specs,
+    cached_t2va_gpu_geometry,
+    clear_t2va_gpu_geometry_cache,
+    patchify_video_latents,
+    video_latent_num_frames,
+)
 from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
+from ..target_utils import normalize_bf16_sm100_config
 from .attention import H3Bf16Sm100U1Attention
 from .kernels.gemm_gated_res_cute import ensure_down_proj_precompiled
 from .kernels.step_boundary_triton import (
@@ -34,21 +54,6 @@ from .kernels.step_boundary_triton import (
     h3_fill_ts_and_adaln_t2va_gpu,
 )
 from .ops.dit_attn_cute import h3_dit_attn_cute_cleanup
-from .packing import (
-    MINIMAX_H3_AUDIO_CHANNELS,
-    MINIMAX_H3_FPS,
-    MINIMAX_H3_KEYFRAME_NOISE_AUG,
-    MINIMAX_H3_TEXT_TAG,
-    MiniMaxH3PackedSequence,
-    audio_latent_num_frames,
-    build_packed_sequence,
-    build_row_timestep_plan,
-    build_t2va_timestep_plan_specs,
-    cached_t2va_gpu_geometry,
-    clear_t2va_gpu_geometry_cache,
-    patchify_video_latents,
-    video_latent_num_frames,
-)
 from .transformer import H3Bf16Sm100U1Transformer3DModel, clear_u1_adaln_plan_cache
 from .vae import H3Bf16Sm100U1TiledVAE, decode_u1_video, prepare_u1_vae_decoder
 
@@ -152,52 +157,21 @@ def _extract_schedule_lists(
     return video_ts_cpu, audio_ts_cpu
 
 
-class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
+class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
     """Single-GPU SM100 BF16 target pipeline for MiniMax-H3 (CUDA Graph OFF)."""
 
     @staticmethod
     def _normalize_pipeline_config(
         pipeline_config: DiffusionPipelineConfig,
     ) -> DiffusionPipelineConfig:
-        import copy
-        from dataclasses import is_dataclass, replace
-
-        cfg = copy.copy(pipeline_config)
-        attn = getattr(cfg, "attention", None)
-        if (
-            attn is not None
-            and str(getattr(attn, "backend", "") or "").upper() == "CUTEDSL"
-            and getattr(attn, "quant_attention_config", None) is None
-            and getattr(attn, "sparse_attention_config", None) is None
-        ):
-            cfg.attention = attn.model_copy(update={"backend": "VANILLA"})
-        tc = getattr(cfg, "torch_compile", None)
-        if tc is not None and getattr(tc, "enable_autotune", False):
-            cfg.torch_compile = tc.model_copy(update={"enable_autotune": False})
-        if getattr(cfg, "model_configs", None):
-            new_mc = dict(cfg.model_configs)
-            for k, v in new_mc.items():
-                v_attn = getattr(v, "attention", None)
-                if (
-                    v_attn is not None
-                    and str(getattr(v_attn, "backend", "") or "").upper() == "CUTEDSL"
-                    and getattr(v_attn, "quant_attention_config", None) is None
-                    and getattr(v_attn, "sparse_attention_config", None) is None
-                ):
-                    updated_attn = v_attn.model_copy(update={"backend": "VANILLA"})
-                    if hasattr(v, "model_copy"):
-                        new_mc[k] = v.model_copy(update={"attention": updated_attn})
-                    elif is_dataclass(v):
-                        new_mc[k] = replace(v, attention=updated_attn)
-                    else:
-                        v_copy = copy.copy(v)
-                        v_copy.attention = updated_attn
-                        new_mc[k] = v_copy
-            cfg.model_configs = new_mc
-        return cfg
+        return normalize_bf16_sm100_config(pipeline_config, internal_backend="VANILLA")
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         pipeline_config = self._normalize_pipeline_config(pipeline_config)
+        self.text_encoder_tp_size = 1
+        self._text_encoder_tp_group = None
+        self._text_encoder_checkpoint_dir: str | None = None
+        self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
         self._pinned_latent_cache: dict[
             tuple[tuple[int, ...], tuple[int, ...], str, int | None],
             tuple[torch.Tensor, torch.Tensor, torch.cuda.Event],
@@ -207,6 +181,108 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
             tuple[torch.Tensor, torch.cuda.Event],
         ] = {}
         super().__init__(pipeline_config)
+
+    def _configure_scheduler_shifts(self) -> None:
+        if self.scheduler is not None:
+            self.scheduler.set_shift(self.VIDEO_SCHEDULER_SHIFT)
+        if self.audio_scheduler is not None:
+            self.audio_scheduler.set_shift(self.AUDIO_SCHEDULER_SHIFT)
+
+    def _load_fused_text_encoder(self, checkpoint_dir: str, device: torch.device):
+        from ..components.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
+
+        text_encoder_mapping = TensorParallelSubgroup(1, 0, None)
+        text_encoder = MiniMaxH3TensorParallelTextEncoder.from_pretrained_config(
+            checkpoint_dir, text_encoder_mapping, device
+        )
+        weights = WeightLoader(components=PipelineComponent.TEXT_ENCODER).load_weights(
+            checkpoint_dir, text_encoder_mapping, prefetch=True
+        )
+        text_encoder.load_weights(weights)
+        return text_encoder.eval()
+
+    def _load_text_encoder(self, checkpoint_dir, device, offloaded):
+        self._text_encoder_checkpoint_dir = checkpoint_dir
+        sleep_active = (
+            getattr(self, "_sleep_loading", False)
+            or getattr(self, "_sleep_manager", None) is not None
+        )
+        if (
+            device.type == "cuda"
+            and self.workflow != "ref2va"
+            and not sleep_active
+            and text_causal_attention_available()
+        ):
+            logger.info("MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1")
+            load_device = torch.device("cpu") if "text_encoder" in offloaded else device
+            return self._load_fused_text_encoder(checkpoint_dir, load_device)
+        return super()._load_text_encoder(checkpoint_dir, device, offloaded)
+
+    def _encode_text_tokens(
+        self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        runtime = self.offloader.offload_pipeline
+        try:
+            if runtime is not None:
+                self.text_encoder = runtime.components["text_encoder"]
+            if getattr(self.text_encoder, "_text_encoder_is_fused", False):
+                if vision_inputs:
+                    checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
+                    if checkpoint_dir is None:
+                        raise RuntimeError(
+                            "MiniMax-H3 fused text encoder cannot fall back to vision inputs "
+                            "without a checkpoint directory."
+                        )
+                    old_encoder = self.text_encoder
+                    try:
+                        if runtime is not None:
+                            runtime.cleanup()
+                        old_encoder.to("cpu")
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        candidate = super()._load_text_encoder(
+                            checkpoint_dir,
+                            self.device,
+                            self.offloader.requested_components(),
+                        )
+                        with self.offloader.replacing_component("text_encoder", candidate):
+                            embeds = encode_text_tokens(
+                                candidate,
+                                self.processor,
+                                token_ids,
+                                vision_inputs,
+                                device=self.device,
+                                dtype=self.dtype,
+                                offloader=self.offloader,
+                            )
+                            if runtime is None:
+                                self.text_encoder = candidate
+                    except BaseException as error:
+                        selected = (
+                            runtime.components["text_encoder"] if runtime else self.text_encoder
+                        )
+                        self.offloader.release_call_traceback(error)
+                        gc.collect()
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        if (
+                            "text_encoder" not in self.offloader.requested_components()
+                            and selected is old_encoder
+                        ):
+                            old_encoder.to(self.device)
+                        raise
+                    return embeds
+                input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+                with self.offloader.context_if_requested("text_encoder"):
+                    return self.text_encoder.encode(input_ids).to(
+                        device=self.device, dtype=self.dtype
+                    )
+            return super()._encode_text_tokens(token_ids, vision_inputs)
+        finally:
+            if runtime is not None:
+                if self.text_encoder is not runtime.components["text_encoder"]:
+                    self.text_encoder = runtime.components["text_encoder"]
+                runtime.release_discarded_pinned_cache()
 
     def _init_transformer(self) -> None:
         self.transformer = H3Bf16Sm100U1Transformer3DModel(
@@ -276,6 +352,10 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
         if getattr(self, "_sleep_manager", None) is not None:
             self._clear_runtime_caches()
         super().sleep()
+
+    def cleanup(self) -> None:
+        self._clear_runtime_caches()
+        super().cleanup()
 
     def torch_compile(self) -> None:
         """Compile dynamic blocks without CUDA graph replay or graph benchmarking."""
@@ -413,7 +493,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
         cond_video_ts_cpu = [max(val, MINIMAX_H3_KEYFRAME_NOISE_AUG) for val in video_ts_cpu]
         cond_audio_ts_cpu = [1.0] * len(video_ts_cpu)
 
-        row_timestep_plan_cpu = build_row_timestep_plan(
+        row_timestep_plan_cpu = build_row_timestep_plan_u1(
             layout,
             video_ts_cpu,
             audio_ts_cpu,
@@ -705,6 +785,8 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
                 and text_token_tags.ndim == 1
                 and getattr(self.transformer, "_supports_step_check_out", False)
             )
+            n_text = 0
+            all_text_tag_one = False
             if use_gpu_t2va_layout:
                 n_text = int(text_token_tags.shape[0])
                 if n_text == 0:
@@ -763,7 +845,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
                 proven_t2va_counts = (n_text, n_audio, n_video)
                 condition_latents = None
             else:
-                layout = build_packed_sequence(
+                layout = build_packed_sequence_cached(
                     text_token_tags,
                     num_latent_frames,
                     latent_height,
@@ -847,7 +929,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(MiniMaxH3Pipeline):
                 ) = gpu_plan
             else:
                 assert text_token_tags_cpu is not None
-                layout = build_packed_sequence(
+                layout = build_packed_sequence_cached(
                     text_token_tags_cpu,
                     num_latent_frames,
                     latent_height,

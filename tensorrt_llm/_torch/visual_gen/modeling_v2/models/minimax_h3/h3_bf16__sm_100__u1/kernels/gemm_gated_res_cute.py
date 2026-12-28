@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """MiniMax-H3 Blackwell SM100 CuTe-DSL BF16 GEMM + Fused Gated-Residual kernel (G04).
 
 Targets the two N=5376 DiT output projections:
@@ -76,6 +78,8 @@ DEFAULT_DOWN_PROJ_SPARSE_TAIL_VARIANT = "v11_1l_m2_h"
 
 _CUTE_DSL_AVAILABLE = False
 _HAS_TCGEN05_PRIMS = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -102,7 +106,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, text, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -1409,6 +1413,7 @@ if _CUTE_DSL_AVAILABLE:
 
                     row = cta_m * 128 + epi_tidx
                     row_ld = cutlass.min(row, seq_len - 1)
+                    # pyrefly: ignore[missing-attribute]
                     res_row_p = cutlass.Int64(mRes.iterator.toint()) + cutlass.Int64(
                         row_ld
                     ) * cutlass.Int64(ROW_BYTES)
@@ -1416,6 +1421,7 @@ if _CUTE_DSL_AVAILABLE:
                     if cta_active:
                         k64 = cutlass.Int64(mIdx[row_ld])
                         gate_row_p = (
+                            # pyrefly: ignore[missing-attribute]
                             cutlass.Int64(mGate.iterator.toint()) + k64 * gate_row_stride_bytes
                         )
 
@@ -1546,17 +1552,22 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    GemmGatedRes.kernel_gated_res.set_name_prefix(
+        GemmGatedRes.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _compiled: dict[tuple[int, int], Any] = {}
 _compiled_slice: dict[tuple[int, int], Any] = {}
 _sm_count_cache: dict[int, int] = {}
 _down_proj_precompiled_devices: set[int] = set()
-_gemm_gated_res_cute_failed = False
 
 
 def gemm_gated_res_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the SM100+ CuTe-DSL GEMM + Gated-Residual kernel is runnable."""
-    if _gemm_gated_res_cute_failed or not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
+    if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is not None:
         if device.type != "cuda":
@@ -1885,7 +1896,6 @@ def _exec_gated_res_2d(
     gate: torch.Tensor,
     idx: torch.Tensor,
 ) -> torch.Tensor:
-    global _gemm_gated_res_cute_failed
     if (
         x.ndim != 2
         or weight.ndim != 2
@@ -1905,8 +1915,7 @@ def _exec_gated_res_2d(
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0]), dtype=x.dtype, device=x.device)
     if (
-        not _gemm_gated_res_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and weight.is_cuda
         and residual.is_cuda
@@ -1934,20 +1943,14 @@ def _exec_gated_res_2d(
                 logger.warning(
                     f"gemm_gated_res_w5 failed for to_out; falling back to GemmGatedRes: {exc}"
                 )
-        try:
-            x_c = _ensure_aligned_16(x)
-            w_c = _ensure_aligned_16(weight)
-            res_c = _ensure_aligned_32(residual)
-            gate_c = _ensure_gate_aligned_32(gate)
-            idx_c = _ensure_idx_i32(idx)
-            out = torch.empty((x_c.shape[0], N_DIM), dtype=x_c.dtype, device=x_c.device)
-            run_gated_res(x_c, w_c, res_c, gate_c, idx_c, out)
-            return out
-        except Exception as exc:
-            _gemm_gated_res_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL GEMM+gated_res failed; falling back to QuACK/F.linear + residual: {exc}"
-            )
+        x_c = _ensure_aligned_16(x)
+        w_c = _ensure_aligned_16(weight)
+        res_c = _ensure_aligned_32(residual)
+        gate_c = _ensure_gate_aligned_32(gate)
+        idx_c = _ensure_idx_i32(idx)
+        out = torch.empty((x_c.shape[0], N_DIM), dtype=x_c.dtype, device=x_c.device)
+        run_gated_res(x_c, w_c, res_c, gate_c, idx_c, out)
+        return out
     return _fallback_gated_res(x, weight, residual, gate, idx)
 
 

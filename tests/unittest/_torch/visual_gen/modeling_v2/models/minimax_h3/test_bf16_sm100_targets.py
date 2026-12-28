@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline_registry as reg
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.pipeline import (
     MiniMaxH3Bf16Sm100U1Pipeline,
@@ -21,11 +22,33 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.pipeline import (
     H3Bf16Sm100U8Pipeline,
+    matches_u8_config,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
-from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+    MINIMAX_H3_TEXT_TAG,
+    adaln_schedule_key_from_cpu_tensors,
+    build_packed_sequence,
+    build_packed_sequence_cached,
+    build_row_timestep_plan_batched,
+    build_row_timestep_plan_from_schedule,
+    build_row_timestep_plan_on_device,
+    build_row_timestep_plan_u1,
+    build_row_timestep_plan_with_schedule_key,
+    build_row_timesteps,
+    build_schedule_unique_timesteps,
+)
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    CudaGraphConfig,
+    ParallelConfig,
+    TorchCompileConfig,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -35,74 +58,40 @@ def _make_config(
     world_size: int = 1,
     ulysses_size: int = 1,
     parallel_vae_size: int = 1,
+    parallel_vae_split_dim: str = "width",
     text_encoder_tp_size: int = 1,
     backend: str = "CUTEDSL",
     cuda_graph: bool = False,
     torch_compile: bool = True,
     enable_autotune: bool = True,
     dtype: torch.dtype = torch.bfloat16,
-    quant_algo: object = None,
+    quant_algo: QuantAlgo | None = None,
     workflow: str = "fl2va",
     device: str = "cuda",
-):
+) -> DiffusionPipelineConfig:
     attn = AttentionConfig(backend=backend)
-    tc = TorchCompileConfig(enable=torch_compile, enable_autotune=enable_autotune)
-    vgm = SimpleNamespace(
-        world_size=world_size,
-        ulysses_size=ulysses_size,
-        tp_size=1,
-        cfg_size=1,
-        cp_size=1,
-        ring_size=1,
-        attn2d_row_size=1,
-        attn2d_col_size=1,
-    )
-    parallel = SimpleNamespace(
-        ulysses_size=ulysses_size,
-        parallel_vae_size=parallel_vae_size,
-        parallel_vae_split_dim="width",
-        text_encoder_tp_size=text_encoder_tp_size,
-        tp_size=1,
-        cfg_size=1,
-        cp_size=1,
-        ring_size=1,
-        async_ulysses=False,
-        attn2d_size=(1, 1),
-        tp_layout=None,
-        token_sharded_tp=False,
-    )
-    qcfg = SimpleNamespace(quant_algo=quant_algo) if quant_algo is not None else None
-    return SimpleNamespace(
+    qcfg = QuantConfig(quant_algo=quant_algo)
+    return DiffusionPipelineConfig(
         device=device,
-        torch_dtype=dtype,
         attention=attn,
-        cuda_graph=SimpleNamespace(enable=cuda_graph),
-        torch_compile=tc,
-        parallel=parallel,
-        visual_gen_mapping=vgm,
-        mapping=SimpleNamespace(world_size=world_size, tp_size=1),
-        quant_config=qcfg,
-        quant_config_dict=None,
-        vae_conv_quant_config=None,
-        vae_conv_dynamic_weight_quant=False,
-        vae_conv_dynamic_activation_quant=False,
-        dynamic_weight_quant=False,
-        force_dynamic_quantization=False,
-        runtime_lora=None,
-        cache=None,
-        cpu_offload_config=SimpleNamespace(enable=False),
-        cpu_offload=False,
-        extra_attrs={"workflow": workflow},
-        model_configs={},
-        primary_model_config=SimpleNamespace(
-            torch_dtype=dtype,
-            attention=attn,
-            quant_config=qcfg,
-            quant_config_dict=None,
-            cache=None,
-            dynamic_weight_quant=False,
-            force_dynamic_quantization=False,
+        cuda_graph=CudaGraphConfig(enable=cuda_graph),
+        torch_compile=TorchCompileConfig(enable=torch_compile, enable_autotune=enable_autotune),
+        parallel=ParallelConfig(
+            ulysses_size=ulysses_size,
+            parallel_vae_size=parallel_vae_size,
+            parallel_vae_split_dim=parallel_vae_split_dim,
+            text_encoder_tp_size=text_encoder_tp_size,
         ),
+        mapping=Mapping(world_size=world_size, tp_size=1, cp_size=world_size, rank=0),
+        quant_config=qcfg,
+        extra_attrs={"workflow": workflow},
+        model_configs={
+            "transformer": DiffusionModelConfig(
+                pretrained_config=SimpleNamespace(torch_dtype=dtype),
+                attention=attn,
+                quant_config=qcfg,
+            ),
+        },
     )
 
 
@@ -140,6 +129,7 @@ def test_route_selects_u8_on_unanimous_sm100_cutedsl() -> None:
         backend="CUTEDSL",
         enable_autotune=True,
     )
+    assert matches_u8_config(cfg) is True
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
@@ -158,7 +148,7 @@ def test_route_selects_u8_on_unanimous_sm100_cutedsl() -> None:
         {"cuda_graph": True},
         {"torch_compile": False},
         {"dtype": torch.float16},
-        {"quant_algo": "FP8"},
+        {"quant_algo": QuantAlgo.FP8},
         {"workflow": "ref2va"},
         {"device": "cpu"},
     ],
@@ -180,9 +170,23 @@ def test_route_falls_back_to_default_for_non_target_configs(overrides) -> None:
             assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline
 
 
-def test_normalize_pipeline_config_preserves_caller_config() -> None:
-    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+@pytest.mark.parametrize(("world", "pvae"), [(2, 2), (4, 4)])
+def test_route_rejects_height_parallel_vae_split(world: int, pvae: int) -> None:
+    cfg = _make_config(
+        world_size=world,
+        ulysses_size=world,
+        parallel_vae_size=pvae,
+        parallel_vae_split_dim="height",
+    )
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
+        patch.object(reg, "get_sm_version", return_value=100),
+    ):
+        assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline
 
+
+def test_normalize_pipeline_config_preserves_caller_config() -> None:
     for cls, expected_internal in (
         (MiniMaxH3Bf16Sm100U1Pipeline, "VANILLA"),
         (MiniMaxH3Bf16Sm100U2Pipeline, "FA4"),
@@ -190,9 +194,6 @@ def test_normalize_pipeline_config_preserves_caller_config() -> None:
         (H3Bf16Sm100U8Pipeline, "FLASHINFER"),
     ):
         cfg = _make_config(backend="CUTEDSL", enable_autotune=True)
-        cfg.model_configs = {
-            "transformer": DiffusionModelConfig(attention=AttentionConfig(backend="CUTEDSL")),
-        }
         norm = cls._normalize_pipeline_config(cfg)
         assert cfg.attention.backend == "CUTEDSL"
         assert cfg.model_configs["transformer"].attention.backend == "CUTEDSL"
@@ -200,3 +201,63 @@ def test_normalize_pipeline_config_preserves_caller_config() -> None:
         assert norm.attention.backend == expected_internal
         assert norm.model_configs["transformer"].attention.backend == expected_internal
         assert norm.torch_compile.enable_autotune is False
+
+
+def test_family_fast_packing_helpers_match_stock_bit_for_bit() -> None:
+    text_tags = torch.full((12,), MINIMAX_H3_TEXT_TAG, dtype=torch.long)
+    stock_layout = build_packed_sequence(
+        text_tags,
+        num_latent_frames=4,
+        latent_height=8,
+        latent_width=12,
+        num_audio_latents=6,
+        patch_size=(1, 2, 2),
+        keyframe_anchors=("first",),
+    )
+    cached_layout = build_packed_sequence_cached(
+        text_tags,
+        num_latent_frames=4,
+        latent_height=8,
+        latent_width=12,
+        num_audio_latents=6,
+        patch_size=(1, 2, 2),
+        keyframe_anchors=("first",),
+    )
+    assert torch.equal(stock_layout.position_ids, cached_layout.position_ids)
+    assert torch.equal(stock_layout.token_tags, cached_layout.token_tags)
+    assert torch.equal(stock_layout.video_indices, cached_layout.video_indices)
+    assert torch.equal(stock_layout.audio_indices, cached_layout.audio_indices)
+
+    t2va_layout = build_packed_sequence(
+        text_tags,
+        num_latent_frames=4,
+        latent_height=8,
+        latent_width=12,
+        num_audio_latents=6,
+        patch_size=(1, 2, 2),
+    )
+    v_ts = [1.0, 0.75, 0.25]
+    a_ts = [1.0, 0.5, 0.1]
+    cv_ts = [max(0.05, v) for v in v_ts]
+    ca_ts = [1.0, 1.0, 1.0]
+    ref = [build_row_timesteps(t2va_layout, v, a, cv, 1.0) for v, a, cv in zip(v_ts, a_ts, cv_ts)]
+
+    u1_plan = build_row_timestep_plan_u1(t2va_layout, v_ts, a_ts, cv_ts, ca_ts)
+    u2_plan, _, _, _, _ = build_row_timestep_plan_batched(
+        t2va_layout, torch.tensor(v_ts), torch.tensor(a_ts), cv_ts, 1.0
+    )
+    sched = build_schedule_unique_timesteps(torch.tensor(v_ts), torch.tensor(a_ts), cv_ts, 1.0)
+    u2_sched = build_row_timestep_plan_from_schedule(t2va_layout, sched)
+    assert u2_sched is not None
+    u4_plan, _ = build_row_timestep_plan_on_device(
+        t2va_layout, v_ts, a_ts, condition_video_noise_aug=0.05, device="cpu"
+    )
+    u8_plan, _, u8_key = build_row_timestep_plan_with_schedule_key(
+        t2va_layout, v_ts, a_ts, condition_video_noise_aug=0.05, device="cpu"
+    )
+    assert u8_key == adaln_schedule_key_from_cpu_tensors([u for u, _ in ref])
+    for cand in (u1_plan, u2_plan, u2_sched[0], u4_plan, u8_plan):
+        assert len(cand) == len(ref)
+        for (cu, ci), (ru, ri) in zip(cand, ref, strict=True):
+            assert torch.equal(cu, ru)
+            assert torch.equal(ci, ri)

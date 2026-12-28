@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """MiniMax-H3 SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE + Coalesced symm_mem P2P Scatter.
 
 Epilogue and tile-scheduler design:
@@ -54,6 +56,7 @@ from ...kernels.qkv_qk_rope_cute import (
     _ensure_aligned_contiguous,
     qkv_qk_rope_cute,
 )
+from ...kernels.sdpa_flashinfer_cute import flashinfer_cute_dsl_sdpa, run_flashinfer_cute_dsl_sdpa
 from .fmha_delegation import (
     fmha_delegation_ce_heads,
     fmha_delegation_enabled,
@@ -62,10 +65,6 @@ from .fmha_delegation import (
     hot_fmha_record_start,
     record_fmha_execution,
     resolve_fmha_delegation_plan,
-)
-from .sdpa_flashinfer_cute import (
-    flashinfer_cute_dsl_sdpa,
-    run_flashinfer_cute_dsl_sdpa,
     run_flashinfer_cute_dsl_sdpa_deleg,
 )
 from .ulysses_p2p_scatter import (
@@ -91,7 +90,7 @@ P2P_GROUP_M = 8  # Fallback M-cluster group when seq_len > FULL_M_MAX_SEQ_LEN
 FULL_M_MAX_SEQ_LEN = 5632  # <=60.6 MB x stays L2-resident on GB200's 126 MB L2 (1x W_qkv HBM read)
 N_TILE_STRIDE = 11  # gcd(11, 28) == 1: 4 concurrent N-tiles hit 4 distinct NVLink peers
 
-# Round 4 Feature 3: Atomic-Free Fused QK-Norm Certification v2 constants
+# Atomic-Free Fused QK-Norm Certification v2 constants
 # Must match dit_attn_cute.NORM_TRAILER_* exactly:
 # float32[2, NORM_TRAILER_MAX_TASKS=12, WORLD_SIZE=8, NORM_TRAILER_MAX_TILES_PER_RANK=64] = 48 KiB
 NORM_TRAILER_WORLD = WORLD_SIZE
@@ -159,6 +158,9 @@ def simulate_fused_qk_norm_v2_cpu(
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -180,7 +182,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -858,8 +860,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -1292,6 +1294,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeP2P.qkv_qk_rope_p2p_kernel.set_name_prefix(
+        FusedQKVNormRopeP2P.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class FusedQKVNormRopeP2PDeleg:
         """Delegated QKV+QK-Norm+RoPE+P2P kernel writing packed ragged head-major Q/K/V.
 
@@ -1674,8 +1682,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -2046,13 +2054,17 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeP2PDeleg.qkv_qk_rope_p2p_deleg_kernel.set_name_prefix(
+        FusedQKVNormRopeP2PDeleg.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _cache = {}
 _r4_cache = {}
 _deleg_cache = {}
 _deleg_r5_cache = {}
-_qkv_qk_rope_p2p_cute_failed = False
-_qkv_qk_rope_p2p_deleg_cute_failed = False
 _HEAD_ROUTE_DEV_CACHE: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
 
 
@@ -2203,8 +2215,7 @@ def qkv_qk_rope_p2p_cute_r4(
     req_qkv_bytes = max_payload_bytes + (NORM_TRAILER_BYTES if emit_norm_v2 else 0)
     ws = _get_workspace(group_name, x.device, req_qkv_bytes=req_qkv_bytes)
     if (
-        _qkv_qk_rope_p2p_cute_failed
-        or not _CUTE_DSL_AVAILABLE
+        not _CUTE_DSL_AVAILABLE
         or ws is None
         or ws.world_size != WORLD_SIZE
         or max_payload_bytes > ws.qkv_slot_bytes
@@ -2270,12 +2281,7 @@ def qkv_qk_rope_p2p_cute_r4(
 
 def qkv_qk_rope_p2p_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE+P2P kernel can run."""
-    return (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def _get_compiled(device: torch.device, me_rank: int, heads_first: bool = True):
@@ -2679,7 +2685,6 @@ def qkv_qk_rope_p2p_cute(
     shard_rows_spec: str = "",
 ) -> torch.Tensor:
     """Fused QKV GEMM + QK-Norm + Partial RoPE + Coalesced symm_mem P2P scatter + barrier."""
-    global _qkv_qk_rope_p2p_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -2698,8 +2703,7 @@ def qkv_qk_rope_p2p_cute(
     n_bytes = n_elems * 2
     ws = _get_workspace(group_name, x.device, req_qkv_bytes=n_bytes)
     if (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and ws is not None
         and ws.world_size == WORLD_SIZE
         and n_bytes <= ws.qkv_slot_bytes
@@ -2724,50 +2728,38 @@ def qkv_qk_rope_p2p_cute(
         and sin.shape == (seq_len, ROT)
         and torch.cuda.get_device_capability(x.device)[0] >= 10
     ):
-        try:
-            eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
-            slot, peer_ptrs, elem_offset = ws.next_qkv_slot()
-            if seq_len > 0:
-                x_c = _ensure_aligned_contiguous(x)
-                w_c = _ensure_aligned_contiguous(weight)
-                wq_c = _ensure_aligned_contiguous(weight_q)
-                wk_c = _ensure_aligned_contiguous(weight_k)
-                cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-                sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-                cos_c = _ensure_aligned_contiguous(cos_f32)
-                sin_c = _ensure_aligned_contiguous(sin_f32)
-                fn = _get_compiled(x_c.device, ws.rank, heads_first=bool(heads_first))
-                fn(
-                    x_c,
-                    w_c,
-                    wq_c,
-                    wk_c,
-                    cos_c,
-                    sin_c,
-                    peer_ptrs,
-                    int(eff_row_offset),
-                    int(total_seq),
-                )
-            _hot_timing_qkv_pre_barrier(x.device)
-            ws.handle.barrier(channel=slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
-            _hot_timing_qkv_post_barrier(x.device)
-            view_shape = (
-                (3, 1, HEADS_PER_RANK, total_seq, HEAD_DIM)
-                if heads_first
-                else (3, 1, total_seq, HEADS_PER_RANK, HEAD_DIM)
+        eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
+        slot, peer_ptrs, elem_offset = ws.next_qkv_slot()
+        if seq_len > 0:
+            x_c = _ensure_aligned_contiguous(x)
+            w_c = _ensure_aligned_contiguous(weight)
+            wq_c = _ensure_aligned_contiguous(weight_q)
+            wk_c = _ensure_aligned_contiguous(weight_k)
+            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+            cos_c = _ensure_aligned_contiguous(cos_f32)
+            sin_c = _ensure_aligned_contiguous(sin_f32)
+            fn = _get_compiled(x_c.device, ws.rank, heads_first=bool(heads_first))
+            fn(
+                x_c,
+                w_c,
+                wq_c,
+                wk_c,
+                cos_c,
+                sin_c,
+                peer_ptrs,
+                int(eff_row_offset),
+                int(total_seq),
             )
-            return ws.local_bf16[elem_offset : elem_offset + n_elems].view(*view_shape)
-        except Exception as exc:
-            _qkv_qk_rope_p2p_cute_failed = True
-            if ws.world_size > 1:
-                logger.error(
-                    f"H3QkvP2PCute failed on rank {ws.rank}/{ws.world_size} after QKV slot reservation; "
-                    f"failing coherently instead of local fallback that changes collective slot order: {exc}"
-                )
-                raise RuntimeError(
-                    f"H3QkvP2PCute failed on rank {ws.rank}/{ws.world_size}: {exc}"
-                ) from exc
-            logger.warning(f"H3QkvP2PCute failed; falling back to unfused QKV + P2P scatter: {exc}")
+        _hot_timing_qkv_pre_barrier(x.device)
+        ws.handle.barrier(channel=slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
+        _hot_timing_qkv_post_barrier(x.device)
+        view_shape = (
+            (3, 1, HEADS_PER_RANK, total_seq, HEAD_DIM)
+            if heads_first
+            else (3, 1, total_seq, HEADS_PER_RANK, HEAD_DIM)
+        )
+        return ws.local_bf16[elem_offset : elem_offset + n_elems].view(*view_shape)
 
     q_2d, k_2d, v_2d = qkv_qk_rope_cute(x, weight, weight_q, weight_k, cos, sin)
     return h3_ulysses_p2p_qkv(
@@ -2835,11 +2827,10 @@ def h3_ulysses_qkv_fmha_out_p2p(
 
     Dynamically dispatches to asymmetric FMHA Q-row delegation when an active
     ``H3FmhaDelegationPlan`` is published for ``group_name`` outside ``torch.compile``,
-    and otherwise executes the exact ``combine-v2`` NHD FlashInfer P2P fast path.
+    and otherwise executes the exact ``baseline`` NHD FlashInfer P2P fast path.
     Fake shape depends strictly on ``x.shape[0]`` so TorchDynamo compiles one symbolic
     graph across all prompt lengths and delegation plans with zero graph breaks.
     """
-    global _qkv_qk_rope_p2p_deleg_cute_failed
     local_rows = x.shape[0]
     shard_rows = _parse_shard_rows_spec(shard_rows_spec, local_rows, WORLD_SIZE, group_name)
     total_seq = s_total if s_total >= 0 else sum(shard_rows)
@@ -2864,7 +2855,6 @@ def h3_ulysses_qkv_fmha_out_p2p(
         deleg_plan is not None
         and deleg_plan.valid_seq_len == eff_valid_seq
         and deleg_plan.world_size == WORLD_SIZE
-        and not _qkv_qk_rope_p2p_deleg_cute_failed
         and _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and x.dtype == torch.bfloat16
@@ -2902,7 +2892,6 @@ def h3_ulysses_qkv_fmha_out_p2p(
             try:
                 _get_compiled_deleg(x.device, ws.rank)
             except Exception as exc:  # noqa: BLE001
-                _qkv_qk_rope_p2p_deleg_cute_failed = True
                 compiled_ok = False
                 if ws.world_size > 1:
                     logger.error(
@@ -2941,7 +2930,7 @@ def h3_ulysses_qkv_fmha_out_p2p(
                     out_rag, ws, deleg_plan, shard_rows, local_rows, ce_ctx=ce_ctx
                 )
 
-    # Exact combine-v2 uniform-head FlashInfer NHD P2P fast path.
+    # Exact baseline uniform-head FlashInfer NHD P2P fast path.
     exec_ctx = record_fmha_execution(
         group_name=group_name,
         world_size=WORLD_SIZE,

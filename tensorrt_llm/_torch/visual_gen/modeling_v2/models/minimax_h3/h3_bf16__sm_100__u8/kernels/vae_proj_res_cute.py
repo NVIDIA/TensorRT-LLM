@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Blackwell SM100+ CuTe-DSL FP16 projections + fused FP32 residual + partial-sq RMSNorm
 for MiniMax-H3 Video VAE.
 
@@ -217,6 +219,9 @@ def get_active_variant(k_dim: int) -> str:
 
 _CUTE_DSL_AVAILABLE = False
 _PRIMS_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -242,7 +247,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
     KT = 64
@@ -944,16 +949,16 @@ if _CUTE_DSL_AVAILABLE:
             acc_pairs = cute.recast_tensor(acc_regs, cutlass.Uint64)
             lane, _ = t2r_thread.partition_D(coordinates)[0, 0, 0]
 
-            bias_base = bias.iterator.toint()
+            bias_base = bias.iterator.toint()  # pyrefly: ignore[missing-attribute]
             if cutlass.const_expr(fuse_res):
                 x1_layout = cute.make_layout((8, EPILOGUE_COLS // 8), stride=(1, 8))
                 x1_regs = cute.make_rmem_tensor(x1_layout, F32)
                 x1_pairs = cute.recast_tensor(x1_regs, cutlass.Uint64)
                 store_f32 = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), F32, num_bits_per_copy=256)
                 rows = x1_out.shape[0]
-                x_base = x_res.iterator.toint()
-                s_base = scale.iterator.toint()
-                ss_base = sum_sq.iterator.toint()
+                x_base = x_res.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                s_base = scale.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                ss_base = sum_sq.iterator.toint()  # pyrefly: ignore[missing-attribute]
             else:
                 y_layout = cute.make_layout((16, EPILOGUE_COLS // 16), stride=(1, 16))
                 y_regs = cute.make_rmem_tensor(y_layout, F16)
@@ -1570,16 +1575,16 @@ if _CUTE_DSL_AVAILABLE:
             acc_pairs = cute.recast_tensor(acc_regs, cutlass.Uint64)
             lane, _ = t2r_thread.partition_D(coordinates)[0, 0, 0]
 
-            bias_base = bias.iterator.toint()
+            bias_base = bias.iterator.toint()  # pyrefly: ignore[missing-attribute]
             if cutlass.const_expr(fuse_res):
                 x1_layout = cute.make_layout((8, EPILOGUE_COLS // 8), stride=(1, 8))
                 x1_regs = cute.make_rmem_tensor(x1_layout, F32)
                 x1_pairs = cute.recast_tensor(x1_regs, cutlass.Uint64)
                 store_f32 = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), F32, num_bits_per_copy=256)
                 rows = x1_out.shape[0]
-                x_base = x_res.iterator.toint()
-                s_base = scale.iterator.toint()
-                ss_base = sum_sq.iterator.toint()
+                x_base = x_res.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                s_base = scale.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                ss_base = sum_sq.iterator.toint()  # pyrefly: ignore[missing-attribute]
             else:
                 y_layout = cute.make_layout((16, EPILOGUE_COLS // 16), stride=(1, 16))
                 y_regs = cute.make_rmem_tensor(y_layout, F16)
@@ -2006,14 +2011,17 @@ if _CUTE_DSL_AVAILABLE:
         tidx, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
 
+        # pyrefly: ignore[missing-attribute]
         ss_p = mSumSq.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(N_PARTIALS * 4)
         ss = _ld_v8_keep(ss_p)
         rstd = _rstd_from_8_partial_sq_u32(
             ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7], eps
         )
 
+        # pyrefly: ignore[missing-attribute]
         x_row_p = mX1.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(N_DIM * 4)
-        w_p = mW.iterator.toint()
+        w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        # pyrefly: ignore[missing-attribute]
         o_row_p = mOut.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(N_DIM * 2)
 
         off_f32_0 = cutlass.Int64(tidx * 32)
@@ -2296,17 +2304,11 @@ if _CUTE_DSL_AVAILABLE:
 _compiled_proj = {}
 _compiled_norm = {}
 _dummy_bufs = {}
-_vae_proj_res_cute_failed = False
 
 
 def vae_proj_res_cute_available() -> bool:
     """Return True when SM100+ Video VAE CuTe-DSL projection+residual+partial_sq kernels can run."""
-    return (
-        not _vae_proj_res_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def vae_proj_res_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -2575,7 +2577,6 @@ def vae_proj_res_sumsq_cute(
     scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Opaque custom op for SM100 Video VAE FP16 proj + bias + FP32 scale_resid + partial sum_sq."""
-    global _vae_proj_res_cute_failed
     out_shape = (*a.shape[:-1], weight.shape[0])
     a_2d = a.reshape(-1, a.shape[-1])
     x_2d = x_res.reshape(-1, x_res.shape[-1])
@@ -2593,8 +2594,7 @@ def vae_proj_res_sumsq_cute(
         and bias.shape[0] == N_DIM
     )
     if (
-        not _vae_proj_res_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and a.is_cuda
         and weight.is_cuda
         and x_res.is_cuda
@@ -2613,21 +2613,15 @@ def vae_proj_res_sumsq_cute(
         and bias_ok
         and torch.cuda.get_device_capability(a.device)[0] >= 10
     ):
-        try:
-            a_c = _ensure_aligned_contiguous(a_2d, align=256)
-            w_c = _ensure_aligned_contiguous(weight, align=256)
-            b_c = _ensure_aligned_contiguous(bias, align=32) if bias is not None else None
-            x_c = _ensure_aligned_contiguous(x_2d, align=32)
-            s_c = _ensure_aligned_contiguous(scale, align=32)
-            x1_out = torch.empty((rows, N_DIM), dtype=torch.float32, device=a_c.device)
-            sum_sq = torch.empty((rows, N_PARTIALS), dtype=torch.float32, device=a_c.device)
-            run_proj_res_sumsq(a_c, w_c, b_c, x_c, s_c, x1_out, sum_sq)
-            return x1_out.reshape(out_shape), sum_sq
-        except Exception as exc:
-            _vae_proj_res_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL Video VAE fused proj+res+sumsq failed; falling back to eager FP32: {exc}"
-            )
+        a_c = _ensure_aligned_contiguous(a_2d, align=256)
+        w_c = _ensure_aligned_contiguous(weight, align=256)
+        b_c = _ensure_aligned_contiguous(bias, align=32) if bias is not None else None
+        x_c = _ensure_aligned_contiguous(x_2d, align=32)
+        s_c = _ensure_aligned_contiguous(scale, align=32)
+        x1_out = torch.empty((rows, N_DIM), dtype=torch.float32, device=a_c.device)
+        sum_sq = torch.empty((rows, N_PARTIALS), dtype=torch.float32, device=a_c.device)
+        run_proj_res_sumsq(a_c, w_c, b_c, x_c, s_c, x1_out, sum_sq)
+        return x1_out.reshape(out_shape), sum_sq
     x1_ref, ss_ref = _reference_proj_res_sumsq(a_2d, weight, bias, x_2d, scale)
     return x1_ref.reshape(out_shape), ss_ref
 
@@ -2662,15 +2656,13 @@ def vae_rmsnorm_from_partial_sq_cute(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Opaque custom op for barrier-free 0-SMEM Video VAE RMSNorm consuming partial sum_sq."""
-    global _vae_proj_res_cute_failed
     out_shape = tuple(x1.shape)
     x1_2d = x1.reshape(-1, x1.shape[-1])
     rows = int(x1_2d.shape[0])
     if rows == 0:
         return torch.empty(out_shape, dtype=torch.float16, device=x1.device)
     if (
-        not _vae_proj_res_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x1.is_cuda
         and sum_sq.is_cuda
         and weight.is_cuda
@@ -2686,18 +2678,12 @@ def vae_rmsnorm_from_partial_sq_cute(
         and weight.shape[0] == N_DIM
         and torch.cuda.get_device_capability(x1.device)[0] >= 10
     ):
-        try:
-            x1_c = _ensure_aligned_contiguous(x1_2d, align=32)
-            ss_c = _ensure_aligned_contiguous(sum_sq, align=32)
-            w_c = _ensure_aligned_contiguous(weight, align=32)
-            out = torch.empty((rows, N_DIM), dtype=torch.float16, device=x1_c.device)
-            run_rmsnorm_from_partial_sq(x1_c, ss_c, w_c, out, float(eps))
-            return out.reshape(out_shape)
-        except Exception as exc:
-            _vae_proj_res_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL Video VAE partial-sq RMSNorm failed; falling back to eager: {exc}"
-            )
+        x1_c = _ensure_aligned_contiguous(x1_2d, align=32)
+        ss_c = _ensure_aligned_contiguous(sum_sq, align=32)
+        w_c = _ensure_aligned_contiguous(weight, align=32)
+        out = torch.empty((rows, N_DIM), dtype=torch.float16, device=x1_c.device)
+        run_rmsnorm_from_partial_sq(x1_c, ss_c, w_c, out, float(eps))
+        return out.reshape(out_shape)
     return _reference_rmsnorm_from_partial_sq(x1_2d, sum_sq, weight, float(eps)).reshape(out_shape)
 
 
@@ -2723,7 +2709,6 @@ def vae_proj_cute(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Opaque custom op for standalone SM100 Video VAE FP16 projection + bias."""
-    global _vae_proj_res_cute_failed
     out_shape = (*a.shape[:-1], weight.shape[0])
     a_2d = a.reshape(-1, a.shape[-1])
     rows = int(a_2d.shape[0])
@@ -2737,8 +2722,7 @@ def vae_proj_cute(
         and bias.shape[0] == N_DIM
     )
     if (
-        not _vae_proj_res_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and a.is_cuda
         and weight.is_cuda
         and weight.device == a.device
@@ -2748,18 +2732,12 @@ def vae_proj_cute(
         and bias_ok
         and torch.cuda.get_device_capability(a.device)[0] >= 10
     ):
-        try:
-            a_c = _ensure_aligned_contiguous(a_2d, align=256)
-            w_c = _ensure_aligned_contiguous(weight, align=256)
-            b_c = _ensure_aligned_contiguous(bias, align=32) if bias is not None else None
-            y_out = torch.empty((rows, N_DIM), dtype=torch.float16, device=a_c.device)
-            run_proj_only(a_c, w_c, b_c, y_out)
-            return y_out.reshape(out_shape)
-        except Exception as exc:
-            _vae_proj_res_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL Video VAE standalone projection failed; falling back to F.linear: {exc}"
-            )
+        a_c = _ensure_aligned_contiguous(a_2d, align=256)
+        w_c = _ensure_aligned_contiguous(weight, align=256)
+        b_c = _ensure_aligned_contiguous(bias, align=32) if bias is not None else None
+        y_out = torch.empty((rows, N_DIM), dtype=torch.float16, device=a_c.device)
+        run_proj_only(a_c, w_c, b_c, y_out)
+        return y_out.reshape(out_shape)
     return F.linear(a, weight, bias)
 
 

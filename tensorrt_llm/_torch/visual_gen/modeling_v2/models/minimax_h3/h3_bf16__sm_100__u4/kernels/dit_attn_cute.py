@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """Blackwell SM100/SM103 CuTe-DSL 2-CTA BF16 dense self-attention kernel for MiniMax-H3.
 
 Implements non-causal BF16 ``head_dim=128`` attention with 2-CTA ``tcgen05`` cluster MMA,
@@ -11,7 +13,7 @@ row denominator leaves ``[1e-20, 1e20]`` or produces a non-finite probe.
 
 Round-4 production configuration (100% lossless dense BF16, 2 startup binaries total,
 zero extra specialization keys for lengths, heads, or strides):
-1. Pure 2D Pass-1 grid ``(2 * group_tiles, heads, 1)`` restoring ``comb-v12``'s hardware CTA
+1. Pure 2D Pass-1 grid ``(2 * group_tiles, heads, 1)`` restoring ``baseline``'s hardware CTA
    head-locality and removing all 1D flattening / partial-head modulo overhead.
 2. Default ``use_polynomial=True`` (``TRTLLM_H3_DIT_ATTN_USE_POLY=1``, 9.18M SM cycles vs
    9.98M for pure ``MUFU.EX2``) to minimize mixed-op GEMM+FMHA latency under SwPowerCap.
@@ -4731,7 +4733,7 @@ def _static_zero_launch_mode() -> str:
     0 ``warp_flags`` SMEM). Mathematically, ``prod_bnd <= _compute_norm_limit_sq(ws)`` bounds
     ``|s_ij| <= 89.78`` and ``total = sum_j 2^(s_ij - 19) in [6.9e-29, 7.7e+25]`` for all
     ``kv_len <= 38144`` — 9+ orders of magnitude above FP32 min normal (1.18e-38) and 12+ orders
-    below FP32 max (3.40e+38), with 0/14,896 observed retries across all 4 ranks in comb-v12.
+    below FP32 max (3.40e+38), with 0/14,896 observed retries across all 4 ranks in baseline.
     """
     raw = os.environ.get("TRTLLM_H3_DIT_ATTN_STATIC_ZERO_LAUNCH", "poly").strip().lower()
     if raw in ("0", "false", "no", "off"):
@@ -4786,7 +4788,7 @@ def _tail_backend_env() -> str:
 
 
 def _head_selective_env_enabled() -> bool:
-    """Default OFF: comb-v13 ABBA showed head-selective index_select/index_copy_ regressed +157.4 ms."""
+    """Default OFF: baseline ABBA showed head-selective index_select/index_copy_ regressed +157.4 ms."""
     return _env_flag("TRTLLM_H3_DIT_ATTN_HEAD_SELECTIVE", "0")
 
 

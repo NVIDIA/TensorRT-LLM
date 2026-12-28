@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """SM100 Blackwell CuTe-DSL FP16+Bias Fused SwiGLU kernel for MiniMax-H3 Video VAE.
 
 Targets the Video VAE ViT decoder FFN SwiGLU projection (36 layers/request, FP16 + bias,
@@ -29,7 +31,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 VAE_SWIGLU_K_DIM = 2048
 VAE_SWIGLU_I_DIM = 8192
@@ -57,6 +58,9 @@ L2_HINTS = {
 }
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -76,7 +80,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
     except ImportError:
         _CUTE_DSL_AVAILABLE = False
 
-_vae_swiglu_cute_failed = False
 _COMPILED_KERNELS: dict[tuple[int, bool, str], object] = {}
 _DUMMY_BIAS_BY_DEV: dict[int, torch.Tensor] = {}
 
@@ -95,12 +98,7 @@ def _resolve_act_mode() -> str:
 
 def vae_swiglu_cute_available() -> bool:
     """Return True when SM100+ CuTe-DSL fused Video VAE SwiGLU is available on this device."""
-    return (
-        not _vae_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def vae_swiglu_cute_shape_ok(in_features: int, out_features: int) -> bool:
@@ -117,7 +115,7 @@ def _ensure_aligned_32(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
 
@@ -1335,6 +1333,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    VaeGateUpSwiGLU._kernel.set_name_prefix(
+        VaeGateUpSwiGLU.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 def _get_compiled(device: torch.device, *, has_bias: bool = True):
     """Compile and cache the dynamic-M TVM-FFI kernel binary for ``(device, has_bias, act_mode)``."""
@@ -1437,7 +1441,6 @@ def _vae_swiglu_cute_op(
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Opaque SM100+ CuTe-DSL fused FP16+bias Video VAE SwiGLU (``up * silu(gate)``)."""
-    global _vae_swiglu_cute_failed
     if x.ndim < 2 or x.shape[-1] != VAE_SWIGLU_K_DIM:
         raise ValueError(f"Expected x with trailing dim {VAE_SWIGLU_K_DIM}, got {tuple(x.shape)}.")
     if weight.ndim != 2 or tuple(weight.shape) != (VAE_SWIGLU_N_DIM, VAE_SWIGLU_K_DIM):
@@ -1453,8 +1456,7 @@ def _vae_swiglu_cute_op(
         return torch.empty((*orig_shape, VAE_SWIGLU_I_DIM), dtype=torch.float16, device=x.device)
 
     if (
-        not _vae_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and weight.is_cuda
         and weight.device == x.device
@@ -1466,21 +1468,15 @@ def _vae_swiglu_cute_op(
         )
         and torch.cuda.get_device_capability(x.device)[0] >= 10
     ):
-        try:
-            x_c = _ensure_aligned_32(x.reshape(m, VAE_SWIGLU_K_DIM))
-            w_c = _ensure_aligned_32(weight)
-            out_2d = torch.empty((m, VAE_SWIGLU_I_DIM), dtype=torch.float16, device=x_c.device)
-            has_bias = bias is not None
-            b_c = _ensure_aligned_32(bias) if has_bias else _get_dummy_bias(x_c.device)
-            with torch.cuda.device(x_c.device):
-                fn = _get_compiled(x_c.device, has_bias=has_bias)
-                fn(x_c, w_c, b_c, out_2d)
-            return out_2d.view(*orig_shape, VAE_SWIGLU_I_DIM)
-        except Exception as exc:
-            _vae_swiglu_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL Video VAE SwiGLU failed; falling back to unfused FP16 SwiGLU: {exc}"
-            )
+        x_c = _ensure_aligned_32(x.reshape(m, VAE_SWIGLU_K_DIM))
+        w_c = _ensure_aligned_32(weight)
+        out_2d = torch.empty((m, VAE_SWIGLU_I_DIM), dtype=torch.float16, device=x_c.device)
+        has_bias = bias is not None
+        b_c = _ensure_aligned_32(bias) if has_bias else _get_dummy_bias(x_c.device)
+        with torch.cuda.device(x_c.device):
+            fn = _get_compiled(x_c.device, has_bias=has_bias)
+            fn(x_c, w_c, b_c, out_2d)
+        return out_2d.view(*orig_shape, VAE_SWIGLU_I_DIM)
 
     return _unfused_fp16_fallback(x, weight, bias)
 

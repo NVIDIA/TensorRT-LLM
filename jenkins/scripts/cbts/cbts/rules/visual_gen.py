@@ -180,11 +180,6 @@ _SHARED_NATIVE_BUILD = frozenset(
     }
 )
 _NATIVE_CMAKE_TEST = "unittest/_torch/visual_gen/test_native_cmake.py"
-_JIT_CPP_LOADERS: dict[str, str] = {
-    f"{_MODELS}minimax_h3/h3_bf16__sm_100__u8/h3_pipeline/te_cpp_runner.cpp": (
-        f"{_VG_V2_PACKAGE}.models.minimax_h3.h3_bf16__sm_100__u8.h3_pipeline._te_cpp_ext"
-    ),
-}
 
 # These packages expose shared protocol and media dependencies to serving.
 # `tensorrt_llm/serve/api/visual_gen/` is not listed: it is internal (see the

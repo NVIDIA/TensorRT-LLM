@@ -864,7 +864,7 @@ class H3UlyssesP2POutOverlap(OpWrapper):
         r3: int = 0,
         r4: int = 0,
     ) -> torch.Tensor:
-        return self.forward_fmha_cute(
+        return _ulysses_fmha_p2p_out_overlap_kernel(
             qkv0,
             qkv1,
             group_name,

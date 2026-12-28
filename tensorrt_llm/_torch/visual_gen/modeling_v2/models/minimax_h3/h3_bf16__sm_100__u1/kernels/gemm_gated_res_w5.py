@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100 CuTe-DSL BF16 GEMM + Fused Gated-Residual kernel (``to_out``).
 
 Uses the certified 7-warp 256x256x64 preferred 4x1 cluster, ``group_n=11``, 3-stage CLC,
@@ -73,6 +75,8 @@ def gemm_gated_res_w5_available(device: torch.device | None = None) -> bool:
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -92,7 +96,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def _ld_stream_v8(addr_i64, *, loc=None, ip=None):
@@ -1070,11 +1074,13 @@ if _CUTE_DSL_AVAILABLE:
 
                     row = cta_m * 128 + epi_tidx
                     row_ld = cutlass.min(row, seq_len - 1)
+                    # pyrefly: ignore[missing-attribute]
                     res_row_p = cutlass.Int64(mRes.iterator.toint()) + cutlass.Int64(
                         row_ld
                     ) * cutlass.Int64(ROW_BYTES)
                     out_row_p = cutlass.Int64(0)
                     if cutlass.const_expr(self.direct_store):
+                        # pyrefly: ignore[missing-attribute]
                         out_row_p = cutlass.Int64(mOut.iterator.toint()) + cutlass.Int64(
                             row_ld
                         ) * cutlass.Int64(ROW_BYTES)
@@ -1093,6 +1099,7 @@ if _CUTE_DSL_AVAILABLE:
                     if cta_active:
                         k64 = cutlass.Int64(mIdx[row_ld])
                         gate_row_p = (
+                            # pyrefly: ignore[missing-attribute]
                             cutlass.Int64(mGate.iterator.toint()) + k64 * gate_row_stride_bytes
                         )
                         if cutlass.const_expr(not self.direct_store):
@@ -1225,6 +1232,12 @@ if _CUTE_DSL_AVAILABLE:
                 epilog_sync_barrier.arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
+
+    GemmGatedResW5.kernel.set_name_prefix(
+        GemmGatedResW5.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
 
 _COMPILED_W5: dict[tuple[int, int], Any] = {}

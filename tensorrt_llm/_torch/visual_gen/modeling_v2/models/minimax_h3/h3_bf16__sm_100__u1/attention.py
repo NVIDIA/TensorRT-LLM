@@ -136,8 +136,8 @@ class H3Bf16Sm100U1DenseAttention(H3AdapterBase):
                 scale=self.scale,
             ).transpose(1, 2)
         if valid_seq_len is not None and key_padding_mask is None:
-            return self._fallback_attn.forward(q, k, v, valid_seq_len=valid_seq_len)
-        return self._fallback_attn.forward(q, k, v, key_padding_mask=key_padding_mask)
+            return self._fallback_attn(q, k, v, valid_seq_len=valid_seq_len)
+        return self._fallback_attn(q, k, v, key_padding_mask=key_padding_mask)
 
 
 class H3Bf16Sm100U1Attention(MiniMaxH3Attention):

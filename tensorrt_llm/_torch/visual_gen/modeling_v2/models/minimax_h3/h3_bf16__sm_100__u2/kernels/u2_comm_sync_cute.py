@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """SM100 Blackwell CuTe-DSL communication & synchronization micro-kernels for MiniMax-H3 V2 U2.
 
 Provides two silicon-verified (``i2b_screen002``) primitives:
@@ -26,6 +28,8 @@ except Exception:  # pragma: no cover - standalone import fallback
     _get_sm_version = None
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 try:
     import cutlass
     import cutlass.cute as cute
@@ -88,7 +92,7 @@ def u2_comm_sync_cute_available() -> bool:
     return tuple(torch.cuda.get_device_capability()) in ((10, 0), (10, 3))
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def _ld_acquire_gpu_u32(addr: cutlass.Int64, *, loc=None, ip=None):
@@ -221,8 +225,8 @@ if _CUTE_DSL_AVAILABLE:
         zero_src: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        src_addr = src.iterator.toint().to(cutlass.Int64)
-        dst_addr = dst.iterator.toint().to(cutlass.Int64)
+        src_addr = src.iterator.toint().to(cutlass.Int64)  # pyrefly: ignore[missing-attribute]
+        dst_addr = dst.iterator.toint().to(cutlass.Int64)  # pyrefly: ignore[missing-attribute]
         idx = tidx
         while idx < n_elems:
             off = cutlass.Int64(idx) * cutlass.Int64(4)
@@ -252,6 +256,7 @@ if _CUTE_DSL_AVAILABLE:
         elem_idx: cutlass.Int32,
         seq_val: cutlass.Int32,
     ):
+        # pyrefly: ignore[missing-attribute]
         addr = sig_buf.iterator.toint().to(cutlass.Int64) + cutlass.Int64(elem_idx) * cutlass.Int64(
             4
         )

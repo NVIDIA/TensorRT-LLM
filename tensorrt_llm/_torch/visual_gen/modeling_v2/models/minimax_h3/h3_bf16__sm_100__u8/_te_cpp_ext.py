@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib
 import importlib.util
 import math
 import os
@@ -19,9 +20,9 @@ import torch
 import triton
 
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import _swiglu_kernel
 
-from ...h3_pipeline.kernels.text_qk_norm_rope import _text_qk_norm_rope
+from ..kernels.text_qk_norm_rope import text_qk_norm_rope_kernel
+from ..kernels.text_swiglu import text_swiglu_kernel
 
 _EXT_MODULE: Any = None
 _EXT_MODULE_PATH: str | None = None
@@ -70,7 +71,7 @@ def load_te_cpp_extension() -> Any:
         _EXT_MODULE_PATH = str(prebuilt_path)
         return _EXT_MODULE
 
-    source_path = Path(__file__).resolve().parent / "te_cpp_runner.cpp"
+    source_path = Path(__file__).resolve().parent / "csrc" / "te_cpp_runner.cpp"
     if not source_path.is_file():
         raise RuntimeError(f"Missing C++ runner source file: {source_path}")
 
@@ -262,7 +263,7 @@ def _extract_qk_rope_handle(layer0: Any, device: torch.device) -> tuple[dict[str
     heads_per_tile = 16
     grid = (1, triton.cdiv(num_q + num_kv, heads_per_tile))
     with torch.cuda.device(device):
-        compiled = _text_qk_norm_rope[grid](
+        compiled = text_qk_norm_rope_kernel[grid](
             dummy_qkv,
             layer0.q_norm,
             layer0.k_norm,
@@ -291,7 +292,7 @@ def _extract_swiglu_handle(local_ffn: int, device: torch.device) -> tuple[dict[s
     dummy_out = torch.empty((1, local_ffn), dtype=torch.bfloat16, device=device)
     grid = (1, triton.cdiv(local_ffn, 1024))
     with torch.cuda.device(device):
-        compiled = _swiglu_kernel[grid](
+        compiled = text_swiglu_kernel[grid](
             dummy_out,
             dummy_in,
             None,
@@ -406,7 +407,7 @@ class ConsolidatedTextEncoderRunner:
         elif fp32_partials:
             raise RuntimeError("fp32_partials requires tp_size > 1")
 
-        import flash_attn_2_cuda
+        flash_attn_2_cuda = importlib.import_module("flash_attn_2_cuda")
 
         flash_attn_so_path = str(flash_attn_2_cuda.__file__)
         tvm_ffi_so_path, rmsnorm_handle, fused_add_handle, pinned_norms = (

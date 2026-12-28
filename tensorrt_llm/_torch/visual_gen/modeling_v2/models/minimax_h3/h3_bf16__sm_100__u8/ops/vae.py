@@ -14,18 +14,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
-from ...kernels.vae_qkv_qk_rope_cute import (
-    VAE_QKV_EPS,
-    VAE_QKV_HEAD_DIM,
-    VAE_QKV_HIDDEN_DIM,
-    VAE_QKV_NUM_HEADS,
-    VAE_QKV_QKV_DIM,
-    VAE_QKV_ROTARY_DIM,
-    VAE_QKV_SEQ_LEN,
-    vae_qkv_qk_rope_cute,
-    vae_qkv_qk_rope_cute_available,
-)
-from ..kernels.fused_vae import (
+from ...kernels.fused_vae_extra import (
     apply_audio_activation1d_snake_beta,
     apply_vae_attention_fp16,
     apply_vae_qk_norm_rope_fp16,
@@ -40,6 +29,17 @@ from ..kernels.fused_vae import (
     cleanup_vae_attention_caches,
     vae_attention_available,
     vae_attention_backend_name,
+)
+from ...kernels.vae_qkv_qk_rope_cute import (
+    VAE_QKV_EPS,
+    VAE_QKV_HEAD_DIM,
+    VAE_QKV_HIDDEN_DIM,
+    VAE_QKV_NUM_HEADS,
+    VAE_QKV_QKV_DIM,
+    VAE_QKV_ROTARY_DIM,
+    VAE_QKV_SEQ_LEN,
+    vae_qkv_qk_rope_cute,
+    vae_qkv_qk_rope_cute_available,
 )
 from ..kernels.vae_proj_res_cute import MIN_FUSED_ROWS as VAE_PROJ_MIN_FUSED_ROWS
 from ..kernels.vae_proj_res_cute import N_DIM as VAE_PROJ_N_DIM
@@ -65,19 +65,18 @@ from ..kernels.vae_rmsnorm_cute import (
     vae_rmsnorm_cute_variant,
     vae_scale_resid_rmsnorm_cute_can_use,
 )
+from .target_policy import get_target_policy
+
+
+def _env_vae_d64_fa4_clc_enabled() -> bool:
+    raw = os.environ.get("H3_VAE_D64_FA4_CLC")
+    if raw is None or not raw.strip():
+        return get_target_policy().default_vae_d64_fa4_clc
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def vae_rmsnorm_mode_name() -> str:
-    """Active Video VAE scaled-residual RMSNorm mode (default ``nonpers_w8``).
-
-    On GB200 (SM100), stock Triton ``nonpers_w8`` already achieves 89.1% HBM3e MBU
-    (7,131 GB/s) at 954 W across the 71 inner-loop calls, outperforming CuTe-DSL
-    ``scale_resid_rmsnorm`` in both latency (-0.175 ms) and power (-102 W).
-    The three winning CuTe-DSL boundary fusions (entry ``proj_in_pad_rmsnorm`` 2.66x,
-    exit ``scale_resid_layernorm_slice`` 4.19x/1.38x, and bit-exact ``unpatchify`` 5.11x)
-    remain enabled by default whenever ``mode != "stock"`` and ``TLLM_H3_VAE_EXTRA_FUSIONS=1``.
-    Set ``TLLM_H3_VAE_RMSNORM_MODE=cute_sm100`` to opt in to CuTe ``scale_resid_rmsnorm``.
-    """
+    """Return active Video VAE scaled-residual RMSNorm mode (default ``nonpers_w8``)."""
     default_mode = "nonpers_w8"
     raw = os.environ.get("TLLM_H3_VAE_RMSNORM_MODE", default_mode).strip().lower()
     if raw not in ("cute_sm100", "nonpers_w8", "stock"):
@@ -856,7 +855,17 @@ class H3VaeAttention(OpWrapper):
         *,
         backend: str | None = None,
     ) -> torch.Tensor:
-        return apply_vae_attention_fp16(q, k, v, backend=backend)
+        pol = get_target_policy()
+        return apply_vae_attention_fp16(
+            q,
+            k,
+            v,
+            backend=backend,
+            use_clc=_env_vae_d64_fa4_clc_enabled(),
+            ex2_emu_freq=pol.vae_d64_fa4_clc_ex2_emu_freq,
+            ex2_emu_start_frg=pol.vae_d64_fa4_clc_ex2_emu_start_frg,
+            s0_s1_barrier=pol.vae_d64_fa4_clc_s0_s1_barrier,
+        )
 
     def reference(
         self,
@@ -1282,6 +1291,8 @@ class H3VaeStitchBoxesToUint8(OpWrapper):
             max_box_w,
             pixel_mean,
             pixel_std,
+            block_y=4,
+            block_x=256,
         )
 
     def reference(

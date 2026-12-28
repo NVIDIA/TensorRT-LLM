@@ -33,16 +33,11 @@ import torch.distributed as dist
 from tensorrt_llm.logger import logger
 
 from ..kernels.fmha_delegation import (
-    apply_closed_loop_fmha_times,
-    arm_closed_loop_fmha_recorder,
     arm_warmup_fmha_recorder,
-    begin_closed_loop_fmha_step,
     begin_warmup_fmha_step,
     deamplify_powercap_uniform_times,
-    disarm_closed_loop_fmha_recorder,
     disarm_warmup_fmha_recorder,
     dit_attn_2cta_delegation_enabled,
-    end_closed_loop_fmha_step,
     end_warmup_fmha_step,
     fmha_delegation_enabled,
     fmha_delegation_warmup_cal_enabled,
@@ -51,7 +46,6 @@ from ..kernels.fmha_delegation import (
     lock_warmup_calibrated_fmha_times,
     mark_fmha_warmup_calibrated_skipped,
     prewarm_fmha_delegation_for_locked_group,
-    summarize_closed_loop_fmha_ms_nonblocking,
     summarize_warmup_fmha_ms,
     update_hot_calibrated_fmha_times,
 )
@@ -59,21 +53,6 @@ from ..kernels.ulysses_p2p_scatter import set_hot_timing_recorder
 from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
 from ..ops.target_policy import get_target_policy
 from .dense_attention import PADDED_ATTENTION
-from .seg1_closed_loop_v9 import (
-    ClosedLoopUpdateResult,
-    clear_closed_loop_state,
-    closed_loop_block_stride,
-    closed_loop_fmha_enabled,
-    closed_loop_fmha_max_iters,
-    closed_loop_max_iters,
-    closed_loop_powercap_alpha_seg1,
-    closed_loop_shard_enabled,
-    closed_loop_start_step,
-    compute_closed_loop_rate_update,
-    densify_and_anchor_seg1_lut,
-    record_closed_loop_warmup_init,
-    resolve_r5_seg1_lut_path,
-)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -99,7 +78,7 @@ _ASYM_DEFAULT_MAX_FRAC = (
 _ASYM_DEFAULT_DAMPING = 0.95  # Conservatism factor for steady-state rank spread
 _ASYM_DEFAULT_MIN_SPREAD = 1.015  # Stay uniform when cluster ranks are within 1.5%
 
-# Simultaneous 100%-duty steady-state SwPowerCap calibration constants (Round 3):
+# Simultaneous 100%-duty steady-state SwPowerCap calibration constants :
 # Reference M=4608 matches the critical slow-rank pacing point below the M=4608 triple cliff.
 # Sustained >=2.0 s simultaneous warmup drives all 8 GB200 dies onto 1200 W SwPowerCap tray
 # thermal equilibrium before the synchronized 1.5 s timed window (+0.6 s continuous power tail
@@ -554,7 +533,6 @@ def clear_calibration_cache() -> None:
     _CLOSED_LOOP_ITERS_DONE.clear()
     _CLOSED_LOOP_FMHA_LOCKED_GROUPS.clear()
     _CLOSED_LOOP_FMHA_ITERS_DONE.clear()
-    clear_closed_loop_state()
 
 
 def _parse_lut_row(row: Mapping[str, object]) -> _Seg1LutEntry:
@@ -609,30 +587,27 @@ def _load_external_seg1_lut(
         if row.get("measured") is False and row.get("source") == "piecewise_linear":
             unmeasured_gaps.add(m)
     if parsed:
-        anchor_lut = None
-        v8_path = get_target_policy().seg1_lut_v8_path
-        if v8_path is not None and v8_path.is_file():
-            try:
-                if Path(key).resolve() != v8_path.resolve():
-                    anchor_lut = _load_external_seg1_lut(str(v8_path))
-            except Exception:  # noqa: BLE001
-                anchor_lut = None
-        parsed = densify_and_anchor_seg1_lut(
-            parsed,
-            anchor_lut=anchor_lut,
-            step=_SEG1_MEASURED_LUT_STEP,
-        )
         _EXTERNAL_SEG1_LUT_CACHE[key] = parsed
         _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS[key] = frozenset(unmeasured_gaps)
         return parsed
     return None
 
 
+def _resolve_seg1_lut_path(explicit: str | None = None) -> str:
+    if explicit is not None and explicit.strip():
+        return explicit.strip()
+    for env_name in ("H3_R5_SEG1_LUT_PATH", "H3_ASYM_SEG1_LUT_PATH"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            return raw
+    return ""
+
+
 def _active_unmeasured_lut_gaps(
     json_path: str | None = None,
 ) -> frozenset[int]:
     """Return piecewise-linear unmeasured M gaps from the active sustained LUT (e.g. 4640, 4752)."""
-    path = resolve_r5_seg1_lut_path(json_path)
+    path = _resolve_seg1_lut_path(json_path)
     if path:
         if _load_external_seg1_lut(path) is not None:
             return _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS.get(path.strip(), frozenset())
@@ -679,7 +654,7 @@ def _pinned_cublaslt_min_m() -> int | None:
 def _active_measured_seg1_lut(
     json_path: str | None = None,
 ) -> dict[int, _Seg1LutEntry]:
-    path = resolve_r5_seg1_lut_path(json_path)
+    path = _resolve_seg1_lut_path(json_path)
     if path:
         ext = _load_external_seg1_lut(path)
         if ext is not None:
@@ -695,16 +670,6 @@ def _active_measured_seg1_lut(
         v9_lut = _load_external_seg1_lut(str(v9_path))
         if v9_lut is not None:
             return v9_lut
-    v8_path = policy.seg1_lut_v8_path
-    if (
-        json_path is None
-        and v8_path is not None
-        and _env_bool("H3_ASYM_SEG1_LUT_V8", policy.default_seg1_lut_v8)
-        and v8_path.is_file()
-    ):
-        v8_lut = _load_external_seg1_lut(str(v8_path))
-        if v8_lut is not None:
-            return v8_lut
     return _SEG1_MEASURED_LUT_US
 
 
@@ -1907,25 +1872,7 @@ class _HotCalibrationRecorder:
 
 
 def _maybe_prewarm_swiglu_banded(device: torch.device, shard_rows: Sequence[int]) -> None:
-    """Pre-compile ``ffn_swiglu_cute_u8`` ``banded=True`` once before measured prompts if M >= 5120."""
-    if (
-        not shard_rows
-        or max(int(r) for r in shard_rows) < _ASYM_SWIGLU_BANDED_THRESHOLD
-        or device.type != "cuda"
-        or not torch.cuda.is_available()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if dev_idx in _PREWARMED_SWIGLU_BANDED_DEVICES:
-        return
-    try:
-        from ..kernels import ffn_swiglu_cute_u8
-
-        ffn_swiglu_cute_u8._get_compiled(device, True)
-        _PREWARMED_SWIGLU_BANDED_DEVICES.add(dev_idx)
-    except Exception:  # noqa: BLE001
-        pass
+    del device, shard_rows
 
 
 def _maybe_prewarm_asymmetric_gemms(
@@ -2165,10 +2112,6 @@ def calibrate_powercap_gemm_rates(
         torch.cuda.synchronize(device)
         elapsed_ms = float(ev_start.elapsed_time(ev_end))
         del gemm_ops
-        if workload == "seg1_chain":
-            del x_buf, w_buf, y_buf
-        else:
-            del a, b, c
 
     local_ms = torch.tensor([max(elapsed_ms, 1e-6)], dtype=torch.float64, device=device)
     all_ms = [torch.empty_like(local_ms) for _ in range(world_size)]
@@ -2212,10 +2155,6 @@ class H3SequenceSharder:
         self._in_startup_warmup = False
         self._active_hot_recorder: _HotCalibrationRecorder | None = None
         self._active_warmup_cal: bool = False
-        self._active_closed_loop_cal: bool = False
-        self._closed_loop_need_shard: bool = False
-        self._closed_loop_need_fmha: bool = False
-        self._closed_loop_seq_len: int | None = None
         self._warmup_cal_need_shard: bool = False
         self._warmup_cal_need_fmha: bool = False
         if mapping is None:
@@ -2342,25 +2281,8 @@ class H3SequenceSharder:
         When ``H3_R5_CLOSED_LOOP_SHARD=1``, also arms lightweight tail-window Seg1 timing
         on post-warmup requests so residual rank skew is closed in 1-2 requests.
         """
-        any_closed_loop = closed_loop_shard_enabled() or closed_loop_fmha_enabled()
         if warmup_cal_enabled():
-            if not any_closed_loop or not self.is_warmup_calibrated():
-                return self.begin_warmup_calibration_request(
-                    num_steps=num_steps,
-                    shard_rows=shard_rows,
-                    device=device,
-                    sequence_length=sequence_length,
-                    force=force,
-                )
-            return self._begin_closed_loop_calibration_request(
-                num_steps=num_steps,
-                shard_rows=shard_rows,
-                device=device,
-                sequence_length=sequence_length,
-                force=force,
-            )
-        if any_closed_loop:
-            return self._begin_closed_loop_calibration_request(
+            return self.begin_warmup_calibration_request(
                 num_steps=num_steps,
                 shard_rows=shard_rows,
                 device=device,
@@ -2426,8 +2348,6 @@ class H3SequenceSharder:
             rec.begin_step(step_idx)
         if self._active_warmup_cal and self._warmup_cal_need_fmha:
             begin_warmup_fmha_step(step_idx)
-        elif self._active_closed_loop_cal and self._closed_loop_need_fmha:
-            begin_closed_loop_fmha_step(step_idx)
 
     def end_hot_calibration_step(self) -> None:
         rec = self._active_hot_recorder
@@ -2439,8 +2359,6 @@ class H3SequenceSharder:
             rec.end_step()
         if self._active_warmup_cal and self._warmup_cal_need_fmha:
             end_warmup_fmha_step()
-        elif self._active_closed_loop_cal and self._closed_loop_need_fmha:
-            end_closed_loop_fmha_step()
 
     def maybe_lock_warmup_calibration_after_step(
         self,
@@ -2457,129 +2375,13 @@ class H3SequenceSharder:
         self.finalize_warmup_calibration_request(device=device)
         return True
 
-    def _begin_closed_loop_calibration_request(
-        self,
-        *,
-        num_steps: int,
-        shard_rows: tuple[int, ...] | None,
-        device: torch.device,
-        sequence_length: int | None = None,
-        force: bool = False,
-    ) -> bool:
-        """Arm strided steady-state Seg1 and direct-FMHA telemetry for closed-loop balancing."""
-        self.abort_hot_calibration_request()
-        if self.size <= 1 or self.group is None:
-            return False
-        if not force and self._in_startup_warmup:
-            return False
-        if (
-            not force
-            and sequence_length is not None
-            and int(sequence_length) < self.size * _ASYM_MIN_MEAN_ROWS
-        ):
-            return False
-        if (
-            device.type != "cuda"
-            or not torch.cuda.is_available()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return False
-        n_steps = int(num_steps)
-        if n_steps <= 0:
-            return False
-
-        cache_key = self._cache_key()
-        need_shard = (
-            closed_loop_shard_enabled()
-            and self.allow_asymmetric
-            and _env_bool("H3_ASYM_SHARD_ENABLE", get_target_policy().default_asym_shard)
-            and _parse_env_shard_override(self.size) is None
-            and (
-                force
-                or (
-                    cache_key not in _CLOSED_LOOP_LOCKED_GROUPS
-                    and _CLOSED_LOOP_ITERS_DONE.get(cache_key, 0) < closed_loop_max_iters()
-                )
-            )
-        )
-        need_fmha = (
-            closed_loop_fmha_enabled()
-            and (fmha_delegation_enabled() or dit_attn_2cta_delegation_enabled())
-            and (
-                force
-                or (
-                    cache_key not in _CLOSED_LOOP_FMHA_LOCKED_GROUPS
-                    and _CLOSED_LOOP_FMHA_ITERS_DONE.get(cache_key, 0)
-                    < closed_loop_fmha_max_iters()
-                )
-            )
-        )
-        if not need_shard and not need_fmha:
-            return False
-
-        if n_steps == 1:
-            start_step, end_step, stride = 0, 1, 1
-        elif n_steps < 8:
-            start_step = min(1, n_steps - 1)
-            end_step = n_steps
-            stride = 1
-        else:
-            start_step = min(closed_loop_start_step(), max(1, n_steps // 2))
-            end_step = n_steps
-            stride = closed_loop_block_stride()
-
-        if need_fmha:
-            need_fmha = arm_closed_loop_fmha_recorder(
-                self.group,
-                device,
-                start_step=start_step,
-                end_step=end_step,
-                block_stride=stride,
-                group_name=cache_key,
-            )
-        if not need_shard and not need_fmha:
-            return False
-
-        if need_shard:
-            eff_rows = shard_rows
-            if eff_rows is None and sequence_length is not None:
-                eff_rows = self._last_shard_rows.get(int(sequence_length))
-            rec = _HotCalibrationRecorder(
-                device=device,
-                start_step=start_step,
-                end_step=end_step,
-                shard_rows=eff_rows,
-                sequence_length=sequence_length,
-                record_seg2=False,
-                block_stride=stride,
-            )
-            self._active_hot_recorder = rec
-            set_hot_timing_recorder(rec)
-        else:
-            self._active_hot_recorder = None
-            set_hot_timing_recorder(None)
-
-        self._active_warmup_cal = False
-        self._active_closed_loop_cal = True
-        self._closed_loop_need_shard = need_shard
-        self._closed_loop_need_fmha = need_fmha
-        self._closed_loop_seq_len = int(sequence_length) if sequence_length is not None else None
-        return True
-
     def abort_hot_calibration_request(self) -> None:
         was_warmup = self._active_warmup_cal
-        was_closed_loop = self._active_closed_loop_cal
-        self._active_closed_loop_cal = False
-        self._closed_loop_need_shard = False
-        self._closed_loop_need_fmha = False
-        self._closed_loop_seq_len = None
         if self._active_hot_recorder is not None:
             self._active_hot_recorder.end_step()
             self._active_hot_recorder = None
         if was_warmup:
             disarm_warmup_fmha_recorder()
-        elif was_closed_loop:
-            disarm_closed_loop_fmha_recorder()
         self._active_warmup_cal = False
         self._warmup_cal_need_shard = False
         self._warmup_cal_need_fmha = False
@@ -2699,8 +2501,6 @@ class H3SequenceSharder:
         )
         if powercap_alpha is not None:
             seg1_alpha = eff_alpha
-        elif closed_loop_shard_enabled():
-            seg1_alpha = closed_loop_powercap_alpha_seg1()
         else:
             seg1_alpha = max(
                 0.0,
@@ -2725,8 +2525,6 @@ class H3SequenceSharder:
         )
         _CALIBRATED_RATES[cache_key] = final_rates
         _invalidate_group_partition_cache(cache_key)
-        if closed_loop_shard_enabled():
-            record_closed_loop_warmup_init(cache_key, shard_rows, seg1_all, final_rates)
 
         if device is not None and device.type == "cuda" and sequence_length is not None:
             try:
@@ -2840,10 +2638,6 @@ class H3SequenceSharder:
         """Finalize calibration at end of Request 0 (no-op if WARMUP cal already locked at Step 44)."""
         if self._active_warmup_cal:
             return self.finalize_warmup_calibration_request(device=device, min_samples=min_samples)
-        if self._active_closed_loop_cal:
-            return self._finalize_closed_loop_calibration_request(
-                device=device, min_samples=min_samples
-            )
         rec = self._active_hot_recorder
         self._active_hot_recorder = None
         try:
@@ -2955,169 +2749,6 @@ class H3SequenceSharder:
                 )
             return final_rates
         finally:
-            set_hot_timing_recorder(None)
-
-    def _finalize_closed_loop_calibration_request(
-        self,
-        *,
-        device: torch.device,
-        min_samples: int | None = None,
-    ) -> tuple[float, ...] | None:
-        """Update per-rank Seg1 and FMHA calibration from non-blocking steady-state telemetry."""
-        rec = self._active_hot_recorder
-        need_shard = self._closed_loop_need_shard
-        need_fmha = self._closed_loop_need_fmha
-        seq_len = self._closed_loop_seq_len
-        self._active_hot_recorder = None
-        self._active_closed_loop_cal = False
-        self._closed_loop_need_shard = False
-        self._closed_loop_need_fmha = False
-        self._closed_loop_seq_len = None
-        try:
-            set_hot_timing_recorder(None)
-            if (not need_shard and not need_fmha) or self.group is None:
-                if need_fmha:
-                    disarm_closed_loop_fmha_recorder()
-                return None
-
-            cache_key = self._cache_key()
-            trim_frac = _env_float("H3_ASYM_HOT_TRIM_FRAC", _ASYM_HOT_DEFAULT_TRIM_FRAC)
-
-            seg1_ms, n_seg1 = 0.0, 0
-            eff_shard_rows: tuple[int, ...] | None = None
-            eff_seq_len = seq_len
-            if need_shard and rec is not None:
-                rec.end_step()
-                if rec.shard_rows is None and rec.sequence_length is not None:
-                    last = self._last_shard_rows.get(rec.sequence_length)
-                    if last is not None:
-                        rec.shard_rows = last
-                eff_shard_rows = rec.shard_rows
-                if eff_seq_len is None and rec.sequence_length is not None:
-                    eff_seq_len = int(rec.sequence_length)
-                seg1_ms, _seg2_ms, n_seg1, _n_seg2 = rec.summarize_ms_nonblocking(trim_frac)
-
-            fmha_ms, n_fmha, fmha_ctx = (
-                summarize_closed_loop_fmha_ms_nonblocking(trim_frac)
-                if need_fmha
-                else (0.0, 0, None)
-            )
-
-            local_stats = torch.tensor(
-                [seg1_ms, float(n_seg1), fmha_ms, float(n_fmha)],
-                dtype=torch.float64,
-                device=device,
-            )
-            gathered = torch.empty((self.size, 4), dtype=torch.float64, device=device)
-            all_gather_single = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
-            all_gather_single(gathered.reshape(-1), local_stats, group=self.group)
-            stats_cpu = gathered.cpu().tolist()
-
-            eff_min_samples = (
-                max(1, _env_int("H3_ASYM_HOT_MIN_SAMPLES", _ASYM_HOT_DEFAULT_MIN_SAMPLES))
-                if min_samples is None
-                else max(1, int(min_samples))
-            )
-            seg1_all = [float(row[0]) for row in stats_cpu]
-            n1_all = [int(round(float(row[1]))) for row in stats_cpu]
-            fmha_all = [float(row[2]) for row in stats_cpu]
-            nf_all = [int(round(float(row[3]))) for row in stats_cpu]
-
-            out_rates = _CALIBRATED_RATES.get(cache_key)
-            if need_shard:
-                valid_s1 = (
-                    eff_shard_rows is not None
-                    and len(eff_shard_rows) == self.size
-                    and all(count >= eff_min_samples for count in n1_all)
-                    and all(val > 0.0 and math.isfinite(val) for val in seg1_all)
-                    and (max(seg1_all) / min(seg1_all)) <= 2.0
-                )
-                if not valid_s1:
-                    if self.rank == 0:
-                        logger.info(
-                            f"H3AsymShard[{cache_key}][r5-closed-loop]: skipped Seg1 update "
-                            f"(samples={n1_all}, min_samples={eff_min_samples})."
-                        )
-                else:
-                    assert eff_shard_rows is not None
-                    upd = apply_closed_loop_seg1_feedback_from_timings(
-                        cache_key,
-                        eff_shard_rows,
-                        seg1_all,
-                    )
-                    iters_done = _CLOSED_LOOP_ITERS_DONE.get(cache_key, 0) + 1
-                    _CLOSED_LOOP_ITERS_DONE[cache_key] = iters_done
-                    if (not upd.updated) or (iters_done >= closed_loop_max_iters()):
-                        _CLOSED_LOOP_LOCKED_GROUPS.add(cache_key)
-                    if (
-                        upd.updated
-                        and _env_bool("H3_R5_CLOSED_LOOP_PREWARM_IN_REQUEST", False)
-                        and device.type == "cuda"
-                        and eff_seq_len is not None
-                    ):
-                        try:
-                            joint_offsets = get_joint_seg2_skew_us(cache_key, self.size)
-                            duty_scale = get_seg2_duty_scale(cache_key, self.size)
-                            _, next_rows = compute_asymmetric_shard_rows(
-                                int(eff_seq_len),
-                                upd.new_rates,
-                                rank_offset_us=joint_offsets,
-                                seg2_duty_scale=duty_scale,
-                            )
-                            _maybe_prewarm_swiglu_banded(device, next_rows)
-                            if 0 <= self.rank < len(next_rows):
-                                _maybe_prewarm_asymmetric_gemms(
-                                    device, [int(next_rows[self.rank])], rank=self.rank
-                                )
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                f"H3AsymShard[{cache_key}][rank={self.rank}]: "
-                                f"closed-loop prewarm failed: {exc}"
-                            )
-                    if self.rank == 0:
-                        logger.info(
-                            f"H3AsymShard[{cache_key}][r5-closed-loop] "
-                            f"upd#{upd.update_index} updated={upd.updated} ({upd.reason}) "
-                            f"skew={upd.skew_pct:.2f}% max={upd.max_ms:.2f}ms min={upd.min_ms:.2f}ms "
-                            f"M={list(upd.shard_rows)} "
-                            f"rates={[round(r, 4) for r in upd.new_rates]}."
-                        )
-                    out_rates = upd.new_rates
-
-            if need_fmha:
-                valid_fmha = (
-                    all(count >= eff_min_samples for count in nf_all)
-                    and all(val > 0.0 and math.isfinite(val) for val in fmha_all)
-                    and (max(fmha_all) / min(fmha_all)) <= 2.0
-                )
-                if not valid_fmha:
-                    if self.rank == 0:
-                        logger.info(
-                            f"H3FmhaDelegation[{cache_key}][r5-closed-loop]: skipped FMHA update "
-                            f"(samples={nf_all}, min_samples={eff_min_samples})."
-                        )
-                else:
-                    fmha_upd = apply_closed_loop_fmha_times(
-                        group_name=cache_key,
-                        world_size=self.size,
-                        fmha_ms=fmha_all,
-                        rank=self.rank,
-                        exec_ctx=fmha_ctx,
-                        valid_seq_len=eff_seq_len,
-                    )
-                    fmha_iters = _CLOSED_LOOP_FMHA_ITERS_DONE.get(cache_key, 0) + 1
-                    _CLOSED_LOOP_FMHA_ITERS_DONE[cache_key] = fmha_iters
-                    if (
-                        fmha_upd is None
-                        or (not fmha_upd.updated)
-                        or (fmha_iters >= closed_loop_fmha_max_iters())
-                    ):
-                        _CLOSED_LOOP_FMHA_LOCKED_GROUPS.add(cache_key)
-
-            return out_rates
-        finally:
-            if need_fmha:
-                disarm_closed_loop_fmha_recorder()
             set_hot_timing_recorder(None)
 
     def resolve_partition(
@@ -4340,46 +3971,3 @@ def build_sharded_step_plan(
             all_rank_audio_counts, all_rank_audio_spans, total_gen_audio
         ),
     )
-
-
-def apply_closed_loop_seg1_feedback_from_timings(
-    group_name: str,
-    shard_rows: Sequence[int],
-    seg1_ms: Sequence[float],
-    *,
-    gain: float | None = None,
-    min_skew_pct: float | None = None,
-    max_step_ratio: float | None = None,
-    lut_path: str | None = None,
-) -> ClosedLoopUpdateResult:
-    """Apply one Round-5 closed-loop Seg1 rate update directly to ``_CALIBRATED_RATES``.
-
-    Updates ``_CALIBRATED_RATES[group_name]`` and invalidates ``_SHARD_ROW_CACHE`` only
-    when measured residual skew exceeds the configured deadband.
-    """
-    key = group_name or "default"
-    prev = _CALIBRATED_RATES.get(key)
-    custom_table = (
-        get_measured_seg1_components_table(json_path=lut_path) if lut_path is not None else None
-    )
-
-    def _cost_fn(m_val: int) -> tuple[float, float]:
-        return segment1_work_components_us(m_val, seg1_cost_table=custom_table)
-
-    upd = compute_closed_loop_rate_update(
-        shard_rows,
-        seg1_ms,
-        prev,
-        group_name=key,
-        cost_components_fn=_cost_fn,
-        gain=gain,
-        min_skew_pct=min_skew_pct,
-        max_step_ratio=max_step_ratio,
-        record_state=True,
-    )
-    if upd.updated:
-        _CALIBRATED_RATES[key] = upd.new_rates
-        _invalidate_group_partition_cache(key)
-    elif key not in _CALIBRATED_RATES:
-        _CALIBRATED_RATES[key] = upd.new_rates
-    return upd

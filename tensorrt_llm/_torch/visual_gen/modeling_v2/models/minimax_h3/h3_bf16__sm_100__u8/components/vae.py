@@ -35,6 +35,12 @@ from .....catalog.gemm.gate_up_swiglu_quack import (
     gate_up_swiglu_quack_shape_ok,
     pack_interleaved_swiglu_for_quack,
 )
+from ...packing import (
+    MINIMAX_H3_PIXEL_MEAN,
+    MINIMAX_H3_PIXEL_STD,
+    unpack_audio_tokens,
+    unpatchify_video_tokens,
+)
 from ..ops.target_policy import get_target_policy
 from ..ops.vae import (
     h3_audio_activation1d_snake_beta,
@@ -55,12 +61,6 @@ from ..ops.vae import (
     is_vae_fast_decode_active,
     vae_extra_fusions_enabled,
     vae_rmsnorm_mode_name,
-)
-from ..packing import (
-    MINIMAX_H3_PIXEL_MEAN,
-    MINIMAX_H3_PIXEL_STD,
-    unpack_audio_tokens,
-    unpatchify_video_tokens,
 )
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 

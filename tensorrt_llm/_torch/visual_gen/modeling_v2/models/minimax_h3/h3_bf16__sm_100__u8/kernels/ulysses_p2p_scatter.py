@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Direct symmetric-memory P2P scatter kernels for MiniMax-H3 Ulysses attention.
 
 Replaces Ulysses QKV pack + NCCL all-to-all + post-unscatter with a single
@@ -49,6 +51,8 @@ except ImportError:  # pragma: no cover - CPU/login environments without Triton
     _TRITON_AVAILABLE = False
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -98,7 +102,6 @@ _OUT_DELEG_NATIVE_CUTE_CACHE: dict[tuple[int, int, int], object] = {}
 _PARSED_SHARD_SPECS: dict[str, tuple[int, ...]] = {}
 _ACTIVE_SHARD_ROWS: dict[str, tuple[int, ...]] = {}
 _HOT_TIMING_RECORDER: object | None = None
-_ulysses_p2p_out_cute_failed = False
 
 
 def set_hot_timing_recorder(recorder: object | None) -> object | None:
@@ -132,9 +135,6 @@ def _hot_timing_out_post_barrier(device: torch.device) -> None:
         rec.on_out_post_barrier(device)  # type: ignore[attr-defined]
 
 
-_ulysses_p2p_out_deleg_native_cute_failed = False
-
-
 def set_active_ulysses_shard_rows(
     group_name: str | None,
     shard_rows: tuple[int, ...] | None,
@@ -164,12 +164,7 @@ def get_active_ulysses_shard_rows(group_name: str | None) -> tuple[int, ...] | N
 
 def ulysses_p2p_out_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL 7 KB SMEM-transpose v8 P2P out-scatter can run."""
-    return (
-        not _ulysses_p2p_out_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
@@ -227,10 +222,8 @@ def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
         _OUT_CUTE_CACHE.clear()
         _OUT_DELEG_NATIVE_CUTE_CACHE.clear()
         from .fmha_delegation import clear_fmha_delegation_cache
-        from .whole_head_balance import cleanup_whole_head_caches
 
         clear_fmha_delegation_cache()
-        cleanup_whole_head_caches()
         try:
             from .dit_attn_ce_scatter import _R4_WS_PREFLIGHT_CACHE
 
@@ -510,6 +503,8 @@ def _try_create_workspace(
 
         # Verify device barrier works across the group.
         detail = ""
+        qkv_peer_ptrs: tuple[torch.Tensor, torch.Tensor] | None = None
+        out_peer_ptrs: tuple[torch.Tensor, torch.Tensor] | None = None
         try:
             handle.barrier(channel=0, timeout_ms=_DEFAULT_TIMEOUT_MS)
             torch.cuda.synchronize(device)
@@ -550,6 +545,7 @@ def _try_create_workspace(
             f"out_slot={out_slot_bytes // (1024 * 1024)}MiB x2, offset={base_offset}, "
             f"channels={pad_nbytes // (4 * world_size)})."
         )
+        assert qkv_peer_ptrs is not None and out_peer_ptrs is not None
         return _UlyssesP2PWorkspace(
             group_name=group_name,
             rank=rank,
@@ -952,7 +948,7 @@ if _TRITON_AVAILABLE:
             tl.store(dst_base + d_idx, val, mask=m_mask[:, None], cache_modifier=".cs")
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _cute_asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -1107,7 +1103,7 @@ if _CUTE_DSL_AVAILABLE:
                 byte_alignment=128,
             )
             smem_base = s_buf.iterator.toint()
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % _CUTE_OUT_WORLD
             if only_peer >= Int32(0):
                 peer = only_peer
@@ -1194,6 +1190,12 @@ if _CUTE_DSL_AVAILABLE:
                         hi0 = _ld_shared_v4(smem_out_hi)
                         _st_global_v8_cs(dst_out, lo0 + hi0)
 
+    _UlyssesP2POutCute._ulysses_p2p_out_cute_pf_kernel.set_name_prefix(
+        _UlyssesP2POutCute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class _UlyssesP2POutDelegNativeCute:
         """SM100 CuTe-DSL SMEM-transpose P2P out-scatter for donor Wave-1 native heads.
 
@@ -1264,7 +1266,7 @@ if _CUTE_DSL_AVAILABLE:
                 byte_alignment=128,
             )
             smem_base = s_buf.iterator.toint()
-            out_base = mOutRag.iterator.toint()
+            out_base = mOutRag.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % _CUTE_OUT_WORLD
 
             m_start = m_tile * _CUTE_OUT_BLOCK_M
@@ -1346,6 +1348,12 @@ if _CUTE_DSL_AVAILABLE:
                         lo0 = _ld_shared_v4(smem_out_lo)
                         hi0 = _ld_shared_v4(smem_out_hi)
                         _st_global_v8_cs(dst_out, lo0 + hi0)
+
+    _UlyssesP2POutDelegNativeCute._ulysses_p2p_out_deleg_native_kernel.set_name_prefix(
+        _UlyssesP2POutDelegNativeCute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     def _get_compiled_out_cute(
         device: torch.device,
@@ -1485,12 +1493,8 @@ def prewarm_out_scatter_cute_variant(
         if torch.cuda.get_device_capability(device)[0] < 10:
             return False
         if masked:
-            if _ulysses_p2p_out_deleg_native_cute_failed:
-                return False
             _get_compiled_out_deleg_native_cute(device, h_start=eff_start, h_count=eff_count)
         else:
-            if _ulysses_p2p_out_cute_failed:
-                return False
             _get_compiled_out_cute(device, h_start=eff_start, h_count=eff_count)
         return True
     except Exception:  # noqa: BLE001
@@ -1755,7 +1759,6 @@ def _launch_out_scatter_kernel(
     (via ``global_head_offset`` / ``full_heads``) as well as single-peer local SM
     self-copy (``only_peer = ws.rank``).
     """
-    global _ulysses_p2p_out_cute_failed
     if out.stride(-1) != 1:
         out = out.contiguous()
 
@@ -1777,8 +1780,7 @@ def _launch_out_scatter_kernel(
     )
 
     if (
-        not _ulysses_p2p_out_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and world_size == _CUTE_OUT_WORLD
         and eff_full_heads == _CUTE_OUT_H_FULL
         and 1 <= h_count <= 8
@@ -1796,23 +1798,19 @@ def _launch_out_scatter_kernel(
         and (out_bhsd.data_ptr() % 32 == 0)
         and torch.cuda.get_device_capability(out_bhsd.device)[0] >= 10
     ):
-        try:
-            fn = _get_compiled_out_cute(out_bhsd.device, h_count=h_count)
-            with torch.cuda.device(out_bhsd.device):
-                fn(
-                    out_bhsd,
-                    peer_ptrs,
-                    peer_rows_dev,
-                    peer_offsets_dev,
-                    int(ws.rank),
-                    int(eff_dst_head_start),
-                    int(only_peer),
-                    int(max_peer_rows),
-                )
-            return
-        except Exception as exc:  # noqa: BLE001
-            _ulysses_p2p_out_cute_failed = True
-            logger.warning(f"H3UlyssesP2POutCute failed; falling back to Triton peer-first: {exc}")
+        fn = _get_compiled_out_cute(out_bhsd.device, h_count=h_count)
+        with torch.cuda.device(out_bhsd.device):
+            fn(
+                out_bhsd,
+                peer_ptrs,
+                peer_rows_dev,
+                peer_offsets_dev,
+                int(ws.rank),
+                int(eff_dst_head_start),
+                int(only_peer),
+                int(max_peer_rows),
+            )
+        return
 
     block_m = 16
     num_m_tiles = (max_peer_rows + block_m - 1) // block_m
@@ -1891,14 +1889,12 @@ def _launch_out_scatter_deleg_native(
     h_count: int = 0,
 ) -> None:
     """Scatter donor rank's Wave-1 native heads using SM100 CuTe-DSL (with Triton fallback)."""
-    global _ulysses_p2p_out_deleg_native_cute_failed
     eff_h_start = int(h_start)
     eff_h_count = int(h_count) if h_count > 0 else (plan.heads_per_rank - eff_h_start)
     if eff_h_count <= 0:
         return
     if (
-        not _ulysses_p2p_out_deleg_native_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and plan.world_size == _CUTE_OUT_WORLD
         and plan.heads_per_rank == _CUTE_OUT_H_LOC
         and 1 <= eff_h_count <= _CUTE_OUT_H_LOC
@@ -1911,25 +1907,21 @@ def _launch_out_scatter_deleg_native(
         and (out_rag_2d.data_ptr() % 32 == 0)
         and torch.cuda.get_device_capability(out_rag_2d.device)[0] >= 10
     ):
-        try:
-            fn = _get_compiled_out_deleg_native_cute(
-                out_rag_2d.device, h_start=eff_h_start, h_count=eff_h_count
+        fn = _get_compiled_out_deleg_native_cute(
+            out_rag_2d.device, h_start=eff_h_start, h_count=eff_h_count
+        )
+        with torch.cuda.device(out_rag_2d.device):
+            fn(
+                out_rag_2d,
+                peer_ptrs,
+                peer_rows_dev,
+                peer_offsets_dev,
+                plan.native_meta_dev,
+                int(ws.rank),
+                int(max_peer_rows),
+                int(plan.valid_seq_len),
             )
-            with torch.cuda.device(out_rag_2d.device):
-                fn(
-                    out_rag_2d,
-                    peer_ptrs,
-                    peer_rows_dev,
-                    peer_offsets_dev,
-                    plan.native_meta_dev,
-                    int(ws.rank),
-                    int(max_peer_rows),
-                    int(plan.valid_seq_len),
-                )
-            return
-        except Exception as exc:  # noqa: BLE001
-            _ulysses_p2p_out_deleg_native_cute_failed = True
-            logger.warning(f"H3UlyssesP2POutDelegNativeCute failed; falling back to Triton: {exc}")
+        return
 
     block_m = 16
     num_m_tiles = (max_peer_rows + block_m - 1) // block_m
@@ -2184,7 +2176,7 @@ def h3_ulysses_p2p_out_deleg(
     if ce_ctx is not None and ce_ctx.ce_done_event is not None:
         torch.cuda.current_stream(out_rag.device).wait_event(ce_ctx.ce_done_event)
 
-    # 4. Single Barrier 2 on the exact same double-buffered channel as combine-v2!
+    # 4. Single Barrier 2 on the exact same double-buffered channel as baseline!
     _hot_timing_out_pre_barrier(out_rag.device)
     ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
     _hot_timing_out_post_barrier(out_rag.device)

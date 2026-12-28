@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100+ CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
 
 Uses a 6-stage AB pipeline with TMA L2 eviction hints (``b_hint="last"``, ``c_hint="first"``)
@@ -19,6 +21,8 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+cute = None
+cutlass = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -62,7 +66,7 @@ _C_HINT_CODE = _HINT_STR_TO_CODE["first"]
 _GROUP_M = 1
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
     N = 256

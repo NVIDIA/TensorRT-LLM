@@ -106,7 +106,7 @@ def _env_vae_max_extra_slots() -> int | None:
          8 ranks), or ``unconstrained`` / ``none`` / ``inf`` / ``all`` / negative integer (returns
          ``None``, unlocking the full memory-bounded discrete minimax polytope).
       2. ``TLLM_H3_VAE_TILE_MAX_EXTRA_SLOTS``: legacy fallback (default ``1``, preserving exact
-         ``combine-v7b4`` behavior when ``H3_R4_VAE_MAX_EXTRA`` is unset).
+         ``baseline`` behavior when ``H3_R4_VAE_MAX_EXTRA`` is unset).
     """
     raw_r4 = os.environ.get("H3_R4_VAE_MAX_EXTRA", "").strip()
     raw = (
@@ -1963,13 +1963,13 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         count = self._group_tiles_per_decoder_call(own[0], waves, group)
         batch = z.shape[0]
         decoded_tiles: list[torch.Tensor] = [z.new_empty(0)] * len(tiles)
+        local: torch.Tensor | None = None
         for start in range(0, waves, count):
             chunk = own[start : start + count]
             if chunk:
                 local = self.decoder(self.post_quant_conv(torch.cat(chunk, dim=0))).contiguous()
             else:
-                # Every rank owns at least waves - 1 tiles, so only a last batch can be empty
-                # and the previous batch has set local's tile geometry.
+                assert local is not None
                 local = local[:0]
             pad = (min(count, waves - start) - len(chunk)) * batch
             if pad:

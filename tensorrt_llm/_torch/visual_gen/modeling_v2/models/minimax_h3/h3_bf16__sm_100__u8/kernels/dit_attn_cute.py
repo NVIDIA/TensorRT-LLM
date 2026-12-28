@@ -12,9 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SM 100 / SM 103 2-CTA CuTe-DSL dense BF16 attention for MiniMax-H3 DiT (combine-v7b hardened).
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
-Hardens the PR #24441 C3b (native MUFU.EX2 + 5+2 CE overlap) baseline with three
+"""SM 100 / SM 103 2-CTA CuTe-DSL dense BF16 attention for MiniMax-H3 DiT .
+
+SM100 2-CTA dense BF16 attention with three
 data-driven, zero-layer-hardcoding, zero-recompile improvements:
 
 1. **Fix #1 — Safe 2-CTA Pass-1 Early-Exit + Exact Native-MUFU.EX2 Bounds & Adaptive Per-Head Shift:**
@@ -24,7 +26,7 @@ data-driven, zero-layer-hardcoding, zero-recompile improvements:
    - Computes per-head adaptive shift ``head_shifts[h] = -clamp(B_h - E_hi, W_base, W_max)``
      inside ``certify_heads`` from ``(Q_max(h), K_max(h))``, guaranteeing ``total_i < 1e32`` for
      every certified head up to ``sqrt((Q_max+1)*(K_max+1)) <= 1349`` (1.92x higher dot-product
-     headroom than PR #24441's old ``704`` bound, eliminating false Pass-2 retries on L45-L49).
+     headroom than the earlier ``704`` bound, eliminating false Pass-2 retries on L45-L49).
    - When ``certified[h] == 0`` (extreme outlier head where Pass-1 fixed anchor cannot be
      certified), BOTH CTAs in the 2-CTA cluster take an identical cluster-uniform branch BEFORE
      ``SmemAllocator`` / ``TmemAllocator`` / ``mbarrier_init`` / ``pipeline_init_arrive``, mark
@@ -109,7 +111,7 @@ NORM_TRAILER_MAX_TILES_PER_RANK = 64
 NORM_TRAILER_STRIDE = NORM_TRAILER_WORLD * NORM_TRAILER_MAX_TILES_PER_RANK  # 512 floats/task
 NORM_TRAILER_BYTES = 2 * NORM_TRAILER_MAX_TASKS * NORM_TRAILER_STRIDE * 4  # 49,152 B = 48 KiB
 
-# Direct MNNVL P2P output epilogue constants (Round 4 Feature 1 Option A):
+# Direct MNNVL P2P output epilogue constants :
 P2P_WORLD_SIZE = 8
 P2P_FULL_HEADS = 56
 P2P_DST_ROW_BYTES = P2P_FULL_HEADS * D * 2  # 14,336 B (56 heads * 128 BF16)
@@ -519,8 +521,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         q_row_bytes = Int64(q_row_stride) * Int64(2)
         k_row_bytes = Int64(k_row_stride) * Int64(2)
         head_col_bytes = Int64(head * D * 2 + lane_g * 16)
-        q_base = q.iterator.toint() + head_col_bytes
-        k_base = k.iterator.toint() + head_col_bytes
+        q_base = q.iterator.toint() + head_col_bytes  # pyrefly: ignore[missing-attribute]
+        k_base = k.iterator.toint() + head_col_bytes  # pyrefly: ignore[missing-attribute]
 
         q_max = Float32(0.0)
         k_max = Float32(0.0)
@@ -630,7 +632,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         row_bytes = Int64(D * 2)
         col_bytes = Int64(lane_g * 16)
+        # pyrefly: ignore[missing-attribute]
         q_base = q_rag.iterator.toint() + Int64(q_base_tok) * row_bytes + col_bytes
+        # pyrefly: ignore[missing-attribute]
         k_base = k_rag.iterator.toint() + Int64(task) * Int64(s_k) * row_bytes + col_bytes
 
         q_max = Float32(0.0)
@@ -2293,8 +2297,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
 
     # -------------------------------------------------------------------------
-    # Round 4 Feature 1 (Direct MNNVL P2P Output Epilogue) &
-    # Round 4 Feature 2 Mode B (Persistent 76-Cluster Pass-1 LPT Work-Stealing)
+    # (Direct MNNVL P2P Output Epilogue) &
+    # (Persistent 76-Cluster Pass-1 LPT Work-Stealing)
     # -------------------------------------------------------------------------
 
     @cute.kernel
@@ -6431,7 +6435,7 @@ def _weight_shift(kv_len: int) -> int:
 
 
 def _norm_limit_sq(weight_shift: int) -> float:
-    """Legacy PR #24441 poly certification norm_limit_sq (preserved for compatibility & A/B)."""
+    """Legacy poly certification norm_limit_sq (preserved for compatibility & A/B)."""
     headroom = _CERT_EXP_BOUND - weight_shift
     if headroom <= 0:
         return 0.0
@@ -6456,7 +6460,7 @@ def compute_cert_params(
         109.0 fixed -> ``<= 854.8``), overridable via ``H3_PR24441_CERT_EXP_BOUND``.
 
     For ``use_polynomial=True`` (legacy 2-of-8 cubic FMA):
-      - Preserves PR #24441's exact ``(_CERT_EXP_BOUND - w_base) / _CERT_MARGIN`` bound with
+      - Preserves the ``(_CERT_EXP_BOUND - w_base) / _CERT_MARGIN`` bound with
         fixed ``w_max = w_base``.
     """
     ws = float(_weight_shift(kv_len))
@@ -6565,7 +6569,7 @@ def build_ragged_cluster_tables(
       ``spare_call1 = ceil(N1 / num_clusters) * num_clusters - N1`` clusters borrowed from the
       remaining tasks so Call 1 fills exact full waves and
       ``waves(Call 1) + waves(Call 2) == ceil(N_total / num_clusters)`` (0 extra waves).
-    - When ``lpt_sort=True`` (Round 4 persistent Pass-1 Mode B): places all full ``CLUSTER_M``
+    - When ``lpt_sort=True`` : places all full ``CLUSTER_M``
       clusters ahead of partial tail half-tiles so dynamic work-stealing finishes every SM cluster
       within half a tile.
     """
@@ -8312,7 +8316,7 @@ def run_precertified(
 ) -> torch.Tensor:
     """Run Pass-1 + Pass-2 only on pre-certified head slice (0 norm_partials / 0 certify_heads).
 
-    When ``persistent_pass1=True`` (Round 4 Feature 2 Mode B), uses the 76-cluster persistent LPT
+    When ``persistent_pass1=True`` , uses the 76-cluster persistent LPT
     work-stealing Pass-1 kernel.
     """
     q_v, q_rs = _normalize_shd_view(q, "q")
@@ -8521,7 +8525,7 @@ def run_ragged(
     ``q_rag`` and ``o_rag`` must have shape ``[total_q_pad, 1, 128]`` (contiguous),
     ``k_rag_sbd`` and ``v_rag_sbd`` must have shape ``[S_kv, B_r, 128]`` with stride
     ``(128, S_kv * 128, 1)`` (i.e. ``k_bshd.transpose(0, 1)`` for contiguous ``[B_r, S_kv, 128]``).
-    When ``persistent_pass1=True`` (Round 4 Mode B), dispatches the 76-cluster persistent LPT
+    When ``persistent_pass1=True`` , dispatches the 76-cluster persistent LPT
     work-stealing Pass-1 kernel.
     """
     if total_clusters <= 0:

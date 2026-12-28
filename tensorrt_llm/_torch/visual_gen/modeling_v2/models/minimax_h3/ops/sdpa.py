@@ -19,33 +19,17 @@ from ..kernels.sdpa_flashinfer_cute import (
 
 
 def cleanup_flashinfer_cute_sdpa_caches() -> None:
-    """Release cached FlashInfer CuTe-DSL FMHA plans, 2-CTA DiT attn workspaces, and CE streams."""
+    """Release cached FlashInfer CuTe-DSL FMHA plans and workspaces."""
     cleanup_flashinfer_cute_caches()
-    try:
-        from .dit_attn_cute import cleanup_dit_attn_cute_caches
-
-        cleanup_dit_attn_cute_caches()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from ..kernels.dit_attn_ce_scatter import cleanup_ce_scatter_states
-
-        cleanup_ce_scatter_states()
-    except Exception:  # noqa: BLE001
-        pass
 
 
 class H3FlashInferCuteDslSdpa(OpWrapper):
-    """SM100 FlashInfer CuTe-DSL FMHA on zero-copy NHD ``[B, S, H, D]`` tensors.
-
-    Centralizes SM100, dtype, head-dim, minimum sequence-length, and availability
-    checks in ``can_use(...)`` while keeping ``forward`` free of Dynamo graph breaks.
-    """
+    """SM100 FlashInfer CuTe-DSL FMHA on zero-copy NHD ``[B, S, H, D]`` tensors."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
-            why="Ulysses-8 BF16 NHD DiT self-attention (S=37757, H=7, D=128)",
+            why="BF16 NHD DiT self-attention (S=37757, H=7, D=128)",
             spec=dict(
                 batch=1,
                 seq_len=37757,
@@ -55,7 +39,7 @@ class H3FlashInferCuteDslSdpa(OpWrapper):
             ),
         ),
         Cell(
-            why="Short sequence below minimum length falls back to PyTorch SDPA",
+            why="Short sequence below minimum length uses PyTorch SDPA",
             spec=dict(
                 batch=1,
                 seq_len=47,

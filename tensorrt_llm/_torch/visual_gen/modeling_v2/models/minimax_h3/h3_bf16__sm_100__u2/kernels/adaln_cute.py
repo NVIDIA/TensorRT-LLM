@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """Blackwell SM100+ CuTe-DSL fused gate-residual + RMSNorm + indexed AdaLN modulation.
 
 SM100 Blackwell CuTe-DSL fused AdaLN kernel (``gate_res_norm_mod``,
@@ -15,6 +17,8 @@ Computes for ``D = 5376``, ``eps = 1e-5``, ``gate_col = 2``, ``shift_col = 3``, 
 
 import torch
 
+cute = None
+dsl_user_op = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -54,7 +58,7 @@ KEEP = ".L1::evict_last"
 PART2 = THREADS * 32  # byte offset of the 16B-per-thread tail segment
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -439,12 +443,14 @@ if _CUTE_AVAILABLE:
         off8 = Int64(tidx * 32)
         off4 = Int64(tidx * 16)
         row_off = Int64(row) * ROW_BYTES
-        x_p = mX.iterator.toint() + row_off
-        a_p = mA.iterator.toint() + row_off
-        x1_p = mX1.iterator.toint() + row_off
-        m_p = mM.iterator.toint() + row_off
-        w_p = mW.iterator.toint()
-        mod_p = mMod.iterator.toint() + Int64(k) * MOD_ROW_BYTES
+        x_p = mX.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+        a_p = mA.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+        x1_p = mX1.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+        m_p = mM.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+        w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        mod_p = (
+            mMod.iterator.toint() + Int64(k) * MOD_ROW_BYTES  # pyrefly: ignore[missing-attribute]
+        )
 
         if tidx == 0:
             if row % PF_GRP == 0:
@@ -452,8 +458,14 @@ if _CUTE_AVAILABLE:
                 nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
                 if nrow > 0:
                     pf_off = Int64(rp) * ROW_BYTES
-                    prefetch_l2(mX.iterator.toint() + pf_off, nrow * ROW_BYTES)
-                    prefetch_l2(mA.iterator.toint() + pf_off, nrow * ROW_BYTES)
+                    prefetch_l2(
+                        mX.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
+                        nrow * ROW_BYTES,
+                    )
+                    prefetch_l2(
+                        mA.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
+                        nrow * ROW_BYTES,
+                    )
         xv = _ld_row(x_p, off8, off4, STREAM)
         av = _ld_row(a_p, off8, off4, STREAM)
         gv = _ld_row(mod_p + GATE_OFF, off8, off4, KEEP)
@@ -580,13 +592,19 @@ if _CUTE_AVAILABLE:
             off8 = Int64(tidx * 32)
             off4 = Int64(tidx * 16)
             row_off = Int64(row) * ROW_BYTES
-            x_p = mX.iterator.toint() + row_off
-            a_p = mA.iterator.toint() + row_off
-            x1_p = mX1.iterator.toint() + row_off
-            m_p = mM.iterator.toint() + row_off
-            w_p = mW.iterator.toint()
-            gate_p = mGate.iterator.toint() + Int64(k) * self.gate_row_bytes
-            mod_p = mMod.iterator.toint() + Int64(k) * MOD_ROW_BYTES
+            x_p = mX.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+            a_p = mA.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+            x1_p = mX1.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+            m_p = mM.iterator.toint() + row_off  # pyrefly: ignore[missing-attribute]
+            w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            gate_p = (
+                mGate.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(k) * self.gate_row_bytes
+            )
+            mod_p = (
+                mMod.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(k) * MOD_ROW_BYTES
+            )
 
             if tidx == 0:
                 if row % PF_GRP == 0:
@@ -594,8 +612,16 @@ if _CUTE_AVAILABLE:
                     nrow = cutlass.min(mX.shape[0] - rp, PF_GRP)
                     if nrow > 0:
                         pf_off = Int64(rp) * ROW_BYTES
-                        prefetch_l2(mX.iterator.toint() + pf_off, nrow * ROW_BYTES)
-                        prefetch_l2(mA.iterator.toint() + pf_off, nrow * ROW_BYTES)
+
+                        prefetch_l2(
+                            mX.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
+                            nrow * ROW_BYTES,
+                        )  # pyrefly: ignore[missing-attribute]
+
+                        prefetch_l2(
+                            mA.iterator.toint() + pf_off,  # pyrefly: ignore[missing-attribute]
+                            nrow * ROW_BYTES,
+                        )  # pyrefly: ignore[missing-attribute]
             xv = _ld_row(x_p, off8, off4, STREAM)
             av = _ld_row(a_p, off8, off4, STREAM)
             gv = _ld_row(gate_p, off8, off4, KEEP)
@@ -658,6 +684,12 @@ if _CUTE_AVAILABLE:
                 preferred_smem_carveout=0,
                 stream=stream,
             )
+
+    _AdalnExtRunner.h3_gate_res_norm_mod_ext_cute.set_name_prefix(
+        _AdalnExtRunner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     _compiled_ext: dict[tuple[int, int], object] = {}
 

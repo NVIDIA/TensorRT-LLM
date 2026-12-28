@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """MiniMax-H3 Blackwell SM100 strictly isolated Online-SFU & Hybrid Poly/SFU CuTe-DSL BF16 attention.
 
 Architectural isolation invariants:
@@ -210,6 +212,8 @@ def certify_head_cpu_reference(
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -249,7 +253,7 @@ else:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     @dsl_user_op
     def _sfu_tmem_after_wait(*, loc=None, ip=None):
@@ -1677,8 +1681,6 @@ _dispatch_counts: dict[str, int] = {
     "hybrid_fallback_online_sfu": 0,
     "sdpa_fallback": 0,
 }
-_sfu_failed = False
-_hybrid_failed = False
 _mask_cache_entry = None
 
 
@@ -1690,12 +1692,7 @@ def reset_dispatch_counts() -> None:
 
 def dit_attn_online_sfu_available() -> bool:
     """Return True when the isolated SM100 CuTe-DSL Online-SFU / Hybrid kernels can run."""
-    return (
-        not _sfu_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _device_index(device: torch.device) -> int:
@@ -2163,7 +2160,6 @@ def dit_attn_online_sfu_cute(
     valid_seq_len: int = -1,
 ) -> torch.Tensor:
     """Opaque SM100 CuTe-DSL single-launch Direct Online-SFU BF16 dense attention op."""
-    global _sfu_failed
     if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
         raise ValueError(
             "Expected matching 4D BSHD Q/K/V tensors, got "
@@ -2175,8 +2171,7 @@ def dit_attn_online_sfu_cute(
 
     is_prefix, valid_len = _resolve_valid_len(s_pad, key_padding_mask, valid_seq_len)
     if (
-        not _sfu_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and is_prefix
         and batch == 1
         and is_supported_heads(heads)
@@ -2190,44 +2185,38 @@ def dit_attn_online_sfu_cute(
         and v.dtype == torch.bfloat16
         and tuple(torch.cuda.get_device_capability(q.device)) in ((10, 0), (10, 3))
     ):
-        try:
-            with torch.inference_mode(False), torch.no_grad():
-                q_c = _ensure_aligned_32(q)
-                k_c = _ensure_aligned_32(k)
-                v_c = _ensure_aligned_32(v)
-                out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
-                q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
-                k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
-                v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
-                o_v = out[:, :valid_len].view(1, valid_len, heads, D)
-                s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
-                if s_main > 0:
-                    tail_len = valid_len - s_main
-                    run_online_sfu(
-                        q_v[:, :s_main].view(1, s_main, heads, D),
-                        k_v,
-                        v_v,
-                        o_v[:, :s_main].view(1, s_main, heads, D),
-                    )
-                    _run_tail_attn_u2(
-                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                        k_v,
-                        v_v,
-                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                        q_c.device,
-                    )
-                else:
-                    run_online_sfu(q_v, k_v, v_v, o_v)
-                if not torch.compiler.is_compiling():
-                    _dispatch_counts["online_sfu"] += 1
-                if valid_len < s_pad:
-                    out[:, valid_len:].zero_()
-                return out
-        except Exception as exc:
-            _sfu_failed = True
-            logger.warning(
-                f"CuTe-DSL BF16 Direct Online-SFU attention failed; falling back to SDPA: {exc}"
-            )
+        with torch.inference_mode(False), torch.no_grad():
+            q_c = _ensure_aligned_32(q)
+            k_c = _ensure_aligned_32(k)
+            v_c = _ensure_aligned_32(v)
+            out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
+            q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
+            k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
+            v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
+            o_v = out[:, :valid_len].view(1, valid_len, heads, D)
+            s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+            if s_main > 0:
+                tail_len = valid_len - s_main
+                run_online_sfu(
+                    q_v[:, :s_main].view(1, s_main, heads, D),
+                    k_v,
+                    v_v,
+                    o_v[:, :s_main].view(1, s_main, heads, D),
+                )
+                _run_tail_attn_u2(
+                    q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                    k_v,
+                    v_v,
+                    o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                    q_c.device,
+                )
+            else:
+                run_online_sfu(q_v, k_v, v_v, o_v)
+            if not torch.compiler.is_compiling():
+                _dispatch_counts["online_sfu"] += 1
+            if valid_len < s_pad:
+                out[:, valid_len:].zero_()
+            return out
     if not torch.compiler.is_compiling():
         _dispatch_counts["sdpa_fallback"] += 1
     return _fallback_sdpa(q, k, v, key_padding_mask, valid_seq_len)
@@ -2260,7 +2249,6 @@ def dit_attn_hybrid_poly_sfu_cute(
     fma_chunks: int = -1,
 ) -> torch.Tensor:
     """Opaque SM100 CuTe-DSL single-launch Hybrid Certified-Poly + Online-SFU BF16 attention op."""
-    global _hybrid_failed
     if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
         raise ValueError(
             "Expected matching 4D BSHD Q/K/V tensors, got "
@@ -2272,8 +2260,7 @@ def dit_attn_hybrid_poly_sfu_cute(
 
     is_prefix, valid_len = _resolve_valid_len(s_pad, key_padding_mask, valid_seq_len)
     if (
-        not _hybrid_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and is_prefix
         and batch == 1
         and is_supported_heads(heads)
@@ -2287,78 +2274,72 @@ def dit_attn_hybrid_poly_sfu_cute(
         and v.dtype == torch.bfloat16
         and tuple(torch.cuda.get_device_capability(q.device)) in ((10, 0), (10, 3))
     ):
-        try:
-            with torch.inference_mode(False), torch.no_grad():
-                q_c = _ensure_aligned_32(q)
-                k_c = _ensure_aligned_32(k)
-                v_c = _ensure_aligned_32(v)
-                out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
-                q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
-                k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
-                v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
-                o_v = out[:, :valid_len].view(1, valid_len, heads, D)
-                resolved_fma_chunks = None if int(fma_chunks) < 0 else int(fma_chunks)
-                s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
-                if _valid_qk_max(precomputed_qk_max, q_c.device, heads):
-                    if s_main > 0:
-                        tail_len = valid_len - s_main
-                        run_hybrid_poly_sfu(
-                            q_v[:, :s_main].view(1, s_main, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, :s_main].view(1, s_main, heads, D),
-                            precomputed_qk_max,
-                            fma_chunks=resolved_fma_chunks,
-                        )
-                        _run_tail_attn_u2(
-                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            q_c.device,
-                        )
-                    else:
-                        run_hybrid_poly_sfu(
-                            q_v,
-                            k_v,
-                            v_v,
-                            o_v,
-                            precomputed_qk_max,
-                            fma_chunks=resolved_fma_chunks,
-                        )
-                    if not torch.compiler.is_compiling():
-                        _dispatch_counts["hybrid_with_qk_max"] += 1
-                        fma_key = f"hybrid_with_qk_max_fma{int(fma_chunks)}"
-                        _dispatch_counts[fma_key] = _dispatch_counts.get(fma_key, 0) + 1
+        with torch.inference_mode(False), torch.no_grad():
+            q_c = _ensure_aligned_32(q)
+            k_c = _ensure_aligned_32(k)
+            v_c = _ensure_aligned_32(v)
+            out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
+            q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
+            k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
+            v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
+            o_v = out[:, :valid_len].view(1, valid_len, heads, D)
+            resolved_fma_chunks = None if int(fma_chunks) < 0 else int(fma_chunks)
+            s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+            if _valid_qk_max(precomputed_qk_max, q_c.device, heads):
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_hybrid_poly_sfu(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                        precomputed_qk_max,
+                        fma_chunks=resolved_fma_chunks,
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
                 else:
-                    if s_main > 0:
-                        tail_len = valid_len - s_main
-                        run_online_sfu(
-                            q_v[:, :s_main].view(1, s_main, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, :s_main].view(1, s_main, heads, D),
-                            fma_chunks=resolved_fma_chunks,
-                        )
-                        _run_tail_attn_u2(
-                            q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            k_v,
-                            v_v,
-                            o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
-                            q_c.device,
-                        )
-                    else:
-                        run_online_sfu(q_v, k_v, v_v, o_v, fma_chunks=resolved_fma_chunks)
-                    if not torch.compiler.is_compiling():
-                        _dispatch_counts["hybrid_fallback_online_sfu"] += 1
-                if valid_len < s_pad:
-                    out[:, valid_len:].zero_()
-                return out
-        except Exception as exc:
-            _hybrid_failed = True
-            logger.warning(
-                f"CuTe-DSL BF16 Hybrid Poly+Online-SFU attention failed; falling back to SDPA: {exc}"
-            )
+                    run_hybrid_poly_sfu(
+                        q_v,
+                        k_v,
+                        v_v,
+                        o_v,
+                        precomputed_qk_max,
+                        fma_chunks=resolved_fma_chunks,
+                    )
+                if not torch.compiler.is_compiling():
+                    _dispatch_counts["hybrid_with_qk_max"] += 1
+                    fma_key = f"hybrid_with_qk_max_fma{int(fma_chunks)}"
+                    _dispatch_counts[fma_key] = _dispatch_counts.get(fma_key, 0) + 1
+            else:
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_online_sfu(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                        fma_chunks=resolved_fma_chunks,
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
+                else:
+                    run_online_sfu(q_v, k_v, v_v, o_v, fma_chunks=resolved_fma_chunks)
+                if not torch.compiler.is_compiling():
+                    _dispatch_counts["hybrid_fallback_online_sfu"] += 1
+            if valid_len < s_pad:
+                out[:, valid_len:].zero_()
+            return out
     if not torch.compiler.is_compiling():
         _dispatch_counts["sdpa_fallback"] += 1
     return _fallback_sdpa(q, k, v, key_padding_mask, valid_seq_len)
@@ -2386,8 +2367,8 @@ def cache_summary() -> dict[str, object]:
         "sfu_compiled_keys": [list(k) for k in sorted(_compiled_sfu.keys())],
         "hybrid_compiled_count": len(_compiled_hybrid),
         "hybrid_compiled_keys": [list(k) for k in sorted(_compiled_hybrid.keys())],
-        "sfu_failed": bool(_sfu_failed),
-        "hybrid_failed": bool(_hybrid_failed),
+        "sfu_failed": False,
+        "hybrid_failed": False,
         "available": bool(dit_attn_online_sfu_available()),
         "active_online_exp2_fma_chunks": list(active_chunks),
         "active_online_exp2_fma_mask": online_exp2_fma_chunk_mask(active_chunks),

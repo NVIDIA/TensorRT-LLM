@@ -47,6 +47,7 @@ import torch.distributed as dist
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 from ..ops.dit_attn import (
     HEAD_DIM,
     NUM_HEADS,
@@ -70,7 +71,6 @@ from ..ops.dit_attn import (
     start_closed_loop_window_step,
     stop_closed_loop_step_timing,
 )
-from ..ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 from .sequence_sharder import (
     _DEFAULT_CALIB_M,
     _DEFAULT_CLOSED_LOOP_PHASE_A_DEADBAND_SPREAD_PCT,
@@ -1109,7 +1109,7 @@ class H3ClosedLoopController:
     step 46, ZERO probes on 1-step compile warmup, and permanently locked before measured requests
     ``req >= 3``). Aggregates per-rank measurements via 20% symmetric trimmed mean across all 16
     window steps (dropping 3 lowest + 3 highest, averaging middle 10 steps) before publishing once
-    at step 46, eliminating the 3-probe rank-inversion bug observed in comb-v14b:
+    at step 46, eliminating the 3-probe rank-inversion bug observed in baseline:
       - **Phase B (FMHA):** exact 50-layer throughput ``v_b[r] = total_heads[r] / phase_b_sum_ms[r]``
         aggregated via 20% trimmed mean across the 16-step window, damped by ``phase_b_damping=0.50``
         against SwPowerCap barrier-breather overshoot, and clamped to pre-warmed ``[12, 16]`` integer
@@ -2026,6 +2026,8 @@ class H3ClosedLoopController:
             cand_skew_pct: float | None = None
             offload_bar1_pct: float | None = None
             safe_rows_preview: tuple[int, ...] | None = None
+            cand_b1_steady: list[float] = []
+            skip_a_reason = ""
             if not is_final_va:
                 n_va = len(self._verify_phase_a_makespan_samples)
                 skip_a_reason = f"phase_a_verify_collecting({n_va}/{expected_va_n})"
@@ -2378,6 +2380,7 @@ class H3ClosedLoopController:
                 bar2_ms_4,
                 breather_gamma=self.breather_gamma,
             )
+            pb_steady: list[float] = []
             if in_warmup_probe_req:
                 # Accumulate physical breather-compensated Phase-B relative speeds across the
                 # 16-step steady-state window and publish the 20% trimmed mean ONCE on step 42.

@@ -23,12 +23,28 @@ from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm._utils import get_sm_version, mpi_disabled, prefer_pinned
+from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..components.linear import TensorParallelSubgroup
 from ..ops.vsa import build_h3_vsa_metadata
+from ..packing import (
+    MINIMAX_H3_AUDIO_CHANNELS,
+    MINIMAX_H3_FPS,
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    audio_latent_num_frames,
+    build_packed_sequence,
+    build_row_timestep_plan_batched,
+    patchify_video_latents,
+    video_latent_num_frames,
+)
 from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
+from ..target_utils import (
+    broadcast_tensor_from_rank0,
+    coordinate_text_encoder_errors,
+    normalize_bf16_sm100_config,
+    setup_text_encoder_tp_group,
+)
 from .components.dense_attention import PADDED_ATTENTION
 from .components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
@@ -46,16 +62,6 @@ from .ops.graph_off_policy import (
     compile_transformers_graph_off,
     is_graph_off_config,
     require_graph_off_config,
-)
-from .packing import (
-    MINIMAX_H3_AUDIO_CHANNELS,
-    MINIMAX_H3_FPS,
-    MINIMAX_H3_KEYFRAME_NOISE_AUG,
-    audio_latent_num_frames,
-    build_packed_sequence,
-    build_row_timestep_plan,
-    patchify_video_latents,
-    video_latent_num_frames,
 )
 
 if TYPE_CHECKING:
@@ -103,42 +109,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
     def _normalize_pipeline_config(
         pipeline_config: DiffusionPipelineConfig,
     ) -> DiffusionPipelineConfig:
-        import copy
-        from dataclasses import is_dataclass, replace
-
-        cfg = copy.copy(pipeline_config)
-        attn = getattr(cfg, "attention", None)
-        if (
-            attn is not None
-            and str(getattr(attn, "backend", "") or "").upper() == "CUTEDSL"
-            and getattr(attn, "quant_attention_config", None) is None
-            and getattr(attn, "sparse_attention_config", None) is None
-        ):
-            cfg.attention = attn.model_copy(update={"backend": "FA4"})
-        tc = getattr(cfg, "torch_compile", None)
-        if tc is not None and getattr(tc, "enable_autotune", False):
-            cfg.torch_compile = tc.model_copy(update={"enable_autotune": False})
-        if getattr(cfg, "model_configs", None):
-            new_mc = dict(cfg.model_configs)
-            for k, v in new_mc.items():
-                v_attn = getattr(v, "attention", None)
-                if (
-                    v_attn is not None
-                    and str(getattr(v_attn, "backend", "") or "").upper() == "CUTEDSL"
-                    and getattr(v_attn, "quant_attention_config", None) is None
-                    and getattr(v_attn, "sparse_attention_config", None) is None
-                ):
-                    updated_attn = v_attn.model_copy(update={"backend": "FA4"})
-                    if hasattr(v, "model_copy"):
-                        new_mc[k] = v.model_copy(update={"attention": updated_attn})
-                    elif is_dataclass(v):
-                        new_mc[k] = replace(v, attention=updated_attn)
-                    else:
-                        v_copy = copy.copy(v)
-                        v_copy.attention = updated_attn
-                        new_mc[k] = v_copy
-            cfg.model_configs = new_mc
-        return cfg
+        return normalize_bf16_sm100_config(pipeline_config, internal_backend="FA4")
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         pipeline_config = self._normalize_pipeline_config(pipeline_config)
@@ -283,27 +254,9 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         return self.rank < self.text_encoder_tp_size
 
     def _setup_text_encoder_group(self, world_size: int) -> None:
-        self._text_encoder_tp_group = None
-        if (
-            self._uses_tensor_parallel_text_encoder
-            and self.text_encoder_tp_size < world_size
-            and not mpi_disabled()
-        ):
-            raise RuntimeError(
-                "MiniMax-H3 subset text_encoder_tp_size requires TLLM_DISABLE_MPI=1 "
-                "so Qwen text encoder TP uses a torch process group instead of MPI collectives."
-            )
-        if self._uses_tensor_parallel_text_encoder and dist.is_initialized():
-            text_encoder_tp_ranks = list(range(self.text_encoder_tp_size))
-            if self.text_encoder_tp_size == world_size:
-                group = dist.group.WORLD
-            else:
-                group = dist.new_group(
-                    ranks=text_encoder_tp_ranks,
-                    use_local_synchronization=False,
-                )
-            if self.rank in text_encoder_tp_ranks:
-                self._text_encoder_tp_group = group
+        self._text_encoder_tp_group = setup_text_encoder_tp_group(
+            self.text_encoder_tp_size, world_size, self.rank
+        )
 
     def _load_tensor_parallel_text_encoder(
         self,
@@ -396,24 +349,10 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
 
     @contextmanager
     def _coordinate_text_encoder_errors(self) -> Iterator[None]:
-        """Propagate caught encoding failures before peers enter payload broadcasts."""
-        if self.world_size == 1 or not dist.is_initialized():
+        with coordinate_text_encoder_errors(
+            world_size=self.world_size, rank=self.rank, device=self.device
+        ):
             yield
-            return
-        failed_rank = torch.zeros(1, dtype=torch.int32, device=self.device)
-        local_error: Exception | None = None
-        try:
-            yield
-        except Exception as error:
-            local_error = error
-            failed_rank.fill_(self.rank + 1)
-        dist.all_reduce(failed_rank, op=dist.ReduceOp.MAX)
-        failed_rank_id = int(failed_rank.item()) - 1
-        if failed_rank_id >= 0:
-            message = f"MiniMax-H3 text encoding failed on rank {failed_rank_id}"
-            if local_error is not None:
-                message += f": {local_error}"
-            raise RuntimeError(message) from local_error
 
     def _broadcast_tensor_from_rank0(
         self,
@@ -421,24 +360,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         *,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        if not dist.is_initialized():
-            if tensor is None:
-                raise ValueError("rank 0 tensor is required when distributed is not initialized.")
-            return tensor.to(device=self.device, dtype=dtype)
-        shape = torch.zeros(8, dtype=torch.long, device=self.device)
-        if self.rank == 0:
-            if tensor is None:
-                raise ValueError("rank 0 tensor is required for MiniMax-H3 broadcast.")
-            tensor = tensor.to(device=self.device, dtype=dtype).contiguous()
-            shape[0] = tensor.ndim
-            shape[1 : tensor.ndim + 1] = torch.tensor(tensor.shape, device=self.device)
-        dist.broadcast(shape, src=0)
-        ndim = int(shape[0].item())
-        tensor_shape = tuple(int(value) for value in shape[1 : ndim + 1].tolist())
-        if self.rank != 0:
-            tensor = torch.empty(tensor_shape, dtype=dtype, device=self.device)
-        dist.broadcast(tensor, src=0)
-        return tensor
+        return broadcast_tensor_from_rank0(tensor, rank=self.rank, device=self.device, dtype=dtype)
 
     def _encode_prompt(
         self,
@@ -1034,7 +956,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             unique_counts,
             pattern_table_cpu,
             step_pattern_ids,
-        ) = build_row_timestep_plan(
+        ) = build_row_timestep_plan_batched(
             layout,
             self.scheduler.timesteps,
             self.audio_scheduler.timesteps,
@@ -1461,3 +1383,24 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         self._vae_overlap_warmed = True
         self._mark_audio_vae_warmed(audio_latent_spec)
         return video_result, audio_result
+
+    def _clear_u2_runtime_caches(self) -> None:
+        self._audio_meta_bufs = None
+        self._audio_decode_stream = None
+        self._adaln_overlap_stream = None
+        self._warmup_audio_specs = None
+        if getattr(self, "transformer", None) is not None and hasattr(
+            self.transformer, "reset_online_rebalancer"
+        ):
+            self.transformer.reset_online_rebalancer()
+        if getattr(self, "vae", None) is not None and hasattr(self.vae, "reset_w8_adaptive_state"):
+            self.vae.reset_w8_adaptive_state()
+
+    def sleep(self) -> None:
+        if getattr(self, "_sleep_manager", None) is not None:
+            self._clear_u2_runtime_caches()
+        super().sleep()
+
+    def cleanup(self) -> None:
+        self._clear_u2_runtime_caches()
+        super().cleanup()

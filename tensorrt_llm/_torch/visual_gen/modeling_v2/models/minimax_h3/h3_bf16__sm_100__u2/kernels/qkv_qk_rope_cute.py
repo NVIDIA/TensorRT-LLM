@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """MiniMax-H3 Blackwell SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
 
 SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
@@ -24,7 +26,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 from ...kernels.fused_rope import apply_minimax_h3_qk_norm_rope_bf16
 
@@ -54,6 +55,9 @@ CLUSTER_M = 2
 GROUP_M = 16
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -74,7 +78,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -580,8 +584,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -928,6 +932,12 @@ if _CUTE_DSL_AVAILABLE:
                 epi_barrier.arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
+
+    FusedQKVNormRope.qkv_qk_rope_cute_kernel.set_name_prefix(
+        FusedQKVNormRope.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     @cute.jit
     def _stage_and_store_u2(
@@ -1321,8 +1331,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -1701,6 +1711,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeU2.qkv_qk_rope_u2_cute_kernel.set_name_prefix(
+        FusedQKVNormRopeU2.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class FusedQKVNormRopeU2Half:
         """2-rank Ulysses head-split variant computing one 28-head half (42 N-tiles) per launch."""
 
@@ -1998,8 +2014,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -2349,6 +2365,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeU2Half.qkv_qk_rope_u2_half_cute_kernel.set_name_prefix(
+        FusedQKVNormRopeU2Half.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class FusedQKVNormRopeU2HalfNorm:
         """Head-split Ulysses-2 QKV kernel with fused in-register Q/K squared-norm certification.
 
@@ -2519,7 +2541,7 @@ if _CUTE_DSL_AVAILABLE:
             valid_rows: cutlass.Int32,
         ):
             # Compute global base address once at entry so SSA value dominates all regions.
-            norm_base_addr = mNormMax.iterator.toint()
+            norm_base_addr = mNormMax.iterator.toint()  # pyrefly: ignore[missing-attribute]
 
             warp_idx = cute.arch.warp_idx()
             warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -2665,8 +2687,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -3054,6 +3076,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeU2HalfNorm.qkv_qk_rope_u2_half_norm_cute_kernel.set_name_prefix(
+        FusedQKVNormRopeU2HalfNorm.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class FusedQKVNormRopeU2PeerFirst:
         """Single-launch 2-rank Ulysses kernel with peer-first N-tile ordering for direct-peer TMA."""
 
@@ -3381,8 +3409,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -3778,6 +3806,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeU2PeerFirst.qkv_qk_rope_u2_peer_first_cute_kernel.set_name_prefix(
+        FusedQKVNormRopeU2PeerFirst.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class FusedQKVNormRopeU2PeerFirstNorm:
         """Single-launch direct-peer TMA Ulysses-2 QKV kernel + fused in-register Q/K norm max."""
 
@@ -4120,8 +4154,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -4131,8 +4165,12 @@ if _CUTE_DSL_AVAILABLE:
             num_m_clusters = (seq_len + self.cluster_tile_m - 1) // self.cluster_tile_m
             pair_in_cluster = block_in_cluster_coord_vmnk[1]
             clc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
-            norm_local_addr = mNormLocal.iterator.toint().to(cutlass.Int64)
-            norm_send_addr = mNormSend.iterator.toint().to(cutlass.Int64)
+            norm_local_addr = mNormLocal.iterator.toint().to(  # pyrefly: ignore[missing-attribute]
+                cutlass.Int64
+            )  # pyrefly: ignore[missing-attribute]
+            norm_send_addr = mNormSend.iterator.toint().to(  # pyrefly: ignore[missing-attribute]
+                cutlass.Int64
+            )  # pyrefly: ignore[missing-attribute]
 
             if warp_idx == self.tma_warp_id:
                 tile = bidx // self.cluster_m
@@ -4564,19 +4602,19 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeU2PeerFirstNorm.qkv_qk_rope_u2_peer_first_norm_cute_kernel.set_name_prefix(
+        FusedQKVNormRopeU2PeerFirstNorm.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _cache = {}
-_qkv_qk_rope_cute_failed = False
 
 
 def qkv_qk_rope_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    return (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -4692,7 +4730,6 @@ def qkv_qk_rope_cute(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Opaque custom op for fused H3 QKV GEMM + QK-Norm + Partial RoPE."""
-    global _qkv_qk_rope_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -4705,8 +4742,7 @@ def qkv_qk_rope_cute(
             torch.empty((0, HD), dtype=x.dtype, device=x.device),
         )
     if (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and weight.is_cuda
         and weight_q.is_cuda
@@ -4728,25 +4764,19 @@ def qkv_qk_rope_cute(
         and sin.shape == (seq_len, ROT)
         and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
-        try:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            wq_c = _ensure_aligned_contiguous(weight_q)
-            wk_c = _ensure_aligned_contiguous(weight_k)
-            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-            cos_c = _ensure_aligned_contiguous(cos_f32)
-            sin_c = _ensure_aligned_contiguous(sin_f32)
-            q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            run(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out)
-            return q_out, k_out, v_out
-        except Exception as exc:
-            _qkv_qk_rope_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL fused QKV+QK-Norm+RoPE failed; falling back to stock path: {exc}"
-            )
+        x_c = _ensure_aligned_contiguous(x)
+        w_c = _ensure_aligned_contiguous(weight)
+        wq_c = _ensure_aligned_contiguous(weight_q)
+        wk_c = _ensure_aligned_contiguous(weight_k)
+        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+        cos_c = _ensure_aligned_contiguous(cos_f32)
+        sin_c = _ensure_aligned_contiguous(sin_f32)
+        q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        run(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out)
+        return q_out, k_out, v_out
     return _fallback_qkv_qk_epilogue(x, weight, weight_q, weight_k, cos, sin)
 
 
@@ -4768,17 +4798,11 @@ def _(
 
 
 _cache_u2 = {}
-_qkv_qk_rope_u2_cute_failed = False
 
 
 def qkv_qk_rope_u2_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL Ulysses-2 multi-slice QKV kernel can run."""
-    return (
-        not _qkv_qk_rope_u2_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled_u2(device: torch.device):
@@ -4883,14 +4907,12 @@ def run_u2_into(
     v1_out: torch.Tensor,
 ) -> bool:
     """Validate inputs/outputs and run the Ulysses-2 multi-slice CuTe-DSL kernel in place."""
-    global _qkv_qk_rope_u2_cute_failed
     seq_len = x.shape[0]
     if seq_len == 0:
         return True
     outs = (q0_out, q1_out, k0_out, k1_out, v0_out, v1_out)
     if (
-        _qkv_qk_rope_u2_cute_failed
-        or not _CUTE_DSL_AVAILABLE
+        not _CUTE_DSL_AVAILABLE
         or not x.is_cuda
         or x.ndim != 2
         or x.shape[1] != K_DIM
@@ -4908,38 +4930,24 @@ def run_u2_into(
         or tuple(torch.cuda.get_device_capability(x.device)) not in ((10, 0), (10, 3))
     ):
         return False
-    try:
-        x_c = _ensure_aligned_contiguous(x)
-        w_c = _ensure_aligned_contiguous(weight)
-        wq_c = _ensure_aligned_contiguous(weight_q)
-        wk_c = _ensure_aligned_contiguous(weight_k)
-        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-        cos_c = _ensure_aligned_contiguous(cos_f32)
-        sin_c = _ensure_aligned_contiguous(sin_f32)
-        run_u2(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q0_out, q1_out, k0_out, k1_out, v0_out, v1_out)
-        return True
-    except Exception as exc:
-        _qkv_qk_rope_u2_cute_failed = True
-        logger.warning(
-            "CuTe-DSL Ulysses-2 multi-slice QKV+QK-Norm+RoPE failed; "
-            f"falling back to stock path: {exc}"
-        )
-        return False
+    x_c = _ensure_aligned_contiguous(x)
+    w_c = _ensure_aligned_contiguous(weight)
+    wq_c = _ensure_aligned_contiguous(weight_q)
+    wk_c = _ensure_aligned_contiguous(weight_k)
+    cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+    sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+    cos_c = _ensure_aligned_contiguous(cos_f32)
+    sin_c = _ensure_aligned_contiguous(sin_f32)
+    run_u2(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q0_out, q1_out, k0_out, k1_out, v0_out, v1_out)
+    return True
 
 
 _cache_u2_half = {}
-_qkv_qk_rope_u2_half_cute_failed = False
 
 
 def qkv_qk_rope_u2_half_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL Ulysses-2 head-split QKV kernel can run."""
-    return (
-        not _qkv_qk_rope_u2_half_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled_u2_half(device: torch.device, half_id: int):
@@ -5028,14 +5036,12 @@ def run_u2_half_into(
     v_out: torch.Tensor,
     half_id: int,
 ) -> bool:
-    global _qkv_qk_rope_u2_half_cute_failed
     seq_len = x.shape[0]
     if seq_len == 0:
         return True
     outs = (q_out, k_out, v_out)
     if (
-        _qkv_qk_rope_u2_half_cute_failed
-        or half_id not in (0, 1)
+        half_id not in (0, 1)
         or not _CUTE_DSL_AVAILABLE
         or not x.is_cuda
         or x.ndim != 2
@@ -5054,38 +5060,24 @@ def run_u2_half_into(
         or tuple(torch.cuda.get_device_capability(x.device)) not in ((10, 0), (10, 3))
     ):
         return False
-    try:
-        x_c = _ensure_aligned_contiguous(x)
-        w_c = _ensure_aligned_contiguous(weight)
-        wq_c = _ensure_aligned_contiguous(weight_q)
-        wk_c = _ensure_aligned_contiguous(weight_k)
-        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-        cos_c = _ensure_aligned_contiguous(cos_f32)
-        sin_c = _ensure_aligned_contiguous(sin_f32)
-        run_u2_half(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out, half_id)
-        return True
-    except Exception as exc:
-        _qkv_qk_rope_u2_half_cute_failed = True
-        logger.warning(
-            "CuTe-DSL Ulysses-2 head-split QKV+QK-Norm+RoPE failed; "
-            f"falling back to multi-slice path: {exc}"
-        )
-        return False
+    x_c = _ensure_aligned_contiguous(x)
+    w_c = _ensure_aligned_contiguous(weight)
+    wq_c = _ensure_aligned_contiguous(weight_q)
+    wk_c = _ensure_aligned_contiguous(weight_k)
+    cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+    sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+    cos_c = _ensure_aligned_contiguous(cos_f32)
+    sin_c = _ensure_aligned_contiguous(sin_f32)
+    run_u2_half(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out, half_id)
+    return True
 
 
 _cache_u2_half_norm = {}
-_qkv_qk_rope_u2_half_norm_cute_failed = False
 
 
 def qkv_qk_rope_u2_half_norm_cute_available() -> bool:
     """Return True when the SM100+ fused QKV + Q/K norm-cert head-split kernel can run."""
-    return (
-        not _qkv_qk_rope_u2_half_norm_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled_u2_half_norm(device: torch.device, half_id: int):
@@ -5171,14 +5163,12 @@ def run_u2_half_norm_into(
 
     Caller must zero ``norm_max`` (shape ``[2, 28]`` contiguous FP32, 16B-aligned) before launch.
     """
-    global _qkv_qk_rope_u2_half_norm_cute_failed
     seq_len = x.shape[0]
     if seq_len == 0:
         return True
     outs = (q_out, k_out, v_out)
     if (
-        _qkv_qk_rope_u2_half_norm_cute_failed
-        or half_id not in (0, 1)
+        half_id not in (0, 1)
         or not _CUTE_DSL_AVAILABLE
         or not x.is_cuda
         or x.ndim != 2
@@ -5204,39 +5194,25 @@ def run_u2_half_norm_into(
     ):
         return False
     valid_rows = seq_len if valid_local_rows < 0 else max(0, min(seq_len, int(valid_local_rows)))
-    try:
-        x_c = _ensure_aligned_contiguous(x)
-        w_c = _ensure_aligned_contiguous(weight)
-        wq_c = _ensure_aligned_contiguous(weight_q)
-        wk_c = _ensure_aligned_contiguous(weight_k)
-        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-        cos_c = _ensure_aligned_contiguous(cos_f32)
-        sin_c = _ensure_aligned_contiguous(sin_f32)
-        fn = _get_compiled_u2_half_norm(x_c.device, half_id)
-        fn(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out, norm_max, valid_rows)
-        return True
-    except Exception as exc:
-        _qkv_qk_rope_u2_half_norm_cute_failed = True
-        logger.warning(
-            "CuTe-DSL Ulysses-2 head-split+norm QKV kernel failed; "
-            f"falling back to uncertified QKV path: {exc}"
-        )
-        return False
+    x_c = _ensure_aligned_contiguous(x)
+    w_c = _ensure_aligned_contiguous(weight)
+    wq_c = _ensure_aligned_contiguous(weight_q)
+    wk_c = _ensure_aligned_contiguous(weight_k)
+    cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+    sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+    cos_c = _ensure_aligned_contiguous(cos_f32)
+    sin_c = _ensure_aligned_contiguous(sin_f32)
+    fn = _get_compiled_u2_half_norm(x_c.device, half_id)
+    fn(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out, norm_max, valid_rows)
+    return True
 
 
 _cache_u2_peer_first = {}
-_qkv_qk_rope_u2_peer_first_failed = False
 
 
 def qkv_qk_rope_u2_peer_first_available() -> bool:
     """Return True when the SM100+ single-launch peer-first direct-peer QKV kernel can run."""
-    return (
-        not _qkv_qk_rope_u2_peer_first_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled_u2_peer_first(
@@ -5335,7 +5311,6 @@ def run_u2_peer_first_into(
     split_heads: int = HALF_HEADS,
 ) -> bool:
     """Execute single-launch peer-first Ulysses-2 QKV kernel (local or direct-peer outputs)."""
-    global _qkv_qk_rope_u2_peer_first_failed
     seq_len = x.shape[0]
     if seq_len == 0:
         return True
@@ -5347,8 +5322,7 @@ def run_u2_peer_first_into(
     outs1 = (q1_out, k1_out, v1_out)
     outs = (*outs0, *outs1)
     if (
-        _qkv_qk_rope_u2_peer_first_failed
-        or peer_half not in (0, 1)
+        peer_half not in (0, 1)
         or not _CUTE_DSL_AVAILABLE
         or not x.is_cuda
         or x.ndim != 2
@@ -5371,52 +5345,38 @@ def run_u2_peer_first_into(
         or tuple(torch.cuda.get_device_capability(x.device)) not in ((10, 0), (10, 3))
     ):
         return False
-    try:
-        x_c = _ensure_aligned_contiguous(x)
-        w_c = _ensure_aligned_contiguous(weight)
-        wq_c = _ensure_aligned_contiguous(weight_q)
-        wk_c = _ensure_aligned_contiguous(weight_k)
-        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-        cos_c = _ensure_aligned_contiguous(cos_f32)
-        sin_c = _ensure_aligned_contiguous(sin_f32)
-        fn = _get_compiled_u2_peer_first(x_c.device, peer_half, split_heads)
-        fn(
-            x_c,
-            w_c,
-            wq_c,
-            wk_c,
-            cos_c,
-            sin_c,
-            q0_out,
-            q1_out,
-            k0_out,
-            k1_out,
-            v0_out,
-            v1_out,
-        )
-        return True
-    except Exception as exc:
-        _qkv_qk_rope_u2_peer_first_failed = True
-        logger.warning(
-            "CuTe-DSL Ulysses-2 peer-first QKV kernel failed; "
-            f"falling back to head-split CE path: {exc}"
-        )
-        return False
+    x_c = _ensure_aligned_contiguous(x)
+    w_c = _ensure_aligned_contiguous(weight)
+    wq_c = _ensure_aligned_contiguous(weight_q)
+    wk_c = _ensure_aligned_contiguous(weight_k)
+    cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+    sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+    cos_c = _ensure_aligned_contiguous(cos_f32)
+    sin_c = _ensure_aligned_contiguous(sin_f32)
+    fn = _get_compiled_u2_peer_first(x_c.device, peer_half, split_heads)
+    fn(
+        x_c,
+        w_c,
+        wq_c,
+        wk_c,
+        cos_c,
+        sin_c,
+        q0_out,
+        q1_out,
+        k0_out,
+        k1_out,
+        v0_out,
+        v1_out,
+    )
+    return True
 
 
 _cache_u2_peer_first_norm = {}
-_qkv_qk_rope_u2_peer_first_norm_failed = False
 
 
 def qkv_qk_rope_u2_peer_first_norm_available() -> bool:
     """Return True when the SM100+ direct-peer TMA QKV + fused Q/K norm kernel can run."""
-    return (
-        not _qkv_qk_rope_u2_peer_first_norm_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _get_compiled_u2_peer_first_norm(
@@ -5549,7 +5509,6 @@ def run_u2_peer_first_norm_into(
     ``norm_local`` and ``norm_send`` must each be pre-zeroed ``[2, C]`` FP32 tensors on ``x.device``
     with matching ``C >= max(split_heads, 56 - split_heads)``.
     """
-    global _qkv_qk_rope_u2_peer_first_norm_failed
     seq_len = x.shape[0]
     if seq_len == 0:
         return True
@@ -5564,8 +5523,7 @@ def run_u2_peer_first_norm_into(
     outs = (*outs0, *outs1)
     norms = (norm_local, norm_send)
     if (
-        _qkv_qk_rope_u2_peer_first_norm_failed
-        or peer_half not in (0, 1)
+        peer_half not in (0, 1)
         or not _CUTE_DSL_AVAILABLE
         or not x.is_cuda
         or x.ndim != 2
@@ -5597,41 +5555,33 @@ def run_u2_peer_first_norm_into(
     ):
         return False
     valid_rows = seq_len if valid_local_rows < 0 else max(0, min(seq_len, int(valid_local_rows)))
-    try:
-        x_c = _ensure_aligned_contiguous(x)
-        w_c = _ensure_aligned_contiguous(weight)
-        wq_c = _ensure_aligned_contiguous(weight_q)
-        wk_c = _ensure_aligned_contiguous(weight_k)
-        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-        cos_c = _ensure_aligned_contiguous(cos_f32)
-        sin_c = _ensure_aligned_contiguous(sin_f32)
-        fn = _get_compiled_u2_peer_first_norm(x_c.device, peer_half, split_heads, norm_stride)
-        fn(
-            x_c,
-            w_c,
-            wq_c,
-            wk_c,
-            cos_c,
-            sin_c,
-            q0_out,
-            q1_out,
-            k0_out,
-            k1_out,
-            v0_out,
-            v1_out,
-            norm_local,
-            norm_send,
-            valid_rows,
-        )
-        return True
-    except Exception as exc:
-        _qkv_qk_rope_u2_peer_first_norm_failed = True
-        logger.warning(
-            "CuTe-DSL Ulysses-2 direct-peer+norm QKV kernel failed; "
-            f"falling back to head-split+norm CE path: {exc}"
-        )
-        return False
+    x_c = _ensure_aligned_contiguous(x)
+    w_c = _ensure_aligned_contiguous(weight)
+    wq_c = _ensure_aligned_contiguous(weight_q)
+    wk_c = _ensure_aligned_contiguous(weight_k)
+    cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+    sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+    cos_c = _ensure_aligned_contiguous(cos_f32)
+    sin_c = _ensure_aligned_contiguous(sin_f32)
+    fn = _get_compiled_u2_peer_first_norm(x_c.device, peer_half, split_heads, norm_stride)
+    fn(
+        x_c,
+        w_c,
+        wq_c,
+        wk_c,
+        cos_c,
+        sin_c,
+        q0_out,
+        q1_out,
+        k0_out,
+        k1_out,
+        v0_out,
+        v1_out,
+        norm_local,
+        norm_send,
+        valid_rows,
+    )
+    return True
 
 
 @torch.library.custom_op(

@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """Blackwell SM100+ persistent 1-CTA CuTe-DSL D=64 Video VAE attention kernel.
 
 Verified in ``group_d_vae_attn_003.json`` (252-call weighted video VAE decode):
@@ -35,8 +37,6 @@ _ATTN_BLOCK_THREADS = 384
 _ATTN_WEIGHT_CHUNK = 16
 _ATTN_EVICT_FIRST = 0x12F0000000000000
 _ATTN_EVICT_LAST = 0x14F0000000000000
-
-_pers_attn_failed = False
 
 _dispatch_counts: dict[str, int] = {
     "persistent_v2_deg2_prescaled": 0,
@@ -77,6 +77,8 @@ def _vae_fma_pair_mask(fma_pairs: int) -> tuple[bool, ...]:
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 try:
     import cuda.bindings.driver as cuda_drv
     import cutlass
@@ -98,15 +100,10 @@ except ImportError:
 
 def vae_attn_persistent_cute_available() -> bool:
     """Return True when the SM100/SM103 persistent 1-CTA CuTe-DSL D=64 VAE attention kernel can run."""
-    return (
-        not _pers_attn_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -1381,6 +1378,12 @@ if _CUTE_DSL_AVAILABLE:
                 min_blocks_per_mp=1,
             )
 
+    _VaeAttnPersistent1CtaRunner.vae_attn_d64_proto_kernel.set_name_prefix(
+        _VaeAttnPersistent1CtaRunner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     _COMPILED_PROTO_ATTN: dict[tuple, object] = {}
 
     def _get_compiled_proto_attn(
@@ -1496,7 +1499,6 @@ def _vae_attn_persistent_cute_op(
     prescaled_q: bool,
     skip_oob_warps: bool,
 ) -> torch.Tensor:
-    global _pers_attn_failed
     if (
         not q.is_cuda
         or q.ndim != 4
@@ -1521,37 +1523,27 @@ def _vae_attn_persistent_cute_op(
     out = torch.empty_like(q_c)
     if (out.data_ptr() % 32) != 0:
         out = torch.empty_like(q_c).clone()
-    try:
-        fn = _get_compiled_proto_attn(
-            q_c.device,
-            is_bf16=(q_c.dtype == torch.bfloat16),
-            seq_len=seq_len,
-            heads=heads,
-            persistent=bool(persistent),
-            poly_mode=str(poly_mode),
-            fma_pairs=max(0, min(8, int(fma_pairs))),
-            prescaled_q=bool(prescaled_q),
-            skip_oob_warps=bool(skip_oob_warps),
-        )
-        scale_log2 = float(softmax_scale) * math.log2(math.e)
-        fn(q_c, k_c, v_c, out, scale_log2)
-        if persistent and poly_mode == "v2_deg2":
-            key = "persistent_v2_deg2_prescaled" if prescaled_q else "persistent_v2_deg2"
-        elif persistent and poly_mode == "v2_deg3":
-            key = "persistent_v2_deg3_prescaled" if prescaled_q else "persistent_v2_deg3"
-        else:
-            key = "other_cute"
-        _dispatch_counts[key] += 1
-        return out
-    except Exception as exc:  # noqa: BLE001
-        _pers_attn_failed = True
-        _dispatch_counts["fallback_cudnn"] += 1
-        logger.warning(
-            f"MiniMax-H3 SM100 persistent CuTe-DSL D=64 VAE attention failed "
-            f"(persistent={persistent}, poly_mode={poly_mode}, fma_pairs={fma_pairs}, "
-            f"prescaled_q={prescaled_q}: {exc}); falling back to cuDNN SDPA."
-        )
-        return _vae_cudnn_sdpa_fallback(q_c, k_c, v_c, softmax_scale, prescaled_q)
+    fn = _get_compiled_proto_attn(
+        q_c.device,
+        is_bf16=(q_c.dtype == torch.bfloat16),
+        seq_len=seq_len,
+        heads=heads,
+        persistent=bool(persistent),
+        poly_mode=str(poly_mode),
+        fma_pairs=max(0, min(8, int(fma_pairs))),
+        prescaled_q=bool(prescaled_q),
+        skip_oob_warps=bool(skip_oob_warps),
+    )
+    scale_log2 = float(softmax_scale) * math.log2(math.e)
+    fn(q_c, k_c, v_c, out, scale_log2)
+    if persistent and poly_mode == "v2_deg2":
+        key = "persistent_v2_deg2_prescaled" if prescaled_q else "persistent_v2_deg2"
+    elif persistent and poly_mode == "v2_deg3":
+        key = "persistent_v2_deg3_prescaled" if prescaled_q else "persistent_v2_deg3"
+    else:
+        key = "other_cute"
+    _dispatch_counts[key] += 1
+    return out
 
 
 @_vae_attn_persistent_cute_op.register_fake

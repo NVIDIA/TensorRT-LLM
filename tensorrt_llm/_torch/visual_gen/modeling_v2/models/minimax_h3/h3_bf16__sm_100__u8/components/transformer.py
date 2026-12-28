@@ -21,7 +21,7 @@ import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -34,7 +34,13 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
+from ...components.attention import MiniMaxH3RotaryPosEmbed
+from ...components.attention_adapters import padding_delivery
 from ...components.mlp import GatedMLP
+from ...components.norm import RMSNorm
+from ...components.transformer import (
+    MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
+)
 from ...ops.vsa import H3VSAMetadata
 from ...weights import load_transformer_weights, map_runtime_lora_names
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
@@ -46,20 +52,9 @@ from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.linear import register_h3_to_out_tunable_tactic
 from ..ops.target_policy import get_target_policy
 from ..ops.ulysses_qkv import set_active_ulysses_shard_rows
-from .attention import (
-    MiniMaxH3Attention,
-    MiniMaxH3RotaryPosEmbed,
-    MiniMaxH3VSAAttention,
-    _dense_attention_model_config,
-)
-from .dense_attention import (
-    key_padding,
-    no_cudnn_sdpa_enabled,
-    pre_refiner_opt_enabled,
-    uses_deco_attention,
-)
+from .attention import MiniMaxH3Attention, _dense_attention_model_config
+from .dense_attention import key_padding, no_cudnn_sdpa_enabled, pre_refiner_opt_enabled
 from .linear import Linear
-from .norm import RMSNorm
 from .sequence_sharder import (
     H3SequenceSharder,
     H3ShardedStepPlan,
@@ -130,7 +125,7 @@ def _refiner_local_max_seq() -> int:
 def _pre_adaln_batch_enabled() -> bool:
     """Opt-in cross-step batching of ``time_embedder`` (disabled by default: at 50 steps
     batching M=3 -> M=140 alters cuBLAS BF16 accumulation order and drives butterfly LPIPS
-    regressions on V03/V11; keeping per-step execution is 100% bit-exact with combine-v2)."""
+    regressions on V03/V11; keeping per-step execution is 100% bit-exact with baseline)."""
     if not pre_refiner_opt_enabled():
         return False
     raw = os.environ.get("H3_ENABLE_PRE_ADALN_BATCH")
@@ -585,7 +580,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         quant_algo = getattr(quant_cfg, "quant_algo", None) if quant_cfg is not None else None
         self._is_unquantized = quant_algo is None
         self._supports_key_padding_mask = takes_key_padding_mask(model_config.attention)
-        self.sharder = H3SequenceSharder(
+        self.sharder: H3SequenceSharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
         )
@@ -665,12 +660,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
 
 
 def trunk_attention_for(model_config: DiffusionModelConfig) -> type[MiniMaxH3Attention]:
-    sparse = model_config.attention.sparse_attention_config
-    return (
-        MiniMaxH3VSAAttention
-        if sparse is not None and sparse.algorithm == "vsa"
-        else MiniMaxH3Attention
-    )
+    del model_config
+    return MiniMaxH3Attention
 
 
 class MiniMaxH3TransformerBlock(nn.Module):
@@ -791,32 +782,19 @@ class MiniMaxH3TransformerBlock(nn.Module):
         norm_hidden_states = norm_hidden_states * (
             1.0 + scale_msa.index_select(0, adaln_indices)
         ) + shift_msa.index_select(0, adaln_indices)
-        if isinstance(self.attn, MiniMaxH3VSAAttention):
-            attn_out = self.attn(
-                norm_hidden_states,
-                rotary_emb,
-                key_padding_mask,
-                timestep,
-                eff_valid_seq_len,
-                vsa_metadata=vsa_metadata,
-                token_tags=token_tags,
-                shard_rows=shard_rows,
-                shard_rows_spec=shard_rows_spec,
-            )
-        else:
-            attn_out = self.attn(
-                norm_hidden_states,
-                rotary_emb,
-                key_padding_mask,
-                timestep,
-                eff_valid_seq_len,
-                vsa_metadata=vsa_metadata,
-                token_tags=token_tags,
-                shard_rows=shard_rows,
-                shard_rows_spec=shard_rows_spec,
-                shard_row_offset=shard_row_offset,
-                shard_total_seq=eff_shard_total_seq,
-            )
+        attn_out = self.attn(
+            norm_hidden_states,
+            rotary_emb,
+            key_padding_mask,
+            timestep,
+            eff_valid_seq_len,
+            vsa_metadata=vsa_metadata,
+            token_tags=token_tags,
+            shard_rows=shard_rows,
+            shard_rows_spec=shard_rows_spec,
+            shard_row_offset=shard_row_offset,
+            shard_total_seq=eff_shard_total_seq,
+        )
         hidden_states = residual + gate_msa.index_select(0, adaln_indices) * attn_out
 
         residual = hidden_states
@@ -878,32 +856,19 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 1,
                 0,
             )
-        if isinstance(self.attn, MiniMaxH3VSAAttention):
-            attn_output = self.attn(
-                norm_hidden_states,
-                rotary_emb,
-                key_padding_mask,
-                timestep,
-                valid_seq_len,
-                vsa_metadata=vsa_metadata,
-                token_tags=token_tags,
-                shard_rows=shard_rows,
-                shard_rows_spec=shard_rows_spec,
-            )
-        else:
-            attn_output = self.attn(
-                norm_hidden_states,
-                rotary_emb,
-                key_padding_mask,
-                timestep,
-                valid_seq_len,
-                vsa_metadata=vsa_metadata,
-                token_tags=token_tags,
-                shard_rows=shard_rows,
-                shard_rows_spec=shard_rows_spec,
-                shard_row_offset=shard_row_offset,
-                shard_total_seq=shard_total_seq,
-            )
+        attn_output = self.attn(
+            norm_hidden_states,
+            rotary_emb,
+            key_padding_mask,
+            timestep,
+            valid_seq_len,
+            vsa_metadata=vsa_metadata,
+            token_tags=token_tags,
+            shard_rows=shard_rows,
+            shard_rows_spec=shard_rows_spec,
+            shard_row_offset=shard_row_offset,
+            shard_total_seq=shard_total_seq,
+        )
         hidden_states, norm_hidden_states = h3_gate_res_norm_mod(
             hidden_states,
             attn_output,
@@ -976,7 +941,7 @@ def _get_valid_seq_anchor(device: torch.device, valid_seq_len: int) -> torch.Ten
     return anchor
 
 
-class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
+class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
     """MiniMax-H3's packed single-stream joint audio-video transformer.
 
     Args:
@@ -985,6 +950,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
     """
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
+    sharder: H3SequenceSharder
 
     def __init__(
         self,
@@ -992,12 +958,12 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
     ) -> None:
-        super().__init__(model_config)
+        BaseDiffusionModel.__init__(self, model_config)
         self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
         padding = key_padding(model_config.attention)
-        self._supports_key_padding_mask = padding is not KeyPadding.NONE
+        self._padding_delivery = padding_delivery(model_config.attention)
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
-        self._uses_deco = uses_deco_attention(model_config.attention)
+        self._uses_deco = False
         quant_algo = model_config.quant_config.quant_algo
         if quant_algo is not None and not (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
@@ -1040,7 +1006,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         norm_eps = float(cfg.norm_eps)
         qk_norm_eps = float(cfg.qk_norm_eps)
         final_norm_eps = float(cfg.final_norm_eps)
-        self.sharder = H3SequenceSharder(
+        self.sharder: H3SequenceSharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
             allow_asymmetric=bool(get_target_policy().default_asym_shard)
@@ -1232,7 +1198,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        step_context: Any = None,
     ) -> MiniMaxH3StaticContext:
+        del step_context
         """Project/refine text and build RoPE once for an entire request."""
         text_embeds = self.context_embedder(encoder_hidden_states.to(self.context_embedder.dtype))
         text_embeds = self.token_refiner(text_embeds)
@@ -1689,14 +1658,17 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        stack_cache: Any = None,
         sharded_plan: Optional[H3ShardedStepPlan] = None,
+        *,
+        step_context: Any = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
         ``conditioning_timesteps`` is the unique H3 time table for AdaLN;
         ``timestep`` is descending noise in [0, 1] for attention/graph scheduling.
         """
-        del attention_kwargs
+        del attention_kwargs, stack_cache, step_context
         if position_ids is None:
             if static_context is None:
                 raise ValueError("position_ids is required when static_context is not provided.")

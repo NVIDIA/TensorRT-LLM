@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Direct zero-overhead cuBLASLt BF16 tactic-pinned matmul & exhaustive SM100 autotuner.
 
 Targets MiniMax-H3 BF16 TN projections ``Y = X @ W^T`` (column-major ``D = op(A) @ op(B)`` with

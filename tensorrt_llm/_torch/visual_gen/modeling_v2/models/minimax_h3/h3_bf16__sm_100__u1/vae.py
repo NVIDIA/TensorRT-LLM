@@ -20,6 +20,7 @@ from ....catalog.gemm.gate_up_swiglu_quack import (
     pack_interleaved_swiglu_for_quack,
 )
 from ..components.tiled_vae import TiledAutoencoderKLMiniMaxH3
+from ..packing import MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD, unpatchify_video_tokens
 from .kernels.vae_post_stitch_w6 import (
     h3_vae_append_tokens_norm_triton,
     h3_vae_gather_latent_tiles_triton,
@@ -41,7 +42,6 @@ from .ops.vae import (
     h3_vae_scale_res_rmsnorm,
     h3_vae_swiglu,
 )
-from .packing import MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD, unpatchify_video_tokens
 
 _ROPE_CACHE_MAX_ENTRIES = 16
 

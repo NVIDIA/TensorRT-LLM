@@ -20,14 +20,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import _swiglu, swiglu
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm.functional import AllReduceStrategy
 
 from ..components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
-from .kernels.text_qk_norm_rope import apply_text_qk_norm_rope
-from .ops.text_attention import text_causal_attention, text_causal_attn_op
-from .ops.text_qk_norm_rope import text_qk_norm_rope
-from .packing import MINIMAX_H3_TEXT_ENCODER_LAYER
+from ..kernels.text_qk_norm_rope import apply_text_qk_norm_rope
+from ..ops.text_attention import text_causal_attention, text_causal_attn_op
+from ..ops.text_qk_norm_rope import text_qk_norm_rope
+from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
 
 _VALID_TEXT_ENC_MODES = ("baseline", "eager_opt")
 
@@ -250,7 +250,7 @@ class _TextBlock(nn.Module):
             x = reduce(x)
         x, residual = _norm(x, residual, self.post_attn_norm, self.eps)
         gate_up = _direct_linear(self.gate_up_proj, x)
-        act = _swiglu(gate_up, None) if gate_up.is_cuda else swiglu.reference(gate_up)
+        act = swiglu(gate_up) if gate_up.is_cuda else swiglu.reference(gate_up)
         x = _direct_linear(self.down_proj, act)
         if reduce is not None:
             x = reduce(x)

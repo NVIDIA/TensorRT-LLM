@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100+ zero-transpose D=64 FP16 Video VAE self-attention.
 
 Provides a ``torch.compile(fullgraph=True)``-safe custom op
@@ -16,11 +18,9 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 _FA4_FWD: Any = None
 _FA4_IMPORT_ATTEMPTED: bool = False
-_FA4_FAILED: bool = False
 
 
 def _get_fa4_fwd():
@@ -91,7 +91,6 @@ def _vae_attn_cute_op(
     v: torch.Tensor,
 ) -> torch.Tensor:
     """Opaque Blackwell SM100+ zero-transpose BSHD Video VAE self-attention op."""
-    global _FA4_FAILED
     if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
         raise ValueError(
             f"Expected matching 4D BSHD [B, S, H, D] tensors, got q={tuple(q.shape)}, "
@@ -105,14 +104,8 @@ def _vae_attn_cute_op(
         )
     if q.shape[0] == 0 or q.shape[1] == 0:
         return torch.empty_like(q, memory_format=torch.contiguous_format)
-    if not _FA4_FAILED and q.is_cuda and get_sm_version() >= 100:
-        try:
-            return _run_fa4(q, k, v)
-        except Exception as exc:
-            _FA4_FAILED = True
-            logger.warning(
-                f"MiniMax-H3 VAE FlashAttention-4 failed; falling back to PyTorch SDPA: {exc}"
-            )
+    if q.is_cuda and get_sm_version() >= 100:
+        return _run_fa4(q, k, v)
     return _run_sdpa(q, k, v)
 
 

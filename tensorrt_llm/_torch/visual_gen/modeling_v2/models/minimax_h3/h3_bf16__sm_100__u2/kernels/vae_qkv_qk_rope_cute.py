@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """Blackwell SM100+ CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
 
 SM100 Blackwell 2-CTA persistent CLC CuTe-DSL Video VAE QKV+QK-Norm+RoPE kernel supporting
@@ -25,6 +27,8 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+cute = None
+cutlass = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -65,7 +69,7 @@ def reset_dispatch_counts() -> None:
         _dispatch_counts[key] = 0
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
     F32 = cutlass.Float32
     N = 256
     K_TILE = 64

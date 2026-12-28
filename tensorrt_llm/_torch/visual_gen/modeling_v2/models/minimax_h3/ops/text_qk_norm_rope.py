@@ -14,7 +14,7 @@ class TextQkNormRope(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
-            "TP2 Qwen3-VL text encoder",
+            "Compiled TP2 text encoder",
             dict(
                 tokens=73,
                 num_heads_q=32,

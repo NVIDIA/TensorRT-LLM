@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """MiniMax-H3 Blackwell SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
 
 SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
@@ -31,7 +33,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 from ...kernels.fused_rope import apply_minimax_h3_qk_norm_rope_bf16
 
@@ -93,6 +94,9 @@ def _validate_out_head_norm_max(
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -113,7 +117,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -786,8 +790,8 @@ if _CUTE_DSL_AVAILABLE:
 
             # Per-head norm weights staged once in SMEM as fp32: [wq | wk]
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             # TMEM allocation by warp 0; every thread of the CTA syncs at this same barrier.
             tmem.allocate(self.num_tmem_alloc_cols)
@@ -1269,10 +1273,21 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRope2x1.qkv_qk_rope_cute_kernel.set_name_prefix(
+        FusedQKVNormRope2x1.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
+    FusedQKVNormRope2x1.qkv_qk_rope_norm_cute_kernel.set_name_prefix(
+        FusedQKVNormRope2x1.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _cache = {}
 _compile_count = 0
-_qkv_qk_rope_cute_failed = False
 
 
 def get_compile_count() -> int:
@@ -1282,12 +1297,7 @@ def get_compile_count() -> int:
 
 def qkv_qk_rope_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    return (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -1474,7 +1484,6 @@ def qkv_qk_rope_with_norm_cute(
       - ``head_norm_max[0, h]``: conservative upper bound on ``max_{0 <= t < S} ||q[t, h]||_2^2``
       - ``head_norm_max[1, h]``: conservative upper bound on ``max_{0 <= t < S} ||k[t, h]||_2^2``
     """
-    global _qkv_qk_rope_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -1489,8 +1498,7 @@ def qkv_qk_rope_with_norm_cute(
             head_norm_max,
         )
     if (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.is_cuda
         and weight.is_cuda
         and weight_q.is_cuda
@@ -1512,38 +1520,32 @@ def qkv_qk_rope_with_norm_cute(
         and sin.shape == (seq_len, ROT)
         and torch.cuda.get_device_capability(x.device)[0] >= 10
     ):
-        try:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            wq_c = _ensure_aligned_contiguous(weight_q)
-            wk_c = _ensure_aligned_contiguous(weight_k)
-            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-            cos_c = _ensure_aligned_contiguous(cos_f32)
-            sin_c = _ensure_aligned_contiguous(sin_f32)
-            q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
-            run(
-                x_c,
-                w_c,
-                wq_c,
-                wk_c,
-                cos_c,
-                sin_c,
-                q_out,
-                k_out,
-                v_out,
-                out_head_norm_max=head_norm_max,
-                zero_out_head_norm_max=False,
-                round_pre_norm_bf16=False,
-            )
-            return q_out, k_out, v_out, head_norm_max
-        except Exception as exc:
-            _qkv_qk_rope_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL fused QKV+QK-Norm+RoPE+NormMax failed; falling back to stock path: {exc}"
-            )
+        x_c = _ensure_aligned_contiguous(x)
+        w_c = _ensure_aligned_contiguous(weight)
+        wq_c = _ensure_aligned_contiguous(weight_q)
+        wk_c = _ensure_aligned_contiguous(weight_k)
+        cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+        sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+        cos_c = _ensure_aligned_contiguous(cos_f32)
+        sin_c = _ensure_aligned_contiguous(sin_f32)
+        q_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        k_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
+        run(
+            x_c,
+            w_c,
+            wq_c,
+            wk_c,
+            cos_c,
+            sin_c,
+            q_out,
+            k_out,
+            v_out,
+            out_head_norm_max=head_norm_max,
+            zero_out_head_norm_max=False,
+            round_pre_norm_bf16=False,
+        )
+        return q_out, k_out, v_out, head_norm_max
     q_out, k_out, v_out = _fallback_qkv_qk_epilogue(x, weight, weight_q, weight_k, cos, sin)
     _compute_ref_head_norm_max(q_out, k_out, head_norm_max)
     return q_out, k_out, v_out, head_norm_max

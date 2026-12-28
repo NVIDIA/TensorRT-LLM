@@ -286,7 +286,22 @@ class H3GateResNormModFinal(OpWrapper):
         shift = mod2[:, shift_col].index_select(0, mod_idx).float()
         return norm.float() * (1 + scale) + shift
 
-    def is_valid(self, x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col):
+    def is_valid(
+        self,
+        x,
+        a,
+        gate,
+        w,
+        mod,
+        gate_idx,
+        mod_idx,
+        eps,
+        scale_col,
+        shift_col,
+        row_offset: int = 0,
+        out_rows: int | None = None,
+    ):
+        del eps, row_offset, out_rows
         hidden = x.shape[-1]
         assert 0 < hidden <= 6 * 1024 and x.dtype == torch.bfloat16
         assert a.shape == x.shape

@@ -22,7 +22,7 @@ import os
 import weakref
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -36,8 +36,13 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
+from ...components.attention import MiniMaxH3RotaryPosEmbed
+from ...components.attention_adapters import padding_delivery
 from ...components.linear import Linear
 from ...components.norm import RMSNorm
+from ...components.transformer import (
+    MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
+)
 from ...ops.vsa import H3VSAMetadata
 from ...weights import load_transformer_weights, map_runtime_lora_names
 from ..kernels.fused_adaln import h3_adaln_supported
@@ -51,13 +56,8 @@ from ..ops.ulysses_qkv import (
     read_u2_lagged_telem_ns,
     reset_u2_wait_telemetry,
 )
-from .attention import (
-    MiniMaxH3Attention,
-    MiniMaxH3RotaryPosEmbed,
-    MiniMaxH3VSAAttention,
-    _dense_attention_model_config,
-)
-from .dense_attention import key_padding, uses_deco_attention
+from .attention import MiniMaxH3Attention, _dense_attention_model_config
+from .dense_attention import key_padding
 from .mlp import GatedMLP
 from .rank_asymmetry import (
     NORM_HEAD_STRIDE,
@@ -631,12 +631,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
 
 
 def trunk_attention_for(model_config: DiffusionModelConfig) -> type[MiniMaxH3Attention]:
-    sparse = model_config.attention.sparse_attention_config
-    return (
-        MiniMaxH3VSAAttention
-        if sparse is not None and sparse.algorithm == "vsa"
-        else MiniMaxH3Attention
-    )
+    del model_config
+    return MiniMaxH3Attention
 
 
 class MiniMaxH3TransformerBlock(nn.Module):
@@ -881,7 +877,7 @@ def _supports_xblk_adaln(block: nn.Module) -> bool:
     return isinstance(orig, MiniMaxH3TransformerBlock) and bool(orig._fused_adaln)
 
 
-class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
+class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
     """MiniMax-H3's packed single-stream joint audio-video transformer.
 
     Args:
@@ -890,6 +886,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
     """
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
+    sharder: H3SequenceSharder
 
     def __init__(
         self,
@@ -903,7 +900,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         replicate_refiner: bool = False,
         adaln_plan_mode: str = "stock",
     ) -> None:
-        super().__init__(model_config)
+        BaseDiffusionModel.__init__(self, model_config)
         self.use_sm100_dit_attn = bool(use_sm100_dit_attn)
         self.enable_u2_ce_fastpaths = bool(enable_u2_ce_fastpaths)
         self.enable_u2_online_rebal = bool(enable_u2_online_rebal)
@@ -912,9 +909,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self._adaln_plan_mode = self._resolve_adaln_plan_mode(adaln_plan_mode)
         self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
         padding = key_padding(model_config.attention)
-        self._supports_key_padding_mask = padding is not KeyPadding.NONE
+        self._padding_delivery = padding_delivery(model_config.attention)
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
-        self._uses_deco = uses_deco_attention(model_config.attention)
+        self._uses_deco = False
         quant_algo = model_config.quant_config.quant_algo
         if quant_algo is not None and not (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
@@ -957,7 +954,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         norm_eps = float(cfg.norm_eps)
         qk_norm_eps = float(cfg.qk_norm_eps)
         final_norm_eps = float(cfg.final_norm_eps)
-        self.sharder = H3SequenceSharder(
+        self.sharder: H3SequenceSharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
         )
@@ -1106,7 +1103,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        step_context: Any = None,
     ) -> MiniMaxH3StaticContext:
+        del step_context
         """Project/refine text and build RoPE once for an entire request."""
         text_embeds = self.context_embedder(encoder_hidden_states.to(self.context_embedder.dtype))
         text_embeds = self.token_refiner(text_embeds)
@@ -1513,13 +1513,16 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        stack_cache: Any = None,
+        *,
+        step_context: Any = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
         ``conditioning_timesteps`` is the unique H3 time table for AdaLN;
         ``timestep`` is descending noise in [0, 1] for attention/graph scheduling.
         """
-        del attention_kwargs
+        del attention_kwargs, stack_cache, step_context
         passed_static_context = static_context
         if position_ids is None:
             if static_context is None:

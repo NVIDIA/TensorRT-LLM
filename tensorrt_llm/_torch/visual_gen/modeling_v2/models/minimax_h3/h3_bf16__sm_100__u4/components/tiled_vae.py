@@ -42,22 +42,13 @@ from diffusers import AutoencoderKLMiniMaxH3
 from tensorrt_llm.logger import logger
 
 from ..ops.vae import (
-    apply_vae_p2p_allgather_cute,
-    apply_vae_p2p_stitch_boxes_to_uint8_cute,
-    build_p2p_tile_luts,
     cleanup_vae_attention_caches,
-    cleanup_vae_post_p2p_caches,
     cleanup_vae_rmsnorm_cute_caches,
-    get_vae_post_p2p_workspace,
     h3_vae_attention,
     h3_vae_stitch_boxes,
     h3_vae_stitch_boxes_to_uint8,
-    resolve_vae_post_mode,
     vae_after_first_block_callback,
     vae_fast_decode_context,
-    vae_post_stitch_cute_available,
-    vae_post_stitch_cute_enabled,
-    warmup_vae_post_stitch_cute,
     warmup_vae_rmsnorm_cute,
 )
 from ..ops.vae_linear import warmup_pinned_vae_projections
@@ -756,7 +747,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         self._vae_measured_pre_audio_ms = None
         cleanup_vae_attention_caches()
         cleanup_vae_rmsnorm_cute_caches()
-        cleanup_vae_post_p2p_caches()
 
     def _try_reuse_dit_thermal_speeds(
         self, group: dist.ProcessGroup, device: torch.device
@@ -1515,8 +1505,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             try:
                 h3_vae_attention.warmup(device, b_sz, seq=tokens_per_tile)
                 warmup_vae_rmsnorm_cute(device)
-                if vae_post_stitch_cute_enabled():
-                    warmup_vae_post_stitch_cute(device)
                 warmup_pinned_vae_projections(self.decoder, b_sz * tokens_per_tile, device=device)
             except Exception as exc:
                 logger.warning(
@@ -1810,9 +1798,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             wave_spans, own_indices, rank, effective_audio_owner
         )
 
-        autocast_enabled = torch.is_autocast_enabled("cuda")
-        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
-
         needed_batch_sizes = sorted(
             {
                 len(own_indices[s : s + w]) * batch
@@ -1825,55 +1810,17 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         )
 
         pixel_norm = self._uint8_pixel_norm
-        post_mode = resolve_vae_post_mode()
-        expect_fp16 = (autocast_enabled and (autocast_dtype in (None, torch.float16))) or (
-            not autocast_enabled and z_work.dtype == torch.float16
-        )
-        c_out_est = int(getattr(self.decoder, "out_channels", 3))
-        want_p2p_fused = (
-            post_mode == "p2p_fused"
-            and pixel_norm is not None
-            and expect_fp16
-            and c_out_est == 3
-            and vae_post_stitch_cute_available()
-        )
-        want_p2p_ag = (
-            post_mode == "p2p_allgather"
-            and expect_fp16
-            and c_out_est == 3
-            and vae_post_stitch_cute_available()
-        )
-        p2p_ws = None
-        t_kept_est = sum(hi - lo for lo, hi in kept_ranges)
-        if want_p2p_fused or want_p2p_ag:
-            req_p2p_bytes = (
-                max(owner_counts)
-                * batch
-                * c_out_est
-                * t_kept_est
-                * (h_lat * ratio)
-                * (w_lat * ratio)
-                * 2
-            )
-            p2p_ws = get_vae_post_p2p_workspace(group, z_work.device, req_p2p_bytes)
-
         rank0_only = (
             bool(getattr(self, "_rank0_only_output", False))
             and world_size > 1
-            and p2p_ws is None
             and pixel_norm is not None
         )
         rank0_gather_mode = resolve_vae_rank0_gather_mode() if rank0_only else "allgather"
 
         gathered_flat: torch.Tensor | None = None
         pending_comms: list[tuple[Any, Any]] = []
-        if p2p_ws is not None:
-            c_out, t_kept, tile_h, tile_w = c_out_est, t_kept_est, h_lat * ratio, w_lat * ratio
-            out_dtype: torch.dtype | None = torch.float16
-        else:
-            c_out = t_kept = tile_h = tile_w = 0
-            out_dtype = None
-        own_byte_off = 0
+        c_out = t_kept = tile_h = tile_w = 0
+        out_dtype: torch.dtype | None = None
         audio_wave_event = self._audio_wave_done_event
         all_gather_single = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 
@@ -1938,22 +1885,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 if out_dtype is None:
                     _, c_out, t_kept, tile_h, tile_w = local_kept.shape
                     out_dtype = local_kept.dtype
-                if p2p_ws is not None:
-                    local_c = local_kept.contiguous()
-                    nbytes = int(local_c.nbytes)
-                    assert (
-                        local_c.dtype == torch.float16
-                        and own_byte_off + nbytes <= p2p_ws.capacity_bytes
-                    )
-                    p2p_ws.local_buf[own_byte_off : own_byte_off + nbytes].view(
-                        torch.float16
-                    ).view_as(local_c).copy_(local_c)
-                    own_byte_off += nbytes
-                    if ev_start is not None:
-                        ev_end = torch.cuda.Event(enable_timing=True)
-                        ev_end.record(timing_stream)
-                        wave_timing_events.append((ev_start, ev_end))
-                elif gathered_flat is None and (
+                if gathered_flat is None and (
                     not rank0_only or rank == 0 or rank0_gather_mode == "allgather"
                 ):
                     gathered_flat = torch.empty(
@@ -1962,122 +1894,121 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                         device=z_work.device,
                     )
 
-            if p2p_ws is None:
-                assert out_dtype is not None
-                if rank0_only and rank0_gather_mode == "p2p":
-                    if ev_start is not None:
-                        ev_end = torch.cuda.Event(enable_timing=True)
-                        ev_end.record(timing_stream)
-                        wave_timing_events.append((ev_start, ev_end))
-                    n_by_rank = [
-                        len(owner_tiles[r_idx][slot_start : slot_start + w_slots])
-                        for r_idx in range(world_size)
-                    ]
-                    if rank == 0:
-                        assert gathered_flat is not None
-                        out_w = gathered_flat[
-                            slot_start * world_size : (slot_start + w_slots) * world_size
-                        ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
-                        if n_local > 0:
-                            assert local_kept is not None
-                            out_w[0, :n_local].copy_(
-                                local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
-                            )
-                        ops = [
-                            dist.P2POp(
-                                dist.irecv,
-                                out_w[src_r, : n_by_rank[src_r]],
-                                peer=dist.get_global_rank(group, src_r),
-                                group=group,
-                            )
-                            for src_r in range(1, world_size)
-                            if n_by_rank[src_r] > 0
-                        ]
-                        if ops:
-                            reqs = dist.batch_isend_irecv(ops)
-                            for req in reqs:
-                                pending_comms.append((req, out_w))
-                    elif n_local > 0:
-                        assert local_kept is not None
-                        send_view = local_kept.contiguous().view(
-                            n_local, batch, c_out, t_kept, tile_h, tile_w
-                        )
-                        reqs = dist.batch_isend_irecv(
-                            [
-                                dist.P2POp(
-                                    dist.isend,
-                                    send_view,
-                                    peer=dist.get_global_rank(group, 0),
-                                    group=group,
-                                )
-                            ]
-                        )
-                        for req in reqs:
-                            pending_comms.append((req, send_view))
-                elif rank0_only and rank0_gather_mode == "gather":
-                    send_buf = torch.empty(
-                        (w_slots, batch, c_out, t_kept, tile_h, tile_w),
-                        dtype=out_dtype,
-                        device=z_work.device,
-                    )
-                    if n_local > 0:
-                        assert local_kept is not None
-                        send_buf[:n_local].copy_(
-                            local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
-                        )
-                    if n_local < w_slots:
-                        send_buf[n_local:].zero_()
-                    if ev_start is not None:
-                        ev_end = torch.cuda.Event(enable_timing=True)
-                        ev_end.record(timing_stream)
-                        wave_timing_events.append((ev_start, ev_end))
-                    dst_global = dist.get_global_rank(group, 0)
-                    if rank == 0:
-                        assert gathered_flat is not None
-                        out_w = gathered_flat[
-                            slot_start * world_size : (slot_start + w_slots) * world_size
-                        ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
-                        gather_list = [out_w[r_idx] for r_idx in range(world_size)]
-                        work = dist.gather(
-                            send_buf,
-                            gather_list=gather_list,
-                            dst=dst_global,
-                            group=group,
-                            async_op=True,
-                        )
-                    else:
-                        work = dist.gather(
-                            send_buf,
-                            gather_list=None,
-                            dst=dst_global,
-                            group=group,
-                            async_op=True,
-                        )
-                    pending_comms.append((work, send_buf))
-                else:
+            assert out_dtype is not None
+            if rank0_only and rank0_gather_mode == "p2p":
+                if ev_start is not None:
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_end.record(timing_stream)
+                    wave_timing_events.append((ev_start, ev_end))
+                n_by_rank = [
+                    len(owner_tiles[r_idx][slot_start : slot_start + w_slots])
+                    for r_idx in range(world_size)
+                ]
+                if rank == 0:
                     assert gathered_flat is not None
-                    send_buf = torch.empty(
-                        (w_slots, batch, c_out, t_kept, tile_h, tile_w),
-                        dtype=out_dtype,
-                        device=z_work.device,
-                    )
-                    if n_local > 0:
-                        assert local_kept is not None
-                        send_buf[:n_local].copy_(
-                            local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
-                        )
-                    if n_local < w_slots:
-                        send_buf[n_local:].zero_()
-                    if ev_start is not None:
-                        ev_end = torch.cuda.Event(enable_timing=True)
-                        ev_end.record(timing_stream)
-                        wave_timing_events.append((ev_start, ev_end))
-
                     out_w = gathered_flat[
                         slot_start * world_size : (slot_start + w_slots) * world_size
                     ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
-                    work = all_gather_single(out_w, send_buf, group=group, async_op=True)
-                    pending_comms.append((work, send_buf))
+                    if n_local > 0:
+                        assert local_kept is not None
+                        out_w[0, :n_local].copy_(
+                            local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
+                        )
+                    ops = [
+                        dist.P2POp(
+                            dist.irecv,
+                            out_w[src_r, : n_by_rank[src_r]],
+                            peer=dist.get_global_rank(group, src_r),
+                            group=group,
+                        )
+                        for src_r in range(1, world_size)
+                        if n_by_rank[src_r] > 0
+                    ]
+                    if ops:
+                        reqs = dist.batch_isend_irecv(ops)
+                        for req in reqs:
+                            pending_comms.append((req, out_w))
+                elif n_local > 0:
+                    assert local_kept is not None
+                    send_view = local_kept.contiguous().view(
+                        n_local, batch, c_out, t_kept, tile_h, tile_w
+                    )
+                    reqs = dist.batch_isend_irecv(
+                        [
+                            dist.P2POp(
+                                dist.isend,
+                                send_view,
+                                peer=dist.get_global_rank(group, 0),
+                                group=group,
+                            )
+                        ]
+                    )
+                    for req in reqs:
+                        pending_comms.append((req, send_view))
+            elif rank0_only and rank0_gather_mode == "gather":
+                send_buf = torch.empty(
+                    (w_slots, batch, c_out, t_kept, tile_h, tile_w),
+                    dtype=out_dtype,
+                    device=z_work.device,
+                )
+                if n_local > 0:
+                    assert local_kept is not None
+                    send_buf[:n_local].copy_(
+                        local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
+                    )
+                if n_local < w_slots:
+                    send_buf[n_local:].zero_()
+                if ev_start is not None:
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_end.record(timing_stream)
+                    wave_timing_events.append((ev_start, ev_end))
+                dst_global = dist.get_global_rank(group, 0)
+                if rank == 0:
+                    assert gathered_flat is not None
+                    out_w = gathered_flat[
+                        slot_start * world_size : (slot_start + w_slots) * world_size
+                    ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
+                    gather_list = [out_w[r_idx] for r_idx in range(world_size)]
+                    work = dist.gather(
+                        send_buf,
+                        gather_list=gather_list,
+                        dst=dst_global,
+                        group=group,
+                        async_op=True,
+                    )
+                else:
+                    work = dist.gather(
+                        send_buf,
+                        gather_list=None,
+                        dst=dst_global,
+                        group=group,
+                        async_op=True,
+                    )
+                pending_comms.append((work, send_buf))
+            else:
+                assert gathered_flat is not None
+                send_buf = torch.empty(
+                    (w_slots, batch, c_out, t_kept, tile_h, tile_w),
+                    dtype=out_dtype,
+                    device=z_work.device,
+                )
+                if n_local > 0:
+                    assert local_kept is not None
+                    send_buf[:n_local].copy_(
+                        local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
+                    )
+                if n_local < w_slots:
+                    send_buf[n_local:].zero_()
+                if ev_start is not None:
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_end.record(timing_stream)
+                    wave_timing_events.append((ev_start, ev_end))
+
+                out_w = gathered_flat[
+                    slot_start * world_size : (slot_start + w_slots) * world_size
+                ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
+                work = all_gather_single(out_w, send_buf, group=group, async_op=True)
+                pending_comms.append((work, send_buf))
 
             if (
                 effective_audio_owner is not None
@@ -2130,98 +2061,44 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 tile_owner_slot=tile_owner_slot,
             )
 
-            if p2p_ws is not None and want_p2p_fused:
-                assert pixel_norm is not None
-                p2p_lut_cache = getattr(self, "_vae_p2p_tile_lut_cache", None)
-                if p2p_lut_cache is None:
-                    p2p_lut_cache = {}
-                    self._vae_p2p_tile_lut_cache = p2p_lut_cache
-                p2p_lut_key = (tuple(tuple(t) for t in owner_tiles), total_tiles, z_work.device)
-                p2p_luts = p2p_lut_cache.get(p2p_lut_key)
-                if p2p_luts is None:
-                    if len(p2p_lut_cache) >= _VAE_STITCH_LUT_CACHE_MAX:
-                        p2p_lut_cache.clear()
-                    p2p_luts = build_p2p_tile_luts(owner_tiles, total_tiles, z_work.device)
-                    p2p_lut_cache[p2p_lut_key] = p2p_luts
-                tile_peer_lut, tile_slot_lut = p2p_luts
-                result = apply_vae_p2p_stitch_boxes_to_uint8_cute(
-                    p2p_ws,
-                    tile_peer_lut,
-                    tile_slot_lut,
+            assert gathered_flat is not None
+            if pixel_norm is not None and h3_vae_stitch_boxes_to_uint8.can_use(
+                gathered_flat, tile_lut, box_luts, t_luts
+            ):
+                result = h3_vae_stitch_boxes_to_uint8(
+                    gathered_flat,
+                    tile_lut,
                     box_luts,
                     t_luts,
-                    batch=batch,
-                    channels=c_out,
-                    t_kept=t_kept,
-                    tile_h=tile_h,
-                    tile_w=tile_w,
-                    height=height,
-                    width=width,
-                    max_box_h=max_box_h,
-                    max_box_w=max_box_w,
-                    pixel_mean=pixel_norm[0],
-                    pixel_std=pixel_norm[1],
+                    height,
+                    width,
+                    max_box_h,
+                    max_box_w,
+                    pixel_norm[0],
+                    pixel_norm[1],
+                )
+            elif h3_vae_stitch_boxes.can_use(gathered_flat, tile_lut, box_luts, t_luts):
+                result = h3_vae_stitch_boxes(
+                    gathered_flat,
+                    tile_lut,
+                    box_luts,
+                    t_luts,
+                    height,
+                    width,
+                    max_box_h,
+                    max_box_w,
                 )
             else:
-                if p2p_ws is not None and want_p2p_ag:
-                    assert out_dtype is not None
-                    tile_bytes = batch * c_out * t_kept * tile_h * tile_w * 2
-                    gathered_flat = torch.empty(
-                        (total_tiles, batch, c_out, t_kept, tile_h, tile_w),
-                        dtype=out_dtype,
-                        device=z_work.device,
-                    )
-                    apply_vae_p2p_allgather_cute(p2p_ws, owner_counts, tile_bytes, gathered_flat)
-                    rank_bases = []
-                    acc = 0
-                    for cnt in owner_counts:
-                        rank_bases.append(acc)
-                        acc += int(cnt)
-                    p2p_lut_host = [0] * total_tiles
-                    for r_idx, tlist in enumerate(owner_tiles):
-                        r_base = rank_bases[r_idx]
-                        for local_idx, g in enumerate(tlist):
-                            p2p_lut_host[int(g)] = r_base + local_idx
-                    tile_lut = torch.tensor(p2p_lut_host, dtype=torch.int32, device=z_work.device)
-
-                assert gathered_flat is not None
-                if pixel_norm is not None and h3_vae_stitch_boxes_to_uint8.can_use(
-                    gathered_flat, tile_lut, box_luts, t_luts
-                ):
-                    result = h3_vae_stitch_boxes_to_uint8(
-                        gathered_flat,
-                        tile_lut,
-                        box_luts,
-                        t_luts,
-                        height,
-                        width,
-                        max_box_h,
-                        max_box_w,
-                        pixel_norm[0],
-                        pixel_norm[1],
-                    )
-                elif h3_vae_stitch_boxes.can_use(gathered_flat, tile_lut, box_luts, t_luts):
-                    result = h3_vae_stitch_boxes(
-                        gathered_flat,
-                        tile_lut,
-                        box_luts,
-                        t_luts,
-                        height,
-                        width,
-                        max_box_h,
-                        max_box_w,
-                    )
-                else:
-                    result = h3_vae_stitch_boxes.reference(
-                        gathered_flat,
-                        tile_lut,
-                        box_luts,
-                        t_luts,
-                        height,
-                        width,
-                        max_box_h,
-                        max_box_w,
-                    )
+                result = h3_vae_stitch_boxes.reference(
+                    gathered_flat,
+                    tile_lut,
+                    box_luts,
+                    t_luts,
+                    height,
+                    width,
+                    max_box_h,
+                    max_box_w,
+                )
 
         if should_measure_thermal:
             self._finalize_thermal_calibration(
@@ -2286,11 +2163,13 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         count = self._group_tiles_per_decoder_call(own[0], waves, group)
         batch = z.shape[0]
         decoded_tiles: list[torch.Tensor] = [z.new_empty(0)] * len(tiles)
+        local: torch.Tensor | None = None
         for start in range(0, waves, count):
             chunk = own[start : start + count]
             if chunk:
                 local = self.decoder(self.post_quant_conv(torch.cat(chunk, dim=0))).contiguous()
             else:
+                assert local is not None
                 local = local[:0]
             pad = (min(count, waves - start) - len(chunk)) * batch
             if pad:

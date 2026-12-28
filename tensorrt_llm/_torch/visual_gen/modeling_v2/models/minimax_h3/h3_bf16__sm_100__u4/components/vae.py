@@ -34,6 +34,12 @@ from .....catalog.gemm.gate_up_swiglu_quack import (
     gate_up_swiglu_quack_shape_ok,
     pack_interleaved_swiglu_for_quack,
 )
+from ...packing import (
+    MINIMAX_H3_PIXEL_MEAN,
+    MINIMAX_H3_PIXEL_STD,
+    unpack_audio_tokens,
+    unpatchify_video_tokens,
+)
 from ..ops.vae import (
     get_vae_after_first_block_callback,
     h3_vae_attention,
@@ -56,12 +62,6 @@ from ..ops.vae import (
     vae_rmsnorm_mode_name,
 )
 from ..ops.vae_linear import cleanup_vae_pinned_linear_caches, install_pinned_vae_projections
-from ..packing import (
-    MINIMAX_H3_PIXEL_MEAN,
-    MINIMAX_H3_PIXEL_STD,
-    unpack_audio_tokens,
-    unpatchify_video_tokens,
-)
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 
 _ROPE_CACHE_MAX_ENTRIES = 16
@@ -747,7 +747,7 @@ class MiniMaxH3FusedAudioActivation1d(torch.nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._use_fused and hidden_states.is_cuda and hidden_states.ndim == 3:
-            return torch.ops.trtllm.minimax_h3_v2_audio_activation1d_snake_beta_u4(
+            return torch.ops.trtllm.minimax_h3_v2_audio_activation1d_snake_beta(
                 hidden_states, self.alpha_exp, self.inv_beta, self.up_filter, self.down_filter
             )
         hidden_states = self.upsample(hidden_states)

@@ -341,8 +341,12 @@ class H3QkvQkNormRopeUlysses2Ce(OpWrapper):
         group_name: str,
         *,
         overlap_qkv: bool = True,
+        m0: int = -1,
+        m1: int = -1,
+        h0: int = HALF_HEADS,
+        local_heads: int = HALF_HEADS,
     ) -> None:
-        del overlap_qkv
+        del overlap_qkv, m0, m1, h0, local_heads
         assert isinstance(group_name, str) and len(group_name) > 0
         assert x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == K_DIM
         assert weight.device == x.device and weight.dtype == torch.bfloat16

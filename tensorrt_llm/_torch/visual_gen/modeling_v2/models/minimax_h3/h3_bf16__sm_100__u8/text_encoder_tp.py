@@ -33,24 +33,19 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import (
-    _swiglu_kernel,
-    swiglu,
-)
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.logger import logger
 
-from ...h3_pipeline.kernels.text_qk_norm_rope import _text_qk_norm_rope
-from ...h3_pipeline.ops.text_qk_norm_rope import text_qk_norm_rope
-from ..components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
-from ..ops.target_policy import get_target_policy
+from ..kernels.text_qk_norm_rope import text_qk_norm_rope_kernel
+from ..kernels.text_swiglu import text_swiglu_kernel
+from ..ops.text_attention import text_causal_attention, text_causal_attention_into
+from ..ops.text_qk_norm_rope import text_qk_norm_rope
 from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
-from .ops.text_attention import text_causal_attention, text_causal_attention_into
+from .components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
+from .ops.target_policy import get_target_policy
 
 _TEXT_ENCODER_GRAPH_BUCKETS = (64, 128, 256, 512)
-_P2P_AR_NUM_SLOTS = 3
-_P2P_AR_DEFAULT_TIMEOUT_MS = 30000
-_P2P_AR_VALID_MODES = ("auto", "symm_mem_multimem", "symm_mem_oneshot", "triton_p2p")
 _CPP_RUNNER_VALID_MODES = ("auto", "cpp", "python_fast", "incumbent")
 _COMPACT_NORM_MAX_ELEMS = 2**31 - 1
 _OFFSETS_CACHE_MAX_ENTRIES = 64
@@ -61,21 +56,6 @@ def _env_flag(name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _te_p2p_ar_enabled() -> bool:
-    """Return True when Round-4 intra-node SymmMem P2P AllReduce is enabled for TextEncoder TP.
-
-    Default False for world_size > tp_size: PyTorch CUDASymmetricMemory uses a process-global
-    rendezvous counter across all groups; calling symm_mem.rendezvous() on TP=4 ranks 0..3 only
-    skews the counter vs ranks 4..7 and deadlocks subsequent world=8 H3UlyssesP2P rendezvous.
-    """
-    return _env_flag("H3_R4_TE_P2P_AR", False)
-
-
-def _te_p2p_ar_mode() -> str:
-    raw = os.environ.get("H3_R4_TE_P2P_AR_MODE", "auto").strip().lower()
-    return raw if raw in _P2P_AR_VALID_MODES else "auto"
 
 
 def _te_cpp_runner_mode() -> str:
@@ -91,454 +71,6 @@ def _te_attn_replicated_enabled() -> bool:
     return _env_flag("H3_TE_ATTN_REPLICATED", get_target_policy().default_te_attn_replicated)
 
 
-def _compute_p2p_ar_slot_plan(
-    total_calls: int,
-    num_slots: int = _P2P_AR_NUM_SLOTS,
-) -> tuple[tuple[int, ...], bool]:
-    """Compute a provably race-free cyclic slot schedule for ``total_calls`` AllReduces.
-
-    With 1 symmetric barrier per AllReduce (after local copy, before peer reads), call ``k``
-    is guaranteed race-free across infinite consecutive calls and CUDA graph replays iff
-    ``slot[k] != slot[(k - 1) % total_calls]`` for every ``k`` (because call ``k - 1``'s
-    barrier strictly post-dates all peers' reads of call ``k - 2``'s slot).
-    Returns ``(slots, need_trailing_barrier)``; ``need_trailing_barrier`` is True only for
-    ``total_calls == 1`` (where a single slot wraps immediately back onto itself on replay).
-    """
-    n = int(total_calls)
-    k_slots = max(2, int(num_slots))
-    if n <= 0:
-        return (), False
-    if n == 1:
-        return (0,), True
-    if k_slots == 2 and (n % 2 == 1):
-        raise ValueError(
-            f"Odd total_calls={n} requires num_slots >= 3 for zero-trailing-barrier schedule."
-        )
-    slots = [i % k_slots for i in range(n)]
-    if slots[-1] == slots[0]:
-        # Choose a slot distinct from both slots[-2] and slots[0] (always exists for k_slots >= 3).
-        for cand in range(k_slots):
-            if cand != slots[-2] and cand != slots[0]:
-                slots[-1] = cand
-                break
-    return tuple(slots), False
-
-
-if _TRITON_AVAILABLE:
-
-    @triton.jit
-    def _triton_p2p_allreduce_tp2_kernel(
-        p0_ptr,
-        p1_ptr,
-        out_ptr,
-        numel,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < numel
-        acc = tl.load(p0_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
-
-    @triton.jit
-    def _triton_p2p_allreduce_tp4_kernel(
-        p0_ptr,
-        p1_ptr,
-        p2_ptr,
-        p3_ptr,
-        out_ptr,
-        numel,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < numel
-        # Canonical rank order 0 -> 1 -> 2 -> 3 guarantees 0-ULP bit-identity across all TP ranks.
-        acc = tl.load(p0_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p3_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
-
-    @triton.jit
-    def _triton_p2p_allreduce_tp8_kernel(
-        p0_ptr,
-        p1_ptr,
-        p2_ptr,
-        p3_ptr,
-        p4_ptr,
-        p5_ptr,
-        p6_ptr,
-        p7_ptr,
-        out_ptr,
-        numel,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < numel
-        acc = tl.load(p0_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p3_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p4_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p5_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p6_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.load(p7_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
-
-
-class _TextEncoderP2PAllReduce:
-    """CUDA-graph-capturable intra-node SymmMem P2P AllReduce for TextEncoder TP groups.
-
-    Supports three symmetric-memory backends (probed automatically in ``mode="auto"``):
-      - ``symm_mem_multimem``: NVLS SHARP hardware multicast (``multimem_all_reduce_``)
-      - ``symm_mem_oneshot``: PyTorch native 1-shot P2P (``one_shot_all_reduce``)
-      - ``triton_p2p``: 3-slot double/triple-buffered Triton FP32-accumulating 1-shot P2P
-        with ``handle.barrier(channel=slot)`` (0-ULP bit-identical across all TP ranks)
-
-    Enforces strict intra-node P2P safety via collective ``symm_mem.rendezvous`` + startup
-    marker verification; if any rank cannot establish direct P2P access, all ranks
-    collectively decline activation and fall back to ``dist.all_reduce``.
-    """
-
-    def __init__(
-        self,
-        *,
-        group: dist.ProcessGroup,
-        group_name: str,
-        rank: int,
-        world_size: int,
-        device: torch.device,
-        max_elems: int,
-        mode: str,
-        buf: torch.Tensor,
-        handle: Any,
-        peer_slots: list[list[torch.Tensor]],
-        timeout_ms: int = _P2P_AR_DEFAULT_TIMEOUT_MS,
-    ) -> None:
-        self.group = group
-        self.group_name = group_name
-        self.rank = int(rank)
-        self.world_size = int(world_size)
-        self.device = device
-        self.max_elems = int(max_elems)
-        self.mode = str(mode)
-        self.timeout_ms = int(timeout_ms)
-        self._buf = buf
-        self.handle = handle
-        # peer_slots[slot][peer_rank] -> 1-D BF16 symmetric view of length max_elems
-        self._peer_slots = peer_slots
-        self._slot_plan: tuple[int, ...] = ()
-        self._need_trailing_barrier: bool = False
-        self._call_cursor: int = 0
-
-    @classmethod
-    def try_create(
-        cls,
-        *,
-        group: dist.ProcessGroup | None,
-        rank: int,
-        world_size: int,
-        device: torch.device,
-        max_elems: int,
-        mode: str = "auto",
-        timeout_ms: int | None = None,
-    ) -> "_TextEncoderP2PAllReduce | None":
-        """Collectively attempt intra-node SymmMem P2P AllReduce setup; returns None on fallback."""
-        if (
-            group is None
-            or world_size <= 1
-            or world_size not in (2, 4, 8)
-            or device.type != "cuda"
-            or not torch.cuda.is_available()
-            or not dist.is_initialized()
-            or max_elems <= 0
-        ):
-            return None
-
-        eff_timeout = (
-            max(
-                1000,
-                int(os.environ.get("H3_R4_TE_P2P_AR_TIMEOUT_MS", str(_P2P_AR_DEFAULT_TIMEOUT_MS))),
-            )
-            if timeout_ms is None
-            else max(1000, int(timeout_ms))
-        )
-        eff_mode = mode if mode in _P2P_AR_VALID_MODES else "auto"
-
-        def _collective_ok(local_ok: bool) -> bool:
-            flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
-            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
-            return bool(flag.item() == 1)
-
-        group_name = getattr(group, "group_name", None)
-        symm_mem = None
-        local_ok = False
-        detail = ""
-        if group_name:
-            try:
-                import torch.distributed._symmetric_memory as _sm
-
-                backend = _sm.get_backend(device)
-                if backend == "CUDA":
-                    symm_mem = _sm
-                    local_ok = True
-                else:
-                    detail = f"symm_mem backend={backend!r} != 'CUDA'"
-            except Exception as exc:  # noqa: BLE001
-                detail = f"symm_mem import failed: {type(exc).__name__}: {exc}"
-        else:
-            detail = "process group has no group_name"
-
-        if not _collective_ok(local_ok):
-            if rank == 0 and detail:
-                logger.info("H3TextEncoderP2P: unavailable (%s); using NCCL.", detail)
-            return None
-        assert symm_mem is not None and group_name is not None
-
-        # Pad each slot to 128 BF16 elements (256 B) for clean 128-bit / multimem alignment.
-        aligned_elems = ((int(max_elems) + 127) // 128) * 128
-        total_elems = _P2P_AR_NUM_SLOTS * aligned_elems
-        buf = None
-        handle = None
-        local_ok = False
-        try:
-            with torch.cuda.device(device):
-                if hasattr(symm_mem, "enable_symm_mem_for_group"):
-                    symm_mem.enable_symm_mem_for_group(group_name)
-                buf = symm_mem.empty(total_elems, dtype=torch.bfloat16, device=device)
-                handle = symm_mem.rendezvous(buf, group_name)
-                local_ok = handle is not None
-        except Exception as exc:  # noqa: BLE001
-            detail = f"symm_mem rendezvous failed: {type(exc).__name__}: {exc}"
-            local_ok = False
-
-        if not _collective_ok(local_ok):
-            if rank == 0 and detail:
-                logger.info("H3TextEncoderP2P: rendezvous declined (%s); using NCCL.", detail)
-            return None
-        assert buf is not None and handle is not None
-
-        peer_slots: list[list[torch.Tensor]] = []
-        local_ok = False
-        try:
-            with torch.cuda.device(device):
-                peer_full = [
-                    buf if p == rank else handle.get_buffer(p, (total_elems,), torch.bfloat16, 0)
-                    for p in range(world_size)
-                ]
-                for s in range(_P2P_AR_NUM_SLOTS):
-                    lo = s * aligned_elems
-                    hi = lo + aligned_elems
-                    peer_slots.append([pf[lo:hi] for pf in peer_full])
-
-                # Startup P2P marker round-trip proves direct intra-node NVLink reachability.
-                peer_slots[0][rank][0].fill_(float(rank + 1))
-                handle.barrier(channel=0, timeout_ms=eff_timeout)
-                torch.cuda.current_stream(device).synchronize()
-                observed = [float(peer_slots[0][p][0].item()) for p in range(world_size)]
-                expected = [float(p + 1) for p in range(world_size)]
-                local_ok = observed == expected
-                if not local_ok:
-                    detail = f"P2P marker mismatch: got {observed}, expected {expected}"
-                peer_slots[0][rank][0].zero_()
-                handle.barrier(channel=1, timeout_ms=eff_timeout)
-                torch.cuda.current_stream(device).synchronize()
-        except Exception as exc:  # noqa: BLE001
-            detail = f"P2P marker check failed: {type(exc).__name__}: {exc}"
-            local_ok = False
-
-        if not _collective_ok(local_ok):
-            if rank == 0 and detail:
-                logger.info("H3TextEncoderP2P: marker check failed (%s); using NCCL.", detail)
-            return None
-
-        # Select concrete backend mode collectively across all TP ranks.
-        has_multimem = bool(
-            getattr(handle, "multicast_ptr", 0)
-            and hasattr(torch.ops, "symm_mem")
-            and hasattr(torch.ops.symm_mem, "multimem_all_reduce_")
-        )
-        has_oneshot = bool(
-            hasattr(torch.ops, "symm_mem") and hasattr(torch.ops.symm_mem, "one_shot_all_reduce")
-        )
-        has_triton = bool(_TRITON_AVAILABLE)
-
-        if eff_mode == "auto":
-            # Measured on 4xGB200 NVLink (te_p2p_ar_probe.json): triton_p2p beats both NCCL
-            # (-0.96..-1.25 ms, 1.33x-1.87x) and symm_mem_multimem (-0.51..-0.82 ms) across all
-            # buckets [64, 128, 256, 512] with half the FP32 error and 0-ULP rank bit-identity.
-            cand_order = ("triton_p2p", "symm_mem_multimem", "symm_mem_oneshot")
-        else:
-            cand_order = (eff_mode,)
-
-        chosen: str | None = None
-        for cand in cand_order:
-            cand_ok = (
-                (cand == "symm_mem_multimem" and has_multimem)
-                or (cand == "symm_mem_oneshot" and has_oneshot)
-                or (cand == "triton_p2p" and has_triton)
-            )
-            if _collective_ok(cand_ok):
-                # Quick smoke verification on 128 BF16 elements before locking mode.
-                smoke_ok = False
-                try:
-                    with torch.cuda.device(device):
-                        slot0 = peer_slots[0][rank][:128]
-                        slot0.fill_(float(rank + 1))
-                        expected_sum = float(world_size * (world_size + 1) // 2)
-                        if cand == "symm_mem_multimem":
-                            torch.ops.symm_mem.multimem_all_reduce_(slot0, "sum", group_name)
-                            res = slot0
-                        elif cand == "symm_mem_oneshot":
-                            res = torch.ops.symm_mem.one_shot_all_reduce(slot0, "sum", group_name)
-                        else:
-                            handle.barrier(channel=0, timeout_ms=eff_timeout)
-                            res = torch.empty_like(slot0)
-                            cls._launch_triton_reduce(peer_slots[0], res, 128, world_size)
-                            handle.barrier(channel=1, timeout_ms=eff_timeout)
-                        torch.cuda.current_stream(device).synchronize()
-                        max_err = float((res.float() - expected_sum).abs().max().item())
-                        smoke_ok = math.isfinite(max_err) and max_err == 0.0
-                except Exception as exc:  # noqa: BLE001
-                    detail = f"mode={cand} smoke check failed: {type(exc).__name__}: {exc}"
-                    smoke_ok = False
-                if _collective_ok(smoke_ok):
-                    chosen = cand
-                    break
-
-        if chosen is None:
-            if rank == 0:
-                logger.info(
-                    "H3TextEncoderP2P: no verified mode for requested=%s (%s); using NCCL.",
-                    eff_mode,
-                    detail or "unavailable",
-                )
-            return None
-
-        if rank == 0:
-            logger.info(
-                "H3TextEncoderP2P[%s]: enabled intra-node TP=%d P2P AllReduce "
-                "(mode=%s, max_elems=%d, slots=%d, bytes=%.2f MiB).",
-                group_name,
-                world_size,
-                chosen,
-                aligned_elems,
-                _P2P_AR_NUM_SLOTS,
-                (total_elems * 2) / (1024.0 * 1024.0),
-            )
-        return cls(
-            group=group,
-            group_name=group_name,
-            rank=rank,
-            world_size=world_size,
-            device=device,
-            max_elems=aligned_elems,
-            mode=chosen,
-            buf=buf,
-            handle=handle,
-            peer_slots=peer_slots,
-            timeout_ms=eff_timeout,
-        )
-
-    @staticmethod
-    def _launch_triton_reduce(
-        slot_peers: list[torch.Tensor],
-        out_flat: torch.Tensor,
-        numel: int,
-        world_size: int,
-    ) -> None:
-        block_size = 2048
-        grid = (triton.cdiv(numel, block_size),)
-        if world_size == 4:
-            _triton_p2p_allreduce_tp4_kernel[grid](
-                slot_peers[0],
-                slot_peers[1],
-                slot_peers[2],
-                slot_peers[3],
-                out_flat,
-                numel,
-                BLOCK_SIZE=block_size,
-                num_warps=8,
-            )
-        elif world_size == 2:
-            _triton_p2p_allreduce_tp2_kernel[grid](
-                slot_peers[0],
-                slot_peers[1],
-                out_flat,
-                numel,
-                BLOCK_SIZE=block_size,
-                num_warps=8,
-            )
-        elif world_size == 8:
-            _triton_p2p_allreduce_tp8_kernel[grid](
-                slot_peers[0],
-                slot_peers[1],
-                slot_peers[2],
-                slot_peers[3],
-                slot_peers[4],
-                slot_peers[5],
-                slot_peers[6],
-                slot_peers[7],
-                out_flat,
-                numel,
-                BLOCK_SIZE=block_size,
-                num_warps=8,
-            )
-        else:
-            raise ValueError(f"Unsupported world_size={world_size} for Triton P2P AllReduce.")
-
-    def begin_pass(self, total_calls: int) -> None:
-        """Reset slot cursor for a fixed-length pass (safe for CUDA graph capture & replay)."""
-        self._slot_plan, self._need_trailing_barrier = _compute_p2p_ar_slot_plan(
-            total_calls, _P2P_AR_NUM_SLOTS
-        )
-        self._call_cursor = 0
-
-    def _next_slot(self) -> int:
-        idx = self._call_cursor
-        self._call_cursor += 1
-        if idx < len(self._slot_plan):
-            return self._slot_plan[idx]
-        return idx % _P2P_AR_NUM_SLOTS
-
-    def all_reduce_inplace(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Execute in-place BF16 sum AllReduce on ``tensor`` (falls back to NCCL if oversize)."""
-        numel = int(tensor.numel())
-        if (
-            numel == 0
-            or numel > self.max_elems
-            or tensor.dtype != torch.bfloat16
-            or not tensor.is_contiguous()
-            or tensor.device != self.device
-        ):
-            dist.all_reduce(tensor, group=self.group)
-            return tensor
-
-        slot = self._next_slot()
-        flat = tensor.view(-1)
-        local_slot = self._peer_slots[slot][self.rank][:numel]
-        local_slot.copy_(flat)
-
-        if self.mode == "symm_mem_multimem":
-            torch.ops.symm_mem.multimem_all_reduce_(local_slot, "sum", self.group_name)
-            flat.copy_(local_slot)
-        elif self.mode == "symm_mem_oneshot":
-            reduced = torch.ops.symm_mem.one_shot_all_reduce(local_slot, "sum", self.group_name)
-            flat.copy_(reduced)
-        else:
-            self.handle.barrier(channel=slot, timeout_ms=self.timeout_ms)
-            self._launch_triton_reduce(self._peer_slots[slot], flat, numel, self.world_size)
-            if self._need_trailing_barrier:
-                self.handle.barrier(
-                    channel=(slot + 1) % _P2P_AR_NUM_SLOTS,
-                    timeout_ms=self.timeout_ms,
-                )
-        return tensor
-
-
 def _select_graph_bucket(seq_len: int) -> int | None:
     for bucket in _TEXT_ENCODER_GRAPH_BUCKETS:
         if seq_len <= bucket:
@@ -549,13 +81,10 @@ def _select_graph_bucket(seq_len: int) -> int | None:
 def _reduce_inplace(
     tensor: torch.Tensor,
     reduce: TensorParallelSum | None,
-    p2p_ar: _TextEncoderP2PAllReduce | None = None,
 ) -> torch.Tensor:
     """Reduce a freshly allocated contiguous projection output in place."""
     if reduce is None:
         return tensor
-    if p2p_ar is not None and tensor.is_contiguous():
-        return p2p_ar.all_reduce_inplace(tensor)
     pg = getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)
     if pg is not None and tensor.is_contiguous():
         dist.all_reduce(tensor, group=pg)
@@ -568,27 +97,19 @@ def _projection_reduce(
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     reduce: TensorParallelSum | None,
-    p2p_ar: _TextEncoderP2PAllReduce | None,
     *,
     fp32_partials: bool,
 ) -> torch.Tensor:
-    """Keep TP4 row-parallel partials and their sum in FP32 until one BF16 cast.
-
-    BF16 input/weights feed CUDA mm.dtype with FP32 accumulation/output. The
-    subgroup's FP32 NCCL sum precedes the sole cast at this projection boundary.
-    TP1 and other TP sizes retain their original operation/cast order.
-    """
+    """Keep TP4 row-parallel partials and their sum in FP32 until one BF16 cast."""
     if not fp32_partials:
-        return _reduce_inplace(F.linear(x, weight, bias), reduce, p2p_ar)
-    if (
-        reduce is None
-        or (getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None))
-        is None
-        or p2p_ar is not None
-    ):
-        raise RuntimeError(
-            "FP32 TP4 text projections require the configured NCCL subgroup and P2P off"
-        )
+        return _reduce_inplace(F.linear(x, weight, bias), reduce)
+    pg = (
+        getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)
+        if reduce is not None
+        else None
+    )
+    if reduce is None or pg is None:
+        raise RuntimeError("FP32 TP4 text projections require the configured NCCL subgroup")
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.ndim != 2:
         raise RuntimeError("FP32 TP4 text projections require 2-D BF16 inputs and BF16 weights")
     partial = torch.mm(x, weight.t(), out_dtype=torch.float32)
@@ -596,10 +117,7 @@ def _projection_reduce(
         raise RuntimeError("CUDA mm did not retain the FP32 projection partial")
     if bias is not None:
         partial.add_(bias.float())
-    dist.all_reduce(
-        partial,
-        group=(getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)),
-    )
+    dist.all_reduce(partial, group=pg)
     return partial.to(x.dtype)
 
 
@@ -731,7 +249,7 @@ class _TextBlock(nn.Module):
         self._fast_cache = cache
         return cache
 
-    def forward(self, x, residual, positions, offsets, reduce, p2p_ar=None):
+    def forward(self, x, residual, positions, offsets, reduce):
         x, residual = _norm(x, residual, self.input_norm, self.eps)
         qkv = text_qk_norm_rope(
             F.linear(x, self.qkv_proj.weight, self.qkv_proj.bias),
@@ -763,7 +281,6 @@ class _TextBlock(nn.Module):
                 self.o_proj.weight,
                 self.o_proj.bias,
                 reduce,
-                p2p_ar,
                 fp32_partials=self._fp32_tp_partials,
             )
         x, residual = _norm(x, residual, self.post_attn_norm, self.eps)
@@ -773,7 +290,6 @@ class _TextBlock(nn.Module):
             self.down_proj.weight,
             self.down_proj.bias,
             reduce,
-            p2p_ar,
             fp32_partials=self._fp32_tp_partials,
         )
         return x, residual
@@ -843,23 +359,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             requires_grad=False,
         )
         self.reduce = TensorParallelSum(mapping, strategy=AllReduceStrategy.NCCL, dtype=self.dtype)
-        self._p2p_ar: _TextEncoderP2PAllReduce | None = None
-        if mapping.tp_size > 1 and _te_p2p_ar_enabled():
-            max_tokens = max(
-                int(max_num_tokens) if max_num_tokens is not None else 0,
-                max(_TEXT_ENCODER_GRAPH_BUCKETS),
-            )
-            self._p2p_ar = _TextEncoderP2PAllReduce.try_create(
-                group=(
-                    getattr(self.reduce, "process_group", None)
-                    or getattr(self.reduce, "_process_group", None)
-                ),
-                rank=mapping.tp_rank,
-                world_size=mapping.tp_size,
-                device=self.device,
-                max_elems=max_tokens * self.hidden_size,
-                mode=_te_p2p_ar_mode(),
-            )
         self._attn_replicated = (
             bool(_te_attn_replicated_enabled() if attn_replicated is None else attn_replicated)
             and mapping.tp_size > 1
@@ -1136,7 +635,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 torch.addmm(block.qkv_proj.bias, hidden_view, qkv_w_t, out=qkv_view)
 
             if use_direct_triton:
-                _text_qk_norm_rope[qk_grid](
+                text_qk_norm_rope_kernel[qk_grid](
                     qkv_view,
                     block.q_norm,
                     block.k_norm,
@@ -1223,7 +722,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 torch.addmm(block.gate_up_proj.bias, hidden_view, gate_up_w_t, out=gate_up_view)
 
             if use_direct_triton:
-                _swiglu_kernel[swiglu_grid](
+                text_swiglu_kernel[swiglu_grid](
                     swiglu_view,
                     gate_up_view,
                     None,
@@ -1287,18 +786,14 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         positions: torch.Tensor,
         offsets: torch.Tensor,
     ) -> torch.Tensor:
-        p2p_ar = self._p2p_ar if self.mapping.tp_size > 1 else None
         if self.mapping.tp_size == 1:
             x = F.embedding(input_ids, self.embedding)
             reduce = None
         else:
-            if p2p_ar is not None:
-                ar_per_layer = 1 if self._attn_replicated else 2
-                p2p_ar.begin_pass(1 + ar_per_layer * len(self.layers))
             valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
             ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
             x = F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0)
-            x = _reduce_inplace(x, self.reduce, p2p_ar)
+            x = _reduce_inplace(x, self.reduce)
             reduce = self.reduce
 
         mode = _te_cpp_runner_mode()
@@ -1310,7 +805,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         can_consolidate = (
             mode != "incumbent"
             and not in_cuda_graph_mode
-            and p2p_ar is None
             and x.is_cuda
             and len(self.layers) > 0
             and all(type(block) is _TextBlock for block in self.layers)
@@ -1350,7 +844,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self._active_dispatch_mode = "incumbent"
         residual = None
         for block in self.layers:
-            x, residual = block(x, residual, positions, offsets, reduce, p2p_ar)
+            x, residual = block(x, residual, positions, offsets, reduce)
         if residual is not None:
             x = x + residual
         return x

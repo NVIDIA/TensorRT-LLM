@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Blackwell SM100+ CuTe-DSL memory-bandwidth kernels for MiniMax-H3 Video ViT VAE decoder.
 
 Provides four SM100-optimized CuTe-DSL kernels targeting the Video ViT VAE decoder (``D = 2048``)
@@ -38,6 +40,8 @@ from typing import Optional
 
 import torch
 
+cute = None
+dsl_user_op = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -110,7 +114,7 @@ def _ensure_aligned_32(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -402,8 +406,8 @@ if _CUTE_AVAILABLE:
         red = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
         red_base = red.iterator.toint()
 
-        x_base = mX.iterator.toint()
-        a_base = mA.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
         if tidx == 0:
             if row % _PF_GRP == 0:
                 rp = row + _PF_DIST
@@ -421,7 +425,7 @@ if _CUTE_AVAILABLE:
         x0 = _ld_v8_f32(x_base + f32_row + off_f32_0, _STREAM)
         x1_in = _ld_v8_f32(x_base + f32_row + off_f32_1, _STREAM)
         aw = ld_v8_u32(a_base + f16_row + off_f16, _STREAM + ".L2::evict_first")
-        s_base = mS.iterator.toint()
+        s_base = mS.iterator.toint()  # pyrefly: ignore[missing-attribute]
         s0 = _ld_v8_f32(s_base + off_f32_0, _KEEP)
         s1 = _ld_v8_f32(s_base + off_f32_1, _KEEP)
 
@@ -441,9 +445,9 @@ if _CUTE_AVAILABLE:
         _reduce_and_emit_rmsnorm_t128(
             y0,
             y1,
-            mX1.iterator.toint() + f32_row,
-            mM.iterator.toint() + f16_row,
-            mW.iterator.toint(),
+            mX1.iterator.toint() + f32_row,  # pyrefly: ignore[missing-attribute]
+            mM.iterator.toint() + f16_row,  # pyrefly: ignore[missing-attribute]
+            mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
             off_f32_0,
             off_f32_1,
             off_f16,
@@ -479,17 +483,17 @@ if _CUTE_AVAILABLE:
         off_f32_1 = off_f32_0 + Int64(32)
         off_f16 = Int64(tidx * 32)
 
-        s_base = mS.iterator.toint()
-        w_base = mW.iterator.toint()
+        s_base = mS.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        w_base = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
         s0 = _ld_v8_f32(s_base + off_f32_0, _KEEP)
         s1 = _ld_v8_f32(s_base + off_f32_1, _KEEP)
         w0 = _ld_v8_f32(w_base + off_f32_0, _KEEP)
         w1 = _ld_v8_f32(w_base + off_f32_1, _KEEP)
 
-        x_base = mX.iterator.toint()
-        a_base = mA.iterator.toint()
-        x1_base = mX1.iterator.toint()
-        m_base = mM.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        x1_base = mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        m_base = mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
         num_rows = mX.shape[0]
 
         row = Int32(bidx)
@@ -571,8 +575,8 @@ if _CUTE_AVAILABLE:
         red = smem.allocate_tensor(Float32, cute.make_layout((8,)), byte_alignment=16)
         red_base = red.iterator.toint()
 
-        x_base = mX.iterator.toint()
-        a_base = mA.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
         if tidx == 0:
             if row % _PF_GRP == 0:
                 rp = row + _PF_DIST
@@ -588,7 +592,10 @@ if _CUTE_AVAILABLE:
 
         x0 = _ld_v8_f32(x_base + f32_row + off_f32, _STREAM)
         aw = ld_v4_u32_stream(a_base + f16_row + off_f16)
-        s0 = _ld_v8_f32(mS.iterator.toint() + off_f32, _KEEP)
+        s0 = _ld_v8_f32(
+            mS.iterator.toint() + off_f32,  # pyrefly: ignore[missing-attribute]
+            _KEEP,
+        )
 
         y0 = []
         acc0 = (Float32(0.0), Float32(0.0))
@@ -603,7 +610,10 @@ if _CUTE_AVAILABLE:
             else:
                 acc1 = fma2(p, p, acc1)
 
-        _st_v8_f32_stream(mX1.iterator.toint() + f32_row + off_f32, y0)
+        _st_v8_f32_stream(
+            mX1.iterator.toint() + f32_row + off_f32,  # pyrefly: ignore[missing-attribute]
+            y0,
+        )
 
         ss = (acc0[0] + acc1[0]) + (acc0[1] + acc1[1])
         ss = cute.arch.warp_reduction_sum(ss)
@@ -616,12 +626,18 @@ if _CUTE_AVAILABLE:
         rstd = cute.math.rsqrt(tot * Float32(_INV_D) + eps, fastmath=True)
         rs2 = (rstd, rstd)
 
-        w0 = _ld_v8_f32(mW.iterator.toint() + off_f32, _KEEP)
+        w0 = _ld_v8_f32(
+            mW.iterator.toint() + off_f32,  # pyrefly: ignore[missing-attribute]
+            _KEEP,
+        )
         out_w = []
         for k in cutlass.range_constexpr(4):
             t = mul2(mul2((y0[2 * k], y0[2 * k + 1]), rs2), (w0[2 * k], w0[2 * k + 1]))
             out_w.append(pack_f16x2(t[0], t[1]))
-        st_v4_u32_stream(mM.iterator.toint() + f16_row + off_f16, out_w)
+        st_v4_u32_stream(
+            mM.iterator.toint() + f16_row + off_f16,  # pyrefly: ignore[missing-attribute]
+            out_w,
+        )
 
     @cute.kernel
     def h3_vae_scale_resid_rmsnorm_fp16_cute_pers_t256(
@@ -646,13 +662,19 @@ if _CUTE_AVAILABLE:
 
         off_f32 = Int64(tidx * 32)
         off_f16 = Int64(tidx * 16)
-        s0 = _ld_v8_f32(mS.iterator.toint() + off_f32, _KEEP)
-        w0 = _ld_v8_f32(mW.iterator.toint() + off_f32, _KEEP)
+        s0 = _ld_v8_f32(
+            mS.iterator.toint() + off_f32,  # pyrefly: ignore[missing-attribute]
+            _KEEP,
+        )
+        w0 = _ld_v8_f32(
+            mW.iterator.toint() + off_f32,  # pyrefly: ignore[missing-attribute]
+            _KEEP,
+        )
 
-        x_base = mX.iterator.toint()
-        a_base = mA.iterator.toint()
-        x1_base = mX1.iterator.toint()
-        m_base = mM.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        x1_base = mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        m_base = mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
         num_rows = mX.shape[0]
 
         row = Int32(bidx)
@@ -727,7 +749,7 @@ if _CUTE_AVAILABLE:
         red = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
         red_base = red.iterator.toint()
 
-        x_base = mX.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
         if tidx == 0:
             if row % _PF_GRP == 0:
                 rp = row + _PF_DIST
@@ -761,7 +783,7 @@ if _CUTE_AVAILABLE:
         rstd = cute.math.rsqrt(tot * Float32(_INV_D) + eps, fastmath=True)
         rs2 = (rstd, rstd)
 
-        w_base = mW.iterator.toint()
+        w_base = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
         w0 = _ld_v8_f32(w_base + off_f32_0, _KEEP)
         w1 = _ld_v8_f32(w_base + off_f32_1, _KEEP)
         out_w = []
@@ -771,7 +793,10 @@ if _CUTE_AVAILABLE:
         for k in cutlass.range_constexpr(4):
             t = mul2(mul2((x1_in[2 * k], x1_in[2 * k + 1]), rs2), (w1[2 * k], w1[2 * k + 1]))
             out_w.append(pack_f16x2(t[0], t[1]))
-        st_v8_u32_stream(mM.iterator.toint() + f16_row + off_f16, out_w)
+        st_v8_u32_stream(
+            mM.iterator.toint() + f16_row + off_f16,  # pyrefly: ignore[missing-attribute]
+            out_w,
+        )
 
     # =========================================================================
     # 3. Fused Decoder Entry: proj_in.bias + pad(reg, cls) + Block 0 norm1
@@ -806,13 +831,19 @@ if _CUTE_AVAILABLE:
         off_f32_0 = Int64(tidx * 64)
         off_f32_1 = off_f32_0 + Int64(32)
         off_f16 = Int64(tidx * 32)
-        x_out_p = mXOut.iterator.toint() + Int64(row) * _F32_ROW_BYTES
-        m_out_p = mMOut.iterator.toint() + Int64(row) * _F16_ROW_BYTES
-        w_p = mW.iterator.toint()
+        x_out_p = (
+            mXOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            + Int64(row) * _F32_ROW_BYTES
+        )
+        m_out_p = (
+            mMOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            + Int64(row) * _F16_ROW_BYTES
+        )
+        w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
 
         if t < num_patches:
             in_row = b * num_patches + t
-            y_base = mY.iterator.toint()
+            y_base = mY.iterator.toint()  # pyrefly: ignore[missing-attribute]
             if tidx == 0:
                 if row % _PF_GRP == 0:
                     rp = in_row + _PF_DIST
@@ -823,7 +854,10 @@ if _CUTE_AVAILABLE:
             yw = ld_v8_u32(
                 y_base + Int64(in_row) * _F16_ROW_BYTES + off_f16, _STREAM + ".L2::evict_first"
             )
-            bw = ld_v8_u32(mBias.iterator.toint() + off_f16, _KEEP)
+            bw = ld_v8_u32(
+                mBias.iterator.toint() + off_f16,  # pyrefly: ignore[missing-attribute]
+                _KEEP,
+            )
             x0 = []
             x1_v = []
             for k in cutlass.range_constexpr(4):
@@ -853,7 +887,10 @@ if _CUTE_AVAILABLE:
             )
         elif t < num_patches + num_reg:
             r_idx = t - num_patches
-            reg_p = mReg.iterator.toint() + Int64(r_idx) * _F32_ROW_BYTES
+            reg_p = (
+                mReg.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(r_idx) * _F32_ROW_BYTES
+            )
             x0 = _ld_v8_f32(reg_p + off_f32_0, _KEEP)
             x1_v = _ld_v8_f32(reg_p + off_f32_1, _KEEP)
             _reduce_and_emit_rmsnorm_t128(
@@ -908,8 +945,8 @@ if _CUTE_AVAILABLE:
         t = out_row - b * num_patches
         in_row = b * seq_len + t
 
-        x_base = mX.iterator.toint()
-        a_base = mA.iterator.toint()
+        x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
         if tidx == 0:
             if out_row % _PF_GRP == 0:
                 rp = in_row + _PF_DIST
@@ -927,7 +964,7 @@ if _CUTE_AVAILABLE:
         x0 = _ld_v8_f32(x_base + f32_in + off_f32_0, _STREAM)
         x1_in = _ld_v8_f32(x_base + f32_in + off_f32_1, _STREAM)
         aw = ld_v8_u32(a_base + f16_in + off_f16, _STREAM + ".L2::evict_first")
-        s_base = mS.iterator.toint()
+        s_base = mS.iterator.toint()  # pyrefly: ignore[missing-attribute]
         s0 = _ld_v8_f32(s_base + off_f32_0, _KEEP)
         s1 = _ld_v8_f32(s_base + off_f32_1, _KEEP)
 
@@ -983,8 +1020,8 @@ if _CUTE_AVAILABLE:
         rstd = cute.math.rsqrt(var + eps, fastmath=True)
         rs2 = (rstd, rstd)
 
-        w_base = mW.iterator.toint()
-        b_base = mB.iterator.toint()
+        w_base = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        b_base = mB.iterator.toint()  # pyrefly: ignore[missing-attribute]
         w0 = _ld_v8_f32(w_base + off_f32_0, _KEEP)
         w1 = _ld_v8_f32(w_base + off_f32_1, _KEEP)
         b0 = _ld_v8_f32(b_base + off_f32_0, _KEEP)
@@ -1005,7 +1042,13 @@ if _CUTE_AVAILABLE:
                 (b1[2 * k], b1[2 * k + 1]),
             )
             out_w.append(pack_f16x2(t2[0], t2[1]))
-        st_v8_u32_stream(mOut.iterator.toint() + Int64(out_row) * _F16_ROW_BYTES + off_f16, out_w)
+
+        st_v8_u32_stream(
+            mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            + Int64(out_row) * _F16_ROW_BYTES
+            + off_f16,  # pyrefly: ignore[missing-attribute]
+            out_w,
+        )  # pyrefly: ignore[missing-attribute]
 
     # =========================================================================
     # 5. Bit-Exact Coalesced 256-bit SMEM Unpatchify (patch_size = 16, FP16)
@@ -1054,7 +1097,8 @@ if _CUTE_AVAILABLE:
             in_patch0 = (((b * f_lat + f) * h_lat + h) * w_lat + w0) * in_w_stride
             in_strip = in_patch0 + r_wl * in_w_stride + (c * pt + tp) * Int32(16) + r_yp
             v = ld_v8_u32(
-                mIn.iterator.toint() + Int64(in_strip) * Int64(32),
+                mIn.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(in_strip) * Int64(32),
                 _STREAM + ".L2::evict_first",
             )
             s_off = (r_wl * Int32(17) + r_yp) * Int32(48)
@@ -1076,7 +1120,8 @@ if _CUTE_AVAILABLE:
             ) * w_lat
             out_strip = out_row0 + w_yp * w_lat + w_out
             st_v8_u32_stream(
-                mOut.iterator.toint() + Int64(out_strip) * Int64(32),
+                mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(out_strip) * Int64(32),
                 [v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]],
             )
 

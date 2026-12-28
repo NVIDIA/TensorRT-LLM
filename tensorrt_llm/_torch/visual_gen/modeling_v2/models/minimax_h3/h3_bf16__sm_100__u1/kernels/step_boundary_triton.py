@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Fused Triton kernels for MiniMax-H3 step-boundary projections, checks, and T2VA layout.
 
 Preserves exact FP32/TF32 projection math (matching ``torch.backends.cuda.matmul.allow_tf32``)

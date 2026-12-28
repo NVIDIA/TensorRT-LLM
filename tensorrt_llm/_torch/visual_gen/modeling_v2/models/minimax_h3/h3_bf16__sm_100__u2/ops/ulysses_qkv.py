@@ -2310,6 +2310,50 @@ def _(
     return torch.empty((b, out_m, r_total_h, d), dtype=out.dtype, device=out.device)
 
 
+def _can_use_ulysses_out_all_to_all(
+    *,
+    out: torch.Tensor,
+    size: int,
+    mode: str,
+    m0: int | None = None,
+    m1: int | None = None,
+    h0: int | None = None,
+    total_heads: int | None = None,
+) -> bool:
+    if mode != "ce_direct" or size != 2:
+        return False
+    if not out.is_cuda or out.ndim != 4 or out.shape[0] != 1 or out.shape[1] <= 0:
+        return False
+    local_h = int(out.shape[2])
+    head_dim = int(out.shape[3])
+    r_h0, r_h1, r_total_h = _resolve_u2_out_heads(local_h, h0, total_heads)
+    if r_total_h != NUM_HEADS or head_dim != HEAD_DIM:
+        return False
+    if r_h0 <= 0 or r_h1 <= 0:
+        return False
+    has_asym = (m0 is not None and m1 is not None) or (r_h0 != r_h1)
+    if has_asym:
+        r_m0 = out.shape[1] // 2 if m0 is None else m0
+        r_m1 = (out.shape[1] - r_m0) if m1 is None else m1
+        if r_m0 <= 0 or r_m1 <= 0 or r_m0 + r_m1 != out.shape[1]:
+            return False
+        # Symmetric across ranks without min(r_m0, r_m1) so torch.compile never installs
+        # a sign-flip Dynamo guard (r_m0 < r_m1) when online rebalancing crosses symmetry.
+        head_unit_bytes = min(r_h0, r_h1) * head_dim * out.element_size()
+        if r_m0 * head_unit_bytes < _MIN_CE_OUT_BYTES or r_m1 * head_unit_bytes < _MIN_CE_OUT_BYTES:
+            return False
+        slice_bytes = _MIN_CE_OUT_BYTES
+    else:
+        if out.shape[1] % 2 != 0:
+            return False
+        slice_bytes = (out.shape[1] // 2) * local_h * head_dim * out.element_size()
+    if slice_bytes < _MIN_CE_OUT_BYTES:
+        return False
+    if torch.is_grad_enabled() and out.requires_grad:
+        return False
+    return True
+
+
 class UlyssesOutAllToAll(OpWrapper):
     """Scatter sequence rows and gather heads on NHD attention output."""
 
@@ -2330,47 +2374,21 @@ class UlyssesOutAllToAll(OpWrapper):
         *,
         out: torch.Tensor,
         size: int,
-        mode: str,
+        mode: str = "ce_direct",
         m0: int | None = None,
         m1: int | None = None,
         h0: int | None = None,
         total_heads: int | None = None,
     ) -> bool:
-        if mode != "ce_direct" or size != 2:
-            return False
-        if not out.is_cuda or out.ndim != 4 or out.shape[0] != 1 or out.shape[1] <= 0:
-            return False
-        local_h = int(out.shape[2])
-        head_dim = int(out.shape[3])
-        r_h0, r_h1, r_total_h = _resolve_u2_out_heads(local_h, h0, total_heads)
-        if r_total_h != NUM_HEADS or head_dim != HEAD_DIM:
-            return False
-        if r_h0 <= 0 or r_h1 <= 0:
-            return False
-        has_asym = (m0 is not None and m1 is not None) or (r_h0 != r_h1)
-        if has_asym:
-            r_m0 = out.shape[1] // 2 if m0 is None else m0
-            r_m1 = (out.shape[1] - r_m0) if m1 is None else m1
-            if r_m0 <= 0 or r_m1 <= 0 or r_m0 + r_m1 != out.shape[1]:
-                return False
-            # Symmetric across ranks without min(r_m0, r_m1) so torch.compile never installs
-            # a sign-flip Dynamo guard (r_m0 < r_m1) when online rebalancing crosses symmetry.
-            head_unit_bytes = min(r_h0, r_h1) * head_dim * out.element_size()
-            if (
-                r_m0 * head_unit_bytes < _MIN_CE_OUT_BYTES
-                or r_m1 * head_unit_bytes < _MIN_CE_OUT_BYTES
-            ):
-                return False
-            slice_bytes = _MIN_CE_OUT_BYTES
-        else:
-            if out.shape[1] % 2 != 0:
-                return False
-            slice_bytes = (out.shape[1] // 2) * local_h * head_dim * out.element_size()
-        if slice_bytes < _MIN_CE_OUT_BYTES:
-            return False
-        if torch.is_grad_enabled() and out.requires_grad:
-            return False
-        return True
+        return _can_use_ulysses_out_all_to_all(
+            out=out,
+            size=size,
+            mode=mode,
+            m0=m0,
+            m1=m1,
+            h0=h0,
+            total_heads=total_heads,
+        )
 
     def __call__(
         self,
@@ -2392,7 +2410,7 @@ class UlyssesOutAllToAll(OpWrapper):
         r_h0, r_h1, r_total_h = _resolve_u2_out_heads(int(out.shape[2]), h0, total_heads)
         is_asym_heads = r_h0 != r_h1
         asym_h0 = None if (asym_m0 is None and asym_m1 is None and not is_asym_heads) else r_h0
-        if self.can_use(
+        if _can_use_ulysses_out_all_to_all(
             out=out,
             size=world,
             mode=mode,
@@ -2428,9 +2446,13 @@ class UlyssesOutAllToAll(OpWrapper):
         *,
         size: int | None = None,
         mode: str = "ce_direct",
+        m0: int = -1,
+        m1: int = -1,
+        h0: int = -1,
+        local_m: int = -1,
         total_heads: int | None = None,
     ) -> None:
-        del group_name, mode, total_heads
+        del group_name, mode, m0, m1, h0, local_m, total_heads
         world = dist.get_world_size(group) if size is None else size
         assert out.ndim == 4 and out.size(1) % world == 0
 

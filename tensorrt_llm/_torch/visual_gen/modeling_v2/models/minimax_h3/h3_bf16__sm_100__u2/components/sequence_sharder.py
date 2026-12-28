@@ -47,16 +47,6 @@ class H3SequenceSharder:
                 f"ulysses_size={mapping.ulysses_size}"
             )
 
-    def _sync_swiglu_narrow_tail_guard(self) -> None:
-        """Notify ``ffn_swiglu_cute`` whether asymmetric token splitting is active."""
-        active = self.size == 2 and self._dynamic_token_split is not None
-        try:
-            from ..kernels.ffn_swiglu_cute import set_asym_token_split_active
-
-            set_asym_token_split_active(active)
-        except Exception:  # noqa: BLE001
-            pass
-
     def set_dynamic_token_split(self, sequence_length: int, m0: int, m1: int) -> None:
         """Override the active per-step Ulysses-2 token split for ``sequence_length``."""
         seq = int(sequence_length)
@@ -68,12 +58,10 @@ class H3SequenceSharder:
                 f"Invalid dynamic token split ({rows0}, {rows1}) for sequence_length={seq}."
             )
         self._dynamic_token_split = (seq, rows0, rows1)
-        self._sync_swiglu_narrow_tail_guard()
 
     def clear_dynamic_token_split(self) -> None:
         """Clear any per-step dynamic token split override."""
         self._dynamic_token_split = None
-        self._sync_swiglu_narrow_tail_guard()
 
     @property
     def dynamic_token_split(self) -> tuple[int, int, int] | None:

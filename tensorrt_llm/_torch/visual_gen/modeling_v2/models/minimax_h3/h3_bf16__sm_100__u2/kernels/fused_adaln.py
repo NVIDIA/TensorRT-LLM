@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """MiniMax-H3 AdaLN fusions: RMSNorm + per-token gathered shift/scale, optionally preceded by the gated residual.
 
     norm_mod:                m      = rmsnorm(x) * (1 + scale[idx]) + shift[idx]

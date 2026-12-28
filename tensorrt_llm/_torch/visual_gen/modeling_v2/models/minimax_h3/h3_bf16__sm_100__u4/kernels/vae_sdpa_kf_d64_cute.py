@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """SM100 CuTe-DSL guarded lossless FP16 Video VAE D=64 self-attention kernel.
 
 Implements paired 2-CTA Blackwell SM100 NHD ``[B, S, 32, 64]`` FP16 attention using a
@@ -36,6 +38,8 @@ KF_VAE_SDPA_HEAD_DIM = 64
 KF_VAE_SDPA_MAX_SEQ_LEN = 16 * 256
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -57,7 +61,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     except ImportError:  # pragma: no cover - CPU/login environments without CuTe-DSL
         _CUTE_DSL_AVAILABLE = False
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     # --- shared constants (kf-O-VAE4-SDPA R1) ---
     QUERY_TILE = 256
     LOCAL_ROWS = 128
@@ -2191,7 +2195,10 @@ if _CUTE_DSL_AVAILABLE:
         tid, _, _ = cute.arch.thread_idx()
         h = tid >> 2  # 0..31
         q = tid & 3  # 0..3 -> columns 4*q .. 4*q+3 -> query tiles 2*q, 2*q+1
-        base_addr = flags.iterator.toint() + Int64(((b * HEADS + h) * 16 + q * 4) * 4)
+
+        base_addr = flags.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+            ((b * HEADS + h) * 16 + q * 4) * 4
+        )  # pyrefly: ignore[missing-attribute]
         f0, f1, f2, f3 = _ld_v4_i32_nc(base_addr)
 
         local_v = (f0 | f1 | f2 | f3) & Int32(V_RANGE_BIT)
@@ -2211,7 +2218,10 @@ if _CUTE_DSL_AVAILABLE:
         if cute.arch.vote_any_sync(mask != Int32(0)):
             if q == Int32(0) and mask != Int32(0):
                 n_head = _popc_i32(mask)
-                pos = _atomic_add_u32(task_count.iterator.toint(), n_head)
+                pos = _atomic_add_u32(
+                    task_count.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                    n_head,
+                )
                 head_code = (Int32(b) * Int32(HEADS) + Int32(h)) << Int32(4)
                 for qt in cutlass.range_constexpr(8):
                     if ((mask >> Int32(qt)) & Int32(1)) != Int32(0):
@@ -2237,7 +2247,10 @@ if _CUTE_DSL_AVAILABLE:
                     mask = mask | (Int32(1) << Int32(qt))
             if mask != Int32(0):
                 n_head = _popc_i32(mask)
-                pos = _atomic_add_u32(task_count.iterator.toint(), n_head)
+                pos = _atomic_add_u32(
+                    task_count.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                    n_head,
+                )
                 head_code = (Int32(b) * Int32(HEADS) + Int32(h)) << Int32(4)
                 for qt in cutlass.range_constexpr(query_tiles):
                     if ((mask >> Int32(qt)) & Int32(1)) != Int32(0):
@@ -2698,7 +2711,6 @@ if _CUTE_DSL_AVAILABLE:
     _launch = _KfVaeSdpaLauncher(precise_mode="compact_pipelined", max_clusters=152)
 
 _KF_VAE_SDPA_COMPILED: dict[tuple[int, int, int, str, int], Any] = {}
-_KF_VAE_SDPA_FAILED = False
 _PRECISE_MODE_ENV = "TRTLLM_H3_VAE_SDPA_PRECISE_MODE"
 _PRECISE_CLUSTERS_ENV = "TRTLLM_H3_VAE_SDPA_PRECISE_CLUSTERS"
 
@@ -2744,12 +2756,7 @@ def _resolve_precise_max_clusters(device: torch.device, max_clusters: int | None
 
 def vae_sdpa_kf_available() -> bool:
     """Return whether the SM100+ CuTe-DSL Video VAE D=64 attention kernel is available."""
-    return (
-        not _KF_VAE_SDPA_FAILED
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def cleanup_vae_sdpa_kf_caches() -> None:
@@ -2896,14 +2903,12 @@ def vae_sdpa_kf_d64_cute(
     v: torch.Tensor,
 ) -> torch.Tensor:
     """Harvested SM100 CuTe-DSL FP16 Video VAE D=64 NHD attention (CUDA-graph capture safe)."""
-    global _KF_VAE_SDPA_FAILED
     batch, seq, num_heads, head_dim = q.shape
     if batch == 0 or seq == 0:
         return q.new_empty(q.shape)
 
     if (
-        not _KF_VAE_SDPA_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and q.is_cuda
         and k.device == q.device
         and v.device == q.device
@@ -2915,28 +2920,22 @@ def vae_sdpa_kf_d64_cute(
         and seq <= KF_VAE_SDPA_MAX_SEQ_LEN
         and get_sm_version() >= 100
     ):
-        try:
-            q_c = _ensure_aligned_16(q)
-            k_c = _ensure_aligned_16(k)
-            v_c = _ensure_aligned_16(v)
-            out = torch.empty_like(q_c)
-            query_tiles = (seq + QUERY_TILE - 1) // QUERY_TILE
-            flags = torch.empty(
-                (batch, HEADS, 2 * query_tiles), dtype=torch.int32, device=q_c.device
-            )
-            task_count = torch.empty((1,), dtype=torch.int32, device=q_c.device)
-            task_queue = torch.empty(
-                (max(1, batch * HEADS * query_tiles),),
-                dtype=torch.int32,
-                device=q_c.device,
-            )
-            fn = _get_compiled(q_c.device, batch, seq)
-            with torch.cuda.device(q_c.device):
-                fn(q_c, k_c, v_c, out, flags, task_count, task_queue)
-            return out
-        except Exception as exc:  # noqa: BLE001
-            _KF_VAE_SDPA_FAILED = True
-            logger.warning(f"H3KfVaeSdpaD64 failed; falling back to PyTorch SDPA: {exc}")
+        q_c = _ensure_aligned_16(q)
+        k_c = _ensure_aligned_16(k)
+        v_c = _ensure_aligned_16(v)
+        out = torch.empty_like(q_c)
+        query_tiles = (seq + QUERY_TILE - 1) // QUERY_TILE
+        flags = torch.empty((batch, HEADS, 2 * query_tiles), dtype=torch.int32, device=q_c.device)
+        task_count = torch.empty((1,), dtype=torch.int32, device=q_c.device)
+        task_queue = torch.empty(
+            (max(1, batch * HEADS * query_tiles),),
+            dtype=torch.int32,
+            device=q_c.device,
+        )
+        fn = _get_compiled(q_c.device, batch, seq)
+        with torch.cuda.device(q_c.device):
+            fn(q_c, k_c, v_c, out, flags, task_count, task_queue)
+        return out
 
     out_bhsd = F.scaled_dot_product_attention(
         q.transpose(1, 2),

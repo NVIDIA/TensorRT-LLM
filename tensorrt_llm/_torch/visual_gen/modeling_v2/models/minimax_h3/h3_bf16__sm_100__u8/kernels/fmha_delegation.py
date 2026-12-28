@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Lossless BF16 asymmetric FMHA Q-row delegation planner & steady-state calibrator.
 
 Under 1200W tray ``SwPowerCap`` on 8xGB200, asymmetric token sharding equalizes
@@ -92,8 +94,8 @@ _DEFAULT_CAL_MEAS_ITERS = 50
 _DEFAULT_CAL_TAIL_ITERS = 20
 _K_BASE_ALIGN_TOKENS = 16  # 16 * 256 B = 4 KiB TMA-friendly alignment
 
-# Mode 1 Copy-Engine + SM hybrid defaults (enabled by default in combine-v7a2/v7d, k=4).
-# Mode 0 (ce_heads=0): exact combine-v5 Wave-7 Q-row delegated FlashInfer + SM scatter.
+# Mode 1 Copy-Engine + SM hybrid defaults (enabled by default in baseline, k=4).
+# Mode 0 (ce_heads=0): exact baseline Wave-7 Q-row delegated FlashInfer + SM scatter.
 # Mode 1 (ce_heads=3|4|5): Wave-0 runs k_r full native heads in contiguous NHD [1, S_valid, k_r, 128]
 # with 8 wide (k_r * 256 B) Copy-Engine cudaMemcpy2DAsync DMAs overlapped behind Wave-1 ragged FMHA;
 # Wave-1 runs remaining (7 - k_r) native heads + helper slices with zero Wave-8 spill.
@@ -104,7 +106,7 @@ _DEFAULT_CE_SM_SCATTER_MS = 0.095  # Full 7-head SM P2P out-scatter cost baselin
 _DEFAULT_CE_VF_BONUS_MS = 0.015  # Empirical V/f headroom bonus at k=4 under 1200W SwPowerCap
 _DEFAULT_CE_LAUNCH_OVERHEAD_MS = 0.008  # Second FlashInfer launch + CE event overhead
 
-# Zero-Feedback Uniform-Work Real-Denoise Warmup Calibration defaults (combine-v7d).
+# Zero-Feedback Uniform-Work Real-Denoise Warmup Calibration defaults (baseline).
 # Default ON (opt-out via H3_WARMUP_CAL_ENABLE=0): skips biased synthetic startup burn, holds
 # strictly uniform work on server _run_warmup and Request-0 WARMUP steps 0..44, times pure
 # real-denoise FMHA over steady-state steps 15..44, applies exact SwPowerCap barrier-rest
@@ -113,7 +115,7 @@ _DEFAULT_CE_LAUNCH_OVERHEAD_MS = 0.008  # Second FlashInfer launch + CE event ov
 # T_head+-1 CTA caches and SM100 CuTe-DSL out-scatter variants, and runs delegated+CE kernels
 # on steps 45..49 so measured requests V00..V19 run with zero calibration overhead and zero stalls.
 _DEFAULT_WARMUP_CAL_ENABLE = True
-# Empirical 2-CTA GB200 1200W SwPowerCap duty-cycle exponent (d^-alpha; calibrated on combine-v9e/a003 8-rank
+# Empirical 2-CTA GB200 1200W SwPowerCap duty-cycle exponent (d^-alpha; calibrated on baseline 8-rank
 # traces)
 _DEFAULT_WARMUP_CAL_POWERCAP_ALPHA = 0.40
 
@@ -322,7 +324,7 @@ def fmha_delegation_warmup_cal_powercap_alpha() -> float:
     with duty cycle ``d_i = t_i / max(t) < 1``, boosting active SM clocks as ``f_i = f_i* * d_i^(-alpha)``
     and amplifying the apparent speed spread by ``1 / (1 - alpha)``. Inverting
     ``t_eq[i] = max(t)^alpha * t[i]^(1 - alpha)`` recovers 100%-duty equilibrium rates (empirically
-    refined from 0.50 -> 0.40 on ``combine-v9e/a003`` all-rank traces where 0.50 over-compressed
+    refined from 0.50 -> 0.40 on ``baseline`` all-rank traces where 0.50 over-compressed
     the pacer-to-#2 and pacer-to-R1 gaps by 345-497 ms). Set ``H3_WARMUP_CAL_POWERCAP_ALPHA=0`` to disable.
     """
     return _env_float(
@@ -1402,7 +1404,7 @@ def build_fmha_delegation_plan(
 
     Supports both:
     - **Mode 0** (``ce_heads == 0``): single-call Wave-7 delegated FlashInfer + SM scatter
-      (100% identical slot layout and routing to ``combine-v5``).
+      (100% identical slot layout and routing to ``baseline``).
     - **Mode 1** (``ce_heads in 3..5``): per-rank Wave-0 NHD (``k_r`` full native heads
       ``0..k_r-1`` -> 8 wide ``k_r * 256 B`` Copy-Engine DMAs overlapped behind Wave 1) +
       Wave-1 ragged (``(7 - k_r)`` remaining native heads + helper slices -> SM scatter),
@@ -1615,7 +1617,7 @@ def build_fmha_delegation_plan(
     #      Wave 0 (NHD [S_valid, k_r, D]): Q_w0 at 0, K_w0 at w0_k_base, V_w0 at w0_v_base
     #      Wave 1 (Ragged H=1):            Q_w1 at w1_q_base, K_w1 at w1_k_base, V_w1 at w1_v_base
     #    For ranks with k_r == 0:
-    #      w1_q_base == 0, identical to combine-v5 single-call ragged layout!
+    #      w1_q_base == 0, identical to baseline single-call ragged layout!
     per_rank_w1_tasks: list[list[FmhaDelegationSegment]] = []
     per_rank_w1_qo_indptr: list[list[int]] = []
     per_rank_w1_kv_indptr: list[list[int]] = []
@@ -2070,7 +2072,10 @@ def calibrate_powercap_fmha_rates(
             logger.info(f"H3FmhaDelegation: using env H3_FMHA_DELEG_CAL_TIMES_MS={override_times}")
         return override_times
 
-    from .sdpa_flashinfer_cute import flashinfer_cute_dsl_sdpa, flashinfer_cute_dsl_sdpa_available
+    from ...kernels.sdpa_flashinfer_cute import (
+        flashinfer_cute_dsl_sdpa,
+        flashinfer_cute_dsl_sdpa_available,
+    )
 
     cal_seq = _env_int("H3_FMHA_DELEG_CAL_SEQ", _DEFAULT_CAL_SEQ, min_val=256)
     eff_warm = (
@@ -2459,12 +2464,6 @@ def lock_warmup_calibrated_fmha_times(
     )
     _CALIBRATED_FMHA_TIMES[cache_key] = locked_ms
     evicted_plans = _evict_group_plan_cache(key_name, int(world_size))
-    try:
-        from ..components.seg1_closed_loop_v9 import record_closed_loop_fmha_warmup_init
-
-        record_closed_loop_fmha_warmup_init(key_name, locked_ms)
-    except Exception:  # noqa: BLE001
-        pass
 
     if rank == 0:
         raw_fmt = [round(float(t), 4) for t in fmha_ms]
@@ -3117,208 +3116,6 @@ def summarize_warmup_fmha_ms(trim_frac: float) -> tuple[float, int]:
     return rec.summarize_ms(trim_frac)
 
 
-def arm_closed_loop_fmha_recorder(
-    group: dist.ProcessGroup | None,
-    device: torch.device,
-    *,
-    start_step: int,
-    end_step: int,
-    block_stride: int = 4,
-    group_name: str = "",
-) -> bool:
-    """Arm strided non-warmup direct FMHA CUDA-event recorder for closed-loop telemetry."""
-    global _HOT_FMHA_RECORDER
-    abort_hot_fmha_calibration_request()
-    if (
-        group is None
-        or not (fmha_delegation_enabled() or dit_attn_2cta_delegation_enabled())
-        or device.type != "cuda"
-        or not torch.cuda.is_available()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return False
-    world_size = dist.get_world_size(group)
-    if world_size != _DEFAULT_WORLD_SIZE:
-        return False
-    if _parse_float_list_env("H3_FMHA_DELEG_CAL_TIMES_MS", world_size) is not None:
-        return False
-    if _parse_int_list_env("H3_FMHA_DELEG_CTA_OVERRIDE", world_size) is not None:
-        return False
-    key_name = group_name or f"pg_{id(group)}"
-    _HOT_FMHA_RECORDER = _HotFmhaRecorder(
-        group_name=key_name,
-        world_size=world_size,
-        device=device,
-        start_step=int(start_step),
-        end_step=int(end_step),
-        is_warmup=False,
-        block_stride=max(1, int(block_stride)),
-    )
-    return True
-
-
-def begin_closed_loop_fmha_step(step_idx: int) -> None:
-    begin_hot_fmha_calibration_step(step_idx)
-
-
-def end_closed_loop_fmha_step() -> None:
-    end_hot_fmha_calibration_step()
-
-
-def disarm_closed_loop_fmha_recorder() -> None:
-    abort_hot_fmha_calibration_request()
-
-
-def summarize_closed_loop_fmha_ms_nonblocking(
-    trim_frac: float,
-) -> tuple[float, int, _FmhaExecutionContext | None]:
-    """Summarize completed closed-loop FMHA event pairs without blocking the CUDA stream."""
-    global _HOT_FMHA_RECORDER
-    rec = _HOT_FMHA_RECORDER
-    _HOT_FMHA_RECORDER = None
-    if rec is None:
-        return 0.0, 0, None
-    rec.end_step()
-    ms_val, n_samples = rec.summarize_ms_nonblocking(trim_frac)
-    return ms_val, n_samples, rec.exec_ctx
-
-
-def apply_closed_loop_fmha_times(
-    *,
-    group_name: str,
-    world_size: int,
-    fmha_ms: Sequence[float],
-    rank: int = 0,
-    exec_ctx: _FmhaExecutionContext | None = None,
-    valid_seq_len: int | None = None,
-    num_heads: int = _DEFAULT_NUM_HEADS,
-    gain: float | None = None,
-    wave_beta: float | None = None,
-    min_skew_pct: float | None = None,
-    max_step_ratio: float | None = None,
-    t_head_deltas: Sequence[int] = (-1, 0, 1),
-):
-    """Apply one damped wave-aware closed-loop FMHA update, evict stale plans, and pre-cache T_head +- 1."""
-    if not (fmha_delegation_enabled() or dit_attn_2cta_delegation_enabled()):
-        return None
-    if _parse_float_list_env("H3_FMHA_DELEG_CAL_TIMES_MS", world_size) is not None:
-        return None
-    if _parse_int_list_env("H3_FMHA_DELEG_CTA_OVERRIDE", world_size) is not None:
-        return None
-
-    from ..components.seg1_closed_loop_v9 import compute_closed_loop_fmha_update
-
-    key_name = group_name or "default"
-    cache_key = (key_name, int(world_size))
-    ctx = exec_ctx or _LAST_EXEC_CTX.get(cache_key)
-    prev_times = _CALIBRATED_FMHA_TIMES.get(cache_key)
-
-    eff_seq = (
-        int(ctx.valid_seq_len)
-        if ctx is not None
-        else (int(valid_seq_len) if valid_seq_len is not None else 0)
-    )
-    eff_heads = int(ctx.num_heads) if ctx is not None else int(num_heads)
-    if ctx is not None:
-        c_base = int(ctx.c_base)
-        num_clusters = int(ctx.num_sms)
-        cta_alloc = ctx.cta_allocation
-    else:
-        tile_m_eff = 512 if r5_ragged_p2p_deleg_enabled() else FMHA_TILE_M
-        num_clusters = 76 if tile_m_eff == 512 else 152
-        heads_per_rank = eff_heads // max(1, int(world_size))
-        c_base = heads_per_rank * ((eff_seq + tile_m_eff - 1) // tile_m_eff) if eff_seq > 0 else 0
-        cta_alloc = None
-
-    upd = compute_closed_loop_fmha_update(
-        fmha_ms,
-        prev_times,
-        cta_allocation=cta_alloc,
-        c_base=c_base,
-        num_clusters=num_clusters,
-        group_name=key_name,
-        gain=gain,
-        wave_beta=wave_beta,
-        min_skew_pct=min_skew_pct,
-        max_step_ratio=max_step_ratio,
-        record_state=True,
-    )
-
-    evicted_plans = 0
-    if upd.updated:
-        _CALIBRATED_FMHA_TIMES[cache_key] = upd.new_times_ms
-        evicted_plans = _evict_group_plan_cache(key_name, int(world_size))
-        if r5_ragged_p2p_deleg_enabled() and eff_seq > 0 and eff_heads % int(world_size) == 0:
-            tile_m_2cta = 512
-            eff_clusters = num_clusters if num_clusters <= 128 else max(1, num_clusters // 2)
-            alloc_mode_raw = os.environ.get("H3_FMHA_DELEG_ALLOC_MODE", "").strip()
-            r5_alloc_mode = (
-                fmha_delegation_alloc_mode() if alloc_mode_raw else _policy_r5_alloc_mode()
-            )
-            wave_beta_r5 = _env_float(
-                "H3_FMHA_DELEG_WAVE_BETA", _policy_wave_beta(), min_val=0.0, max_val=1.0
-            )
-            wave_cap_raw = os.environ.get("H3_FMHA_DELEG_WAVE_CAP", "").strip()
-            r5_wave_cap = (
-                _env_bool("H3_FMHA_DELEG_WAVE_CAP", _DEFAULT_WAVE_CAP)
-                if wave_cap_raw
-                else _policy_r5_wave_cap()
-            )
-            max_donors_r5 = _env_int("H3_FMHA_DELEG_MAX_DONORS", _policy_max_donors(), min_val=1)
-            min_gain_r5 = _env_float(
-                "H3_FMHA_DELEG_MIN_GAIN_FRAC", _DEFAULT_MIN_GAIN_FRAC, min_val=0.0, max_val=0.5
-            )
-            r5_cost_exp = r5_deleg_cost_exp() if r5_alloc_mode == "linear_wave_cap" else 1.0
-            r5_donor_cost_exp = (
-                r5_deleg_donor_cost_exp() if r5_alloc_mode == "linear_wave_cap" else 1.0
-            )
-            r5_extra_donor_pen = (
-                r5_deleg_extra_donor_penalty() if r5_alloc_mode == "linear_wave_cap" else 0.0
-            )
-            r5_min_donor_ctas = (
-                r5_deleg_min_donor_ctas() if r5_alloc_mode == "linear_wave_cap" else 0
-            )
-            r5_min_helper_ctas = (
-                r5_deleg_min_helper_ctas() if r5_alloc_mode == "linear_wave_cap" else 0
-            )
-            n_deleg_ov = r5_deleg_n_clusters_override()
-            base_th_2cta = (eff_seq + tile_m_2cta - 1) // tile_m_2cta
-            for delta in t_head_deltas:
-                th_val = base_th_2cta + int(delta)
-                if th_val < 2:
-                    continue
-                compute_r5_wave_bounded_cluster_allocation(
-                    upd.new_times_ms,
-                    valid_seq_len=th_val * tile_m_2cta,
-                    num_heads=eff_heads,
-                    num_clusters=eff_clusters,
-                    tile_m=tile_m_2cta,
-                    max_donors=max_donors_r5,
-                    n_deleg_override=n_deleg_ov,
-                    alloc_mode=r5_alloc_mode,
-                    wave_beta=wave_beta_r5,
-                    wave_cap=r5_wave_cap,
-                    min_gain_frac=min_gain_r5,
-                    cost_exp=r5_cost_exp,
-                    donor_cost_exp=r5_donor_cost_exp,
-                    extra_donor_penalty=r5_extra_donor_pen,
-                    min_donor_ctas=r5_min_donor_ctas,
-                    min_helper_ctas=r5_min_helper_ctas,
-                )
-    elif cache_key not in _CALIBRATED_FMHA_TIMES:
-        _CALIBRATED_FMHA_TIMES[cache_key] = upd.new_times_ms
-
-    if rank == 0:
-        logger.info(
-            f"H3FmhaDelegation[{key_name}][r5-closed-loop] "
-            f"upd#{upd.update_index} updated={upd.updated} ({upd.reason}) "
-            f"skew={upd.skew_pct:.2f}% max={upd.max_ms:.4f}ms min={upd.min_ms:.4f}ms "
-            f"CTAs={list(cta_alloc) if cta_alloc is not None else 'uniform'} "
-            f"new_ms={[round(t, 4) for t in upd.new_times_ms]} evicted_plans={evicted_plans}."
-        )
-    return upd
-
-
 def finalize_hot_fmha_calibration_request(
     group: dist.ProcessGroup | None,
     device: torch.device,
@@ -3398,7 +3195,7 @@ def resolve_fmha_delegation_plan(
     - ``H3_FMHA_DELEG_ENABLE=0, H3_FMHA_DELEG_CE_HEADS=k``: uniform-CTA packed-head ``(k, 7-k)``
       Copy-Engine/SM hybrid with zero extra HBM copies and zero calibration overhead.
     - ``H3_FMHA_DELEG_ENABLE=1, H3_FMHA_DELEG_CE_HEADS=0`` (Mode 0): Wave-7 Q-row delegated
-      FlashInfer + SM scatter (exact ``combine-v5`` attention).
+      FlashInfer + SM scatter (exact ``baseline`` attention).
     - ``H3_FMHA_DELEG_ENABLE=1, H3_FMHA_DELEG_CE_HEADS=k`` (Mode 1): Wave-7 Q-row delegated
       FlashInfer + packed-head ``(k_r, 7-k_r)`` Copy-Engine/SM hybrid (falls back smoothly to
       uniform ``(k, 7-k)`` CE hybrid on balanced silicon nodes).
@@ -3703,7 +3500,7 @@ def r5_deleg_extra_donor_penalty() -> float:
     Applied strictly when comparing valid delegated plans (clearing ``min_gain_frac``) with
     ``d >= 2`` donors against ``d = 1`` so secondary non-pacing ranks do not steal helper cluster
     slots from the primary pacer or add extra QKV multicast heads when a single straggler paces
-    the tray (eliminating the ``combine-v9e/a006`` two-donor outlier), while still selecting
+    the tray (eliminating the ``baseline`` two-donor outlier), while still selecting
     ``d = 2`` or ``d = 3`` whenever multiple ranks are genuinely pacing. Override via
     ``H3_FMHA_DELEG_EXTRA_DONOR_PENALTY``.
     """
@@ -4195,14 +3992,83 @@ def clear_fmha_delegation_cache() -> None:
     _GROUP_AGREED_SM_COUNT.clear()
     clear_fmha_request_scope_cache()
     try:
-        from ..components.seg1_closed_loop_v9 import clear_closed_loop_fmha_state
-
-        clear_closed_loop_fmha_state()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
         from .dit_attn_cute import clear_warmup_pass2_state
 
         clear_warmup_pass2_state()
     except Exception:  # noqa: BLE001
         pass
+
+
+def run_flashinfer_cute_dsl_sdpa_deleg(
+    q_rag: torch.Tensor,
+    k_rag: torch.Tensor,
+    v_rag: torch.Tensor,
+    plan: H3FmhaDelegationPlan,
+    scale: float,
+) -> torch.Tensor:
+    """Execute delegated FMHA for ``plan`` in ``ragged`` (1-call) or ``two_call`` mode."""
+    from ...kernels.sdpa_flashinfer_cute import (
+        run_flashinfer_cute_dsl_sdpa_asym,
+        run_flashinfer_cute_dsl_sdpa_ragged,
+    )
+
+    if plan.exec_mode != "two_call":
+        return run_flashinfer_cute_dsl_sdpa_ragged(
+            q_rag,
+            k_rag,
+            v_rag,
+            plan.local_qo_indptr_gpu,
+            plan.local_kv_indptr_gpu,
+            plan.local_qo_indptr_cpu,
+            plan.local_kv_indptr_cpu,
+            plan.local_max_q,
+            plan.valid_seq_len,
+            scale,
+        )
+
+    s_kv = plan.valid_seq_len
+    tasks = plan.local_tasks
+    n_full_prefix = 0
+    while n_full_prefix < len(tasks) and tasks[n_full_prefix].seqlen_q == s_kv:
+        n_full_prefix += 1
+
+    parts: list[torch.Tensor] = []
+    if n_full_prefix > 0:
+        q_end = n_full_prefix * s_kv
+        kv_end = n_full_prefix * s_kv
+        qo_p_cpu = plan.local_qo_indptr_cpu[: n_full_prefix + 1]
+        kv_p_cpu = plan.local_kv_indptr_cpu[: n_full_prefix + 1]
+        qo_p_gpu = plan.local_qo_indptr_gpu[: n_full_prefix + 1]
+        kv_p_gpu = plan.local_kv_indptr_gpu[: n_full_prefix + 1]
+        parts.append(
+            run_flashinfer_cute_dsl_sdpa_ragged(
+                q_rag[:q_end],
+                k_rag[:kv_end],
+                v_rag[:kv_end],
+                qo_p_gpu,
+                kv_p_gpu,
+                qo_p_cpu,
+                kv_p_cpu,
+                s_kv,
+                s_kv,
+                scale,
+            )
+        )
+
+    for idx in range(n_full_prefix, len(tasks)):
+        seg = tasks[idx]
+        q0 = seg.q_base_tok
+        q1 = q0 + seg.seqlen_q
+        k0 = idx * s_kv
+        k1 = k0 + s_kv
+        out_i = run_flashinfer_cute_dsl_sdpa_asym(
+            q_rag[q0:q1].unsqueeze(0),
+            k_rag[k0:k1].unsqueeze(0),
+            v_rag[k0:k1].unsqueeze(0),
+            scale,
+        )
+        parts.append(out_i.squeeze(0))
+
+    if len(parts) == 1:
+        return parts[0]
+    return torch.cat(parts, dim=0)

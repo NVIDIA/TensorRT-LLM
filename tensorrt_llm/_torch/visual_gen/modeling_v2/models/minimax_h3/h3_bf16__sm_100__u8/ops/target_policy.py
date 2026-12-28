@@ -27,10 +27,8 @@ class H3TargetPolicy:
     """Deployment-specific config paths, defaults, and tuning knobs for one H3 target."""
 
     name: str = "default"
-    seg1_lut_v8_path: Path | None = None
     seg1_lut_v9_path: Path | None = None
     cublaslt_pin_config_path: Path | None = None
-    default_seg1_lut_v8: bool = False
     default_seg1_lut_v9: bool = False
     default_cublaslt_pin_down: bool = False
     default_cublaslt_pin_out: bool = False

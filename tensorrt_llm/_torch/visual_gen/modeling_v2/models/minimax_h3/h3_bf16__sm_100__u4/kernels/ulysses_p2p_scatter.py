@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """Direct symmetric-memory P2P scatter kernels for MiniMax-H3 Ulysses attention.
 
 Replaces Ulysses QKV pack + NCCL all-to-all + post-unscatter with a single
@@ -37,6 +39,8 @@ except ImportError:  # pragma: no cover - CPU/login environments without Triton
     _TRITON_AVAILABLE = False
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -88,8 +92,6 @@ _UNAVAILABLE = object()
 _GROUPS: dict[str, dist.ProcessGroup] = {}
 _WORKSPACES: dict[str, object] = {}
 _OUT_CUTE_CACHE: dict[tuple[int, int, int, bool, bool], object] = {}
-_ulysses_p2p_out_cute_failed = False
-
 # Opaque per-group runtime request context read EXCLUSIVELY inside @torch.library.custom_op
 # implementations (never during Dynamo tracing) so unseen (S_valid, S_padded, rank_rows,
 # row_offsets) never invalidate compiled transformer block guards.
@@ -625,12 +627,7 @@ def pop_pending_split_qkv_slot(
 
 def ulysses_p2p_out_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL 256-bit v8 P2P out-scatter kernels can run."""
-    return (
-        not _ulysses_p2p_out_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
@@ -1081,6 +1078,9 @@ def _try_create_workspace(
 
         # Verify device barrier works across the group.
         detail = ""
+        qkv_peer_ptrs: tuple[torch.Tensor, torch.Tensor] | None = None
+        out_peer_ptrs: tuple[torch.Tensor, torch.Tensor] | None = None
+        out_peer_ptrs_host: tuple[list[int], list[int]] | None = None
         try:
             handle.barrier(channel=0, timeout_ms=_DEFAULT_TIMEOUT_MS)
             torch.cuda.synchronize(device)
@@ -1117,6 +1117,7 @@ def _try_create_workspace(
             f"qkv_offset={base_offset}, out_offset={out_base_offset}, "
             f"channels={pad_nbytes // (4 * world_size)})."
         )
+        assert qkv_peer_ptrs is not None and out_peer_ptrs is not None
         return _UlyssesP2PWorkspace(
             group_name=group_name,
             rank=rank,
@@ -1486,7 +1487,7 @@ if _TRITON_AVAILABLE:
             tl.store(dst_base + d_idx, val, mask=m_mask[:, None], cache_modifier=".cs")
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _cute_asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -1644,7 +1645,7 @@ if _CUTE_DSL_AVAILABLE:
                 byte_alignment=128,
             )
             smem_base = s_buf.iterator.toint()
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % self.world_size
 
             b = tile_bm // num_m_tiles
@@ -1714,6 +1715,12 @@ if _CUTE_DSL_AVAILABLE:
                     lo0 = _ld_shared_v4(smem_out_lo)
                     hi0 = _ld_shared_v4(smem_out_hi)
                     _st_global_v8_cs(dst_out, lo0 + hi0)
+
+    _UlyssesP2POutCute._ulysses_p2p_out_cute_pf_kernel.set_name_prefix(
+        _UlyssesP2POutCute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class _UlyssesP2POutNhdCute:
         """SM100 CuTe-DSL zero-SMEM direct 256-bit v8 peer-first P2P out-scatter for contiguous NHD.
@@ -1796,7 +1803,7 @@ if _CUTE_DSL_AVAILABLE:
             peer_idx, tile_bm, _ = cute.arch.block_idx()
             tidx, _, _ = cute.arch.thread_idx()
 
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % self.world_size
 
             b = tile_bm // num_m_tiles
@@ -1838,6 +1845,12 @@ if _CUTE_DSL_AVAILABLE:
                             _st_global_v8_cs(dst_cur, v)
                         else:
                             _st_global_v8_cs(dst_cur, [z, z, z, z, z, z, z, z])
+
+    _UlyssesP2POutNhdCute._ulysses_p2p_out_nhd_cute_kernel.set_name_prefix(
+        _UlyssesP2POutNhdCute.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class _UlyssesP2POutCuteUneven:
         """SM100 CuTe-DSL SMEM-transpose 256-bit v8 peer-first P2P out-scatter for uneven shards.
@@ -1927,7 +1940,7 @@ if _CUTE_DSL_AVAILABLE:
                 byte_alignment=128,
             )
             smem_base = s_buf.iterator.toint()
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % self.world_size
             peer_start = Int32(mRankOffsets[peer])
             peer_rows = Int32(mRankOffsets[peer + 1]) - peer_start
@@ -2010,6 +2023,12 @@ if _CUTE_DSL_AVAILABLE:
                         hi0 = _ld_shared_v4(smem_out_hi)
                         _st_global_v8_cs(dst_out, lo0 + hi0)
 
+    _UlyssesP2POutCuteUneven._ulysses_p2p_out_cute_pf_uneven_kernel.set_name_prefix(
+        _UlyssesP2POutCuteUneven.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class _UlyssesP2POutNhdCuteUneven:
         """SM100 CuTe-DSL zero-SMEM direct 256-bit v8 NHD P2P out-scatter for uneven shards.
 
@@ -2087,7 +2106,7 @@ if _CUTE_DSL_AVAILABLE:
             peer_idx, tile_bm, _ = cute.arch.block_idx()
             tidx, _, _ = cute.arch.thread_idx()
 
-            out_base = mOut.iterator.toint()
+            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
             peer = (me_rank + 1 + peer_idx) % self.world_size
             peer_start = Int32(mRankOffsets[peer])
             peer_rows = Int32(mRankOffsets[peer + 1]) - peer_start
@@ -2135,6 +2154,12 @@ if _CUTE_DSL_AVAILABLE:
                                 _st_global_v8_cs(dst_cur, v)
                             else:
                                 _st_global_v8_cs(dst_cur, [z, z, z, z, z, z, z, z])
+
+    _UlyssesP2POutNhdCuteUneven._ulysses_p2p_out_nhd_cute_uneven_kernel.set_name_prefix(
+        _UlyssesP2POutNhdCuteUneven.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     def _get_compiled_out_cute(
         device: torch.device, world_size: int = _CUTE_OUT_WORLD, h_loc: int | None = None
@@ -2774,7 +2799,6 @@ def _launch_out_scatter_kernel(
     max_rows: int = 0,
 ) -> None:
     """Dispatch SM100 CuTe-DSL ``cute_pf_m4_v8_cs`` or peer-first Triton fallback."""
-    global _ulysses_p2p_out_cute_failed
     if out.stride(-1) != 1:
         out = out.contiguous()
 
@@ -2790,8 +2814,7 @@ def _launch_out_scatter_kernel(
     eff_max_rows = int(max_rows) if max_rows > 0 else int(local_rows)
 
     if (
-        not _ulysses_p2p_out_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and world_size in _CUTE_OUT_SUPPORTED_WORLDS
         and full_heads == _CUTE_OUT_H_FULL
         and 1 <= local_heads <= 32
@@ -2817,59 +2840,53 @@ def _launch_out_scatter_kernel(
             and (out_bhsd.stride(2) % 16 == 0)
         )
         if use_nhd_direct or use_hnd_smem:
-            try:
-                if rank_offsets is None:
-                    if use_nhd_direct:
-                        fn = _get_compiled_out_nhd_cute(
-                            out.device, world_size=world_size, h_loc=local_heads
-                        )
-                        with torch.cuda.device(out.device):
-                            fn(out, peer_ptrs, int(ws.rank), int(local_rows), int(head_offset))
-                    else:
-                        fn = _get_compiled_out_cute(
-                            out_bhsd.device, world_size=world_size, h_loc=local_heads
-                        )
-                        with torch.cuda.device(out_bhsd.device):
-                            fn(
-                                out_bhsd,
-                                peer_ptrs,
-                                int(ws.rank),
-                                int(local_rows),
-                                int(head_offset),
-                            )
+            if rank_offsets is None:
+                if use_nhd_direct:
+                    fn = _get_compiled_out_nhd_cute(
+                        out.device, world_size=world_size, h_loc=local_heads
+                    )
+                    with torch.cuda.device(out.device):
+                        fn(out, peer_ptrs, int(ws.rank), int(local_rows), int(head_offset))
                 else:
-                    if use_nhd_direct:
-                        fn = _get_compiled_out_nhd_cute_uneven(
-                            out.device, world_size=world_size, h_loc=local_heads
+                    fn = _get_compiled_out_cute(
+                        out_bhsd.device, world_size=world_size, h_loc=local_heads
+                    )
+                    with torch.cuda.device(out_bhsd.device):
+                        fn(
+                            out_bhsd,
+                            peer_ptrs,
+                            int(ws.rank),
+                            int(local_rows),
+                            int(head_offset),
                         )
-                        with torch.cuda.device(out.device):
-                            fn(
-                                out,
-                                peer_ptrs,
-                                rank_offsets,
-                                int(ws.rank),
-                                eff_max_rows,
-                                int(head_offset),
-                            )
-                    else:
-                        fn = _get_compiled_out_cute_uneven(
-                            out_bhsd.device, world_size=world_size, h_loc=local_heads
+            else:
+                if use_nhd_direct:
+                    fn = _get_compiled_out_nhd_cute_uneven(
+                        out.device, world_size=world_size, h_loc=local_heads
+                    )
+                    with torch.cuda.device(out.device):
+                        fn(
+                            out,
+                            peer_ptrs,
+                            rank_offsets,
+                            int(ws.rank),
+                            eff_max_rows,
+                            int(head_offset),
                         )
-                        with torch.cuda.device(out_bhsd.device):
-                            fn(
-                                out_bhsd,
-                                peer_ptrs,
-                                rank_offsets,
-                                int(ws.rank),
-                                eff_max_rows,
-                                int(head_offset),
-                            )
-                return
-            except Exception as exc:  # noqa: BLE001
-                _ulysses_p2p_out_cute_failed = True
-                logger.warning(
-                    f"H3UlyssesP2POutCute failed; falling back to Triton peer-first: {exc}"
-                )
+                else:
+                    fn = _get_compiled_out_cute_uneven(
+                        out_bhsd.device, world_size=world_size, h_loc=local_heads
+                    )
+                    with torch.cuda.device(out_bhsd.device):
+                        fn(
+                            out_bhsd,
+                            peer_ptrs,
+                            rank_offsets,
+                            int(ws.rank),
+                            eff_max_rows,
+                            int(head_offset),
+                        )
+            return
 
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Neither CuTe-DSL nor Triton is available for Ulysses P2P out scatter.")

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """SM100 Blackwell ``cluster=(2, 1)`` CuTe-DSL GEMM kernels for MiniMax-H3 V2.
 
 Provides symbolic-``M`` persistent 2-CTA ``tcgen05`` BF16 GEMM kernels for:
@@ -42,6 +44,7 @@ L2_HINTS = {
 }
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -120,9 +123,6 @@ C21_CONFIGS: dict[str, GemmConfigC21] = {
 DEFAULT_FFN_DOWN_C21_CONFIG = C21_CONFIGS["c21_192x2_g1_gn7_ac"]
 DEFAULT_TO_OUT_C21_CONFIG = C21_CONFIGS["c21_192x2_g1_gn7_ac"]
 
-_ffn_down_c21_failed = False
-_to_out_c21_failed = False
-
 
 def cute_dsl_available() -> bool:
     """Return True when CuTe-DSL and an SM100/SM103 Blackwell GPU are available."""
@@ -150,12 +150,12 @@ def to_out_c21_enabled() -> bool:
 
 def ffn_down_c21_cute_available() -> bool:
     """Return True when ``ffn_down`` ``cluster=(2, 1)`` CuTe-DSL path is usable."""
-    return not _ffn_down_c21_failed and ffn_down_c21_enabled() and cute_dsl_available()
+    return ffn_down_c21_enabled() and cute_dsl_available()
 
 
 def to_out_c21_cute_available() -> bool:
     """Return True when ``to_out`` ``cluster=(2, 1)`` CuTe-DSL path is usable."""
-    return not _to_out_c21_failed and to_out_c21_enabled() and cute_dsl_available()
+    return to_out_c21_enabled() and cute_dsl_available()
 
 
 def to_out_fullk_lf3_enabled() -> bool:
@@ -193,7 +193,7 @@ def to_out_c21_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool
     )
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None:
     from .u2_comm_sync_cute import (
         _fence_proxy_async_global,
         _ld_acquire_sys_s32,
@@ -1209,6 +1209,12 @@ if _CUTE_DSL_AVAILABLE:
                 S_rows,
             )
 
+    LinearGemmC21Sm100.gemm_mode0_kernel.set_name_prefix(
+        LinearGemmC21Sm100.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class LinearGemmTwoSourceMode0C21Sm100(LinearGemmC21Sm100):
         """Two-source full-K Mode 0: ``D = [x0, x1] @ W^T`` via SM100 ``cluster=(2, 1)``."""
 
@@ -1313,6 +1319,12 @@ if _CUTE_DSL_AVAILABLE:
                 tma_atom_a1=tma_atom_a1,
                 mA1_mkl=mA1_mkl,
             )
+
+    LinearGemmTwoSourceMode0C21Sm100.gemm_ts_mode0_kernel.set_name_prefix(
+        LinearGemmTwoSourceMode0C21Sm100.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class LinearGemmTwoSourceLocalFirstC21Sm100(LinearGemmC21Sm100):
         """Unified single-launch two-source FullK Mode-0 GEMM with local-first K-loop.
@@ -1636,7 +1648,9 @@ if _CUTE_DSL_AVAILABLE:
                 seen0 = cutlass.Int32(0)
                 seen1 = cutlass.Int32(0)
                 seen2 = cutlass.Int32(0)
-                sig_base_addr = mSlabSig.iterator.toint().to(cutlass.Int64)
+                sig_base_addr = mSlabSig.iterator.toint().to(  # pyrefly: ignore[missing-attribute]
+                    cutlass.Int64
+                )  # pyrefly: ignore[missing-attribute]
 
                 tile_idx = bidz
                 x_cta = bidx
@@ -2115,6 +2129,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    LinearGemmTwoSourceLocalFirstC21Sm100.gemm_ts_local_first_kernel.set_name_prefix(
+        LinearGemmTwoSourceLocalFirstC21Sm100.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 # ----------------------------------------------------------------------
 # Strictly M-free compile caches (cache_size == 1 across all M shapes!)
@@ -2268,7 +2288,6 @@ def precompile_w5_c21_kernels(
 )
 def ffn_down_c21_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Opaque custom op for H3 BF16 ``ffn_down`` via SM100 ``cluster=(2, 1)`` CuTe-DSL."""
-    global _ffn_down_c21_failed
     if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1]:
         raise ValueError(
             f"Expected 2D x [M, K] and weight [N, K], got x={tuple(x.shape)} weight={tuple(weight.shape)}."
@@ -2284,13 +2303,7 @@ def ffn_down_c21_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         and weight.dtype == torch.bfloat16
         and ffn_down_c21_shape_ok(weight.shape, x.shape[1])
     ):
-        try:
-            return gemm_c21_mode0(x, weight, cfg_name=DEFAULT_FFN_DOWN_C21_CONFIG.name)
-        except Exception as exc:
-            _ffn_down_c21_failed = True
-            logger.warning(
-                f"CuTe-DSL ffn_down cluster=(2,1) failed; falling back to F.linear: {exc}"
-            )
+        return gemm_c21_mode0(x, weight, cfg_name=DEFAULT_FFN_DOWN_C21_CONFIG.name)
     return F.linear(x, weight)
 
 

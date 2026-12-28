@@ -9,11 +9,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
-from ..components.attention import (
-    MiniMaxH3Attention,
-    MiniMaxH3VSAAttention,
-    _dense_attention_model_config,
-)
+from ..components.attention import MiniMaxH3Attention, _dense_attention_model_config
 from ..components.attention_adapters.base import H3AdapterBase
 from ..components.attention_adapters.runtime import H3AttentionRuntime
 from ..components.linear import Linear
@@ -35,7 +31,7 @@ from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
-from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
+from ..ops.vsa import H3VSAMetadata
 from .attention import H3Bf16Sm100U1Attention, H3Bf16Sm100U1DenseAttention
 from .kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute_available,
@@ -288,7 +284,7 @@ class H3Bf16Sm100U1TransformerBlock(MiniMaxH3TransformerBlock):
         )
         self._can_fuse_to_out_static = bool(
             self._cute_gemm_available
-            and isinstance(self.attn, (MiniMaxH3Attention, MiniMaxH3VSAAttention))
+            and isinstance(self.attn, MiniMaxH3Attention)
             and not self.attn.use_async_ulysses
             and len(self.attn.to_out) == 1
             and _supports_cute_bf16_linear(self.attn.to_out[0], H3_TO_OUT_K, H3_HIDDEN_DIM)
@@ -434,60 +430,39 @@ class H3Bf16Sm100U1TransformerBlock(MiniMaxH3TransformerBlock):
                 0,
             )
 
-        is_vsa_attn = isinstance(self.attn, MiniMaxH3VSAAttention)
-        if self._can_use_cute_to_out(hidden_states) and (
-            not is_vsa_attn or vsa_metadata is not None
-        ):
-            if is_vsa_attn:
-                query, key, value = self.attn._project_qkv(norm_hidden_states, rotary_emb)
-                vsa_shape = (
-                    *norm_hidden_states.shape[:2],
-                    self.attn.local_num_attention_heads,
-                    self.attn.head_dim,
+        if self._can_use_cute_to_out(hidden_states):
+            if hasattr(self.attn, "_project_qkv_with_norm"):
+                query, key, value, head_norm_max = self.attn._project_qkv_with_norm(
+                    norm_hidden_states,
+                    rotary_emb,
+                    want_head_norm_max=(key_padding_mask is None and valid_seq_len is None),
                 )
-                vsa_gate = self.attn.to_gate_compress(norm_hidden_states).view(vsa_shape)
-                attn_core = h3_vsa_attention(
-                    query.view(vsa_shape),
-                    key.view(vsa_shape),
-                    value.view(vsa_shape),
-                    vsa_gate,
-                    vsa_metadata,
-                    self.attn._attn_impl,
-                    backend=self.attn._vsa_backend,
-                ).flatten(2)
             else:
-                if hasattr(self.attn, "_project_qkv_with_norm"):
-                    query, key, value, head_norm_max = self.attn._project_qkv_with_norm(
-                        norm_hidden_states,
-                        rotary_emb,
-                        want_head_norm_max=(key_padding_mask is None and valid_seq_len is None),
-                    )
-                else:
-                    query, key, value = self.attn._project_qkv(norm_hidden_states, rotary_emb)
-                    head_norm_max = None
-                if head_norm_max is not None:
-                    attn_core = self.attn._attn_impl(
-                        query,
-                        key,
-                        value,
-                        key_padding_mask=key_padding_mask,
-                        discard_padded_queries=True,
-                        valid_seq_len=valid_seq_len,
-                        timestep=timestep,
-                        token_tags=token_tags,
-                        precomputed_head_norm_max=head_norm_max,
-                    )
-                else:
-                    attn_core = self.attn._attn_impl(
-                        query,
-                        key,
-                        value,
-                        key_padding_mask=key_padding_mask,
-                        discard_padded_queries=True,
-                        valid_seq_len=valid_seq_len,
-                        timestep=timestep,
-                        token_tags=token_tags,
-                    )
+                query, key, value = self.attn._project_qkv(norm_hidden_states, rotary_emb)
+                head_norm_max = None
+            if head_norm_max is not None:
+                attn_core = self.attn._attn_impl(
+                    query,
+                    key,
+                    value,
+                    key_padding_mask=key_padding_mask,
+                    discard_padded_queries=True,
+                    valid_seq_len=valid_seq_len,
+                    timestep=timestep,
+                    token_tags=token_tags,
+                    precomputed_head_norm_max=head_norm_max,
+                )
+            else:
+                attn_core = self.attn._attn_impl(
+                    query,
+                    key,
+                    value,
+                    key_padding_mask=key_padding_mask,
+                    discard_padded_queries=True,
+                    valid_seq_len=valid_seq_len,
+                    timestep=timestep,
+                    token_tags=token_tags,
+                )
             to_out_w = self.attn.to_out[0].weight
             gate_msa = mod[:, 2 * hidden_size : 3 * hidden_size]
             hidden_states = gemm_gated_res_cute(

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+
 """Fused CuTe-DSL, Triton, FlashInfer, and QuACK FP16/BF16 kernels for MiniMax-H3 Video ViT VAE.
 
 Blackwell SM100 Video/Audio VAE Kernels:
@@ -37,7 +39,6 @@ import triton.language as tl
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 from .vae_qkv_qk_rope_cute import vae_qkv_qk_rope_cute
 
@@ -65,6 +66,8 @@ _DEFAULT_SWIGLU_NUM_WARPS = 4
 # =============================================================================
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda_drv
@@ -105,9 +108,6 @@ _ATTN_RESCALE_THRESH = 8.0
 _ATTN_EVICT_FIRST = 0x12F0000000000000
 _ATTN_EVICT_LAST = 0x14F0000000000000
 
-_cute_norm_failed = False
-_cute_attn_failed = False
-_cute_attn_v2_failed = False
 _compiled_cute_norm: dict[tuple[int, str, bool, bool], object] = {}
 _compiled_cute_attn: dict[tuple[int, bool, int, int], object] = {}
 _compiled_cute_attn_v2: dict[tuple[int, bool, int, int, bool, bool, int], object] = {}
@@ -160,39 +160,24 @@ def resolve_vae_norm_backend(backend: str | None = None, *, default: str = "trit
 
 def vae_scale_resid_rmsnorm_cute_available() -> bool:
     """Return True when the 256-bit SM100 CuTe-DSL ``scale_resid_rmsnorm`` kernel can run."""
-    return (
-        not _cute_norm_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_attn_cute_2cta_available() -> bool:
     """Return True when the SM100 2-CTA CuTe-DSL ``D=64`` VAE attention kernel can run."""
-    return (
-        not _cute_attn_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def vae_attn_cute_available() -> bool:
     """Return True when the unified SM100 1-CTA/2-CTA CuTe-DSL ``D=64`` VAE attention kernel can run."""
-    return (
-        not _cute_attn_v2_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _use_cute_norm_default() -> bool:
     return resolve_vae_norm_backend().startswith("cute")
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -451,11 +436,13 @@ if _CUTE_DSL_AVAILABLE:
                     nrow = cutlass.min(mX.shape[0] - rp, _CUTE_NORM_PF_GRP)
                     if nrow > 0:
                         _prefetch_l2(
-                            mX.iterator.toint() + Int64(rp) * row_bytes_f32,
+                            mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                            + Int64(rp) * row_bytes_f32,
                             Int32(nrow * (_CUTE_NORM_D * 4)),
                         )
                         _prefetch_l2(
-                            mA.iterator.toint() + Int64(rp) * row_bytes_16,
+                            mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                            + Int64(rp) * row_bytes_16,
                             Int32(nrow * (_CUTE_NORM_D * 2)),
                         )
 
@@ -463,12 +450,24 @@ if _CUTE_DSL_AVAILABLE:
             off_f0 = Int64(tidx * 64)
             off_f1 = Int64(tidx * 64 + 32)
 
-            x_p = mX.iterator.toint() + Int64(row) * row_bytes_f32
-            a_p = mA.iterator.toint() + Int64(row) * row_bytes_16
-            x1_p = mX1.iterator.toint() + Int64(row) * row_bytes_f32
-            m_p = mM.iterator.toint() + Int64(row) * row_bytes_16
-            s_p = mScale.iterator.toint()
-            w_p = mW.iterator.toint()
+            x_p = (
+                mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(row) * row_bytes_f32
+            )
+            a_p = (
+                mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(row) * row_bytes_16
+            )
+            x1_p = (
+                mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(row) * row_bytes_f32
+            )
+            m_p = (
+                mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                + Int64(row) * row_bytes_16
+            )
+            s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
 
             # 16 elements per thread: 1 x 256b load for a, 2 x 256b loads for x and scale.
             av_u32 = _ld_v8_u32_stream(a_p + off_16)
@@ -554,6 +553,12 @@ if _CUTE_DSL_AVAILABLE:
                 stream=stream,
             )
 
+    _VaeScaleResRmsNormRunner.vae_scale_res_rmsnorm_256b_kernel.set_name_prefix(
+        _VaeScaleResRmsNormRunner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class _VaeScaleResRmsNormV2P256Runner:
         """L2-aware persistent 256-thread (8-warp) 256-bit CuTe-DSL ``scale_resid_rmsnorm`` (``D=2048``).
 
@@ -594,12 +599,12 @@ if _CUTE_DSL_AVAILABLE:
             off_16 = Int64(tidx * 16)
             off_f = Int64(tidx * 32)
 
-            x_base = mX.iterator.toint()
-            a_base = mA.iterator.toint()
-            x1_base = mX1.iterator.toint()
-            m_base = mM.iterator.toint()
-            s_p = mScale.iterator.toint()
-            w_p = mW.iterator.toint()
+            x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            x1_base = mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            m_base = mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
 
             # Register-cache scale and weight ONCE per persistent CTA across all rows.
             sv = _ld_v8_f32_keep(s_p + off_f)
@@ -688,6 +693,12 @@ if _CUTE_DSL_AVAILABLE:
                     preferred_smem_carveout=0,
                     stream=stream,
                 )
+
+    _VaeScaleResRmsNormV2P256Runner.vae_scale_res_rmsnorm_v2_p256_kernel.set_name_prefix(
+        _VaeScaleResRmsNormV2P256Runner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     def _get_compiled_cute_norm(
         device: torch.device,
@@ -1428,6 +1439,12 @@ if _CUTE_DSL_AVAILABLE:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+
+    _VaeAttn2CtaRunner.vae_attn_2cta_d64_kernel.set_name_prefix(
+        _VaeAttn2CtaRunner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     def _get_compiled_cute_attn(device: torch.device, is_bf16: bool, seq_len: int, heads: int):
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -2428,6 +2445,12 @@ if _CUTE_DSL_AVAILABLE:
                     min_blocks_per_mp=1,
                 )
 
+    _VaeAttnCuteRunner.vae_attn_d64_kernel.set_name_prefix(
+        _VaeAttnCuteRunner.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     def _get_compiled_cute_attn_v2(
         device: torch.device,
         is_bf16: bool,
@@ -2585,19 +2608,11 @@ def _dispatch_vae_scale_resid_rmsnorm(
     *,
     use_cute_norm: bool = False,
 ) -> None:
-    global _cute_norm_failed
     _validate_vae_scale_resid_rmsnorm_inputs(x, a, scale, weight)
     backend = resolve_vae_norm_backend(default="cute_v2_p256" if use_cute_norm else "triton")
     if backend.startswith("cute") and _can_use_cute_norm(x, a, scale, weight, out_dtype):
-        try:
-            launch_vae_scale_resid_rmsnorm_cute(x, a, scale, weight, x1, m, eps, variant=backend)
-            return
-        except Exception as exc:  # noqa: BLE001
-            _cute_norm_failed = True
-            logger.warning(
-                f"MiniMax-H3 CuTe-DSL 256-bit VAE scale_resid_rmsnorm ({backend}) failed ({exc}); "
-                "falling back to Triton."
-            )
+        launch_vae_scale_resid_rmsnorm_cute(x, a, scale, weight, x1, m, eps, variant=backend)
+        return
     launch_vae_scale_resid_rmsnorm_triton(x, a, scale, weight, x1, m, eps)
 
 
@@ -2672,7 +2687,6 @@ def _vae_attn_cute_2cta_op(
     v: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    global _cute_attn_failed
     if (
         not q.is_cuda
         or q.ndim != 4
@@ -2693,18 +2707,10 @@ def _vae_attn_cute_2cta_op(
     k_c = _ensure_aligned_32(k)
     v_c = _ensure_aligned_32(v)
     out = torch.empty_like(q_c)
-    try:
-        fn = _get_compiled_cute_attn(q_c.device, q_c.dtype == torch.bfloat16, seq_len, heads)
-        scale_log2 = float(softmax_scale) * math.log2(math.e)
-        fn(q_c, k_c, v_c, out, scale_log2)
-        return out
-    except Exception as exc:  # noqa: BLE001
-        _cute_attn_failed = True
-        logger.warning(
-            f"MiniMax-H3 SM100 2-CTA CuTe-DSL D=64 VAE attention failed ({exc}); "
-            "falling back to cuDNN SDPA."
-        )
-        return _vae_cudnn_sdpa_impl(q_c, k_c, v_c, softmax_scale)
+    fn = _get_compiled_cute_attn(q_c.device, q_c.dtype == torch.bfloat16, seq_len, heads)
+    scale_log2 = float(softmax_scale) * math.log2(math.e)
+    fn(q_c, k_c, v_c, out, scale_log2)
+    return out
 
 
 @_vae_attn_cute_2cta_op.register_fake
@@ -2747,7 +2753,6 @@ def _vae_attn_cute_op(
     bounded_qk: bool,
     fma_pairs: int,
 ) -> torch.Tensor:
-    global _cute_attn_v2_failed
     if (
         not q.is_cuda
         or q.ndim != 4
@@ -2766,27 +2771,18 @@ def _vae_attn_cute_op(
     k_c = _ensure_aligned_32(k)
     v_c = _ensure_aligned_32(v)
     out = torch.empty_like(q_c)
-    try:
-        fn = _get_compiled_cute_attn_v2(
-            q_c.device,
-            q_c.dtype == torch.bfloat16,
-            seq_len,
-            heads,
-            two_cta,
-            bounded_qk,
-            fma_pairs,
-        )
-        scale_log2 = float(softmax_scale) * math.log2(math.e)
-        fn(q_c, k_c, v_c, out, scale_log2)
-        return out
-    except Exception as exc:  # noqa: BLE001
-        _cute_attn_v2_failed = True
-        logger.warning(
-            f"MiniMax-H3 SM100 CuTe-DSL D=64 VAE attention failed "
-            f"(two_cta={two_cta}, bounded_qk={bounded_qk}, fma_pairs={fma_pairs}: {exc}); "
-            "falling back to cuDNN SDPA."
-        )
-        return _vae_cudnn_sdpa_impl(q_c, k_c, v_c, softmax_scale)
+    fn = _get_compiled_cute_attn_v2(
+        q_c.device,
+        q_c.dtype == torch.bfloat16,
+        seq_len,
+        heads,
+        two_cta,
+        bounded_qk,
+        fma_pairs,
+    )
+    scale_log2 = float(softmax_scale) * math.log2(math.e)
+    fn(q_c, k_c, v_c, out, scale_log2)
+    return out
 
 
 @_vae_attn_cute_op.register_fake

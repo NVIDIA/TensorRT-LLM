@@ -114,19 +114,6 @@ _FFN_DOWN_CANDIDATES: tuple[tuple[str, int, int, int, int, float], ...] = (
     (H3_GEMM_TACTIC_TILE_554, 384, 160, 2, 2, 0.975),
 )
 
-# Opt-in CuTe-DSL fused Projection + Gated-Residual + AdaLN mode catalog.
-VALID_PROJ_ADALN_MODES: tuple[str, ...] = (
-    "off",
-    "two_stage_256",
-    "two_stage_224",
-    "two_stage_192",
-    "two_stage_128x2",
-    "single_kernel_256",
-    "single_kernel_224",
-    "single_kernel_192",
-    "auto",
-)
-VALID_PROJ_ADALN_SCOPES: tuple[str, ...] = ("both", "to_out", "ffn_down")
 
 _DEFAULT_SM100_NUM_SMS = 152
 _AUTO_TACTIC = "__auto__"
@@ -140,87 +127,6 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _parse_proj_adaln_mode(raw: str | None) -> str:
-    if raw is None or not raw.strip():
-        return "off"
-    val = raw.strip().lower()
-    if val in ("0", "false", "no", "none", "disabled"):
-        return "off"
-    if val in VALID_PROJ_ADALN_MODES:
-        return val
-    logger.warning(
-        f"H3ProjAdaln: ignoring unknown TRTLLM_H3_PROJ_ADALN_MODE={raw!r}; defaulting to 'off'."
-    )
-    return "off"
-
-
-def _parse_proj_adaln_scope(raw: str | None) -> str:
-    if raw is None or not raw.strip():
-        return "both"
-    val = raw.strip().lower()
-    if val in VALID_PROJ_ADALN_SCOPES:
-        return val
-    logger.warning(
-        f"H3ProjAdaln: ignoring unknown TRTLLM_H3_PROJ_ADALN_SCOPE={raw!r}; defaulting to 'both'."
-    )
-    return "both"
-
-
-# Cached at import time so torch.compile(fullgraph=True) never touches os.environ during tracing.
-_PROJ_ADALN_MODE: str = (
-    "off"
-    if not _env_enabled("TRTLLM_H3_PROJ_ADALN", default=True)
-    else _parse_proj_adaln_mode(os.environ.get("TRTLLM_H3_PROJ_ADALN_MODE"))
-)
-_PROJ_ADALN_SCOPE: str = _parse_proj_adaln_scope(os.environ.get("TRTLLM_H3_PROJ_ADALN_SCOPE"))
-
-
-def get_h3_proj_adaln_mode() -> str:
-    """Return the import-cached R3 CuTe-DSL projection+AdaLN fusion mode (default ``'off'``)."""
-    return _PROJ_ADALN_MODE
-
-
-def get_h3_proj_adaln_scope() -> str:
-    """Return the import-cached R3 fusion scope: ``'both'``, ``'to_out'``, or ``'ffn_down'``."""
-    return _PROJ_ADALN_SCOPE
-
-
-def h3_proj_adaln_enabled(site: str = "both") -> bool:
-    """Return True when opt-in CuTe-DSL fused Projection+AdaLN is active for ``site``."""
-    if _PROJ_ADALN_MODE == "off":
-        return False
-    if site == "both" or _PROJ_ADALN_SCOPE == "both":
-        return True
-    return _PROJ_ADALN_SCOPE == site
-
-
-def select_proj_adaln_config_name(
-    m: int,
-    k: int,
-    *,
-    mode: str | None = None,
-) -> str | None:
-    """Resolve concrete CuTe-DSL ``proj_adaln_cute`` config name for ``(m, k)``.
-
-    Returns ``None`` when fusion is disabled (``'off'``) or ``(m, k)`` is ineligible.
-    """
-    resolved = _PROJ_ADALN_MODE if mode is None else _parse_proj_adaln_mode(mode)
-    if resolved == "off":
-        return None
-    m_i, k_i = int(m), int(k)
-    if m_i < H3_TO_OUT_MIN_ROWS or m_i > H3_TO_OUT_MAX_ROWS:
-        return None
-    if k_i not in (H3_TO_OUT_K, H3_FFN_DOWN_K) or (k_i % 64) != 0:
-        return None
-    if resolved != "auto":
-        return resolved
-    # Auto heuristic: prefer 2-stage nsub=2 collector reuse for K=7168/14336 at Ulysses-4 M<=12288,
-    # and 256-wide N-tile (21 N-tiles) for unsharded large M > 12288.
-    if m_i <= H3_TO_OUT_SMALL_M_MAX_ROWS:
-        return "two_stage_128x2"
-    return "two_stage_256"
 
 
 def _resolve_env_tactic_override(env_name: str) -> tuple[bool, str | None]:

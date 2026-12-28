@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
+
 """Blackwell SM100 CuTe-DSL Fused Video VAE Projection + Scaled Residual + Row-SumSq
 & Zero-Reduction 1-Pass CuTe-DSL rstd RMSNorm.
 
@@ -75,6 +77,9 @@ _ACTIVE_CONFIG: dict[str, Any] = dict(
 _ACTIVE_N_PARTS = VAE_OUT_DIM // int(_ACTIVE_CONFIG["tile_n"])
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -93,7 +98,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
     I32 = cutlass.Int32
@@ -867,8 +872,8 @@ if _CUTE_DSL_AVAILABLE:
                     (sProj.iterator + sproj_store_off).align(16), vec64_layout
                 )
 
-                mX_base = I64(mX.iterator.toint())
-                mX1_base = I64(mX1Out.iterator.toint())
+                mX_base = I64(mX.iterator.toint())  # pyrefly: ignore[missing-attribute]
+                mX1_base = I64(mX1Out.iterator.toint())  # pyrefly: ignore[missing-attribute]
 
                 acc_cs = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_acc_stage
@@ -959,6 +964,7 @@ if _CUTE_DSL_AVAILABLE:
                             global_col = col0 + local_col
                             if cutlass.const_expr(self.stream_x):
                                 sc0, sc1, sc2, sc3 = ld_v4_f32_keep(
+                                    # pyrefly: ignore[missing-attribute]
                                     I64(mScale.iterator.toint()) + I64(global_col) * 4
                                 )
                             else:
@@ -1172,6 +1178,12 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    VaeGemmResW6Kernel.vae_gemm_res_w6_kernel.set_name_prefix(
+        VaeGemmResW6Kernel.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     # =========================================================================
     # Zero-Reduction 1-Pass CuTe-DSL rstd RMSNorm (D = 2048 FP32 -> FP16)
     # =========================================================================
@@ -1198,7 +1210,7 @@ if _CUTE_DSL_AVAILABLE:
         # Phase 0a (all 256 threads): load 8 constant norm weights once into registers (L1::evict_last).
         col_off_f32 = I64(tidx) * 32  # 8 FP32 = 32 bytes
         col_off_f16 = I64(tidx) * 16  # 8 FP16 = 16 bytes
-        w_base = I64(mW.iterator.toint()) + col_off_f32
+        w_base = I64(mW.iterator.toint()) + col_off_f32  # pyrefly: ignore[missing-attribute]
         w0, w1, w2, w3 = ld_v4_f32_keep(w_base)
         w4, w5, w6, w7 = ld_v4_f32_keep(w_base + 16)
 
@@ -1206,7 +1218,7 @@ if _CUTE_DSL_AVAILABLE:
         if tidx < RSTD_ROWS:
             r_glob = row_base + tidx
             if r_glob < S:
-                ss_base = I64(mPartialSS.iterator.toint())
+                ss_base = I64(mPartialSS.iterator.toint())  # pyrefly: ignore[missing-attribute]
                 ss_stride_bytes = I64(S) * 4
                 acc = F32(0.0)
                 for p in cutlass.range_constexpr(n_parts):
@@ -1220,7 +1232,9 @@ if _CUTE_DSL_AVAILABLE:
 
         cute.arch.barrier()
 
+        # pyrefly: ignore[missing-attribute]
         x_base = I64(mX.iterator.toint()) + I64(row_base) * RSTD_ROW_BYTES_F32 + col_off_f32
+        # pyrefly: ignore[missing-attribute]
         o_base = I64(mOut.iterator.toint()) + I64(row_base) * RSTD_ROW_BYTES_F16 + col_off_f16
 
         if n_rows == RSTD_ROWS:
@@ -1266,16 +1280,10 @@ if _CUTE_DSL_AVAILABLE:
 
 _compiled_gemm: dict[tuple[Any, ...], object] = {}
 _compiled_rstd: dict[tuple[Any, ...], object] = {}
-_vae_gemm_res_w6_failed = False
 
 
 def vae_gemm_res_w6_available() -> bool:
-    return (
-        not _vae_gemm_res_w6_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def vae_gemm_res_w6_shape_ok(in_features: int, out_features: int) -> bool:
@@ -1567,18 +1575,11 @@ if not _custom_ops_registered():
         scale: torch.Tensor,
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        global _vae_gemm_res_w6_failed
         static_ok = _static_supports_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual)
-        if static_ok and not _vae_gemm_res_w6_failed:
-            try:
-                x1, ss = run_vae_gemm_res_ss_w6(
-                    inp, weight, bias, scale, residual, emit_sum_sq=True
-                )
-                assert ss is not None
-                return x1, ss
-            except Exception as exc:
-                _vae_gemm_res_w6_failed = True
-                logger.warning("vae_gemm_res_ss_w6 failed; using eager fallback: %s", exc)
+        if static_ok:
+            x1, ss = run_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual, emit_sum_sq=True)
+            assert ss is not None
+            return x1, ss
         x1 = _fallback_gemm_res(inp, weight, bias, scale, residual)
         d_out = x1.shape[-1]
         ss_1 = x1.reshape(-1, d_out).float().pow(2).sum(dim=-1).unsqueeze(0).contiguous()

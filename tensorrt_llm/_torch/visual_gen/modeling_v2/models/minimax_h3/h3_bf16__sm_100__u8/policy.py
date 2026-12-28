@@ -12,10 +12,8 @@ CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
 
 TARGET_POLICY = H3TargetPolicy(
     name="h3_bf16__sm_100__u8",
-    seg1_lut_v8_path=CONFIGS_DIR / "seg1_lut_v8.json",
     seg1_lut_v9_path=CONFIGS_DIR / "seg1_lut_v9.json",
     cublaslt_pin_config_path=CONFIGS_DIR / "cublaslt_pinned_bf16_config.json",
-    default_seg1_lut_v8=True,
     default_seg1_lut_v9=True,
     default_cublaslt_pin_down=True,
     default_cublaslt_pin_out=True,

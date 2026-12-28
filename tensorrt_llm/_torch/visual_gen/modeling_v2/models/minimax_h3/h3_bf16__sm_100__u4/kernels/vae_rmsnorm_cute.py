@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """SM100 Blackwell CuTe-DSL 256-bit 1-warp RMSNorm & Scaled-Residual kernels for MiniMax-H3 Video VAE.
 
 Implements four zero-SMEM, zero-barrier, 256-bit vector I/O kernels for the Video VAE ViT width
@@ -37,7 +39,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from .fused_vae import (
+from ...kernels.fused_vae_extra import (
     apply_vae_rmsnorm_fp16,
     apply_vae_scale_resid_add,
     apply_vae_scale_resid_rmsnorm_fp16_fast,
@@ -49,6 +51,11 @@ _ROW_BYTES_F16 = VAE_RMSNORM_CUTE_DIM * 2
 _RMSNORM_IMPL_ENV = "TRTLLM_H3_VAE_RMSNORM_IMPL"
 
 _CUTE_DSL_AVAILABLE = False
+BFloat16 = None
+Float16 = None
+Float32 = None
+cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cuda.bindings.driver as cuda
@@ -66,7 +73,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if (
+    _CUTE_DSL_AVAILABLE
+    and BFloat16 is not None
+    and Float16 is not None
+    and Float32 is not None
+    and cute is not None
+    and dsl_user_op is not None
+):
     _BF16 = BFloat16
     _F16 = Float16
     _F32 = Float32
@@ -377,9 +391,20 @@ if _CUTE_DSL_AVAILABLE:
             if row < rows:
                 r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
                 r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p, a_p = mX.iterator.toint() + r_f32, mA.iterator.toint() + r_f16
-                x1_p, m_p = mX1.iterator.toint() + r_f32, mM.iterator.toint() + r_f16
-                s_p, w_p = mScale.iterator.toint(), mW.iterator.toint()
+
+                x_p, a_p = (
+                    mX.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
+                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+
+                x1_p, m_p = (
+                    mX1.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
+                    mM.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+                s_p, w_p = (
+                    mScale.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                    mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                )
                 s00 = Float32(0.0)
                 s01 = Float32(0.0)
                 s10 = Float32(0.0)
@@ -431,6 +456,12 @@ if _CUTE_DSL_AVAILABLE:
                     else:
                         _st_v4_normal(m_p + off_f16, mv)
 
+    VaeScaleResRmsNormFp32Res1Warp._kernel.set_name_prefix(
+        VaeScaleResRmsNormFp32Res1Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class VaeScaleResRmsNormFp16Res1Warp:
         """256-bit 1-warp/row fused ``x1 = x + a * scale`` (FP16) + RMSNorm -> FP16 (D=2048)."""
 
@@ -475,9 +506,20 @@ if _CUTE_DSL_AVAILABLE:
             row = bidx * Int32(4) + warp
             if row < rows:
                 r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p, a_p = mX.iterator.toint() + r_f16, mA.iterator.toint() + r_f16
-                x1_p, m_p = mX1.iterator.toint() + r_f16, mM.iterator.toint() + r_f16
-                s_p, w_p = mScale.iterator.toint(), mW.iterator.toint()
+
+                x_p, a_p = (
+                    mX.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+
+                x1_p, m_p = (
+                    mX1.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                    mM.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+                s_p, w_p = (
+                    mScale.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                    mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
+                )
                 s00 = Float32(0.0)
                 s01 = Float32(0.0)
                 s10 = Float32(0.0)
@@ -547,6 +589,12 @@ if _CUTE_DSL_AVAILABLE:
                     else:
                         _st_v8_normal(m_p + off_f16, mv)
 
+    VaeScaleResRmsNormFp16Res1Warp._kernel.set_name_prefix(
+        VaeScaleResRmsNormFp16Res1Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class VaeRmsNormFp32ToFp16_1Warp:
         """256-bit 1-warp/row single-pass FP32 -> FP16 RMSNorm (Block-0, D=2048)."""
 
@@ -586,9 +634,9 @@ if _CUTE_DSL_AVAILABLE:
             if row < rows:
                 r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
                 r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p = mX.iterator.toint() + r_f32
-                m_p = mM.iterator.toint() + r_f16
-                w_p = mW.iterator.toint()
+                x_p = mX.iterator.toint() + r_f32  # pyrefly: ignore[missing-attribute]
+                m_p = mM.iterator.toint() + r_f16  # pyrefly: ignore[missing-attribute]
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 s00 = Float32(0.0)
                 s01 = Float32(0.0)
                 s10 = Float32(0.0)
@@ -629,6 +677,12 @@ if _CUTE_DSL_AVAILABLE:
                     else:
                         _st_v4_normal(m_p + off_f16, mv)
 
+    VaeRmsNormFp32ToFp16_1Warp._kernel.set_name_prefix(
+        VaeRmsNormFp32ToFp16_1Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     class VaeScaleResAddFp32_1Warp:
         """256-bit 1-warp/row single-pass FP32 scaled residual ``x + a * scale`` (Block-35, D=2048)."""
 
@@ -668,9 +722,13 @@ if _CUTE_DSL_AVAILABLE:
             if row < rows:
                 r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
                 r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p, a_p = mX.iterator.toint() + r_f32, mA.iterator.toint() + r_f16
-                x1_p = mX1.iterator.toint() + r_f32
-                s_p = mScale.iterator.toint()
+
+                x_p, a_p = (
+                    mX.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
+                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+                x1_p = mX1.iterator.toint() + r_f32  # pyrefly: ignore[missing-attribute]
+                s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c in cutlass.range_constexpr(8):
                     off_f32 = Int64(c * 1024 + lane * 32)
                     off_f16 = Int64(c * 512 + lane * 16)
@@ -690,6 +748,12 @@ if _CUTE_DSL_AVAILABLE:
                         _st_v8_ef(x1_p + off_f32, yu)
                     else:
                         _st_v8_normal(x1_p + off_f32, yu)
+
+    VaeScaleResAddFp32_1Warp._kernel.set_name_prefix(
+        VaeScaleResAddFp32_1Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaeScaleResRmsNormFp32Res2Warp:
         """256-bit 2-warp/row fused ``x1 = x + a * scale`` (FP32) + RMSNorm -> FP16 (D=2048).
@@ -750,9 +814,13 @@ if _CUTE_DSL_AVAILABLE:
             if row < rows:
                 r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
                 r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p, a_p = mX.iterator.toint() + r_f32, mA.iterator.toint() + r_f16
-                x1_p = mX1.iterator.toint() + r_f32
-                s_p = mScale.iterator.toint()
+
+                x_p, a_p = (
+                    mX.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
+                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+                x1_p = mX1.iterator.toint() + r_f32  # pyrefly: ignore[missing-attribute]
+                s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 s00 = Float32(0.0)
                 s01 = Float32(0.0)
                 s10 = Float32(0.0)
@@ -810,8 +878,10 @@ if _CUTE_DSL_AVAILABLE:
                     tot * Float32(1.0 / VAE_RMSNORM_CUTE_DIM) + eps, fastmath=True
                 )
                 rs2 = (rstd, rstd)
-                m_p = mM.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
-                w_p = mW.iterator.toint()
+                m_p = mM.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    row
+                ) * Int64(_ROW_BYTES_F16)
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c2 in cutlass.range_constexpr(2):
                     off2_f16 = Int64(c2 * 2048 + tid_in_row * 32)
                     off2_f32 = Int64(c2 * 4096 + tid_in_row * 64)
@@ -832,6 +902,12 @@ if _CUTE_DSL_AVAILABLE:
                         _st_v8_ef(m_p + off2_f16, mv)
                     else:
                         _st_v8_normal(m_p + off2_f16, mv)
+
+    VaeScaleResRmsNormFp32Res2Warp._kernel.set_name_prefix(
+        VaeScaleResRmsNormFp32Res2Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaeScaleResRmsNorm16bRes2Warp:
         """256-bit 2-warp/row fused ``x1 = x + a * scale`` (FP16 or BF16 residual) + RMSNorm -> FP16."""
@@ -887,9 +963,12 @@ if _CUTE_DSL_AVAILABLE:
             ss = Float32(0.0)
             if row < rows:
                 r_16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p, a_p = mX.iterator.toint() + r_16, mA.iterator.toint() + r_16
-                x1_p = mX1.iterator.toint() + r_16
-                s_p = mScale.iterator.toint()
+                x_p, a_p = (
+                    mX.iterator.toint() + r_16,  # pyrefly: ignore[missing-attribute]
+                    mA.iterator.toint() + r_16,  # pyrefly: ignore[missing-attribute]
+                )
+                x1_p = mX1.iterator.toint() + r_16  # pyrefly: ignore[missing-attribute]
+                s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 s00 = Float32(0.0)
                 s01 = Float32(0.0)
                 s10 = Float32(0.0)
@@ -956,8 +1035,10 @@ if _CUTE_DSL_AVAILABLE:
                     tot * Float32(1.0 / VAE_RMSNORM_CUTE_DIM) + eps, fastmath=True
                 )
                 rs2 = (rstd, rstd)
-                m_p = mM.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
-                w_p = mW.iterator.toint()
+                m_p = mM.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    row
+                ) * Int64(_ROW_BYTES_F16)
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c2 in cutlass.range_constexpr(2):
                     off2_16 = Int64(c2 * 2048 + tid_in_row * 32)
                     off2_32 = Int64(c2 * 4096 + tid_in_row * 64)
@@ -978,6 +1059,12 @@ if _CUTE_DSL_AVAILABLE:
                         _st_v8_ef(m_p + off2_16, mv)
                     else:
                         _st_v8_normal(m_p + off2_16, mv)
+
+    VaeScaleResRmsNorm16bRes2Warp._kernel.set_name_prefix(
+        VaeScaleResRmsNorm16bRes2Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaeRmsNorm2Warp:
         """256-bit 2-warp/row single-pass FP32/BF16 -> FP16 RMSNorm (Block-0, D=2048)."""
@@ -1031,7 +1118,9 @@ if _CUTE_DSL_AVAILABLE:
                 s10 = Float32(0.0)
                 s11 = Float32(0.0)
                 if cutlass.const_expr(self.in_dtype == "fp32"):
-                    x_p = mX.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F32)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        row
+                    ) * Int64(_ROW_BYTES_F32)
                     for c in cutlass.range_constexpr(2):
                         off_32 = Int64(c * 4096 + tid_in_row * 64)
                         xu0 = _ld_v8_nc_ef(x_p + off_32)
@@ -1053,7 +1142,9 @@ if _CUTE_DSL_AVAILABLE:
                             else:
                                 s10, s11 = _fma2(yp, yp, (s10, s11))
                 else:
-                    x_p = mX.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        row
+                    ) * Int64(_ROW_BYTES_F16)
                     for c in cutlass.range_constexpr(2):
                         off_16 = Int64(c * 2048 + tid_in_row * 32)
                         xu = _ld_v8_nc_ef(x_p + off_16)
@@ -1081,8 +1172,10 @@ if _CUTE_DSL_AVAILABLE:
                     tot * Float32(1.0 / VAE_RMSNORM_CUTE_DIM) + eps, fastmath=True
                 )
                 rs2 = (rstd, rstd)
-                m_p = mM.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
-                w_p = mW.iterator.toint()
+                m_p = mM.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    row
+                ) * Int64(_ROW_BYTES_F16)
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c2 in cutlass.range_constexpr(2):
                     off2_16 = Int64(c2 * 2048 + tid_in_row * 32)
                     off2_32 = Int64(c2 * 4096 + tid_in_row * 64)
@@ -1103,6 +1196,12 @@ if _CUTE_DSL_AVAILABLE:
                         _st_v8_ef(m_p + off2_16, mv)
                     else:
                         _st_v8_normal(m_p + off2_16, mv)
+
+    VaeRmsNorm2Warp._kernel.set_name_prefix(
+        VaeRmsNorm2Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaePrologueCatRmsNorm2Warp:
         """Fused Block-0 decoder prologue: ``cat([proj_in, reg_tokens, cls_zero], dim=1)`` + RMSNorm.
@@ -1173,7 +1272,11 @@ if _CUTE_DSL_AVAILABLE:
                 if t < num_patches:
                     in_row = b * num_patches + t
                     if cutlass.const_expr(self.in_dtype == "fp16"):
-                        in_p = mIn.iterator.toint() + Int64(in_row) * Int64(_ROW_BYTES_F16)
+                        in_p = mIn.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                            in_row
+                        ) * Int64(  # pyrefly: ignore[missing-attribute]
+                            _ROW_BYTES_F16
+                        )  # pyrefly: ignore[missing-attribute]
                         for cp in cutlass.range_constexpr(2):
                             off_p16 = Int64(cp * 2048 + tid_in_row * 32)
                             vu = _ld_v8_nc_ef(in_p + off_p16)
@@ -1182,7 +1285,11 @@ if _CUTE_DSL_AVAILABLE:
                                 y_rmem[cp * 16 + 2 * qp] = ypp[0]
                                 y_rmem[cp * 16 + 2 * qp + 1] = ypp[1]
                     else:
-                        in_p = mIn.iterator.toint() + Int64(in_row) * Int64(_ROW_BYTES_F32)
+                        in_p = mIn.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                            in_row
+                        ) * Int64(  # pyrefly: ignore[missing-attribute]
+                            _ROW_BYTES_F32
+                        )  # pyrefly: ignore[missing-attribute]
                         for cp in cutlass.range_constexpr(2):
                             off_p32 = Int64(cp * 4096 + tid_in_row * 64)
                             vu0 = _ld_v8_nc_ef(in_p + off_p32)
@@ -1191,7 +1298,11 @@ if _CUTE_DSL_AVAILABLE:
                                 y_rmem[cp * 16 + qp] = _u32_to_f32(vu0[qp])
                                 y_rmem[cp * 16 + 8 + qp] = _u32_to_f32(vu1[qp])
                 elif t < num_patches + num_reg:
-                    reg_p = mReg.iterator.toint() + Int64(t - num_patches) * Int64(_ROW_BYTES_F32)
+                    reg_p = mReg.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        t - num_patches
+                    ) * Int64(  # pyrefly: ignore[missing-attribute]
+                        _ROW_BYTES_F32
+                    )  # pyrefly: ignore[missing-attribute]
                     for cr in cutlass.range_constexpr(2):
                         off_r32 = Int64(cr * 4096 + tid_in_row * 64)
                         ru0 = _ld_v8_nc_keep(reg_p + off_r32)
@@ -1205,7 +1316,9 @@ if _CUTE_DSL_AVAILABLE:
                 s10 = Float32(0.0)
                 s11 = Float32(0.0)
                 if cutlass.const_expr(self.out_res_dtype == "fp32"):
-                    x_p = mX.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F32)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        row
+                    ) * Int64(_ROW_BYTES_F32)
                     for c in cutlass.range_constexpr(2):
                         off_32 = Int64(c * 4096 + tid_in_row * 64)
                         yu0 = []
@@ -1222,7 +1335,9 @@ if _CUTE_DSL_AVAILABLE:
                             else:
                                 s10, s11 = _fma2(yp, yp, (s10, s11))
                 else:
-                    x_p = mX.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        row
+                    ) * Int64(_ROW_BYTES_F16)
                     for c in cutlass.range_constexpr(2):
                         off_16 = Int64(c * 2048 + tid_in_row * 32)
                         x_pack = []
@@ -1256,8 +1371,10 @@ if _CUTE_DSL_AVAILABLE:
                     tot * Float32(1.0 / VAE_RMSNORM_CUTE_DIM) + eps, fastmath=True
                 )
                 rs2 = (rstd, rstd)
-                m_p = mM.iterator.toint() + Int64(row) * Int64(_ROW_BYTES_F16)
-                w_p = mW.iterator.toint()
+                m_p = mM.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    row
+                ) * Int64(_ROW_BYTES_F16)
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c2 in cutlass.range_constexpr(2):
                     off2_16 = Int64(c2 * 2048 + tid_in_row * 32)
                     off2_32 = Int64(c2 * 4096 + tid_in_row * 64)
@@ -1275,6 +1392,12 @@ if _CUTE_DSL_AVAILABLE:
                         o1 = _mul2(t1, (_u32_to_f32(wu1[2 * q2]), _u32_to_f32(wu1[2 * q2 + 1])))
                         mv.append(_pack_f16x2(o1[0], o1[1]))
                     _st_v8_normal(m_p + off2_16, mv)
+
+    VaePrologueCatRmsNorm2Warp._kernel.set_name_prefix(
+        VaePrologueCatRmsNorm2Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaeScaleResLayerNormFp16_2Warp:
         """Fused Block-35 epilogue: ``x[:, :N] + a[:, :N] * scale`` + LayerNorm -> FP16 ``[B, N, D]``.
@@ -1344,12 +1467,18 @@ if _CUTE_DSL_AVAILABLE:
                 b = out_row // num_patches
                 t = out_row % num_patches
                 in_row = b * total_tokens + t
-                a_p = mA.iterator.toint() + Int64(in_row) * Int64(_ROW_BYTES_F16)
-                s_p = mScale.iterator.toint()
+                a_p = mA.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    in_row
+                ) * Int64(_ROW_BYTES_F16)
+                s_p = mScale.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 m0 = Float32(0.0)
                 m1 = Float32(0.0)
                 if cutlass.const_expr(self.res_dtype == "fp32"):
-                    x_p = mX.iterator.toint() + Int64(in_row) * Int64(_ROW_BYTES_F32)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        in_row
+                    ) * Int64(  # pyrefly: ignore[missing-attribute]
+                        _ROW_BYTES_F32
+                    )  # pyrefly: ignore[missing-attribute]
                     for c in cutlass.range_constexpr(2):
                         off_16 = Int64(c * 2048 + tid_in_row * 32)
                         off_32 = Int64(c * 4096 + tid_in_row * 64)
@@ -1377,7 +1506,11 @@ if _CUTE_DSL_AVAILABLE:
                             y_rmem[c * 16 + 8 + 2 * q + 1] = yp[1]
                             m0, m1 = _add2((m0, m1), yp)
                 else:
-                    x_p = mX.iterator.toint() + Int64(in_row) * Int64(_ROW_BYTES_F16)
+                    x_p = mX.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                        in_row
+                    ) * Int64(  # pyrefly: ignore[missing-attribute]
+                        _ROW_BYTES_F16
+                    )  # pyrefly: ignore[missing-attribute]
                     for c in cutlass.range_constexpr(2):
                         off_16 = Int64(c * 2048 + tid_in_row * 32)
                         off_32 = Int64(c * 4096 + tid_in_row * 64)
@@ -1450,9 +1583,14 @@ if _CUTE_DSL_AVAILABLE:
                 ) * Float32(1.0 / VAE_RMSNORM_CUTE_DIM)
                 rstd = cute.math.rsqrt(var + eps, fastmath=True)
                 rs2 = (rstd, rstd)
-                o_p = mOut.iterator.toint() + Int64(out_row) * Int64(_ROW_BYTES_F16)
-                w_p = mW.iterator.toint()
-                b_p = mB.iterator.toint()
+
+                o_p = mOut.iterator.toint() + Int64(  # pyrefly: ignore[missing-attribute]
+                    out_row
+                ) * Int64(  # pyrefly: ignore[missing-attribute]
+                    _ROW_BYTES_F16
+                )  # pyrefly: ignore[missing-attribute]
+                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                b_p = mB.iterator.toint()  # pyrefly: ignore[missing-attribute]
                 for c2 in cutlass.range_constexpr(2):
                     off2_16 = Int64(c2 * 2048 + tid_in_row * 32)
                     off2_32 = Int64(c2 * 4096 + tid_in_row * 64)
@@ -1490,6 +1628,12 @@ if _CUTE_DSL_AVAILABLE:
                             )
                             mv.append(_pack_f16x2(o0[0], o0[1]))
                     _st_v8_normal(o_p + off2_16, mv)
+
+    VaeScaleResLayerNormFp16_2Warp._kernel.set_name_prefix(
+        VaeScaleResLayerNormFp16_2Warp.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     class VaeUnpatchifyFp16_256b:
         """Destination-coalesced 256-bit CuTe-DSL unpatchify + optional kept-frame slice.
@@ -1571,8 +1715,23 @@ if _CUTE_DSL_AVAILABLE:
                     ((((b * num_frames + f) * height + h) * width + w) * out_channels + c) * patch_t
                     + ti
                 ) * patch_h + hi
-                v = _ld_v8_nc_ef(mSrc.iterator.toint() + Int64(src_vec) * Int64(32))
-                _st_v8_normal(mDst.iterator.toint() + Int64(vec_idx) * Int64(32), v)
+
+                v = _ld_v8_nc_ef(
+                    mSrc.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                    + Int64(src_vec) * Int64(32)  # pyrefly: ignore[missing-attribute]
+                )  # pyrefly: ignore[missing-attribute]
+
+                _st_v8_normal(
+                    mDst.iterator.toint()  # pyrefly: ignore[missing-attribute]
+                    + Int64(vec_idx) * Int64(32),  # pyrefly: ignore[missing-attribute]
+                    v,
+                )  # pyrefly: ignore[missing-attribute]
+
+    VaeUnpatchifyFp16_256b._kernel.set_name_prefix(
+        VaeUnpatchifyFp16_256b.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
 
 _COMPILED_SCALE_RES_RMSNORM: dict[tuple[int, str, str], Any] = {}
@@ -1581,7 +1740,6 @@ _COMPILED_SCALE_RES_ADD: dict[int, Any] = {}
 _COMPILED_PROLOGUE: dict[tuple[int, str, str], Any] = {}
 _COMPILED_EPILOGUE_LN: dict[tuple[int, str, bool], Any] = {}
 _COMPILED_UNPATCHIFY: dict[int, Any] = {}
-_VAE_RMSNORM_CUTE_FAILED = False
 _SM_IS_SM100_PLUS: bool | None = None
 
 
@@ -1596,7 +1754,7 @@ def _resolve_rmsnorm_impl(impl: str | None = None) -> str:
 def vae_rmsnorm_cute_available() -> bool:
     """Return whether the SM100+ CuTe-DSL 256-bit Video VAE RMSNorm/Epilogue kernels are available."""
     global _SM_IS_SM100_PLUS
-    if _VAE_RMSNORM_CUTE_FAILED or not _CUTE_DSL_AVAILABLE:
+    if not _CUTE_DSL_AVAILABLE:
         return False
     if _SM_IS_SM100_PLUS is None:
         _SM_IS_SM100_PLUS = bool(torch.cuda.is_available() and get_sm_version() >= 100)
@@ -1891,28 +2049,23 @@ def _get_compiled_unpatchify(dev_idx: int):
 
 def warmup_vae_rmsnorm_cute(device: torch.device) -> None:
     """Pre-compile all SM100 CuTe-DSL 256-bit Video VAE RMSNorm / prologue / epilogue kernels."""
-    global _VAE_RMSNORM_CUTE_FAILED
     if not vae_rmsnorm_cute_available():
         return
     if torch.cuda.is_current_stream_capturing():
         return
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    try:
-        impl = _resolve_rmsnorm_impl()
-        _get_compiled_scale_res_rmsnorm(dev_idx, "fp32", impl=impl)
-        _get_compiled_scale_res_rmsnorm(dev_idx, "fp16", impl=impl)
-        _get_compiled_scale_res_rmsnorm(dev_idx, "bf16", impl="2warp")
-        _get_compiled_rmsnorm(dev_idx, "fp32", impl=impl)
-        _get_compiled_scale_res_add(dev_idx)
-        _get_compiled_prologue(dev_idx, "fp16", "fp32")
-        _get_compiled_prologue(dev_idx, "fp32", "fp32")
-        _get_compiled_prologue(dev_idx, "fp16", "bf16")
-        _get_compiled_epilogue_ln(dev_idx, "fp32", False)
-        _get_compiled_epilogue_ln(dev_idx, "bf16", False)
-        _get_compiled_unpatchify(dev_idx)
-    except Exception as exc:  # noqa: BLE001
-        _VAE_RMSNORM_CUTE_FAILED = True
-        logger.warning(f"H3VaeRmsNormCute warmup failed; falling back to Triton: {exc}")
+    impl = _resolve_rmsnorm_impl()
+    _get_compiled_scale_res_rmsnorm(dev_idx, "fp32", impl=impl)
+    _get_compiled_scale_res_rmsnorm(dev_idx, "fp16", impl=impl)
+    _get_compiled_scale_res_rmsnorm(dev_idx, "bf16", impl="2warp")
+    _get_compiled_rmsnorm(dev_idx, "fp32", impl=impl)
+    _get_compiled_scale_res_add(dev_idx)
+    _get_compiled_prologue(dev_idx, "fp16", "fp32")
+    _get_compiled_prologue(dev_idx, "fp32", "fp32")
+    _get_compiled_prologue(dev_idx, "fp16", "bf16")
+    _get_compiled_epilogue_ln(dev_idx, "fp32", False)
+    _get_compiled_epilogue_ln(dev_idx, "bf16", False)
+    _get_compiled_unpatchify(dev_idx)
 
 
 # Static Dynamo-safe precondition checks (no data_ptr() / stream-capturing calls here!).
@@ -2129,7 +2282,6 @@ def vae_scale_res_rmsnorm_cute(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SM100 CuTe-DSL 256-bit fused ``x + a * scale`` + FP16 RMSNorm (CUDA-graph safe)."""
-    global _VAE_RMSNORM_CUTE_FAILED
     if x.numel() == 0:
         return torch.empty_like(x), torch.empty_like(x, dtype=torch.float16)
 
@@ -2141,8 +2293,7 @@ def vae_scale_res_rmsnorm_cute(
     key = (int(dev_idx), res_dtype, eff_impl)
 
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.shape[-1] == VAE_RMSNORM_CUTE_DIM
         and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and a.dtype == torch.float16
@@ -2151,23 +2302,17 @@ def vae_scale_res_rmsnorm_cute(
         and get_sm_version() >= 100
         and (key in _COMPILED_SCALE_RES_RMSNORM or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
-            x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
-            a_2d = _ensure_aligned_32(a.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
-            s_1d = _ensure_aligned_32(scale)
-            w_1d = _ensure_aligned_32(weight)
-            x1_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=x.dtype, device=dev)
-            m_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float16, device=dev)
-            fn = _get_compiled_scale_res_rmsnorm(dev_idx, res_dtype, impl=eff_impl)
-            with torch.cuda.device(dev):
-                fn(x_2d, a_2d, s_1d, w_1d, x1_2d, m_2d, float(eps))
-            return x1_2d.reshape(orig_shape), m_2d.reshape(orig_shape)
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(
-                f"H3VaeRmsNormCute scale_res_rmsnorm failed; falling back to Triton: {exc}"
-            )
+        m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
+        x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
+        a_2d = _ensure_aligned_32(a.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
+        s_1d = _ensure_aligned_32(scale)
+        w_1d = _ensure_aligned_32(weight)
+        x1_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=x.dtype, device=dev)
+        m_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float16, device=dev)
+        fn = _get_compiled_scale_res_rmsnorm(dev_idx, res_dtype, impl=eff_impl)
+        with torch.cuda.device(dev):
+            fn(x_2d, a_2d, s_1d, w_1d, x1_2d, m_2d, float(eps))
+        return x1_2d.reshape(orig_shape), m_2d.reshape(orig_shape)
 
     return apply_vae_scale_resid_rmsnorm_fp16_fast(x, a, scale, weight, eps)
 
@@ -2195,7 +2340,6 @@ def vae_rmsnorm_cute(
     eps: float,
 ) -> torch.Tensor:
     """SM100 CuTe-DSL 256-bit single-pass FP32/BF16/FP16 -> FP16 RMSNorm (CUDA-graph safe)."""
-    global _VAE_RMSNORM_CUTE_FAILED
     if x.numel() == 0:
         return torch.empty_like(x, dtype=torch.float16)
 
@@ -2207,26 +2351,21 @@ def vae_rmsnorm_cute(
     key = (int(dev_idx), in_dtype, eff_impl)
 
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.shape[-1] == VAE_RMSNORM_CUTE_DIM
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and weight.dtype == torch.float32
         and get_sm_version() >= 100
         and (key in _COMPILED_RMSNORM or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
-            x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
-            w_1d = _ensure_aligned_32(weight)
-            m_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float16, device=dev)
-            fn = _get_compiled_rmsnorm(dev_idx, in_dtype, impl=eff_impl)
-            with torch.cuda.device(dev):
-                fn(x_2d, w_1d, m_2d, float(eps))
-            return m_2d.reshape(orig_shape)
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(f"H3VaeRmsNormCute rmsnorm failed; falling back to Triton: {exc}")
+        m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
+        x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
+        w_1d = _ensure_aligned_32(weight)
+        m_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float16, device=dev)
+        fn = _get_compiled_rmsnorm(dev_idx, in_dtype, impl=eff_impl)
+        with torch.cuda.device(dev):
+            fn(x_2d, w_1d, m_2d, float(eps))
+        return m_2d.reshape(orig_shape)
 
     return apply_vae_rmsnorm_fp16(x, weight, eps)
 
@@ -2252,7 +2391,6 @@ def vae_scale_res_add_cute(
     scale: torch.Tensor,
 ) -> torch.Tensor:
     """SM100 CuTe-DSL 256-bit FP32 scaled residual ``x + a * scale`` (CUDA-graph safe)."""
-    global _VAE_RMSNORM_CUTE_FAILED
     if x.numel() == 0:
         return torch.empty_like(x)
 
@@ -2261,8 +2399,7 @@ def vae_scale_res_add_cute(
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
 
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.shape[-1] == VAE_RMSNORM_CUTE_DIM
         and x.dtype == torch.float32
         and a.dtype == torch.float16
@@ -2272,19 +2409,15 @@ def vae_scale_res_add_cute(
             int(dev_idx) in _COMPILED_SCALE_RES_ADD or not torch.cuda.is_current_stream_capturing()
         )
     ):
-        try:
-            m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
-            x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
-            a_2d = _ensure_aligned_32(a.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
-            s_1d = _ensure_aligned_32(scale)
-            x1_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float32, device=dev)
-            fn = _get_compiled_scale_res_add(dev_idx)
-            with torch.cuda.device(dev):
-                fn(x_2d, a_2d, s_1d, x1_2d)
-            return x1_2d.reshape(orig_shape)
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(f"H3VaeRmsNormCute scale_res_add failed; falling back to Triton: {exc}")
+        m_rows = x.numel() // VAE_RMSNORM_CUTE_DIM
+        x_2d = _ensure_aligned_32(x.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
+        a_2d = _ensure_aligned_32(a.reshape(m_rows, VAE_RMSNORM_CUTE_DIM))
+        s_1d = _ensure_aligned_32(scale)
+        x1_2d = torch.empty((m_rows, VAE_RMSNORM_CUTE_DIM), dtype=torch.float32, device=dev)
+        fn = _get_compiled_scale_res_add(dev_idx)
+        with torch.cuda.device(dev):
+            fn(x_2d, a_2d, s_1d, x1_2d)
+        return x1_2d.reshape(orig_shape)
 
     return apply_vae_scale_resid_add(x, a, scale)
 
@@ -2331,7 +2464,6 @@ def vae_prologue_cat_rmsnorm_cute(
     use_bf16_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Block-0 decoder prologue: ``cat([proj_in, reg_tokens, cls_zero])`` + RMSNorm."""
-    global _VAE_RMSNORM_CUTE_FAILED
     out_res_dtype = torch.bfloat16 if use_bf16_residual else torch.float32
     batch_size, num_patches, dim = proj_in_out.shape
     num_reg = int(reg_tokens.shape[1])
@@ -2349,8 +2481,7 @@ def vae_prologue_cat_rmsnorm_cute(
     ckey = (int(dev_idx), in_key, out_key)
 
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and dim == VAE_RMSNORM_CUTE_DIM
         and proj_in_out.dtype in (torch.float16, torch.float32)
         and reg_tokens.dtype == torch.float32
@@ -2358,33 +2489,29 @@ def vae_prologue_cat_rmsnorm_cute(
         and get_sm_version() >= 100
         and (ckey in _COMPILED_PROLOGUE or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            in_2d = _ensure_aligned_32(proj_in_out.reshape(batch_size * num_patches, dim))
-            reg_2d = _ensure_aligned_32(reg_tokens.reshape(num_reg, dim))
-            w_1d = _ensure_aligned_32(weight)
-            total_rows = batch_size * total_tokens
-            x_2d = torch.empty((total_rows, dim), dtype=out_res_dtype, device=dev)
-            m_2d = torch.empty((total_rows, dim), dtype=torch.float16, device=dev)
-            fn = _get_compiled_prologue(dev_idx, in_key, out_key)
-            with torch.cuda.device(dev):
-                fn(
-                    in_2d,
-                    reg_2d,
-                    w_1d,
-                    x_2d,
-                    m_2d,
-                    int(num_patches),
-                    int(num_reg),
-                    int(total_tokens),
-                    float(eps),
-                )
-            return (
-                x_2d.reshape(batch_size, total_tokens, dim),
-                m_2d.reshape(batch_size, total_tokens, dim),
+        in_2d = _ensure_aligned_32(proj_in_out.reshape(batch_size * num_patches, dim))
+        reg_2d = _ensure_aligned_32(reg_tokens.reshape(num_reg, dim))
+        w_1d = _ensure_aligned_32(weight)
+        total_rows = batch_size * total_tokens
+        x_2d = torch.empty((total_rows, dim), dtype=out_res_dtype, device=dev)
+        m_2d = torch.empty((total_rows, dim), dtype=torch.float16, device=dev)
+        fn = _get_compiled_prologue(dev_idx, in_key, out_key)
+        with torch.cuda.device(dev):
+            fn(
+                in_2d,
+                reg_2d,
+                w_1d,
+                x_2d,
+                m_2d,
+                int(num_patches),
+                int(num_reg),
+                int(total_tokens),
+                float(eps),
             )
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(f"H3VaeRmsNormCute prologue failed; falling back to PyTorch: {exc}")
+        return (
+            x_2d.reshape(batch_size, total_tokens, dim),
+            m_2d.reshape(batch_size, total_tokens, dim),
+        )
 
     return _fallback_prologue_cat_rmsnorm(proj_in_out, reg_tokens, weight, eps, out_res_dtype)
 
@@ -2442,7 +2569,6 @@ def vae_scale_res_layernorm_fp16_cute(
     num_patches: int,
 ) -> torch.Tensor:
     """Fused Block-35 epilogue: ``x[:, :N] + a[:, :N] * scale`` + LayerNorm -> FP16 ``[B, N, D]``."""
-    global _VAE_RMSNORM_CUTE_FAILED
     batch_size, total_tokens, dim = x.shape
     n_keep = int(num_patches)
     if batch_size == 0 or n_keep == 0:
@@ -2455,8 +2581,7 @@ def vae_scale_res_layernorm_fp16_cute(
     ckey = (int(dev_idx), res_key, bool(has_affine))
 
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and dim == VAE_RMSNORM_CUTE_DIM
         and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and a.dtype == torch.float16
@@ -2465,32 +2590,28 @@ def vae_scale_res_layernorm_fp16_cute(
         and get_sm_version() >= 100
         and (ckey in _COMPILED_EPILOGUE_LN or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            in_rows = batch_size * total_tokens
-            out_rows = batch_size * n_keep
-            x_2d = _ensure_aligned_32(x.reshape(in_rows, dim))
-            a_2d = _ensure_aligned_32(a.reshape(in_rows, dim))
-            s_1d = _ensure_aligned_32(scale)
-            w_1d = _ensure_aligned_32(weight) if has_affine else s_1d
-            b_1d = _ensure_aligned_32(bias) if has_affine else s_1d
-            out_2d = torch.empty((out_rows, dim), dtype=torch.float16, device=dev)
-            fn = _get_compiled_epilogue_ln(dev_idx, res_key, has_affine)
-            with torch.cuda.device(dev):
-                fn(
-                    x_2d,
-                    a_2d,
-                    s_1d,
-                    w_1d,
-                    b_1d,
-                    out_2d,
-                    int(n_keep),
-                    int(total_tokens),
-                    float(eps),
-                )
-            return out_2d.reshape(batch_size, n_keep, dim)
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(f"H3VaeRmsNormCute epilogue_ln failed; falling back to PyTorch: {exc}")
+        in_rows = batch_size * total_tokens
+        out_rows = batch_size * n_keep
+        x_2d = _ensure_aligned_32(x.reshape(in_rows, dim))
+        a_2d = _ensure_aligned_32(a.reshape(in_rows, dim))
+        s_1d = _ensure_aligned_32(scale)
+        w_1d = _ensure_aligned_32(weight) if has_affine else s_1d
+        b_1d = _ensure_aligned_32(bias) if has_affine else s_1d
+        out_2d = torch.empty((out_rows, dim), dtype=torch.float16, device=dev)
+        fn = _get_compiled_epilogue_ln(dev_idx, res_key, has_affine)
+        with torch.cuda.device(dev):
+            fn(
+                x_2d,
+                a_2d,
+                s_1d,
+                w_1d,
+                b_1d,
+                out_2d,
+                int(n_keep),
+                int(total_tokens),
+                float(eps),
+            )
+        return out_2d.reshape(batch_size, n_keep, dim)
 
     return _fallback_scale_res_layernorm_fp16(x, a, scale, weight, bias, eps, n_keep)
 
@@ -2564,7 +2685,6 @@ def vae_unpatchify_fp16_cute(
     t_count: int,
 ) -> torch.Tensor:
     """256-bit destination-coalesced unpatchify + optional kept-frame extraction (pw == 16)."""
-    global _VAE_RMSNORM_CUTE_FAILED
     batch_size = int(x.shape[0])
     if batch_size == 0 or t_count <= 0:
         return torch.empty(
@@ -2582,50 +2702,39 @@ def vae_unpatchify_fp16_cute(
     dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     if (
-        not _VAE_RMSNORM_CUTE_FAILED
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and x.dtype == torch.float16
         and int(patch_size_w) == 16
         and get_sm_version() >= 100
         and (int(dev_idx) in _COMPILED_UNPATCHIFY or not torch.cuda.is_current_stream_capturing())
     ):
-        try:
-            n_src_vec = (
-                batch_size
-                * num_frames
-                * height
-                * width
-                * out_channels
-                * patch_size_t
-                * patch_size_h
+        n_src_vec = (
+            batch_size * num_frames * height * width * out_channels * patch_size_t * patch_size_h
+        )
+        n_dst_vec = batch_size * out_channels * t_count * height * patch_size_h * width
+        src_2d = _ensure_aligned_32(x.reshape(n_src_vec, 16))
+        dst_2d = torch.empty((n_dst_vec, 16), dtype=torch.float16, device=dev)
+        fn = _get_compiled_unpatchify(dev_idx)
+        with torch.cuda.device(dev):
+            fn(
+                src_2d,
+                dst_2d,
+                int(num_frames),
+                int(height),
+                int(width),
+                int(out_channels),
+                int(patch_size_t),
+                int(patch_size_h),
+                int(t_start),
+                int(t_count),
             )
-            n_dst_vec = batch_size * out_channels * t_count * height * patch_size_h * width
-            src_2d = _ensure_aligned_32(x.reshape(n_src_vec, 16))
-            dst_2d = torch.empty((n_dst_vec, 16), dtype=torch.float16, device=dev)
-            fn = _get_compiled_unpatchify(dev_idx)
-            with torch.cuda.device(dev):
-                fn(
-                    src_2d,
-                    dst_2d,
-                    int(num_frames),
-                    int(height),
-                    int(width),
-                    int(out_channels),
-                    int(patch_size_t),
-                    int(patch_size_h),
-                    int(t_start),
-                    int(t_count),
-                )
-            return dst_2d.reshape(
-                batch_size,
-                out_channels,
-                t_count,
-                height * patch_size_h,
-                width * patch_size_w,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _VAE_RMSNORM_CUTE_FAILED = True
-            logger.warning(f"H3VaeRmsNormCute unpatchify failed; falling back to PyTorch: {exc}")
+        return dst_2d.reshape(
+            batch_size,
+            out_channels,
+            t_count,
+            height * patch_size_h,
+            width * patch_size_w,
+        )
 
     return _fallback_unpatchify_fp16(
         x,

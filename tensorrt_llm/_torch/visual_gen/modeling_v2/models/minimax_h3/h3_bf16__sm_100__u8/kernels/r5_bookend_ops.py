@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Round-5 PRE optimization helpers for MiniMax-H3 (policy-gated behind ``H3TargetPolicy.default_r5_pre_opt``).
 
 Active helpers retained for ``H3Bf16Sm100U8Pipeline`` (strictly OFF under ``DEFAULT_TARGET_POLICY``):
@@ -153,7 +155,7 @@ def prewarm_r5_pre_pools(device: torch.device) -> dict[str, int]:
             stats["pinned_bytes"] = pin_bytes
             del pin_buf
             try:
-                from .sdpa_flashinfer_cute import _get_or_alloc_workspace
+                from ...kernels.sdpa_flashinfer_cute import _get_or_alloc_workspace
 
                 _get_or_alloc_workspace(device)
                 stats["fi_workspace_warmed"] = 1

@@ -12,9 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MiniMax-H3 SM 100 / SM 103 2-CTA CuTe-DSL dense attention op, dispatch, and cache (combine-v7b2).
+"""MiniMax-H3 SM 100 / SM 103 2-CTA CuTe-DSL dense attention op, dispatch, and cache .
 
-Winning combine-v7b2 defaults (backed by 8xGB200 probe_v7b_dist_v5.json):
+Default defaults :
   H3_ENABLE_PR24441_2CTA_ATTN=1|0      Master gate (default 1 — active on FLASHINFER/CUTEDSL recipes).
   H3_PR24441_CE_OVERLAP=1|0            Enable 5+2 Copy-Engine P2P overlap on uniform path (default 1).
   H3_PR24441_CE_TAIL_HEADS=1|2|3       Trailing heads computed during CE overlap (default 2 -> 5+2).

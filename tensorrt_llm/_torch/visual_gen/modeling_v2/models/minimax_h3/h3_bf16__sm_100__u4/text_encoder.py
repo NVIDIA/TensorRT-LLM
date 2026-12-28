@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +25,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.logger import logger
 
-from ...h3_pipeline.ops.text_attention import text_causal_attention
-from ...h3_pipeline.ops.text_qk_norm_rope import text_qk_norm_rope
-from ..components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
+from ..ops.text_attention import text_causal_attention
+from ..ops.text_qk_norm_rope import text_qk_norm_rope
 from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
+from .components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
 
 _TEXT_ENCODER_GRAPH_BUCKETS = (64, 128, 256, 512)
 _TP1_COMPILE_MIN_SEQ = 2
@@ -44,26 +43,6 @@ _TP1_GRAPH_OFF_COMPILE_OPTIONS: dict[str, Any] = {
     "cpp_wrapper": True,
     "emulate_precision_casts": True,
 }
-_MULTIMEM_NUM_SLOTS = 3
-_DEFAULT_MULTIMEM_MAX_TOKENS = 2048
-_MULTIMEM_ALIGN_BYTES = 16
-
-
-def _env_flag(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
 
 
 def _select_graph_bucket(seq_len: int) -> int | None:
@@ -73,518 +52,13 @@ def _select_graph_bucket(seq_len: int) -> int | None:
     return None
 
 
-def _agree_group_ok(
-    pg: dist.ProcessGroup,
-    local_ok: bool,
-    device: torch.device,
-) -> bool:
-    """Return True iff every rank in ``pg`` reports ``local_ok=True``."""
-    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=pg)
-    return int(flag.item()) == 1
-
-
-class _SymmMemMultimemAllReducer:
-    """Persistent MNNVL SHARP ``symm_mem`` multimem all-reduce helper for TE4.
-
-    Replaces the 101x NCCL RING BF16 all-reduces in ``MiniMaxH3TensorParallelTextEncoder``
-    with ``torch.ops.symm_mem.multimem_one_shot_all_reduce`` (or ``multimem_all_reduce_``)
-    backed by 3 persistent rendezvoused scratch slots so consecutive calls and back-to-back
-    CUDA-graph replays never race on the same slot.
-
-    Falls back deterministically (with cross-rank agreement) to ``dist.all_reduce`` whenever
-    NVLS/SHARP multimem is unavailable, disabled, oversized, unaligned, or unsupported on
-    the active process group / device / dtype.
-    """
-
-    def __init__(
-        self,
-        pg: dist.ProcessGroup | None,
-        *,
-        hidden_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        max_tokens: int | None = None,
-        buckets: tuple[int, ...] = _TEXT_ENCODER_GRAPH_BUCKETS,
-    ) -> None:
-        self.pg = pg
-        self.hidden_size = int(hidden_size)
-        self.dtype = dtype
-        self.device = torch.device(device)
-        self.buckets = tuple(sorted(int(b) for b in buckets))
-        default_max = max(_DEFAULT_MULTIMEM_MAX_TOKENS, max(self.buckets, default=512))
-        env_max = _env_int("H3_TE_MULTIMEM_MAX_TOKENS", default_max)
-        self.max_tokens = max(
-            int(max_tokens) if max_tokens is not None else env_max,
-            max(self.buckets, default=512),
-        )
-        self.max_numel = self.max_tokens * self.hidden_size
-        self.num_slots = _MULTIMEM_NUM_SLOTS
-
-        # Default OFF: 4xGB200 real-checkpoint ablation measured +1.80 ms regression on
-        # S=179..256 (+5.15 ms on S=512) and rel_l2 up to 0.0146 vs NCCL TP4 AllReduce.
-        if os.environ.get("TRTLLM_H3_TE4_MULTIMEM_AR") is not None:
-            self.enabled = _env_flag("TRTLLM_H3_TE4_MULTIMEM_AR", False)
-        else:
-            self.enabled = _env_flag("H3_TE_MULTIMEM_ALLREDUCE", False)
-        self.graph_enabled = True
-        self.direct_out_requested = _env_flag("H3_TE_MULTIMEM_DIRECT_OUT", True)
-
-        self._initialized = False
-        self._active = False
-        self._mode = "disabled"  # "slice", "exact_buckets", or "disabled"
-        self._op_name: str | None = None
-        self._op_fn: Any = None
-        self._returns_new_tensor = False
-        self._supports_direct_out = False
-        self._group_name: str | None = None
-        self._world_size = 1
-        self._rank = 0
-        self._reason = "not initialized"
-
-        # Persistent symmetric buffers & rendezvous handles.
-        self._slots: list[torch.Tensor] = []
-        self._handles: list[Any] = []
-        self._bucket_slots: dict[int, list[torch.Tensor]] = {}
-        self._bucket_handles: dict[int, list[Any]] = {}
-
-        # Deterministic per-forward slot cursor (reset before every _forward_layers call).
-        self._slot_cursor = 0
-
-        # Telemetry counters.
-        self.calls = 0
-        self.direct_out_calls = 0
-        self.fallback_calls = 0
-
-    def reset_slot_cursor(self) -> None:
-        self._slot_cursor = 0
-
-    def set_enabled(self, enabled: bool) -> None:
-        self.enabled = bool(enabled)
-        if self.enabled and not self._active and self._reason.startswith("disabled"):
-            self._initialized = False
-
-    def set_graph_enabled(self, enabled: bool) -> None:
-        self.graph_enabled = bool(enabled)
-
-    def is_available_for(self, *, in_graph: bool) -> bool:
-        if not self.enabled or not self._active:
-            return False
-        if in_graph and not self.graph_enabled:
-            return False
-        return True
-
-    def stats(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled,
-            "initialized": self._initialized,
-            "active": self._active,
-            "op_name": self._op_name,
-            "mode": self._mode,
-            "returns_new_tensor": self._returns_new_tensor,
-            "direct_out": self._supports_direct_out and self.direct_out_requested,
-            "graph_enabled": self.graph_enabled,
-            "max_tokens": self.max_tokens,
-            "max_numel": self.max_numel,
-            "num_slots": self.num_slots,
-            "calls": self.calls,
-            "direct_out_calls": self.direct_out_calls,
-            "fallback_calls": self.fallback_calls,
-            "reason": self._reason,
-        }
-
-    def release(self) -> None:
-        self._slots.clear()
-        self._handles.clear()
-        self._bucket_slots.clear()
-        self._bucket_handles.clear()
-        self._active = False
-        self._initialized = False
-        self._mode = "disabled"
-        self._supports_direct_out = False
-        self._reason = "released"
-
-    def ensure_initialized(self) -> bool:
-        """Lazily probe, allocate, rendezvous, and self-test symmetric multimem buffers."""
-        if self._initialized:
-            return self._active
-        self._initialized = True
-        self._active = False
-        self._mode = "disabled"
-
-        if not self.enabled:
-            self._reason = "disabled by H3_TE_MULTIMEM_ALLREDUCE=0"
-            return False
-        if (
-            self.pg is None
-            or not dist.is_initialized()
-            or self.device.type != "cuda"
-            or not torch.cuda.is_available()
-            or self.dtype != torch.bfloat16
-        ):
-            self._reason = "requires CUDA BF16 with initialized torch.distributed ProcessGroup"
-            return False
-
-        world_size = dist.get_world_size(self.pg)
-        rank = dist.get_rank(self.pg)
-        self._world_size = world_size
-        self._rank = rank
-        if world_size < 2:
-            self._reason = f"world_size={world_size} < 2"
-            return False
-
-        # Validate CUDA device, symm_mem backend, ProcessGroupNCCL, and multimem op.
-        local_ok = True
-        detail = ""
-        symm_mem = None
-        op_name = None
-        op_fn = None
-        group_name = getattr(self.pg, "group_name", None)
-        if not group_name:
-            local_ok = False
-            detail = "process group has no group_name"
-        else:
-            current = torch.cuda.current_device()
-            idx = current if self.device.index is None else self.device.index
-            if idx != current:
-                local_ok = False
-                detail = f"device {self.device} != current cuda:{current}"
-            else:
-                try:
-                    import torch.distributed._symmetric_memory as _sm
-
-                    symm_mem = _sm
-                    backend = symm_mem.get_backend(self.device)
-                    if backend != "CUDA":
-                        local_ok = False
-                        detail = f"symm_mem backend is {backend!r}, expected 'CUDA'"
-                except Exception as exc:  # noqa: BLE001
-                    local_ok = False
-                    detail = f"symm_mem import/backend failed: {type(exc).__name__}: {exc}"
-
-            if local_ok:
-                pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
-                try:
-                    pg_backend = self.pg._get_backend(self.device)
-                    if pg_nccl is not None and not isinstance(pg_backend, pg_nccl):
-                        local_ok = False
-                        detail = (
-                            f"group backend {type(pg_backend).__name__} is not ProcessGroupNCCL"
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    local_ok = False
-                    detail = f"group backend inspection failed: {type(exc).__name__}: {exc}"
-
-            if local_ok:
-                ops = getattr(getattr(torch, "ops", None), "symm_mem", None)
-                for candidate in ("multimem_one_shot_all_reduce", "multimem_all_reduce_"):
-                    fn = getattr(ops, candidate, None) if ops is not None else None
-                    if callable(fn):
-                        op_name, op_fn = candidate, fn
-                        break
-                if op_fn is None:
-                    local_ok = False
-                    detail = "torch.ops.symm_mem exposes no multimem all-reduce op"
-
-        if not _agree_group_ok(self.pg, local_ok, self.device):
-            self._reason = detail or "peer rank failed multimem capability check"
-            logger.info(
-                "MiniMax-H3 TE4 multimem disabled (%s); using NCCL all_reduce.", self._reason
-            )
-            return False
-
-        assert symm_mem is not None and op_fn is not None and group_name is not None
-        self._group_name = group_name
-        self._op_name = op_name
-        self._op_fn = op_fn
-
-        # Allocate and rendezvous 3 persistent symmetric scratch slots.
-        slots: list[torch.Tensor] = []
-        handles: list[Any] = []
-        alloc_ok = True
-        alloc_detail = ""
-        try:
-            if hasattr(symm_mem, "enable_symm_mem_for_group"):
-                symm_mem.enable_symm_mem_for_group(group_name)
-            for _ in range(self.num_slots):
-                buf = symm_mem.empty(self.max_numel, dtype=self.dtype, device=self.device)
-                h = symm_mem.rendezvous(buf, group_name)
-                if int(h.multicast_ptr) == 0:
-                    alloc_ok = False
-                    alloc_detail = "multicast_ptr is 0 (NVLS/SHARP unavailable)"
-                    break
-                slots.append(buf)
-                handles.append(h)
-            if alloc_ok and len({b.untyped_storage().data_ptr() for b in slots}) != self.num_slots:
-                alloc_ok = False
-                alloc_detail = "symm_mem.empty returned aliased storage across scratch slots"
-        except Exception as exc:  # noqa: BLE001
-            alloc_ok = False
-            alloc_detail = f"symm_mem alloc/rendezvous failed: {type(exc).__name__}: {exc}"
-
-        if not _agree_group_ok(self.pg, alloc_ok, self.device):
-            slots.clear()
-            handles.clear()
-            self._reason = alloc_detail or "peer rank failed symm_mem alloc/rendezvous"
-            logger.info(
-                "MiniMax-H3 TE4 multimem disabled (%s); using NCCL all_reduce.", self._reason
-            )
-            return False
-
-        # Probe 1: Verify sub-slice support (handles arbitrary dynamic [L, H] <= max_tokens).
-        probe_tokens = min(64, self.max_tokens)
-        probe_numel = probe_tokens * self.hidden_size
-        slice_ok = False
-        returns_new = False
-        slice_detail = ""
-        try:
-            expected_base = float(world_size * (world_size + 1) // 2)
-            all_correct = True
-            for slot_idx in range(self.num_slots):
-                scale = float(slot_idx + 1)
-                work = slots[slot_idx][:probe_numel]
-                work.fill_(scale * float(rank + 1))
-                res = op_fn(work, "sum", group_name)
-                if isinstance(res, torch.Tensor):
-                    out = res
-                    returns_new = res.data_ptr() != work.data_ptr()
-                else:
-                    out = work
-                if not bool((out == (scale * expected_base)).all()):
-                    all_correct = False
-                    slice_detail = f"slice probe mismatch on slot {slot_idx}"
-                    break
-            torch.cuda.synchronize(self.device)
-            slice_ok = all_correct
-        except Exception as exc:  # noqa: BLE001
-            slice_ok = False
-            slice_detail = f"slice probe failed: {type(exc).__name__}: {exc}"
-
-        if _agree_group_ok(self.pg, slice_ok, self.device):
-            self._slots = slots
-            self._handles = handles
-            self._returns_new_tensor = returns_new
-            self._mode = "slice"
-            self._active = True
-            self._reason = f"active ({op_name}, mode=slice, slots={self.num_slots}, max_tokens={self.max_tokens})"
-            self._probe_direct_out(probe_tokens)
-            logger.info(
-                "MiniMax-H3 TE4 multimem enabled: %s, direct_out=%s",
-                self._reason,
-                self._supports_direct_out,
-            )
-            return True
-
-        # Probe 2: If sub-slices are rejected by this PyTorch build, test exact-sized bucket buffers.
-        slots.clear()
-        handles.clear()
-        bucket_slots: dict[int, list[torch.Tensor]] = {}
-        bucket_handles: dict[int, list[Any]] = {}
-        bucket_ok = True
-        bucket_detail = ""
-        try:
-            expected_sum = float(world_size * (world_size + 1) // 2)
-            for b in self.buckets:
-                b_numel = b * self.hidden_size
-                b_bufs: list[torch.Tensor] = []
-                b_hs: list[Any] = []
-                for slot_idx in range(self.num_slots):
-                    buf = symm_mem.empty(b_numel, dtype=self.dtype, device=self.device)
-                    h = symm_mem.rendezvous(buf, group_name)
-                    if int(h.multicast_ptr) == 0:
-                        bucket_ok = False
-                        bucket_detail = f"bucket {b} multicast_ptr is 0"
-                        break
-                    b_bufs.append(buf)
-                    b_hs.append(h)
-                if not bucket_ok:
-                    break
-                work = b_bufs[0]
-                work.fill_(float(rank + 1))
-                res = op_fn(work, "sum", group_name)
-                if isinstance(res, torch.Tensor):
-                    out = res
-                    returns_new = res.data_ptr() != work.data_ptr()
-                else:
-                    out = work
-                if not bool((out == expected_sum).all()):
-                    bucket_ok = False
-                    bucket_detail = f"exact bucket {b} probe mismatch"
-                    break
-                bucket_slots[b] = b_bufs
-                bucket_handles[b] = b_hs
-            torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
-            bucket_ok = False
-            bucket_detail = f"exact bucket probe failed: {type(exc).__name__}: {exc}"
-
-        if _agree_group_ok(self.pg, bucket_ok, self.device):
-            self._bucket_slots = bucket_slots
-            self._bucket_handles = bucket_handles
-            self._returns_new_tensor = returns_new
-            self._mode = "exact_buckets"
-            self._active = True
-            self._reason = (
-                f"active ({op_name}, mode=exact_buckets={self.buckets}, slots={self.num_slots}; "
-                f"slice fallback reason: {slice_detail})"
-            )
-            self._probe_direct_out(self.buckets[0])
-            logger.info(
-                "MiniMax-H3 TE4 multimem enabled: %s, direct_out=%s",
-                self._reason,
-                self._supports_direct_out,
-            )
-            return True
-
-        bucket_slots.clear()
-        bucket_handles.clear()
-        self._reason = f"{slice_detail}; {bucket_detail}"
-        logger.warning(
-            "MiniMax-H3 TE4 multimem probe failed (%s); falling back to NCCL.", self._reason
-        )
-        return False
-
-    def _probe_direct_out(self, tokens: int) -> None:
-        """Verify writing cuBLAS GEMM output directly into a symmetric buffer slot."""
-        self._supports_direct_out = False
-        if not self.direct_out_requested or not self._active or self.pg is None:
-            return
-        local_ok = False
-        try:
-            slot_1d = self._select_slot_view(tokens * self.hidden_size, advance=False)
-            if slot_1d is not None:
-                a = torch.ones((tokens, 16), dtype=self.dtype, device=self.device)
-                w = torch.ones((self.hidden_size, 16), dtype=self.dtype, device=self.device)
-                slot_2d = slot_1d.view(tokens, self.hidden_size)
-                torch.mm(a, w.t(), out=slot_2d)
-                res = self._op_fn(slot_1d, "sum", self._group_name)
-                out = res if isinstance(res, torch.Tensor) else slot_1d
-                expected = float(16 * self._world_size)
-                torch.cuda.synchronize(self.device)
-                local_ok = bool((out == expected).all())
-        except Exception:  # noqa: BLE001
-            local_ok = False
-        self._supports_direct_out = _agree_group_ok(self.pg, local_ok, self.device)
-
-    def _select_slot_view(self, numel: int, *, advance: bool = True) -> torch.Tensor | None:
-        if numel <= 0 or (numel * self.dtype.itemsize) % _MULTIMEM_ALIGN_BYTES != 0:
-            return None
-        slot_idx = self._slot_cursor
-        if self._mode == "slice":
-            if numel > self.max_numel:
-                return None
-            view = self._slots[slot_idx][:numel]
-        elif self._mode == "exact_buckets":
-            if numel % self.hidden_size != 0:
-                return None
-            tokens = numel // self.hidden_size
-            bufs = self._bucket_slots.get(tokens)
-            if bufs is None:
-                return None
-            view = bufs[slot_idx]
-        else:
-            return None
-        if advance:
-            self._slot_cursor = (slot_idx + 1) % self.num_slots
-        return view
-
-    def can_direct_linear_reduce(
-        self,
-        input_2d: torch.Tensor,
-        weight: torch.Tensor,
-        *,
-        in_graph: bool,
-    ) -> bool:
-        if (
-            not self.is_available_for(in_graph=in_graph)
-            or not self._supports_direct_out
-            or not self.direct_out_requested
-        ):
-            return False
-        if (
-            input_2d.ndim != 2
-            or weight.ndim != 2
-            or input_2d.dtype != self.dtype
-            or weight.dtype != self.dtype
-            or input_2d.device != self.device
-            or weight.shape[0] != self.hidden_size
-        ):
-            return False
-        numel = int(input_2d.shape[0]) * self.hidden_size
-        return self._select_slot_view(numel, advance=False) is not None
-
-    def linear_and_reduce(
-        self,
-        input_2d: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-        *,
-        in_graph: bool,
-    ) -> torch.Tensor | None:
-        """Compute ``F.linear(input_2d, weight, bias)`` directly into a symm_mem slot and reduce."""
-        if not self.can_direct_linear_reduce(input_2d, weight, in_graph=in_graph):
-            return None
-        rows = int(input_2d.shape[0])
-        numel = rows * self.hidden_size
-        work = self._select_slot_view(numel, advance=True)
-        if work is None:
-            return None
-        work_2d = work.view(rows, self.hidden_size)
-        if bias is None:
-            torch.mm(input_2d, weight.t(), out=work_2d)
-        else:
-            torch.addmm(bias, input_2d, weight.t(), out=work_2d)
-        res = self._op_fn(work, "sum", self._group_name)
-        self.calls += 1
-        self.direct_out_calls += 1
-        if isinstance(res, torch.Tensor) and self._returns_new_tensor:
-            return res.view(rows, self.hidden_size)
-        # In-place op returns the scratch slot itself; clone so callers never alias the slot.
-        return work_2d.clone()
-
-    def reduce_tensor(
-        self,
-        tensor: torch.Tensor,
-        *,
-        in_graph: bool,
-    ) -> torch.Tensor | None:
-        """All-reduce ``tensor`` via persistent symm_mem multimem scratch, or return ``None``."""
-        if not self.is_available_for(in_graph=in_graph):
-            return None
-        if tensor.dtype != self.dtype or tensor.device != self.device:
-            return None
-        orig_shape = tensor.shape
-        numel = int(tensor.numel())
-        work = self._select_slot_view(numel, advance=True)
-        if work is None:
-            return None
-        flat = tensor.reshape(-1) if tensor.is_contiguous() else tensor.contiguous().reshape(-1)
-        work.copy_(flat)
-        res = self._op_fn(work, "sum", self._group_name)
-        self.calls += 1
-        if isinstance(res, torch.Tensor) and self._returns_new_tensor:
-            return res.view(orig_shape)
-        if tensor.is_contiguous():
-            tensor.view(-1).copy_(work)
-            return tensor
-        return work.clone().view(orig_shape)
-
-
 def _reduce_inplace(
     tensor: torch.Tensor,
     reduce: TensorParallelSum | None,
-    multimem: _SymmMemMultimemAllReducer | None = None,
-    *,
-    in_graph: bool = False,
 ) -> torch.Tensor:
-    """Reduce a freshly allocated projection output using multimem when eligible, else NCCL."""
+    """Reduce a freshly allocated projection output across the text-encoder TP group."""
     if reduce is None:
         return tensor
-    if multimem is not None:
-        reduced = multimem.reduce_tensor(tensor, in_graph=in_graph)
-        if reduced is not None:
-            return reduced
-        multimem.fallback_calls += 1
     pg = getattr(reduce, "process_group", None) or getattr(reduce, "_process_group", None)
     if pg is not None and tensor.is_contiguous():
         dist.all_reduce(tensor, group=pg)
@@ -597,17 +71,10 @@ def _linear_and_reduce(
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     reduce: TensorParallelSum | None,
-    multimem: _SymmMemMultimemAllReducer | None = None,
-    *,
-    in_graph: bool = False,
 ) -> torch.Tensor:
-    """Fused linear projection + TP all-reduce avoiding intermediate copies on multimem."""
-    if reduce is not None and multimem is not None:
-        reduced = multimem.linear_and_reduce(input_2d, weight, bias, in_graph=in_graph)
-        if reduced is not None:
-            return reduced
+    """Linear projection followed by in-place TP all-reduce when needed."""
     x = F.linear(input_2d, weight, bias)
-    return _reduce_inplace(x, reduce, multimem, in_graph=in_graph)
+    return _reduce_inplace(x, reduce)
 
 
 def _norm(x, residual, weight, eps):
@@ -708,17 +175,7 @@ class _TextBlock(nn.Module):
         self.k_norm = gain(self.dim)
         self.post_attn_norm = gain(hidden)
 
-    def forward(
-        self,
-        x,
-        residual,
-        positions,
-        offsets,
-        reduce,
-        multimem: _SymmMemMultimemAllReducer | None = None,
-        *,
-        in_graph: bool = False,
-    ):
+    def forward(self, x, residual, positions, offsets, reduce):
         x, residual = _norm(x, residual, self.input_norm, self.eps)
         qkv = text_qk_norm_rope(
             F.linear(x, self.qkv_proj.weight, self.qkv_proj.bias),
@@ -746,8 +203,6 @@ class _TextBlock(nn.Module):
             self.o_proj.weight,
             self.o_proj.bias,
             reduce,
-            multimem,
-            in_graph=in_graph,
         )
         x, residual = _norm(x, residual, self.post_attn_norm, self.eps)
         gate_up = F.linear(x, self.gate_up_proj.weight, self.gate_up_proj.bias)
@@ -756,8 +211,6 @@ class _TextBlock(nn.Module):
             self.down_proj.weight,
             self.down_proj.bias,
             reduce,
-            multimem,
-            in_graph=in_graph,
         )
         return x, residual
 
@@ -948,20 +401,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             requires_grad=False,
         )
         self.reduce = TensorParallelSum(mapping, strategy=AllReduceStrategy.NCCL, dtype=self.dtype)
-        self._multimem_reducer: _SymmMemMultimemAllReducer | None = (
-            _SymmMemMultimemAllReducer(
-                (
-                    getattr(self.reduce, "process_group", None)
-                    or getattr(self.reduce, "_process_group", None)
-                ),
-                hidden_size=self.hidden_size,
-                dtype=self.dtype,
-                device=self.device,
-                max_tokens=max_num_tokens,
-            )
-            if mapping.tp_size > 1 and self.device.type == "cuda"
-            else None
-        )
         self.layers = nn.ModuleList(
             _TextBlock(text_config, mapping, device) for _ in range(target_layer)
         )
@@ -1097,31 +536,12 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if not self._use_cuda_graph:
             self.cleanup()
 
-    def set_multimem_enabled(self, enabled: bool) -> None:
-        """Toggle symm_mem multimem all-reduce and clear captured graphs so replay matches."""
-        if self._multimem_reducer is not None:
-            self._multimem_reducer.set_enabled(enabled)
-            if enabled:
-                self._multimem_reducer.set_graph_enabled(True)
-        self.cleanup()
-
-    def multimem_stats(self) -> dict[str, Any]:
-        if self._multimem_reducer is None:
-            return {"enabled": False, "active": False, "reason": "tp_size=1 or non-CUDA"}
-        return self._multimem_reducer.stats()
-
     def cleanup(self) -> None:
         """Release captured bucketed text-encoder CUDA graphs and private pool."""
         self._graphs.clear()
         self._graph_pool = None
         self._graph_stream = None
         self._graph_weight_ptr = None
-
-    def release_multimem(self) -> None:
-        """Explicitly release persistent symmetric-memory buffers on teardown."""
-        self.cleanup()
-        if self._multimem_reducer is not None:
-            self._multimem_reducer.release()
 
     @classmethod
     def from_pretrained_config(
@@ -1149,14 +569,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         for i, layer in enumerate(self.layers):
             layer.load_weights(weights, f"layers.{i}.")
 
-    def _active_multimem(self, *, in_graph: bool) -> _SymmMemMultimemAllReducer | None:
-        reducer = self._multimem_reducer
-        if reducer is None or self.mapping.tp_size <= 1:
-            return None
-        if not reducer._initialized and reducer.enabled:
-            reducer.ensure_initialized()
-        return reducer if reducer.is_available_for(in_graph=in_graph) else None
-
     def _forward_layers(
         self,
         input_ids: torch.Tensor,
@@ -1165,11 +577,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         *,
         in_graph: bool = False,
     ) -> torch.Tensor:
-        multimem = self._active_multimem(in_graph=in_graph)
-        if multimem is not None:
-            # All ranks deterministically start at slot 0 so every rank addresses the
-            # exact same symmetric-memory slot on each of the 101 consecutive calls.
-            multimem.reset_slot_cursor()
+        del in_graph
         if self.mapping.tp_size == 1:
             x = F.embedding(input_ids, self.embedding)
             reduce = None
@@ -1177,19 +585,11 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
             ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
             x = F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0)
-            x = _reduce_inplace(x, self.reduce, multimem, in_graph=in_graph)
+            x = _reduce_inplace(x, self.reduce)
             reduce = self.reduce
         residual = None
         for block in self.layers:
-            x, residual = block(
-                x,
-                residual,
-                positions,
-                offsets,
-                reduce,
-                multimem,
-                in_graph=in_graph,
-            )
+            x, residual = block(x, residual, positions, offsets, reduce)
         if residual is not None:
             x = x + residual
         return x
@@ -1207,9 +607,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         entry = self._graphs.get(bucket)
         if entry is not None:
             return entry
-
-        # Initialize symm_mem OUTSIDE CUDA graph capture so rendezvous & probes run eagerly.
-        _ = self._active_multimem(in_graph=True)
 
         if self._graph_pool is None:
             self._graph_pool = torch.cuda.graph_pool_handle()
@@ -1273,9 +670,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             return
         torch.cuda.set_device(device)
 
-        # Initialize symm_mem once upfront before capturing any bucket graph.
-        _ = self._active_multimem(in_graph=True)
-
         def _capture_all() -> bool:
             for bucket in buckets:
                 if bucket in self._graphs:
@@ -1286,10 +680,9 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 except Exception as exc:
                     local_failed = 1
                     logger.warning(
-                        "MiniMax-H3 text encoder CUDA graph warmup failed (tp_size=%d, bucket=%d, multimem=%s): %s",
+                        "MiniMax-H3 text encoder CUDA graph warmup failed (tp_size=%d, bucket=%d): %s",
                         self.mapping.tp_size,
                         bucket,
-                        self._active_multimem(in_graph=True) is not None,
                         exc,
                     )
                 if self._sync_any_failed(local_failed, device):
@@ -1298,24 +691,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
         if _capture_all():
             return
-
-        # If multimem graph capture failed, fall back cleanly to NCCL inside graphs
-        # rather than losing bucketed CUDA graphs altogether.
-        if self._multimem_reducer is not None and self._multimem_reducer.is_available_for(
-            in_graph=True
-        ):
-            logger.warning(
-                "MiniMax-H3 TE4 multimem CUDA graph capture failed; retrying graph warmup with NCCL all_reduce."
-            )
-            self.cleanup()
-            self._multimem_reducer.set_graph_enabled(False)
-            if self.mapping.tp_size > 1 and dist.is_initialized():
-                pg = getattr(self.reduce, "process_group", None) or getattr(
-                    self.reduce, "_process_group", None
-                )
-                dist.barrier(group=pg) if pg is not None else dist.barrier()
-            if _capture_all():
-                return
 
         self.set_cuda_graph_enabled(False)
 

@@ -12,13 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Copy-Engine overlapped Ulysses P2P scatter and hardened combine-v7b2 QKV->2-CTA-Attn->Out op.
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
-Winning combine-v7b2 configuration (backed by 8xGB200 probe_v7b_dist_v5.json):
+"""Copy-Engine overlapped Ulysses P2P scatter and QKV->2-CTA-Attn->Out op.
+
+Default configuration :
   - Fix #1 (default ON): Safe cluster-uniform Pass-1 early-exit + adaptive per-head MUFU.EX2 shift.
   - Fix #2 shared-only (default ON): Single-pass 7-head certification shared across the 5+2 CE
             overlap split; fused QKV norm trailer disabled by default so stock H3QkvP2PCute runs
-            bit-for-bit identical to combine-v7d2 with zero QKV epilogue tax (-9.9 us/L).
+            bit-for-bit identical to baseline with zero QKV epilogue tax (-9.9 us/L).
   - Fix #3 (default OFF): Opt-in 2-CTA ragged delegation via H3_PR24441_DELEG_ENABLE=1.
   - Coexists cleanly with H3AsymShard SwPowerCap alpha=0.60 warmup calibration (Steps 10..44).
 """
@@ -60,7 +62,6 @@ from .dit_attn_cute import (
 from .fmha_delegation import (
     dit_attn_2cta_deleg_ce_overlap_enabled,
     get_active_fmha_delegation_plan,
-    get_calibrated_fmha_times,
     hot_fmha_record_end,
     hot_fmha_record_start,
     is_warmup_fmha_step_recording,
@@ -94,11 +95,6 @@ from .ulysses_p2p_scatter import (
     h3_ulysses_p2p_out,
     h3_ulysses_p2p_out_deleg,
     h3_ulysses_p2p_out_var_heads,
-)
-from .whole_head_balance import (
-    cleanup_whole_head_caches,
-    r4_head_balance_enabled,
-    resolve_active_whole_head_plan,
 )
 
 if _TRITON_AVAILABLE:
@@ -488,7 +484,6 @@ def cleanup_ce_scatter_states() -> None:
     _DELEG_REM_META_CACHE.clear()
     _R4_WS_PREFLIGHT_CACHE.clear()
     _WEIGHT_PTR_TO_BLOCK_IDX.clear()
-    cleanup_whole_head_caches()
 
 
 def _launch_head_slice_scatter(
@@ -844,7 +839,7 @@ def dit_attn_ce_scatter_forward(
     if ce_error:
         compute_stream.wait_event(ce_state.ce_done_event)
         logger.warning(
-            f"PR #24441 CE cudaMemcpy2DAsync failed ({ce_error[0]}); "
+            f"2-CTA CE cudaMemcpy2DAsync failed ({ce_error[0]}); "
             f"falling back to SM scatter for heads 0..{first_heads - 1} in this step."
         )
         if rows_main == eff_valid_seq and first_out.ndim == 4:
@@ -983,9 +978,6 @@ def dit_attn_ce_scatter_forward(
     _hot_timing_out_post_barrier(qt.device)
     n_elems = local_rows * eff_full_heads * D
     return ws.local_bf16[elem_offset : elem_offset + n_elems].view(1, local_rows, eff_full_heads, D)
-
-
-_deleg_2cta_failed = False
 
 
 def _dit_attn_deleg_ce_scatter_forward(
@@ -1156,7 +1148,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
     shard_rows_spec: str = "",
     block_idx: int = -1,
 ) -> torch.Tensor:
-    """Zero-recompile Ulysses-8 BF16 attention core (combine-v8b + Round-5 overlay_v9).
+    """Zero-recompile Ulysses-8 BF16 attention core .
 
     Dispatches cleanly to:
       1. Round-5 Wave-Bounded Ragged Direct-MNNVL P2P Delegation (``H3_R5_RAGGED_P2P_DELEG=1``)
@@ -1164,11 +1156,10 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
          direct-MNNVL P2P epilogue (zero local O buffer, zero extra barrier), Pass-2 certification,
          and clean stacking with ``H3_R5_TAIL_SPLIT``.
       2. Legacy Fix #3 delegated 2-CTA ragged attention (``H3_PR24441_DELEG_ENABLE=1``).
-      3. Combine-v8b uniform 2-CTA attention with direct-MNNVL P2P epilogue + fused QK-norm v2 +
+      3. uniform 2-CTA attention with direct-MNNVL P2P epilogue + fused QK-norm v2 +
          optional ``H3_R5_TAIL_SPLIT=1`` symbolic split-KV P2P tail kernel (0 recompiles).
       4. Automatic fallback to stock FlashInfer / SDPA for short sequences or non-SM100/103.
     """
-    global _deleg_2cta_failed
     local_rows = x.shape[0]
     shard_rows = _parse_shard_rows_spec(shard_rows_spec, local_rows, WORLD_SIZE, group_name)
     total_seq = s_total if s_total >= 0 else sum(shard_rows)
@@ -1197,7 +1188,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
     if (
         not bypass_deleg_for_pass2
         and (deleg_plan is None or deleg_plan.dit_2cta_table_all_dev is None)
-        and not _deleg_2cta_failed
         and eff_valid_seq >= MIN_DISPATCH_SEQ_LEN
         and scale_ok
         and dit_attn_cute_available(x.device)
@@ -1216,7 +1206,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
 
     if (
         deleg_plan is not None
-        and not _deleg_2cta_failed
         and deleg_plan.valid_seq_len == eff_valid_seq
         and deleg_plan.world_size == WORLD_SIZE
         and deleg_plan.q_pad_align >= PAIR_M
@@ -1260,137 +1249,113 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             and deleg_plan.max_slot_bytes <= ws.qkv_slot_bytes
             and max_out_bytes <= ws.out_slot_bytes
         ):
-            try:
-                eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
-                exec_ctx = record_fmha_execution(
-                    group_name=group_name,
-                    world_size=WORLD_SIZE,
-                    valid_seq_len=eff_valid_seq,
-                    num_heads=NUM_HEADS,
-                    num_sms=deleg_plan.num_sms,
-                    plan=deleg_plan,
-                    alloc_mode=deleg_plan.alloc_mode,
-                    wave_beta=deleg_plan.wave_beta,
+            eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
+            exec_ctx = record_fmha_execution(
+                group_name=group_name,
+                world_size=WORLD_SIZE,
+                valid_seq_len=eff_valid_seq,
+                num_heads=NUM_HEADS,
+                num_sms=deleg_plan.num_sms,
+                plan=deleg_plan,
+                alloc_mode=deleg_plan.alloc_mode,
+                wave_beta=deleg_plan.wave_beta,
+            )
+            cache = get_default_dit_attn_cute_cache()
+            if use_r5_p2p:
+                (q_rag, k_rag, v_rag), fused_partials, rank_m_tiles = (
+                    launch_qkv_qk_rope_p2p_deleg_r5(
+                        x,
+                        weight,
+                        weight_q,
+                        weight_k,
+                        cos,
+                        sin,
+                        ws,
+                        deleg_plan,
+                        eff_row_offset,
+                        shard_rows,
+                        emit_norm_v2=use_r5_norm_v2,
+                    )
                 )
-                cache = get_default_dit_attn_cute_cache()
-                if use_r5_p2p:
-                    (q_rag, k_rag, v_rag), fused_partials, rank_m_tiles = (
-                        launch_qkv_qk_rope_p2p_deleg_r5(
-                            x,
-                            weight,
-                            weight_q,
-                            weight_k,
-                            cos,
-                            sin,
-                            ws,
-                            deleg_plan,
-                            eff_row_offset,
-                            shard_rows,
-                            emit_norm_v2=use_r5_norm_v2,
-                        )
-                    )
-                    slot, out_peer_ptrs, elem_offset = ws.next_out_slot()
-                    _, peer_offsets_dev, _ = ws.get_peer_shard_meta(shard_rows)
-                    pad_end = sum(int(r) for r in shard_rows)
-                    hot_fmha_record_start(x.device)
-                    cache.forward_ragged_p2p(
-                        q_rag,
-                        k_rag,
-                        v_rag,
-                        plan=deleg_plan,
-                        peer_ptrs=out_peer_ptrs,
-                        peer_offsets=peer_offsets_dev,
-                        pad_end=pad_end,
-                        fused_norm_partials=fused_partials,
-                        rank_m_tiles=rank_m_tiles,
-                        block_idx=eff_block_idx,
-                        inline_exact=use_ragged_inline_exact,
-                    )
-                    hot_fmha_record_end(x.device, exec_ctx)
-                    _hot_timing_out_pre_barrier(x.device)
-                    ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
-                    _hot_timing_out_post_barrier(x.device)
-                    n_elems = local_rows * NUM_HEADS * D
-                    return ws.local_bf16[elem_offset : elem_offset + n_elems].view(
-                        1, local_rows, NUM_HEADS, D
-                    )
-
-                q_rag, k_rag, v_rag = launch_qkv_qk_rope_p2p_deleg(
-                    x,
-                    weight,
-                    weight_q,
-                    weight_k,
-                    cos,
-                    sin,
-                    ws,
-                    deleg_plan,
-                    eff_row_offset,
-                )
-                fused_partials = None
-                rank_m_tiles = None
-                if dit_attn_2cta_deleg_ce_overlap_enabled():
-                    hot_fmha_record_start(x.device)
-                    rec_end = [False]
-
-                    def _end_deleg_timer() -> None:
-                        if not rec_end[0]:
-                            rec_end[0] = True
-                            hot_fmha_record_end(x.device, exec_ctx)
-
-                    ce_deleg_out = _dit_attn_deleg_ce_scatter_forward(
-                        q_rag,
-                        k_rag,
-                        v_rag,
-                        ws=ws,
-                        plan=deleg_plan,
-                        shard_rows=shard_rows,
-                        local_rows=local_rows,
-                        fused_norm_partials=fused_partials,
-                        rank_m_tiles=rank_m_tiles,
-                        on_before_barrier=_end_deleg_timer,
-                    )
-                    if ce_deleg_out is not None:
-                        _end_deleg_timer()
-                        return ce_deleg_out
-
+                slot, out_peer_ptrs, elem_offset = ws.next_out_slot()
+                _, peer_offsets_dev, _ = ws.get_peer_shard_meta(shard_rows)
+                pad_end = sum(int(r) for r in shard_rows)
                 hot_fmha_record_start(x.device)
-                o_rag = cache.forward_ragged(
+                cache.forward_ragged_p2p(
                     q_rag,
                     k_rag,
                     v_rag,
                     plan=deleg_plan,
+                    peer_ptrs=out_peer_ptrs,
+                    peer_offsets=peer_offsets_dev,
+                    pad_end=pad_end,
                     fused_norm_partials=fused_partials,
                     rank_m_tiles=rank_m_tiles,
-                    use_ce_split=False,
+                    block_idx=eff_block_idx,
+                    inline_exact=use_ragged_inline_exact,
                 )
                 hot_fmha_record_end(x.device, exec_ctx)
-                return h3_ulysses_p2p_out_deleg(o_rag, ws, deleg_plan, shard_rows, local_rows)
-            except Exception as exc:  # noqa: BLE001
-                _deleg_2cta_failed = True
-                if ws.world_size > 1:
-                    logger.error(
-                        f"H3DitAttn2CTADelegation failed on rank {ws.rank}/{ws.world_size}; "
-                        f"failing coherently instead of local fallback that changes collective order: {exc}"
-                    )
-                    raise RuntimeError(
-                        f"H3DitAttn2CTADelegation failed on rank {ws.rank}/{ws.world_size}: {exc}"
-                    ) from exc
-                logger.warning(
-                    f"H3DitAttn2CTADelegation failed; falling back to uniform 2-CTA path: {exc}"
+                _hot_timing_out_pre_barrier(x.device)
+                ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
+                _hot_timing_out_post_barrier(x.device)
+                n_elems = local_rows * NUM_HEADS * D
+                return ws.local_bf16[elem_offset : elem_offset + n_elems].view(
+                    1, local_rows, NUM_HEADS, D
                 )
+
+            q_rag, k_rag, v_rag = launch_qkv_qk_rope_p2p_deleg(
+                x,
+                weight,
+                weight_q,
+                weight_k,
+                cos,
+                sin,
+                ws,
+                deleg_plan,
+                eff_row_offset,
+            )
+            fused_partials = None
+            rank_m_tiles = None
+            if dit_attn_2cta_deleg_ce_overlap_enabled():
+                hot_fmha_record_start(x.device)
+                rec_end = [False]
+
+                def _end_deleg_timer() -> None:
+                    if not rec_end[0]:
+                        rec_end[0] = True
+                        hot_fmha_record_end(x.device, exec_ctx)
+
+                ce_deleg_out = _dit_attn_deleg_ce_scatter_forward(
+                    q_rag,
+                    k_rag,
+                    v_rag,
+                    ws=ws,
+                    plan=deleg_plan,
+                    shard_rows=shard_rows,
+                    local_rows=local_rows,
+                    fused_norm_partials=fused_partials,
+                    rank_m_tiles=rank_m_tiles,
+                    on_before_barrier=_end_deleg_timer,
+                )
+                if ce_deleg_out is not None:
+                    _end_deleg_timer()
+                    return ce_deleg_out
+
+            hot_fmha_record_start(x.device)
+            o_rag = cache.forward_ragged(
+                q_rag,
+                k_rag,
+                v_rag,
+                plan=deleg_plan,
+                fused_norm_partials=fused_partials,
+                rank_m_tiles=rank_m_tiles,
+                use_ce_split=False,
+            )
+            hot_fmha_record_end(x.device, exec_ctx)
+            return h3_ulysses_p2p_out_deleg(o_rag, ws, deleg_plan, shard_rows, local_rows)
 
     # --- Uniform / Round-4 Contiguous Whole-Head + Feature 1/2/3 Path ---
     whole_head_plan = None
-    if r4_head_balance_enabled() and eff_valid_seq >= MIN_DISPATCH_SEQ_LEN and scale_ok:
-        group = _GROUPS.get(group_name)
-        cal_times = (
-            get_calibrated_fmha_times(group, group_name=group_name) if group is not None else None
-        )
-        whole_head_plan = resolve_active_whole_head_plan(
-            group_name,
-            seq_len=eff_valid_seq,
-            calibrated_rank_times_ms=cal_times,
-        )
 
     exec_ctx = record_fmha_execution(
         group_name=group_name,
@@ -1631,7 +1596,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
         )
 
     # Short sequence or non-SM100/103 fallback: stock FlashInfer / SDPA path.
-    from ..ops.sdpa import h3_flashinfer_cute_dsl_sdpa
+    from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 
     hot_fmha_record_start(x.device)
     if h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt):
@@ -1781,7 +1746,7 @@ def h3_dit_attn_ce_out_p2p(
             k,
             v,
         )
-    from ..ops.sdpa import h3_flashinfer_cute_dsl_sdpa
+    from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 
     if h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt):
         out = h3_flashinfer_cute_dsl_sdpa(qt, kt, vt, scale)

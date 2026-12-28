@@ -2028,6 +2028,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     # Hardware-wait for Rank 0 local decode FIRST so wait_signal never runs
                     # concurrently with Rank 0's SwiGLU / cuDNN SDPA decode of Clip i.
                     stitch_stream.wait_event(local_done)
+                    w_ev0: torch.cuda.Event | None = None
+                    w_ev1: torch.cuda.Event | None = None
                     if probe_record_events:
                         w_ev0 = torch.cuda.Event(enable_timing=True)
                         w_ev1 = torch.cuda.Event(enable_timing=True)
@@ -2035,7 +2037,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     with torch.inference_mode(False), torch.no_grad():
                         ce_pool.wait_signal(ce_pool.data_channel(slot))
                         recv_buf = ce_pool.local_slot_view(slot, recv_shape, local.dtype)
-                    if probe_record_events:
+                    if probe_record_events and w_ev0 is not None and w_ev1 is not None:
                         w_ev1.record(stitch_stream)
                         r0_wait_events.append((w_ev0, w_ev1))
                     local.record_stream(stitch_stream)
@@ -2351,17 +2353,21 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         need_output = (not rank0_only) or (rank == 0)
         decoded_tiles: list[torch.Tensor] = [z.new_empty(0)] * len(tiles) if need_output else []
 
+        peer_ranks: list[int] = []
+        dst_global_rank = 0
         if rank0_only:
             if rank == 0:
                 peer_ranks = [dist.get_global_rank(group, src) for src in range(1, world_size)]
             else:
                 dst_global_rank = dist.get_global_rank(group, 0)
 
+        local: torch.Tensor | None = None
         for start in range(0, waves, count):
             chunk = own[start : start + count]
             if chunk:
                 local = self.decoder(self.post_quant_conv(torch.cat(chunk, dim=0))).contiguous()
             else:
+                assert local is not None
                 local = local[:0]
             pad = (min(count, waves - start) - len(chunk)) * batch
             if pad:

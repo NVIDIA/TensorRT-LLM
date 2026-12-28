@@ -15,79 +15,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 import math
 import os
-from enum import Enum
 from typing import Optional
 
 import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.logger import logger
 
-try:
-    from tensorrt_llm.logger import logger
-except Exception:
-    logger = logging.getLogger(__name__)
-
-from ...components.linear import Linear, shard_bounds
+from ...components.attention import QKVMode, _dense_attention_model_config, _head_bounds
+from ...components.linear import Linear
 from ...components.norm import PerHeadRMSNorm
 from ...ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
-from ...ops.vsa import H3VSAMetadata, h3_vsa_attention
+from ...ops.vsa import H3VSAMetadata
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope, h3_qkv_qk_norm_rope_u2_ce
 from .dense_attention import create_h3_attention
 from .ulysses_attention import wrap_parallel_attention
-
-
-class QKVMode(str, Enum):
-    FUSE_QKV = "fuse_qkv"
-    SEPARATE_QKV = "separate"
-
-
-def _head_bounds(num_kv_heads: int, tp_size: int, rank: int, ulysses_size: int) -> tuple[int, int]:
-    """Partition KV heads across TP ranks in complete Ulysses groups."""
-    assert num_kv_heads % ulysses_size == 0
-    groups = num_kv_heads // ulysses_size
-    assert groups >= tp_size
-    start, end = shard_bounds(groups, tp_size, rank)
-    return start * ulysses_size, end * ulysses_size
-
-
-def _dense_attention_model_config(model_config: DiffusionModelConfig) -> DiffusionModelConfig:
-    """Return a shallow config copy with VSA disabled for non-video attention."""
-    sparse_config = getattr(model_config.attention, "sparse_attention_config", None)
-    if sparse_config is None or getattr(sparse_config, "algorithm", None) != "vsa":
-        return model_config
-
-    dense_config = model_config.model_copy(deep=False)
-    dense_config.attention = model_config.attention.model_copy(deep=True)
-    dense_config.attention.sparse_attention_config = None
-    return dense_config
-
-
-class MiniMaxH3RotaryPosEmbed(nn.Module):
-    """Three-axis RoPE over packed ``(time, height, width)`` coordinates."""
-
-    def __init__(self, rope_freq_dim: int = 16, rope_theta: float = 10000.0) -> None:
-        super().__init__()
-        inv_freq = 1.0 / (
-            rope_theta
-            ** (torch.arange(0, 2 * rope_freq_dim, 2, dtype=torch.float32) / (2 * rope_freq_dim))
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-    def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if position_ids.ndim != 2 or position_ids.shape[-1] != 3:
-            raise ValueError(
-                "position_ids must have shape [sequence_length, 3], got "
-                f"{list(position_ids.shape)}."
-            )
-        freqs = position_ids.to(torch.float32).unsqueeze(-1) * self.inv_freq.view(1, 1, -1)
-        freqs = torch.cat(freqs.unbind(dim=1), dim=-1)
-        freqs = torch.cat((freqs, freqs), dim=-1)
-        return freqs.cos(), freqs.sin()
-
 
 # Weight-driven routing on ||norm_q.weight||_2 * ||norm_k.weight||_2 and
 # ||norm_q.weight||_inf * ||norm_k.weight||_inf:
@@ -858,58 +803,3 @@ class MiniMaxH3Attention(nn.Module):
         )
         batch_size, local_seq_len = out_4d.shape[:2]
         return self.to_out[0](out_4d.reshape(batch_size, local_seq_len, -1))
-
-
-class MiniMaxH3VSAAttention(MiniMaxH3Attention):
-    """Apply a checkpoint's learned compression gate to the mixed-modality VSA output."""
-
-    def __init__(
-        self, *, model_config, hidden_size, num_attention_heads, attention_head_dim, **kwargs
-    ):
-        mapping = model_config.visual_gen_mapping or model_config.mapping
-        if mapping.world_size != 1:
-            raise ValueError("MiniMax-H3 VSA currently supports a single GPU.")
-        super().__init__(
-            model_config=model_config,
-            hidden_size=hidden_size,
-            num_attention_heads=num_attention_heads,
-            attention_head_dim=attention_head_dim,
-            **kwargs,
-        )
-        self._vsa_backend = model_config.attention.backend
-        if self._vsa_backend not in ("TRTLLM", "CUTEDSL"):
-            raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
-        self.to_gate_compress = Linear(
-            hidden_size,
-            num_attention_heads * attention_head_dim,
-            bias=False,
-            dtype=model_config.torch_dtype,
-            mapping=model_config.mapping,
-            skip_create_weights_in_init=model_config.skip_create_weights_in_init,
-        )
-
-    def forward(
-        self,
-        hidden_states,
-        rotary_emb=None,
-        key_padding_mask=None,
-        timestep=None,
-        valid_seq_len=None,
-        vsa_metadata: H3VSAMetadata | None = None,
-        token_tags=None,
-    ):
-        if vsa_metadata is None:
-            raise RuntimeError("MiniMax-H3 VSA requires packed-sequence metadata.")
-        q, k, v = self._project_qkv(hidden_states, rotary_emb)
-        shape = (*hidden_states.shape[:2], self.local_num_attention_heads, self.head_dim)
-        gate = self.to_gate_compress(hidden_states).view(shape)
-        out = h3_vsa_attention(
-            q.view(shape),
-            k.view(shape),
-            v.view(shape),
-            gate,
-            vsa_metadata,
-            self._attn_impl,
-            backend=self._vsa_backend,
-        )
-        return self.to_out[0](out.flatten(2))

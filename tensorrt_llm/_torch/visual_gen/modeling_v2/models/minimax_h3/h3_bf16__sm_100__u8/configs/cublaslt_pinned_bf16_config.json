@@ -2,7 +2,7 @@
   "schema": "h3.cublaslt_pinned_bf16/1",
   "status": "calibrated",
   "calibrated_utc": "2026-12-26T09:48:48.582484+00:00",
-  "note": "v3 HBM-cold valid-window perfkit ABBA verified pins on top of v2 control (5 accepted updates; all other shapes preserved verbatim on v2).",
+  "note": "Pinned SM100 BF16 cuBLASLt GEMM algorithms for H3 Ulysses-8 projections.",
   "gpu_arch": "sm_100",
   "gpu_name": "NVIDIA GB200",
   "sm_count": 152,

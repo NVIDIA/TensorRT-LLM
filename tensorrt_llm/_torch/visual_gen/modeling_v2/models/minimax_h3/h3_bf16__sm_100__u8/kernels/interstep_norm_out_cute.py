@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
+
 """Blackwell SM100+ CuTe-DSL final-block AdaLN kernels for MiniMax-H3 ``norm_out``.
 
 Replaces the Triton ``_minimax_h3_adaln_pow2_bf16_kernel`` (``h3_gate_res_norm_mod_final``)
@@ -155,12 +157,17 @@ if _CUTE_AVAILABLE:
         off4 = Int64(tidx * 16)
         src_row_off = Int64(src_row) * Int64(ROW_BYTES)
         dst_row_off = Int64(row) * Int64(ROW_BYTES)
-        x_p = mX.iterator.toint() + src_row_off
-        a_p = mA.iterator.toint() + src_row_off
-        m_p = mM.iterator.toint() + dst_row_off
-        w_p = mW.iterator.toint()
-        gate_p = mGate.iterator.toint() + Int64(kg) * gate_row_bytes
-        mod_p = mMod.iterator.toint() + Int64(km) * mod_row_bytes
+        x_p = mX.iterator.toint() + src_row_off  # pyrefly: ignore[missing-attribute]
+        a_p = mA.iterator.toint() + src_row_off  # pyrefly: ignore[missing-attribute]
+        m_p = mM.iterator.toint() + dst_row_off  # pyrefly: ignore[missing-attribute]
+        w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        gate_p = (
+            mGate.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            + Int64(kg) * gate_row_bytes
+        )
+        mod_p = (
+            mMod.iterator.toint() + Int64(km) * mod_row_bytes  # pyrefly: ignore[missing-attribute]
+        )
 
         xv = _ld_row_3x4(x_p, off4, STREAM)
         av = _ld_row_3x4(a_p, off4, STREAM)
@@ -235,12 +242,17 @@ if _CUTE_AVAILABLE:
         off8 = Int64(tidx * 32)
         src_row_off = Int64(src_row) * Int64(ROW_BYTES)
         dst_row_off_f32 = Int64(row) * Int64(ROW_BYTES_F32)
-        x_p = mX.iterator.toint() + src_row_off
-        a_p = mA.iterator.toint() + src_row_off
-        m_p = mM.iterator.toint() + dst_row_off_f32
-        w_p = mW.iterator.toint()
-        gate_p = mGate.iterator.toint() + Int64(kg) * gate_row_bytes
-        mod_p = mMod.iterator.toint() + Int64(km) * mod_row_bytes
+        x_p = mX.iterator.toint() + src_row_off  # pyrefly: ignore[missing-attribute]
+        a_p = mA.iterator.toint() + src_row_off  # pyrefly: ignore[missing-attribute]
+        m_p = mM.iterator.toint() + dst_row_off_f32  # pyrefly: ignore[missing-attribute]
+        w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
+        gate_p = (
+            mGate.iterator.toint()  # pyrefly: ignore[missing-attribute]
+            + Int64(kg) * gate_row_bytes
+        )
+        mod_p = (
+            mMod.iterator.toint() + Int64(km) * mod_row_bytes  # pyrefly: ignore[missing-attribute]
+        )
 
         xv = _ld_row_3x4(x_p, off4, STREAM)
         av = _ld_row_3x4(a_p, off4, STREAM)

@@ -4,31 +4,22 @@
 import os
 
 import torch
-import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels import fused_adaln
-from ..kernels import adaln_cute, adaln_cute_u8, proj_adaln_cute
+from ..kernels import adaln_cute, adaln_sharded_cute
 
 _ADALN_CUTE_AVAILABLE = bool(
     torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
 )
 _ADALN_CUTE_U8_AVAILABLE = bool(
-    torch.cuda.is_available() and adaln_cute_u8.adaln_cute_u8_available(torch.device("cuda", 0))
-)
-_PROJ_ADALN_CUTE_AVAILABLE = bool(
-    torch.cuda.is_available() and proj_adaln_cute.proj_adaln_cute_available(torch.device("cuda", 0))
+    torch.cuda.is_available()
+    and adaln_sharded_cute.adaln_cute_u8_available(torch.device("cuda", 0))
 )
 _ADALN_FINAL_CUTE_ENABLED = os.environ.get(
     "TRTLLM_H3_ADALN_FINAL_CUTE", "1"
 ).strip().lower() not in ("0", "false", "no", "off")
-
-VALID_PROJ_ADALN_MODES: tuple[str, ...] = (
-    "off",
-    "auto",
-    *tuple(proj_adaln_cute.PROJ_ADALN_PRESETS.keys()),
-)
 
 
 def step_boundary_fp32_pack_enabled(env: dict[str, str] | None = None) -> bool:
@@ -41,34 +32,6 @@ def step_boundary_fp32_pack_enabled(env: dict[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     raw = src.get("TRTLLM_H3_STEP_BOUNDARY_FP32_PACK", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
-
-
-def resolve_proj_adaln_mode(env: dict[str, str] | None = None) -> str:
-    """Resolve opt-in SM100 CuTe-DSL fused Projection+AdaLN mode (OFF by default).
-
-    Wave-4 GB200 ABBA showed +1.4%..+13.7% regression vs cuBLASLt + CuTe AdaLN,
-    so this path is strictly disabled unless explicitly opted in.
-    """
-    src = os.environ if env is None else env
-    gate = src.get("TRTLLM_H3_PROJ_ADALN", "").strip().lower()
-    if gate in ("0", "false", "no", "off"):
-        return "off"
-    raw = src.get("TRTLLM_H3_PROJ_ADALN_MODE", "off").strip().lower()
-    if raw == "auto" or raw in proj_adaln_cute.PROJ_ADALN_PRESETS:
-        return raw
-    return "off"
-
-
-def resolve_proj_adaln_preset(mode: str, rows: int) -> str:
-    """Resolve concrete ``proj_adaln_cute`` preset name (handling ``mode == 'auto'``)."""
-    low = mode.strip().lower()
-    if low == "auto":
-        return "two_stage_128x2" if int(rows) <= 12288 else "two_stage_256"
-    return low
-
-
-# Cached at import time so torch.compile(fullgraph=True) never reads os.environ inside OpWrapper.__call__.
-_PROJ_ADALN_MODE_CACHED: str = resolve_proj_adaln_mode()
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -141,7 +104,7 @@ def _can_use_adaln_u8_cute_common(
         0 <= scale_col < num_cols
         and 0 <= shift_col < num_cols
         and idx.shape[0] == rows
-        and adaln_cute_u8.adaln_cute_u8_rows_ok(rows)
+        and adaln_sharded_cute.adaln_cute_u8_rows_ok(rows)
     )
 
 
@@ -180,57 +143,6 @@ def _can_use_adaln_gate_res_norm_mod_cute(
     )
 
 
-def _can_use_proj_adaln_cute(
-    act, weight, x, gate, w_norm, mod, idx, eps, scale_col, shift_col, preset: str
-) -> bool:
-    del eps
-    if preset not in proj_adaln_cute.PROJ_ADALN_PRESETS:
-        return False
-    if (
-        not _PROJ_ADALN_CUTE_AVAILABLE
-        or not act.is_cuda
-        or act.dtype != torch.bfloat16
-        or weight.dtype != torch.bfloat16
-        or x.dtype != torch.bfloat16
-        or gate.dtype != torch.bfloat16
-        or w_norm.dtype != torch.bfloat16
-        or mod.dtype != torch.bfloat16
-        or any(t.device != act.device for t in (weight, x, gate, w_norm, mod, idx))
-        or act.ndim not in (2, 3)
-        or (act.ndim == 3 and act.shape[0] != 1)
-        or x.ndim != act.ndim
-        or (x.ndim == 3 and x.shape[0] != 1)
-        or x.shape[-1] != proj_adaln_cute.D_MODEL
-        or weight.ndim != 2
-        or weight.shape[0] != proj_adaln_cute.D_MODEL
-        or weight.shape[1] != act.shape[-1]
-        or (act.shape[-1] % proj_adaln_cute.KT) != 0
-        or gate.ndim != 2
-        or gate.shape[1] != proj_adaln_cute.D_MODEL
-        or w_norm.ndim != 1
-        or w_norm.shape[0] != proj_adaln_cute.D_MODEL
-        or mod.ndim != 2
-        or mod.shape[0] < 1
-        or (mod.shape[1] % proj_adaln_cute.D_MODEL) != 0
-        or idx.ndim != 1
-        or idx.dtype not in (torch.int32, torch.int64)
-        or (
-            torch.is_grad_enabled()
-            and any(t.requires_grad for t in (act, weight, x, gate, w_norm, mod))
-        )
-    ):
-        return False
-    rows = x.shape[-2]
-    num_cols = mod.shape[1] // proj_adaln_cute.D_MODEL
-    return (
-        act.shape[-2] == rows
-        and idx.shape[0] == rows
-        and rows >= 256
-        and 0 <= scale_col < num_cols
-        and 0 <= shift_col < num_cols
-    )
-
-
 _CELLS = tuple(
     Cell(why=f"{why}, {batch} packed batch row(s)", spec={"hidden": hidden, "batch": batch})
     for hidden, why in (
@@ -249,7 +161,7 @@ class H3NormMod(OpWrapper):
 
     def __call__(self, x, w, mod, idx, eps, scale_col, shift_col):
         if _can_use_adaln_u8_cute_common(x, w, mod, idx, eps, scale_col, shift_col):
-            return adaln_cute_u8.adaln_norm_mod_cute(x, w, mod, idx, eps, scale_col, shift_col)
+            return adaln_sharded_cute.adaln_norm_mod_cute(x, w, mod, idx, eps, scale_col, shift_col)
         return fused_adaln.h3_norm_mod(x, w, mod, idx, eps, scale_col, shift_col)
 
     def reference(self, x, w, mod, idx, eps, scale_col, shift_col):
@@ -269,7 +181,7 @@ class H3NormModFp32In(OpWrapper):
         if _can_use_adaln_u8_cute_common(
             x_f32, w, mod, idx, eps, scale_col, shift_col, expected_x_dtype=torch.float32
         ):
-            return adaln_cute_u8.adaln_norm_mod_fp32_in_cute(
+            return adaln_sharded_cute.adaln_norm_mod_fp32_in_cute(
                 x_f32, w, mod, idx, eps, scale_col, shift_col
             )
         x_bf16 = x_f32.to(torch.bfloat16)
@@ -396,7 +308,7 @@ class H3NormModPackFp32(OpWrapper):
             scale_col,
             shift_col,
         ):
-            return adaln_cute_u8.adaln_norm_mod_pack_fp32_cute(
+            return adaln_sharded_cute.adaln_norm_mod_pack_fp32_cute(
                 static_buf,
                 video_f32,
                 audio_f32,
@@ -500,7 +412,7 @@ class H3GateResNormModExt(OpWrapper):
             and gate.device == x.device
             and not (torch.is_grad_enabled() and (a.requires_grad or gate.requires_grad))
         ):
-            return adaln_cute_u8.adaln_gate_res_norm_mod_ext_cute(
+            return adaln_sharded_cute.adaln_gate_res_norm_mod_ext_cute(
                 x, a, gate, w, mod, idx, eps, scale_col, shift_col
             )
         return fused_adaln.h3_gate_res_norm_mod_ext(
@@ -517,61 +429,6 @@ class H3GateResNormModExt(OpWrapper):
         assert a.shape == x.shape
         assert gate.ndim == 2 and gate.shape[1] == x.shape[-1]
         assert bool(((idx >= 0) & (idx < gate.shape[0])).all())
-
-
-class H3ProjGateResNormMod(OpWrapper):
-    """Opt-in SM100 CuTe-DSL fused Projection + Gated-Residual + RMSNorm + AdaLN.
-
-    Disabled by default (``TRTLLM_H3_PROJ_ADALN_MODE=off``). When enabled or given an
-    explicit ``preset``, dispatches to ``proj_adaln_cute.proj_gate_res_norm_mod_cute`` on
-    SM100+ and falls back to ``F.linear`` + ``gate_res_norm_mod_ext`` otherwise.
-    """
-
-    ARCHS = frozenset({Arch.SM_100})
-    CELLS = _CELLS
-
-    def __call__(
-        self,
-        act,
-        weight,
-        x,
-        gate,
-        w_norm,
-        mod,
-        idx,
-        eps,
-        scale_col,
-        shift_col,
-        preset: str | None = None,
-    ):
-        mode = _PROJ_ADALN_MODE_CACHED if preset is None else preset.strip().lower()
-        resolved = resolve_proj_adaln_preset(mode, x.shape[-2]) if mode != "off" else "off"
-        if resolved != "off" and _can_use_proj_adaln_cute(
-            act, weight, x, gate, w_norm, mod, idx, eps, scale_col, shift_col, resolved
-        ):
-            return proj_adaln_cute.proj_gate_res_norm_mod_cute(
-                act, weight, x, gate, w_norm, mod, idx, eps, scale_col, shift_col, resolved
-            )
-        proj_out = F.linear(act, weight)
-        return gate_res_norm_mod_ext(x, proj_out, gate, w_norm, mod, idx, eps, scale_col, shift_col)
-
-    def reference(
-        self, act, weight, x, gate, w_norm, mod, idx, eps, scale_col, shift_col, preset=None
-    ):
-        del preset
-        proj_out = F.linear(act.float(), weight.float()).bfloat16()
-        return gate_res_norm_mod_ext.reference(
-            x, proj_out, gate, w_norm, mod, idx, eps, scale_col, shift_col
-        )
-
-    def is_valid(
-        self, act, weight, x, gate, w_norm, mod, idx, eps, scale_col, shift_col, preset=None
-    ):
-        del preset
-        assert (
-            weight.ndim == 2 and weight.shape[0] == x.shape[-1] and weight.shape[1] == act.shape[-1]
-        )
-        gate_res_norm_mod_ext.is_valid(x, x, gate, w_norm, mod, idx, eps, scale_col, shift_col)
 
 
 def _can_use_adaln_u8_cute_final(
@@ -618,7 +475,7 @@ def _can_use_adaln_u8_cute_final(
         and 0 <= shift_col < num_cols
         and gate_idx.shape[0] == rows
         and mod_idx.shape[0] == rows
-        and adaln_cute_u8.adaln_cute_u8_rows_ok(rows)
+        and adaln_sharded_cute.adaln_cute_u8_rows_ok(rows)
     )
 
 
@@ -630,7 +487,7 @@ class H3GateResNormModFinal(OpWrapper):
         if _can_use_adaln_u8_cute_final(
             x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col
         ):
-            return adaln_cute_u8.adaln_gate_res_norm_mod_final_cute(
+            return adaln_sharded_cute.adaln_gate_res_norm_mod_final_cute(
                 x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col
             )
         return fused_adaln.h3_gate_res_norm_mod_final(
@@ -672,7 +529,7 @@ class H3GateResNormModFinalFp32(OpWrapper):
         if _can_use_adaln_u8_cute_final(
             x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col
         ):
-            return adaln_cute_u8.adaln_gate_res_norm_mod_final_fp32_cute(
+            return adaln_sharded_cute.adaln_gate_res_norm_mod_final_fp32_cute(
                 x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col
             )
         return fused_adaln.h3_gate_res_norm_mod_final(
@@ -700,6 +557,5 @@ norm_mod_fp32_in = H3NormModFp32In()
 norm_mod_pack_fp32 = H3NormModPackFp32()
 gate_res_norm_mod = H3GateResNormMod()
 gate_res_norm_mod_ext = H3GateResNormModExt()
-proj_gate_res_norm_mod = H3ProjGateResNormMod()
 gate_res_norm_mod_final = H3GateResNormModFinal()
 gate_res_norm_mod_final_fp32 = H3GateResNormModFinalFp32()

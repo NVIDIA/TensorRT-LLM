@@ -34,7 +34,7 @@ H3_TO_OUT_MIN_ROWS = 4624
 H3_TO_OUT_MAX_ROWS = 4768
 
 # SM100 cuBLASLt 2x1 2-CTA BF16 TN tactics for to_out ([M, 7168] @ [5376, 7168]^T, 0 B workspace):
-#   - tile_511: nvjet_sm100_tst_256x240_64x4_2x1_2cta_v_bz_TNT (legacy combine-v5 pinned fallback)
+#   - tile_511: nvjet_sm100_tst_256x240_64x4_2x1_2cta_v_bz_TNT (legacy baseline pinned fallback)
 #   - tile_32:  nvjet_sm100_tst_128x192_64x7_2x1_2cta_v_bz_TNT (proven SM100 fallback)
 H3_TO_OUT_TACTIC_TILE_511 = (
     "Gemm_Cublaslt_id_66_tile_511_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3"
@@ -93,7 +93,7 @@ def register_h3_to_out_tunable_tactic(
     When direct ``cuBLASLt`` tactic pinning (``cublaslt_pinned_bf16``) is active for ``to_out``,
     this function is a no-op returning ``False`` so process-global ``torch.cuda.tunable`` dispatch
     is never turned on. When ``H3_CUBLASLT_PIN_OUT=0`` or no calibrated ``out_proj`` tactic table is
-    loaded, it preserves the exact ``combine-v5`` ``tile_511`` window behavior.
+    loaded, it preserves the exact ``baseline`` ``tile_511`` window behavior.
     """
     global _TUNABLE_UNAVAILABLE
     if h3_cublaslt_pin_active(H3_TO_OUT_K, H3_TO_OUT_N):

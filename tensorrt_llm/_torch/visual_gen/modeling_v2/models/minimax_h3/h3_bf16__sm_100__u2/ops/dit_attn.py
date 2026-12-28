@@ -146,7 +146,9 @@ class H3DitAttnCute(OpWrapper):
         *,
         key_padding_mask: torch.Tensor | None = None,
         valid_seq_len: int | None = None,
+        precomputed_qk_max: torch.Tensor | None = None,
     ) -> None:
+        del precomputed_qk_max
         assert q.is_cuda and q.dtype == k.dtype == v.dtype == torch.bfloat16
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         assert q.shape[0] == 1 and is_supported_heads(q.shape[2]) and q.shape[3] == D

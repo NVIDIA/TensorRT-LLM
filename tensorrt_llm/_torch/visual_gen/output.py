@@ -20,8 +20,8 @@ without adding host syncs in the hot path; the implicit sync from
 occurs when the response is consumed.
 """
 
-from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, List, Optional
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -88,7 +88,6 @@ class PipelineOutput:
     pre_denoise: float = 0.0
     denoise: float = 0.0
     post_denoise: float = 0.0
-    _preencoded_audio_aac: Optional[Any] = field(default=None, repr=False)
 
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).
@@ -118,38 +117,6 @@ class PipelineOutput:
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
                 setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
-
-    @staticmethod
-    def preencoded_audio_aac_enabled() -> bool:
-        """Return whether pre-encoded AAC sidecar reuse is enabled in media encoding."""
-        from tensorrt_llm.media.encoding import preencoded_audio_aac_enabled
-
-        return preencoded_audio_aac_enabled()
-
-    @staticmethod
-    def preencode_audio_aac_m4a(
-        audio: torch.Tensor,
-        *,
-        num_frames: int,
-        frame_rate: float,
-        audio_sample_rate: int = 24000,
-    ) -> Optional[Any]:
-        """Pre-encode audio into an AAC-in-M4A sidecar via tensorrt_llm.media.encoding."""
-        from tensorrt_llm.media.encoding import preencode_audio_aac_m4a
-
-        return preencode_audio_aac_m4a(
-            audio,
-            num_frames=num_frames,
-            frame_rate=frame_rate,
-            audio_sample_rate=audio_sample_rate,
-        )
-
-
-def _safe_audio_version(audio: Any) -> Optional[int]:
-    try:
-        return getattr(audio, "_version", None)
-    except RuntimeError:
-        return None
 
 
 class CudaPhaseTimer:
@@ -237,7 +204,7 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
     from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
 
     if resp.error_msg is not None:
-        vg_out = VisualGenOutput(
+        return VisualGenOutput(
             request_id=resp.request_id,
             error=resp.error_msg,
         )
@@ -258,13 +225,6 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         audio_sample_rate=out.audio_sample_rate,
         metrics=metrics,
     )
-    if out._preencoded_audio_aac is not None and out.audio is not None:
-        object.__setattr__(vg_out, "_preencoded_audio_aac", out._preencoded_audio_aac)
-        object.__setattr__(vg_out, "_preencoded_audio_owner_id", id(out.audio))
-        object.__setattr__(
-            vg_out, "_preencoded_audio_owner_version", _safe_audio_version(out.audio)
-        )
-    return vg_out
 
 
 def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List["VisualGenOutput"]:
@@ -317,21 +277,16 @@ def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List[
     )
     results: List["VisualGenOutput"] = []
     for i in range(batch_size):
-        item = VisualGenOutput(
-            request_id=resp.request_id,
-            image=out.image[i] if out.image is not None else None,
-            video=out.video[i] if out.video is not None else None,
-            audio=out.audio[i] if out.audio is not None else None,
-            action=out.action[i] if out.action is not None else None,
-            frame_rate=out.frame_rate,
-            audio_sample_rate=out.audio_sample_rate,
-            metrics=metrics,
-        )
-        if batch_size == 1 and out._preencoded_audio_aac is not None and item.audio is not None:
-            object.__setattr__(item, "_preencoded_audio_aac", out._preencoded_audio_aac)
-            object.__setattr__(item, "_preencoded_audio_owner_id", id(item.audio))
-            object.__setattr__(
-                item, "_preencoded_audio_owner_version", _safe_audio_version(item.audio)
+        results.append(
+            VisualGenOutput(
+                request_id=resp.request_id,
+                image=out.image[i] if out.image is not None else None,
+                video=out.video[i] if out.video is not None else None,
+                audio=out.audio[i] if out.audio is not None else None,
+                action=out.action[i] if out.action is not None else None,
+                frame_rate=out.frame_rate,
+                audio_sample_rate=out.audio_sample_rate,
+                metrics=metrics,
             )
-        results.append(item)
+        )
     return results

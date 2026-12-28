@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
+
 """MiniMax-H3 SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE + Coalesced symm_mem P2P Scatter.
 
 Epilogue and tile-scheduler design:
@@ -88,6 +90,9 @@ def _w4_latin_square_nl(nl_raw, me_rank, group_idx):
 
 
 _CUTE_DSL_AVAILABLE = False
+cute = None
+cutlass = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -109,7 +114,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -851,8 +856,8 @@ if _CUTE_DSL_AVAILABLE:
             pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
             if warp_idx < self.mma_warp_id:
-                sW[tidx] = mWq[tidx].to(F32)
-                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+                sW[tidx] = mWq[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)  # pyrefly: ignore[missing-attribute]
 
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
@@ -1365,22 +1370,24 @@ if _CUTE_DSL_AVAILABLE:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRopeP2P.qkv_qk_rope_p2p_kernel.set_name_prefix(
+        FusedQKVNormRopeP2P.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _cache = {}
-_qkv_qk_rope_p2p_cute_failed = False
 _verified_compile_keys: set[tuple[str, tuple]] = set()
 
 
 def reset_qkv_p2p_compile_state(group_name: str | None = None) -> None:
     """Clear coordinated compile-verification keys and reset the P2P fallback flag."""
-    global _qkv_qk_rope_p2p_cute_failed
     if group_name is None:
         _verified_compile_keys.clear()
-        _qkv_qk_rope_p2p_cute_failed = False
     else:
         for entry in [key for key in _verified_compile_keys if key[0] == group_name]:
             _verified_compile_keys.discard(entry)
-        _qkv_qk_rope_p2p_cute_failed = False
 
 
 def _make_qkv_p2p_shared_key(
@@ -1423,7 +1430,6 @@ def _coordinate_qkv_p2p_compile(
     ``dist.all_reduce(MIN)`` on the registered Ulysses group so either every rank enters the
     P2P slot/barrier together or every rank disables fused P2P and takes the unfused fallback.
     """
-    global _qkv_qk_rope_p2p_cute_failed
     verify_key = (group_name, shared_key)
     if verify_key in _verified_compile_keys:
         return compile_fn()
@@ -1449,7 +1455,6 @@ def _coordinate_qkv_p2p_compile(
         all_ok = bool(local_ok)
 
     if not all_ok:
-        _qkv_qk_rope_p2p_cute_failed = True
         return None
 
     _verified_compile_keys.add(verify_key)
@@ -1458,12 +1463,7 @@ def _coordinate_qkv_p2p_compile(
 
 def qkv_qk_rope_p2p_cute_available() -> bool:
     """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE+P2P kernel can run."""
-    return (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() >= 100
-    )
+    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
 
 
 def _get_compiled(
@@ -1687,7 +1687,6 @@ def qkv_qk_rope_p2p_cute(
     row_offset: int = -1,
 ) -> torch.Tensor:
     """Fused QKV GEMM + QK-Norm + Partial RoPE + Coalesced symm_mem P2P scatter + barrier."""
-    global _qkv_qk_rope_p2p_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -1715,8 +1714,7 @@ def qkv_qk_rope_p2p_cute(
         group_name, x.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
     )
     if (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and world_size in SUPPORTED_WORLD_SIZES
         and ws is not None
         and ws.world_size == world_size
@@ -1874,7 +1872,6 @@ def _run_qkv_qk_rope_p2p_split_impl(
     """Shared impl for split QKV+QK-Norm+RoPE+P2P returning ``(slot, elem_offset, s_total, h_loc, tail_h, packed,
     producer_norm_meta)``.
     """
-    global _qkv_qk_rope_p2p_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -1901,8 +1898,7 @@ def _run_qkv_qk_rope_p2p_split_impl(
         group_name, x.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
     )
     if (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and ws is not None
         and ws.world_size == world_size
         and req_qkv_bytes <= ws.qkv_slot_bytes
@@ -2204,7 +2200,6 @@ def _run_qkv_qk_rope_p2p_frac_impl(
     layer_idx: int = -1,
 ) -> tuple[Any, ...]:
     """Fused QKV+QK-Norm+RoPE+P2P for hybrid fractional-Q (integer heads + shared-Q heads)."""
-    global _qkv_qk_rope_p2p_cute_failed
     if x.ndim != 2 or x.shape[1] != K_DIM:
         raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
     if weight.shape != (N_QKV, K_DIM):
@@ -2235,8 +2230,7 @@ def _run_qkv_qk_rope_p2p_frac_impl(
         group_name, x.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
     )
     if (
-        not _qkv_qk_rope_p2p_cute_failed
-        and _CUTE_DSL_AVAILABLE
+        _CUTE_DSL_AVAILABLE
         and ws is not None
         and ws.world_size == 4
         and req_qkv_bytes <= ws.qkv_slot_bytes
