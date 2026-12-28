@@ -1161,6 +1161,34 @@ def test_mapping_and_materialization_failures_never_retry(tmp_path, monkeypatch)
     assert "cleanup failure" not in error_log.call_args.args[0]
 
 
+@pytest.mark.parametrize("checkpoint_io_policy", ["native", "rank_striped_read_ahead"])
+def test_packed_weights_support_wider_dtype_views(tmp_path, monkeypatch, checkpoint_io_policy):
+    monkeypatch.setattr(weight_loader_module, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(weight_loader_module, "local_mpi_size", lambda: 1)
+    monkeypatch.setattr(weight_loader_module, "local_mpi_barrier", lambda: None)
+
+    packed = torch.arange(32, dtype=torch.uint8).reshape(2, 16)
+    save_file(
+        {"prefix": torch.ones(1, dtype=torch.float32), "packed": packed},
+        str(tmp_path / "model.safetensors"),
+    )
+    loader = HfWeightLoader(checkpoint_io_policy=checkpoint_io_policy)
+    try:
+        with (
+            mock.patch(
+                "safetensors.torch.load_file",
+                side_effect=AssertionError("The supported shard must use the mapped reader"),
+            ),
+            loader.open_weight_session(str(tmp_path), mapping=Mapping()) as weights,
+        ):
+            loaded = weights["packed"]
+        assert loader.last_checkpoint_io_status.effective == checkpoint_io_policy
+    finally:
+        loader.cleanup()
+
+    assert torch.equal(loaded.view(torch.int64), packed.view(torch.int64))
+
+
 def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
     # CPU-only CI has no CUDA device from which local_mpi_rank can derive a
     # rank. Model the single-rank environment explicitly; this test validates
