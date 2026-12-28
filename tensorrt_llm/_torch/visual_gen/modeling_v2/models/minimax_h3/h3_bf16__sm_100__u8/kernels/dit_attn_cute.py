@@ -347,38 +347,41 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
     @dsl_user_op
     def exp2_poly_f32x2(x0: Float32, x1: Float32, *, loc=None, ip=None):
-        """Evaluate exp2(x0) and exp2(x1) on the FP32 FMA pipe via packed FMA2."""
+        """Evaluate exp2(x0) and exp2(x1) on FP32 FMA2 via packed bias-trick cubic poly."""
         res = llvm.inline_asm(
             llvm.StructType.get_literal([T.f32(), T.f32()]),
             [x0.ir_value(loc=loc, ip=ip), x1.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .f32 f0, f1, d0, d1, s0, s1;\n"
-            "  .reg .s32 n0, n1, e0, e1;\n"
-            "  .reg .b64 dv, pv, sv, c2v, c1v, c0v;\n"
-            "  cvt.rmi.f32.f32 f0, $2;\n"
-            "  cvt.rmi.f32.f32 f1, $3;\n"
-            "  sub.f32 d0, $2, f0;\n"
-            "  sub.f32 d1, $3, f1;\n"
-            "  cvt.rzi.s32.f32 n0, f0;\n"
-            "  cvt.rzi.s32.f32 n1, f1;\n"
-            "  add.s32 e0, n0, 127;\n"
-            "  add.s32 e1, n1, 127;\n"
-            "  shl.b32 e0, e0, 23;\n"
-            "  shl.b32 e1, e1, 23;\n"
-            "  mov.b32 s0, e0;\n"
-            "  mov.b32 s1, e1;\n"
-            "  mov.b64 dv, {d0, d1};\n"
-            "  mov.b64 sv, {s0, s1};\n"
-            "  mov.b64 pv, 0x3d6490e93d6490e9;\n"
-            "  mov.b64 c2v, 0x3e75fdf13e75fdf1;\n"
-            "  mov.b64 c1v, 0x3f3172163f317216;\n"
-            "  mov.b64 c0v, 0x3f8000033f800003;\n"
-            "  fma.rn.f32x2 pv, pv, dv, c2v;\n"
-            "  fma.rn.f32x2 pv, pv, dv, c1v;\n"
-            "  fma.rn.f32x2 pv, pv, dv, c0v;\n"
-            "  mul.f32x2 pv, pv, sv;\n"
-            "  mov.b64 {$0, $1}, pv;\n"
-            "}\n",
+            """
+            {
+                .reg .f32 cx, cy;
+                .reg .b64 input, rounded, fraction, poly, bias, c0, c1, c2, c3;
+                .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
+                max.f32 cx, $2, 0fC2FA0000;
+                min.f32 cx, cx, 0f42FC0000;
+                max.f32 cy, $3, 0fC2FA0000;
+                min.f32 cy, cy, 0f42FC0000;
+                mov.b64 input, {cx, cy};
+                mov.b64 bias, 0x4b4000004b400000;
+                mov.b64 c3, 0x3d650e813d650e81;
+                mov.b64 c2, 0x3e7876a43e7876a4;
+                mov.b64 c1, 0x3f3170613f317061;
+                mov.b64 c0, 0x3f7ffb0d3f7ffb0d;
+                add.rn.f32x2 rounded, input, bias;
+                sub.rn.f32x2 fraction, rounded, bias;
+                sub.rn.f32x2 fraction, input, fraction;
+                fma.rn.f32x2 poly, c3, fraction, c2;
+                fma.rn.f32x2 poly, poly, fraction, c1;
+                fma.rn.f32x2 poly, poly, fraction, c0;
+                mov.b64 {exp_lo, exp_hi}, rounded;
+                mov.b64 {bits_lo, bits_hi}, poly;
+                shl.b32 exp_lo, exp_lo, 23;
+                shl.b32 exp_hi, exp_hi, 23;
+                add.s32 bits_lo, bits_lo, exp_lo;
+                add.s32 bits_hi, bits_hi, exp_hi;
+                mov.b32 $0, bits_lo;
+                mov.b32 $1, bits_hi;
+            }
+            """,
             "=f,=f,f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -851,7 +854,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         shift_f32 = Float32(neg_weight_shift)
         for chunk in cutlass.range_constexpr(8):
             shifted = score_chunks[None, chunk].load() * SCALE_LOG2 + shift_f32
-            if cutlass.const_expr(use_poly and (chunk == 2 or chunk == 6)):
+            if cutlass.const_expr(use_poly and chunk in (1, 5)):
                 r_chunk = cute.make_rmem_tensor((16,), Float32)
                 for idx in cutlass.range_constexpr(0, 16, 2):
                     y0, y1 = exp2_poly_f32x2(shifted[idx], shifted[idx + 1])
@@ -1164,12 +1167,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         row_bad = cutlass.Boolean(False)
         if cutlass.const_expr(fixed_anchor):
             numerator_probe = values.reduce(cute.ReductionOp.ADD, Float32(0), reduction_profile=0)
-            if cutlass.const_expr(use_polynomial):
-                checked_sum = (total >= Float32(_LEGACY_SUM_LO)) & (
-                    total <= Float32(_LEGACY_SUM_HI)
-                )
-            else:
-                checked_sum = (total >= Float32(_EX2_SUM_LO)) & (total <= Float32(_EX2_SUM_HI))
+            checked_sum = (total >= Float32(_EX2_SUM_LO)) & (total <= Float32(_EX2_SUM_HI))
             finite_output = (numerator_probe < Float32.inf) & (numerator_probe > -Float32.inf)
             row_bad = ~(checked_sum & finite_output)
         bf.store((values * cute.arch.rcp_approx(total)).to(BFloat16))
@@ -2502,12 +2500,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         row_bad = cutlass.Boolean(False)
         if cutlass.const_expr(fixed_anchor):
             numerator_probe = values.reduce(cute.ReductionOp.ADD, Float32(0), reduction_profile=0)
-            if cutlass.const_expr(use_polynomial):
-                checked_sum = (total >= Float32(_LEGACY_SUM_LO)) & (
-                    total <= Float32(_LEGACY_SUM_HI)
-                )
-            else:
-                checked_sum = (total >= Float32(_EX2_SUM_LO)) & (total <= Float32(_EX2_SUM_HI))
+            checked_sum = (total >= Float32(_EX2_SUM_LO)) & (total <= Float32(_EX2_SUM_HI))
             finite_output = (numerator_probe < Float32.inf) & (numerator_probe > -Float32.inf)
             row_bad = ~(checked_sum & finite_output)
         r_scaled = cute.make_rmem_tensor((D,), Float32)
@@ -6473,12 +6466,7 @@ def compute_cert_params(
         if cert_exp_bound_override is None
         else float(cert_exp_bound_override)
     )
-    if use_polynomial:
-        b_cert = max(0.0, (_CERT_EXP_BOUND - ws) / _CERT_MARGIN)
-        if eff_override is not None:
-            b_cert = max(0.0, eff_override)
-        return ws, max(0.0, b_cert - ws), ws, b_cert
-
+    del use_polynomial
     e_hi = max(1.0, _EX2_TOTAL_EXP_CAP - ws)
     w_max = max(ws, _EX2_ADAPTIVE_W_MAX) if eff_adaptive else ws
     b_cert = w_max + e_hi
@@ -6518,13 +6506,12 @@ def _use_polynomial_for_capability(
     override: Optional[bool] = None,
 ) -> bool:
     """Return whether Pass-1 fixed-anchor softmax splits 2 of 8 chunks onto cubic FMA."""
-    del capability
     if override is not None:
         return bool(override)
     env_override = _env_use_polynomial_override()
     if env_override is not None:
         return env_override
-    return False
+    return capability == (10, 0)
 
 
 def make_compile_key(
