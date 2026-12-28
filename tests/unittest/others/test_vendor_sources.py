@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import stat
@@ -286,6 +287,21 @@ def _load_vendor_sources_module() -> ModuleType:
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_gate_up_uses_the_same_deepgemm_revision_as_its_headers() -> None:
+    """The specialized Gate/Up kernel includes headers from the build dependency."""
+    lock_path = (
+        _REPO_ROOT / "cpp/tensorrt_llm/kernels/fp8BlockGateUp/3rdparty/vendor_sources.lock.yaml"
+    )
+    lock = _load_vendor_sources_module()._load_lock(lock_path)
+    kernel = lock.vendors["deepgemm-fp8-gate-up"].commit
+    manifest = _REPO_ROOT / "3rdparty/fetch_content.json"
+    dependencies = json.loads(manifest.read_text(encoding="utf-8"))["dependencies"]
+    headers = next(dep["git_tag"] for dep in dependencies if dep["name"] == "deepgemm")
+    assert kernel == headers, (
+        f"DeepGEMM revision mismatch in {lock_path} ({kernel}) and {manifest} ({headers})"
+    )
 
 
 @pytest.mark.parametrize(
