@@ -28,6 +28,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.checkpoint impor
     load_denoiser_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.denoiser import (
+    KV,
     LATENT_CHUNK_FRAMES,
     LayerCache,
     LongLiveDenoiser,
@@ -215,13 +216,20 @@ def test_load_rejects_incomplete_local_bundle(tmp_path):
         pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
 
 
-def test_chunk_cache_preserves_first_block_and_commits_clean_history():
+def test_chunk_cache_preserves_first_block_and_commits_clean_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     generator = torch.Generator().manual_seed(17)
     model = LongLiveDenoiser(dim=24, ffn_dim=32, heads=2, layers=1, text_dim=16, channels=2)
     prompt = torch.randn((1, 8, 16), generator=generator)
     chunks = torch.randn((5, 1, 2, 2, 4, 4), generator=generator)
     caches = model.new_cache(prompt)
     committed = []
+
+    def expected_history(current: KV) -> KV:
+        keys, values = zip(committed[0], committed[3], committed[4], current, strict=True)
+        return torch.cat(keys, dim=1), torch.cat(values, dim=1)
+
     with torch.inference_mode():
         for index, chunk in enumerate(chunks):
             rope = model.rotary(chunk, index * chunk.shape[2])
@@ -230,11 +238,22 @@ def test_chunk_cache_preserves_first_block_and_commits_clean_history():
             assert len(caches[0].history) == min(index, 3)
             model(chunk, torch.tensor(0), rope, caches, commit=True)
             committed.append(caches[0].history[-1])
+
+        chunk = chunks[-1]
+        rope = model.rotary(chunk, len(chunks) * chunk.shape[2])
+        timestep = torch.tensor(999)
+        flow = model(chunk, timestep, rope, caches)
+        reference_history = Mock(side_effect=expected_history)
+        monkeypatch.setattr(caches[0], "with_current", reference_history)
+        expected_flow = model(chunk, timestep, rope, caches)
+        reference_history.assert_called_once()
+        torch.testing.assert_close(flow, expected_flow)
+
     assert [id(kv) for kv in caches[0].history] == [id(committed[i]) for i in (0, 3, 4)]
     assert not model.new_cache(prompt)[0].history
 
 
-def test_attention_consumes_the_sink_and_latest_blocks_after_eviction():
+def test_cache_concatenates_sink_and_latest_blocks_after_eviction() -> None:
     blocks = [
         (torch.full((1, 1, 1, 2), index), torch.full((1, 1, 1, 2), -index)) for index in range(5)
     ]
