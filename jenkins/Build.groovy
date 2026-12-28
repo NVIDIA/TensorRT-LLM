@@ -512,25 +512,13 @@ def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
     }
 }
 
-def copyBuildArtifact(sourceRoot, targetRoot, name, netrcPath)
-{
-    def sourcePath = "${sourceRoot}/${name}"
-    def targetPath = "${targetRoot}/${name}"
-    def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
-    echo "Copying cached artifact ${sourcePath} to ${targetPath}"
-    return artifactoryRequestStatus(
-        "POST",
-        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
-        netrcPath)
-}
-
-// Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com.
-def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts, String dispatcherArchive)
+// Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
+// with the copy API of that instance. When one of them is absent there, the run rebuilds.
+def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 {
     def reused = false
     stage(stageName) {
         def sourceRoot = reuseArtifactPath
-        def targetRoot
         def netrcPath = ""
         try {
             catchError(
@@ -538,7 +526,7 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts, String dispatch
                 stageResult: 'UNSTABLE',
                 catchInterruptions: false) {
                 sourceRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", reuseArtifactPath)
-                targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
+                def targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
                 // The publishing credential copies.
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
@@ -561,26 +549,20 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts, String dispatch
                 if (absent) {
                     error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
                 }
+                def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
                 for (artifactKey in artifactKeys) {
-                    def status = copyBuildArtifact(sourceRoot, targetRoot, artifactKey, netrcPath)
+                    def sourcePath = "${sourceRoot}/${artifactKey}"
+                    def targetPath = "${targetRoot}/${artifactKey}"
+                    echo "Copying cached artifact ${sourcePath} to ${targetPath}"
+                    def status = artifactoryRequestStatus(
+                        "POST",
+                        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
+                        netrcPath)
                     if (!(status ==~ /2\d\d/)) {
-                        error(artifactoryFailureMessage("aws", "${targetRoot}/${artifactKey}", status, "deploy"))
+                        error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
                     }
                 }
                 reused = true
-            }
-            // Never leave an old dispatcher archive next to a rebuilt worker package.
-            if (reused && dispatcherArchive) {
-                def status
-                try {
-                    status = copyBuildArtifact(sourceRoot, targetRoot, dispatcherArchive, netrcPath)
-                } catch (Exception e) {
-                    if (FailureClassifier.hasInterruption(e)) throw e
-                    status = "000"
-                }
-                if (!(status ==~ /2\d\d/)) {
-                    echo "WARNING: Could not copy ${dispatcherArchive} (HTTP ${status}). Dispatchers can use the full package."
-                }
             }
         } finally {
             if (netrcPath) {
@@ -626,11 +608,10 @@ def uploadArtifacts(artifacts, prefix, retryTimes, serverId)
 
 // Publishes the packaged builds to artifactory.nvidia.com: the layout path of UPLOAD_PATH in
 // sw-tensorrt-llm-generic-local, through server 'ArtifactoryAws', which must be defined first.
-def uploadPackagedBuilds(artifacts, String dispatcherArchive)
+def uploadPackagedBuilds(artifacts)
 {
-    def prefix = trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH)
     try {
-        uploadArtifacts(artifacts, prefix, 2, 'ArtifactoryAws')
+        uploadArtifacts(artifacts, trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH), 2, 'ArtifactoryAws')
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -638,21 +619,13 @@ def uploadPackagedBuilds(artifacts, String dispatcherArchive)
         echo "Upload to artifactory.nvidia.com failed using credential 'aws-artifactory-credentials'. If the upload log above reports HTTP 401 or 403, the Artifactory access token in that credential needs renewal or lacks deploy permission on sw-tensorrt-llm-generic-local."
         throw e
     }
-    if (dispatcherArchive) {
-        try {
-            uploadArtifacts([(dispatcherArchive): dispatcherArchive], prefix, 2, 'ArtifactoryAws')
-        } catch (Exception e) {
-            if (FailureClassifier.hasInterruption(e)) throw e
-            echo "WARNING: Could not upload ${dispatcherArchive}. Dispatchers can use the full package."
-        }
-    }
 }
 
-def buildOrCache(pipeline, key, reuseArtifactPath, outputs, image, k8s_cpu, runner)
+def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, runner)
 {
-    if (reuseArtifactPath && outputs.required) {
+    if (reuseArtifactPath && artifacts) {
         stage(key) {
-            if (!copyCachedArtifacts("[${key}] Reuse", reuseArtifactPath, outputs.required, outputs.dispatcher)) {
+            if (!copyCachedArtifacts("[${key}] Reuse", reuseArtifactPath, artifacts)) {
                 reuseArtifactPath = null
             }
         }
@@ -678,7 +651,7 @@ def buildOrCache(pipeline, key, reuseArtifactPath, outputs, image, k8s_cpu, runn
                     // The default value (if not configured) is 300 seconds:
                     timeout: 300
                 )
-                uploadPackagedBuilds(outputs.required, outputs.dispatcher)
+                uploadPackagedBuilds(artifacts)
             }
         }
     })
@@ -710,16 +683,15 @@ def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
         def wheelName = "tensorrt_llm-${wheelVersion}-${buildFlags.pythonTag}-${buildFlags.pythonTag}-${buildFlags.platformTag}.whl"
         artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = requiresBoltedArtifact ? [requireBolt: true] : null
     }
-    def outputs = [required: artifacts, dispatcher: tarName ? "dispatcher-${tarName}" : null]
     def runner = {
         artifacts.clear()
         def wheelEnv = !tarName ? ["CMAKE_POLICY_VERSION_MINIMUM=3.5"] : []
         withEnv(wheelEnv) {
-            outputs.dispatcher = runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
+            runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         }
     }
 
-    return [outputs, runner]
+    return [artifacts, runner]
 }
 
 // Returns the id of the BUILD_RETRY_QUERY_IDS signature the failed build attempt
@@ -746,7 +718,6 @@ def checkoutSourceWithLfs()
     trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
 }
 
-// Record the required artifacts and return the dispatcher archive name if packaging succeeded.
 def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
 {
     def tarName = buildFlags[TARNAME]
@@ -754,12 +725,11 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     def publishWheel = buildFlags.containsKey("wheelDirectory")
     // Published-wheel jobs use the build image's BASH_ENV for toolchain paths.
     def shellHeader = publishWheel ? "#!/bin/bash\n" : ""
-    sh(label: "Prepare build workspace", script: '''
-        pwd
-        ls -alh
-        ccache -sv
-        rm -rf **/*.xml *.tar.gz
-    ''')
+    // Step 1: cloning tekit source code
+    sh "pwd && ls -alh"
+    sh "env | sort"
+    sh "ccache -sv"
+    sh "rm -rf **/*.xml *.tar.gz"
 
     checkoutSourceWithLfs()
     // Set the version before copying the source, so the packaged source gets every version record.
@@ -770,29 +740,27 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     }
 
     if (tarName) {
-        // The working tree already holds the files from the LFS object store.
-        sh(label: "Stage package source", script: """
-            mkdir TensorRT-LLM
-            cp -r '${LLM_ROOT}/' TensorRT-LLM/src/
-            rm -rf TensorRT-LLM/src/.git/lfs
-        """)
+        sh "mkdir TensorRT-LLM"
+        sh "cp -r ${LLM_ROOT}/ TensorRT-LLM/src/"
+        // The LFS object store repeats content the working tree already holds, and
+        // nothing that unpacks the tarball runs git-lfs, so leave it out.
+        sh "rm -rf TensorRT-LLM/src/.git/lfs"
     }
 
     // Step 2: building wheels in container
     // Random sleep to avoid resource contention
     sleep(10 * Math.random())
-    sh(label: "Check build environment", script: """
-        nproc
-        free -g
-        hostname
-        cat '${CCACHE_DIR}/ccache.conf'
-        ldconfig --print-cache || true
-        ls -lh /
-        id || true
-        whoami || true
-        git config --global --add safe.directory '*'
-    """)
+    sh "curl ifconfig.me || true"
+    sh "nproc && free -g && hostname"
+    sh "cat ${CCACHE_DIR}/ccache.conf"
+
+    sh "env | sort"
+    sh "ldconfig --print-cache || true"
+    sh "ls -lh /"
+    sh "id || true"
+    sh "whoami || true"
     echo "Building TensorRT-LLM Python package ..."
+    sh "git config --global --add safe.directory \"*\""
     def pipArgs = is_linux_x86_64 ? "" : "--no-cache-dir"
     if (buildFlags.reinstallDependencies) {
         sh "${shellHeader}pip3 uninstall -y torch"
@@ -862,7 +830,6 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         wheelPath = "${LLM_ROOT}/build/${wheelName}"
     }
 
-    String dispatcherName
     if (tarName) {
         // Step 3: packaging wheels into tarfile
         sh "cp ${LLM_ROOT}/build/tensorrt_llm-*.whl TensorRT-LLM/"
@@ -874,38 +841,24 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
             artifacts[cppTestTarName] = cppTestTarName
         }
 
-        // Use the packaged source, not the test job's checkout. BOLT only changes the binaries.
-        // A failed tar can leave a partial archive. Only return its name on success.
-        dispatcherName = "dispatcher-${tarName}"
-        def packaged = sh(label: "Package worker and dispatcher files", returnStdout: true, script: """
-            mkdir -p TensorRT-LLM/attribution
-            for file in missing_files.json import_payload.json file_mappings.json; do
-                cp "${LLM_ROOT}/cpp/build/attribution/\$file" TensorRT-LLM/attribution/ || true
-            done
-            fmha=cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha
-            mkdir -p "TensorRT-LLM/\$fmha"
-            for file in cuda_ptx cutlass trtllm cuda KernelParams.h KernelParamsDecl.h; do
-                cp -r "${LLM_ROOT}/\$fmha/\$file" "TensorRT-LLM/\$fmha/"
-            done
-            rm -f '${tarName}'
-            pigz --version >&2 || true
-            tar --use-compress-program='pigz -k' -cf '${tarName}' TensorRT-LLM/
-            src=TensorRT-LLM/src
-            if tar -czf '${dispatcherName}' \\
-                "\$src"/jenkins/scripts "\$src"/jenkins/config "\$src"/jenkins/ci_versions.properties \\
-                "\$src"/tests/integration/test_lists "\$src"/tests/integration/defs/conftest.py \\
-                "\$src"/tests/integration/defs/.test_durations* "\$src"/tests/integration/defs/perf/_model_paths.py \\
-                "\$src"/tests/scripts/perf-sanity "\$src"/tests/test_common; then
-                echo '${dispatcherName}'
-            else
-                rm -f '${dispatcherName}' || true
-            fi
-        """).trim()
+        // Step 4: packaging attribution files into tarfile when they exist
+        sh "mkdir -p TensorRT-LLM/attribution"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/missing_files.json TensorRT-LLM/attribution/ || true"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
+
+        sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cutlass TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllm TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParams.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParamsDecl.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+
+        sh "rm -rf ${tarName}"
+        sh "pigz --version || true"
+        sh "bash -c 'tar --use-compress-program=\"pigz -k\" -cf ${tarName} TensorRT-LLM/'"
         artifacts[tarName] = tarName
-        if (packaged != dispatcherName) {
-            echo "WARNING: Could not create ${dispatcherName}. Dispatchers can use ${tarName}."
-            dispatcherName = null
-        }
     }
 
     // BOLT consume (premerge): opt-in via BOLT_CONSUME_ENABLED. Pull the branch's
@@ -941,7 +894,6 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     } else if (publishWheel) {
         echo "[bolt-consume] withholding unoptimized release wheel ${wheelName}; BOLT profiles are unavailable"
     }
-    return dispatcherName
 }
 
 // Optimize an artifact before publication. Tarballs retain their canonical and

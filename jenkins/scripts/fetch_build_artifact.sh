@@ -394,10 +394,10 @@ read_artifact() {
     fi
     if [[ "$MODE" == dispatcher ]]; then
         # Check the exact worker package even on a fat image cache hit. An older
-        # slurm_install.sh also needs its URL. The two BOLT variants share one source tree.
+        # slurm_install.sh also needs its URL. All build variants share one source archive.
         PACKAGE_URL="$(file_url)"
-        local package_path="$LAYOUT_PATH" package_sha1="$SHA1" name="${LAYOUT_PATH##*/}"
-        LAYOUT_PATH="${package_path%/*}/dispatcher-${name#bolted-}"
+        local package_path="$LAYOUT_PATH" package_sha1="$SHA1"
+        LAYOUT_PATH="${package_path%/*}/slurm-dispatcher.tar.gz"
         # A retry can find that the archive disappeared after the first lookup.
         with_retries lookup_step && with_retries fetch_step
         rc=$?

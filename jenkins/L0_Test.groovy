@@ -850,7 +850,7 @@ def prepareDispatcher(pipeline, remote, cluster, String config, String jobWorksp
     return withBuildArtifactReader(pipeline, sbatch?.tmpDir) { reader ->
         def tarName = BUILD_CONFIGS[config][TARNAME]
         def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName, reader)
-        def archive = "dispatcher-${tarName}"
+        def archive = "slurm-dispatcher.tar.gz"
         def url = LocalTimeout.run(pipeline, 30, "package download") {
             fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher", reader)
         }
