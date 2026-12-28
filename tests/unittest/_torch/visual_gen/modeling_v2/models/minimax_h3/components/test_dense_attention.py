@@ -1287,7 +1287,18 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert not cudnn_cache.graphs
 
     # H3PrimsDensePlanCache, H3PrimsRoutedPlanCache, H3CudnnCache, and H3FlashInferCache
-    # enforce bounded LRU eviction just like H3TrtllmWorkspaceCache.
+    # validate positive capacities and enforce bounded LRU eviction just like H3TrtllmWorkspaceCache.
+    for cache_cls, kwarg in (
+        (H3PrimsDensePlanCache, "max_plans"),
+        (H3PrimsRoutedPlanCache, "max_plans"),
+        (H3CudnnCache, "max_graphs"),
+        (H3FlashInferCache, "max_plans"),
+    ):
+        for invalid in (0, -1):
+            with pytest.raises(ValueError, match=f"{kwarg} must be >= 1"):
+                cache_cls(**{kwarg: invalid})
+        assert cache_cls(**{kwarg: 1}) is not None
+
     bounded_dense = H3PrimsDensePlanCache(max_plans=2)
     bounded_dense.plans[("a",)] = 1
     bounded_dense.plans[("b",)] = 2

@@ -1117,13 +1117,15 @@ class ModelEngine:
         self._lora_owner = None
         if self.model is not None:
             release_localized_moe_weights(self.model)
-            for module in self.model.modules():
-                clear_rope = getattr(module, "clear_rope_cache", None)
-                if callable(clear_rope):
-                    clear_rope()
-                rope_cache = getattr(module, "__dict__", {}).get("_rotary_pos_emb_thw_cache")
-                if rope_cache is not None:
-                    rope_cache.cache_clear()
+            modules_fn = getattr(self.model, "modules", None)
+            if callable(modules_fn):
+                for module in modules_fn():
+                    clear_rope = getattr(module, "clear_rope_cache", None)
+                    if callable(clear_rope):
+                        clear_rope()
+                    rope_cache = getattr(module, "__dict__", {}).get("_rotary_pos_emb_thw_cache")
+                    if rope_cache is not None:
+                        rope_cache.cache_clear()
         self.model = None
         self.mrope_deltas = None
         self.input_processor = None
@@ -1184,9 +1186,10 @@ class ModelEngine:
     def _close_collective_model_workspaces(self) -> None:
         """Close model-owned collective IPC workspaces during rank-aligned terminal teardown."""
         model = getattr(self, "model", None)
-        if model is None:
+        modules_fn = getattr(model, "modules", None) if model is not None else None
+        if not callable(modules_fn):
             return
-        for module in model.modules():
+        for module in modules_fn():
             close_ws = getattr(module, "close_finalize_allreduce_workspace", None)
             if callable(close_ws):
                 close_ws()

@@ -156,10 +156,14 @@ def test_release_accept_workspace_clears_fields_and_runs_barriers():
     )
 
     events = []
+    barrier_states = []
 
     class _FakeComm:
         def Barrier(self):
             events.append("barrier")
+            barrier_states.append(
+                (ws.uc is None, ws.keys is None, ws.counters is None, ws.handle is None, ws.mc_ptr)
+            )
 
         def Free(self):
             events.append("free")
@@ -174,6 +178,10 @@ def test_release_accept_workspace_clears_fields_and_runs_barriers():
     )
     release_accept_workspace(ws)
     assert events == ["barrier", "barrier", "free"]
+    assert barrier_states == [
+        (False, False, False, False, 0x1234),
+        (True, True, True, True, 0),
+    ]
     assert ws.uc is None and ws.keys is None and ws.counters is None
     assert ws.handle is None and ws.comm is None and ws.mc_ptr == 0
 

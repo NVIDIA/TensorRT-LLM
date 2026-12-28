@@ -671,6 +671,7 @@ def test_model_engine_cleanup_shuts_manager_after_graphs_while_model_is_alive():
         {
             "prepare_cleanup",
             "shutdown_moe_load_balancer",
+            "_close_collective_model_workspaces",
             "finish_cleanup",
             "_release_model_loader",
             "cleanup",
@@ -722,6 +723,7 @@ def test_model_engine_prepare_failure_participates_in_unsafe_preflight():
         {
             "prepare_cleanup",
             "shutdown_moe_load_balancer",
+            "_close_collective_model_workspaces",
             "finish_cleanup",
             "_release_model_loader",
             "cleanup",
@@ -794,6 +796,16 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         shared_expert_module,
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
+    k3_mla_module = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.mla"
+    monkeypatch.setitem(
+        sys.modules,
+        k3_mla_module,
+        SimpleNamespace(
+            release_identity_rope_tables=lambda *, include_active=False: events.append(
+                ("k3_rope", include_active)
+            )
+        ),
+    )
     live_executors = [False]
     csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
     monkeypatch.setitem(
@@ -848,14 +860,22 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("cache", 3, 99),
         ("o_a", 3, None),
         ("shared_act",),
+        ("k3_rope", True),
     ]
     assert executor._terminal_model_engines == ()
 
-    # When another open executor exists in the process, shared activation buffers stay live.
+    # When another open executor exists in the process, shared activation buffers and K3 RoPE tables stay live.
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()
     assert events == [("cache", 3, 99), ("o_a", 3, None)]
+
+    # Absent K3 MLA module is ignored cleanly when no executors remain live.
+    events.clear()
+    live_executors[0] = False
+    monkeypatch.delitem(sys.modules, k3_mla_module, raising=False)
+    executor.release_rank_local_caches()
+    assert events == [("cache", 3, 99), ("o_a", 3, None), ("shared_act",)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
