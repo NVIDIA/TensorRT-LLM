@@ -999,8 +999,7 @@ class DisaggTransferCoordinator:
         can admit different batches, so those stages agree within each pipeline.
         """
         pp = self._dist.pp_size > 1
-        independent = self._enable_attention_dp and self._dist.tp_size > 1 and pp
-        gather = None if independent else self._gen_batch_gather()
+        gather = self._gen_batch_gather()
         if gather is None and not pp:
             return
         local_failed_ids = [

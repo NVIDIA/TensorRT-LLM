@@ -57,6 +57,7 @@ from tensorrt_llm.bindings.executor import (ContextPhaseParams,
 from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
                                                           ReqIdsSet)
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.executor.utils import KvTransferShutdownRefused
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
 # yapf: disable
@@ -2192,6 +2193,8 @@ class PyExecutor:
         self.gather_all_responses = False
 
         if kv_cache_transceiver is not None:
+            kv_cache_transceiver.set_queued_request_lookup(
+                waiting_queue.queued_load.__contains__)
             self.hang_detector.register_status_provider(
                 kv_cache_transceiver.get_status_dump)
         cache_transceiver_config = getattr(self.llm_args,
@@ -4211,7 +4214,10 @@ class PyExecutor:
             if guided is not None:
                 guided.close()
         if self.kv_cache_transceiver is not None:
-            self.kv_cache_transceiver.prepare_shutdown()
+            try:
+                self.kv_cache_transceiver.prepare_shutdown()
+            except RuntimeError as error:
+                raise KvTransferShutdownRefused(str(error)) from error
         if self.resource_manager is not None:
             if preserve_kv_cache_managers:
                 preserved_types = (
@@ -6075,6 +6081,15 @@ class PyExecutor:
             )
             fitting_disagg_gen_init_requests, wait_for_disagg_gen_transfer_progress = (
                 self.disagg.admit(fitting_disagg_gen_init_requests))
+            if (self.enable_attention_dp and self.dist.tp_size > 1
+                    and self.dist.cp_size > 1 and not uses_async_gen_transfer()
+                    and not is_gen_only_no_context_benchmark()):
+                # Every first-stage CP rank schedules locally, but later stages
+                # receive CP rank zero's list. Align even empty admissions before
+                # any rank decides whether to enter the blocking receive vote.
+                fitting_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        fitting_disagg_gen_init_requests))
             local_schedule = (scheduled_batch, fitting_disagg_gen_init_requests,
                               num_fitting_reqs,
                               wait_for_disagg_gen_transfer_progress)

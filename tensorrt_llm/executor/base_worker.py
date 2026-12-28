@@ -1480,9 +1480,12 @@ class BaseWorker(GenerationExecutor):
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
 
-                if not errors and action == _SleepWakeupAction.SLEEP:
-                    self._validate_sleep_config(tags)
-                    self._validate_memory_release(tags)
+                    # A negative ACK still completes PREPARE. Each rank must mark
+                    # incompatible KV routes for rediscovery, including rank 0.
+                    if (action == _SleepWakeupAction.SLEEP
+                            and len(prepare_acks) == len(prepared_ranks)):
+                        self._validate_sleep_config(tags)
+                        self._validate_memory_release(tags)
 
                 if not errors and (has_mnnvl_resources or rebuild_regions
                                    ) and action == _SleepWakeupAction.WAKEUP:

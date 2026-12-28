@@ -65,7 +65,8 @@ def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     sender._num_threads = 1
     sender._send_task_queues = [queue.Queue()]
     sender._pending_settlements = [{}]
-    sender._pending_session_quiescence = {}
+    sender._pending_session_quiescence = set()
+    sender._expired_bounce_requests = {}
     sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = threading.Lock()
@@ -193,7 +194,9 @@ def test_worker_orders_session_ack_after_piece_reports(
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
-                assert (401, 0) in sender._pending_session_quiescence
+                assert sender._pending_session_quiescence == {
+                    transfer_mod._SessionQuiescence(401, 0, "tcp://gen:1234")
+                }
                 return False
         sent.append(message)
         if message == acknowledgement:

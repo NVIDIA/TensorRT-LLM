@@ -350,32 +350,19 @@ def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync
     assert h.effects.failed == [(_VOTE_MSG, [req], False)]
 
 
-@pytest.mark.parametrize(
-    "tp_size,pp_size,gathers",
-    [
-        pytest.param(2, 2, False, id="tp2_pp2_skips"),
-        pytest.param(1, 2, True, id="tp1_pp2_gathers"),
-        pytest.param(2, 1, True, id="tp2_pp1_gathers"),
-    ],
-)
+@pytest.mark.parametrize("tp_size,pp_size", [(2, 2), (1, 2), (2, 1)])
 def test_sync_receive_failure_gather_under_attention_dp_follows_pp_scheduling(
-    sync_mode, tp_size, pp_size, gathers
+    sync_mode, tp_size, pp_size
 ) -> None:
-    """Under attention DP with tp_size > 1 the PP loop schedules on each first-stage
-    rank, so the CP ranks may hold different requests and cannot share one gather;
-    it is skipped there. Every other layout gives the CP ranks the same requests."""
+    """The first stage aligns CP admissions before publishing the pipeline schedule."""
     dist = _cp_dist([[1]], enable_attention_dp=True, tp_size=tp_size, pp_size=pp_size)
     h = CoordinatorHarness(dist=dist, enable_attention_dp=True)
     req = _gen_init(h, 1)
 
     h.coordinator.receive_gen_init([req])
 
-    assert dist.gathered == ([([], [])] if gathers else [])
-    assert req.state == (
-        LlmRequestState.DISAGG_TRANS_ERROR
-        if gathers or pp_size > 1
-        else LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    )
+    assert dist.gathered == [([], [])]
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
 
 
 def test_sync_receive_pp_peer_failure_stops_decode(sync_mode: None) -> None:

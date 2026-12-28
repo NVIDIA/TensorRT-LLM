@@ -204,7 +204,7 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     worker._receiver._ownership_poisoned = None
     sender._sessions = {}
     sender._peer_requests = {}
-    sender._pending_session_quiescence = {}
+    sender._pending_session_quiescence = set()
     sender._send_task_queues = []
     sender._dealers = {}
     sender._pending_settlements = []

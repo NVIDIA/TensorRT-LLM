@@ -3,7 +3,8 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
+                    Optional)
 
 if TYPE_CHECKING:
     import torch
@@ -621,6 +622,10 @@ class KvCacheTransceiver(ABC):
     def has_poisoned_transfer_buffer(self) -> bool:
         """Return True when a cancelled transfer may have corrupted a shared buffer."""
         return False
+
+    def set_queued_request_lookup(self, is_queued: Callable[[int],
+                                                            bool]) -> None:
+        """Keep publications for requests awaiting executor admission."""
 
     def forget_context_prefill(self, req: LlmRequest) -> None:
         """Drop prefill bookkeeping when a context request terminates."""

@@ -485,6 +485,36 @@ def test_transfer_drain_failure_keeps_cache_owned(executor):
     assert not ex._resources_released
 
 
+def test_public_shutdown_retries_refused_kv_drain(executor, monkeypatch):
+    from tensorrt_llm.executor.worker import GenerationExecutorWorker
+    from tensorrt_llm.llmapi.llm import LLM
+
+    ex, events = executor
+    ex.local_cleanup = Mock()
+    ex.kv_cache_transceiver.prepare_shutdown = Mock(side_effect=[RuntimeError("DMA active"), None])
+    worker = object.__new__(GenerationExecutorWorker)
+    worker.engine = ex
+    worker.rpc_server = None
+    worker.doing_shutdown = False
+    worker.llm_args = SimpleNamespace(backend="pytorch")
+    worker._handle_background_error = Mock()
+    llm = object.__new__(LLM)
+    llm._executor = worker
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+
+    with pytest.raises(RuntimeError, match="DMA active"):
+        llm.shutdown()
+    assert llm._executor is worker and worker.engine is ex and worker.doing_shutdown
+    assert "cache" not in events and "unregister" not in events
+    llm.shutdown()
+    llm.shutdown()
+    assert llm._executor is None and worker.engine is None
+    assert ex.kv_cache_transceiver.prepare_shutdown.call_count == 2
+    assert events.count("cache") == events.count("unregister") == 1
+    assert events.index("cache") < events.index("unregister")
+
+
 def test_release_stops_pipeline_progress_before_gpu_teardown(executor):
     ex, events = executor
     ex.dist.pp_size = 2

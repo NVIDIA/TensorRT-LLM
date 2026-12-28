@@ -956,6 +956,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # separate drain snapshot would not be sufficient: late evidence can make an
         # owner unretirable before close() acquires its lock.
         for rid, session in list(self._recv_sessions.items()):
+            if isinstance(session, RxSession) and session._bounce_writers_pending():
+                # The scheduler is stopped. A retry must still drive missing
+                # settlements and collect refusals on the publication sockets.
+                if session._sleep_sender_info:
+                    session._receiver._drain_writer_rejections()
+                self._cancel_unreached_bounce_writers(session)
             if getattr(session, "_retirement", None) is not None:
                 # Close unpublished admission before inspecting drain state.
                 # Published accessors remain retained; do not notify peers here.
@@ -1596,15 +1602,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     @staticmethod
     def _cancel_unreached_bounce_writers(session: object) -> None:
-        """Cancel the writers of a blocked bounce receive that no cancel has reached yet.
-
-        A broadcast candidate whose group was not selected never writes and
-        reports only when asked to stop.
-        """
+        """Request missing bounce settlements even if an earlier cancel was delivered."""
         if isinstance(session, RxSession) and session._bounce_writers_pending():
-            unsent = session.capture_cancel_targets() - session._cancelled_sender_endpoints
-            if unsent:
-                session.notify_cancel(unsent, nonblocking=True)
+            session.notify_cancel(nonblocking=True)
 
     def _build_to_process(
         self, sessions: dict, consensus: list, wait_num: int, block_all: bool
@@ -3449,6 +3449,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if self._context_info_endpoint
             else None,
         }
+
+    def set_queued_request_lookup(self, is_queued: Callable[[int], bool]) -> None:
+        self._transfer_worker.is_queued = is_queued
 
     def forget_context_prefill(self, req: LlmRequest) -> None:
         """Let the sender sweep peer metadata if prefill ended before a send."""

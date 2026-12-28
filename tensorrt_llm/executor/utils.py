@@ -222,6 +222,10 @@ def is_context_length_exceeded_message(message: str) -> bool:
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
 
+class KvTransferShutdownRefused(RuntimeError):
+    """KV pools remain registered until a later shutdown can drain the transfers."""
+
+
 class EngineDeadError(RuntimeError):
     """Raised by pending and new requests once the engine is known dead.
 

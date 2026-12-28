@@ -3789,6 +3789,40 @@ class TestDeferUnreadyGenReceivesGate:
 
 
 class TestDisaggTransferAdmissionPP:
+    @pytest.mark.parametrize("local_ids", [[], [2]])
+    def test_blocking_admission_aligns_first_stage_cp_ranks(self, monkeypatch, local_ids):
+        monkeypatch.setenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "1")
+        executor = object.__new__(PyExecutor)
+        executor.enable_attention_dp = True
+        executor.dist = Mock(
+            rank=2 if local_ids else 0,
+            is_first_pp_rank=True,
+            is_last_pp_rank=False,
+            tp_size=2,
+            cp_size=2,
+            pp_size=2,
+        )
+        executor.dist.cp_allgather.return_value = [[], [2]]
+        executor.dist.cp_broadcast.return_value = SerializableSchedulerOutput.from_scheduler_result(
+            ScheduledRequests(), [], 0, False
+        )
+        executor.send_schedule_handles = [None]
+        executor.wait_on_pp_send_handles = Mock()
+        coordinator, _, _ = _make_transfer_coordinator(tp_size=2)
+        coordinator._enable_attention_dp = True
+        coordinator._dist = executor.dist
+        executor._disagg_coordinator = coordinator
+        candidates = [_make_disagg_transfer_request(rid, 32) for rid in local_ids]
+        executor._schedule = Mock(return_value=(ScheduledRequests(), candidates, 0))
+        coordinator.admit = Mock(return_value=(candidates, False))
+
+        _, admitted, _, _ = executor._pp_schedule_and_propagate(0)
+
+        executor.dist.cp_allgather.assert_called_once_with(local_ids, small_payload=True)
+        assert not executor.dist.cp_broadcast.call_args.args[0].fitting_disagg_gen_init_requests
+        assert not admitted
+        assert not executor.dist.isend_object.call_args.args[0].fitting_disagg_gen_init_requests
+
     def test_pp_schedule_serializes_the_admission_decision(self) -> None:
         """Rank 0 admits right after scheduling; the admitted subset and the
         backpressure flag are what it serializes for the other ranks."""

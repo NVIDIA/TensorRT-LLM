@@ -411,22 +411,24 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         assert receiver._refresh_registrations == {"ctx-info"}
         assert receiver._sender_ep_instance_map["ctx-info"] is info
 
-        # Restart CTX at the same bootstrap address and writer port.
+        # A replacement can keep the writer port but move its bootstrap.
+        upgraded = transfer.DisaggregatedParams(ctx_info_endpoint="ctx-new") if late else params
         patch.setattr(sender, "_shared_ucx_progress", True)
         patch.setattr(sender._registrar.self_rank_info, "instance_name", "upgraded")
         original = info
         info = SimpleNamespace(instance_name="upgraded", sender_endpoints=["ctx0"])
         if late:
-            attempt = receiver.begin_rank_info(params)
+            attempt = receiver.begin_rank_info(upgraded)
             assert attempt is not None
             try:
                 assert attempt.wait() is info
             finally:
                 attempt.release()
         else:
-            assert receiver._get_sender_info(params) is info
+            assert receiver._get_sender_info(upgraded) is info
         assert info.shared_ucx_progress and not receiver._refresh_registrations
-        assert receiver.begin_rank_info(params) is None
+        assert set(receiver._sender_ep_instance_map) == {"healthy", upgraded.ctx_info_endpoint}
+        assert receiver.begin_rank_info(upgraded) is None
         with receiver._sessions_lock:
             receiver.require_shared_progress_locked()
         info = original
@@ -1567,7 +1569,20 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
         )
         return req
 
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
+
     request, cancelled = context_request(502), context_request(503)
+    sender._add_req_info(502, 1, info)
+    waiting = FCFSWaitingQueue([RequestQueueItem(502), RequestQueueItem(503)])
+    tx.set_queued_request_lookup(waiting.queued_load.__contains__)
+    now[0] += sender._STALE_REQ_INFO_TTL_S + 1.0
+    tx.check_context_transfer_status(at_least_request_num=0)
+    assert set(sender._peer_requests) == {502, 503}
+    assert set(sender._peer_requests[502]) == {0, 1}
+    assert waiting.pop_request().id == 502
+    assert waiting.pop_request().id == 503
+    sweep.reset_mock()
     tw.has_all_peer_req_infos_for_send.return_value = False
     tx.prepare_context_requests([request, cancelled])
     now[0] += sender._STALE_REQ_INFO_TTL_S + 1.0
@@ -1848,7 +1863,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
         _agent_failed=False,
         _ownership_poisoned=None,
         _sessions={99: object()},
-        _pending_session_quiescence={},
+        _pending_session_quiescence=set(),
         _peer_requests={},
         _send_task_queues=[],
         _pending_settlements=[],
@@ -1924,8 +1939,24 @@ def test_parked_receiver_checks_the_original_writer_before_retirement() -> None:
     dealer.try_receive.side_effect = [[*rejection[:-1], b"incorrect-token!"], None]
     receiver._drain_writer_rejections()
     assert tracker and "boot" in receiver._sender_ep_instance_map
+    # A replacement can replay a lost refusal on a new socket only for the
+    # exact publication it rejected, without a reverse registration.
+    _, replacement, _ = _make_sleep_worker(dp_size=1, peer_requests={})
+    replacement._messenger = Mock()
+    info = _make_recv_req_info(715, token)
+    replacement._respond_with_kv(
+        b"first", [b"REQUEST_DATA", info.to_bytes(), token, transfer.msgpack.packb(("old", 0))]
+    )
+    replacement._messenger.send.assert_called_once_with([b"first", *rejection])
+    replacement._messenger.send.reset_mock()
+    cancel = [transfer.MessageType.CANCEL_SESSION, b"715", b"gen", b"0", b"old", token]
+    replacement._handle_cancel_session([*cancel[:-1], b"incorrect-token!"], b"new")
+    replacement._handle_cancel_session([*cancel[:3], b"1", *cancel[4:]], b"new")
+    replacement._messenger.send.assert_not_called()
+    replacement._handle_cancel_session(cancel, b"new")
+    replacement._messenger.send.assert_called_once_with([b"new", *rejection])
     receiver._next_rejection_poll = 0
-    dealer.try_receive.side_effect = [rejection, None]
+    dealer.try_receive.side_effect = [replacement._messenger.send.call_args.args[0][1:], None]
     tracker.wait_for_retirement(receiver, transfer.time.monotonic() + 2)
     assert not tracker and not receiver._sender_ep_instance_map
 
@@ -2157,7 +2188,7 @@ def _make_sleep_worker(
         _routed_cancels={},
         _expired_publication_fences={},
         _expired_bounce_requests={},
-        _pending_session_quiescence={},
+        _pending_session_quiescence=set(),
         _retired_rids=dict(retired_rids or {}),
         _sleep_fenced=False,
         _send_task_queues=[task_queue],
@@ -2542,7 +2573,7 @@ def test_prepare_sleep_multi_rank_gen_first_post_fence_fails_kv_and_aux(rollback
     )
     sender0._respond_with_kv(b"peer", [b"REQUEST_DATA", info_gen1_c0.to_bytes(), token_r1_c0])
 
-    assert sender0._pending_session_quiescence == {}
+    assert not sender0._pending_session_quiescence
     assert sender0._peer_requests == {}
     ctx0_messages = [message for endpoint, message in queue0.items if endpoint == "gen-ep-1"]
     assert ctx0_messages == [
@@ -2692,7 +2723,7 @@ def test_prepare_sleep_multi_rank_ctx_first_post_fence_fails_kv_only(rollback: b
             0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token1
         )
     ]
-    assert sender0._pending_session_quiescence == {}
+    assert not sender0._pending_session_quiescence
     assert sender0._peer_requests == {}
 
 
@@ -2758,7 +2789,7 @@ def test_prepare_sleep_adp_gen_first_post_rollback_multi_rank(
     sender._respond_with_kv(b"peer", [b"REQUEST_DATA", info1.to_bytes(), token1])
 
     assert sender._peer_requests == {}
-    assert sender._pending_session_quiescence == {}
+    assert not sender._pending_session_quiescence
     assert dealer_messages == []
     if wants_no_submission:
         assert expected_terminal is not None
@@ -2814,7 +2845,7 @@ def test_prepare_sleep_explicit_routed_cancel_restores_session_quiesced(rollback
     thread_dealer.try_send.assert_called_once_with(
         [transfer.MessageType.SESSION_QUIESCED, b"0", str(rid).encode("ascii")]
     )
-    assert sender._pending_session_quiescence == {}
+    assert not sender._pending_session_quiescence
 
     info1 = _make_recv_req_info(
         rid,
@@ -2832,7 +2863,20 @@ def test_prepare_sleep_explicit_routed_cancel_restores_session_quiesced(rollback
     assert dealer_messages == []
     assert sender._peer_requests == {}
     assert task_queue.items == [transfer._SessionQuiescence(rid, 1, "gen-ep-1")]
-    assert (rid, 1) in sender._pending_session_quiescence
+    cancel = [transfer.MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"1", b"ctx", token1]
+    sender._handle_cancel_session(cancel)
+    sender._handle_cancel_session(cancel)
+    bare, tagged = task_queue.items
+    assert sender._send_session_quiesced(bare)
+    assert sender._pending_session_quiescence == {tagged}
+    assert sender._send_session_quiesced(tagged)
+    assert thread_dealer.try_send.call_args.args[0] == [
+        transfer.MessageType.SESSION_QUIESCED,
+        b"0",
+        str(rid).encode(),
+        token1,
+    ]
+    assert not sender._pending_session_quiescence
 
 
 def test_clear_session_atomic_retirement_and_prepare_sleep_skips_retired_rids() -> None:

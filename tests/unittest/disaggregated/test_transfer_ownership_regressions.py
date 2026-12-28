@@ -1670,7 +1670,7 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._instance_rank = 0
     sender._num_threads = 1
     sender._pending_settlements = [{}]
-    sender._pending_session_quiescence = {}
+    sender._pending_session_quiescence = set()
     sender._routed_cancels = {}
     sender._expired_publication_fences = {}
     sender._expired_bounce_requests = {}
@@ -2107,7 +2107,7 @@ def test_routed_cancel_acknowledges_only_after_local_drain() -> None:
     sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"109", b"gen", b"1"])
     marker = sender._send_task_queues[0].get_nowait()
     assert not sender._send_session_quiesced(marker)
-    assert sender._pending_session_quiescence == {(rid, peer_rank): marker}
+    assert sender._pending_session_quiescence == {marker}
 
     task._native_inflight = 0
     pending = Mock(write_meta=Mock(unique_rid=rid, peer_rank=peer_rank))
@@ -5308,6 +5308,75 @@ def test_bounce_cancel_settles_unsubmitted_destination_in_either_cancel_order(ct
         sender._submit_fallback_transfer(
             ctx.kv_tasks[0], 0, request, (request,), None, ctx, owned=False
         )
+
+
+@pytest.mark.cpu_only
+def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch):
+    rid = 137
+    sender, ctx = _make_bounce_ctx(rid)
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
+    session._sender_endpoints = {"ctx"}
+    sender._MAX_DEFERRED_RESULTS = 1
+    sender._thread_local = threading.local()
+    sender._context_first_ownership = False
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    tasks = sender._send_task_queues[0]
+    tasks.put(("0", sender._no_submission_msg(136, 0, _KV_RESULT_REPORT_TOKEN)))
+    full = threading.Event()
+    recovered = threading.Event()
+    flushed = threading.Event()
+    delivered = threading.Event()
+    results = []
+
+    def send(frames):
+        if not recovered.is_set():
+            return False
+        if frames[0] == MessageType.KV_AGENT_RESULT:
+            if transfer_mod._KV_RESULT_FRAME.unpack(frames[1])[1] == rid:
+                results.append(frames)
+                delivered.set()
+            else:
+                flushed.set()
+        return True
+
+    def cancel(request_id, targets, **kwargs):
+        sender._handle_cancel_session(
+            [MessageType.CANCEL_SESSION, str(request_id).encode(), b"gen", b"0"]
+        )
+        return targets
+
+    receiver.send_cancel_to_senders = cancel
+    sender._get_or_connect_thread_dealer = Mock(return_value=SimpleNamespace(try_send=send))
+    assert session.cancel()
+    tasks.put(full)
+    thread = threading.Thread(target=sender._process_task_queue, args=(0,))
+    thread.start()
+    try:
+        assert full.wait(2)
+        assert not _closes_reusably(session, rid)
+        assert ctx.close()
+        recovered.set()
+        assert flushed.wait(2)
+        assert not delivered.is_set()
+        session._next_bounce_cancel_retry = 0
+        transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver._init_receive_cancellation_state()
+        transceiver._transfer_worker = Mock()
+        transceiver._recv_sessions = {rid: session}
+        transceiver._recv_reqs = {rid: object()}
+        transceiver._send_sessions = {}
+        transceiver._send_reqs = {}
+        with pytest.raises(RuntimeError, match="session close refused"):
+            transceiver.prepare_shutdown()
+        assert delivered.wait(2)
+        Receiver._process_kv_agent_result(receiver, b"", results.pop())
+        transceiver.prepare_shutdown()
+        assert _closes_reusably(session, rid)
+    finally:
+        tasks.put(None)
+        thread.join(2)
 
 
 @pytest.mark.cpu_only

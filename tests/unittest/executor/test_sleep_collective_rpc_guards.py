@@ -926,16 +926,23 @@ class TestMultiRankAckErrorPropagation:
             {"status": "error", "error": "rank 2 exploded"},
         ]
         w, _ = _make_proto_worker(responses)
+        from tensorrt_llm._torch.disaggregation.native.transfer import Receiver
+
+        receiver = object.__new__(Receiver)
+        receiver._shutdown = True
+        receiver._refresh_registrations = set()
+        receiver._sender_ep_instance_map = {"old": SimpleNamespace(shared_ucx_progress=False)}
+        w.engine.prepare_memory_release = lambda tags: receiver.require_shared_progress_locked()
 
         with (
-            patch("tensorrt_llm._torch.virtual_memory.release_with_tag"),
-            patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
+            patch("tensorrt_llm._torch.virtual_memory.release_with_tag") as release,
             patch("torch.cuda.synchronize"),
-            patch("gc.collect"),
-            patch("torch.cuda.empty_cache"),
+            pytest.raises(RuntimeError, match="rank 2 exploded") as exc,
         ):
-            with pytest.raises(RuntimeError, match="rank 2 exploded"):
-                w._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.KV_CACHE])
+            w._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.KV_CACHE])
+        assert "TRTLLM_NIXL_NUM_THREADS" in str(exc.value)
+        assert receiver._refresh_registrations == {"old"}
+        release.assert_not_called()
 
     def test_multiple_peer_errors_aggregated(self):
         """Errors from several peers must all appear in the raised message."""

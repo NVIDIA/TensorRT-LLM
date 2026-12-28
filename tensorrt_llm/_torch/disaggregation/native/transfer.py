@@ -29,6 +29,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -1031,7 +1032,7 @@ class Sender(SenderBase):
         # Ownership mode also fences existing sessions: keep one entry per
         # cancelled immutable ID until Sender teardown, not merely metadata TTL.
         self._pre_cancelled_rids: dict[int, bool] = {}
-        self._pending_session_quiescence: dict[tuple[int, int], _SessionQuiescence] = {}
+        self._pending_session_quiescence: set[_SessionQuiescence] = set()
         self._routed_cancels: dict[int, float] = {}
         self._expired_bounce_requests: dict[tuple[int, int], tuple[float, int, bytes]] = {}
         # unique_rid -> fence time, for fences installed only because a bounce
@@ -1187,7 +1188,11 @@ class Sender(SenderBase):
             self._peer_requests.pop(unique_rid, None)
             self._peer_requests_timestamps.pop(unique_rid, None)
 
-    def sweep_stale_req_infos(self, prefilling: set[int] | None = None) -> None:
+    def sweep_stale_req_infos(
+        self,
+        prefilling: set[int] | None = None,
+        is_queued: Callable[[int], bool] | None = None,
+    ) -> None:
         """Evict RecvReqInfo entries that have no matching TxSession and exceed the TTL.
 
         Called from the executor's context-status poll. With gen-first ADP
@@ -1210,7 +1215,7 @@ class Sender(SenderBase):
                 candidate_fences, now, self._RETIRED_SESSION_TTL_S
             )
             pending_rids = (
-                {rid for rid, _ in getattr(self, "_pending_session_quiescence", ())}
+                {marker.unique_rid for marker in getattr(self, "_pending_session_quiescence", ())}
                 if expired or expired_routed or expired_candidates
                 else set()
             )
@@ -1251,6 +1256,7 @@ class Sender(SenderBase):
                 for rid, ts in self._peer_requests_timestamps.items()
                 if now - ts > self._STALE_REQ_INFO_TTL_S
                 and (not prefilling or rid not in prefilling)
+                and (is_queued is None or not is_queued(rid))
             ]
         if not stale_rids:
             return
@@ -1353,6 +1359,7 @@ class Sender(SenderBase):
             peer_rank
         ) or session._retired_publications.get(peer_rank)
         if info is not None and getattr(info, "wants_no_submission_result", False):
+            self._remember_bounce_settlement(info)
             self._send_no_submission(info)
 
     def _release_held_aux(self, session: "TxSession", peer_rank: int) -> None:
@@ -1370,6 +1377,17 @@ class Sender(SenderBase):
         elif session is None:
             # A retired session settled its idle peers; repeating is harmless.
             self._send_kv_no_submission(write_meta)
+
+    def _remember_bounce_settlement(self, info: RecvReqInfo) -> None:
+        """Keep a claimed settlement replayable even if the result queue fills."""
+        with self._sessions_lock:
+            key = (info.unique_rid, info.instance_rank)
+            self._expired_bounce_requests.pop(key, None)
+            self._expired_bounce_requests[key] = (
+                time.monotonic(),
+                info.slice_id or 0,
+                info.kv_result_report_token,
+            )
 
     def _send_no_submission(self, info: RecvReqInfo, *, terminal: bool = True) -> None:
         message = self._no_submission_msg(
@@ -3377,6 +3395,8 @@ class Sender(SenderBase):
         )
         logger.error(reason)
         if include_aux is not None:
+            if info.wants_no_submission_result:
+                self._remember_bounce_settlement(info)
             self._send_failed_result_to_receiver(
                 info, include_aux=include_aux, defer_to_worker=True
             )
@@ -3465,7 +3485,7 @@ class Sender(SenderBase):
                         logger.error(f"Sender: error handling REGISTER_RANK_INFO: {e}")
                 case MessageType.CANCEL_SESSION:
                     try:
-                        self._handle_cancel_session(msg)
+                        self._handle_cancel_session(msg, send_id)
                     except Exception as e:
                         logger.error(f"Sender: error handling CANCEL_SESSION: {e}")
                 case _:
@@ -3635,14 +3655,28 @@ class Sender(SenderBase):
         finally:
             self._send_register_rank_reply(send_id, reply)
 
-    def _handle_cancel_session(self, message: list[bytes]):
+    @cached_property
+    def _writer_rejections(
+        self,
+    ) -> OrderedDict[tuple[bytes, bytes, int, int, bytes], tuple[float, list[bytes]]]:
+        """Listener-only replies for publications addressed to a different writer."""
+        return OrderedDict()
+
+    def _handle_cancel_session(self, message: list[bytes], send_id: bytes | None = None):
         unique_rid = int(message[1])
         token = None
         if len(message) == 6:
+            token = _check_kv_result_report_token(message[5])
+            key = (message[4], message[2], int(message[3]), unique_rid, token)
+            rejected = self._writer_rejections.get(key)
+            if rejected is not None:
+                expires, reply = rejected
+                if send_id is not None and time.monotonic() < expires:
+                    self._messenger.send([send_id, *reply])
+                return
             # Only the instance that accepted REQUEST_DATA can attest to its drain.
             if message[4] != self._registrar.self_rank_info.instance_name.encode():
                 return
-            token = _check_kv_result_report_token(message[5])
         elif len(message) not in (2, 4):
             return
         routed = len(message) in (4, 6)
@@ -3664,6 +3698,10 @@ class Sender(SenderBase):
             )
             # An explicit cancellation keeps its fence beyond the expiry bound.
             getattr(self, "_expired_publication_fences", {}).pop(unique_rid, None)
+            if route is not None and (session is None or unique_rid in self._routed_cancels):
+                expired_proof = getattr(self, "_expired_bounce_requests", {}).get(
+                    (unique_rid, route.peer_rank)
+                )
             if routed and not owned:
                 self._routed_cancels.setdefault(unique_rid, time.monotonic())
             if session is None or owned or routed:
@@ -3677,10 +3715,6 @@ class Sender(SenderBase):
             ):
                 with self._peer_requests_lock:
                     unsubmitted = list(self._peer_requests.get(unique_rid, {}).values())
-            if route is not None:
-                expired_proof = getattr(self, "_expired_bounce_requests", {}).get(
-                    (unique_rid, route.peer_rank)
-                )
         try:
             if session is not None:
                 if owned:
@@ -3700,8 +3734,10 @@ class Sender(SenderBase):
                     info, include_aux=info.aux_slot is not None and info.slice_id == 0
                 )
         if expired_proof is not None and route is not None:
-            _, slice_id, token = expired_proof
-            message = self._no_submission_msg(unique_rid, slice_id, token)
+            _, slice_id, proof_token = expired_proof
+            if route.token is not None and route.token != proof_token:
+                return
+            message = self._no_submission_msg(unique_rid, slice_id, proof_token)
             self._send_task_queues[hash((unique_rid, route.peer_rank)) % self._num_threads].put(
                 (route.endpoint, message)
             )
@@ -3723,10 +3759,10 @@ class Sender(SenderBase):
     def _reserve_session_quiescence_locked(
         self, marker: _SessionQuiescence
     ) -> Optional[_SessionQuiescence]:
-        key = (marker.unique_rid, marker.peer_rank)
-        if getattr(self, "_quiescence_closed", False) or key in self._pending_session_quiescence:
+        # A tokenless ACK cannot settle a tagged cancel, even on the same FIFO.
+        if getattr(self, "_quiescence_closed", False) or marker in self._pending_session_quiescence:
             return None
-        self._pending_session_quiescence[key] = marker
+        self._pending_session_quiescence.add(marker)
         return marker
 
     def _enqueue_session_quiescence(self, marker: _SessionQuiescence) -> None:
@@ -3775,7 +3811,7 @@ class Sender(SenderBase):
             logger.warning(f"Failed to acknowledge fenced session {marker.unique_rid}: {error}")
             return False
         with self._sessions_lock:
-            self._pending_session_quiescence.pop(key, None)
+            self._pending_session_quiescence.discard(marker)
         return True
 
     @nvtx_range("_respond_with_kv")
@@ -3812,6 +3848,20 @@ class Sender(SenderBase):
                     AgentResult.NOT_SUBMITTED,
                     kv_result_report_token=info.kv_result_report_token,
                 )
+                # Record only this refused publication, before the first reply
+                # can be lost. A reconnect can change the ROUTER identity.
+                key = (
+                    writer.encode(),
+                    info.instance_name.encode(),
+                    info.instance_rank,
+                    info.unique_rid,
+                    info.kv_result_report_token,
+                )
+                replies = self._writer_rejections
+                replies[key] = (time.monotonic() + self._RETIRED_SESSION_TTL_S, rejection)
+                replies.move_to_end(key)
+                if len(replies) > self._MAX_DEFERRED_RESULTS:
+                    replies.popitem(last=False)
                 self._messenger.send([send_id, *rejection])
                 return
             info.sleep_aware = True
@@ -4073,6 +4123,7 @@ class Sender(SenderBase):
                         aux_failure = session._settle_unsubmitted_peer(info.instance_rank)
                         if aux_failure is None:
                             return
+                        self._remember_bounce_settlement(info)
                         if aux_failure:
                             self._send_aux_result_to_receiver(info, AgentResult.FAILED)
                     result = AgentResult.NOT_SUBMITTED
@@ -4789,6 +4840,7 @@ class TxSession(TxSessionBase):
                             aux_failures.append(info)
         self._report_unsubmitted_aux_failures(aux_failures)
         for info in unsubmitted_kv:
+            self._sender._remember_bounce_settlement(info)
             self._sender._send_no_submission(info)
         if no_kv_submitted and report_unsubmitted_aux and not self._routed_cancelled:
             for info in req_infos:
@@ -5022,6 +5074,7 @@ class TxSession(TxSessionBase):
                         if aux_failure is not None:
                             settlements.append((info, aux_failure))
         for info, aux_failure in settlements:
+            self._sender._remember_bounce_settlement(info)
             self._sender._send_no_submission(info)
             if aux_failure:
                 self._sender._send_aux_result_to_receiver(info, AgentResult.FAILED)
@@ -7442,6 +7495,8 @@ class RxSession(RxSessionBase):
         self._cancelled_sender_endpoints.update(sent)
         tracker.cancels.update_live(rid, targets, sent)
 
+    _next_bounce_cancel_retry = 0.0
+
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
     ) -> None:
@@ -7458,6 +7513,13 @@ class RxSession(RxSessionBase):
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
+                # Bounce retains its receive until the terminal piece result.
+                # A delivered cancel alone cannot prove the scatter has drained.
+                if self._bounce_writers_pending():
+                    now = time.monotonic()
+                    if now >= self._next_bounce_cancel_retry:
+                        self._next_bounce_cancel_retry = now + 0.25
+                        self._cancelled_sender_endpoints.clear()
                 if (
                     isinstance(self._receiver, Receiver)
                     and self._receiver._sleep_tracker is not None
@@ -7466,6 +7528,8 @@ class RxSession(RxSessionBase):
                     return
             sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
+                if not sender_endpoints:
+                    return
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints, nonblocking=True
                 )
@@ -7978,6 +8042,7 @@ class TransferWorkerConfig:
 
 class TransferWorker:
     prefilling_rids: set[int] | None = None
+    is_queued: Callable[[int], bool] | None = None
 
     def __init__(self, config: TransferWorkerConfig):
         self._shutdown_prepared = False
@@ -8316,7 +8381,7 @@ class TransferWorker:
         if now < getattr(self, "_next_idle_req_sweep", 0.0):
             return
         self._next_idle_req_sweep = now + min(1.0, sender._STALE_REQ_INFO_TTL_S)
-        sender.sweep_stale_req_infos(self.prefilling_rids)
+        sender.sweep_stale_req_infos(self.prefilling_rids, self.is_queued)
 
     def _setup_peer_infrastructure(self, kvm: KVCacheManagerV2):
         self._rank_info_server = (
