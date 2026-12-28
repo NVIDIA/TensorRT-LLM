@@ -15,6 +15,7 @@
 """Which remote-level transports this machine can run, for the remote-level tests."""
 
 import functools
+from importlib.util import find_spec
 
 
 @functools.cache
@@ -42,7 +43,7 @@ def nixl_available() -> bool:
 @functools.cache
 def fabric_available() -> bool:
     """Whether device 0 can export a host-NUMA fabric allocation, as a fabric donor does (driver, Grace, IMEX)."""
-    if gpu_count() == 0:
+    if gpu_count() == 0 or find_spec("tensorrt_llm") is None:
         return False
     from cuda.bindings import driver as drv
 

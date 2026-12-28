@@ -795,6 +795,12 @@ bool KvCacheIntrospection::allTreePagesDroppable(KvCacheManager& manager)
     return true;
 }
 
+std::pair<int, double> KvCacheIntrospection::poolRebalanceSamples(KvCacheManager const& manager)
+{
+    auto const apiLock = manager.lockExclusive();
+    return {manager.mNumSampledKvCaches, manager.mAvgReusedLength.value()};
+}
+
 void KvCacheIntrospection::setNumSampledKvCaches(KvCacheManager& manager, int value)
 {
     manager.mNumSampledKvCaches = value;
