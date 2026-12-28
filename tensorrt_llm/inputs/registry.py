@@ -60,11 +60,13 @@ from .multimodal_data import (MEDIA_MODALITIES, _to_host,
                               _update_serialized_item, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
-from .tokenization import tokenize_prompt
+from .tokenization import MediaTokenizer, tokenize_prompt
 from .video import (VideoFrameSampler, VideoSamplingSpec, bind_video_frame_plan,
                     video_metadata_records, video_processor_options)
 
 if TYPE_CHECKING:
+    from transformers import ProcessorMixin
+
     from ..llmapi.llm_args import PromptTokenCacheConfig
     from .media_io import VideoFrameSelector
 
@@ -245,6 +247,9 @@ class BaseMultimodalInputProcessor(ABC):
     # the loader's uniform schedule and the delivered frames.
     video_frame_sampler: ClassVar[Optional[VideoFrameSampler]] = None
 
+    # None keeps the checkpoint tokenizer for requests with media.
+    media_tokenizer: ClassVar[Optional[type[MediaTokenizer]]] = None
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         """Registered modalities, narrowed by checkpoint-specific overrides."""
@@ -274,8 +279,7 @@ class BaseMultimodalInputProcessor(ABC):
     # native chat renderer emits string placeholders (e.g. Kimi-K3/K3.1).
     prefers_native_mm_token_ids: ClassVar[bool] = False
 
-    # Whether the subclass takes `enable_tokenization_cache` in `__init__` and
-    # uses `_init_tokenization_cache` and `_encode_with_tokenization_cache`.
+    # The subclass accepts `enable_tokenization_cache` for text, media or both.
     supports_tokenization_cache: ClassVar[bool] = False
 
     # Whether the subclass takes `prompt_token_cache_config` in `__init__`.
@@ -370,6 +374,9 @@ class BaseMultimodalInputProcessor(ABC):
                  vision_gpu_normalize: bool = False,
                  mm_encoder_only: bool = False,
                  **kwargs) -> None:
+        # The processor can use a different tokenizer from the text path.
+        self._tokenization_cache_requested = kwargs.pop(
+            "enable_tokenization_cache", False)
         super().__init__(**kwargs)
         self._config = config
         self._model_path = model_path
@@ -390,6 +397,18 @@ class BaseMultimodalInputProcessor(ABC):
         self._prefix_token_cache_tokenizer = tokenizer
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
+
+    def _init_media_tokenization_cache(self,
+                                       processor: "ProcessorMixin") -> None:
+        """Cache expanded media text with the processor's own tokenizer."""
+        if (not self._tokenization_cache_requested
+                or self.media_tokenizer is None):
+            return
+        reason = self.media_tokenizer.install(processor)
+        if reason:
+            logger.warning_once(
+                f"Cannot cache media tokenization for {self._model_path}: {reason}.",
+                key=("media_tokenization_cache", self._model_path))
 
     def get_prefix_token_cache(
             self) -> Optional[Tuple[PrefixTokenCache, OffsetTokenizer]]:

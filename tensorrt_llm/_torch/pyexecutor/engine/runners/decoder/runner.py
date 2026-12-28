@@ -77,7 +77,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
-from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_for_metadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import (
     NONFINITE_REQUEST_FLAGS_KEY,
@@ -264,6 +264,7 @@ class DecoderRunner(ScheduledModelRunner):
         iter_states: dict[str, Any],
         metrics: dict[str, float],
         mm_item_scheduler: MultimodalItemScheduler | None = None,
+        mrope_deltas: torch.Tensor | None = None,
     ) -> None:
         self._model = model
         if config.compile_only_piecewise_graphs:
@@ -376,7 +377,9 @@ class DecoderRunner(ScheduledModelRunner):
         self._eager_workspace_reclaimer: EagerWorkspaceReclaimer | None = None
         self._moe_workspace_reclaimer: CutlassWorkspaceReclaimer | None = None
 
-        self._buffers = DecoderInputBuffers.for_config(self._config, self._use_beam_search)
+        self._buffers = DecoderInputBuffers.for_config(
+            self._config, self._use_beam_search, mrope_deltas
+        )
         # Uploads the per-step metadata between decode replays (RuntimeHooks.stage_decode_inputs).
         self._host_uploader = HostUploader() if self.runtime_hooks.stage_decode_inputs else None
         if self._config.is_spec_decode and self.runtime_hooks.spec_step_fold is not None:
@@ -661,6 +664,7 @@ class DecoderRunner(ScheduledModelRunner):
             spec_config=self._config.spec_config,
             dynamic_draft_len_mapping=self._dynamic_draft_len_mapping,
             max_num_tokens=self._config.max_num_tokens,
+            num_seq_slots=self._config.num_seq_slots,
             use_mrope=self._config.use_mrope,
             original_max_total_draft_tokens=self._config.original_max_total_draft_tokens,
             enable_attention_dp=self._config.enable_attention_dp,
@@ -842,7 +846,7 @@ class DecoderRunner(ScheduledModelRunner):
         scheduled_requests = self._graphs.attention_dp_execution_batch(
             scheduled_requests, runtime_draft_len
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_kv_for_metadata(
             self._config.spec_config, resource_manager
         )
 
