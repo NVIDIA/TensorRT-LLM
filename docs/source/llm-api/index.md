@@ -426,7 +426,9 @@ the caches whose keys cover what a kernel was built from:
 The keys of the TRTLLM-Gen and DeepGEMM caches do not cover all of their
 headers, so `<digest>` names the headers of the installed wheel, from the
 SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
-editable install, these two caches are left out. An individually configured
+editable install, these two caches are left out. A variable that a process
+inherits with the value that TensorRT-LLM set, as `TRTLLM_KERNEL_CACHE_MANAGED`
+lists, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process. An individually configured
 variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
 caches, such as the AutoTuner's, whose results apply only to the setup that
 tuned them. When `TRTLLM_LOCAL_CACHE_DIR` is set, the Triton and Inductor
@@ -450,10 +452,13 @@ SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
 that added units; with none, it leaves the directory empty and prints `cold`.
 When `load` copies FlashInfer builds, it sets the mtime of the installed files
 of FlashInfer and TVM FFI that match their `RECORD` to 2000-01-01, so that
-Ninja does not build the copies again. A Ninja build outside `--dir` that is
-older than the install and that compiled other contents of these files does not
-build again either. `load` does not copy FlashInfer builds when
-`FLASHINFER_WORKSPACE_BASE` names a directory outside `--dir`.
+Ninja does not build the copies again. `load` does not copy FlashInfer builds
+when `FLASHINFER_WORKSPACE_BASE` names a directory outside `--dir`. Take a
+process with `TRTLLM_KERNEL_CACHE_DIR` whose FlashInfer workspace is outside
+each directory that `load` made. When that workspace holds a build that is older
+than the `RECORD` of FlashInfer or TVM FFI, the process gives these files the
+current time again. Ninja then builds again there, and in `--dir` too. A process
+without `TRTLLM_KERNEL_CACHE_DIR` keeps the old mtimes.
 `store` adds the units that the pool lacks, each file once by its SHA-256, and
 lists which units of the pool the job read, apart from the records that `load`
 reads. It does not add again a unit that the job loaded and that a prune or a
@@ -614,7 +619,10 @@ the process exits.
 An explicitly configured `FLASHINFER_WORKSPACE_BASE` takes precedence in both
 launch modes, while setting `TRTLLM_KERNEL_CACHE_DIR` or `TRTLLM_CACHE_DIR` does
 not: the slots are then under its `flashinfer` directory, that of
-`TRTLLM_KERNEL_CACHE_DIR` first. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
+`TRTLLM_KERNEL_CACHE_DIR` first. A `FLASHINFER_WORKSPACE_BASE` that still has
+the value that the kernel cache set, as in a child process, is not explicit:
+the slots are then under the `flashinfer` directory of `TRTLLM_KERNEL_CACHE_DIR`,
+or in that workspace without it. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank

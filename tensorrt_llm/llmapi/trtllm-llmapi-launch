@@ -173,6 +173,21 @@ except (ImportError, OSError, TypeError, ValueError) as error:
 PY
 }
 
+# Whether FLASHINFER_WORKSPACE_BASE still has the value that the kernel cache
+# (tensorrt_llm/kernel_cache.py) gave it, as TRTLLM_KERNEL_CACHE_MANAGED lists.
+function is_kernel_cache_workspace {
+    [ -n "$TRTLLM_KERNEL_CACHE_MANAGED" ] || return 1
+    python3 -S -c '
+import json, os, sys
+
+try:
+    managed = json.loads(os.environ["TRTLLM_KERNEL_CACHE_MANAGED"])
+except ValueError:
+    sys.exit(1)
+workspace = os.environ.get("FLASHINFER_WORKSPACE_BASE")
+sys.exit(not isinstance(managed, dict) or managed.get("FLASHINFER_WORKSPACE_BASE") != workspace)'
+}
+
 # FLASHINFER_CUBIN_DIR is left unset so FlashInfer keeps downloaded artifacts,
 # which include compiler inputs, inside the per-rank workspace. A caller-set
 # value is preserved. See docs/source/llm-api/index.md.
@@ -199,7 +214,12 @@ function configure_flashinfer_workspace {
 
     if [ -n "$FLASHINFER_WORKSPACE_BASE" ] && \
         [ "$FLASHINFER_WORKSPACE_BASE" != "$workspace_root" ]; then
-        return
+        # A workspace that the kernel cache of a parent process set follows
+        # TRTLLM_KERNEL_CACHE_DIR, or holds the rank workspaces without it.
+        is_kernel_cache_workspace || return 0
+        if [ "$root_variable" != "TRTLLM_KERNEL_CACHE_DIR" ]; then
+            workspace_root="$FLASHINFER_WORKSPACE_BASE"
+        fi
     fi
 
     # Isolate every rank, a single-rank launch included, so processes from

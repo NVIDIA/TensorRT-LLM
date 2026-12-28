@@ -18,7 +18,8 @@
 With ``TRTLLM_KERNEL_CACHE_DIR=<dir>``, each TensorRT-LLM process keeps the JIT kernels it builds
 in ``<dir>`` and reuses the ones that earlier processes built there. :func:`configure`, which
 ``import tensorrt_llm`` runs before it imports ``torch``, points the caches of :data:`CACHES` into
-``<dir>``, except those whose variables are already set. Each of these caches keys a kernel by what
+``<dir>``, except those whose variables are already set. A value that it gave a variable in a
+parent process does not count (:func:`managed`). Each of these caches keys a kernel by what
 the kernel was built from, or keeps it under a directory named after the rest
 (:attr:`Cache.source_tree`). Another TensorRT-LLM version can therefore reuse ``<dir>`` at the same
 path (some caches record absolute paths), given the same GPU architecture, CUDA version, Python ABI
@@ -35,7 +36,9 @@ starts afresh only the units of its caches.
   prints ``warm:<name>``, where ``<name>`` is the newest run that added units of them. Without
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again. After it copies FlashInfer builds, it gives the installed files
-  that they compile an old mtime (:func:`settle_ninja_sources`).
+  that they compile an old mtime (:func:`settle_ninja_sources`). A process whose FlashInfer
+  workspace holds builds that are older than the install gives the files the current time again
+  (:func:`release_ninja_sources`).
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
   lists the units of the pool that the job read, which loads do not read. It does not add again a
   unit that the load copied and that a prune or a quarantine removed since, also when a library
@@ -100,6 +103,9 @@ from typing import BinaryIO, TypeVar
 
 #: Names the directory of the kernel cache.
 KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
+#: Lists, as JSON, the cache variables that :func:`configure` set and their values. Child processes
+#: inherit it with them (:func:`managed`).
+MANAGED_ENV = "TRTLLM_KERNEL_CACHE_MANAGED"
 DEFAULT_KEEP_DAYS = 10.0
 DEFAULT_MAX_BYTES = 16 << 30
 #: Directory of the pool in the store; another layout of the pool would take another name.
@@ -298,8 +304,23 @@ def source_digests(package_dir: Path | None = None) -> dict[str, str]:
     return {tree: hashes[tree].hexdigest()[:16] for tree in trees if counts[tree]}
 
 
-#: The variables that :func:`configure` set in ``os.environ`` of this process, with their values.
-_SET_IN_PROCESS: dict[str, str] = {}
+def managed(environ: Mapping[str, str]) -> dict[str, str]:
+    """The cache variables of ``environ`` that still have the value that :func:`configure` gave them.
+
+    A :func:`configure` of this process or of a parent process gave them, maybe from another
+    kernel cache directory (:data:`MANAGED_ENV`).
+    """
+    try:
+        found = json.loads(environ.get(MANAGED_ENV) or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(found, dict):
+        return {}
+    return {
+        name: value
+        for name, value in found.items()
+        if name in _CACHE_BY_ENV and isinstance(value, str) and environ.get(name) == value
+    }
 
 
 def configure(
@@ -309,14 +330,17 @@ def configure(
 ) -> dict[str, str]:
     """Point the caches of :data:`CACHES` into ``$TRTLLM_KERNEL_CACHE_DIR``.
 
-    A cache whose variable is set keeps it. The variables that it sets in ``os.environ`` are kept
-    for :func:`set_in_process`.
+    A cache whose variable is set keeps it, unless the variable still has the value that a
+    :func:`configure` gave it (:func:`managed`). A child process inherits such a value, which can
+    come from another kernel cache directory, so the variable is set again. Without
+    ``$TRTLLM_KERNEL_CACHE_DIR``, nothing changes. :data:`MANAGED_ENV` lists the variables that it
+    sets.
 
     Args:
         environ: The environment to update; ``os.environ`` by default.
         package_dir: The ``tensorrt_llm`` package whose RECORD names the directories of the caches
             with a :attr:`Cache.source_tree`.
-        exclude: Variables of caches to leave as they are.
+        exclude: Variables of caches that it does not set.
 
     Returns:
         The variables that were set, with their values.
@@ -325,6 +349,8 @@ def configure(
     root = environ.get(KERNEL_CACHE_DIR_ENV, "")
     if not root:
         return {}
+    for name in managed(environ):
+        del environ[name]
     root = Path(os.path.expanduser(root))
     digests = None
     changed = {}
@@ -339,14 +365,11 @@ def configure(
                 continue
             path = path / digests[cache.source_tree]
         environ[cache.env] = changed[cache.env] = str(path)
-    if environ is os.environ:
-        _SET_IN_PROCESS.update(changed)
+    if changed:
+        environ[MANAGED_ENV] = json.dumps(changed, sort_keys=True)
+    else:
+        environ.pop(MANAGED_ENV, None)
     return changed
-
-
-def set_in_process(variable: str) -> str | None:
-    """The value that :func:`configure` gave ``variable`` in ``os.environ``, if it set it."""
-    return _SET_IN_PROCESS.get(variable)
 
 
 def cache_dirs(root: Path, digests: Mapping[str, str]) -> dict[str, Path]:
@@ -653,7 +676,7 @@ def settle_ninja_sources() -> tuple[int, int]:
 
     Only files whose contents match their RECORD get it, so ninja still rebuilds from a file that
     was changed after the install. Python files keep their mtime, which their bytecode caches
-    record.
+    record. :func:`release_ninja_sources` gives the files the current time again.
 
     Returns:
         How many files got it, and how many did not match their RECORD.
@@ -675,6 +698,86 @@ def settle_ninja_sources() -> tuple[int, int]:
         if failed:
             log(f"kept the mtime of {len(failed)} files of {name}, such as {failed[0]}")
     return settled, changed
+
+
+def _record_mtime_ns(name: str) -> int | None:
+    """The mtime of the RECORD of distribution ``name``, which the install wrote."""
+    try:
+        distribution = importlib.metadata.distribution(name)
+        for file in distribution.files or ():
+            if file.name == "RECORD" and file.parent.name.endswith(".dist-info"):
+                return os.stat(distribution.locate_file(file)).st_mtime_ns
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        pass
+    return None
+
+
+def _holds_older_output(directory: Path, mtime_ns: int) -> bool:
+    """Whether ``directory`` holds a ninja output of FlashInfer older than ``mtime_ns``.
+
+    The outputs are the objects (``*.o``) and the libraries (``*.so``) of its builds.
+    """
+    for parent, _, names in os.walk(directory):
+        for name in names:
+            if not name.endswith((".o", ".so")):
+                continue
+            try:
+                info = os.lstat(os.path.join(parent, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_mtime_ns < mtime_ns:
+                return True
+    return False
+
+
+def release_ninja_sources(environ: Mapping[str, str] | None = None) -> int:
+    """Give the files that :func:`settle_ninja_sources` settled the current time again, if needed.
+
+    Ninja does not rebuild an output that is newer than its sources. A settled file is older than
+    each output, so an output that was built before the install, maybe from other contents of the
+    file, is then current too. This function gives the settled files the current time when the
+    FlashInfer workspace of ``environ`` holds an output that is older than the RECORD of a
+    distribution of :attr:`Cache.ninja_sources`, and is outside each directory that ``load`` made
+    (:data:`MARKER`). Ninja then rebuilds that output, as it does without settled files. The
+    workspace is ``$FLASHINFER_WORKSPACE_BASE``, or the home directory without it.
+
+    Returns:
+        How many files got the current time.
+    """
+    environ = os.environ if environ is None else environ
+    base = Path(
+        os.path.abspath(os.path.expanduser(environ.get("FLASHINFER_WORKSPACE_BASE") or "~"))
+    )
+    try:
+        if any(_exists(directory / MARKER) for directory in (base, *base.parents)):
+            return 0
+    except OSError:
+        return 0
+    names = sorted({name for cache in CACHES for name in cache.ninja_sources})
+    installed = [mtime for mtime in map(_record_mtime_ns, names) if mtime is not None]
+    if not installed or not _holds_older_output(base / ".cache" / "flashinfer", max(installed)):
+        return 0
+    released = 0
+    for name in names:
+        failed = []
+        for path, _ in _installed_files(name):
+            if path.suffix in (".py", ".pyc"):
+                continue
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns == SOURCE_MTIME * 10**9:
+                    os.utime(path)
+                    released += 1
+            except OSError as error:
+                failed.append(f"{path}: {error}")
+        if failed:
+            log(f"kept the old mtime of {len(failed)} files of {name}, such as {failed[0]}")
+    if released:
+        log(
+            f"gave {released} settled files the current time: {base} holds FlashInfer builds "
+            "older than the install"
+        )
+    return released
 
 
 def _skipped(relative: PurePosixPath, cache: Cache) -> bool:

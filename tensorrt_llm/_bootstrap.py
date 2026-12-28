@@ -104,7 +104,10 @@ def _setup_kernel_cache() -> None:
     See :mod:`tensorrt_llm.kernel_cache`. Runs before :func:`_setup_jit_share` and
     :func:`_setup_unified_cache`, so that its directories take precedence over theirs.
     With ``TRTLLM_LOCAL_CACHE_DIR`` set, the Triton and Inductor caches stay in the per-worker
-    directories of :mod:`tensorrt_llm._local_cache`.
+    directories of :mod:`tensorrt_llm._local_cache`. A cache variable that the kernel cache of a
+    parent process set follows the directory of this process. When the FlashInfer workspace holds
+    builds that are older than the install and that no load copied, the settled ninja sources get
+    the current time again.
     """
     if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
         from . import kernel_cache
@@ -115,6 +118,7 @@ def _setup_kernel_cache() -> None:
 
             exclude = tuple(name for name, _ in _MANAGED_VARS)
         kernel_cache.configure(os.environ, Path(__file__).resolve().parent, exclude)
+        kernel_cache.release_ninja_sources(os.environ)
 
 
 def _setup_unified_cache() -> None:
