@@ -298,6 +298,10 @@ def source_digests(package_dir: Path | None = None) -> dict[str, str]:
     return {tree: hashes[tree].hexdigest()[:16] for tree in trees if counts[tree]}
 
 
+#: The variables that :func:`configure` set in ``os.environ`` of this process, with their values.
+_SET_IN_PROCESS: dict[str, str] = {}
+
+
 def configure(
     environ: MutableMapping[str, str] | None = None,
     package_dir: Path | None = None,
@@ -305,7 +309,8 @@ def configure(
 ) -> dict[str, str]:
     """Point the caches of :data:`CACHES` into ``$TRTLLM_KERNEL_CACHE_DIR``.
 
-    A cache whose variable is set keeps it.
+    A cache whose variable is set keeps it. The variables that it sets in ``os.environ`` are kept
+    for :func:`set_in_process`.
 
     Args:
         environ: The environment to update; ``os.environ`` by default.
@@ -334,7 +339,14 @@ def configure(
                 continue
             path = path / digests[cache.source_tree]
         environ[cache.env] = changed[cache.env] = str(path)
+    if environ is os.environ:
+        _SET_IN_PROCESS.update(changed)
     return changed
+
+
+def set_in_process(variable: str) -> str | None:
+    """The value that :func:`configure` gave ``variable`` in ``os.environ``, if it set it."""
+    return _SET_IN_PROCESS.get(variable)
 
 
 def cache_dirs(root: Path, digests: Mapping[str, str]) -> dict[str, Path]:
