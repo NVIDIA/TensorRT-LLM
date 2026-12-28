@@ -758,9 +758,10 @@ or `FmhaManager` (`fmha/selection.py`).
 - **Modeling V2 integration**:
   - Use `load_target_fmha_config(Path(__file__).resolve().parent)` from
     `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py` to load a target's
-    sibling `fmha_rules.json` or `fmha_perf_tables/` and unpack
-    `attention_kwargs()` into `create_attention(...)` or
-    `thop_attention_kwargs()` into `thop_attention(...)`.
+    sibling `fmha_rules.json` (and combine with `GlobalFmhaSelector` when
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1`) and unpack `attention_kwargs()` into
+    `create_attention(...)` or `thop_attention_kwargs()` into
+    `thop_attention(...)`.
 
 ##### 3.2.2.2 Library contract
 

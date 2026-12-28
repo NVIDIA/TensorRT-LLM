@@ -28,11 +28,9 @@ from typing import Any, Optional
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
-    FMHA_GLOBAL_CACHE_PATH_ENV,
     FMHA_GLOBAL_SELECTOR_ENV,
-    FMHA_PERF_TABLE_PATH_ENV,
     GlobalFmhaSelector,
-    default_perf_tables_dir,
+    resolve_perf_table_path,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
@@ -49,7 +47,6 @@ from tensorrt_llm.functional import AttentionMaskType, PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
 
 DEFAULT_FMHA_RULES_FILENAME = "fmha_rules.json"
-DEFAULT_FMHA_PERF_TABLES_DIRNAME = "fmha_perf_tables"
 FMHA_MAX_COMPILE_COST_ENV = "TRTLLM_FMHA_MAX_COMPILE_COST"
 
 _MAX_THOP_DISPATCHER_ENTRIES = 512
@@ -127,8 +124,6 @@ def load_target_fmha_config(
     fmha_libs: Sequence[str | type[Fmha]] | None = None,
     extra_libs: Sequence[str | type[Fmha]] = (),
     rules_filename: str = DEFAULT_FMHA_RULES_FILENAME,
-    perf_tables_path: str | Path | None = None,
-    perf_tables_dirname: str = DEFAULT_FMHA_PERF_TABLES_DIRNAME,
     use_global_selector: bool | None = None,
     max_compile_cost: FmhaCompileCost | str | None = None,
     compile_cost_tie_break_margin: float = 0.02,
@@ -137,25 +132,21 @@ def load_target_fmha_config(
     use_fmha_libs_env: bool = True,
     missing_ok: bool = False,
 ) -> ModelingV2FmhaConfig:
-    """Load a Modeling V2 target's FMHA rules, offline perf tables, and candidate library set.
+    """Load a Modeling V2 target's FMHA rules, candidate library set, and optional global selector.
 
     Args:
         target_path: Either the target directory containing ``fmha_rules.json``
-            and/or ``fmha_perf_tables/`` (for example ``Path(__file__).resolve().parent``)
-            or a direct path to a JSON rule file.
+            (for example ``Path(__file__).resolve().parent``) or a direct path
+            to a JSON rule file.
         fmha_libs: Explicit base FMHA candidate list overriding ``policy.fmha_libs``.
             When omitted, ``policy.fmha_libs`` from the rule file is used.
         extra_libs: Target-owned unregistered ``Fmha`` subclasses or library names
             prepended ahead of the resolved base list (deduplicated).
         rules_filename: Rule filename looked up when ``target_path`` is a directory.
-        perf_tables_path: Optional directory or JSON file of per-backend 2D offline
-            perf tables. Overrides target-local ``fmha_perf_tables/`` and env vars.
-        perf_tables_dirname: Subdirectory name looked up inside ``target_path``
-            when ``target_path`` is a directory and ``perf_tables_path`` is None.
-        use_global_selector: Controls wrapping into :class:`GlobalFmhaSelector`.
-            ``None`` (default) enables it automatically when perf tables are found
-            or ``TRTLLM_FMHA_GLOBAL_SELECTOR=1`` is set; ``True`` forces it;
-            ``False`` disables it even when env flags are set.
+        use_global_selector: Controls wrapping into :class:`GlobalFmhaSelector`
+            (loading packaged default perf tables or ``TRTLLM_FMHA_PERF_TABLE_PATH``
+            when set). ``None`` (default) follows ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``;
+            ``True`` forces it; ``False`` disables it even when env flags are set.
         max_compile_cost: Maximum allowed JIT compile cost for ``GlobalFmhaSelector``
             (``FmhaCompileCost`` or ``"prebuilt"`` / ``"fast_jit"`` / ``"slow_jit"``).
             Defaults to ``TRTLLM_FMHA_MAX_COMPILE_COST`` or ``FmhaCompileCost.FAST_JIT``.
@@ -166,48 +157,23 @@ def load_target_fmha_config(
         env_fingerprint: Optional hardware/software fingerprint for perf-table
             validation.
         use_fmha_libs_env: Whether ``TLLM_FMHA_LIBS`` environment overrides apply.
-        missing_ok: When True, missing target-local rule/table files return a
-            config without raising ``FileNotFoundError``.
+        missing_ok: When True, missing target-local rule files return a config
+            without raising ``FileNotFoundError``.
     """
     resolved = Path(target_path)
-    is_dir = resolved.is_dir()
-    rules_path = resolved / rules_filename if is_dir else resolved
+    rules_path = resolved / rules_filename if resolved.is_dir() else resolved
 
     policy: FmhaSelectionPolicy | None = None
     if rules_path.is_file():
         policy = FmhaSelectionPolicy.from_file(rules_path)
 
-    resolved_table_path: Path | None = None
-    if perf_tables_path is not None:
-        candidate = Path(perf_tables_path)
-        if candidate.exists():
-            resolved_table_path = candidate
-        elif not missing_ok:
-            raise FileNotFoundError(f"Modeling V2 FMHA perf tables path not found: {candidate}")
-    elif is_dir:
-        local_tables = resolved / perf_tables_dirname
-        if local_tables.exists():
-            resolved_table_path = local_tables
+    enable_global = (
+        _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
+        if use_global_selector is None
+        else bool(use_global_selector)
+    )
 
-    env_global_enabled = _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
-    if use_global_selector is False:
-        enable_global = False
-    elif use_global_selector is True:
-        enable_global = True
-    else:
-        enable_global = resolved_table_path is not None or env_global_enabled
-
-    if enable_global and resolved_table_path is None:
-        env_table_path = (
-            os.environ.get(FMHA_PERF_TABLE_PATH_ENV, "").strip()
-            or os.environ.get(FMHA_GLOBAL_CACHE_PATH_ENV, "").strip()
-        )
-        if env_table_path:
-            resolved_table_path = Path(env_table_path)
-        else:
-            resolved_table_path = default_perf_tables_dir()
-
-    if policy is None and resolved_table_path is None and not enable_global and not missing_ok:
+    if policy is None and not enable_global and not missing_ok:
         raise FileNotFoundError(f"Modeling V2 FMHA rules file not found: {rules_path}")
 
     base_libs: tuple[str | type[Fmha], ...] | None
@@ -235,7 +201,7 @@ def load_target_fmha_config(
         )
         selector = GlobalFmhaSelector(
             prior_policy=policy,
-            perf_table_path=resolved_table_path,
+            perf_table_path=resolve_perf_table_path(),
             max_compile_cost=_resolve_compile_cost(max_compile_cost),
             compile_cost_tie_break_margin=compile_cost_tie_break_margin,
             allow_extrapolation=allow_extrapolation,
@@ -743,7 +709,6 @@ def dispatch_thop_attention(
 
 
 __all__ = [
-    "DEFAULT_FMHA_PERF_TABLES_DIRNAME",
     "DEFAULT_FMHA_RULES_FILENAME",
     "FMHA_MAX_COMPILE_COST_ENV",
     "ModelingV2FmhaConfig",

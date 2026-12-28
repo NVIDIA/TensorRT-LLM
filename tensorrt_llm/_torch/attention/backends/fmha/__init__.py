@@ -25,7 +25,6 @@ from .fp4_mla import Fp4MlaFmha
 from .global_selector import (
     BUILTIN_FMHA_PERF_TABLES_DIR,
     FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
-    FMHA_GLOBAL_CACHE_PATH_ENV,
     FMHA_GLOBAL_CACHE_SCHEMA_VERSION,
     FMHA_GLOBAL_KV_LEN_BUCKETS,
     FMHA_GLOBAL_SELECTOR_ENV,
@@ -43,6 +42,7 @@ from .global_selector import (
     default_perf_tables_dir,
     normalize_batch_size_bucket,
     normalize_kv_len_bucket,
+    resolve_perf_table_path,
 )
 from .gqa_decode import GqaDecodeFmha
 from .interface import Fmha, FmhaCompileCost, FmhaPhase
@@ -90,7 +90,6 @@ __all__ = [
     "DEFAULT_FMHA_LIBS",
     "FMHA_BYPASS_PERF_GATE_ENV",
     "FMHA_GLOBAL_BATCH_SIZE_BUCKETS",
-    "FMHA_GLOBAL_CACHE_PATH_ENV",
     "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
     "FMHA_GLOBAL_KV_LEN_BUCKETS",
     "FMHA_GLOBAL_SELECTOR_ENV",
@@ -144,4 +143,5 @@ __all__ = [
     "is_fmha_perf_gate_bypassed",
     "normalize_batch_size_bucket",
     "normalize_kv_len_bucket",
+    "resolve_perf_table_path",
 ]

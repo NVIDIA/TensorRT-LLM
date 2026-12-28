@@ -29,7 +29,6 @@ from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registr
 from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
 from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
     BUILTIN_FMHA_PERF_TABLES_DIR,
-    FMHA_GLOBAL_CACHE_PATH_ENV,
     FMHA_GLOBAL_SELECTOR_ENV,
     FMHA_PERF_TABLE_PATH_ENV,
     BackendPerfTable,
@@ -40,6 +39,7 @@ from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
     GlobalFmhaSelector,
     default_perf_tables_dir,
     normalize_batch_size_bucket,
+    resolve_perf_table_path,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
@@ -1325,10 +1325,10 @@ def test_global_selector_mla_path_and_from_env(
 
     cache_path = tmp_path / "env_cache.json"
     monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
-    monkeypatch.setenv(FMHA_GLOBAL_CACHE_PATH_ENV, str(cache_path))
+    monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(cache_path))
     env_selector = GlobalFmhaSelector.from_env()
     assert env_selector is not None
-    assert env_selector.cache_path == cache_path
+    assert env_selector.perf_table_path == cache_path
 
     # Passing a declarative policy still honors TRTLLM_FMHA_GLOBAL_SELECTOR.
     prior_policy = FmhaSelectionPolicy(name="prior", rules=())
@@ -1340,7 +1340,7 @@ def test_global_selector_mla_path_and_from_env(
     )
     assert isinstance(wrapped_mgr.selector, GlobalFmhaSelector)
     assert wrapped_mgr.selector.prior_policy is prior_policy
-    assert wrapped_mgr.selector.cache_path == cache_path
+    assert wrapped_mgr.selector.perf_table_path == cache_path
 
 
 def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
@@ -2905,7 +2905,7 @@ def test_static_signature_extended_dimensions_roundtrip_and_isolation() -> None:
 def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """load_target_fmha_config resolves target-local perf tables, rules+tables, env overrides, and missing_ok."""
+    """load_target_fmha_config resolves sibling rules, default perf tables, and env overrides."""
     from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
         FMHA_GLOBAL_SELECTOR_ENV,
         FMHA_PERF_TABLE_PATH_ENV,
@@ -2913,7 +2913,6 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     )
     from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost
     from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-        DEFAULT_FMHA_PERF_TABLES_DIRNAME,
         FMHA_MAX_COMPILE_COST_ENV,
         ModelingV2FmhaConfig,
     )
@@ -2931,26 +2930,36 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     assert inert.fmha_libs is None
     assert inert.thop_attention_kwargs() == {"fmha_config": inert}
 
-    # Target-local fmha_perf_tables/ auto-enables GlobalFmhaSelector + combines with fmha_rules.json.
+    # Target with sibling fmha_rules.json defaults to pure declarative FmhaSelectionPolicy.
     gb300_tables = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
     target_dir = tmp_path / "ds_target"
     target_dir.mkdir()
     (target_dir / "fmha_rules.json").write_text(_EXAMPLE_RULES.read_text(encoding="utf-8"))
-    (target_dir / DEFAULT_FMHA_PERF_TABLES_DIRNAME).symlink_to(gb300_tables)
 
-    cfg = load_target_fmha_config(target_dir)
+    rules_only = load_target_fmha_config(target_dir)
+    assert rules_only.has_selector
+    assert isinstance(rules_only.fmha_selector, FmhaSelectionPolicy)
+
+    # Default perf-table resolution falls back to packaged perf_tables and is overridden by TRTLLM_FMHA_PERF_TABLE_PATH.
+    assert resolve_perf_table_path(103) == gb300_tables
+    monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(gb300_tables))
+    assert resolve_perf_table_path(100) == gb300_tables
+
+    # use_global_selector=True combines sibling fmha_rules.json with resolved perf tables.
+    cfg = load_target_fmha_config(target_dir, use_global_selector=True)
     assert cfg.has_selector
     assert isinstance(cfg.fmha_selector, GlobalFmhaSelector)
     assert isinstance(cfg.fmha_selector.prior_policy, FmhaSelectionPolicy)
     assert cfg.fmha_selector.max_compile_cost == FmhaCompileCost.FAST_JIT
+    assert cfg.fmha_selector.perf_table_path == gb300_tables
     assert len(cfg.fmha_selector.perf_tables) >= 2700
 
-    # Explicit use_global_selector=False falls back to pure declarative FmhaSelectionPolicy.
-    rules_only = load_target_fmha_config(target_dir, use_global_selector=False)
-    assert isinstance(rules_only.fmha_selector, FmhaSelectionPolicy)
-
-    # Env activation (TRTLLM_FMHA_GLOBAL_SELECTOR=1 without explicit path auto-loads packaged tables).
+    # Explicit use_global_selector=False stays on pure declarative FmhaSelectionPolicy even with env set.
     monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
+    disabled_global = load_target_fmha_config(target_dir, use_global_selector=False)
+    assert isinstance(disabled_global.fmha_selector, FmhaSelectionPolicy)
+
+    # Env activation (TRTLLM_FMHA_GLOBAL_SELECTOR=1 without TRTLLM_FMHA_PERF_TABLE_PATH auto-loads packaged tables).
     monkeypatch.delenv(FMHA_PERF_TABLE_PATH_ENV, raising=False)
     builtin_env_cfg = load_target_fmha_config(empty_dir, missing_ok=True)
     assert isinstance(builtin_env_cfg.fmha_selector, GlobalFmhaSelector)
@@ -2959,11 +2968,12 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     assert builtin_from_env is not None
     assert len(builtin_from_env.perf_tables) >= 1000
 
-    # Env activation with explicit TRTLLM_FMHA_PERF_TABLE_PATH + compile cost override.
+    # Env activation with explicit TRTLLM_FMHA_PERF_TABLE_PATH override + compile cost override.
     monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(gb300_tables))
     monkeypatch.setenv(FMHA_MAX_COMPILE_COST_ENV, "slow_jit")
     env_cfg = load_target_fmha_config(empty_dir, missing_ok=True)
     assert isinstance(env_cfg.fmha_selector, GlobalFmhaSelector)
+    assert env_cfg.fmha_selector.perf_table_path == gb300_tables
     assert env_cfg.fmha_selector.max_compile_cost == FmhaCompileCost.SLOW_JIT
     assert len(env_cfg.fmha_selector.perf_tables) >= 2700
 

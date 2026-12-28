@@ -56,7 +56,6 @@ if TYPE_CHECKING:
 FMHA_GLOBAL_CACHE_SCHEMA_VERSION = 1
 FMHA_PERF_TABLE_SCHEMA_VERSION = 2
 FMHA_GLOBAL_SELECTOR_ENV = "TRTLLM_FMHA_GLOBAL_SELECTOR"
-FMHA_GLOBAL_CACHE_PATH_ENV = "TRTLLM_FMHA_GLOBAL_CACHE_PATH"
 FMHA_PERF_TABLE_PATH_ENV = "TRTLLM_FMHA_PERF_TABLE_PATH"
 BUILTIN_FMHA_PERF_TABLES_DIR = Path(__file__).resolve().parent / "perf_tables"
 
@@ -82,6 +81,14 @@ def default_perf_tables_dir(sm_version: int | None = None) -> Path | None:
         if sm_dir.is_dir():
             return sm_dir
     return BUILTIN_FMHA_PERF_TABLES_DIR
+
+
+def resolve_perf_table_path(sm_version: int | None = None) -> Path | None:
+    """Return ``TRTLLM_FMHA_PERF_TABLE_PATH`` if set, else the packaged default perf tables."""
+    env_path = os.environ.get(FMHA_PERF_TABLE_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path)
+    return default_perf_tables_dir(sm_version=sm_version)
 
 
 def _env_flag_enabled(env_name: str) -> bool:
@@ -1390,14 +1397,9 @@ class GlobalFmhaSelector:
         """Construct a global selector when ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``."""
         if not _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV):
             return None
-        table_path: str | Path | None = (
-            os.environ.get(FMHA_PERF_TABLE_PATH_ENV, "").strip()
-            or os.environ.get(FMHA_GLOBAL_CACHE_PATH_ENV, "").strip()
-            or default_perf_tables_dir()
-        )
         return cls(
             prior_policy=prior_policy,
-            perf_table_path=table_path,
+            perf_table_path=resolve_perf_table_path(),
         )
 
     def batch_size_boundaries(self) -> tuple[int, ...]:
@@ -1667,9 +1669,9 @@ class GlobalFmhaSelector:
 
 
 __all__ = [
+    "BUILTIN_FMHA_PERF_TABLES_DIR",
     "BackendPerfTable",
     "FMHA_GLOBAL_BATCH_SIZE_BUCKETS",
-    "FMHA_GLOBAL_CACHE_PATH_ENV",
     "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
     "FMHA_GLOBAL_KV_LEN_BUCKETS",
     "FMHA_GLOBAL_SELECTOR_ENV",
@@ -1683,6 +1685,8 @@ __all__ = [
     "GlobalFmhaSelector",
     "LatencyPrediction",
     "default_env_fingerprint",
+    "default_perf_tables_dir",
     "normalize_batch_size_bucket",
     "normalize_kv_len_bucket",
+    "resolve_perf_table_path",
 ]
