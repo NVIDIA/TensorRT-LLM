@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import platform
 import signal
+import time
 import traceback
 import weakref
 from abc import ABC, abstractmethod
@@ -47,6 +48,7 @@ from .result import GenerationResult, IterationResult
 
 if TYPE_CHECKING:
     from ..._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from ...executor.rpc import RPCClient
     from ...executor.worker import GenerationExecutorWorker
     from .grpc_proxy import GenerationExecutorGrpcProxy
     from .proxy import GenerationExecutorProxy
@@ -59,6 +61,30 @@ __all__ = [
 if enable_llm_debug():
     # Mainly enable more detailed logging from cpp runtime.
     set_level("info")
+
+
+def _fetch_managed_metadata(client: "RPCClient") -> dict:
+    from ...executor.rpc.rpc_common import RPCError
+    try:
+        params = client.get_disaggregated_params().remote(timeout=5.0)
+        return params if isinstance(params, dict) else {}
+    except RPCError as error:
+        logger.warning("Failed to fetch standby metadata: %s", error)
+        return {}
+
+
+def _invoke_rank0_rpc(client: "RPCClient", method: str, args: tuple,
+                      kwargs: Optional[dict], non_block: bool) -> list:
+    """Use the remaining standby budget for the transport and worker."""
+    kwargs = kwargs or {}
+    call = getattr(client, method)(*args, **kwargs)
+    invoke = call.remote_future if non_block else call.remote
+    if method == "standby_control" and "deadline" in kwargs:
+        remaining = kwargs["deadline"] - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Standby deadline expired before dispatch.")
+        return [invoke(timeout=remaining)]
+    return [invoke()]
 
 
 async def empty_async_iterable() -> AsyncIterable:

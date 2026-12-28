@@ -2345,17 +2345,6 @@ def test_adp_receive_retirement_snapshot_keeps_empty_peer_live(
     ]
     request = _request(1)
     request.finish_by_reason(FinishReason.CANCELLED)
-    ranks[1].coordinator._retiring_gen_receives[1] = request
-
-    assert group.run(lambda rank: ranks[rank].coordinator.handle_errors_synced()) == [False, False]
-
-    assert all(rank.coordinator.has_retiring_gen_receives for rank in ranks)
-    assert [len(rank.dist.calls) for rank in ranks] == [1, 1]
-    assert ranks[0].dist.calls[0] == ("tp_allgather", {"error_ids": [], "blocked_ids": []})
-    assert ranks[1].dist.calls[0] == (
-        "tp_allgather",
-        {"error_ids": [], "blocked_ids": [], "retiring_gen_receives": True},
-    )
 
     def make_executor(rank: CoordinatorHarness) -> PyExecutor:
         engine = object.__new__(PyExecutor)
@@ -2369,6 +2358,10 @@ def test_adp_receive_retirement_snapshot_keeps_empty_peer_live(
         )
         engine._disagg_coordinator = rank.coordinator
         engine.dist = rank.dist
+        # In this group the two TP ranks are the entire world.
+        monkeypatch.setattr(rank.dist, "allgather", rank.dist.tp_allgather, raising=False)
+        engine._standby_drain_condition = threading.Condition()
+        engine.previous_batch = None
         engine.enable_attention_dp = True
         engine.kv_connector_manager = None
         engine.active_requests = []
@@ -2382,16 +2375,33 @@ def test_adp_receive_retirement_snapshot_keeps_empty_peer_live(
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.synchronize", synchronize
     )
-    assert [engine.should_stop_processing for engine in engines] == [False, False]
+    # Packed sync may skip handle_errors_synced on error-free iterations.
+    # Standby and control vote on current ownership even with a stale snapshot.
+    ranks[1].coordinator._retiring_gen_receives[1] = request
+    assert not any(rank.coordinator.has_retiring_gen_receives for rank in ranks)
+    group.run(lambda rank: engines[rank]._vote_standby_drain("poll", 0))
+    assert engines[0]._standby_drain_response == ("poll", 1)
     group.run(lambda rank: engines[rank]._handle_control_request())
     synchronize.assert_not_called()
-    assert [rank.dist.calls[-1] for rank in ranks] == [("tp_allgather", 0)] * 2
+    assert [rank.dist.calls[-1] for rank in ranks] == [("tp_allgather", 1), ("tp_allgather", 0)]
 
+    assert group.run(lambda rank: ranks[rank].coordinator.handle_errors_synced()) == [False, False]
+    assert all(rank.coordinator.has_retiring_gen_receives for rank in ranks)
+    assert ranks[0].dist.calls[-1] == ("tp_allgather", {"error_ids": [], "blocked_ids": []})
+    assert ranks[1].dist.calls[-1] == (
+        "tp_allgather",
+        {"error_ids": [], "blocked_ids": [], "retiring_gen_receives": True},
+    )
     ranks[1].coordinator._retiring_gen_receives.clear()
+    group.run(lambda rank: engines[rank]._vote_standby_drain("poll", 0))
+    assert engines[0]._standby_drain_response == ("poll", 0)
+    assert all(engine._control_drain_ready(0) for engine in engines)
+    assert [engine.should_stop_processing for engine in engines] == [False, False]
+
     group.run(lambda rank: ranks[rank].coordinator.handle_errors_synced())
     assert not any(rank.coordinator.has_retiring_gen_receives for rank in ranks)
     assert [engine.should_stop_processing for engine in engines] == [True, True]
-    assert [len(rank.dist.calls) for rank in ranks] == [3, 3]
+    assert [len(rank.dist.calls) for rank in ranks] == [5, 5]
 
 
 class _ReachedScheduler(Exception):

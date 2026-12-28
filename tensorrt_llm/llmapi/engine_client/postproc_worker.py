@@ -14,7 +14,8 @@ from ...bindings import executor as tllm
 from ...executor.ipc import ZeroMqQueue
 from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
-from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
+from ...executor.utils import (AdmissionResponse, ErrorResponse,
+                               PostprocWorkerConfig,
                                bucket_responses_by_frontend, is_llm_response)
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -377,7 +378,9 @@ class PostprocWorker(PostprocProcessor):
         ''' The loop for handle_response and keep producing outputs. '''
 
         async def handle_single_input(inp: PostprocWorker.Input,
-                                      batch: List[PostprocWorker.Output]):
+                                      batch: list[PostprocWorker.Output
+                                                  | ErrorResponse
+                                                  | AdmissionResponse]):
             assert isinstance(
                 inp, PostprocWorker.Input
             ), f"Expect PostprocWorker.Input, got {type(inp)}."
@@ -410,18 +413,18 @@ class PostprocWorker(PostprocProcessor):
 
         while not self._to_stop.is_set():
             batch = []
-            inputs: Optional[List[PostprocWorker.Input]
-                             | PostprocWorker.
-                             Input] = await self._pull_pipe.get_async()
-
-            if not isinstance(inputs, list):
-                inputs = [inputs]
+            incoming = await self._pull_pipe.get_async()
+            inputs: list[PostprocWorker.Input | AdmissionResponse | None]
+            inputs = incoming if isinstance(incoming, list) else [incoming]
 
             for inp in inputs:
                 if inp is None:
                     self._to_stop.set()
                     yield None
                     break
+                if isinstance(inp, AdmissionResponse):
+                    batch.append(inp)
+                    continue
                 if isinstance(inp, PackedPostprocDelivery):
                     for response in inp.responses():
                         await handle_single_input(

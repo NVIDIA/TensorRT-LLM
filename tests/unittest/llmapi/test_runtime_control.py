@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import NamedTuple
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -73,13 +73,16 @@ class _ControlMethods(NamedTuple):
 
 
 def _make_server(
-    *, asynchronous: bool = False, replay_cache_capacity: int = 4096
+    *, asynchronous: bool = False, replay_cache_capacity: int = 4096, standby: bool = False
 ) -> tuple[OpenAIServer, _ControlMethods]:
     server = object.__new__(OpenAIServer)
     server.app = FastAPI()
     generator_cls = AsyncLLM if asynchronous else LLM
     server.generator = object.__new__(generator_cls)
-    server.generator.args = SimpleNamespace(sleep_config=SleepConfig())
+    server.generator.args = SimpleNamespace(
+        sleep_config=SleepConfig(),
+        env_overrides={"TRTLLM_STANDBY_ROLE": "active"} if standby else None,
+    )
     method_factory = AsyncMock if asynchronous else MagicMock
     methods = _ControlMethods(
         release=method_factory(),
@@ -95,6 +98,17 @@ def _make_server(
     server._runtime_control_api_key = "secret"
     server._runtime_control_replay_cache = RuntimeControlReplayCache(replay_cache_capacity)
     server._register_runtime_control_routes()
+    if standby:
+        from tensorrt_llm.serve.api.ops.standby.api_router import attach_router
+        from tensorrt_llm.serve.api.ops.standby.serving import StandbyServing
+
+        server.app.state.ops_serving_standby = StandbyServing(
+            server.generator,
+            server._require_runtime_control_auth,
+            server._runtime_control_error,
+            server._runtime_control_error_response,
+        )
+        attach_router(server.app)
     return server, methods
 
 
@@ -523,3 +537,202 @@ def test_runtime_control_rejects_multiple_frontends(generator_cls):
             enable_runtime_control_endpoints=True,
             runtime_control_api_key="secret",
         )
+
+
+def test_signed_standby_routes() -> None:
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.rpc import RPCTimeout
+    from tensorrt_llm.executor.standby import StandbyInstance
+
+    server, _ = _make_server(standby=True)
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 4, False, 0)
+    queue.standby = StandbyInstance(queue, "active")
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.engine = SimpleNamespace(executor_request_queue=queue, wait_standby_drain=MagicMock())
+
+    def sleep(tags: list[str]) -> None:
+        queue.begin_sleep_transition(tags)
+        queue.complete_sleep_transition()
+
+    def wake(tags: list[str]) -> None:
+        queue.begin_wakeup_transition(tags)
+        queue.complete_wakeup_transition()
+
+    worker.sleep = sleep
+    worker.wakeup = wake
+    rpc = MagicMock(
+        side_effect=lambda method, args, kwargs=None: [
+            worker.standby_control(*args, **(kwargs or {}))
+        ]
+    )
+    llm = server.generator
+    assert isinstance(llm, LLM)
+    llm._collective_rpc = rpc
+
+    with TestClient(server.app) as client:
+        path = "/standby/status"
+        assert client.get(path).status_code == 401
+        status = client.get(path, headers=_signed_headers("GET", path, b""))
+        assert status.status_code == 200
+        assert status.json()["schema_version"] == 1
+        assert 0 < rpc.call_args.kwargs["kwargs"]["deadline"] - time.monotonic() <= 60
+        assert llm._standby_control("status", {})["schema_version"] == 1
+        identity = {
+            "expected_instance_id": status.json()["instance_id"],
+            "group_revision": 1,
+            "operation_id": "switch",
+        }
+        cmd = {**identity, "command_id": "bind"}
+        path = "/standby/bind"
+        body = json.dumps(cmd).encode()
+        for headers in (
+            _signed_headers("POST", "/standby/{action}", body),
+            _signed_headers("POST", "/standby/drain", body),
+            _signed_headers("POST", path, body + b" "),
+            _signed_headers("POST", path, body, key="wrong"),
+        ):
+            assert client.post(path, content=body, headers=headers).status_code == 401
+        assert _post(client, path, cmd).json()["bound"]
+        rpc.assert_called_with("standby_control", args=("bind", cmd), kwargs={"deadline": ANY})
+        assert _post(client, "/standby/admission_outcome", cmd).status_code == 404
+        conflict = _post(client, "/standby/drain", {**identity, "command_id": "bind"})
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["message"] == "Command ID has already been used."
+        assert (
+            _post(client, "/standby/drain", {**identity, "command_id": "drain"}).json()["phase"]
+            == "DRAINED"
+        )
+        assert _post(client, "/standby/cancel_drain", {**identity, "command_id": "cancel"}).json()[
+            "admission_open"
+        ]
+        assert (
+            _post(client, "/standby/drain", {**identity, "command_id": "drain-again"}).json()[
+                "phase"
+            ]
+            == "DRAINED"
+        )
+        sleep_body = {**identity, "command_id": "sleep", "tags": ["model"], "timeout_seconds": 2}
+        worker.sleep = MagicMock(side_effect=RuntimeError("allocation still in use"))
+        failed = _post(client, "/standby/sleep", {**sleep_body, "command_id": "busy"})
+        assert failed.status_code == 500
+        assert failed.json()["phase"] == "DRAINED"
+        assert failed.json()["error"]["message"] == "allocation still in use"
+        worker.sleep = sleep
+        assert _post(client, "/standby/sleep", sleep_body).json()["parked_tags"] == ["model"]
+        rpc.assert_called_with(
+            "standby_control", args=("sleep", sleep_body), kwargs={"deadline": ANY}
+        )
+        assert not _post(client, "/standby/wake", {**identity, "command_id": "wake"}).json()[
+            "admission_open"
+        ]
+        assert _post(client, "/standby/activate", {**identity, "command_id": "activate"}).json()[
+            "admission_open"
+        ]
+        assert (
+            _post(client, "/standby/finish", {**identity, "command_id": "finish"}).status_code
+            == 200
+        )
+
+        worker.engine.execution_error = RuntimeError(
+            "Failed to open /private/backup or tcp://internal:9000"
+        )
+        status = client.get(
+            "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
+        )
+        assert status.status_code == 200
+        assert "/private/backup" in status.json()["last_error"]
+
+        queue.standby = None
+        assert (
+            client.get(
+                "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
+            ).status_code
+            == 404
+        )
+
+        rpc.side_effect = RPCTimeout("No reply from worker")
+        assert (
+            client.get(
+                "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
+            ).status_code
+            == 504
+        )
+
+
+@pytest.mark.parametrize("action", ["sleep", "wake"])
+def test_signed_memory_command_deadline_and_retry(action: str) -> None:
+    import time
+
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm.executor import standby as control
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    timeout = 90.0
+    server, _ = _make_server(standby=True)
+    llm = server.generator
+    assert isinstance(llm, LLM)
+    llm._encode_only = False
+    llm._disaggregated_params = None
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 4, False, 0)
+    owner = queue.standby = control.StandbyInstance(queue, "active")
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.engine = SimpleNamespace(executor_request_queue=queue, wait_standby_drain=MagicMock())
+    identity = {
+        "expected_instance_id": owner.instance_id,
+        "group_revision": 1,
+        "operation_id": "switch",
+    }
+    payload = {**identity, "command_id": action, "timeout_seconds": timeout, "tags": ["model"]}
+    owner.execute(worker, "bind", {**identity, "command_id": "bind"})
+    owner.execute(worker, "drain", {**identity, "command_id": "drain"})
+    observed = []
+    publish = MagicMock()
+
+    def sleep(tags: list[str]) -> None:
+        queue.begin_sleep_transition(tags)
+        queue.complete_sleep_transition()
+
+    def wake(tags: list[str]) -> None:
+        queue.begin_wakeup_transition(tags)
+        publish()
+        queue.complete_wakeup_transition()
+
+    worker.sleep = sleep
+    worker.wakeup = wake
+    if action == "wake":
+        owner.execute(worker, "sleep", {**identity, "command_id": "park", "tags": ["model"]})
+
+    def rpc(method: str, args: tuple, kwargs: dict | None, *_options: object) -> list[dict]:
+        assert method == "standby_control"
+        return [worker.standby_control(*args, **(kwargs or {}))]
+
+    llm._executor = SimpleNamespace(collective_rpc=rpc, shutdown=MagicMock())
+    collective_rpc = llm._collective_rpc = MagicMock(wraps=llm._collective_rpc)
+    original = getattr(worker, "sleep" if action == "sleep" else "wakeup")
+
+    def memory_command(tags: list[str]) -> None:
+        received = control.STANDBY_COMMAND_RECEIVED_AT.get()
+        assert received is not None
+        observed.append((received, time.monotonic(), owner.thread.deadline))
+        original(tags)
+
+    setattr(worker, "sleep" if action == "sleep" else "wakeup", memory_command)
+    with TestClient(server.app) as client:
+        stale = _post(client, f"/standby/{action}", {**payload, "expected_instance_id": "stale"})
+        assert stale.status_code == 409
+        collective_rpc.reset_mock()
+        response = _post(client, f"/standby/{action}", payload)
+        collective_rpc.assert_called_once_with(
+            "standby_control", args=(action, payload), kwargs={"deadline": ANY}
+        )
+        assert response.status_code == 200
+        assert response.json()["phase"] == ("PARKED" if action == "sleep" else "RUNTIME_READY")
+        received, entered, deadline = observed[0]
+        assert deadline == received + timeout and entered < deadline
+        assert publish.call_count == (action == "wake")
+        assert _post(client, f"/standby/{action}", payload).json() == response.json()
+        assert len(observed) == 1
+        assert not llm._standby_control("status", {})["admission_open"]

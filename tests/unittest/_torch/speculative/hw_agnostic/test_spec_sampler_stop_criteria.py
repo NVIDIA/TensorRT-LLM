@@ -84,6 +84,7 @@ def _request(request_id, rng):
         stop_words_list=stop_words,
     )
     request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.py_arrival_seq = request_id
     return request
 
 
@@ -232,6 +233,7 @@ def _spec_req(
         logprobs_simple_format=logprobs,
     )
     req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    req.py_arrival_seq = rid
     return req
 
 

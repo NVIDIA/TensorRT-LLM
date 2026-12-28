@@ -6,6 +6,11 @@ that declares neither leaves both off, even at a table shape on SM107; the MiniM
 declare both. The speculative one-hot index_fill opt-in stays on the model's own spec metadata."""
 
 import importlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -60,20 +65,27 @@ def test_the_kill_switch_still_wins_once_armed(monkeypatch):
     assert pin.tactic_for(*M3_SHAPE) is None
 
 
-def _setup_speculative(monkeypatch, hooks):
+def _setup_speculative(monkeypatch, hooks, scope=None, factory=SimpleNamespace):
     """DecoderMetadata.setup_speculative of one model with ``hooks``: its spec metadata."""
-    from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import metadata as decoder_metadata
+    from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 
-    monkeypatch.setattr(decoder_metadata, "create_spec_metadata", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(decoder_metadata, "create_spec_metadata", lambda *args: factory())
     runner_metadata = object.__new__(decoder_metadata.DecoderMetadata)
-    runner_metadata._config = None
+    engine = MagicMock()
+    engine.model = _PlainModel()
+    engine.model.config = SimpleNamespace(torch_dtype=torch.float16)
+    engine.llm_args.cache_transceiver_config = None
+    engine._spec_metadata_scope = scope
+    runner_metadata._config = ModelEngine._decoder_runner_config(engine)
     runner_metadata.mapping = None
     runner_metadata.model = SimpleNamespace(config=None, spec_worker=None)
     runner_metadata.runtime_hooks = hooks
     runner_metadata.spec_metadata = None
-    return runner_metadata.setup_speculative(None)
+    metadata = runner_metadata.setup_speculative(None)
+    assert runner_metadata.setup_speculative(None) is metadata
+    return metadata
 
 
 def test_the_speculative_opt_ins_stay_on_their_model(monkeypatch):
@@ -84,3 +96,62 @@ def test_the_speculative_opt_ins_stay_on_their_model(monkeypatch):
     # A second model in the same process that opts into nothing keeps the defaults.
     plain_metadata = _setup_speculative(monkeypatch, RuntimeHooks())
     assert plain_metadata.context_onehot_index_fill is False
+
+
+def test_lazy_spec_metadata_uses_executor_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    tag = ExecutorMemoryType.SPEC_RESOURCES
+    sleep = SleepConfig(restore_modes={tag: "NONE"})
+    existing = object()
+    pools = {str(tag): [existing]}
+    events = []
+
+    @contextmanager
+    def allocate(name: str, mode: object, disk_backup_dir: str | None) -> Iterator[object]:
+        assert (name, disk_backup_dir) == (str(tag), None)
+        events.append(mode)
+        yield mode
+        events.append("exit")
+
+    @contextmanager
+    def preserve() -> Iterator[None]:
+        events.append("preserve")
+        yield
+        events.append("restored")
+
+    def create() -> SimpleNamespace:
+        events.append("create")
+        return SimpleNamespace(
+            use_rejection_sampling=True,
+            prepare_rejection_sampling_buffers=lambda: events.append("prepare"),
+        )
+
+    monkeypatch.setattr(creator, "virtual_memory_scope", allocate)
+    monkeypatch.setattr(creator, "preserve_contents", preserve)
+    _setup_speculative(monkeypatch, RuntimeHooks(), factory=create)
+    assert events == ["create"]
+    events.clear()
+    _setup_speculative(
+        monkeypatch, RuntimeHooks(), partial(creator._spec_metadata_scope, sleep, pools), create
+    )
+    scratch = creator.RestoreMode.MEMSET
+    assert events == [
+        sleep.restore_modes[tag],
+        "preserve",
+        "create",
+        "restored",
+        "exit",
+        scratch,
+        "prepare",
+        "exit",
+    ]
+    assert pools[str(tag)] == [existing, sleep.restore_modes[tag], scratch]
+    executor = SimpleNamespace(
+        virtual_memory_pools=pools, dwdp_manager=None, dense_dwdp_manager=None
+    )
+    PyExecutor._release_execution_pools(executor)
+    assert not pools

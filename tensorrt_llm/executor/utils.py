@@ -37,7 +37,6 @@ from strenum import StrEnum
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.llmapi.utils import enable_llm_debug, logger_debug
 
-from ..llmapi.utils import logger_debug
 from ..logger import logger
 from ..metrics.enums import RequestEventTiming
 from .mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
@@ -268,6 +267,11 @@ class ProcessPoolExecutorSession(MpiSession):
         self.mpi_pool.shutdown(wait=True)
 
 
+class AdmissionResponse(NamedTuple):
+    """The worker accepted this stream and can now cancel it by client ID."""
+    client_id: int
+
+
 class ErrorResponse(NamedTuple):
     client_id: int
     # A RequestError subclass carries structured error fields (for example an
@@ -367,7 +371,8 @@ _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "forward_hot_reload_install", "forward_hot_reload_restore",
     "forward_hot_reload_status", "forward_hot_reload_hold",
     "forward_hot_reload_release", "forward_hot_reload_fence",
-    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
+    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed",
+    "standby_control"
 })
 
 

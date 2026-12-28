@@ -3,6 +3,7 @@
 
 import json
 import os
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -721,6 +722,12 @@ def apply_model_defaults_to_llm_args(
         }
 
     base_state = llm_args.model_dump()
+    # A model dump flattens defaultdict. Merge from the original policy so
+    # explicit model defaults can fill missing keys without losing its factory.
+    if llm_args.sleep_config is not None and isinstance(
+            llm_args.sleep_config.restore_modes, defaultdict):
+        base_state["sleep_config"][
+            "restore_modes"] = llm_args.sleep_config.restore_modes
     merged_state = _deep_merge(base_state, model_defaults_dict, user_overrides)
     # Model defaults cannot change this config; retain its private launcher state,
     # which is intentionally excluded from model_dump().

@@ -65,6 +65,13 @@ class ResponseChannel:
         self._closed = False
         # Only a worker with one await_any consumer can receive mixed packed batches.
         self.ordered_postproc = False
+        self._notified = False
+
+    def notify_any(self) -> None:
+        """Wake the response publisher for work queued outside the generation engine."""
+        with self.response_cv:
+            self._notified = True
+            self.response_cv.notify_all()
 
     def close(self) -> None:
         """Reject future publications while keeping responses already stored for readers."""
@@ -199,11 +206,12 @@ class ResponseChannel:
         """
 
         def any_responses_ready() -> bool:
-            return len(self.responses) > 0 or is_shutdown()
+            return bool(self.responses) or self._notified or is_shutdown()
 
         responses = []
         with self.response_cv:
             self.response_cv.wait_for(any_responses_ready, timeout=timeout)
+            self._notified = False
             for response in self.responses.values():
                 responses += response
             self.responses = {}

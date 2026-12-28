@@ -53,11 +53,14 @@ from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
 from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
                                  PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
                                  CancellingRequest, GenerationRequest,
-                                 StartProfileRequest, StopProfileRequest)
+                                 StandbyStreamEnd, StartProfileRequest,
+                                 StopProfileRequest)
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
+from ...executor.standby import standby_role
 # yapf: disable
-from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
+from ...executor.utils import (AdmissionResponse, EngineDeadError,
+                               ErrorResponse, PackedResponses,
                                PostprocWorkerConfig, RequestError,
                                WorkerCommIpcAddrs, _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -77,7 +80,8 @@ from ..thinking_budget import split_thinking_budget_processor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
-from .executor import GenerationExecutor
+from .executor import (GenerationExecutor, _fetch_managed_metadata,
+                       _invoke_rank0_rpc)
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
 from .result import GenerationResult, IterationResult
@@ -425,13 +429,14 @@ def _create_request_sender(
     serve_engine_wire_mode: str = "off",
     *,
     frontend_postproc: bool = False,
+    managed_standby: bool = False,
     max_pending: Optional[int] = None,
     send_timeout_ms: Optional[int] = None,
     on_send_timeout: Optional[Callable[[BaseException], None]] = None
 ) -> Optional[_RequestSender]:
     """Use one writer for batching, frontend postprocessing, and strict-mode continuations."""
     batch_requests = os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
-    if not (batch_requests or frontend_postproc
+    if not (batch_requests or frontend_postproc or managed_standby
             or serve_engine_wire_mode == "strict"):
         return None
     return _RequestSender(request_queue,
@@ -460,6 +465,25 @@ def _validate_serve_engine_prompt_tail(
             and (peer_protocol_minor is None or peer_protocol_minor < 2)):
         raise ValueError(
             "gen_prompt_tail_tokens in strict mode requires protocol v1.2")
+
+
+def _retire_thinking_request(
+        proxy: "GenerationExecutorProxy",
+        client_id: int) -> dict[int, "ProxyThinkingBudget"] | None:
+    """Retire a logical request under the proxy's thinking lock."""
+    requests = getattr(proxy, "_thinking_requests", None)
+    thinking = requests.pop(client_id, None) if requests is not None else None
+    if thinking and any(budget.request._standby_stream_id is not None
+                        for budget in thinking.values()):
+        try:
+            if proxy._send_request(StandbyStreamEnd(client_id)) is False:
+                logger.warning("Failed to queue standby stream end for %d",
+                               client_id)
+        except (OSError, EngineDeadError, StrictProtoWireError,
+                zmq.ZMQError) as exc:
+            logger.warning("Failed to retire standby stream %d: %s", client_id,
+                           exc)
+    return thinking
 
 
 def _unique_results(
@@ -551,6 +575,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             postproc_worker_config, self._serve_engine_wire_mode)
         _llm_args = worker_kwargs.get("llm_args", None)
         _env_overrides = getattr(_llm_args, "env_overrides", None)
+        self._standby_enabled = standby_role(_env_overrides) is not None
         if (os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip()
                 or (isinstance(_env_overrides, dict)
                     and "TRTLLM_SHM_POSTPROC_RELAY" in _env_overrides)):
@@ -703,6 +728,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
+        if self._engine_dead:
+            self.rpc_client.fail_pending_calls()
         try:
             if self._control_addr is not None:
                 self._connect_control(self._control_addr, self.hmac_key)
@@ -855,9 +882,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         lock = getattr(self, "_thinking_lock", None)
         if lock is not None:
             with lock:
-                thinking_requests = getattr(self, "_thinking_requests", None)
-                thinking = (thinking_requests.pop(client_id, None)
-                            if thinking_requests is not None else None)
+                thinking = _retire_thinking_request(self, client_id)
                 active_ids = thinking if thinking is not None else (client_id, )
                 for active_id in active_ids:
                     if self._results.get(active_id) is result:
@@ -1050,6 +1075,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             pending_results = [] if already_dead else _unique_results(
                 self._results.values())
         if not already_dead:
+            rpc_client = getattr(self, "rpc_client", None)
+            if rpc_client is not None:
+                rpc_client.fail_pending_calls()
             dead_error = EngineDeadError(error)
             # Snapshot to avoid mutation-during-iteration; deduplicate across
             # both concurrent mapping transitions and subsequent shutdown().
@@ -1184,7 +1212,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled)
             self.result_queue = FusedIpcQueue(
                 frontend_result_addrs[0],
                 is_server=True,
@@ -1202,7 +1231,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled)
             # TODO[chunweiy]: Unify IpcQueue and FusedIpcQueue
             # Use PULL mode when enable_postprocess_parallel as there are
             # multiple senders from multiple processes.
@@ -1260,6 +1290,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         attach_info = {
             "mode":
             "classic",
+            "standby_enabled":
+            self._standby_enabled,
             "request_addr":
             multi_frontend_request_addr(ipc_dir),
             "result_addrs": [
@@ -1324,6 +1356,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         Args:
             request_id (int): The id of the request to abort.
         """
+        if getattr(self, "_engine_dead", False):
+            return
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
@@ -1707,6 +1741,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         from_proto_frame = isinstance(res, RawServeEngineFrame)
         if from_proto_frame:
             row_errors: list[tuple[int, Exception]] = []
+            admissions: list[AdmissionResponse] = []
             from .zmq_wire import proxy_decode_raw_frame
             try:
                 res = proxy_decode_raw_frame(res.data,
@@ -1717,13 +1752,16 @@ class GenerationExecutorProxy(GenerationExecutor):
                                                  self, "_wire_session_key",
                                                  None),
                                              verify_hmac=False,
-                                             failed_handles_out=row_errors)
+                                             failed_handles_out=row_errors,
+                                             admissions_out=admissions)
             except EngineDeadError as dead_exc:
                 cause = dead_exc.root_cause or dead_exc
                 leader_dead = bool(
                     getattr(dead_exc, "_leader_confirmed_dead", False))
                 self._set_fatal_error(cause, unlink_pending_shm=leader_dead)
                 return not leader_dead
+            if admissions:
+                res = admissions
             if row_errors:
                 logged_handles = self._wire_decode_logged_handles
                 if logged_handles is None:
@@ -1771,6 +1809,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             nonlocal event_loop
             nonlocal async_queues
 
+            if isinstance(res, AdmissionResponse):
+                result = self._results.get(client_id)
+                if result is not None and isinstance(result.queue, _SyncQueue):
+                    result.queue.put_nowait(res)
+                    async_queues.append(result.queue)
+                    event_loop = event_loop or result.queue.loop
+                return
             if clear_pending_shm is not None and client_id is not None:
                 clear_pending_shm(self._frontend_id,
                                   int(client_id),
@@ -1886,7 +1931,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 res.result.is_final = res.result.is_request_done = False
                         if frontend_postproc is None and (has_error or
                                                           res.result.is_final):
-                            self._thinking_requests.pop(result.request_id, None)
+                            _retire_thinking_request(self, result.request_id)
                             self._results.pop(client_id, None)
                             if self._wire_decode_logged_handles is not None:
                                 self._wire_decode_logged_handles.discard(
@@ -2867,6 +2912,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                                                           index) % (1 << 64)
                         child.sampling_params.return_context_logits = False
                         wire_requests.append(child)
+                    if self._serve_engine_wire_mode == "strict" and getattr(
+                            self, "_standby_enabled", False):
+                        for candidate in wire_requests:
+                            candidate._standby_stream_id = request.id
                     thinking = {
                         candidate.id:
                         ProxyThinkingBudget(candidate, processor,
@@ -3133,11 +3182,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     unique_reply_rank,
                                     target_ranks,
                                     method=method)
-        kwargs = kwargs or {}
-        remote_call = getattr(self.rpc_client, method)(*args, **kwargs)
-        if non_block:
-            return [remote_call.remote_future()]
-        return [remote_call.remote()]
+        return _invoke_rank0_rpc(self.rpc_client, method, args, kwargs,
+                                 non_block)
 
     def _collective_memory_control(self, method: str, args: tuple, kwargs: dict,
                                    non_block: bool) -> list:
@@ -3431,6 +3477,14 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_disaggregated_params(self) -> dict:
         """Get disaggregated params from worker runtime via RPC."""
+        if getattr(self, "_standby_enabled",
+                   False) and self.rpc_client is not None:
+            try:
+                return _fetch_managed_metadata(self.rpc_client)
+            except RPCError as exc:
+                logger.warning(
+                    f"Error fetching managed metadata via RPC: {exc}")
+                return {}
         from ...contracts.engine.v1.bindings import control_pb2
 
         return self._get_runtime_metadata(
@@ -3620,6 +3674,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._dispatcher_exited = False
         self._result_queue_close_deferred = False
         self._frontend_id = frontend_id
+        self._standby_enabled = attach_info.get("standby_enabled", False)
         self._serve_engine_wire_mode = "off"
         self._wire_session_key: object = None
         self._worker_response_shm_token: Optional[str] = None
@@ -3755,6 +3810,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 self._error_queue,
                 self._serve_engine_wire_mode,
                 frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled,
                 max_pending=sndhwm,
                 send_timeout_ms=bounded_send_timeout_ms,
                 on_send_timeout=send_timeout_cb)
@@ -3911,7 +3967,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                     thinking_requests = getattr(self, "_thinking_requests",
                                                 None)
                     if thinking_requests is not None:
-                        thinking_requests.clear()
+                        for stream_id in list(thinking_requests):
+                            _retire_thinking_request(self, stream_id)
                 if pending:
                     self._fail_results_once(pending,
                                             error,

@@ -89,7 +89,7 @@ def _make_helper(engine, num_pending: int = 1, ipc: bool = False):
     helper.worker = _WorkerStub(engine, num_pending=num_pending, ipc=ipc)
     helper.handler_kind = AwaitResponseHelper.HandlerKind.unknown
     helper.enable_postprocprocess_parallel = False
-    helper.temp_error_responses = _stdlib_queue.Queue()
+    helper.submission_responses = _stdlib_queue.Queue()
     return helper
 
 

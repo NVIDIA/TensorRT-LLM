@@ -93,6 +93,8 @@ class ExecutorRequest:
 
     request: Request
     inputs: PythonRequestInputs
+    # Only rank zero needs the logical ID at admission.
+    standby_stream_id: int | None = None
 
     @classmethod
     def adapt(cls, request: "ExecutorRequest | Request") -> "ExecutorRequest":
