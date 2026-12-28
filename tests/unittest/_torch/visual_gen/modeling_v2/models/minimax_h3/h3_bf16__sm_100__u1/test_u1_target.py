@@ -22,6 +22,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk
     K_DIM,
     N_QKV,
     NUM_HEADS,
+    ROT,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     build_t2va_timestep_plan_specs,
@@ -113,8 +114,8 @@ def test_u1_qkv_qk_rope_and_vae_ops_contracts_and_references() -> None:
     w = torch.randn(N_QKV, K_DIM, dtype=torch.bfloat16) * 0.02
     nq = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
     nk = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
-    cos = torch.ones(2, HEAD_DIM, dtype=torch.float32)
-    sin = torch.zeros(2, HEAD_DIM, dtype=torch.float32)
+    cos = torch.ones(2, ROT, dtype=torch.float32)
+    sin = torch.zeros(2, ROT, dtype=torch.float32)
 
     assert (
         qkv_op.can_use(
@@ -192,9 +193,7 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     w = torch.randn(N_QKV, K_DIM, device=dev, dtype=torch.bfloat16) * 0.02
     nq = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
     nk = torch.ones(HEAD_DIM, device=dev, dtype=torch.bfloat16)
-    ang = torch.linspace(0.0, 1.0, 128 * HEAD_DIM, device=dev, dtype=torch.float32).view(
-        128, HEAD_DIM
-    )
+    ang = torch.linspace(0.0, 1.0, 128 * ROT, device=dev, dtype=torch.float32).view(128, ROT)
     cos, sin = torch.cos(ang), torch.sin(ang)
     qkv_qk_rope.h3_qkv_qk_norm_rope.is_valid(x, w, nq, nk, cos, sin)
     q_o, k_o, v_o = qkv_qk_rope.h3_qkv_qk_norm_rope(x, w, nq, nk, cos, sin)

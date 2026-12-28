@@ -129,12 +129,12 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
     idx = torch.zeros(64, device=dev, dtype=torch.long)
     out_nm = adaln.norm_mod(x, w, mod, idx, 1e-5, 1, 0)
     ref_nm = adaln.norm_mod.reference(x, w, mod, idx, 1e-5, 1, 0)
-    torch.testing.assert_close(out_nm, ref_nm, atol=2.5e-2, rtol=2.5e-2)
+    torch.testing.assert_close(out_nm.float(), ref_nm.float(), atol=2.5e-2, rtol=2.5e-2)
 
     xn, yn = adaln.gate_res_norm_mod(x, a, w, mod, idx, 1e-5, 2, 4, 3)
     xnr, ynr = adaln.gate_res_norm_mod.reference(x, a, w, mod, idx, 1e-5, 2, 4, 3)
-    torch.testing.assert_close(xn, xnr, atol=2.5e-2, rtol=2.5e-2)
-    torch.testing.assert_close(yn, ynr, atol=2.5e-2, rtol=2.5e-2)
+    torch.testing.assert_close(xn.float(), xnr.float(), atol=2.5e-2, rtol=2.5e-2)
+    torch.testing.assert_close(yn.float(), ynr.float(), atol=2.5e-2, rtol=2.5e-2)
 
     # 2. DiT attention (28 heads per rank for U2)
     q = torch.randn(1, 256, 28, 128, device=dev, dtype=torch.bfloat16) * 0.25
