@@ -20,11 +20,15 @@ from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
     GdpReplaySpec,
     GdpReplayState,
 )
-from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor._util import (
+    CacheCost,
+    KvCacheCreator,
+    _create_kv_cache_manager,
+    get_kv_cache_manager_cls,
+)
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import disagg_gen_prefetch_leases
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-    KVCacheManagerV2,
     _compute_index_mapper_capacity,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
@@ -702,18 +706,21 @@ def test_gdp_replay_region_estimate_includes_disagg_prefetch_leases(
 
 
 @pytest.mark.cpu_only
-def test_gdp_replay_uses_no_reserved_kv_workspace(monkeypatch: pytest.MonkeyPatch):
-    """Verify GDP replay owns scratch in the model instead of reserving KV pool bytes."""
+def test_gdp_replay_reserves_only_metadata_and_retains_no_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify GDP replay reserves only rounded metadata bytes and retains no decoder workspace."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp_replay
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
+
     _stub_replay_env(monkeypatch)
-    assert (
-        NemotronShortcutCacheManager._get_reserved_device_bytes
-        is KVCacheManagerV2._get_reserved_device_bytes
-    )
-    assert (
-        NemotronShortcutCacheManager._estimate_reserved_device_bytes.__func__
-        is MambaHybridCacheManagerV2._estimate_reserved_device_bytes.__func__
-    )
-    replay_spec = GdpReplaySpec(
+    mapping = Mapping(world_size=4, tp_size=4)
+    model = ModelConfig(pretrained_config=_replay_config(), mapping=mapping)
+    spec = MTPDecodingConfig(max_draft_len=2)
+
+    shared_spec = GdpReplaySpec(
         tokens=3,
         heads=2,
         value_dim=64,
@@ -726,32 +733,332 @@ def test_gdp_replay_uses_no_reserved_kv_workspace(monkeypatch: pytest.MonkeyPatc
         own_slots=False,
         checkpoint_dtype=torch.float16,
     )
-    state = GdpReplayState(replay_spec, compile_rows=False)
-    assert not hasattr(state, "workspace")
-    mapping = Mapping(world_size=4, tp_size=4)
+    private_spec = GdpReplaySpec(
+        tokens=3,
+        heads=2,
+        value_dim=64,
+        key_dim=128,
+        householder=3,
+        conv_channels=_StubGeom.C_HEAD * 2,
+        ring_slots=11,
+        conv_rows=8,
+        base_modulus=88,
+        own_slots=True,
+        checkpoint_dtype=torch.float16,
+    )
+    # 2 rows and 1 layer: 7 or 8 int32 row vectors + seeds + conv_table, each rounded to 512 B.
+    assert GdpReplayState.metadata_bytes(shared_spec, layers=1, state_index_capacity=2) == 4_608
+    assert GdpReplayState.metadata_bytes(private_spec, layers=1, state_index_capacity=2) == 5_120
+    assert GdpReplayState.metadata_bytes(shared_spec, layers=0, state_index_capacity=2) == 0
+    # 256 rows (1024 B/vec) and 22 layers (seeds 352->512 B, conv_table 1408->1536 B).
+    assert GdpReplayState.metadata_bytes(shared_spec, layers=22, state_index_capacity=256) == 9_216
     assert (
-        GdpReplayRegion.estimate_fixed_bytes(replay_spec, 1, mapping, 1, 0.95, is_disagg=False) > 0
+        GdpReplayState.metadata_bytes(private_spec, layers=22, state_index_capacity=256) == 10_240
     )
 
+    shared_cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="float16",
+        enable_block_reuse=False,
+        use_kv_cache_manager_v2=True,
+    )
+    private_cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="float16",
+        enable_block_reuse=True,
+        use_kv_cache_manager_v2=True,
+    )
+    fp32_cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="float32",
+        enable_block_reuse=False,
+        use_kv_cache_manager_v2=True,
+    )
+
+    # max_batch_size=1 + 1 MTP dummy slot = 2 state-index rows, 1 local GDP layer.
+    assert (
+        NemotronShortcutCacheManager._estimate_reserved_device_bytes(
+            model,
+            mapping,
+            max_batch_size=1,
+            kv_cache_config=shared_cache,
+            spec_config=spec,
+        )
+        == 4_608
+    )
+    assert (
+        NemotronShortcutCacheManager._estimate_reserved_device_bytes(
+            model,
+            mapping,
+            max_batch_size=1,
+            kv_cache_config=private_cache,
+            spec_config=spec,
+        )
+        == 5_120
+    )
+    assert (
+        NemotronShortcutCacheManager._estimate_reserved_device_bytes(
+            model,
+            mapping,
+            max_batch_size=1,
+            kv_cache_config=fp32_cache,
+            spec_config=None,
+        )
+        == 0
+    )
+
+    # End-to-end estimate delta: turning replay on for private slots adds region + 5,120 B metadata.
+    fp32_reuse = KvCacheConfig(
+        mamba_ssm_cache_dtype="float32",
+        enable_block_reuse=True,
+        use_kv_cache_manager_v2=True,
+    )
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "0")
+    assert (
+        NemotronShortcutCacheManager._estimate_reserved_device_bytes(
+            model,
+            mapping,
+            max_batch_size=1,
+            kv_cache_config=fp32_reuse,
+            spec_config=spec,
+        )
+        == 0
+    )
+    _, fixed_off = NemotronShortcutCacheManager.get_cache_size_per_token(
+        model,
+        mapping,
+        max_batch_size=1,
+        kv_cache_config=fp32_reuse,
+        tokens_per_block=32,
+        max_seq_len=128,
+        spec_config=spec,
+    )
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "1")
+    _, fixed_on = NemotronShortcutCacheManager.get_cache_size_per_token(
+        model,
+        mapping,
+        max_batch_size=1,
+        kv_cache_config=fp32_reuse,
+        tokens_per_block=32,
+        max_seq_len=128,
+        spec_config=spec,
+    )
+    region_bytes = NemotronShortcutCacheManager._estimate_fixed_region_bytes(
+        model,
+        mapping,
+        max_batch_size=1,
+        kv_cache_config=fp32_reuse,
+        spec_config=spec,
+    )
+    assert fixed_on - fixed_off == region_bytes + 5_120
+
+    # Runtime hook matches estimate for shared, private, replay-off, and zero-layer ranks.
+    for replay_spec, local_layers, expected in (
+        (shared_spec, 1, 4_608),
+        (private_spec, 1, 5_120),
+        (None, 1, 0),
+        (shared_spec, 0, 0),
+    ):
+        mgr = NemotronShortcutCacheManager.__new__(NemotronShortcutCacheManager)
+        mgr._gdp_replay_spec = replay_spec
+        mgr.local_num_mamba_layers = local_layers
+        mgr._state_layout = SimpleNamespace(state_index_capacity=2)
+        assert mgr._get_reserved_device_bytes() == expected
+
+    # Neither cache state nor decoder retains a persistent convolution scratch workspace.
+    state = GdpReplayState(shared_spec, compile_rows=False)
+    assert not hasattr(state, "workspace")
+    assert not hasattr(gdp_replay, "ensure_replay_workspace")
+    assert not hasattr(ShortcutDecoder, "_gdp_replay_workspace")
+    seen_workspace = []
+
+    def _capture_replay_op(*args, **kwargs):
+        del kwargs
+        seen_workspace.append(args[17])
+        return args[-1]
+
+    monkeypatch.setattr(gdp_replay, "gdp_replay_decode_op", _capture_replay_op)
+    fake_core = SimpleNamespace(
+        gdp_dv=64,
+        gdp_dk=128,
+        gdp_heads=2,
+        gdp_conv=_StubGeom.C_HEAD * 2,
+        m=3,
+        gdp_g_clamp_value=None,
+        gdp_eps=1e-6,
+    )
+    fake_layer = {
+        "gdp_conv": torch.zeros(1),
+        "gdp_gate_params": torch.zeros(1),
+        "gdp_norm": torch.zeros(1),
+    }
+    fake_replay = SimpleNamespace(
+        spec=shared_spec,
+        stochastic=False,
+        slots=torch.zeros(2, dtype=torch.int32),
+        base=torch.zeros(2, dtype=torch.int32),
+        hist_len=torch.zeros(2, dtype=torch.int32),
+        ring_bank=torch.zeros(2, dtype=torch.int32),
+        valid_len=torch.zeros(2, dtype=torch.int32),
+    )
+    fake_cache = SimpleNamespace(
+        replay=fake_replay,
+        conv_ring=torch.zeros(1),
+        checkpoint=torch.zeros(1),
+        k_ring=torch.zeros(1),
+        u_ring=torch.zeros(1),
+        g_ring=torch.zeros(1),
+        seed=None,
+    )
+    proj = torch.zeros((6, 2 * 64 + _StubGeom.C_HEAD * 2 + 8), dtype=torch.bfloat16)
+    gdp_replay._replay(
+        fake_core,
+        fake_layer,
+        proj,
+        fake_cache,
+        decodes=2,
+        metadata=(
+            fake_replay.slots,
+            fake_replay.base,
+            fake_replay.hist_len,
+            fake_replay.ring_bank,
+            fake_replay.valid_len,
+        ),
+    )
+    assert seen_workspace == [None]
+    assert not hasattr(fake_core, "_gdp_replay_workspace")
+    assert (
+        GdpReplayRegion.estimate_fixed_bytes(shared_spec, 1, mapping, 1, 0.95, is_disagg=False) > 0
+    )
+
+
+@pytest.mark.cpu_only
+def test_build_managers_syncs_separate_draft_gpu_split_errors_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify build_managers votes on GPU draft-split errors before offload split or target init."""
+    import threading
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp_replay
+    from tensorrt_llm._errors import ResourceError
+    from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.pyexecutor import _util as pyexec_util
 
-    monkeypatch.setattr(
-        gdp_replay,
-        "replay_workspace_bytes",
-        lambda tokens, batch_size, heads: tokens * batch_size * heads * 256,
-    )
-    core = SimpleNamespace(_gdp_replay_workspace=None)
-    cpu = torch.device("cpu")
-    ws_small = gdp_replay.ensure_replay_workspace(core, 3, 2, 2, cpu)
-    assert ws_small is not None and ws_small.numel() == 3 * 2 * 2 * 256
-    assert gdp_replay.ensure_replay_workspace(core, 1, 2, 2, cpu) is ws_small
-    ws_large = gdp_replay.ensure_replay_workspace(core, 3, 4, 2, cpu)
-    assert ws_large is not None and ws_large is not ws_small and ws_large.numel() == 3 * 4 * 2 * 256
-    # During CUDA stream capture, an undersized workspace returns None instead of mutating core.
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    fake_cuda = SimpleNamespace(type="cuda")
-    core_cap = SimpleNamespace(_gdp_replay_workspace=None)
-    assert gdp_replay.ensure_replay_workspace(core_cap, 3, 2, 2, fake_cuda) is None
-    assert core_cap._gdp_replay_workspace is None
+    world_size = 4
+    mib = 1 << 20
+
+    def _run_four_ranks(budgets_mib: list[int]):
+        barrier = threading.Barrier(world_size)
+        lock = threading.Lock()
+        votes: list[int] = []
+        created_target: list[int] = []
+        offload_splits: list[int] = []
+
+        class _FakeDist:
+            def allreduce(self, value, op=None):
+                del op
+                with lock:
+                    votes.append(int(value))
+                barrier.wait(timeout=5.0)
+                with lock:
+                    result = max(votes)
+                barrier.wait(timeout=5.0)
+                with lock:
+                    votes.clear()
+                barrier.wait(timeout=5.0)
+                return result
+
+        fake_dist = _FakeDist()
+        monkeypatch.setattr(Distributed, "get", lambda mapping: fake_dist)
+        monkeypatch.setattr(pyexec_util, "_register_kv_cache_monitor_providers", lambda *_: None)
+
+        def _make_rank_creator(rank: int, budget_mib: int) -> KvCacheCreator:
+            creator = KvCacheCreator.__new__(KvCacheCreator)
+            creator._skip_est = False
+            creator._max_seq_len = 1024
+            creator._kv_cache_config = KvCacheConfig(
+                max_gpu_total_bytes=budget_mib * mib,
+                host_cache_size=None,
+                disk_cache_size=None,
+                enable_block_reuse=False,
+                use_kv_cache_manager_v2=True,
+            )
+            creator._mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+            creator._is_kv_cache_manager_v2 = True
+            creator._remote_donor = None
+            creator._handed_remote_donor = None
+            creator._fp8_ctx_mla_kv_len_cap = None
+            creator._kv_connector_manager = None
+            creator._is_encoder_decoder = lambda: False
+            creator._should_create_separate_draft_kv_cache = lambda: True
+            creator._joint_reuse_supported = lambda: False
+            creator._warn_if_admitted_concurrency_outruns_graph_capture = lambda: None
+            creator._create_kv_cache_compression_manager = lambda cfg: None
+            creator._get_target_and_draft_cache_costs = lambda cfg, include_request_cost=True: (
+                CacheCost(slope=80, intercept=64 * mib),
+                CacheCost(slope=20, intercept=0),
+            )
+            orig_split = creator._split_kv_cache_budget_for_draft
+
+            def _tracked_split(budget_attr, target_cfg=None, draft_cfg=None):
+                if budget_attr != "max_gpu_total_bytes":
+                    with lock:
+                        offload_splits.append(rank)
+                return orig_split(budget_attr, target_cfg, draft_cfg)
+
+            creator._split_kv_cache_budget_for_draft = _tracked_split
+
+            def _create_target(estimating, **kwargs):
+                del estimating, kwargs
+                with lock:
+                    created_target.append(rank)
+                return SimpleNamespace(shutdown=lambda: None)
+
+            creator._create_kv_cache_manager = _create_target
+            creator._build_secondary_managers = lambda *args, **kwargs: (
+                SimpleNamespace(shutdown=lambda: None),
+                None,
+            )
+            return creator
+
+        outcomes: list[object] = [None] * world_size
+
+        def _worker(rank: int):
+            creator = _make_rank_creator(rank, budgets_mib[rank])
+            try:
+                resources = {}
+                creator.build_managers(resources, estimating_kv_cache=False)
+                outcomes[rank] = resources
+            except Exception as exc:  # noqa: BLE001
+                outcomes[rank] = exc
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "rank deadlocked during separate-draft GPU budget split"
+        return outcomes, offload_splits, created_target
+
+    # 1. Rank 0 fails with 63 MiB < 64 MiB fixed cost while funded peers have 128 MiB.
+    monkeypatch.delenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", raising=False)
+    outcomes, offload_splits, created_target = _run_four_ranks([63, 128, 128, 128])
+    assert isinstance(outcomes[0], ResourceError)
+    for rank in (1, 2, 3):
+        assert isinstance(outcomes[rank], RuntimeError)
+        assert "another rank" in str(outcomes[rank])
+    assert offload_splits == []
+    assert created_target == []
+
+    # 2. Rank 0 raises ResourceError while funded peers raise ValueError from invalid draft cap.
+    monkeypatch.setenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", "not-a-number")
+    outcomes, offload_splits, created_target = _run_four_ranks([63, 128, 128, 128])
+    assert isinstance(outcomes[0], ResourceError)
+    for rank in (1, 2, 3):
+        assert isinstance(outcomes[rank], ValueError)
+        assert "TLLM_DRAFT_KV_GPU_BUDGET_GIB" in str(outcomes[rank])
+    assert offload_splits == []
+    assert created_target == []
+
+    # 3. All four funded ranks pass the startup vote and construct target/draft managers.
+    monkeypatch.delenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", raising=False)
+    outcomes, offload_splits, created_target = _run_four_ranks([128, 128, 128, 128])
+    assert all(isinstance(outcome, dict) for outcome in outcomes)
+    assert sorted(created_target) == [0, 1, 2, 3]

@@ -48,7 +48,7 @@ from tensorrt_llm.logger import logger
 from . import archs
 from .attention_metadata import attention_step_args
 from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
-from .gdp_replay import ensure_replay_workspace, prepare_replay_weights
+from .gdp_replay import prepare_replay_weights
 from .indexer import IndexPlan, IndexState
 from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
@@ -486,7 +486,6 @@ class ShortcutDecoder(DecoderModel):
         self._ar1_evs: list[torch.cuda.Event] = []
         self._ar2_evs: list[torch.cuda.Event] = []
         self._mnnvl_ar: tuple[Any, ...] | None = None
-        self._gdp_replay_workspace: torch.Tensor | None = None
         self._on_bind_cache_layout: Callable[..., None] | None = None
         self.kinds = list(cfg.block_types)
         self.num_layers = len(self.kinds)
@@ -985,21 +984,6 @@ class ShortcutDecoder(DecoderModel):
         dev = next(iter(self.w.values())).device
         if self.index is not None:
             self.index.bind(md, dev)
-        if dev.type == "cuda":
-            mamba_layer_cache = getattr(manager, "mamba_layer_cache", None)
-            if callable(mamba_layer_cache):
-                for layer_id in self.local_layer_ids:
-                    if self.kinds[layer_id] in (_GDP, _GDP_MOE):
-                        replay = getattr(mamba_layer_cache(layer_id), "replay", None)
-                        if replay is not None and replay.slots is not None:
-                            ensure_replay_workspace(
-                                self,
-                                max(replay.spec.allowed_tokens),
-                                replay.slots.numel(),
-                                replay.spec.heads,
-                                dev,
-                            )
-                        break
         sm100_103 = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm100_or_sm103(dev)
         row_cap = self._dep_lamport_row_cap(md)
         if sm100_103 and self.attn_dp and not self.batch_invariant and self._dep_lam is None:

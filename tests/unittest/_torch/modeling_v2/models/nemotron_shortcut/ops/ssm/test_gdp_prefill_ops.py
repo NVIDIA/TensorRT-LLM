@@ -1305,12 +1305,7 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
             # warm_single_token=True pre-compiles all allowed widths (1, max_tokens) on first step.
             assert spec.allowed_tokens == (1, max_tokens)
             assert state.compiled_rows is True
-            ws_ptr = core._gdp_replay_workspace.data_ptr()
-            assert core._gdp_replay_workspace.numel() >= gdp_op.workspace_bytes(
-                max_tokens, decodes, heads
-            )
-        else:
-            assert core._gdp_replay_workspace.data_ptr() == ws_ptr
+        assert not hasattr(core, "_gdp_replay_workspace")
         ref_out = _ref_step(proj[:step_tokens], step_tokens, accept_count)
         torch.testing.assert_close(out_got[:step_tokens], ref_out, atol=5e-2, rtol=5e-2)
         assert (out_got[step_tokens:] == 0).all()
@@ -1342,7 +1337,7 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     torch.testing.assert_close(static_out[0], updated_eager[0], atol=1e-3, rtol=1e-3)
     assert not torch.allclose(static_out[0], capture_eager[0], atol=1e-2, rtol=1e-2)
     assert (static_out[1] == 0).all()
-    assert core._gdp_replay_workspace.data_ptr() == ws_ptr
+    assert not hasattr(core, "_gdp_replay_workspace")
 
     # Reject non-admitted widths (intermediate and out-of-range) and non-divisible decode rows.
     for bad_tokens in (2, max_tokens + 1):

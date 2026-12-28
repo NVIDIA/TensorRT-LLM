@@ -35,12 +35,6 @@ def _resolve_gdp_replay_op():
 _GDP_OP = _resolve_gdp_replay_op()
 
 
-def replay_workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
-    """Return scratch bytes required by the separate conv-to-GDP replay path."""
-    assert _GDP_OP is not None, "gdp_conv_replay_kernels is not available"
-    return int(_GDP_OP.workspace_bytes(tokens, batch_size, heads))
-
-
 def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
     val = x.float()
     return val * torch.rsqrt(val.square().sum(-1, keepdim=True) + 1e-6)
@@ -315,4 +309,4 @@ class GdpReplayDecode(OpWrapper):
 
 gdp_replay_decode_op = GdpReplayDecode()
 
-__all__ = ["GdpReplayDecode", "gdp_replay_decode_op", "replay_workspace_bytes"]
+__all__ = ["GdpReplayDecode", "gdp_replay_decode_op"]

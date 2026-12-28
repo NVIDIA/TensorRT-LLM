@@ -339,6 +339,16 @@ class GdpReplayLayerCache(MambaLayerCache):
     replay: GdpReplayState = field(metadata={"slot_shared": True})
 
 
+_CUDA_ALLOC_QUANTUM = 512
+
+
+def _align_cuda_alloc_bytes(nbytes: int) -> int:
+    """Round an allocation size up to PyTorch's 512-byte CUDA caching allocator quantum."""
+    if nbytes <= 0:
+        return 0
+    return ((nbytes + _CUDA_ALLOC_QUANTUM - 1) // _CUDA_ALLOC_QUANTUM) * _CUDA_ALLOC_QUANTUM
+
+
 class GdpReplayState:
     """Replay planes, trackers and the staged per-row metadata of one cache manager."""
 
@@ -363,6 +373,19 @@ class GdpReplayState:
         self.conv_taps = 0
         self.idle_slots = self.idle_words = None
         self.compiled_rows = not compile_rows
+
+    @staticmethod
+    def metadata_bytes(spec: GdpReplaySpec, layers: int, state_index_capacity: int) -> int:
+        """Return rounded device bytes for persistent replay metadata tensors."""
+        if layers <= 0:
+            return 0
+        # Seven int32 per-row vectors in GdpReplayState.bind() plus one in GdpReplayRegion.bind().
+        row_vectors = 7 + int(spec.own_slots)
+        row_bytes = _align_cuda_alloc_bytes(state_index_capacity * torch.int32.itemsize)
+        # Per-layer int64 tensors: seeds [layers, 2] and conv_table [layers, 8].
+        seeds_bytes = _align_cuda_alloc_bytes(layers * 2 * torch.int64.itemsize)
+        conv_table_bytes = _align_cuda_alloc_bytes(layers * 8 * torch.int64.itemsize)
+        return row_vectors * row_bytes + seeds_bytes + conv_table_bytes
 
     def bind_planes(self, layers: list[dict[DataRole, torch.Tensor]], trackers: torch.Tensor):
         """Bind the replay planes of every local GDP layer and the tracker plane."""
