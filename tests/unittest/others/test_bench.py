@@ -340,6 +340,34 @@ def test_report_engine_config_from_worker(
     assert {k: engine[k] for k in expected} == expected
 
 
+@pytest.mark.parametrize("total_energy", [0.0, None, 20.0])
+def test_report_energy_metrics(monkeypatch: pytest.MonkeyPatch, total_energy: float | None) -> None:
+    monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda _self: None)
+    keeper = StatsKeeper()
+    item = _perf_item(0, num_out=60, decoding_iteration=59)
+    keeper.register_request_perf_item(item._replace(end_timestamp=2_000_000_000))
+    keeper.set_energy(total_energy)
+    rt_cfg = _benchmark_runtime_config("pytorch")
+    rt_cfg.mapping["world_size"] = 2
+    metadata = DatasetMetadata(
+        isl_stats=PercentileStats.from_iterable([8]),
+        osl_stats=PercentileStats.from_iterable([60]),
+        seq_len_stats=PercentileStats.from_iterable([68]),
+        num_requests=1,
+    )
+    report = ReportUtility(keeper, metadata, rt_cfg, mock.MagicMock(), {})
+
+    stats = report.get_statistics_dict()
+    assert stats["performance"]["total_latency_ms"] == 2000.0
+    assert stats["world_info"]["world_size"] == 2
+    if total_energy in (0.0, None):
+        assert "energy" not in stats
+    else:
+        assert stats["energy"]["total_energy_j"] == 20.0
+        assert stats["energy"]["output_tps_per_w"] == 3.0
+        assert stats["energy"]["average_gpu_power"] == 5.0
+
+
 @pytest.mark.parametrize(
     "policy, kv_cache_config, scheduler_config, expected",
     [
