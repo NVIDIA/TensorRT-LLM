@@ -94,8 +94,10 @@ class PrefixWaitPlanner:
             )
             if owner is None:
                 wait_passes[request_id] = waited
-                for digest in fingerprints:
-                    pass_owners.setdefault(digest, req)
+                # Digests are chained prefixes: stop once an earlier candidate owns the prefix.
+                for idx in range(len(fingerprints) - 1, -1, -1):
+                    if pass_owners.setdefault(fingerprints[idx], req) is not req:
+                        break
                 continue
             wait_passes[request_id] = waited + 1
             owner_id = owner.py_request_id
@@ -173,11 +175,22 @@ class PrefixWaitPlanner:
 
     def _deepest_owner(self, fingerprints: List[bytes]) -> Tuple[Optional[LlmRequest], int]:
         """The owner that shares the most units with ``fingerprints``, and that count."""
-        for depth in range(len(fingerprints), 0, -1):
-            owner_ids = self._owners_by_digest.get(fingerprints[depth - 1])
-            if owner_ids:
-                return self._owners[min(owner_ids)], depth
-        return None, 0
+        owners_by_digest = self._owners_by_digest
+        if not owners_by_digest or not fingerprints or fingerprints[0] not in owners_by_digest:
+            return None, 0
+        n_fp = len(fingerprints)
+        tail_owners = owners_by_digest.get(fingerprints[n_fp - 1])
+        if tail_owners:
+            return self._owners[min(tail_owners)], n_fp
+        lo, hi = 1, n_fp - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fingerprints[mid - 1] in owners_by_digest:
+                lo = mid
+            else:
+                hi = mid - 1
+        owner_ids = owners_by_digest[fingerprints[lo - 1]]
+        return self._owners[min(owner_ids)], lo
 
     def _owner_to_wait_for(
         self,
@@ -186,20 +199,34 @@ class PrefixWaitPlanner:
         pass_owners: Dict[bytes, LlmRequest],
     ) -> Optional[LlmRequest]:
         owner, units = self._deepest_owner(fingerprints)
-        for depth in range(len(fingerprints), units, -1):
-            pass_owner = pass_owners.get(fingerprints[depth - 1])
-            if pass_owner is not None:
-                owner, units = pass_owner, depth
-                break
+        n_fp = len(fingerprints)
+        if pass_owners and units < n_fp:
+            tail_owner = pass_owners.get(fingerprints[n_fp - 1])
+            if tail_owner is not None:
+                owner, units = tail_owner, n_fp
+            elif fingerprints[units] in pass_owners:
+                lo, hi = units + 1, n_fp - 1
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if fingerprints[mid - 1] in pass_owners:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                owner, units = pass_owners[fingerprints[lo - 1]], lo
         if owner is None:
             return None
         shared = units * self._unit_tokens
-        reusable = self._kv_cache_manager.probe_context_reuse(req) or 0
+        if shared < self._min_gain_tokens:
+            return None
         # Only the part of the prefix the request may claim counts: a spec
         # recompute tail caps the claim (to 0 for a full re-prefill).
         limit = self._kv_cache_manager.context_reuse_claim_limit(req)
         if limit is not None:
             shared = min(shared, limit)
+            if shared < self._min_gain_tokens:
+                return None
+        reusable = self._kv_cache_manager.probe_context_reuse(req) or 0
+        if limit is not None:
             reusable = min(reusable, limit)
         if shared - reusable < self._min_gain_tokens:
             return None
