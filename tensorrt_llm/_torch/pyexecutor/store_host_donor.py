@@ -1295,8 +1295,11 @@ def measured_lend(
 
     ``budget - buffer - usage`` is what the node can take. The donor's own
     room is its GPU share of the node's lendable memory (the usage without
-    measured lends counted) less what it lent already. Nothing is lent while
-    the growth slope, carried to the job's end, would use up the buffer.
+    measured lends counted) less what it lent already. ``max_lent_per_node``
+    caps both this donor's share of it and what all donors of the node have
+    outstanding, so a donor that joins after others lent cannot exceed it.
+    Nothing is lent while the growth slope, carried to the job's end, would use
+    up the buffer.
     """
     base_usage = usage - lent_node
     node_room = node_budget - node_buffer - usage
@@ -1305,7 +1308,7 @@ def measured_lend(
     rooms = [node_room, unit_room]
     cap_room = None
     if max_lent_per_node is not None:
-        cap_room = int(max_lent_per_node * share) - lent_unit
+        cap_room = min(int(max_lent_per_node * share) - lent_unit, max_lent_per_node - lent_node)
         rooms.append(cap_room)
     growth = None if slope is None else max(0.0, slope) * max(0.0, seconds_left)
     terms = {
@@ -1318,7 +1321,7 @@ def measured_lend(
     amount = max(0, min(rooms)) // granularity * granularity
     if slope is None and require_slope:
         return 0, "slope_unknown", terms
-    if growth is not None and growth >= node_buffer:
+    if growth is not None and growth > 0 and growth >= node_buffer:
         return 0, "growth_guard", terms
     if cap_room is not None and cap_room <= 0:
         return 0, "max_lent", terms
@@ -2260,14 +2263,15 @@ class StoreHostDonor:
             and node_taken is not None
             and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
         ):
-            if self.late_auto is None:
+            if self.late_auto is None and self.measured is None:
                 # A fixed late share is checked against its NUMA node's free
                 # memory, which does see this memory, and memory the job
                 # cgroup does not see cannot get the job OOM-killed: lend on.
                 log = logger.warning
             else:
-                # An AUTO late share is sized from the job cgroup, which would
-                # miss this memory: stop lending rather than lend into it twice.
+                # An AUTO or measured late share is sized from the job cgroup,
+                # which would miss this memory: stop lending rather than lend
+                # into it twice.
                 self._egm_stop = "egm_uncharged"
                 self._mark_uncharged()
                 log = logger.error
@@ -3080,9 +3084,11 @@ class StoreHostDonor:
         if registry is None:
             return
         try:
-            with self._node_serialized():
+            # Runs at close, after the stop is set: wait for the lock on an
+            # event of its own, bounded by the holder timeout in `_acquire`.
+            with node_lock(self._node_lock_path, threading.Event()):
                 registry.remove(self._unit_key)
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, _Stopped) as error:
             logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
 
     def _auto_seconds_left(self, now: float) -> Tuple[float, str]:
@@ -3173,6 +3179,10 @@ class StoreHostDonor:
         amount, reason = 0, "unknown"
         with self._node_serialized():
             node: Dict[str, Any] = {}
+            if self.egm and self._egm_stop is None and self._uncharged_marked():
+                # Another rank of this server found a segment its cgroup missed,
+                # so the usage this pass would read is too low.
+                self.stop_lending("egm_uncharged")
             if self._egm_stop is not None:
                 reason = self._egm_stop
             elif self._probes.registry_path is None:
@@ -3614,6 +3624,10 @@ def start_store_host_donor(
     if "node_lock" not in donor_kwargs:
         if auto is not None and auto.job_memory_limit is not None:
             require_shared_node_lock("store_host_donor.late_auto.job_memory_limit", environ)
+        if config.late_size_per_node == "auto" and getattr(config, "late_measured", None):
+            # Co-located donors split one node budget through the registry
+            # beside the lock, so they must all open the same one.
+            require_shared_node_lock("store_host_donor.late_measured", environ)
         # The lock comes from the same environment the check above read.
         lock_path, named = node_lock_path(environ)
         if named:

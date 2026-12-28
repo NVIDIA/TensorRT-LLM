@@ -2389,9 +2389,11 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     """
     py_executor.store_host_donor = donor
     if getattr(donor, "measured", None) is not None:
-        # A context server (it holds a KV connector) lends once serving began.
-        donor.wait_traffic = getattr(py_executor.llm_args,
-                                     "kv_connector_config", None) is not None
+        # A disaggregated context server lends once serving began.
+        llm_args = py_executor.llm_args
+        donor.wait_traffic = (is_disagg_enabled(
+            getattr(llm_args, "cache_transceiver_config", None))
+                              and _disagg_role(llm_args) == "context")
         donor.traffic_probe = lambda: py_executor.num_fetch_requests > 0
     _fleet_vote(dist, donor.wait_startup)
     _share_egm_stop(donor, dist)

@@ -1926,11 +1926,18 @@ class KvCacheCreator:
         min_free = self._kv_cache_config.context_server_free_gpu_memory_bytes
         if (min_free > 0 and self._is_context_server()
                 and available_kv_mem > before_fraction - min_free):
+            if before_fraction <= min_free:
+                # A zero budget would leave the KV cache unbounded by bytes.
+                raise ValueError(
+                    "kv_cache_config.context_server_free_gpu_memory_bytes "
+                    f"({min_free / GB:.2f} GiB) leaves no GPU memory for the KV "
+                    f"cache: only {before_fraction / GB:.2f} GiB is free after setup."
+                )
             logger.info(
                 f"Context server: KV cache memory lowered from {available_kv_mem / GB:.2f} "
                 f"GiB to keep {min_free / GB:.2f} GiB free after setup "
                 "(kv_cache_config.context_server_free_gpu_memory_bytes).")
-            available_kv_mem = max(0, before_fraction - min_free)
+            available_kv_mem = before_fraction - min_free
         logger.info(
             f"Peak memory during memory usage profiling (torch + non-torch): {peak_memory / (GB):.2f} GiB, "
             f"available KV cache memory when calculating max tokens: {available_kv_mem / (GB):.2f} GiB, "
@@ -2480,6 +2487,12 @@ class KvCacheCreator:
                     "TRTLLM_SKIP_KV_CACHE_ESTIMATION with helix CP requires "
                     "the V2 KV cache manager "
                     "(kv_cache_config.use_kv_cache_manager_v2=True).")
+            if (self._kv_cache_config.context_server_free_gpu_memory_bytes > 0
+                    and self._is_context_server()):
+                # The helix sizing below is fraction based and keeps no floor.
+                raise NotImplementedError(
+                    "kv_cache_config.context_server_free_gpu_memory_bytes is not "
+                    "supported with disaggregated helix CP.")
             self._configure_helix_kv_cache_capacity()
             return
         assert not _cp_splits_kv(mapping) or mapping.has_cp_helix()

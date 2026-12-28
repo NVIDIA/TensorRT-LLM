@@ -3706,6 +3706,8 @@ class FakeWorker:
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
+        #: A rank with whole pages restarts a failed load on its own.
+        self._recover_failed_loads = True
 
     def count_prefix_hit(self, block_hashes, *, record_stats=True):
         self.queries.append(list(block_hashes))
@@ -4972,11 +4974,14 @@ def test_lookup_reuses_a_fresh_probe_answer(store_config, probe_hit, tail_hit):
     assert scheduler._probe_results == {}
 
 
-@pytest.mark.parametrize("why", ["stale", "other_window"])
+@pytest.mark.parametrize("why", ["stale", "other_window", "tensor_parallel"])
 def test_lookup_queries_the_store_past_a_stale_or_mismatched_probe(store_config, monkeypatch, why):
     if why == "stale":
         monkeypatch.setattr(scheduler_module, "PROBE_REUSE_MAX_AGE_S", -1.0)
     scheduler = make_scheduler(store_config, hit_blocks=9)
+    # Tensor-parallel peers cannot recover a failed load, so a probe whose keys
+    # may have lost their lease is never reused there.
+    scheduler._worker._recover_failed_loads = why != "tensor_parallel"
     request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
     scheduler.probe_num_matched_tokens(request, 0)
     local = TOKENS_PER_BLOCK if why == "other_window" else 0

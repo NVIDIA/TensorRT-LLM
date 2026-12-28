@@ -20,7 +20,10 @@ cgroup, as pinned segments do.
 """
 
 import dataclasses
+import fcntl
 import json
+import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -164,6 +167,13 @@ def donor_on(node, tmp_path, clock, *, rank=0, local_size=4, numa_nodes=(0, 1), 
         ({"slope": None, "require_slope": True}, (0, "slope_unknown")),
         ({"slope": GIB / 30}, (0, "growth_guard")),
         ({"max_lent_per_node": 40 * GIB, "lent_unit": 20 * GIB}, (0, "max_lent")),
+        # A late donor: the node's other donors already lent the whole cap.
+        (
+            {"max_lent_per_node": 100 * GIB, "lent_node": 100 * GIB, "usage": 800 * GIB},
+            (0, "max_lent"),
+        ),
+        # A zero buffer lends while the usage holds still.
+        ({"node_buffer": 0, "usage": 950 * GIB}, (25 * GIB, "room")),
         ({"usage": 899 * GIB}, (0, "no_room")),
     ],
 )
@@ -250,6 +260,26 @@ def test_registry_drops_other_jobs_and_close_leaves_it(tmp_path, logs):
     assert shd.NodeRegistry(path, "other-job").units() == {}
 
 
+def test_close_leaves_the_registry_while_another_donor_holds_the_lock(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    path = str(tmp_path / "registry.json")
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    assert donor._auto_pass()["reason"] == "room"
+    # A co-located donor holds the node lock while this one closes: close
+    # waits for it instead of giving up because its own stop is set.
+    fd = os.open(str(tmp_path / "node.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    timer = threading.Timer(0.5, lambda: fcntl.flock(fd, fcntl.LOCK_UN))
+    timer.start()
+    try:
+        assert donor.close()
+    finally:
+        timer.join()
+        os.close(fd)
+    assert shd.NodeRegistry(path, node.job).units() == {}
+
+
 def test_growth_guard_holds_then_resamples_before_the_first_lend(tmp_path, logs):
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", limit=1400 * GIB, usage=600 * GIB)
@@ -295,6 +325,14 @@ def test_context_server_waits_for_its_first_request(tmp_path, logs, monkeypatch)
     # A closed donor stops waiting and does not lend.
     donor.close()
     assert not donor._auto_wait_traffic()
+
+
+def test_measured_sizing_needs_a_shared_node_lock():
+    # Co-located donors split one node budget through the registry beside the
+    # lock; a private /dev/shm per container would give each its own registry.
+    config = SimpleNamespace(late_size_per_node="auto", late_auto=None, late_measured=object())
+    with pytest.raises(RuntimeError, match="late_measured"):
+        shd.start_store_host_donor(config, rank=0, local_rank=0, local_size=4, environ={})
 
 
 def test_late_sizing_from_config():

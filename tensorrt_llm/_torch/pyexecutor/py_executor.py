@@ -12295,22 +12295,21 @@ class PyExecutor:
     def _adp_prefetch_slots(self, waiting_queue: WaitingQueue) -> int:
         """Extra requests each attention-DP rank may admit for KV prefetch.
 
-        ``disagg_gen_prefetch_requests`` when every request that one pop can
-        take from the head of the waiting queue is a generation-only request
-        without child requests, else 0. Every rank holds the same queue, so
-        every rank returns the same value. The forward batch stays capped at
-        max_batch_size by the scheduler.
+        ``disagg_gen_prefetch_requests`` when every queued request is a
+        generation-only request without child requests, else 0. The router
+        may skip requests it cannot place and take later ones, so the whole
+        queue is checked, not only its head. Every rank holds the same queue,
+        so every rank returns the same value. The forward batch stays capped
+        at max_batch_size by the scheduler.
         """
         prefetch = self.disagg_gen_prefetch_requests
         if (prefetch <= 0 or self.is_warmup or self.is_benchmark_disagg
                 or not waiting_queue):
             return 0
-        head = waiting_queue.peek_requests(
-            self.dist.tp_size * (self.max_num_active_requests + prefetch))
         if any(item.child_req_ids or item.request is None
                or getattr(item.request, "request_type",
                           None) != RequestType.REQUEST_TYPE_GENERATION_ONLY
-               for item in head):
+               for item in waiting_queue):
             return 0
         return prefetch
 
@@ -17131,6 +17130,22 @@ class PyExecutor:
                 [request], gpu_times_cache=gpu_times_cache)
         return prepare_response(request)
 
+    def _may_fail_response_locally(self, request: LlmRequest,
+                                   error: RuntimeError) -> bool:
+        """Whether a response creation error may fail only *request*.
+
+        Only where each rank owns its requests (attention DP): a rank that
+        shares a request with its tensor-parallel peers cannot retire it alone
+        without their batches diverging. A request of a sequence group (n > 1)
+        keeps the group-aware error path, and a device error is never
+        absorbed, since it poisons every later step.
+        """
+        accelerator_error = getattr(torch, "AcceleratorError", None)
+        return (bool(getattr(self, "enable_attention_dp", False))
+                and not request.is_child and not request.child_requests
+                and not (accelerator_error is not None
+                         and isinstance(error, accelerator_error)))
+
     def _response_error(self, request: LlmRequest,
                         error: RuntimeError) -> LlmResponse:
         """Finish *request* with an error response after its response creation raised.
@@ -17291,6 +17306,8 @@ class PyExecutor:
                     response = self._create_request_response(
                         request, gpu_times_cache)
                 except RuntimeError as error:
+                    if not self._may_fail_response_locally(request, error):
+                        raise
                     # Fail only this request. Its error response rides the
                     # response gather every rank enters, so no collective is added.
                     response = None

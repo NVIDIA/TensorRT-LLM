@@ -104,7 +104,8 @@ def _executor():
     return executor, enqueued
 
 
-def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch):
+@pytest.mark.parametrize("attention_dp", [True, False])
+def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, attention_dp):
     executor, enqueued = _executor()
     request = _ctx_only_request()
     executor.active_requests = [request]
@@ -113,6 +114,12 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch):
     monkeypatch.setattr(
         executor, "_create_request_response", Mock(side_effect=RuntimeError("no result"))
     )
+    executor.enable_attention_dp = attention_dp
+    if not attention_dp:
+        # A request its tensor-parallel peers share cannot be retired by one rank.
+        with pytest.raises(RuntimeError, match="no result"):
+            executor._handle_responses()
+        return
 
     executor._handle_responses()
 

@@ -106,9 +106,16 @@ def test_attention_dp_prefetches_only_when_requested_explicitly(monkeypatch, exp
     assert disagg_gen_prefetch_leases(is_disagg=True, mapping=adp) == int(explicit)
 
 
-@pytest.mark.parametrize(("head", "extra"), [((GEN, GEN), 1), ((GEN, None), 0)])
+@pytest.mark.parametrize(
+    ("head", "extra"),
+    [((GEN, GEN), 1), ((GEN, None), 0), ((GEN, GEN, GEN, GEN, None), 0)],
+)
 def test_attention_dp_ranks_widen_their_cap_for_a_generation_only_head(head, extra):
-    """Each rank takes one more request only while the queue head is all generation-only."""
+    """Each rank takes one more request only while the whole queue is generation-only.
+
+    The router can skip requests it cannot place and take later ones, so a
+    request past the first pop's window counts too.
+    """
     ex = _executor(1, prefetch=1)
     ex.enable_attention_dp, ex.is_warmup = True, False
     ex.dist.tp_size = 2
