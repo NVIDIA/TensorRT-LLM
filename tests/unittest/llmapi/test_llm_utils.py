@@ -242,12 +242,12 @@ def test_replica_frontend_does_not_create_engine_mesh(monkeypatch, tmp_path,
     download = MagicMock(return_value=tmp_path)
     monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
                         download)
-    executor = MagicMock()
 
     class ProxyCreated(Exception):
         pass
 
-    executor.create.side_effect = ProxyCreated
+    create = MagicMock(side_effect=ProxyCreated)
+    monkeypatch.setattr(llm_module.GenerationExecutor, "create", create)
     hub = client in ("classic", "supervised") and gpus is None
     spec = DSparkDecodingConfig(
         max_draft_len=5,
@@ -261,13 +261,12 @@ def test_replica_frontend_does_not_create_engine_mesh(monkeypatch, tmp_path,
                   disable_mm_encoder=True,
                   skip_tokenizer_init=True,
                   speculative_config=spec,
-                  executor_cls=executor,
                   **extra)
     if client == "owner":
-        executor.create.assert_not_called()
+        create.assert_not_called()
     else:
-        assert executor.create.call_args.kwargs["model_world_size"] == 24
-        assert executor.create.call_args.kwargs["mpi_session"] is None
+        assert create.call_args.kwargs["model_world_size"] == 24
+        assert create.call_args.kwargs["mpi_session"] is None
     assert download.call_count == int(hub)
 
 

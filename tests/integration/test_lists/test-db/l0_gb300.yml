@@ -67,6 +67,7 @@ l0_gb300:
   - unittest/_torch/modules/test_engram_history_uploads.py
   - unittest/_torch/modules/test_engram_replay.py
   - unittest/_torch/modules/test_mhc.py::test_sm103_low_m_dense_exact
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mhc_replica_watchdog_ptx
   - unittest/_torch/modules/test_mhc.py::test_sm103_dkg_obar_rejects_invalid_workspace
   - unittest/_torch/modules/test_mhc.py::test_fused_hc_lagged_matches_eager_composition
   - unittest/_torch/modules/test_mhc.py::test_hi768_sinkhorn_capture_isolation

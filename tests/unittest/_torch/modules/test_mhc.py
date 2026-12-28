@@ -4517,6 +4517,51 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="requires SM103",
 )
+@pytest.mark.parametrize("replica,quant", [(None, None), (None, "nvfp4"), (0, None)])
+def test_sm103_mhc_replica_watchdog_ptx(tmp_path, monkeypatch, replica, quant):
+    """Single-group GEN warmup can have rank skew after the barrier. Only replicas time out."""
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    compile_kernel = cute.compile
+
+    def compile_with_ptx(*args, **kwargs):
+        opts = kwargs.get("options", "")
+        kwargs["options"] = f"{opts} --keep-ptx --dump-dir {tmp_path}".strip()
+        return compile_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", compile_with_ptx)
+    # Bypass the warmup cache without changing it. Compile both TEP8 FFN output modes
+    # and the row exchange as a positive control, without launching a stalled collective.
+    exchange = replica is not None
+    mhc_lowm._compiled_allreduce_boundary.__wrapped__(
+        6,
+        5120,
+        1e-6,
+        8,
+        use_pdl=True,
+        moe=(55, 8, torch.float32) if exchange else None,
+        ctas_per_token=4,
+        mnnvl=True,
+        quant=quant,
+        mbar_exchange=True,
+        early_moe_rows=True,
+        early_clear=exchange,
+        own_slot=True,
+        handover_warp=True,
+        replica=replica,
+    )
+    (ptx_file,) = tmp_path.glob("*.ptx")
+    ptx = ptx_file.read_text()
+    assert ("%globaltimer" in ptx) == exchange
+    assert ("@late trap;" in ptx) == exchange
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
 @pytest.mark.parametrize("rows", [2, 6])
 def test_sm103_low_m_dense_exact(rows):
     from tensorrt_llm._torch.modules.low_m_gemm import (
