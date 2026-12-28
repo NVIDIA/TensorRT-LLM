@@ -5,11 +5,43 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
+
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class BoundedPlanDict(OrderedDict[_K, _V], Generic[_K, _V]):
+    """OrderedDict with bounded LRU eviction when new keys are inserted."""
+
+    def __init__(self, max_entries: int) -> None:
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}.")
+        super().__init__()
+        self.max_entries = max_entries
+
+    def __getitem__(self, key: _K) -> _V:
+        value = super().__getitem__(key)
+        self.move_to_end(key)
+        return value
+
+    def get(self, key: _K, default: Any = None) -> Any:
+        if key in self:
+            self.move_to_end(key)
+            return super().__getitem__(key)
+        return default
+
+    def __setitem__(self, key: _K, value: _V) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        while len(self) > self.max_entries:
+            self.popitem(last=False)
 
 
 class H3SharedResource(Protocol):

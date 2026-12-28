@@ -150,42 +150,6 @@ def test_close_finalize_allreduce_workspace_clears_model_and_layer_refs():
     assert closed == [True]
 
 
-def test_release_accept_workspace_clears_fields_and_runs_barriers():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.accept_workspace import (
-        release_accept_workspace,
-    )
-
-    events = []
-    barrier_states = []
-
-    class _FakeComm:
-        def Barrier(self):
-            events.append("barrier")
-            barrier_states.append(
-                (ws.uc is None, ws.keys is None, ws.counters is None, ws.handle is None, ws.mc_ptr)
-            )
-
-        def Free(self):
-            events.append("free")
-
-    ws = SimpleNamespace(
-        uc=torch.zeros(4, dtype=torch.int64),
-        mc_ptr=0x1234,
-        keys=torch.zeros(4, dtype=torch.int64),
-        counters=torch.zeros(2, dtype=torch.int32),
-        handle=object(),
-        comm=_FakeComm(),
-    )
-    release_accept_workspace(ws)
-    assert events == ["barrier", "barrier", "free"]
-    assert barrier_states == [
-        (False, False, False, False, 0x1234),
-        (True, True, True, True, 0),
-    ]
-    assert ws.uc is None and ws.keys is None and ws.counters is None
-    assert ws.handle is None and ws.comm is None and ws.mc_ptr == 0
-
-
 def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch):
     import ast
     from pathlib import Path

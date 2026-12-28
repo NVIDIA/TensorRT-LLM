@@ -893,9 +893,9 @@ class FinalizeIpcWorkspace:
         peer memory. It never frees this rank's own buffer, which peers may
         still map; that stays allocated until the process exits.
 
-        The model never calls `close()`: the workspace lives as long as the
-        process serving the model, so a process that builds the model several
-        times keeps one 8 MiB buffer per build until it exits.
+        During rank-aligned terminal cleanup (when invoked), the model calls
+        ``close()`` through ``close_finalize_allreduce_workspace()`` to release
+        the shared buffer across all ranks.
         """
         if self._closed:
             return

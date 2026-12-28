@@ -4344,9 +4344,10 @@ class PyExecutor:
     def terminal_cleanup(self, *, local_safe: bool = True) -> None:
         """Collectively release model resources after all worker threads stop.
 
-        Every rank first completes local graph preparation for every engine,
-        then participates in every manager preflight/collective in the same
-        order. Rank-local model and FC12 cache release happens only afterwards.
+        Every rank completes local graph preparation for every engine, joins
+        every load-balancer collective preflight in the same order, closes
+        collective model workspaces, and then releases rank-local state and
+        process caches.
         """
         engines = getattr(self, "_terminal_model_engines", ())
         if not engines:
@@ -4422,7 +4423,7 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
+        """Release rank-local caches and, when no executor stays live, process-wide scratch buffers and Kimi K3 RoPE tables."""
         device = self.execution_stream.device
         device_index = device.index if hasattr(device, "index") else int(device)
         stream_handle = int(self.execution_stream.cuda_stream)

@@ -1117,15 +1117,6 @@ class ModelEngine:
         self._lora_owner = None
         if self.model is not None:
             release_localized_moe_weights(self.model)
-            modules_fn = getattr(self.model, "modules", None)
-            if callable(modules_fn):
-                for module in modules_fn():
-                    clear_rope = getattr(module, "clear_rope_cache", None)
-                    if callable(clear_rope):
-                        clear_rope()
-                    rope_cache = getattr(module, "__dict__", {}).get("_rotary_pos_emb_thw_cache")
-                    if rope_cache is not None:
-                        rope_cache.cache_clear()
         self.model = None
         self.mrope_deltas = None
         self.input_processor = None

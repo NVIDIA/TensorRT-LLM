@@ -942,58 +942,54 @@ class _CacheInfo(NamedTuple):
 
 
 class _BoundedRotaryPosEmbCache:
-    """Instance-scoped, byte-bounded LRU cache for ``_rotary_pos_emb_thw``.
+    """Instance-scoped, stream-keyed, byte-bounded LRU cache for ``_rotary_pos_emb_thw``.
 
     Stored per ``Qwen3VisionModel`` instance via a weakref-backed descriptor so
-    cached GPU tensors never pin ``self`` in a class-level ``@lru_cache``
-    reference cycle while keeping ``cache_clear()`` / ``cache_info()`` intact.
+    cached tensors do not keep the vision tower alive while preserving
+    ``cache_clear()`` and ``cache_info()``. Keying by the producing CUDA stream
+    prevents cross-stream read-before-write races and eviction hazards when
+    encoder side-stream prefetch runs concurrently with the execution stream.
     """
 
     def __init__(
         self, owner: "Qwen3VisionModel", *, maxsize: int = 1024, max_bytes: int = 64 << 20
-    ):
+    ) -> None:
         self._owner = weakref.ref(owner)
         self._maxsize = maxsize
         self._max_bytes = max_bytes
-        self._entries: OrderedDict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = (
-            OrderedDict()
-        )
+        self._entries: OrderedDict[
+            Tuple[int, int, int, Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
         self._total_bytes = 0
         self._hits = 0
         self._misses = 0
+
+    @staticmethod
+    def _pair_bytes(pair: Tuple[torch.Tensor, torch.Tensor]) -> int:
+        return pair[0].numel() * pair[0].element_size() + pair[1].numel() * pair[1].element_size()
 
     def __call__(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
         owner = self._owner()
         if owner is None:
             raise RuntimeError("Qwen3VisionModel has been garbage-collected")
-        key = (int(t), int(h), int(w))
+        device = owner.device
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key = (int(t), int(h), int(w), stream)
         cached = self._entries.get(key)
         if cached is not None:
-            if cached[0].device == owner.device:
-                self._hits += 1
-                self._entries.move_to_end(key)
-                return cached
-            self._entries.pop(key)
-            self._total_bytes -= (
-                cached[0].numel() * cached[0].element_size()
-                + cached[1].numel() * cached[1].element_size()
-            )
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return cached
         self._misses += 1
         result = owner._compute_rotary_pos_emb_thw(key[0], key[1], key[2])
-        entry_bytes = (
-            result[0].numel() * result[0].element_size()
-            + result[1].numel() * result[1].element_size()
-        )
+        entry_bytes = self._pair_bytes(result)
         if entry_bytes <= self._max_bytes:
             while self._entries and (
                 len(self._entries) >= self._maxsize
                 or self._total_bytes + entry_bytes > self._max_bytes
             ):
                 _, evicted = self._entries.popitem(last=False)
-                self._total_bytes -= (
-                    evicted[0].numel() * evicted[0].element_size()
-                    + evicted[1].numel() * evicted[1].element_size()
-                )
+                self._total_bytes -= self._pair_bytes(evicted)
             self._entries[key] = result
             self._total_bytes += entry_bytes
         return result
@@ -1015,7 +1011,9 @@ class _RotaryPosEmbCacheDescriptor:
         self._maxsize = maxsize
         self._max_bytes = max_bytes
 
-    def __get__(self, instance: Optional["Qwen3VisionModel"], owner: type):
+    def __get__(
+        self, instance: Optional["Qwen3VisionModel"], owner: type
+    ) -> "_RotaryPosEmbCacheDescriptor | _BoundedRotaryPosEmbCache":
         if instance is None:
             return self
         cache = instance.__dict__.get("_rotary_pos_emb_thw_cache")
@@ -1213,35 +1211,16 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
     def _compute_rotary_pos_emb_thw(
         self, t: int, h: int, w: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Per-(t, h, w) rotary (cos, sin) pair, cached as device tensors.
+        """Compute one per-(t, h, w) rotary (cos, sin) pair on device.
 
         Gathers from `self.rotary_pos_emb.rotary_cos_sin` (sized to the
         text config's `max_position_embeddings`) -- so no `.cos()` /
-        `.sin()` kernels fire in forward. pos_ids are built CPU-side via
-        `rot_pos_ids` (also lru_cached), the H->D copy happens here on
-        the first miss, and subsequent calls return the cached on-device
-        cos/sin tuple. `rot_pos_emb` over a multi-image grid becomes a
-        list lookup + per-half `torch.cat` -- no transfer, no elementwise
-        trig.
-
-        GPU memory cost (measured on H200, head_dim=72 -> freq_dim=18,
-        cos and sin each cached as (t*h*w, 36) after gather+flatten;
-        per-token = 2 * 36 floats * 4 bytes = 288 B, fp32):
-
-          ============================  =======  =========
-          tile (t, h, w)                tokens   per entry
-          ============================  =======  =========
-          (1, 16, 16)  -- 224**2          256       72 KB
-          (1, 32, 32)  -- 448**2         1024      288 KB
-          (1, 48, 48)  -- 672**2         2304      648 KB
-          (1, 64, 64)  -- 1024**2        4096     1.13 MB
-          (8, 32, 32)  -- 8-frame 448    8192     2.25 MB
-          ============================  =======  =========
-
-        Typical production VLM serving has 10-30 unique tile shapes, so
-        the cache settles around 4-10 MB. `maxsize=1024` is a safety
-        cap; reaching it would require >1024 distinct (t, h, w) and
-        even then LRU evicts.
+        `.sin()` kernels fire in forward. `pos_ids` are built CPU-side via
+        `rot_pos_ids` (also lru_cached), and `_rotary_pos_emb_thw` caches
+        the returned device tensors per instance and producing stream under
+        entry-count and 64 MiB byte caps. `rot_pos_emb` over a multi-image
+        grid becomes a list lookup + per-half `torch.cat` -- no transfer,
+        no elementwise trig.
         """
         pos_ids = self.rot_pos_ids(h, w, self.spatial_merge_size)
         if t > 1:

@@ -3664,7 +3664,6 @@ def test_rot_pos_emb_cos_sin_matches_old_repeat_chain():
 def test_rotary_pos_emb_thw_instance_cache_does_not_pin_self_and_bounds_bytes():
     """The per-instance _rotary_pos_emb_thw cache must not prevent GC of Qwen3VisionModel
     and must evict LRU entries when the byte budget is exceeded."""
-    import gc
     import weakref
 
     vm = Qwen3VisionModel.__new__(Qwen3VisionModel)
@@ -3687,12 +3686,23 @@ def test_rotary_pos_emb_thw_instance_cache_does_not_pin_self_and_bounds_bytes():
     assert vm._rotary_pos_emb_thw(1, 8, 8)[0] is c1  # refresh (1, 8, 8) as MRU
     vm._rotary_pos_emb_thw(1, 8, 6)
     assert vm._rotary_pos_emb_thw._total_bytes <= entry_bytes * 2
-    assert (1, 8, 8) in vm._rotary_pos_emb_thw._entries
-    assert (1, 6, 8) not in vm._rotary_pos_emb_thw._entries
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
+    assert (1, 6, 8, None) not in vm._rotary_pos_emb_thw._entries
+    # Oversize entries bypass caching without evicting valid entries.
+    vm._rotary_pos_emb_thw(3, 8, 8)
+    assert (3, 8, 8, None) not in vm._rotary_pos_emb_thw._entries
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
+    # clear_blocks_cuda_graph flushes the rotary cache.
+    vm._blocks_graph_runner = None
+    vm.clear_blocks_cuda_graph()
+    assert vm._rotary_pos_emb_thw._entries == {}
+    assert vm._rotary_pos_emb_thw._total_bytes == 0
 
+    # Re-populate before verifying immediate refcount drop (no reference cycle).
+    c3, s3 = vm._rotary_pos_emb_thw(1, 8, 8)
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
     ref = weakref.ref(vm)
-    del c1, s1, c2, s2, vm
-    gc.collect()
+    del c1, s1, c2, s2, c3, s3, vm
     assert ref() is None, "_rotary_pos_emb_thw cache must not keep Qwen3VisionModel alive"
 
 

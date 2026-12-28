@@ -459,13 +459,13 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             10000.0 ** (torch.arange(0, freq_dim, 2, dtype=torch.float32, device="cpu") / freq_dim)
         )
         self._rope_inv_freq_by_device: Dict[torch.device, torch.Tensor] = {}
-        # Per-tile (t, h, w) (cos, sin) tables on the model device, bounded by
-        # both entry count and total GPU bytes so multi-image batches share
-        # individual tiles instead of caching whole-batch concatenations.
-        self._rope_cache: OrderedDict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor]] = (
-            OrderedDict()
-        )
-        self._rope_cache_limit = 64
+        # Per-tile (t, h, w, stream) (cos, sin) tables on the model device,
+        # bounded by both entry count and total GPU bytes so multi-image
+        # batches share individual tiles without cross-stream hazards.
+        self._rope_cache: OrderedDict[
+            Tuple[int, int, int, Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+        self._rope_cache_max_tiles = 64
         self._rope_cache_max_bytes = 64 << 20
         self._rope_cache_bytes = 0
 
@@ -593,18 +593,17 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         return pos
 
     def _rot_pos_emb_tile(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        key = (int(t), int(h), int(w))
         target_device = self.device
+        stream = (
+            torch.cuda.current_stream(target_device).cuda_stream
+            if target_device.type == "cuda"
+            else None
+        )
+        key = (int(t), int(h), int(w), stream)
         cached = self._rope_cache.get(key)
         if cached is not None:
-            if cached[0].device == target_device:
-                self._rope_cache.move_to_end(key)
-                return cached
-            self._rope_cache.pop(key)
-            self._rope_cache_bytes -= (
-                cached[0].numel() * cached[0].element_size()
-                + cached[1].numel() * cached[1].element_size()
-            )
+            self._rope_cache.move_to_end(key)
+            return cached
         pos = self.rot_pos_ids(key[0], key[1], key[2], self.spatial_merge_size).to(target_device)
         inv_freq = self._rope_inv_freq_by_device.get(pos.device)
         if inv_freq is None:
@@ -619,7 +618,7 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         )
         if entry_bytes <= self._rope_cache_max_bytes:
             while self._rope_cache and (
-                len(self._rope_cache) >= self._rope_cache_limit
+                len(self._rope_cache) >= self._rope_cache_max_tiles
                 or self._rope_cache_bytes + entry_bytes > self._rope_cache_max_bytes
             ):
                 _, evicted = self._rope_cache.popitem(last=False)

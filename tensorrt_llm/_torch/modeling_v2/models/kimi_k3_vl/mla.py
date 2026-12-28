@@ -122,7 +122,8 @@ def _core_inplace(hidden_states: torch.Tensor, layer_key: str, output: torch.Ten
 class _IdentityRope:
     """The identity rope table (cos=1, sin=0 in the duplicated GPT-J layout ``[positions, rope_dim, 2]`` fp32) every
     K3 MLA layer of a device shares, and its inverse frequencies (theta 10000, which the MLA kernels do not read but
-    the attention op is handed). Grown, never shrunk: a larger table holds the smaller one's rows."""
+    the attention op is handed). Grown in place while serving; cleared by ``release_identity_rope_tables`` on
+    process-level teardown."""
 
     _tables: Dict[torch.device, "_IdentityRope"] = {}
     # The tables a larger one replaced: a CUDA graph captured with one still reads its memory.
@@ -166,7 +167,11 @@ class _IdentityRope:
 
 
 def release_identity_rope_tables(*, include_active: bool = False) -> None:
-    """Release superseded (and when no executor is live, active) Kimi K3 MLA identity rope tables."""
+    """Release superseded (and optionally active) Kimi K3 MLA identity rope tables.
+
+    Callers pass ``include_active=True`` only after all live executors and CUDA
+    graphs referencing these tables have shut down.
+    """
     _IdentityRope.clear(include_active=include_active)
 
 

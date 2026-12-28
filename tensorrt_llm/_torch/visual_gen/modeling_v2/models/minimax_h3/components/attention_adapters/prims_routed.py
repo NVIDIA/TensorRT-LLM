@@ -32,8 +32,7 @@ from .....catalog.attention.prims_routed_attention import (
 )
 from ...ops.vsa import H3VSARoutes
 from .fmha_registry import H3FmhaRegistry
-from .prims_dense import _BoundedPlanDict
-from .runtime import H3AttentionRuntime
+from .runtime import BoundedPlanDict, H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     normalize_sol_params,
@@ -82,8 +81,7 @@ class H3PrimsRoutedPlanCache:
     def __init__(self, *, max_plans: int = MAX_PRIMS_ROUTED_PLANS) -> None:
         if max_plans < 1:
             raise ValueError(f"max_plans must be >= 1, got {max_plans}.")
-        self.max_plans = max_plans
-        self.plans: dict[tuple[object, ...], object] = _BoundedPlanDict(max_plans)
+        self.plans: dict[tuple[object, ...], object] = BoundedPlanDict(max_plans)
 
     def cleanup(self) -> None:
         """Clear cached PrimTS block-sparse plans."""

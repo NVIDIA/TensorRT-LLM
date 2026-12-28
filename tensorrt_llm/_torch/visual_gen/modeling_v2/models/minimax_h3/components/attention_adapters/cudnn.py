@@ -12,8 +12,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
-from .prims_dense import _BoundedPlanDict
-from .runtime import H3AttentionRuntime
+from .runtime import BoundedPlanDict, H3AttentionRuntime
 
 MAX_CUDNN_GRAPHS = 16
 
@@ -24,8 +23,7 @@ class H3CudnnCache:
     def __init__(self, *, max_graphs: int = MAX_CUDNN_GRAPHS) -> None:
         if max_graphs < 1:
             raise ValueError(f"max_graphs must be >= 1, got {max_graphs}.")
-        self.max_graphs = max_graphs
-        self.graphs: dict[tuple[object, ...], object] = _BoundedPlanDict(max_graphs)
+        self.graphs: dict[tuple[object, ...], object] = BoundedPlanDict(max_graphs)
         self.softmax_scales: dict[
             torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}

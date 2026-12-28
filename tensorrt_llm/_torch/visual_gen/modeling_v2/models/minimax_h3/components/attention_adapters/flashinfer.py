@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
@@ -12,25 +14,21 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
-from .prims_dense import _BoundedPlanDict
-from .runtime import H3AttentionRuntime
+from .runtime import BoundedPlanDict, H3AttentionRuntime
 
 MAX_FLASHINFER_PLANS = 16
 
 
-class _FlashInferStateDict(dict):
+class _FlashInferStateDict(dict[str, Any]):
     """State mapping whose ``v2_flashinfer_plans`` sub-cache is bounded LRU."""
 
     def __init__(self, max_plans: int) -> None:
         super().__init__()
         self._max_plans = max_plans
 
-    def setdefault(self, key, default=None):
+    def setdefault(self, key: str, default: Any = None) -> Any:
         if key == "v2_flashinfer_plans" and key not in self:
-            bounded = _BoundedPlanDict(self._max_plans)
-            if isinstance(default, dict):
-                for k, v in default.items():
-                    bounded[k] = v
+            bounded: BoundedPlanDict[tuple[object, ...], object] = BoundedPlanDict(self._max_plans)
             self[key] = bounded
             return bounded
         return super().setdefault(key, default)
@@ -42,7 +40,6 @@ class H3FlashInferCache:
     def __init__(self, *, max_plans: int = MAX_FLASHINFER_PLANS) -> None:
         if max_plans < 1:
             raise ValueError(f"max_plans must be >= 1, got {max_plans}.")
-        self.max_plans = max_plans
         self.state: dict[str, dict[tuple[object, ...], object]] = _FlashInferStateDict(max_plans)
 
     def cleanup(self) -> None:

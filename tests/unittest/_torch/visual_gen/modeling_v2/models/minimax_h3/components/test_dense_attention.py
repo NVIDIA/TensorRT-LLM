@@ -1297,7 +1297,17 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
         for invalid in (0, -1):
             with pytest.raises(ValueError, match=f"{kwarg} must be >= 1"):
                 cache_cls(**{kwarg: invalid})
-        assert cache_cls(**{kwarg: 1}) is not None
+        cap1 = cache_cls(**{kwarg: 1})
+        mapping = (
+            cap1.state.setdefault("v2_flashinfer_plans", {})
+            if isinstance(cap1, H3FlashInferCache)
+            else getattr(cap1, "plans", None)
+            if hasattr(cap1, "plans")
+            else cap1.graphs
+        )
+        mapping[("k1",)] = 1
+        mapping[("k2",)] = 2
+        assert list(mapping.keys()) == [("k2",)]
 
     bounded_dense = H3PrimsDensePlanCache(max_plans=2)
     bounded_dense.plans[("a",)] = 1

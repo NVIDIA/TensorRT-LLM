@@ -13,32 +13,6 @@ from tensorrt_llm.mapping import Mapping
 _WorkspaceT = TypeVar("_WorkspaceT")
 
 
-def release_accept_workspace(ws: object | None) -> None:
-    """Release local tensors, multicast handle, and MPI communicator on an accept workspace.
-
-    Must be called collectively across the TP group (or when ``comm`` is None) after
-    every CUDA graph referencing ``ws`` has been destroyed and synchronized.
-    """
-    if ws is None:
-        return
-    uc = getattr(ws, "uc", None)
-    if isinstance(uc, torch.Tensor) and uc.is_cuda:
-        torch.cuda.synchronize(uc.device)
-    comm = getattr(ws, "comm", None)
-    if comm is not None:
-        comm.Barrier()
-    for attr in ("uc", "keys", "counters", "handle"):
-        if hasattr(ws, attr):
-            setattr(ws, attr, None)
-    if hasattr(ws, "mc_ptr"):
-        setattr(ws, "mc_ptr", 0)
-    if comm is not None:
-        comm.Barrier()
-        comm.Free()
-        if hasattr(ws, "comm"):
-            setattr(ws, "comm", None)
-
-
 def create_accept_workspace(
     mapping: Mapping,
     device: torch.device | str,
