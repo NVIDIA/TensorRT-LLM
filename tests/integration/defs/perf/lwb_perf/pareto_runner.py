@@ -213,6 +213,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         tokens_per_block=128,
         kv_cache_dtype="fp8",
         modeling_v2="auto",
+        default_kv_max_tokens=2_500_000,
         sparse_attention_kind="csa2",
         supports_module_probe=True,
     ),
@@ -523,10 +524,6 @@ def _allocate_workload_batch(
     config = factory._config
     draft_kv = get_draft_kv_cache_manager(config.spec_config, resource_manager)
 
-    add_extra: dict[str, Any] = {}
-    if "materialize_history" in inspect.signature(kv_cache_manager.add_dummy_requests).parameters:
-        add_extra["materialize_history"] = True
-
     kind = workload["kind"]
     ctx_specs: list[tuple[int, int, int]] = []  # (past_kv, chunk, total)
     gen_kv_lens: list[int] = []
@@ -558,7 +555,6 @@ def _allocate_workload_batch(
                 max_beam_width=config.max_beam_width,
                 draft_kv_cache_manager=draft_kv,
                 **factory._dummy_request_kwargs(resource_manager, len(ctx_specs)),
-                **add_extra,
             )
             if allocated_ctx is None:
                 raise RuntimeError(f"KV cache allocation failed for context {workload['id']}")
@@ -586,7 +582,6 @@ def _allocate_workload_batch(
                 max_beam_width=config.max_beam_width,
                 draft_kv_cache_manager=draft_kv,
                 **factory._dummy_request_kwargs(resource_manager, len(gen_kv_lens)),
-                **add_extra,
             )
             if allocated_gen is None:
                 raise RuntimeError(f"KV cache allocation failed for decode {workload['id']}")

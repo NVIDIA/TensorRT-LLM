@@ -201,8 +201,10 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
         def __init__(self, responses: list) -> None:
             self._responses = iter(responses)
             self.freed: list = []
+            self.calls: list[dict] = []
 
         def add_dummy_requests(self, *_args, **_kwargs):
+            self.calls.append(dict(_kwargs))
             return next(self._responses)
 
         def free_resources(self, req: object) -> None:
@@ -248,6 +250,8 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
         ):
             pass
     assert kv_gen_fail.freed == [ctx_req]
+    assert all("materialize_history" not in call for call in kv_gen_fail.calls)
+    assert MODEL_SPECS["dsv41"].default_kv_max_tokens >= 2_500_000
 
 
 @pytest.mark.cpu_only
