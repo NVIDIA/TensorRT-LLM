@@ -53,34 +53,14 @@ class KvTransportSleepAdapter:
         return self._tx.kv_transfer_timeout_ms / 1000.0
 
     def validate_sleep_ownership(self) -> None:
-        if getattr(self._tx, "_fp4_mla_bridge_enabled", False) or getattr(
-            self._tx, "_context_first_ownership", False
-        ):
-            raise NotImplementedError(
-                "KV_CACHE sleep cannot retire PACT writers across a KV remap. "
-                "Exclude KV_CACHE when using the ownership bridge."
-            )
-
-    def _pending_sessions(self) -> bool:
-        tx = self._tx
-        for rid in list(tx._cancelled_receive_fences):
-            if not tx._retire_cancelled_receive_fence(rid):
-                return True
-        return bool(
-            tx._send_sessions
-            or tx._recv_sessions
-            or tx._wait_reqs
-            or tx._cancelled_gen_receives
-            or tx._fatal_gen_admissions
-            or tx._receive_cancellation_intents
-            or tx._pending_rank_info_admissions
-            or tx._rank_info_start_failures
-            or tx._gen_deferred_receives
-        )
+        self._tx.validate_sleep_ownership()
 
     def has_pending_sleep_work(self) -> bool:
         """Progress outstanding writer cancellations during a standby drain."""
-        return self._pending_sessions() or self._tx._transfer_worker.has_pending_sleep_work()
+        return (
+            self._tx.has_pending_sleep_sessions()
+            or self._tx._transfer_worker.has_pending_sleep_work()
+        )
 
     def prepare_sleep(self) -> None:
         """Run with the executor parked, before any irreversible resource release."""
@@ -90,7 +70,7 @@ class KvTransportSleepAdapter:
                 raise RuntimeError(
                     f"KV transport cannot prepare sleep from {self._transport_state}"
                 )
-            if self._pending_sessions():
+            if self._tx.has_pending_sleep_sessions():
                 raise RuntimeError("KV transfers or cancellation fences still await retirement")
             self._tx._transfer_worker.prepare_sleep()
             self._transport_state = "prepared"
@@ -182,42 +162,6 @@ class SleepWriterTracker:
                     f"KV writer tracking exceeded {self._MAX_WRITERS} unresolved writers. "
                     "Stop outstanding writers and restart decode before releasing KV memory."
                 )
-
-    def track_closed_session(self, session: RxSession) -> tuple[tuple[int, int], ...]:
-        """Keep unproven publications after logical failure, under the session lock."""
-        from .transfer import SessionStatus, WriteMetaType
-
-        if session.status == SessionStatus.TRANSFERRED or session._uses_legacy_bounce:
-            return ()
-        pending: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]] = {}
-        for task in session._kv_tasks:
-            if not task._legacy_published:
-                continue
-            ranks = session._legacy_outstanding_writers(task, require_physical_proof=True)
-            for rank in ranks:
-                pending.setdefault((session.disagg_request_id, rank), set()).add(
-                    (WriteMetaType.KV, task._kv_result_report_tokens[rank])
-                )
-            if task.slice_id == 0 and session._aux_slot_quarantined:
-                for rank in (
-                    task._kv_result_report_tokens.keys()
-                    - session._aux_writer_reports
-                    - task._unsubmitted_writers
-                    - session._legacy_quiesced_writers
-                ):
-                    pending.setdefault((session.disagg_request_id, rank), set()).add(
-                        (WriteMetaType.AUX, task._kv_result_report_tokens[rank])
-                    )
-        if not pending:
-            return ()
-        rank = session._receiver._registrar.self_rank_info
-        self.track(
-            pending,
-            (rank.instance_name, rank.instance_rank),
-            session._sender_endpoints,
-            session._sleep_sender_info,
-        )
-        return tuple(pending)
 
     def track(
         self,
@@ -370,12 +314,12 @@ class SleepWriterTracker:
             )
             self.defer_unsent((key,), endpoints - sent)
 
-    def retry(self, receiver: Receiver, *, force: bool = False) -> None:
+    def retry(self, receiver: Receiver, *, force: bool = False) -> bool:
         targets: dict[tuple[int, tuple[str, int]], set[str]] = {}
         with self._changed:
             now = time.monotonic()
             if not force and now < self._next_retry:
-                return
+                return False
             self._next_retry = now + self._WAIT_SECONDS
             for (rid, _), record in self.pending.items():
                 targets.setdefault((rid, record.receiver_identity), set()).update(record.endpoints)
@@ -384,21 +328,28 @@ class SleepWriterTracker:
                 rid, endpoints, nonblocking=True, receiver_identity=identity
             )
 
-    def progress_drain(self, receiver: Receiver) -> None:
-        """Do not block the executor's drain vote on a remote socket."""
-        self.retry(receiver)
+        return True
+
+    def progress_drain(self, receiver: Receiver, *, deadline: float | None = None) -> None:
+        """Share one retry and probe round between nonblocking votes and parked preparation."""
+        if not self.retry(receiver, force=deadline is not None):
+            return
         with self._changed:
             if self._probe is not None and self._probe.is_alive():
                 return
             if not any(record.sender for record in self.pending.values()):
                 return
-            self._probe = threading.Thread(
-                target=self._check_replacements,
-                args=(receiver, time.monotonic() + self._WAIT_SECONDS),
-                name="kv-writer-retirement",
-                daemon=True,
-            )
-            self._probe.start()
+            probe_deadline = time.monotonic() + self._WAIT_SECONDS
+            if deadline is None:
+                self._probe = threading.Thread(
+                    target=self._check_replacements,
+                    args=(receiver, probe_deadline),
+                    name="kv-writer-retirement",
+                    daemon=True,
+                )
+                self._probe.start()
+                return
+        self._check_replacements(receiver, min(deadline, probe_deadline))
 
     def _check_replacements(self, receiver: Receiver, deadline: float) -> None:
         """Only the exact publishing rank at its original endpoint can prove replacement."""
@@ -482,10 +433,7 @@ class SleepWriterTracker:
                 ):
                     continue
             if time.monotonic() < deadline:
-                self.retry(receiver, force=True)
-                self._check_replacements(
-                    receiver, min(deadline, time.monotonic() + self._WAIT_SECONDS)
-                )
+                self.progress_drain(receiver, deadline=deadline)
 
 
 def writer_proof(key: bytes | None, nonce: bytes, endpoint: str, name: bytes, rank: bytes) -> bytes:

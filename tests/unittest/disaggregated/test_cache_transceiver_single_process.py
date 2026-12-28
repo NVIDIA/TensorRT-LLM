@@ -37,6 +37,7 @@ os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -2196,17 +2197,14 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
         with torch.cuda.graph(graph):
             result.copy_(scalar)
 
+        receiver = peers[1]._transfer_worker._receiver
+        fetch = Mock(wraps=receiver._fetch_sender_info)
+        monkeypatch.setattr(receiver, "_fetch_sender_info", fetch)
         # Alternate directions after wake so both sender threads write back to the resident peer.
         for iteration, source in enumerate((0, 0, 0, 1, 0, 1)):
             target = 1 - source
             ctx, gen = peers[source], peers[target]
             ctx_manager, gen_manager = managers[source], managers[target]
-            if iteration == 1:
-                monkeypatch.setattr(
-                    gen._transfer_worker._receiver,
-                    "_fetch_sender_info",
-                    lambda *args: pytest.fail("wake repeated the rank-info handshake"),
-                )
             if iteration in (1, 2):
                 worker = gen._transfer_worker
                 agent = worker._agent
@@ -2224,6 +2222,7 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
                 assert gen._transfer_worker is worker and worker._agent is agent
                 assert gen._context_info_endpoint == endpoint
                 assert worker.sender_endpoint == sender
+                assert fetch.call_count == iteration
                 scalar.fill_(17)
                 graph.replay()
                 assert result.item() == 17
@@ -2256,6 +2255,8 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
                 received = gen.check_gen_transfer_status(None)
                 assert sent.completed_request_ids == [unique_id], sent
                 assert received.completed_request_ids == [unique_id], received
+                # Rediscover once per binding, on first use after each remap.
+                assert fetch.call_count == min(iteration + 1, 3)
                 torch.testing.assert_close(
                     _get_block_data_for_layer(gen_manager, 2, 0, True),
                     _get_block_data_for_layer(ctx_manager, 1, 0, True),

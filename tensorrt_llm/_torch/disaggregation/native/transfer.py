@@ -5766,7 +5766,7 @@ class Receiver(ReceiverBase):
             if version and (error := kv_refresh_fd_error(len(sender_info.sender_endpoints))):
                 raise PeerRegistrationError(error)
             expected_ack = PeerBindingRefresh.ack(version)
-            shared_progress = self._sleep_tracker is not None
+            missing_progress: str | None = None
             pending_dealers: list[ZMQMessenger] = []
             registration_error: str | None = None
 
@@ -5803,7 +5803,7 @@ class Receiver(ReceiverBase):
                         ack = expected_ack + PeerBindingRefresh.SHARED_PROGRESS
                         if not reply[0].startswith(ack):
                             ack = expected_ack
-                            shared_progress = False
+                            missing_progress = endpoint
                         expected = writer_registration_ack(
                             self._rank_info_auth_key,
                             challenge,
@@ -5816,7 +5816,7 @@ class Receiver(ReceiverBase):
                             registration_error = f"KV writer identity mismatch at '{endpoint}'."
                         continue
                     if reply == [expected_ack]:
-                        shared_progress = False
+                        missing_progress = endpoint
                         continue
                     legacy_ack = version and reply in (
                         [MessageType.REGISTER_RANK_INFO_ACK],
@@ -5881,11 +5881,18 @@ class Receiver(ReceiverBase):
                     )
                 self._incompatible_peers.pop(info_endpoint, None)
                 if self._sleep_tracker is not None:
-                    if version and not shared_progress:
-                        raise PeerIncompatibleError(
-                            "KV refresh requires shared UCX progress on all context ranks"
+                    if missing_progress is not None:
+                        reason = (
+                            f"KV sleep requires shared UCX progress. Context endpoint "
+                            f"'{missing_progress}' did not confirm it. Set TRTLLM_NIXL_NUM_THREADS=0 "
+                            "on all context ranks before startup."
                         )
-                    sender_info.shared_ucx_progress = shared_progress
+                        if version:
+                            raise PeerIncompatibleError(reason)
+                        logger.warning(
+                            f"{reason} Transfers can continue but KV release is blocked."
+                        )
+                    sender_info.shared_ucx_progress = missing_progress is None
                     if info_endpoint in self._sender_ep_instance_map:
                         self._sleep_tracker.routes_changed()
                 self._sender_ep_instance_map[info_endpoint] = sender_info
@@ -7059,6 +7066,43 @@ class RxSession(RxSessionBase):
             - task._drained_writers
         )
 
+    def _outstanding_aux_writers(self, task: KVRecvTask) -> set[int]:
+        return (
+            task._kv_result_report_tokens.keys()
+            - self._aux_writer_reports
+            - self._legacy_quiesced_writers
+            - task._unsubmitted_writers
+        )
+
+    def _track_unproven_writers(self, tracker: SleepWriterTracker) -> tuple[tuple[int, int], ...]:
+        """Keep unproven publications after logical failure, under the session lock."""
+        if self.status == SessionStatus.TRANSFERRED or self._uses_legacy_bounce:
+            return ()
+        pending: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]] = {}
+        for task in self._kv_tasks:
+            if not task._legacy_published:
+                continue
+            ranks = self._legacy_outstanding_writers(task, require_physical_proof=True)
+            for rank in ranks:
+                pending.setdefault((self.disagg_request_id, rank), set()).add(
+                    (WriteMetaType.KV, task._kv_result_report_tokens[rank])
+                )
+            if task.slice_id == 0 and self._aux_slot_quarantined:
+                for rank in self._outstanding_aux_writers(task):
+                    pending.setdefault((self.disagg_request_id, rank), set()).add(
+                        (WriteMetaType.AUX, task._kv_result_report_tokens[rank])
+                    )
+        if not pending:
+            return ()
+        rank = self._receiver._registrar.self_rank_info
+        tracker.track(
+            pending,
+            (rank.instance_name, rank.instance_rank),
+            self._sender_endpoints,
+            self._sleep_sender_info,
+        )
+        return tuple(pending)
+
     def _bounce_writers_pending(self) -> bool:
         return self._uses_legacy_bounce and any(
             task._legacy_published and self._legacy_outstanding_writers(task)
@@ -7093,12 +7137,7 @@ class RxSession(RxSessionBase):
             tokens = first_task._kv_result_report_tokens
             if not tokens:
                 return len(self._aux_writer_reports) < self._aux_expected_writers
-            return bool(
-                tokens.keys()
-                - self._aux_writer_reports
-                - self._legacy_quiesced_writers
-                - first_task._unsubmitted_writers
-            )
+            return bool(self._outstanding_aux_writers(first_task))
         return (
             self._logical_outcomes.failed
             and len(self._aux_writer_reports) < self._aux_expected_writers
@@ -7356,7 +7395,7 @@ class RxSession(RxSessionBase):
                 tracker = (
                     self._receiver._sleep_tracker if isinstance(self._receiver, Receiver) else None
                 )
-                pending = tracker.track_closed_session(self) if tracker is not None else ()
+                pending = self._track_unproven_writers(tracker) if tracker is not None else ()
                 self._closed = True
             if tracker is not None and pending:
                 unsent = self._sender_endpoints - self._cancelled_sender_endpoints
@@ -7807,13 +7846,12 @@ class TransferWorker:
                     raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
                 if getattr(self._receiver, "_registrations", None):
                     raise RuntimeError("KV transfer worker has unretired rank registrations")
-                if any(
-                    not peer.shared_ucx_progress
-                    for peer in self._receiver._sender_ep_instance_map.values()
-                ):
-                    raise RuntimeError(
-                        "KV sleep requires TRTLLM_NIXL_NUM_THREADS=0 on every context peer"
-                    )
+                for endpoint, peer in self._receiver._sender_ep_instance_map.items():
+                    if not peer.shared_ucx_progress:
+                        raise RuntimeError(
+                            "KV sleep requires TRTLLM_NIXL_NUM_THREADS=0 on every context peer. "
+                            f"Peer '{endpoint}' did not confirm shared UCX progress."
+                        )
                 if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
                     raise RuntimeError("KV transfer worker has unretired receives")
                 self._receiver._sleep_fenced = True

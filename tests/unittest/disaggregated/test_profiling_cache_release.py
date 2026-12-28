@@ -209,13 +209,15 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     with pytest.raises(RuntimeError, match="KV sleep was not enabled"):
         worker.prepare_sleep()
     worker._receiver._sleep_tracker = SleepWriterTracker()
-    with pytest.raises(RuntimeError, match="TRTLLM_NIXL_NUM_THREADS=0"):
+    with pytest.raises(RuntimeError, match="TRTLLM_NIXL_NUM_THREADS=0.*ctx"):
         worker.prepare_sleep()
     peer.shared_ucx_progress = True
     transceiver.kv_transfer_timeout_ms = 60000
     for attr in (
         "_send_sessions",
         "_recv_sessions",
+        "_send_reqs",
+        "_recv_reqs",
         "_wait_reqs",
         "_cancelled_gen_receives",
         "_fatal_gen_admissions",
@@ -228,13 +230,26 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     transceiver._gen_deferred_receives = 1
     assert participant.has_pending_sleep_work()
     transceiver._gen_deferred_receives = 0
-    for pending in (transceiver._wait_reqs, transceiver._pending_rank_info_admissions):
+    for pending in (
+        transceiver._send_reqs,
+        transceiver._recv_reqs,
+        transceiver._wait_reqs,
+        transceiver._pending_rank_info_admissions,
+    ):
         pending[1] = object()
         assert participant.has_pending_sleep_work()
         with pytest.raises(RuntimeError, match="await retirement"):
             participant.prepare_sleep()
         pending.clear()
+    fence = Mock()
+    fence.can_retire.side_effect = [False, True]
+    transceiver._cancelled_receive_fences[1] = {0: fence}
+    transceiver._recv_reqs[1] = object()
+    assert participant.has_pending_sleep_work()
+    fence.owner.close.assert_not_called()
     assert not participant.has_pending_sleep_work()
+    fence.owner.close.assert_called_once_with()
+    assert not transceiver._recv_reqs
     with pytest.raises(RuntimeError, match="unretired receives"):
         worker.prepare_sleep()
     assert not sender._sleep_fenced

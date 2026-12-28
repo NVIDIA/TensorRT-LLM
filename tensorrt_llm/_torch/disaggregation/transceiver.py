@@ -1870,6 +1870,21 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Whether any send session, including a partial one, awaits retirement."""
         return bool(self._send_sessions)
 
+    def validate_sleep_ownership(self) -> None:
+        if getattr(self, "_fp4_mla_bridge_enabled", False) or getattr(
+            self, "_context_first_ownership", False
+        ):
+            raise NotImplementedError(
+                "KV_CACHE sleep cannot retire PACT writers across a KV remap. "
+                "Exclude KV_CACHE when using the ownership bridge."
+            )
+
+    def has_pending_sleep_sessions(self) -> bool:
+        """Progress cancelled destinations before checking for local pool users."""
+        for rid in list(self._cancelled_receive_fences):
+            self._retire_cancelled_receive_fence(rid)
+        return self._has_pending_transfers()
+
     def is_forward_hot_reload_idle(self) -> bool:
         """Whether every local transfer and cancelled admission has retired.
 
@@ -1877,7 +1892,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         transfer session, cancelled receive (and its fence) or pending
         cancellation intent may still own pool memory or await a peer.
         """
-        return not (
+        return not self._has_pending_transfers()
+
+    def _has_pending_transfers(self) -> bool:
+        return bool(
             self._send_sessions
             or self._recv_sessions
             or self._send_reqs

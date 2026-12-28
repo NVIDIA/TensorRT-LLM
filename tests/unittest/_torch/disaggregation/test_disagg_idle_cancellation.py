@@ -4395,6 +4395,7 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
             zmq.Again() if rank == 0 and pressure == "dealer-full" else None
         )
         receiver = session._receiver
+        receiver._sleep_tracker = None
         receiver._get_session = lambda _rid, session=session: session
         receiver._get_or_connect_dealer = Mock(return_value=dealer)
         receiver.send_cancel_to_senders = MethodType(Receiver.send_cancel_to_senders, receiver)

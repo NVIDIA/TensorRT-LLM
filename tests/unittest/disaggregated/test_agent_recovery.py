@@ -383,6 +383,23 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     sender._sleep_fenced = True
     assert deliver(frames[0]) == [transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
     sender._sleep_fenced = False
+
+    # A resident context peer can serve the initial binding without supporting remaps.
+    with monkeypatch.context() as patch:
+        patch.setattr(receiver, "_sleep_tracker", SleepWriterTracker())
+        patch.setattr(receiver, "_sender_ep_instance_map", {})
+        patch.setattr(dealer.send, "side_effect", None)
+        patch.setattr(transfer.logger, "warning", warning := Mock())
+
+        def initial_ack(*args, **kwargs):
+            yield sender.endpoint, deliver(dealer.send.call_args.args[0])
+
+        patch.setattr(transfer, "receive_ready_replies", initial_ack)
+        assert receiver._get_sender_info(params) is info
+        assert info.shared_ucx_progress is False
+        assert "ctx0" in warning.call_args.args[0]
+        assert "TRTLLM_NIXL_NUM_THREADS=0" in warning.call_args.args[0]
+
     for version, descriptor in enumerate((b"first", b"second"), start=1):
         receiver._kv_binding_version = version
         receiver._refresh_registrations = set(receiver._sender_ep_instance_map)
@@ -425,7 +442,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
 
     monkeypatch.setattr(transfer, "receive_ready_replies", progress_ack)
     sender._shared_ucx_progress = False
-    with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress"):
+    with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress.*ctx0"):
         receiver._get_sender_info(params)
     sender._shared_ucx_progress = True
     # A replacement can reuse both the bootstrap address and the writer port.
@@ -1870,7 +1887,13 @@ def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
     # With 80 free descriptors only one probe fits above the control reserve.
     monkeypatch.setattr(registration.resource, "getrlimit", lambda _: (85, 85))
     tracker.progress_drain(receiver)
-    tracker._probe.join(timeout=2)
+    probe = tracker._probe
+    probe.join(timeout=2)
+    assert not probe.is_alive()
+    tracker._next_retry = float("inf")
+    tracker.progress_drain(receiver)
+    assert tracker._probe is probe
+    assert receiver.send_cancel_to_senders.call_count == 1
     assert set(dealers) == {"ctx0"}
     assert set(tracker.pending) == {(3, 1)}
     assert not receiver._sender_ep_instance_map
