@@ -9,6 +9,12 @@ Python and C++ codebase with a PyTorch execution path.
 
 **CRITICAL (YOU MUST):**
 - Read and follow `CODING_GUIDELINES.md` for ALL code changes (C++ and Python)
+- Run Pyrefly before completing Python changes under `tensorrt_llm/` or `tests/`.
+  From the repository root, run `bash scripts/run_pyrefly.sh --strict` with all new and modified `.py` and `.pyi` paths.
+  Include untracked files. Without paths, the script skips the check.
+  Fix every error your changes introduce. Rerun the check until those errors are gone.
+  Report any remaining errors or incomplete checks.
+  See [Writing Python for Static Check](CODING_GUIDELINES.md#writing-python-for-static-check).
 - Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) for new and modified files, including files created by moving, copying, or extracting existing code.
 - `git commit -s` (DCO sign-off required). Never attribute AI tools in sign-off line. Always rely on `git` to do the sign off instead of directly adding sign off in commit message.
 - Do not add co-authors to the git commit message unless explicitly instructed to do so by the user.
@@ -207,6 +213,10 @@ The `gh` CLI uses `~/.config/gh` by default for authentication. Different GitHub
 
 Before adding or changing tests, CI registrations or waivers, read the shared
 [test guidance](tests/AGENTS.md) and the applicable scoped guides it links to.
+
+Prefer production instances with narrow patches. For test doubles, follow
+[Static compatibility checks for test doubles](CODING_GUIDELINES.md#static-compatibility-checks-for-test-doubles).
+Use `TYPE_CHECKING` to check the same member accesses and calls against both definitions without adding runtime checks.
 
 See [CI overview](docs/source/developer-guide/ci-overview.md) for full details.
 
