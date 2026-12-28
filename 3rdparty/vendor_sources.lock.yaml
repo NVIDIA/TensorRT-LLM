@@ -14,8 +14,8 @@ vendors:
     digest: sha256-tree-v1:f9929759e37be72b72efec5cd179bc12065170833c65e1b6756fdac0eee4ed1e
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
-    branch: attention-pipeline-sync--vendor
-    commit: 5cb5332b72561059d4c49055facb1f6b015f7601
+    branch: attention-pipeline-sync--prims-linear
+    commit: 8096142ceba1863a24b9c2ffb96e937f60bfd65f
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
