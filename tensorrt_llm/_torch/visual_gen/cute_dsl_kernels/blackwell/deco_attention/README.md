@@ -53,7 +53,7 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, qk, qk_smoothing, seq_len_kv)` | The bytes of workspace of a call, which grow with the query length and with the key length `seq_len_kv` (that of `k` and `v` in cross-attention) at the head count of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean, valid_kv_lens, valid_q_lens)` | The operands of the attention, views into the workspace that hold until it is written again. |
-| `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
+| `attention(operands, out, *, rescale_threshold, lse)` | `out`, written by the attention kernel, and with `lse` (FP32 `[B, SQ, H]`, disjoint from `out`) the log2 LSE of every query row. With `qk_smoothing` the LSE is that of the scores of `K - Operands.k_mean`. |
 | `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight, kv_token_tags)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. `kv_token_tags` `[SK]`: the tags of the keys when SK differs from SQ. |

@@ -62,7 +62,7 @@ def decoder_config(**changes: Any) -> DecoderRunnerConfig:
         original_max_draft_len=0,
         original_max_total_draft_tokens=0,
         spec_dec_max_total_draft_tokens=0,
-        num_seq_slots=None,
+        num_seq_slots=13,
         cuda_graph_config=CudaGraphConfig(
             enable_padding=True, batch_sizes=[1, 2, 4, 8, 16, 32, 64, 128]
         ),

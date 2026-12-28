@@ -3870,6 +3870,7 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
     dummy_mxfp8 = (torch.zeros((4, 8), dtype=torch.uint8), torch.zeros((128,), dtype=torch.uint8))
 
     def fake_split(*args, **kwargs):
+        assert args[0] is x_prev and kwargs["allow_rms_reorder"]
         seen_skip.append(bool(kwargs["skip_bf16"]))
         return residual, pre, post, comb, x_prev, attn_ready, dummy_mxfp8
 

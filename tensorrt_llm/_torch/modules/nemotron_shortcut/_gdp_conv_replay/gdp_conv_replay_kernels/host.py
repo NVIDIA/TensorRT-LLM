@@ -114,8 +114,18 @@ def resident_slots(device):
 
 
 def compile_arch(capability):
-    """The GPU architecture the kernels compile for: sm_103a on (10, 3) (B300), else sm_100a."""
-    return "sm_103a" if tuple(capability) == (10, 3) else "sm_100a"
+    """The GPU architecture the kernels compile for: sm_107a on (10, 7), sm_103a on (10, 3), else sm_100a."""
+    cap = tuple(capability)
+    if cap == (10, 7):
+        return "sm_107a"
+    return "sm_103a" if cap == (10, 3) else "sm_100a"
+
+
+def compiling_for_sm107():
+    """At trace time: True when the kernel being traced compiles for sm_107."""
+    from cutlass.cutlass_dsl import BaseDSL
+
+    return "sm_107" in str(BaseDSL._get_dsl().get_arch_enum())
 
 
 def compiling_for_sm103():
@@ -427,8 +437,8 @@ def check_gdp_tensors(
         if tensor.device != out.device:
             raise ValueError("all tensors must share a CUDA device")
     capability = torch.cuda.get_device_capability(out.device)
-    if capability not in ((10, 0), (10, 3)):
-        raise ValueError("B200/B300 required")
+    if capability not in ((10, 0), (10, 3), (10, 7)):
+        raise ValueError("SM100/SM103/SM107 required")
     return capability
 
 

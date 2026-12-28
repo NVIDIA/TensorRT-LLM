@@ -36,6 +36,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, CopySiteEnum, Direction
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -823,6 +825,15 @@ def _tf32_matmul_enabled():
         torch.backends.cuda.matmul.allow_tf32 = prev
 
 
+class DSACopySite(CopySiteEnum):
+    """Named H2D copy sites for native DSA draft replay metadata uploads."""
+
+    DRAFT_INDEXER_BLOCK_OFFSETS = ("dsa.draft_indexer_block_offsets", Direction.H2D)
+    DRAFT_EXPANDED_BLOCK_TABLE = ("dsa.draft_expanded_block_table", Direction.H2D)
+    DRAFT_SLOT_MAPPING_FP8 = ("dsa.draft_slot_mapping_fp8", Direction.H2D)
+    DRAFT_SLOT_MAPPING_SCALE = ("dsa.draft_slot_mapping_scale", Direction.H2D)
+
+
 @dataclass
 class IndexerParams:
     """
@@ -1322,13 +1333,13 @@ class Indexer(nn.Module):
         tokens_per_block = indexer_params.tokens_per_block
         head_dim = indexer_params.head_dim
         new_kv_tokens = indexer_params.new_kv_tokens
-        total_new_kv_tokens = new_kv_tokens.sum().item()
         data_bytes_per_token = indexer_params.data_bytes_per_token
 
         # Compute global positions for all kv tokens in the batch (fully vectorized)
         req_indices = torch.repeat_interleave(
             torch.arange(batch_size, dtype=torch.int64, device="cpu"), new_kv_tokens
         )
+        total_new_kv_tokens = req_indices.numel()
         # Vectorized token_offsets: arange(total) - cumulative start per request
         cu_new_kv = torch.zeros(batch_size + 1, dtype=torch.int64, device="cpu")
         cu_new_kv[1:] = new_kv_tokens.to(torch.int64).cumsum(0)
@@ -1367,13 +1378,9 @@ class Indexer(nn.Module):
             host_gen_slot_rows = getattr(metadata, "helix_host_gen_slot_rows", None)
             if callable(host_gen_slot_rows):
                 gen_rows = host_gen_slot_rows(indexer_params)
+        snapshot_draft = bool(getattr(metadata, "_snapshot_draft_host_copies", False))
         if gen_rows is None:
-            metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
-            )
-            metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
-            )
+            uploads = (slice(None, total_new_kv_tokens),)
         else:
             row_cap = metadata.host_slot_mapping_fp8.shape[0]
             g_start, g_stop, g_step = gen_rows.indices(row_cap)
@@ -1381,12 +1388,30 @@ class Indexer(nn.Module):
                 uploads = (slice(0, max(total_new_kv_tokens, g_stop)),)
             else:
                 uploads = (slice(0, total_new_kv_tokens), slice(g_start, g_stop, g_step))
-            for rows in uploads:
-                metadata.slot_mapping_fp8[rows].copy_(
-                    metadata.host_slot_mapping_fp8[rows], non_blocking=True
+        for rows in uploads:
+            if snapshot_draft:
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_FP8,
+                    metadata.slot_mapping_fp8[rows],
+                    metadata.host_slot_mapping_fp8[rows],
+                    snapshot=device_copy.snapshot_host,
                 )
-                metadata.slot_mapping_scale[rows].copy_(
-                    metadata.host_slot_mapping_scale[rows], non_blocking=True
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_SCALE,
+                    metadata.slot_mapping_scale[rows],
+                    metadata.host_slot_mapping_scale[rows],
+                    snapshot=device_copy.snapshot_host,
+                )
+            else:
+                device_copy.copy(
+                    CopySite.DSA_SLOT_MAPPING_FP8,
+                    metadata.slot_mapping_fp8[rows],
+                    metadata.host_slot_mapping_fp8[rows],
+                )
+                device_copy.copy(
+                    CopySite.DSA_SLOT_MAPPING_SCALE,
+                    metadata.slot_mapping_scale[rows],
+                    metadata.host_slot_mapping_scale[rows],
                 )
 
     @staticmethod
@@ -1563,11 +1588,30 @@ class Indexer(nn.Module):
         """
         num_contexts = metadata.num_contexts
         num_generations = metadata.num_generations
+        gen_kv_lens = metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
+        kv_lens_staged = device_copy.is_open() and (
+            device_copy.merges_now(CopySite.ATTN_KV_LENS)
+            or (
+                metadata.use_expanded_buffers_for_mtp
+                and device_copy.merges_now(CopySite.DSA_KV_LENS_EXPANDED)
+            )
+        )
+        if kv_lens_staged and metadata._defers_scheduler_metadata_to_refresh():
+            # Record Python-side deferral; graph replay runs on_update_kv_lens()
+            # on device without executing Python assignments.
+            metadata.indexer_schedule_stale = True
+            metadata.gen_indexer_kv_lens_cuda_runtime = metadata.get_indexer_kv_lens(gen_kv_lens)
+            return
         # A full rebuild clears the stale marker.
         metadata.indexer_schedule_stale = False
-        gen_seq_lens = metadata.get_indexer_kv_lens(
-            metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
-        )
+        if kv_lens_staged:
+            # Non-deferred branches read staged kv_lens_cuda or kv_lens_expanded_cuda
+            # before later flush_after barriers; barrier() lands them while keeping the
+            # pack open for subsequent copies.
+            device_copy.barrier()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(CopySite.ATTN_KV_LENS, gen_kv_lens)
+        gen_seq_lens = metadata.get_indexer_kv_lens(gen_kv_lens)
         metadata.gen_indexer_kv_lens_cuda_runtime = gen_seq_lens
         if not metadata.use_expanded_buffers_for_mtp:
             scheduler_context_lens = metadata.update_indexer_kv_lens_2d(gen_seq_lens)
@@ -1588,6 +1632,10 @@ class Indexer(nn.Module):
             # Expand schedule metadata buffer (only generation). The DeepGEMM
             # API requires 2D; each expanded token becomes a (1,) row.
             num_tokens = sum(metadata.gen_token_repeat_list())
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(
+                    CopySite.DSA_KV_LENS_EXPANDED, metadata.kv_lens_expanded_cuda[:num_tokens]
+                )
             scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
                 metadata.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
                 _DG_SCHEDULE_BLOCK_KV,

@@ -583,3 +583,59 @@ def test_replay_with_a_different_copier_issues_its_copies_eagerly(early):
     torch.cuda.synchronize()
     assert out[:16].tolist() == [77] * 16
     assert out[16:32].tolist() == [88] * 16
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["prologue_copy", "early_copy"])
+def test_large_barrier_rotates_slot_lazily_for_in_graph_final_flush(early: bool) -> None:
+    """After a large barrier exhausts the current ring slot, an empty final flush stays in the
+    current slot and quiesces the replay window without advancing, while a follow-up small copy
+    lazily rotates to the next slot and still lands in the ``InGraph`` replay prologue.
+    """
+    copier, graph, (a, b, c), out = _graph_case(early)
+    pack = copier._pack
+    assert pack is not None
+    _step(copier, graph, (a, b, c), (list(range(16)), list(range(100, 116))))
+    torch.cuda.synchronize()
+    assert pack.ghost[: pack.HEADER_BYTES].any()
+
+    # Overwrite ``a`` so a stale replay window would restore the prior step's values.
+    a.fill_(-1)
+    table_dst = torch.zeros((7, 2048), dtype=torch.int32, device=_device())
+    table_src = torch.arange(7 * 2048, dtype=torch.int32).view(7, 2048)
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        slot_before = pack.slot
+        _copy(table_dst, table_src)
+        device_copy.barrier()
+        assert pack.slot == slot_before
+        device_copy.flush(in_graph=True)
+
+    assert not pack.ghost[: pack.HEADER_BYTES].any()
+    graph.replay()
+    copier.on_graph_replay()
+    torch.cuda.synchronize()
+    assert torch.equal(table_dst.cpu(), table_src)
+    assert a.eq(-1).all()
+    assert out[:16].eq(-1).all()
+
+    # Follow-up small copy after the same large barrier lazily rotates to the next slot and
+    # executes through the InGraph replay prologue instead of overflowing to eager copy_.
+    next_vals = _host(list(range(200, 216)))
+    with device_copy.active(copier):
+        device_copy.begin()
+        slot_before = pack.slot
+        _copy(table_dst, table_src)
+        device_copy.barrier()
+        assert pack.slot == slot_before
+        _copy(a, next_vals)
+        assert pack.slot != slot_before
+        assert pack.seg == 0
+        device_copy.flush(in_graph=True)
+
+    assert pack.ghost[: pack.HEADER_BYTES].any()
+    graph.replay()
+    copier.on_graph_replay()
+    torch.cuda.synchronize()
+    assert torch.equal(a.cpu(), next_vals)
+    assert torch.equal(out[:16].cpu(), next_vals)

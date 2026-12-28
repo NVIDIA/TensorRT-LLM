@@ -28,6 +28,7 @@ from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._utils import get_sm_version, mpi_comm, mpi_rank, mpi_world_size
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 
@@ -92,7 +93,7 @@ def parallel_moe_executor(
             settings.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
             yield None
         return
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         max_workers=world_size, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
         yield executor, getattr(executor, "num_workers", world_size)
