@@ -10870,7 +10870,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if req.is_context_only_request
             else self._disagg_generation_limit(req, prompt_len)
         )
-        if not self._can_reserve_disagg_completion(req.py_request_id, limit):
+        if not self._can_reserve_context_completion(req.py_request_id, limit):
             self._completion_waiter = req.py_request_id
             return False
         self._disagg_completion_limits[req.py_request_id] = limit
@@ -10888,12 +10888,26 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         self.validate_completion_capacity(req)
         limit = self._completion_blocks_required(req)
-        if not self._can_reserve_completion(req.py_request_id, limit):
+        if not self._can_reserve_context_completion(req.py_request_id, limit):
             self._wait_for_completion_headroom(req)
             return False
         self._completion_limits[req.py_request_id] = limit
         self._release_completion_waiter(req)
         return True
+
+    def _can_reserve_context_completion(self, request_id: int, limit: int) -> bool:
+        """Reclaim retired context pages before a failed first chunk holds the admission gate."""
+        fits = (
+            self._can_reserve_completion
+            if self._reserves_completion
+            else self._can_reserve_disagg_completion
+        )
+        if fits(request_id, limit):
+            return True
+        # A helper may still be closing the last handle after taking it off the queue.
+        return (
+            self._defer_context_close and self.flush_deferred_closes() and fits(request_id, limit)
+        )
 
     def _release_unconsumed_context_reservation(self, req: LlmRequest) -> None:
         """Drop the bound of a first chunk or generation-init request nothing consumed.
@@ -15049,6 +15063,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # Dummies reuse request ids, so their closes stay immediate. Non-terminal releases
         # (admission rollbacks, preemptions, connector saves) also close immediately so their
         # pages and lender leases are released before the next admission attempt.
+        # Transfer owners have already released their claims. A terminal
+        # cancellation or failure may defer the close just like a successful send.
         if (
             self._defer_close_enabled
             and getattr(request, "py_request_termination_requested", False) is True

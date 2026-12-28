@@ -775,9 +775,16 @@ logs a warning when the server has no cache transceiver).
 ### Overlapping context cache work with inference
 
 On a context server, `kv_cache_config.defer_context_only_release: true`
-defers the close of a finished context request until the next forward.
-Its KV transfer must have finished first. The same V2, overlap and pipeline
-requirements as for generation releases apply.
+allows the executor to delay closing the cache after the last transfer or
+connector releases its claim. This applies to successful sends, cancellations,
+transfer errors and timeouts. Admission rollbacks and preemptions still
+close the cache immediately.
+
+Pending closes can overlap the next forward. If a first context chunk lacks
+capacity, the manager drains pending closes. If any close completes, it
+checks capacity once more before deferring the request. The executor also
+drains pending closes when idle and during teardown. The same V2, overlap
+and pipeline requirements as for generation releases apply.
 
 With either release option, set `kv_cache_config.deferred_release_thread: true`
 to move closes into GPU wait periods and eager context forwards. A KV cache

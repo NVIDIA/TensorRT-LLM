@@ -21,7 +21,7 @@ build a manager without `__init__` set the ledger state they use.
 
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -447,6 +447,18 @@ def test_a_request_whose_speculative_headroom_cannot_fit_is_rejected() -> None:
     # 10 + 3 + 6 tokens need five 4-token blocks; four are idle.
     with pytest.raises(CompletionCapacityError):
         manager.validate_completion_capacity(request)
+
+
+@pytest.mark.cpu_only
+def test_completion_waits_for_a_helper_close_before_setting_the_gate() -> None:
+    manager = _context_reservation_manager(available=3)
+    manager._defer_context_close = True
+    # The worker already took the last close. Only its completion frees a fourth block.
+    _storage(manager).side_effect = [[SimpleNamespace(available=n)] for n in (3, 4)]
+    with patch.object(manager, "flush_deferred_closes", return_value=True) as flush:
+        assert manager.reserve_context_completion(_first_chunk())
+        flush.assert_called_once_with()
+    assert manager._completion_waiter is None
 
 
 @pytest.mark.cpu_only
