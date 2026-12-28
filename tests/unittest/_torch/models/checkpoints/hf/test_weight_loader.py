@@ -708,6 +708,8 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, monkeypatch, model_type,
 
     # The prefetch decision must not depend on the memory of the test host.
     monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
+    # The test runs in one process. Do not use MPI for the prefetch collectives.
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     stored = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     shard = tmp_path / "model-00001-of-00001.safetensors"
